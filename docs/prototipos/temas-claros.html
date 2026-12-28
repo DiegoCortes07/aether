@@ -1,0 +1,1062 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Temas claros de AETHER: Selene, Alba, Nácar y Duna</title>
+<!-- A prototype to look at before touching the program: one file, no network. The canvases are made of terminal cells
+     (one character, its ink and its ground), with the geometry of `src-tauri/src/tui`, so all of it can be built there. -->
+<style>
+:root {
+  color-scheme: light; --bar: 60px;
+  font: 17px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  background: #fff; color: #17151f;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p, ul, dl, dd, fieldset { margin: 0; padding: 0; border: 0 }
+h1, h2, h3 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; line-height: 1.12; text-wrap: balance }
+a { color: inherit; text-decoration: none }
+canvas, svg { display: block }
+svg { height: calc((5 + var(--over)) * var(--px)); margin-top: calc(var(--over) * -1 * var(--px)) }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+:focus-visible { outline: 3px solid var(--accent, #3436fe); outline-offset: 3px }
+
+.opening { display: grid; grid-template-columns: 5fr 6fr; gap: 24px 48px; align-items: end; padding: 44px 40px 34px }
+.opening h1 { font-size: clamp(34px, 3.6vw, 64px); font-weight: 650; letter-spacing: -.025em }
+.opening p { max-width: 62ch; color: #4a4757 }
+
+/* The four skies: what one sees first, and the way into each theme. */
+.skies { display: grid; grid-template-columns: repeat(4, 1fr) }
+.skies a { display: flex; flex-direction: column; background: var(--bg); color: var(--text); overflow: hidden }
+.skies canvas { width: 100%; margin-bottom: 6px; transition: transform .5s cubic-bezier(.2, .7, .2, 1) }
+.skies a:hover canvas { transform: scale(1.05) }
+.skies a:focus-visible { outline-offset: -6px }
+.skies svg { --px: 8px; align-self: start; margin-inline: 40px; margin-bottom: 16px }
+.skies span { padding: 0 40px 40px; color: var(--soft); text-wrap: balance }
+
+.bar {
+  position: sticky; top: 0; z-index: 2; min-height: var(--bar); padding: 0 24px 0 16px;
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0 24px;
+  background: var(--plate); color: var(--text); border-block: 1px solid var(--line); transition: background-color .3s, color .3s, border-color .3s;
+}
+.themes, .bar form, fieldset { display: flex; align-items: center }
+.bar form { gap: 12px 20px; flex-wrap: wrap }
+.themes a { display: flex; align-items: center; gap: 8px; height: calc(var(--bar) - 2px); padding: 0 14px 0 8px; color: var(--mute); border-bottom: 3px solid transparent }
+.themes a:hover { color: var(--text) }
+.themes a[aria-current] { color: var(--text); font-weight: 600; border-color: var(--accent) }
+.themes canvas { width: 38px; height: 38px; border-radius: 50% }
+fieldset { min-width: 0; background: var(--bg); border-radius: 8px }
+label { cursor: pointer }
+label input { position: absolute; opacity: 0 }
+label span { display: block; padding: 6px 14px; border-radius: 8px; color: var(--mute) }
+label:hover span { color: var(--text) }
+label input:checked + span { background: var(--accent); color: var(--bg); font-weight: 600 }
+label input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px }
+
+.theme { background: var(--bg); color: var(--text); scroll-margin-top: var(--bar); transition: background-color .3s }
+.intro { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 36px; padding: 21px 32px 20px }
+.intro svg { --px: 6px }
+.intro p { flex: 1 1 40ch; color: var(--soft); text-wrap: pretty }
+.screen { position: relative; overflow: hidden; border-block: 1px solid var(--line) }
+.screen canvas { transform-origin: 0 0 }
+.theme:not(.painted) canvas { visibility: hidden }
+.screen .before { position: absolute; inset: 0 auto auto 0 }
+.theme h3 { padding: 44px 32px 14px; font-size: 24px; font-weight: 600; letter-spacing: -.01em }
+.screen.pieces { border: 0 }
+
+/* Every ink on the ground it is read on, with its measured contrast. */
+.inks { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 26px 20px; padding: 6px 32px 60px }
+.inks div { display: flex; flex-direction: column }
+.inks dt { font-size: 21px; font-weight: 600 }
+.inks dd { color: var(--soft); font-variant-numeric: tabular-nums }
+.inks dd + dd { color: var(--mute); font-size: 15px }
+.grounds { display: grid; grid-template-columns: repeat(6, 1fr); margin: 0 32px 26px }
+.grounds div { padding: 34px 14px 12px; min-width: 0 }
+.note { padding: 0 32px 18px; max-width: 86ch; color: var(--soft) }
+
+.closing { display: grid; grid-template-columns: 1.1fr 1fr 1fr; gap: 26px 56px; padding: 72px 40px 96px }
+.closing h2 { grid-column: 1 / -1; font-size: clamp(30px, 2.6vw, 44px); font-weight: 650; letter-spacing: -.02em }
+.closing h3 { font-size: 20px; font-weight: 600; margin-bottom: 10px }
+.closing ul { padding-left: 1.1em }
+.closing li + li, .closing p + p { margin-top: 8px }
+.closing li, .closing p { max-width: 56ch; color: #4a4757 }
+
+@media (max-width: 1099px) { .screen { overflow-x: auto } }
+@media (max-width: 1000px) {
+  .opening, .closing { grid-template-columns: 1fr; padding-inline: 22px }
+  .skies { grid-template-columns: repeat(2, 1fr) }
+  .skies svg { --px: 5px; margin-inline: 22px }
+  .skies span { padding: 0 22px 28px }
+  .bar { position: static; padding: 0 12px 12px }
+  .theme { scroll-margin-top: 0 }
+  .themes { flex-wrap: wrap }
+  .grounds { grid-template-columns: repeat(3, 1fr) }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+
+<header class="opening">
+  <h1>Cuatro temas claros para AETHER</h1>
+  <p>Cada tema toma los colores de su planeta: el cielo es el fondo, la cara iluminada son las tarjetas y el anillo tiñe tus mensajes. Esto es solo una propuesta; el programa sigue igual hasta que la apruebes.</p>
+</header>
+<nav class="skies" id="skies" aria-label="Ver un tema"></nav>
+
+<div class="bar" id="bar">
+  <nav class="themes" id="themes" aria-label="Temas"></nav>
+  <form>
+    <fieldset>
+      <legend class="sr">Interfaz</legend>
+      <label><input type="radio" name="design" value="orbita" checked><span>Órbita</span></label>
+      <label><input type="radio" name="design" value="horizonte"><span>Horizonte</span></label>
+      <label><input type="radio" name="design" value="colonia"><span>Colonia</span></label>
+    </fieldset>
+    <fieldset>
+      <legend class="sr">Versión</legend>
+      <label><input type="radio" name="version" value="hoy"><span>Hoy</span></label>
+      <label><input type="radio" name="version" value="nueva" checked><span>Propuesta</span></label>
+    </fieldset>
+  </form>
+</div>
+
+<main id="main"></main>
+
+<footer class="closing">
+  <h2>Si lo apruebas</h2>
+  <div>
+    <h3>Cambia</h3>
+    <ul>
+      <li>Los colores de los cuatro temas: fondos, letras, planeta, anillo y cielo.</li>
+      <li>El planeta de Órbita tendrá cielo detrás, solo en su columna.</li>
+      <li>El sol de Colonia y el borde de Horizonte serán de luz; hoy acaban en tinta oscura. Las colinas se aclararán a lo lejos.</li>
+      <li>Mascotas, lunas, barras y domos usarán un tono más vivo que las letras.</li>
+      <li>Los avisos y los errores tendrán una franja limpia, sin mezcla con el fondo.</li>
+      <li>El nombre AETHER pasará de dos colores a tres.</li>
+      <li>Las letras de color contrastarán algo menos que hoy, siempre 4,5 o más; el texto normal, más que hoy.</li>
+      <li>Riel y Clásica, que comparten estos colores, cambiarán con ellos.</li>
+    </ul>
+  </div>
+  <div>
+    <h3>Sigue igual</h3>
+    <ul>
+      <li>La disposición de las pantallas, el ancho del chat y los textos.</li>
+      <li>Los temas oscuros.</li>
+      <li>El planeta y sus lunas, quietos.</li>
+    </ul>
+  </div>
+  <div>
+    <h3>Para decidir</h3>
+    <p>Contesta en el chat de la misión qué temas apruebas y qué cambiarías en los demás. Por ejemplo: «Selene y Nácar, sí; Alba, menos rosa».</p>
+    <p>Los agentes, los mensajes y las cuotas que ves son de ejemplo.</p>
+  </div>
+</footer>
+
+<script>
+// ---------- Palettes: `hoy` is the program as it is, `nueva` the proposal. `ink` follows `INKS`, below ----------
+
+const TODAY_AGENTS = 'a8431a 00694a b01259 6338b8 1b56b0 3a4ed0';
+const NEXT_AGENTS = {
+  inks: 'bd4500 007c56 d30070 8e32fc 006dc6 4954ff', // for words: 4,5 to 1 or more
+  fills: 'e35604 009669 fe0788 9d61ff 0085ee 6077ff', // for drawings: 3 to 1
+};
+const PALETTES = {
+  selene: {
+    hoy: { ink: 'dee1e8 eceef2 f9fafc d0d8f1 c0c6d3 959dae 535b6e 363d50 10141f 2b3ec4 a82a73 0b6144 7d4900 ab1b2a', planet: '4a5168 7d859c adb4c6 d3d8e4 ffffff', ring: '8f9bef 2f43d0', sky: 'eceef2 dbe0f4 b9c5f7 8ea0f5 5a6eea 2f43d0' },
+    nueva: {
+      ink: 'e0e4fb edf0fd fcfcff e8d7ff c0c7eb 8d96d3 555b8d 343a6c 0e1037 373eff b700a1 007149 a34700 c60039', gold: '875800',
+      veils: 'd6deff f7d8f3 c3f5de ffe5c6 ffdcdf', states: '009d67 de6715 ff3c5b 6280ff e83fcf',
+      planet: '332492 6461da b7b6f6 eae8ff fefdff', ring: 'ffb0ed b500c1', sky: 'edf0fd d3d3ff 9eaeff 6d86ff e0befa fffdff',
+      halo: '718fff d4c8ff', logo: '3436fe 922bf6 e22ab7',
+    },
+  },
+  alba: {
+    hoy: { ink: 'ecdfe7 f7eff3 fffafc edd2e3 d9bfce b08aa0 6d4e62 4c3344 210f1c 902267 b9431f 14603f 824300 a81a34', planet: '6b2c5e b0527f e88a90 fbbf9f fff0dc', ring: 'd98ab2 9c2670', sky: 'f7eff3 fbdde0 fcc1b8 f79a9a d9638f 9c2670' },
+    nueva: {
+      ink: 'fae0ee ffefee fffcfa ffdcbb f3c0c8 de879f 934968 6c294d 320523 bc0077 c52600 00704b a04900 c6002b', gold: '8e5800',
+      veils: 'ffd3e6 ffded5 cef4de ffe8c2 ffdada', states: '009e6c da6c1f ff4351 fc32a5 f35536',
+      planet: '670463 ca007f ff7e77 ffd1a1 fff9e1', ring: 'ffa566 9e08a8', sky: 'ffefee ffcee4 ffa6c1 ff8386 ffc898 fffcf0',
+      halo: 'f68dc1 ffcdc4', logo: 'b500a0 f51f6d fd8537',
+    },
+  },
+  nacar: {
+    hoy: { ink: 'd9e7e2 f0f7f4 fcfffd dcece7 b5cbc4 86a99f 3e5953 30423e 102423 004e4a 92234e 155d40 784316 942d3d', planet: '17413d 27766d 57aa98 9ed7c6 f4fff9', ring: '9c6a8f b83f72', sky: 'f0f7f4 d9eee7 a9d9cf 66bdb1 398f8a a3315c' },
+    nueva: {
+      ink: 'd1f0ed e7f8f6 fafefd fedeec a5dad6 5ab2b2 1e6c79 004b59 00242d 006d7d c50081 007634 a34e00 cc003b', gold: '8b5e00',
+      veils: 'b9eff1 ffddec c4f6d4 ffe8c4 ffdcdf', states: '22a14f d67128 ff455f 009ab0 f93daa',
+      planet: '004982 526ac3 d094dd ffd8e9 fffbf5', ring: 'ffcde8 cf2099', sky: 'e7f8f6 b8eee9 72ddd3 31c7d5 f9caed fffdfe',
+      halo: '65d7cc bbeeea', logo: '008092 6572e4 e833ad',
+    },
+  },
+  duna: {
+    hoy: { ink: 'e9dfc9 f6f0e2 fff9ec ebe2d8 c9bda4 9f9279 574d40 453c32 28231f 303d92 8d381d 20583d 794113 932c3d', planet: '3c315c 62508d 9480ba d5b99b fff2d5', ring: 'b56d44 e7a26d', sky: 'f6f0e2 f0ddba e7bf8e c9794d 6d5da1 35469b' },
+    nueva: {
+      ink: 'f6e2be fbf0d9 fffcf4 ebd6f9 e8c58f cf8e52 875059 5a355c 241335 6633f3 b93800 007131 9d4b00 c50032', gold: '865800',
+      veils: 'e1dafe ffded0 cef4ce ffe4b7 ffd8d6', states: '389c56 d86c15 fc4357 8776ff ec5a29',
+      planet: '44206f a53473 ee7233 ffc673 fff7dd', ring: 'dd4115 5325af', sky: 'fbf0d9 ffd8af ffb68a fe7b63 ffd484 fffcf0',
+      halo: 'a799f1 ffc6ce', logo: '652ee6 d42281 f4741e',
+    },
+  },
+};
+</script>
+<script>
+// ---------- Colour ----------
+
+const R = (c) => (c >> 16) & 255, G = (c) => (c >> 8) & 255, B = (c) => c & 255;
+const rgb = (r, g, b) => (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, t) => { t = clamp(t); return rgb(R(a) + (R(b) - R(a)) * t, G(a) + (G(b) - G(a)) * t, B(a) + (B(b) - B(a)) * t); };
+/** The colour at `v` (0 to 1) of evenly spaced stops. */
+const ramp = (stops, v) => { const x = clamp(v) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)); return mix(stops[i], stops[i + 1], x - i); };
+const luminance = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(R(c)) + 0.7152 * f(G(c)) + 0.0722 * f(B(c)); };
+const contrast = (a, b) => { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+
+/** The same value noise as `tui/scene.rs`, so the clouds are the ones of the program. */
+const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const noise = (x, y) => {
+  const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, s = u * u * (3 - 2 * u), t = v * v * (3 - 2 * v);
+  const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+  return a + (b - a) * s + (c - a) * t + (a - b - c + d) * s * t;
+};
+
+// ---------- Cells: one character, its ink and its ground, as a terminal has them ----------
+
+const SPACE = 32, HALF = 0x2580, BRAILLE = 0x2800, MOONS = [0x25cf, 0x25c9];
+/** Line art, half blocks, braille and dots: what `carries_text` leaves alone. */
+const isWord = (c) => c !== SPACE && !(c >= 0x2500 && c <= 0x259f) && !(c >= BRAILLE && c <= 0x28ff) && c !== 0xb7;
+
+class Grid {
+  constructor(w, h, bg) {
+    this.w = w; this.h = h;
+    this.ch = new Uint32Array(w * h).fill(SPACE);
+    this.fg = new Uint32Array(w * h).fill(bg);
+    this.bg = new Uint32Array(w * h).fill(bg);
+    this.bold = new Uint8Array(w * h);
+  }
+  in(x, y) { return x >= 0 && x < this.w && y >= 0 && y < this.h; }
+  /** The ground a word would have here: over pixels, the mean of the two. */
+  under(x, y) { const i = y * this.w + x; return this.ch[i] === HALF ? mix(this.fg[i], this.bg[i], 0.5) : this.bg[i]; }
+  set(x, y, ch, fg, bg, bold) {
+    if (!this.in(x, y)) return;
+    const i = y * this.w + x;
+    this.bg[i] = bg ?? this.under(x, y);
+    this.ch[i] = typeof ch === 'number' ? ch : ch.codePointAt(0);
+    this.fg[i] = fg; this.bold[i] = bold ? 1 : 0;
+  }
+  /** Writes `text`, cut to `max` cells, and returns the column after it. */
+  put(x, y, text, fg, bg, bold, max = Infinity) {
+    let chars = [...text];
+    if (chars.length > max) chars = max > 1 ? [...chars.slice(0, max - 1), '…'] : [];
+    for (const c of chars) this.set(x++, y, c, fg, bg, bold);
+    return x;
+  }
+  right(x, y, text, fg, bg, bold) { const from = x - [...text].length; this.put(from, y, text, fg, bg, bold); return from; }
+  /** Spans side by side: [text, ink, ground, bold]. */
+  spans(x, y, list) { for (const [text, fg, bg, bold] of list) x = this.put(x, y, text, fg, bg, bold); return x; }
+  fill(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) this.set(i, j, SPACE, bg, bg); }
+  /** One half-cell pixel over what is there, `a` of it. */
+  px(x, py, colour, a = 1) {
+    const y = py >> 1;
+    if (a <= 0 || !this.in(x, y)) return;
+    const i = y * this.w + x;
+    if (this.ch[i] !== HALF) { this.ch[i] = HALF; this.fg[i] = this.bg[i]; this.bold[i] = 0; }
+    if (py & 1) this.bg[i] = mix(this.bg[i], colour, a); else this.fg[i] = mix(this.fg[i], colour, a);
+  }
+  bar(x, y, w, share, ink, track) { const n = Math.max(share > 0 ? 1 : 0, Math.round(w * clamp(share))); for (let i = 0; i < w; i++) this.set(x + i, y, '━', i < n ? ink : track); }
+  box(x, y, w, h, ink) {
+    for (let i = x + 1; i < x + w - 1; i++) { this.set(i, y, '─', ink); this.set(i, y + h - 1, '─', ink); }
+    for (let j = y + 1; j < y + h - 1; j++) { this.set(x, j, '│', ink); this.set(x + w - 1, j, '│', ink); }
+    this.set(x, y, '╭', ink); this.set(x + w - 1, y, '╮', ink); this.set(x, y + h - 1, '╰', ink); this.set(x + w - 1, y + h - 1, '╯', ink);
+  }
+  /** `theme::repaint` on a light theme: a word under 4,5 to 1 takes a deeper ink of its own hue. In the proposal a moon needs 3, as any drawing. */
+  legible(T) {
+    for (let i = 0; i < this.ch.length; i++) {
+      const least = T.next && MOONS.includes(this.ch[i]) ? 3 : 4.5, reads = (c) => contrast(c, this.bg[i]) >= least;
+      if (!isWord(this.ch[i]) || reads(this.fg[i])) continue;
+      const read = [mix(this.fg[i], T.text, 0.35), T.soft, T.text, T.bg, T.plate].find(reads);
+      this.fg[i] = read ?? T.text;
+    }
+    return this;
+  }
+}
+
+const TERM_FONT = '"Cascadia Mono","Cascadia Code",Consolas,"DejaVu Sans Mono","Segoe UI Symbol",monospace';
+
+/** Draws a grid on a canvas, with cells of 10 by 21 as in Windows Terminal. */
+class Term {
+  constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d', { alpha: false }); this.fit = new Map(); }
+  size(cols, rows, cssWidth) {
+    const dpr = Math.min(3, window.devicePixelRatio || 1), w = Math.round(cssWidth * dpr), h = Math.round((w * rows * 21) / (cols * 10));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    this.cw = w / cols; this.chh = h / rows; this.fit.clear();
+    this.ctx.font = `100px ${TERM_FONT}`;
+    this.fs = (this.cw * 100) / this.ctx.measureText('M').width;
+  }
+  draw(g) {
+    const { ctx, cw, chh } = this;
+    ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'center';
+    let font = '';
+    for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+      const i = y * g.w + x, c = g.ch[i], f = g.fg[i], b = g.bg[i], bold = g.bold[i];
+      const x0 = Math.round(x * cw), x1 = Math.round((x + 1) * cw), y0 = Math.round(y * chh), y1 = Math.round((y + 1) * chh);
+      ctx.fillStyle = css(b); ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      if (c === SPACE) continue;
+      ctx.fillStyle = css(f);
+      if (this.shape(c, x0, y0, x1 - x0, y1 - y0)) continue;
+      const want = `${bold ? 700 : 400} ${this.fs}px ${TERM_FONT}`;
+      if (want !== font) { ctx.font = want; font = want; }
+      const mid = (x0 + x1) / 2, base = y0 + (y1 - y0) * 0.5 + this.fs * 0.34;
+      let k = 1;
+      if (c > 0x2000) { // a symbol from a wider font keeps near one cell
+        k = this.fit.get(c);
+        if (!k) { const w = ctx.measureText(String.fromCodePoint(c)).width; k = w > cw * 1.3 ? (cw * 1.3) / w : 1; this.fit.set(c, k); }
+      }
+      if (k < 1) { ctx.save(); ctx.translate(mid, base - this.fs * 0.34 * (1 - k)); ctx.scale(k, k); ctx.fillText(String.fromCodePoint(c), 0, 0); ctx.restore(); }
+      else ctx.fillText(String.fromCodePoint(c), mid, base);
+    }
+  }
+  /** Blocks, lines and braille are geometry, so they join from cell to cell. */
+  shape(c, x, y, w, h) {
+    const { ctx, cw, chh } = this, r = (a, b, cc, d) => ctx.fillRect(x + a, y + b, cc, d);
+    // Thickness and place come from the size of every cell, not of this one, which may be a pixel more: a line has no steps.
+    const half = Math.round(h / 2), hw = Math.round(w / 2), t = Math.max(1, Math.round(cw / 9)), mx = Math.floor((cw - t) / 2), my = Math.floor((chh - t) / 2);
+    if (c >= BRAILLE && c <= BRAILLE + 255) {
+      const bits = c - BRAILLE, s = Math.max(1, w * 0.19);
+      for (const [b, i, j] of [[1, 0, 0], [2, 0, 1], [4, 0, 2], [64, 0, 3], [8, 1, 0], [16, 1, 1], [32, 1, 2], [128, 1, 3]]) {
+        if (bits & b) { ctx.beginPath(); ctx.arc(x + w * (0.25 + i * 0.5), y + h * (0.125 + j * 0.25), s / 1.6, 0, 7); ctx.fill(); }
+      }
+      return true;
+    }
+    if (c === HALF) return r(0, 0, w, half), true;
+    if (c >= 0x2581 && c <= 0x2588) { const k = Math.round((h * (c - HALF)) / 8); return r(0, h - k, w, k), true; }
+    if (c >= 0x2589 && c <= 0x258f) return r(0, 0, Math.max(1, Math.round((w * (0x2590 - c)) / 8)), h), true;
+    const heavy = Math.max(2, Math.round(cw / 4.2)), hy = Math.floor((chh - heavy) / 2);
+    switch (String.fromCodePoint(c)) {
+      case '─': return r(0, my, w, t), true;
+      case '│': return r(mx, 0, t, h), true;
+      case '━': return r(0, hy, w, heavy), true;
+      case '├': return r(mx, 0, t, h), r(mx, my, w - mx, t), true;
+      case '└': return r(mx, 0, t, my + t), r(mx, my, w - mx, t), true;
+      case '┼': return r(mx, 0, t, h), r(0, my, w, t), true;
+      case '▞': return r(hw, 0, w - hw, half), r(0, half, hw, h - half), true;
+      case '╭': case '╮': case '╰': case '╯': {
+        const right = c === 0x256d || c === 0x2570, down = c === 0x256d || c === 0x256e, cx = x + mx + t / 2, cy = y + my + t / 2, rad = Math.min(w, h) / 2;
+        ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = t; ctx.beginPath(); ctx.moveTo(cx, down ? y + h : y);
+        ctx.lineTo(cx, cy + (down ? rad : -rad)); ctx.quadraticCurveTo(cx, cy, cx + (right ? rad : -rad), cy); ctx.lineTo(right ? x + w : x, cy); ctx.stroke();
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// ---------- Themes: from a palette to every token the screens are drawn with (`dressed` in `palettes.rs`) ----------
+
+const INKS = ['sunk', 'bg', 'plate', 'user', 'line', 'faint', 'mute', 'soft', 'text', 'accent', 'accent2', 'ok', 'warn', 'err'];
+const AGENT = { claude: 0, codex: 1, rose: 2, agy: 3, opencode: 4, deepseek: 5 };
+const hexes = (list) => list.split(' ').map((h) => parseInt(h, 16));
+
+const dress = (id, p, next) => {
+  const T = { id: `${id} ${next ? 'next' : 'today'}`, next };
+  hexes(p.ink).forEach((c, i) => { T[INKS[i]] = c; });
+  for (const k of ['planet', 'ring', 'sky']) T[k] = hexes(p[k]);
+  T.inks = hexes(next ? NEXT_AGENTS.inks : TODAY_AGENTS);
+  T.fills = hexes(next ? NEXT_AGENTS.fills : TODAY_AGENTS);
+  T.logo = next ? hexes(p.logo) : [T.accent, T.accent2];
+  T.halo = next ? hexes(p.halo) : null;
+  // For drawings: the same tones, lighter and with more colour. Today words and drawings share one.
+  [T.okFill, T.warnFill, T.errFill, T.accentFill, T.accent2Fill] = next ? hexes(p.states) : [T.ok, mix(T.warn, T.text, 0.1), mix(T.err, T.text, 0.1), T.accent, T.accent2];
+  // Today a warning and an error are a little darker than the palette says, and the warm bold is darker still.
+  T.amber = next ? T.warn : mix(T.warn, T.text, 0.1);
+  T.ruby = next ? T.err : mix(T.err, T.text, 0.1);
+  T.gold = next ? parseInt(p.gold, 16) : mix(T.warn, T.text, 0.35);
+  T.pill = mix(T.bg, T.line, 0.55); T.calm = next ? T.accentFill : mix(T.faint, T.accent, 0.35); T.code = mix(T.soft, T.text, 0.5);
+  // The ground of a pill (`tint`) and of a question (`card`): an ink thinned over the canvas, or a clean light of its own.
+  const veil = next ? new Map([T.accent, T.accent2, T.ok, T.warn, T.err].map((c, i) => [c, hexes(p.veils)[i]])) : new Map();
+  T.tint = (c) => veil.get(c) ?? mix(T.bg, c, 0.2);
+  T.card = (c, much = 0.14) => veil.get(c) ?? mix(T.bg, c, much);
+  T.ink = (agent) => T.inks[AGENT[agent]]; T.fill = (agent) => T.fills[AGENT[agent]];
+  return T;
+};
+
+// ---------- Planet (`scene/planet.rs`) ----------
+
+const TILT = -0.36, SQUASH = 0.27, STEPS = 9;
+const RINGS = [[1.38, 1.62, 0.95], [1.69, 1.9, 0.6]];
+const LIGHT = [-0.560224, -0.5002, 0.660264];
+
+const surface = (x, y, spin) => {
+  const z = Math.sqrt(Math.max(0, 1 - x * x - y * y)), day = clamp(x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2]);
+  const lat = y * 0.95 - x * 0.3, lon = Math.atan2(x, z) + spin;
+  const cloud = noise(lon * 1.7 + 40, lat * 7 + 9) * 0.65 + noise(lon * 4 + 11, lat * 15) * 0.35, band = Math.sin(lat * 8 + cloud * 3) * 0.5 + 0.5;
+  return clamp(Math.round((0.05 + day ** 0.85 * (0.68 + band * 0.24 + cloud * 0.12)) * STEPS) / STEPS);
+};
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+const sample = (u, v, spin, T) => {
+  const sin = Math.sin(TILT), cos = Math.cos(TILT), a = u * cos + v * sin, b = (-u * sin + v * cos) / SQUASH, far = Math.hypot(a, b);
+  const inside = u * u + v * v <= 1, on = RINGS.find(([from, to]) => far >= from && far <= to);
+  if (on && (b > 0 || !inside)) return [mix(T.ring[0], T.ring[1], clamp(0.5 - a * 0.28 + (b > 0 ? 0.25 : -0.2))), on[2]];
+  if (!inside) return null;
+  let light = surface(u, v, spin);
+  const shade = Math.hypot(a, (b * SQUASH + 0.24) / SQUASH);
+  if (b > 0 && shade > 1.4 && shade < 1.9) light *= 0.62;
+  return [ramp(T.planet, light), 1];
+};
+
+const planetCache = new Map();
+const planetPixels = (T, radius, spin, dx, dy) => {
+  const id = [T.id, radius, spin, dx, dy].join();
+  if (!planetCache.has(id)) {
+    const out = [], reach = Math.ceil(radius * 1.95);
+    for (let y = -reach; y <= reach; y++) for (let x = -reach; x <= reach; x++) {
+      let r = 0, g = 0, b = 0, solid = 0;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        const s = sample((x + dx + i / 3) / radius, (y + dy + j / 3) / radius, spin, T);
+        if (s) { r += R(s[0]) * s[1]; g += G(s[0]) * s[1]; b += B(s[0]) * s[1]; solid += s[1]; }
+      }
+      if (solid > 0.2) out.push([x, y, rgb(r / solid, g / solid, b / solid), solid / 9]);
+    }
+    if (planetCache.size > 400) planetCache.clear();
+    planetCache.set(id, out);
+  }
+  return planetCache.get(id);
+};
+const planet = (g, cx, cy, radius, T, spin = 0) => {
+  const half = (v) => (Number.isInteger(v) ? 0.5 : 0), turn = Math.floor(spin * 14) / 14;
+  for (const [x, y, c, a] of planetPixels(T, radius, turn, half(cx), half(cy))) g.px(Math.floor(cx) + x, Math.floor(cy) + y, c, a);
+};
+/** The day around a planet: the light sky it stands on, from its edge to the ground of the theme. Only the proposal has it. */
+const halo = (g, cx, cy, radius, reach, T, x0 = 0, x1 = g.w) => {
+  for (let py = Math.max(0, Math.floor(cy - reach)); py < cy + reach; py++) for (let x = Math.max(x0, Math.floor(cx - reach)); x < Math.min(x1, cx + reach); x++) {
+    const d = Math.hypot(x + 0.5 - cx, py + 0.5 - cy), t = (d - radius * 0.9) / (reach - radius * 0.9);
+    if (t < 1) g.px(x, py, ramp([T.halo[0], T.halo[1], T.bg], smooth(0, 1, t)));
+  }
+};
+
+/** Where a moon is on its orbit: `Orbit::centered` and `Orbit::cell`. */
+const orbit = (width, radius) => {
+  const cx = width / 2, cy = radius + 1.5, r = Math.min(radius, cx - 0.5), steps = Math.max(1, Math.round((r * Math.PI) / 4 / 1.15)), wide = r / Math.cos(Math.PI / 4 / steps);
+  return { cx, cy, cell: (turn) => { const a = (turn - 0.25) * Math.PI * 2; return [Math.floor(cx + Math.cos(a) * wide), Math.floor((cy + Math.sin(a) * wide) / 2)]; } };
+};
+
+// ---------- Name and mascots ----------
+
+const LETTERS = { A: ['.##.', '#..#', '####', '#..#', '#..#'], E: ['###', '#..', '##.', '#..', '###'], T: ['###', '.#.', '.#.', '.#.', '.#.'], H: ['#..#', '#..#', '####', '#..#', '#..#'], R: ['###.', '#..#', '###.', '#.#.', '#..#'] };
+const logo = (g, x, py, ink) => {
+  let from = 0;
+  for (const letter of 'AETHER') {
+    LETTERS[letter].forEach((row, j) => [...row].forEach((on, i) => { if (on === '#') g.px(x + from + i, py + j, ink(from + i)); }));
+    from += LETTERS[letter][0].length + 1;
+  }
+};
+const SPRITES = {
+  claude: ['............', '..########..', '..#e####e#..', '############', '############', '..########..', '..#.#..#.#..', '..#.#..#.#..'],
+  codex: ['....a..a....', '...######...', '.##########.', '.##e####e##.', '.####mm####.', '.##########.', '..########..', '...##..##...'],
+  agy: ['....aaaa....', '............', '...######...', '..########..', '.##e####e##.', '.##e####e##.', '..########..', '...aa..aa...'],
+  deepseek: ['....a.......', '..#######...', '.##e#######.', '.#########a.', '.##########.', '..########..', '...######...', '..##....##..'],
+  opencode: ['..########..', '.##########.', '.#ee####ee#.', '.#ee####ee#.', '.##########.', '.##mmmmmm##.', '.##########.', '..##....##..'],
+  rose: ['...rrrrrr...', '..rppppppr..', '.rppcccpppr.', '.rpccpccppr.', '..rppcpppr..', '...rrrrrr...', '.gg..ss.gg..', '..gggsggg...'],
+};
+const PETALS = { r: 0xc2185b, p: 0xff1f7a, c: 0x880e4f, g: 0x3f9d5a, s: 0x2e7d46 };
+const MINI = { codex: ['⢀⣵⣶⣮⡀', '⠏⣧⠿⣼⠹'], agy: ['⢀⣬⣭⣥⡀', '⠻⣼⠿⣧⠟'], claude: ['⢰⡶⣶⢶⡆', '⢻⢷⠿⡾⡟'], deepseek: ['⢀⣼⣶⣄⢠', '⠻⣷⠿⠛⠉'], rose: ['⢰⣞⠭⢷⡆', '⠲⣌⣿⣡⠖'], opencode: ['⣾⢛⠛⡛⣷', '⠻⡖⠒⢲⠟'] };
+const mascot = (g, x, py, agent, T, asleep) => SPRITES[agent].forEach((row, j) => [...row].forEach((part, i) => {
+  if (part === '.') return;
+  const tone = T.fill(agent);
+  g.px(x + i, py + j, PETALS[part] ?? (part === 'e' ? (asleep ? mix(tone, 0, 0.45) : 0x14181e) : part === 'a' ? mix(tone, 0xffffff, T.next ? 0.3 : 0.55) : part === 'm' ? mix(tone, 0, 0.5) : tone));
+}));
+
+// ---------- Horizonte (`scene/horizon.rs`) ----------
+
+const horizon = (g, T, o) => {
+  const W = g.w, sag = 7, radius = ((W * W) / 4 + sag * sag) / (2 * sag), cx = W / 2, cy = o.peak + radius, sun = Math.round(o.sun * W);
+  for (let py = Math.max(0, o.from); py < g.h * 2; py++) for (let x = 0; x < W; x++) {
+    const limb = Math.hypot(x + 0.5 - cx, py + 0.5 - cy) - radius, off = Math.abs(x + 0.5 - sun) / W;
+    const near = Math.exp(-off * off * 60), wide = Math.exp(-off * off * 5), fade = clamp((py - o.from) / 16), out = Math.max(0, limb);
+    const glow = (Math.exp(-out / 1.3) * (0.3 + 0.75 * near) + Math.exp(-out / 6) * (0.1 + 0.42 * wide) + Math.exp(-out / 16) * 0.2 * wide) * o.power * fade;
+    const side = clamp(limb + 0.5);
+    if (side < 1) {
+      const lit = clamp(Math.exp(Math.min(0, limb) / 1.1) * (0.2 + 0.7 * near) * o.power * 0.4);
+      g.px(x, py, mix(mix(T.sunk, ramp(T.sky, 0.62), lit), ramp(T.sky, Math.min(0.97, glow)), side));
+    } else if (glow > 0.012) g.px(x, py, ramp(T.sky, Math.min(0.97, glow)));
+  }
+  return (x) => cy - Math.sqrt(Math.max(0, radius * radius - (x - cx) ** 2));
+};
+
+// ---------- Colonia (`scene/colony.rs`) ----------
+
+const DOME = 8, HUT = 2, TANK = 7;
+const metalOf = (T) => mix(T.planet[4], T.sunk, 0.42);
+const backdrop = (g, T, rows) => {
+  const bottom = rows * 2, level = bottom - 5, W = g.w, sun = [W * (W > 190 ? 0.47 : 0.445), level - 11];
+  const valley = (x) => 1 - 0.8 * Math.exp(-(((x - sun[0]) / (W * 0.13)) ** 2));
+  // By day the air between them pales the hills, the far ones more.
+  const haze = (c, much) => (T.next ? mix(c, T.sky[1], much) : c), soil = haze(T.planet[1], 0.22), hill = haze(mix(T.planet[1], T.sky[2], 0.5), 0.38);
+  for (let x = 0; x < W; x++) {
+    const far = level - 3 - (noise(x * 0.045 + 3, 0) * 11 + noise(x * 0.16, 0) * 3) * valley(x), near = level + 1 - noise(x * 0.07 + 60, 0) * 6 - noise(x * 0.3 + 9, 0) * 1.4;
+    for (let y = 0; y < bottom; y++) {
+      const from = Math.hypot(x - sun[0], y - sun[1]), glow = Math.exp(-from / 22) * 0.46 + Math.exp(-from / 9) * 0.42;
+      let c = ramp(T.sky, Math.min(0.96, 0.02 + Math.max(0, y / level) ** 2.2 * 0.42 + glow));
+      if (from < 3.6) c = mix(c, T.sky[5], clamp(3.6 - from));
+      if (y > far) c = mix(hill, ramp(T.sky, 0.45), 0.25 + clamp((far + 3 - y) / 6) * 0.4);
+      if (y > near) c = mix(soil, T.sunk, 0.25);
+      if (y >= level) c = mix(ramp(T.planet, 0.36), T.sunk, clamp(0.12 + (y - level) * 0.14 + (noise(x * 0.5, y) - 0.5) * 0.16));
+      if (y >= bottom - 2) c = mix(c, T.bg, (y - bottom + 3) * 0.45);
+      g.px(x, y, c);
+    }
+  }
+  return level;
+};
+const dome = (g, cx, ground, radius, tone, lit, T) => {
+  const metal = metalOf(T);
+  for (let y = 0; y <= radius; y++) for (let x = -radius; x <= radius; x++) {
+    const from = Math.hypot(x, y * 1.12);
+    if (from > radius + 0.2) continue;
+    const shell = from > radius - 1.1, light = clamp(0.55 - (x + y) / (2.6 * radius)), rib = Math.abs(x) === Math.round(radius / 2.4) || y === Math.round(radius / 2);
+    const inner = lit ? mix(mix(tone, T.sunk, 0.35), mix(tone, 0xffffff, 0.45), light * light) : mix(T.sunk, tone, 0.16 + light * 0.12);
+    g.px(cx + x, ground - 1 - y, shell ? mix(metal, 0xffffff, lit ? light * 0.5 : 0) : rib ? mix(inner, metal, 0.45) : inner, shell && !lit ? 0.7 : 1);
+  }
+  for (let x = -radius - 1; x <= radius + 1; x++) g.px(cx + x, ground, mix(metal, T.sunk, 0.35));
+};
+const flag = (g, cx, ground, colour, T) => {
+  const top = ground - DOME - 1, tall = clamp(top + 1, 3, 9);
+  for (let y = 0; y < tall; y++) g.px(cx, top - y, metalOf(T));
+  for (let x = 0; x < 6; x++) for (let y = 0; y < 3; y++) g.px(cx + 1 + x, top - tall + 1 + y, colour);
+};
+const tank = (g, x, ground, left, tone, T) => {
+  const metal = metalOf(T), tall = clamp(ground - 2, 4, 14), top = ground - tall, level = ground - Math.round((tall - 2) * left) - 1;
+  for (let py = top; py < ground; py++) for (let col = 0; col < TANK; col++) {
+    const side = col === 0 || col === TANK - 1;
+    if (side && py === top) continue;
+    g.px(x + col, py, side || py === top || py === ground - 1 ? mix(metal, 0xffffff, col < 2 ? 0.25 : 0)
+      : py >= level ? (col === 1 ? mix(tone, 0xffffff, 0.35) : col < 4 ? mix(tone, 0xffffff, 0.05) : mix(tone, T.sunk, 0.22)) : mix(T.sunk, metal, 0.22));
+  }
+};
+
+// ---------- One made-up afternoon, the same in every theme: the story of the earlier gallery ----------
+
+const AGENTS = {
+  claude: { icon: '✻', name: 'Claude', program: 'Claude Code' }, codex: { icon: '⬡', name: 'Codex', program: 'Codex' }, rose: { icon: '❀', name: 'Gentle Shell', program: 'Gentle Shell' },
+  agy: { icon: '✦', name: 'Antigravity', program: 'Antigravity CLI' }, opencode: { icon: 'ϟ', name: 'OpenCode', program: 'OpenCode' }, deepseek: { icon: '◈', name: 'DeepSeek', program: 'DeepSeek' },
+};
+/** What each agent is telling: a mission's stage, that it works, that it needs a look, that it is done, or nothing. */
+const ROSTER = [
+  { project: 'Aether', agents: [
+    { ag: 'claude', name: 'lanzamiento directo', age: '12m', stage: [3, 5], selected: true, turn: 0.13, kids: [['revisor', 'trabajando', 'work'], ['explorador', 'en reposo', 'rest']] },
+    { ag: 'codex', name: 'contraste del tema claro', age: '9m', done: 'Listo para unir', unread: true, turn: 0.36 },
+    { ag: 'rose', name: 'atajos de teclado', age: '2m', alert: 'te pregunta', turn: 0.61 },
+  ] },
+  { project: 'Sitio web', agents: [
+    { ag: 'opencode', name: 'textos de la portada', age: '4m', stage: [1, 5], more: 2, turn: 0.86 },
+    { ag: 'agy', name: 'fotos del catálogo', age: '20m', error: 'con error', turn: 0.48 },
+    { ag: 'deepseek', name: 'limpiar estilos', age: '3h', turn: 0.7 },
+  ] },
+];
+const EVERYONE = ROSTER.flatMap((p) => p.agents);
+const QUOTAS = [
+  { ag: 'claude', plan: 'Max', windows: [['5h', 64, '15:10'], ['Sem', 82, '30/12']] },
+  { ag: 'codex', plan: 'Plus', windows: [['Sem', 23, '01/01']] },
+  { ag: 'agy', plan: 'Pro', windows: [['5h', 100, '18:55'], ['Sem', 7, '31/12']] },
+  { ag: 'opencode', plan: 'Go', windows: [['Mes', 66, '08/01']] },
+  { ag: 'deepseek', money: '$4,20' },
+];
+const PLATES = [
+  { ag: 'claude', name: 'lanzamiento directo', stage: 3, says: 'trabajando, 2 subagentes, 3 archivos', age: 'hace 12 min', with: 'Claude Code, opus-5.6, alto', doing: ['Edita launch_selection.rs', '  12 s'] },
+  { ag: 'codex', name: 'contraste del tema claro', stage: 5, says: 'terminó, 2 commits, 2 archivos', age: 'hace 9 min', with: 'Codex, gpt-5.5, medio', doing: ['Ejecutó git diff --check', ' · hace 40 s'] },
+];
+
+// ---------- Rows of a conversation: each one a list of spans, [text, ink, ground, bold] ----------
+
+const S = (text, fg, bg, bold) => [text, fg, bg, bold];
+const len = (text) => [...text].length;
+const cells = (spans) => spans.reduce((n, [text]) => n + len(text), 0);
+const air = (n) => S(' '.repeat(Math.max(0, n)));
+const cut = (text, room) => (len(text) <= room ? text : room > 1 ? [...text].slice(0, room - 1).join('') + '…' : '');
+
+/** «**bold**» and «`code`» in rows of `room` cells, broken between words. */
+const wrap = (text, room, T, ink = T.text, ground) => {
+  const chars = [], rows = [];
+  let bold = false, code = false, from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!code && text.startsWith('**', i)) { bold = !bold; i++; } else if (text[i] === '`') code = !code; else chars.push([text[i], code ? 2 : bold ? 1 : 0]);
+  }
+  while (from < chars.length) {
+    let to = Math.min(chars.length, from + room);
+    if (to < chars.length) { let j = to; while (j > from && chars[j][0] !== ' ') j--; if (j > from) to = j; }
+    const row = [];
+    for (const [c, kind] of chars.slice(from, to)) {
+      if (row.length && row.at(-1).kind === kind) row.at(-1)[0] += c;
+      else row.push(Object.assign(kind === 2 ? S(c, T.accent2, T.plate) : kind === 1 ? S(c, T.gold, ground, true) : S(c, ink, ground), { kind }));
+    }
+    rows.push(row);
+    for (from = to; from < chars.length && chars[from][0] === ' ';) from++;
+  }
+  return rows.length ? rows : [[]];
+};
+const LEAD = 3; // a margin and the indent of the answer
+const said = (text, inner, T) => {
+  const bullet = text.startsWith('- '), body = bullet ? text.slice(2) : text;
+  return wrap(body, inner - 2 - (bullet ? 2 : 0), T).map((row, i) => [air(LEAD), ...(bullet ? [i ? air(2) : S('• ', T.accent)] : []), ...row]);
+};
+const bubble = (text, at, inner, T) => {
+  const rows = wrap(text, Math.floor(inner * 0.8) - 4, T, T.text, T.user), w = Math.max(...rows.map(cells)) + 4, lead = 1 + inner - w, edge = (c) => [air(lead), S(c.repeat(w), T.user)];
+  return [edge('▄'), ...rows.map((row, i) => [...(i ? [air(lead)] : [air(lead - 7), S(at, T.mute), air(2)]), S('  ', T.text, T.user), ...row, S(' '.repeat(w - 2 - cells(row)), T.text, T.user)]), edge('▀')];
+};
+const signature = (model, T) => [air(1), S('✦ Aether', T.accent, undefined, true), S(`  ${model}`, T.mute)];
+const steps = (words, T) => [air(1), S('▸ ', T.mute), ...words.flatMap((w, i) => [...(i ? [S(' · ', T.faint)] : []), S(w, T.mute)])];
+
+/** Two missions side by side (`MissionCard::plate`, `beside`). */
+const plate = (m, w, T) => {
+  const on = T.plate, room = w - 6, ready = m.stage === 5, tone = T.ink(m.ag);
+  const row = (head, left, right) => [S('  ', T.text, on), head, ...left, S(' '.repeat(Math.max(0, w - 6 - cells(left) - cells(right))), T.text, on), ...right, S('  ', T.text, on)];
+  const state = [ready ? S('lista', T.ok, on) : S(`${m.stage} de 5`, T.soft, on)], none = S('  ', T.text, on);
+  const gone = ready ? w - 4 : Math.round(((w - 4) * m.stage) / 5), fill = ready ? T.okFill : T.fill(m.ag);
+  return [
+    row(S(`${AGENTS[m.ag].icon} `, tone, on), [S(cut(m.name, room - 8), T.text, on, true)], state),
+    row(none, [S(cut(m.says, room - len(m.age) - 2), T.mute, on)], [S(m.age, T.mute, on)]),
+    row(none, [S(cut(m.with, room), T.mute, on)], []),
+    row(none, [S(cut(m.doing[0], room - len(m.doing[1])), ready ? T.soft : T.text, on), S(m.doing[1], T.mute, on)], []),
+    [none, S('━'.repeat(gone), fill, on), S('━'.repeat(w - 4 - gone), T.line, on), none],
+  ];
+};
+const plates = (list, inner, T) => {
+  const row = Math.min(list.length, Math.max(1, Math.floor((inner - 2 + 2) / 42))), w = Math.min(90, Math.floor(inner / row) - 2);
+  const all = list.map((m) => plate(m, w, T));
+  const rows = row === 1 ? all.flatMap((p, i) => [...(i ? [[]] : []), ...p.map((r) => [air(LEAD), ...r])]) : all[0].map((_, y) => [air(LEAD), ...all.flatMap((p, i) => [...(i ? [air(2)] : []), ...p[y]])]);
+  rows[0].start = true;
+  return rows;
+};
+
+const table = (head, body, inks, T) => {
+  const widths = head.map((h, n) => Math.max(len(h), ...body.map((r) => len(r[n]))));
+  const line = (row, ink, bg, joint, bold) => row.flatMap((c, n) => [...(n ? [S(joint, T.faint, bg)] : []), S(c.padEnd(widths[n], joint === '─┼─' ? '─' : ' '), Array.isArray(ink) ? ink[n] : ink, bg, bold)]);
+  return [line(head, T.accent, T.pill, ' │ ', true), line(widths.map(() => ''), T.faint, undefined, '─┼─'), ...body.map((r, i) => line(r, inks[i], undefined, ' │ '))].map((r) => [air(LEAD), ...r]);
+};
+const WORDS = /\b(pub|fn|let|match|if|else|return|const|impl|for|in|true|false)\b/;
+const codeInks = (line, T) => {
+  const out = []; let rest = line;
+  while (rest) {
+    const m = /\/\/.*|"[^"]*"|\b\d[\d.]*\b|\b[a-z_]+\b/i.exec(rest);
+    if (!m) { out.push(S(rest, T.code, T.sunk)); break; }
+    if (m.index) out.push(S(rest.slice(0, m.index), T.code, T.sunk));
+    const w = m[0];
+    out.push(S(w, w.startsWith('//') ? T.mute : w[0] === '"' ? T.ok : /^\d/.test(w) ? T.amber : WORDS.test(w) ? T.accent : T.code, T.sunk));
+    rest = rest.slice(m.index + w.length);
+  }
+  return out;
+};
+const code = (language, lines, room, T) => {
+  const bar = S('▎', mix(T.bg, T.accent, 0.5), T.sunk), on = (n) => S(' '.repeat(Math.max(0, n)), T.text, T.sunk), count = `${lines.length} líneas`;
+  const top = [[S(language, mix(T.sunk, T.accent, T.next ? 1 : 0.85), T.sunk, true), on(room - len(language) - len(count) - 10), S(count, T.mute, T.sunk), on(2), S(' Copiar ', T.soft, T.pill)], ...lines.map((l) => { const spans = codeInks(l, T); return [...spans, on(room - cells(spans))]; })]
+    .map((r) => [air(LEAD), bar, on(1), ...r, on(1)]);
+  top[0].start = true;
+  return top;
+};
+
+/** A confirmation (`confirm_lines`): amber for an ordinary question, ruby under a hazard rule for a dangerous one. */
+const card = (title, body, answers, inner, T, danger) => { // `body`: rows of spans
+  const accent = danger ? T.ruby : T.amber, edge = danger ? T.ruby : T.warnFill, band = T.card(accent), on = T.plate, room = inner - 3;
+  const barred = (spans, bg) => [air(1), S('▌ ', edge, bg), ...spans, S(' '.repeat(Math.max(0, inner - 2 - cells(spans))), T.text, bg)];
+  const needs = 'necesita tu autorización', hues = danger ? [T.ruby, T.accent] : [T.accent, T.accent, T.accent2];
+  const keys = answers.flatMap((a, i) => [...(i ? [S('   ', T.text, band)] : []), S(` ${i + 1} `, danger && !i ? T.accent : hues[i], T.tint(danger && !i ? T.accent : hues[i]), true), S(` ${a}`, T.text, band)]);
+  return [
+    ...(danger ? [[air(1), S('▞'.repeat(inner), mix(T.bg, accent, 0.7), band)]] : []),
+    barred([S(`◆ ${title}`, accent, band, true), S(' '.repeat(Math.max(1, room - len(title) - 2 - len(needs))), T.text, band), S(needs, accent, band, true)], band),
+    barred([], on), ...body.map((r) => barred(r, on)), barred([], on),
+    barred(keys, band),
+  ];
+};
+const failure = (first, rest, inner, T) => {
+  const bg = T.card(T.ruby, 0.07), row = (spans) => [air(1), S('▌ ', T.ruby, bg), ...spans, S(' '.repeat(Math.max(0, inner - 2 - cells(spans))), T.text, bg)];
+  return [row([S(`✕ ${first}`, T.ruby, bg, true)]), row([S(`  ${rest}`, T.text, bg)]), row([S('  ', T.text, bg), S('/retry', T.accent, bg), S(' lo envía otra vez', T.soft, bg)])];
+};
+const waiting = (T) => [air(1), S('◆ Esperando tu respuesta', T.amber), S('  ·  caduca en 118 s', T.amber), S('  ' + '━'.repeat(8), T.warnFill), S('╌╌', T.faint)];
+
+/** The conversation, from the newest row up; `tall` adds what was said before. */
+const talk = (inner, T) => {
+  const block = (...rows) => { rows[0].start = true; return [...rows, []]; };
+  return [
+    ...block(...bubble('por qué tarda tanto en abrir el chat?', '11:15', inner, T)),
+    ...block(signature('opus-5.6', T), steps(['6 pasos', 'código y sesiones', '12,4 s'], T),
+      ...said('**Lee la conversación entera antes de dibujar la primera línea.** Con las de esta semana son unos 900 ms; dibujar tarda menos de 20.', inner, T),
+      ...said('- Puede mostrar primero los últimos mensajes y leer el resto después.', inner, T),
+      ...said('- `history.rs` no cambia de formato, así que no hay nada que migrar.', inner, T), [],
+      ...code('rust', ['// Los últimos mensajes primero; el resto llega detrás.', 'let recent = history.tail(40)?;', 'panel.show(recent, "al abrir");'], Math.min(inner - 6, 72), T)),
+    ...block(...bubble('arréglalo, y que otro revise los colores del tema claro', '11:48', inner, T)),
+    ...block(signature('opus-5.6', T), steps(['2 pasos', 'agentes y git', '6,1 s'], T),
+      ...said('**Hay dos agentes en eso.** Cada uno trabaja en su propia rama; te aviso cuando terminen.', inner, T), [], ...plates(PLATES, inner, T)),
+    ...block(...bubble('cuando terminen, une las ramas y dime qué cambió', '12:01', inner, T)),
+    ...block(signature('opus-5.6', T),
+      ...said('El contraste del tema claro **está listo**: los textos secundarios se leen mejor y no cambia nada en los oscuros.', inner, T), [],
+      ...card('Integrar ramas', wrap('Uno la rama **contraste del tema claro** a `develop`. Son 2 archivos, +31 −12, y no toca nada más.', inner - 3, T, T.text, T.plate), ['Sí', 'No', 'Otra respuesta'], inner, T)),
+    waiting(T),
+  ];
+};
+/** The last of `rows` that fit between two rows of the screen. */
+const paint = (g, x, y0, y1, rows) => {
+  let from = Math.max(0, rows.length - (y1 - y0 + 1));
+  while (from > 0 && from < rows.length && !rows[from].start) from++;
+  rows.slice(from).forEach((r, i) => g.spans(x, y1 - (rows.length - from) + 1 + i, r));
+};
+
+// ---------- What the three designs share ----------
+
+const composer = (g, x, y, w, T, boxed) => { // x, y, w: the box
+  if (boxed) g.box(x, y, w, 3, T.faint);
+  g.put(g.put(x + 2, y + 1, '❯ ', T.accent, undefined, true), y + 1, 'Pregúntale a Aether…', T.mute);
+  g.put(x + 2, y + 2, ' + Adjuntar  Ejecución  Contexto ', T.mute);
+  g.right(x + w - 2, y + 2, ' ↵ ', T.mute);
+  g.right(x + w - 5, y + 2, 'alto ', T.accent, undefined, true);
+  g.right(x + w - 10, y + 2, ' opus-5.6 ', T.soft);
+};
+const KEYS = [['i', 'escribir'], ['Enter', 'terminal'], ['o', 'detalle'], ['n', 'nueva'], ['d', 'quitar'], ['f', 'filtrar'], ['?', 'ayuda'], ['q', 'salir']];
+const hints = (g, x, y, room, T) => { for (const [cap, word] of KEYS) { if (len(cap) + len(word) + 3 > room) break; const at = g.put(x, y, ` ${cap} `, T.accent, T.pill, true); x = g.put(at, y, ` ${word}`, T.mute) + 2; room -= len(cap) + len(word) + 5; } };
+const sayOf = (a, T) => (a.error ? [a.error, T.err] : a.alert ? [a.alert, T.warn] : a.done ? [a.done, T.ok] : a.stage ? [`${a.stage[0]} de ${a.stage[1]}`, T.accent] : ['en reposo', T.mute]);
+const rests = (a) => !a.stage && !a.done && !a.alert && !a.error;
+const least = (q) => q.windows?.reduce((a, b) => (b[1] < a[1] ? b : a));
+const quotaInk = (left, T, calm) => (left < 10 ? T.err : left < 25 ? T.warn : calm);
+
+// ---------- Órbita (`designs/orbit.rs`, `roster.rs`, `quota.rs`) ----------
+
+const roster = (g, x, y, w, T) => {
+  for (const { project, agents } of ROSTER) {
+    g.put(x, y++, project, T.mute);
+    for (const a of agents) {
+      const marks = [...(a.unread ? [air(1), S('•', T.accent, undefined, true)] : []), ...(a.more ? [air(1), S(`+${a.more}`, T.mute)] : [])], tone = T.fill(a.ag), quiet = a.selected ? T.soft : T.mute;
+      MINI[a.ag].forEach((row, n) => { if (a.selected) g.put(x - 1, y + n, '▎', T.accent); g.put(x, y + n, row, T.ink(a.ag)); });
+      g.spans(g.put(x + 6, y, cut(a.name, w - 7 - cells(marks)), a.selected ? T.accent : T.text, undefined, true), y, marks);
+      if (a.stage) {
+        g.bar(x + 6, y + 1, 12, a.stage[0] / a.stage[1], tone, T.line);
+        g.put(x + 19, y + 1, ` ${a.stage[0]}/${a.stage[1]} `, T.soft, T.tint(T.accent), true);
+      } else { const [word, ink] = sayOf(a, { ...T, err: T.ruby, warn: T.amber }); g.put(x + 6, y + 1, word, rests(a) ? quiet : ink, undefined, !!(a.alert || a.error)); }
+      g.right(x + w - 1, y + 1, a.age, quiet);
+      y += 2;
+      (a.kids ?? []).forEach(([role, word, state], i) => {
+        g.put(x + 2, y, i === a.kids.length - 1 ? '└ ' : '├ ', T.mute);
+        g.put(x + 4, y, cut(`${role} · ${word}`, w - 8), state === 'work' ? T.soft : T.mute);
+        g.set(x + w - 2, y++, '•', state === 'work' ? T.accent : T.mute);
+      });
+      y++;
+    }
+  }
+  return y;
+};
+const peek = (g, x, y, w, room, a, T) => {
+  for (let i = 0; i < w; i++) g.set(x + i, y, '─', i < 6 ? T.fill(a.ag) : mix(T.calm, T.bg, 0.55 + 0.4 * ((i - 6) / (w - 7))));
+  if (room < 8) return;
+  mascot(g, x, (y + 2) * 2, a.ag, T);
+  g.put(x + 13, y + 3, `${AGENTS[a.ag].icon} ${a.ag}`, T.ink(a.ag), undefined, true);
+  g.put(x + 13, y + 4, '12 min', T.mute);
+  g.put(x, y + 7, 'trabajando', T.ok);
+  g.spans(x, y + 8, [S('Aether', T.soft), S(' · ', T.faint), S('opus-5.6', T.mute)]);
+  if (room < 14) return;
+  wrap('«La elección ya se guarda; falta quitar el segundo sí del chat.»', w, T, T.mute).slice(0, 3).forEach((r, i) => g.spans(x, y + 10 + i, r));
+  if (room >= 15) g.spans(x, y + 14, [S('Enter', T.accent, undefined, true), S(' terminal ', T.mute), S('o', T.accent, undefined, true), S(' detalle', T.mute)]);
+};
+const quotas = (g, x, y, w, end, T) => {
+  for (const q of QUOTAS) {
+    if (y + (q.windows?.length ?? 0) > end) return;
+    const at = g.put(x, y, `${AGENTS[q.ag].icon} ${AGENTS[q.ag].name}`, T.ink(q.ag), undefined, true);
+    if (q.plan) g.put(at + 1, y, ` ${q.plan} `, T.soft, T.pill);
+    if (q.money) g.right(x + w, y, q.money, T.soft);
+    y++;
+    for (const [label, left, reset] of q.windows ?? []) {
+      const bar = w - 17, ink = quotaInk(left, { ...T, err: T.errFill, warn: T.warnFill }, T.calm);
+      g.put(x, y, label, T.mute);
+      const n = Math.min(bar, Math.max(1, Math.round((left * bar) / 100)));
+      for (let i = 0; i < bar; i++) g.set(x + 4 + i, y, i < n ? '━' : '─', i < n ? ink : T.faint);
+      g.right(x + 4 + bar + 5, y, `${left}%`, left < 25 ? (left < 10 ? T.ruby : T.amber) : T.soft, undefined, left < 25);
+      g.put(x + 4 + bar + 6, y, `↻ ${reset}`, T.mute);
+      y++;
+    }
+    y++;
+  }
+};
+const orbita = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), content = W - 7, left = Math.max(32, Math.floor(content * 0.14)), right = Math.max(28, Math.floor(content * 0.2) - left);
+  const chatX = left + 4, chatW = W - left - 4 - right - 3, box = { x: chatX, y: H - 5, w: chatW }, colX = W - 1 - right, seams = [chatX - 2, colX - 2];
+  // The seams come first: a scene over them wins.
+  const big = right >= 40 && H >= 50, r = big ? 20 : 13, body = big ? 9.7 : 6.2, o = orbit(right, r);
+  if (T.halo) halo(g, colX + o.cx, 2 + o.cy, body, big ? 22 : 14.6, T, colX - 1, W);
+  seams.forEach((x, n) => { for (let y = 1; y < H - 1; y++) g.set(x, y, '│', mix(T.bg, n ? T.line : T.accent, Math.min(1, Math.sin((y / (H - 1)) * Math.PI) * 1.6))); });
+  logo(g, 1, 3, (i) => ramp(T.logo, i / 26));
+  const y = roster(g, 1, 7, left, T);
+  if (H - y > 9) peek(g, 1, y, left, H - y - 1, EVERYONE.find((a) => a.selected), T);
+  paint(g, chatX, 1, box.y - 2, talk(chatW - 2, T));
+  composer(g, box.x, box.y, box.w, T, true);
+  hints(g, box.x + 2, H - 2, box.w - 4, T);
+  planet(g, colX + o.cx, 2 + o.cy, body, T);
+  for (const a of EVERYONE.filter((a) => !rests(a))) {
+    const [mx, my] = o.cell(a.turn);
+    g.set(colX + mx, 1 + my, a.error ? '×' : a.alert ? '◆' : a.selected ? '◉' : '●', a.error ? T.err : a.alert ? T.warn : a.done ? T.okFill : T.fill(a.ag), undefined, true);
+  }
+  const below = 1 + r + 2, mid = (text) => colX + Math.floor((right - len(text)) / 2);
+  g.put(mid('Nikolsita ♥'), below, 'Nikolsita ♥', T.accent2, undefined, true);
+  const caption = 'Aether · lanzamiento';
+  g.spans(mid(caption), below + 1, [S('Aether', T.text, undefined, true), S(' · lanzamiento', T.mute)]);
+  quotas(g, colX + 2, below + 3, right - 4, H - 2, T);
+  return g.legible(T);
+};
+
+// ---------- Horizonte (`designs/horizon.rs`) ----------
+
+const restWords = (T) => S('1 en reposo', T.soft);
+const horizonte = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), margin = Math.max(5, Math.round(W * 0.035)), band = H >= 46 ? 7 : 5, prompt = H - 4, limb = horizon(g, T, { from: (prompt - band - 10) * 2, peak: (prompt - ((band + 1) >> 1)) * 2, sun: 0.74, power: 0.92 });
+  let x = margin;
+  x = g.put(x, 1, 'aether', T.accent, undefined, true) + 4;
+  for (const a of EVERYONE.filter((a) => !rests(a)).slice(0, W > 170 ? 5 : 3)) {
+    const [word, ink] = sayOf(a, T), name = cut(a.name, W >= 190 ? 28 : 14);
+    if (x + len(name) + len(word) + 3 > W * 0.62) break;
+    g.set(x, 1, AGENTS[a.ag].icon, T.ink(a.ag));
+    x = g.put(g.put(x + 2, 1, name, T.text, undefined, a.selected) + 1, 1, word, ink) + 3;
+  }
+  g.spans(x, 1, [restWords(T)]);
+  let end = W - margin;
+  for (const q of [...QUOTAS].reverse()) {
+    const l = least(q), value = l ? `${l[1]}%` : q.money, bar = l && W >= 190 ? 9 : 0;
+    let at = g.right(end, 1, value, l ? quotaInk(l[1], T, T.soft) : T.soft, undefined, !!l && l[1] < 25) - 1;
+    if (bar) { at -= 8; g.bar(at, 1, 8, l[1] / 100, quotaInk(l[1], { ...T, err: T.errFill, warn: T.warnFill }, T.next ? T.calm : T.soft), T.line); at--; }
+    g.set(at - 1, 1, AGENTS[q.ag].icon, T.ink(q.ag));
+    end = at - 4;
+  }
+  paint(g, margin - 3, 4, Math.min(prompt - band, H - 6) - 1, talk(W - 2 * margin + 2, T));
+  EVERYONE.filter((a) => a.stage).forEach((a, n) => { const at = W * (0.16 + n * 0.13); g.set(Math.floor(at), Math.floor(limb(at) / 2) - 2, a.selected ? '◉' : '●', T.fill(a.ag), undefined, true); });
+  composer(g, margin - 4, H - 5, W - 2 * margin + 6, T, false);
+  return g.legible(T);
+};
+
+// ---------- Colonia (`designs/colony.rs`) ----------
+
+const colonia = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), rows = H >= 46 ? 16 : H >= 38 ? 13 : 10, ground = backdrop(g, T, rows), wide = W > 190, first = wide ? 40 : 29, step = wide ? 38 : 28, gap = wide ? 15 : 12;
+  const name = T.next ? null : mix(T.text, T.accent, 0.2);
+  logo(g, 3, clamp(ground - 16, 0, 5), (i) => name ?? ramp(T.logo, i / 26));
+  const busy = EVERYONE.filter((a) => !rests(a)), room = Math.max(1, Math.floor((W - 2 * gap - 1 - 21 - first) / step) + 1), shown = busy.slice(0, room);
+  shown.forEach((a, n) => {
+    const cx = first + n * step, left = cx - DOME - 1, [word, ink] = sayOf(a, T);
+    dome(g, cx, ground, DOME, T.fill(a.ag), !a.done, T);
+    mascot(g, cx + DOME, ground - 7, a.ag, T, !!a.done);
+    if (a.done) flag(g, cx, ground, T.okFill, T);
+    g.put(left, rows, cut(a.name, step - 2), a.selected ? T.accent : T.text, undefined, true);
+    let x = left;
+    if (a.stage) { g.bar(x, rows + 1, 12, a.stage[0] / a.stage[1], T.fill(a.ag), T.line); x += 14; }
+    g.put(x, rows + 1, word, ink);
+  });
+  EVERYONE.filter(rests).forEach((a, n) => dome(g, 5 + n * 6, ground, HUT, T.fill(a.ag), false, T));
+  g.put(3, rows, `${busy.length > shown.length ? `${busy.length - shown.length} más · ` : ''}1 en reposo`, T.soft);
+  let x = W - 1 - QUOTAS.length * gap;
+  const after = first + (shown.length - 1) * step + DOME + 13, fits = QUOTAS.filter((_, i) => x + i * gap >= after);
+  x = W - 1 - fits.length * gap;
+  for (const q of fits) {
+    const l = least(q);
+    if (l) {
+      const tone = quotaInk(l[1], { ...T, err: T.errFill, warn: T.warnFill }, T.accentFill);
+      tank(g, x, ground, l[1] / 100, tone, T);
+      g.put(g.put(x, rows, `${l[1]}%`, quotaInk(l[1], T, T.text), undefined, true) + 1, rows, l[0], T.mute);
+    } else { g.set(x + 3, (ground >> 1) - 1, AGENTS[q.ag].icon, T.ink(q.ag), undefined, true); g.put(x, rows, q.money, T.text, undefined, true); }
+    g.put(x, rows + 1, AGENTS[q.ag].name, T.mute, undefined, false, gap - 1);
+    x += gap;
+  }
+  paint(g, 2, rows + 3, H - 5, talk(W - 6, T));
+  g.fill(0, H - 3, W, 3, T.sunk);
+  composer(g, 2, H - 3, W - 4, T, false);
+  hints(g, 4, H - 3, W - 8, T);
+  return g.legible(T);
+};
+
+// ---------- What those screens have no room for: a launch, a danger, an error, a table and the six mascots ----------
+
+const launch = (inner, T) => {
+  const on = T.plate, fact = (name, value, mark) => [S(name.padEnd(9), T.mute, on), S(value, T.text, on, true), ...(mark ? [S('  ', T.text, on), S(mark, T.ok, on)] : [])];
+  return card('Lanzar un agente', [
+    [S('✻ Claude Code', T.ink('claude'), on, true)],
+    fact('Para qué', cut('Quitar el parpadeo del planeta al cambiar el tamaño', inner - 14)), fact('Modelo', 'opus-5.6', '✓ recomendado'), fact('Esfuerzo', 'alto', '✓ recomendado'), fact('Rama', 'aether/parpadeo-del-planeta'), [],
+    [S(cut('▸ Lo que recibirá el agente · tarea y 2 documentos · 84 líneas · Alt+U', inner - 4), T.accent, on, true)],
+  ], ['Confirmar', 'Cancelar', 'Modificar'], inner, T);
+};
+const danger = (inner, T) => card('Borrar la rama vieja', [
+  ...wrap('Borro la rama `prueba-colores`, con 3 commits que no están en `develop`.', inner - 3, T, T.text, T.plate),
+  [S('peligro: esos commits no se pueden recuperar', T.ruby, T.plate, true)],
+], ['Autorizar', 'No'], inner, T, true);
+const PIECES = 22;
+const pieces = (W, T) => {
+  const g = new Grid(W, PIECES, T.bg), w = Math.floor((W - 7) / 2), x = w + 4, put = (at, y, rows) => rows.forEach((r, i) => g.spans(at, y + i, r));
+  const tell = [['trabajando', T.ok], ['listo', T.ok], ['te pregunta', T.amber], ['en reposo', T.mute]];
+  put(1, 1, launch(w, T));
+  put(1, 14, table(['Agente', 'Estado', 'Rama', 'Le queda'], [['✻ Claude', 'trabajando', 'lanzamiento', '64%'], ['⬡ Codex', 'listo', 'contraste', '23%'], ['❀ Gentle Shell', 'te pregunta', 'atajos', '64%'], ['✦ Antigravity', 'en reposo', 'fotos', '7%']],
+    ['claude', 'codex', 'rose', 'agy'].map((a, i) => [T.ink(a), tell[i][1], T.text, [T.text, T.amber, T.text, T.ruby][i]]), T));
+  put(x, 1, danger(w, T));
+  put(x, 10, failure('No pude conectar con Codex', 'Tu mensaje sigue aquí; no se perdió nada.', w, T));
+  Object.keys(AGENT).forEach((a, n) => {
+    const at = x + 2 + n * Math.min(16, Math.floor(w / 6));
+    mascot(g, at, 30, a, T);
+    g.put(at + Math.floor((12 - len(AGENTS[a].name)) / 2), 20, AGENTS[a].name, T.ink(a), undefined, true);
+  });
+  return g.legible(T);
+};
+
+// ---------- The page ----------
+
+const SCREENS = { orbita, horizonte, colonia };
+const THEMES = [
+  { id: 'selene', name: 'Selene', idea: 'Luna plateada en un cielo azul. Tus mensajes van en lila.',
+    said: 'Hoy el fondo es casi gris y la luna se pierde en él. En la propuesta la luna es blanca, su cielo es azul y los títulos son de un azul vivo.' },
+  { id: 'alba', name: 'Alba', idea: 'Sol dorado al amanecer. Tus mensajes van en melocotón.',
+    said: 'Hoy el rosa está apagado y las franjas salen marrones. En la propuesta amanece: sol dorado, cielo rosa y títulos de color frambuesa.' },
+  { id: 'nacar', name: 'Nácar', idea: 'Perla rosa sobre agua turquesa. Tus mensajes van en rosa.',
+    said: 'Hoy los títulos son de un verde casi negro y nada recuerda al nácar. En la propuesta el planeta es una perla rosa con sombra de mar, sobre agua turquesa.' },
+  { id: 'duna', name: 'Duna', idea: 'Planeta de arena al atardecer. Tus mensajes van en malva.',
+    said: 'Hoy la arena es casi gris y el planeta tiene su mismo beis. En la propuesta la arena es cálida y el planeta, terracota, flota en un cielo violeta.' },
+];
+const GROUNDS = [['Fondo', 'bg'], ['Tarjetas', 'plate'], ['Código', 'sunk'], ['Tus mensajes', 'user'], ['Preguntas', 'asks'], ['Errores', 'fails']];
+const SAMPLES = [['Texto', 'text'], ['Secundario', 'soft'], ['Discreto', 'mute'], ['Títulos', 'accent'], ['Nombres', 'accent2'], ['Negrita', 'gold'], ['Listo', 'ok'], ['Aviso', 'amber'], ['Error', 'ruby']];
+
+const $ = (sel, from = document) => from.querySelector(sel);
+const make = (tag, props = {}, ...kids) => { const el = Object.assign(document.createElement(tag), props); el.append(...kids); return el; };
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const state = { design: 'orbita', version: 'nueva', current: 'selene' };
+
+const cache = {};
+const themeOf = (id, version = state.version) => (cache[id + version] ??= dress(id, PALETTES[id][version], version === 'nueva'));
+const dressPage = (el, T) => { for (const k of ['bg', 'plate', 'line', 'mute', 'soft', 'text', 'accent']) el.style.setProperty(`--${k}`, css(T[k])); };
+
+/** A name in the letters of the program's logo, with its three colours. */
+const NAME = {
+  A: ['.##.', '#..#', '####', '#..#', '#..#'], B: ['###.', '#..#', '###.', '#..#', '###.'], C: ['.###', '#...', '#...', '#...', '.###'], D: ['###.', '#..#', '#..#', '#..#', '###.'],
+  E: ['###', '#..', '##.', '#..', '###'], L: ['#..', '#..', '#..', '#..', '###'], N: ['#..#', '##.#', '#.##', '#..#', '#..#'], R: ['###.', '#..#', '###.', '#.#.', '#..#'],
+  S: ['.###', '#...', '.##.', '...#', '###.'], U: ['#..#', '#..#', '#..#', '#..#', '.##.'],
+};
+const lettering = (name, T) => {
+  let x = 0, out = '';
+  const box = (i, j) => { out += `<rect x="${x + i}" y="${j + 3}" width="1.02" height="1.02" data-x="${x + i}"/>`; };
+  for (const c of name.toUpperCase()) {
+    const rows = NAME[c.normalize('NFD')[0]];
+    rows.forEach((row, j) => [...row].forEach((on, i) => { if (on === '#') box(i, j); }));
+    if (c.normalize('NFD').length > 1) { box(2, -3); box(1, -2); }
+    x += rows[0].length + 1;
+  }
+  const w = x - 1, over = /[^a-z]/i.test(name) ? 3 : 0;
+  out = out.replace(/data-x="(\d+)"/g, (_, i) => `fill="${css(ramp(T.logo, i / (w - 1)))}"`);
+  return `<svg viewBox="0 ${3 - over} ${w} ${5 + over}" style="--over:${over}" shape-rendering="crispEdges" aria-hidden="true">${out}</svg>`;
+};
+
+/** Each theme's planet in big pixels: the opening, and the small ones of the bar. */
+const drawSky = (canvas, T, cols, rows, radius, reach, moons) => {
+  const g = new Grid(cols, rows, T.bg), cx = cols / 2, cy = rows;
+  halo(g, cx, cy, radius, reach, T);
+  planet(g, cx, cy, radius, T);
+  if (moons) Object.keys(AGENT).forEach((a, n) => { const t = ([0.09, 0.31, 0.43, 0.57, 0.8, 0.92][n] - 0.25) * Math.PI * 2, r = reach * 0.87; g.set(Math.floor(cx + Math.cos(t) * r), Math.floor((cy + Math.sin(t) * r) / 2), '●', T.fill(a), undefined, true); });
+  g.legible(T);
+  const term = new Term(canvas); term.size(cols, rows, canvas.clientWidth || 38); term.draw(g);
+};
+
+/** What a canvas shows is swept away from left to right, as a new day comes in. */
+const sweep = (canvas) => {
+  if (still.matches || !canvas.width) return;
+  const old = make('canvas', { className: 'before', width: canvas.width, height: canvas.height });
+  old.getContext('2d').drawImage(canvas, 0, 0);
+  old.style.cssText = canvas.style.cssText;
+  canvas.after(old);
+  old.animate({ clipPath: ['inset(0 0 0 0)', 'inset(0 0 0 100%)'] }, { duration: 480, easing: 'cubic-bezier(.4, 0, .2, 1)', fill: 'forwards' });
+  setTimeout(() => old.remove(), 500);
+};
+
+/** The size of a real window: cells of 10 by 21 pixels, as many as fit. */
+const measure = () => {
+  const room = document.documentElement.clientWidth, cols = clamp(Math.ceil(room / 10), 150, 280), width = room >= 1500 ? cols * 10 : Math.max(1100, room);
+  return { width, cols, scrolls: room < 1100, rows: clamp(Math.floor((innerHeight - $('#bar').offsetHeight - 72) / ((width / cols) * 21 / 10)), 40, 64) };
+};
+const SECTIONS = THEMES.map((theme) => {
+  const el = make('section', { id: theme.id, className: 'theme' });
+  el.innerHTML = `
+    <div class="intro"><h2><span class="sr">${theme.name}</span><span class="name"></span></h2><p>${theme.said}</p></div>
+    <div class="screen"><canvas role="img"></canvas></div>
+    <h3>Tarjetas, avisos y mascotas</h3>
+    <div class="screen pieces"><canvas role="img"></canvas></div>
+    <h3>Colores y contraste</h3>
+    <p class="note"></p>
+    <div class="grounds"></div>
+    <dl class="inks"></dl>`;
+  $('#main').append(el);
+  const [main, other] = el.querySelectorAll('canvas');
+  return { theme, el, screens: [{ canvas: main, term: new Term(main) }, { canvas: other, term: new Term(other) }], shown: '' };
+});
+
+const colours = (el, T) => {
+  const ground = { ...T, asks: T.card(T.amber), fails: T.card(T.ruby) };
+  $('.grounds', el).replaceChildren(...GROUNDS.map(([word, key]) => { const box = make('div', { textContent: word }); box.style.background = css(ground[key]); if (key === 'bg') box.style.boxShadow = `inset 0 0 0 1px ${css(T.line)}`; return box; }));
+  // Where each ink is read: the least it has on any of them is what counts.
+  const base = [T.bg, T.plate, T.sunk], on = {
+    text: [...base, T.user, ground.asks, ground.fails], soft: [...base, T.pill, ground.fails], mute: [...base, T.pill], gold: [T.bg, T.plate, T.user],
+    accent: [...base, T.pill, T.tint(T.accent)], accent2: [T.bg, T.plate, T.tint(T.accent2)], amber: [...base, ground.asks], ruby: [...base, ground.fails],
+  };
+  const least = (key) => Math.min(...(on[key] ?? base).map((g) => contrast(T[key], g))), says = (v) => (Math.floor(v * 10) / 10).toFixed(1).replace('.', ',');
+  $('.inks', el).replaceChildren(...SAMPLES.map(([word, key]) => { const dt = make('dt', { textContent: word }); dt.style.color = css(T[key]); return make('div', {}, dt, make('dd', { textContent: says(least(key)) }), make('dd', { textContent: css(T[key]) })); }));
+  $('.note', el).textContent = 'Los seis fondos, y debajo cada color de letra con su contraste en el peor de los fondos donde aparece. Para leer bien hace falta 4,5 o más.';
+};
+
+/** Gives a section its size and its colours before it is painted, so a link to it lands where it should. */
+const lay = (section) => {
+  const size = measure(), T = themeOf(section.theme.id);
+  const what = [`La interfaz ${$(`[value=${state.design}] + span`).textContent}`, 'Tarjeta de lanzamiento, tabla, acción peligrosa, error y mascotas'];
+  section.screens.forEach(({ canvas }, i) => {
+    canvas.style.width = `${size.width}px`; canvas.style.height = `${((i ? PIECES : size.rows) * size.width * 21) / (size.cols * 10)}px`;
+    canvas.setAttribute('aria-label', `${what[i]} con el tema ${section.theme.name}, ${state.version === 'nueva' ? 'propuesta' : 'como es hoy'}`);
+    // On a narrow window the screen scrolls inside its box, with the keyboard too.
+    if (size.scrolls) canvas.parentNode.tabIndex = 0; else canvas.parentNode.removeAttribute('tabindex');
+  });
+  dressPage(section.el, T); colours(section.el, T);
+  $('.name', section.el).innerHTML = lettering(section.theme.name, T);
+  return size;
+};
+/** Paints a section if it is not already as it should be. */
+const show = (section, animated) => {
+  const size = measure(), id = [state.design, state.version, size.width, size.rows].join();
+  if (section.shown === id) return;
+  const T = themeOf(section.theme.id), [main, other] = section.screens, first = !section.shown;
+  if (animated && !first) { sweep(main.canvas); if (section.version !== state.version) sweep(other.canvas); }
+  lay(section);
+  for (const [{ canvas, term }, grid] of [[main, SCREENS[state.design](size.cols, size.rows, T)], [other, pieces(size.cols, T)]]) {
+    term.size(size.cols, grid.h, size.width); term.draw(grid);
+  }
+  section.el.classList.add('painted');
+  Object.assign(section, { shown: id, version: state.version });
+};
+
+// Only what is near the screen is painted; the rest waits until it comes close.
+const near = new Set();
+const watch = new IntersectionObserver((list) => { for (const { target, isIntersecting } of list) { const s = SECTIONS.find((x) => x.el === target); if (isIntersecting) { near.add(s); show(s); } else near.delete(s); } }, { rootMargin: '60% 0px' });
+
+const mark = () => {
+  const middle = innerHeight * 0.45, at = SECTIONS.findLast((s) => s.el.getBoundingClientRect().top < middle);
+  state.current = (at ?? SECTIONS[0]).theme.id;
+  dressPage($('#bar'), themeOf(state.current));
+  for (const a of $('#themes').children) { if (a.hash === `#${state.current}` && at) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); }
+};
+const change = (key, value) => {
+  if (state[key] === value) return;
+  state[key] = value;
+  for (const s of SECTIONS) if (!near.has(s)) lay(s);
+  // The one being looked at first: the answer to a click does not wait for the others.
+  const seen = SECTIONS.find((s) => s.theme.id === state.current);
+  if (near.has(seen)) show(seen, true);
+  mark();
+  setTimeout(() => near.forEach((s) => show(s)), 520);
+};
+
+for (const { id, name, idea } of THEMES) {
+  const T = themeOf(id, 'nueva'), sky = make('a', { href: `#${id}` }), link = make('a', { href: `#${id}` }), big = make('canvas'), small = make('canvas');
+  dressPage(sky, T);
+  sky.append(big);
+  sky.insertAdjacentHTML('beforeend', `<b class="sr">${name}</b>${lettering(name, T)}<span>${idea}</span>`);
+  link.append(small, name);
+  $('#skies').append(sky); $('#themes').append(link);
+  drawSky(big, T, 64, 34, 14.5, 32, true); drawSky(small, T, 20, 10, 5.2, 16);
+}
+SECTIONS.forEach((s) => { lay(s); watch.observe(s.el); });
+mark();
+$('#bar form').addEventListener('change', ({ target }) => change(target.name, target.value));
+addEventListener('scroll', mark, { passive: true });
+let later;
+addEventListener('resize', () => { clearTimeout(later); later = setTimeout(() => { SECTIONS.forEach((s) => (near.has(s) ? show(s) : lay(s))); mark(); }, 150); });
+</script>
+</html>
