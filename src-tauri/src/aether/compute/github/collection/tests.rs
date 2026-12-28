@@ -248,18 +248,19 @@ fn late_copy_columns_remain_bound_when_the_closed_original_had_no_archive_id() {
     let no_artifacts = response(&p, jobs(&p), json!({"total":0,"rows":[]}));
     let running = refresh_with(&no_artifacts, &mut db, &started, Request::Status, || 301, retained).unwrap().0;
     let closed = close_incomplete(&mut db, &running, p.challenge(), 302).unwrap();
-    let part = Report::read(&closed).unwrap().unwrap().parts[1].clone();
+    let report = Report::read(&closed).unwrap().unwrap();
+    let part = &report.parts[1];
     assert!(part.artifact.is_none());
 
     let files = response(&closed, jobs(&closed), artifacts(&closed));
     refresh_with(&files, &mut db, &closed, Request::Collect(p.challenge(), Some(Platform::LinuxX64)), || 303, retained).unwrap();
     let latest_row = persisted_copy_row(&db, &closed, Platform::LinuxX64);
-    assert!(super::super::copies::latest(&db, &closed, &part).unwrap().is_some());
+    assert!(super::super::copies::latest(&db, &closed, part).unwrap().is_some());
     db.conn.execute("UPDATE compute_actions_copies SET archive_size=archive_size+1 WHERE run_id=?1 AND platform=?2",
         rusqlite::params![closed.id(), Platform::LinuxX64.id()]).unwrap();
     let corrupt = persisted_copy_row(&db, &closed, Platform::LinuxX64);
     assert_ne!(latest_row, corrupt);
-    assert!(super::super::copies::latest(&db, &closed, &part).is_err());
+    assert!(super::super::copies::latest(&db, &closed, part).is_err());
 }
 
 #[test]

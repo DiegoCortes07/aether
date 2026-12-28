@@ -112,9 +112,19 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 /// An inter-process exclusion lock, not a persisted "busy" bit. Never truncate.
-pub(super) fn lock(path: &Path) -> Result<File, String> {
+pub(super) struct PrivateLock(File);
+
+impl Drop for PrivateLock {
+    fn drop(&mut self) {
+        // A subprocess fork may briefly retain the file description before exec.
+        // Explicitly release our lock when the operation is over, even in that window.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(path: &Path) -> Result<PrivateLock, String> {
     let file = options().write(true).create(true).truncate(false).open(path).map_err(|_| UNSAFE)?;
     if !same_file(path, &file) { return Err(UNSAFE.into()); }
     file.try_lock().map_err(|_| "otra ventana está recogiendo esta ejecución")?;
-    Ok(file)
+    Ok(PrivateLock(file))
 }

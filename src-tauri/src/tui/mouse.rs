@@ -107,7 +107,7 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         return if p.detail.contains(at) && (sheet || window) { Action::Window(Win::Wheel(dir)) } else { chat_wheel(dir) };
     }
     if let Some(preview) = view.preview {
-        if let Some(popup) = layout::preview_area(&p, preview.rows()).filter(|a| a.contains(at)) {
+        if let Some(popup) = layout::preview_area_with_width(&p, preview.rows(), preview.popup_width()).filter(|a| a.contains(at)) {
             return match (wheel, commands::suggestion_at(popup, preview, at)) {
                 (None, Some(i)) => Action::PreviewPick(i),
                 _ => Action::None,
