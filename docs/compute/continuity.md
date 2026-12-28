@@ -18,3 +18,7 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 - Una señal explícita de cuota deja la tarea en espera, sin reintento ni sustitución de modelo, sesión o cuenta. Si el nodo no respondió, se muestra «no se sabe». No repitas el lanzamiento: consulta el mismo identificador.
 - `/llevar cancelar <id> <huella>` anula la propuesta o pide la parada de esa tarea. Espera la confirmación. Sirve también para cerrar una espera por cuota. Para volver a trabajar, prepara otro resumen y confirma otra vez.
 - Que Codex haya terminado no certifica que el código sea correcto ni integra sus cambios. Los registros del agente permanecen en la cuenta remota.
+
+## Al volver
+
+Una vez que el nodo confirma el cierre correcto, `/llevar resultado <id>` solicita una oferta de los cambios. Revisa la base y el tamaño antes de autorizar `/llevar recoger <id> <huella del paquete>`. La [recogida reanudable](results.md) comprueba el paquete en una cuarentena local, sin modificar el proyecto.

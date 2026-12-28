@@ -1,0 +1,17 @@
+# Recoger el trabajo de Codex en el PC
+
+Usa el mismo proyecto y el equipo de confianza de la propuesta. Si perdiste la conexión, consulta `/llevar actualizar <id>` antes de repetir nada. Que el proceso devuelva 0 no significa que el encargo se haya cumplido.
+
+1. Revisa `/llevar ver <id>`. Solo un cierre confirmado, satisfactorio y no cancelado da acceso a la recogida. Una espera por cuota no cuenta como cierre.
+2. **Pedir la oferta.** `/llevar resultado <id>` solicita al nodo que [selle los cambios](agent-result.md) y trae solo el manifiesto. La tarjeta indica proyecto, equipo, commit de partida, commit ofrecido, número de rutas, tamaño y SHA-256. El sello remoto no es una firma de confianza ni prueba que el código sea correcto. Si no hay cambios, no hay descarga.
+3. **Autorizar la descarga.** Copia la orden `/llevar recoger <id> pack-…` que figura en esa tarjeta. No sirve la huella anterior de lanzamiento. El PC solo pide bloques del paquete autorizado. Antes de cada petición comprueba permiso por proyecto, rol, usuario, identidad, perfil y huella SSH. Si cambia el servidor se bloquea el equipo.
+4. **Revisar.** Comprueba la [cuarentena](quarantine.md), el commit de base y las rutas que coinciden con cambios locales, incluidos archivos nuevos o ignorados. No se ejecuta, extrae al proyecto ni integra el contenido. Los cambios en el checkout pueden hacer que la lista de colisiones quede obsoleta.
+
+## Si se interrumpe
+
+- Vuelve a escribir la misma orden. Una oferta guardada se vuelve a leer localmente. Si faltan datos, solo se vuelven a pedir los bloques pendientes. No se repite un lanzamiento.
+- Se admite un paquete de hasta 100 MiB, en bloques de 512 KiB. Antes de recibir se requiere espacio para tres copias y 512 MiB adicionales. Tras 15 minutos se pausa antes de solicitar otro bloque. El límite de un bloque SSH es de 35 segundos; la preparación explícita de la oferta dispone de hasta 9 minutos.
+- Se comprueban el tamaño, la posición y la huella de cada bloque, luego la huella completa y los objetos Git. Si ya está la copia, repetir la recogida vuelve a comprobarla sin SSH. Una copia alterada no se reemplaza en silencio.
+- Las partes y el paquete se conservan bajo `compute/results/<id>` en los datos privados de Aether. El repositorio aislado está en `compute/quarantine/<id>`. La recogida no borra la única copia remota, no apaga la VM ni cierra su facturación.
+
+Esta ruta necesita un nodo con `agent_result` y `agent_recv`. No se admiten paquetes de una sesión local, un agente diferente ni un encargo cancelado. El piloto de ida y vuelta en una VM Linux sigue pendiente.

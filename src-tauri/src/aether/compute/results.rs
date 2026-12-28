@@ -1,0 +1,151 @@
+//! Two explicit steps: read a sealed Codex offer, then receive exactly that
+//! pack. No checkout, merge, published ref, command from the reply or auto-retry.
+use super::{
+    continuity::{self, Query},
+    private, quarantine,
+    remote::Transport,
+    source::Checkout,
+    store::{Record, Store},
+    transfers,
+};
+use aether_run::{bundle::{Bundle, CHUNK_BYTES}, sha256};
+use serde_json::Value;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+const INVALID: &str = "el resultado no coincide con la oferta sellada; no se abrió ni se sustituyó ningún archivo";
+const NEED_OFFER: &str = "antes de recoger, revisa la oferta con /llevar resultado <id>";
+const MIB: u64 = 1024 * 1024;
+
+fn encode(b: &Bundle) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(b).map_err(|_| INVALID.into())
+}
+
+fn challenge(b: &Bundle) -> Result<String, String> {
+    // Includes the immutable run, target spec, project, parent, result and size.
+    let digest = sha256(&encode(b)?);
+    Ok(format!("pack-{}", &digest[..16]))
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    private::publish(path, |file| file.write_all(bytes).map_err(|_| private::UNSAFE.to_owned()))
+}
+
+fn offer(
+    path: &Path, r: &Record, spec_sha: &str, preview: bool,
+    fetch: impl FnOnce() -> Result<Value, String>,
+) -> Result<Bundle, String> {
+    if private::length(path)?.is_some() {
+        let bytes = private::read(path, 4096)?;
+        let b: Bundle = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        b.check(&r.plan.run, spec_sha).map_err(|_| INVALID)?;
+        if bytes != encode(&b)? { return Err(INVALID.into()); }
+        return Ok(b);
+    }
+    if !preview { return Err(NEED_OFFER.into()); }
+    let b = Bundle::parse(&fetch()?, &r.plan.run, spec_sha).map_err(|_| INVALID)?;
+    save(path, &encode(&b)?)?;
+    Ok(b)
+}
+
+fn preview(b: &Bundle, machine: &str) -> Result<String, String> {
+    let header = format!("Resultado de Codex · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
+        b.run, b.project, b.base);
+    if b.files == 0 {
+        return Ok(format!("{header}\nEl equipo informa: sin cambios. Esto no demuestra que se cumpliera el encargo."));
+    }
+    Ok(format!("{header}\nCommit ofrecido: {}\n{} rutas · {} bytes · SHA-256: {}\
+        \nSolo se descargará este paquete a una cuarentena local. Aún no se comprobó su contenido.\
+        \n/llevar recoger {} {}", b.commit, b.files, b.bytes, b.sha256, b.run, challenge(b)?))
+}
+
+pub(super) fn command(
+    db: &Store, repo: &Checkout<'_>, r: &Record, key: Option<&str>,
+    now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<String, String> {
+    db.writable()?;
+    let target = continuity::result_target(r)?;
+    quarantine::ensure_project(db, repo, &r.plan.run.project, &r.plan.run.source_sha)?;
+    let mut dir = db.dir.clone();
+    for component in ["results", r.id()] {
+        dir.push(component);
+        super::store::private_dir(&dir)?;
+        if !private::safe_dir(&dir) { return Err(private::UNSAFE.into()); }
+    }
+    let _lock = private::lock(&dir.join(".receive.lock"))?;
+    let b = offer(&dir.join("offer.json"), r, &target.wire_sha, key.is_none(), ||
+        continuity::query(db, r, Query::Offer, now, request))?;
+    let Some(key) = key else { return preview(&b, &target.machine); };
+    if b.files == 0 || key != challenge(&b)? { return Err(NEED_OFFER.into()); }
+
+    let started = Instant::now();
+    let free = aether_worktrees::resources::sample(&dir).disk_free_mb;
+    let pack = receive(&dir, &b, free, |offset| {
+        if started.elapsed() > Duration::from_secs(15 * 60) {
+            return Err("recogida pausada; repite la misma orden para retomar los bloques que faltan".into());
+        }
+        continuity::query(db, r, Query::Chunk { digest: &b.sha256, offset }, now, request)
+    })?;
+    let report = quarantine::inspect(db, repo, &b, &pack)?;
+    Ok(format!("{report}\nCommit en cuarentena: {}\nSHA-256 del paquete: {}", b.commit, b.sha256))
+}
+
+fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, String> {
+    let next = offset + size as u64;
+    if !v.as_object().is_some_and(|o| o.len() == 10)
+        || v["run"] != b.run || v["attempt"] != b.attempt || v["epoch"] != b.epoch
+        || v["spec_sha"] != b.spec_sha || v["sha256"] != b.sha256
+        || v["offset"] != offset || v["next_offset"] != next || v["complete"] != (next == b.bytes) {
+        return Err(INVALID.into());
+    }
+    let bytes = v["data"].as_str().and_then(transfers::decode64).ok_or(INVALID)?;
+    if bytes.len() != size || v["chunk_sha256"] != sha256(&bytes) { return Err(INVALID.into()); }
+    Ok(bytes)
+}
+
+/// Each immutable part stores its checksum and data together. A torn transfer
+/// can only leave an unpublished temporary file, never an accepted prefix.
+fn receive(
+    dir: &Path, b: &Bundle, free_mb: Option<u64>,
+    mut fetch: impl FnMut(u64) -> Result<Value, String>,
+) -> Result<PathBuf, String> {
+    let pack = dir.join("result.pack");
+    if private::length(&pack)?.is_some() {
+        let bytes = private::read(&pack, b.bytes)?;
+        if bytes.len() as u64 != b.bytes || sha256(&bytes) != b.sha256 { return Err(INVALID.into()); }
+        return Ok(pack);
+    }
+    // Parts + assembled pack + bare quarantine, with headroom for the index.
+    let needed = (3 * b.bytes).div_ceil(MIB) + 512;
+    if !free_mb.is_some_and(|free| free >= needed) {
+        return Err(format!("se necesitan al menos {needed} MiB libres comprobables para recoger este resultado"));
+    }
+    let mut bytes = Vec::with_capacity(b.bytes as usize);
+    while bytes.len() < b.bytes as usize {
+        let offset = bytes.len() as u64;
+        let size = CHUNK_BYTES.min(b.bytes as usize - bytes.len());
+        let path = dir.join(format!("{offset}.part"));
+        if private::length(&path)?.is_some() {
+            let part = private::read(&path, (64 + size) as u64)?;
+            if part.len() != 64 + size || &part[..64] != sha256(&part[64..]).as_bytes() {
+                return Err(INVALID.into());
+            }
+            bytes.extend_from_slice(&part[64..]);
+        } else {
+            let data = decode(b, offset, size, fetch(offset)?)?;
+            let mut part = sha256(&data).into_bytes();
+            part.extend_from_slice(&data);
+            save(&path, &part)?;
+            bytes.extend_from_slice(&data);
+        }
+    }
+    if bytes.len() as u64 != b.bytes || sha256(&bytes) != b.sha256 { return Err(INVALID.into()); }
+    save(&pack, &bytes)?;
+    Ok(pack)
+}

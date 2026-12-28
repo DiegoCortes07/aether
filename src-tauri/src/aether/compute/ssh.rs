@@ -25,7 +25,7 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
     let allowed_state = match machine.state.as_str() {
         "pairing" => matches!(op,"hello"|"probe"),
         "active" => true,
-        "paused" => matches!(op,"hello"|"probe"|"status"|"cancel"|"recv"|"agent_status"|"agent_cancel"),
+        "paused" => matches!(op,"hello"|"probe"|"status"|"cancel"|"recv"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"),
         _ => false,
     };
     if !allowed_state || !alias_ok(id) || !endpoint_ok(&machine.host, &machine.user, machine.port) {
@@ -146,7 +146,9 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let writer=thread::spawn(move || { let result=stdin.write_all(&input); drop(stdin); result });
     let out_reader=thread::spawn(move || read_capped(stdout,MAX_MESSAGE));
     let err_reader=thread::spawn(move || read_capped(stderr,MAX_STDERR));
-    let deadline=Instant::now()+TIMEOUT;
+    // Explicit sealing can include a cold checkout and a bounded Git pack.
+    // Normal status and individual chunks retain their short deadline.
+    let deadline=Instant::now()+if op=="agent_result" { Duration::from_secs(540) } else { TIMEOUT };
     let status=loop {
         match child.try_wait() { Ok(Some(status))=>break Some(status), Ok(None)=>{}, Err(_)=>{stop(&mut child);break None;} }
         if Instant::now()>=deadline { stop(&mut child); break None; }
@@ -170,7 +172,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if bytes.len()>MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
     let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
     let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
-    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel") {
+    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv") {
         return Err("request must be an aether-node v1 operation".into());
     }
     Ok((bytes,rid,op))
@@ -239,7 +241,7 @@ mod tests {
         assert!(safe_machine(&pairing,"start").is_err());
         assert!(safe_machine(&pairing,"status").is_err());
         let mut paused=pinned_machine("builder",IDENTITY); paused.state="paused".into();
-        for op in ["agent_start", "agent_status", "agent_cancel"] {
+        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv"] {
             assert!(validate_request(&json!({"v":1,"op":op,"rid":7})).is_ok());
             assert!(safe_machine(&pairing,op).is_err());
             assert_eq!(safe_machine(&paused,op).is_ok(),op != "agent_start");

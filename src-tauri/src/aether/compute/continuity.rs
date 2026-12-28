@@ -15,7 +15,7 @@ use std::fmt::Write;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar resultado <id> · recoger <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -174,6 +174,8 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     }
     if r.phase != Phase::Ended {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
+    } else if result_target(r).is_ok() {
+        let _ = write!(out,"\nEl proceso terminó. Para pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
     }
     Ok(out)
 }
@@ -200,6 +202,8 @@ pub(super) fn command(
     let words: Vec<_> = args.split_whitespace().collect();
     let (id,action) = match words.as_slice() {
         ["ver",id] => return show(&db.lookup(project,id)?,now()),
+        ["resultado",id] => return super::results::command(db,repo,&db.lookup(project,id)?,None,&now,request),
+        ["recoger",id,key] => return super::results::command(db,repo,&db.lookup(project,id)?,Some(*key),&now,request),
         ["actualizar",id] => (*id,Action::Status),
         ["cancelar",id,key] => (*id,Action::Stop(key)),
         ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
@@ -235,4 +239,45 @@ pub(super) fn command(
         view.push_str("\nSSH rechazó la huella. Equipo bloqueado: revisa /equipos antes de volver a consultar.");
     }
     Ok(view)
+}
+
+/// Unlike status/cancel these queries never advance a run or retry a start.
+/// The node can only seal an already-ended result or read its immutable bytes.
+pub(super) enum Query<'a> {
+    Offer,
+    Chunk { digest: &'a str, offset: u64 },
+}
+
+pub(super) fn query(
+    db: &Store, r: &Record, action: Query<'_>, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Value, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RID: AtomicU64 = AtomicU64::new(1);
+    db.writable()?;
+    let current = db.lookup(&r.plan.run.project, r.id())?;
+    if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
+    let target = result_target(&current)?;
+    let rid = RID.fetch_add(1, Ordering::Relaxed);
+    let mut body = json!({"v":1,"rid":rid,"run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,
+        "spec_sha":target.wire_sha});
+    match action {
+        Query::Offer => body["op"] = json!("agent_result"),
+        Query::Chunk { digest, offset } => {
+            body["op"] = json!("agent_recv");
+            body["sha256"] = json!(digest);
+            body["offset"] = json!(offset);
+        }
+    }
+    // A new host pin, changed profile or even a re-grant cannot inherit the old route.
+    let machine = target.current(&db.conn, &current.plan.run)?;
+    match request(&db.dir, &machine, &body) {
+        Ok(mut reply) if reply["ok"] == true && reply["rid"].as_u64() == Some(rid)
+            && reply.as_object().is_some_and(|o| o.len() == 3 && o.contains_key("result")) =>
+                Ok(reply["result"].take()),
+        Err(e) if e.starts_with("host_key_rejected:") => {
+            machines::block_pin(&db.conn, &machine.id, machine.revision, now())?;
+            Err("SSH rechazó la huella. Equipo bloqueado: revisa /equipos.".into())
+        }
+        _ => Err("no pude confirmar la respuesta del equipo. Conservé el estado local; no se reintentó.".into()),
+    }
 }

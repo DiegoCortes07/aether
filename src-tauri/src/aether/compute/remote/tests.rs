@@ -6,11 +6,15 @@ pub(crate) struct Temp(pub PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 pub(crate) fn fixture(role: Role) -> (Temp, Store, String) {
+    fixture_for(role, "aether-remote-test")
+}
+
+pub(crate) fn fixture_for(role: Role, location: &str) -> (Temp, Store, String) {
     let temp = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
     fs::create_dir(&temp.0).unwrap();
     let mut store = Store::open(&temp.0).unwrap();
     machines::initialize(&store.conn).unwrap();
-    let project = store.project("aether-remote-test").unwrap();
+    let project = store.project(location).unwrap();
     let mut blob = 11u32.to_be_bytes().to_vec();
     blob.extend(b"ssh-ed25519");
     blob.extend(32u32.to_be_bytes());

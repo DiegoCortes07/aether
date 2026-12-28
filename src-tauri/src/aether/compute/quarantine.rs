@@ -31,14 +31,7 @@ pub(super) fn inspect(db: &Store, repo: &Checkout<'_>, bundle: &Bundle, pack: &P
     let target = super::continuity::result_target(&record).map_err(|_| INVALID)?;
     bundle.check(&record.plan.run, &target.wire_sha).map_err(|_| INVALID)?;
     if record.plan.run.recipe.name != "codex-agent" { return Err(INVALID.into()); }
-    check_project_mapping(db, repo, &bundle.project)?;
-    let selected_root = crate::aether::workspace::real_path(repo.root)?;
-    let top = git(repo.runner, repo.root, &["rev-parse", "--show-toplevel"])?;
-    if !selected_root.is_dir() || crate::aether::workspace::real_path(Path::new(top.trim_end()))? != selected_root
-        || crate::aether::workspace::real_path(&db.dir)?.starts_with(&selected_root) {
-        return Err(INVALID.into());
-    }
-    if repo.select(Some(&bundle.base))? != bundle.base { return Err(INVALID.into()); }
+    let selected_root = ensure_project(db, repo, &bundle.project, &bundle.base)?;
 
     let pack_bytes = read_pack(db, pack, bundle)?;
     let source_head = git(repo.runner, repo.root, &["rev-parse", "--verify", "HEAD"])?;
@@ -146,14 +139,24 @@ fn guard_git_environment() -> Result<(), String> {
     Ok(())
 }
 
-fn check_project_mapping(db: &Store, repo: &Checkout<'_>, project: &str) -> Result<(), String> {
+/// Run both before asking for data and again before interpreting it.
+pub(super) fn ensure_project(
+    db: &Store, repo: &Checkout<'_>, project: &str, base: &str,
+) -> Result<PathBuf, String> {
+    let selected_root = crate::aether::workspace::real_path(repo.root)?;
+    let top = git(repo.runner, repo.root, &["rev-parse", "--show-toplevel"])?;
+    if !selected_root.is_dir() || crate::aether::workspace::real_path(Path::new(top.trim_end()))? != selected_root
+        || crate::aether::workspace::real_path(&db.dir)?.starts_with(&selected_root)
+        || repo.select(Some(base))? != base {
+        return Err(INVALID.into());
+    }
     let key = crate::aether::workspace::real_path(Path::new(&repo.project_key()?))?;
     let location_key = aether_run::sha256(key.to_string_lossy().as_bytes());
     let exists: bool = db.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM compute_projects WHERE project_id=?1 AND location_key=?2)",
         rusqlite::params![project, location_key], |row| row.get(0),
     ).map_err(|_| INVALID)?;
-    if exists { Ok(()) } else { Err(INVALID.into()) }
+    if exists { Ok(selected_root) } else { Err(INVALID.into()) }
 }
 
 fn read_pack(db: &Store, path: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {

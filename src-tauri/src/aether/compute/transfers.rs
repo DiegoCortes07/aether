@@ -248,7 +248,7 @@ fn hex(bytes:&[u8])->String {
     s
 }
 
-fn decode64(text:&str) -> Option<Vec<u8>> {
+pub(super) fn decode64(text:&str) -> Option<Vec<u8>> {
     if text.is_empty() { return Some(Vec::new()); }
     if text.len() > CHUNK.div_ceil(3)*4 { return None; }
     let bytes = machines::b64_decode(text)?;
