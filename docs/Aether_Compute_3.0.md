@@ -5970,3 +5970,490 @@ El supervisor que mantiene un trabajo sin la ventana llega en el tramo 2B, solo 
 **Volver a la versión anterior.** `project.json` y `radar_memory.db` no cambian. `runs.db` lleva un número de compatibilidad: una versión anterior con el mismo número sigue escribiendo; con otro, solo lee y lo dice. Una versión de Aether sin Compute no abre ese archivo, y no necesita nada de él.
 
 [Volver al índice](#indice)
+
+---
+
+<a id="anexo-a"></a>
+
+## Anexo A. Clasificación de cada capacidad pedida
+
+Las 215 viñetas y pasos numerados de los apartados 1 a 14 de la petición, sus doce frases de ejemplo y los requisitos escritos en prosa tienen aquí un estado. La compilación, las pruebas y los agentes en otras máquinas caben en la primera versión funcional (fases 1 a 4); los datos grandes, la GPU y los flujos generales llegan después sin rehacer lo anterior. 24 filas se rechazan, con su motivo.
+
+| Estado | Significado en este anexo |
+|---|---|
+| Ya existe | Funciona hoy; se cita archivo y línea. Casi siempre, solo en este PC |
+| En el diseño previo | Lo cubría el plan 2.2 o su primer diseño detallado y se conserva |
+| Cambio de arquitectura | Obliga a cambiar una estructura actual o del diseño previo |
+| Primera versión | Se añade o se redefine en 3.0 y llega en las fases 1 a 4 |
+| Posterior | Llega en las fases 5 a 8 |
+| Solo preparar | Se deja un punto de extensión, no necesariamente un campo admitido hoy |
+| No conviene o no es viable | Se descarta y se explica por qué |
+
+Cada fila tiene un solo estado, el que más ayuda a decidir. Una petición con respuestas distintas ocupa varias filas. «Dónde» indica la unidad de trabajo (C1 a C43, sección 26) y la fase en que queda completa.
+
+### A.1 Trabajos computacionales genéricos
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Compilar proyectos en este PC | Ya existe | `crates/aether-worktrees/src/verify.rs:83-113` | Pasos declarados o detectados |
+| Compilar proyectos en otra máquina | En el diseño previo | C8 y C9 a C16, fase 2 | Primera prioridad |
+| Pruebas en este PC | Ya existe | `crates/aether-worktrees/src/verify.rs:287-338` | Con límite de tiempo y recibo |
+| Pruebas unitarias y de integración en otra máquina | En el diseño previo | C8, fase 2 | Distingue los fallos que ya estaban en la base |
+| Pruebas E2E en otra máquina | Primera versión | C9, C15, fase 2 | La receta aporta navegador o pantalla virtual; una interfaz de Windows exige Windows |
+| Windows y Linux en GitHub Actions | Ya existe | `.aether/cloud.json:11-56` | Piloto sin validar; exige ramas publicadas |
+| El mismo trabajo en varias plataformas, con evidencia por plataforma | Primera versión | C7, fase 2 | Separa dónde se compiló y dónde se probó |
+| Compilar y probar en macOS | Posterior | Fase 8 | Exige un equipo Apple |
+| Ejecutar scripts | Primera versión | C5, C9, fase 2 | La orden es una lista de argumentos |
+| Procesamiento masivo de datos | Posterior | C35, C36, fase 6 | Necesita almacén y transferencias reanudables |
+| Entrenar modelos | Posterior | C29, C32 a C34 y C37, fases 5 y 6 | Detalle en A.3 |
+| Ajustar modelos (fine-tuning) | Posterior | C34, fase 6 | Receta de entrenamiento con un modelo de partida |
+| Usar un modelo servido en este PC | Ya existe | `src-tauri/src/assistant_local.rs:1-15` | Compatible con la API de OpenAI; Ollama por defecto |
+| Inferencia por lotes en otra máquina | Posterior | C34, fase 6 | Tarea o serie con informe |
+| Servir un modelo de forma continua | Posterior | Fase 8 | Clase `service` |
+| Evaluar y comparar modelos | Posterior | C33, C34, fase 6 | La métrica la escribe el programa |
+| Simulaciones con CPU | Primera versión | C9, C26, fases 2 y 4 | Una tarea o una serie |
+| Simulaciones con GPU | Posterior | C33, fase 6 | Requiere medir y asignar la GPU |
+| Imágenes, audio y vídeo con archivos pequeños y CPU | Primera versión | C9, C14, fase 2 | Con la herramienta del proyecto, por ejemplo FFmpeg |
+| Imágenes, audio y vídeo con archivos grandes o GPU | Posterior | C35, C33, fase 6 | Los datos no pasan por el enlace de control |
+| Renderizar con CPU | Primera versión | C9, C26, fases 2 y 4 | Un fotograma o tramo por elemento |
+| Renderizar con GPU | Posterior | C33, fase 6 | Asigna una GPU entera |
+| Benchmarks | Primera versión | C9, C16, fase 2 | Comparables solo en la misma máquina y sin otros trabajos |
+| Series de experimentos con CPU | Primera versión | C26, fase 4 | Lista o combinación de parámetros |
+| Tabla comparativa de métricas | Posterior | C33, fase 6 | Lee `AETHER_REPORT` del trabajo |
+| Procesos de larga duración | En el diseño previo | C9, C24, fases 2 y 4 | Siguen sin SSH y sin el PC |
+| Horarios en una máquina encendida | Primera versión | C26, fase 4 | Con un temporizador del sistema |
+| Horarios que corran en un PC apagado | No conviene o no es viable | Sección 19 | Un equipo apagado no ejecuta nada; conviene otra máquina |
+| Servidor de desarrollo en este PC | Ya existe | `src-tauri/src/aether/processes.rs:24` | Se cierra con el chat |
+| Servicio persistente en otra máquina | Posterior | Fase 8 | La clase `service` se incorpora solo si se abre esa fase |
+| Servicios públicos o de producción | No conviene o no es viable | Sección 29 | Sin alta disponibilidad; conviene un proveedor de alojamiento |
+| Modelo de trabajo genérico | Cambio de arquitectura | C5, C6, fase 2 | Hoy misiones, cadenas, noches y procesos van por separado |
+| Añadir cargas nuevas sin tocar el núcleo | Cambio de arquitectura | C5, C27, fases 2 y 5 | Basta una receta; un sistema operativo nuevo sí lo toca |
+| Separar agente, trabajo, máquina, infraestructura y coordinación | Cambio de arquitectura | C5, C6, fase 2 | Conceptos con tablas propias (sección 1) |
+
+### A.2 Compilación remota y desarrollo distribuido
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Compilaciones remotas completas e incrementales | En el diseño previo | C15, C8, fase 2 | Cada máquina conserva `target` |
+| Detectar Rust, Node.js, Go, Python y .NET | Ya existe | `crates/aether-worktrees/src/detect.rs:11-17` | Solo en local |
+| Compilar esos ecosistemas, C++ y otros en otra máquina | Primera versión | C5, C15, fase 2 | C++ necesita una receta escrita |
+| Destinos Windows y Linux | En el diseño previo | C11, C7, fase 2 | Linux por SSH; Windows con GitHub Actions |
+| Destino macOS | Posterior | Fase 8 | Exige un equipo Apple y adaptar el supervisor |
+| Compilación cruzada | Solo preparar | Campos `built_on` y `tested_on`, C5 | Con una receta y sin garantía; cargo-xwin, sin probar |
+| Dar por probado un ejecutable en un sistema donde no corrió | No conviene o no es viable | Sección 17 | Compilar en Linux no demuestra que funcione en Windows |
+| Elegir máquina por sistema y herramientas | En el diseño previo | C11, C16, fase 2 | Un dato desconocido no cumple |
+| Caché de compilación en este PC | Ya existe | `crates/aether-worktrees/src/verify.rs:354-355` | Usa sccache si está instalado |
+| Caché persistente en cada máquina | En el diseño previo | C15, fase 2 | Separada por proyecto, confianza, plataforma y entorno |
+| Copiar `target` de una máquina a otra | No conviene o no es viable | Sección 17 | Podría darse por válido código antiguo |
+| Reutilizar dependencias entre ejecuciones | En el diseño previo | C15, fase 2 | Solo si coincide `env_id` |
+| Aislamiento por rama y worktree en este PC | Ya existe | `src-tauri/src/aether/dispatch/worktree.rs:177-178` | Una carpeta por misión |
+| Aislamiento por carpeta en otras máquinas | En el diseño previo | C3, C13, C15, fases 1 y 2 | No separa cuentas del sistema (A.12) |
+| Enviar solo los cambios del código | En el diseño previo | C13, fase 2 | Paquetes Git con los objetos que faltan |
+| Compilar cambios sin publicar en una máquina propia | En el diseño previo | C13, fase 2 | Instantánea que no altera la rama ni los archivos |
+| Compilar cambios sin publicar en GitHub Actions | Primera versión | C13, C17, fase 2 | Rama temporal, con permiso del proyecto y borrado al terminar |
+| Ejecutar todas las pruebas fuera | En el diseño previo | C8, fase 2 | Usa `project:verify.full`; `project.json` no cambia |
+| Traer ejecutables de forma automática | Primera versión | C14, fase 2 | Lo marcado `bring`, hasta 100 MB por ejecución |
+| Comprobar los archivos descargados de Actions | Ya existe | `src-tauri/src/aether/cloud/evidence.rs:91-111` | Rechaza enlaces, vacíos y nombres no aprobados |
+| Recibo con origen, entorno y huellas | Primera versión | C9, C14, fase 2 | Lo autentica el canal SSH |
+| Recibo firmado y procedencia SLSA | Solo preparar | Campo `sig`, C5 | Solo para lo que se publique |
+| Devolver los errores al agente responsable | En el diseño previo | C8, fase 2 | Solo la clase `code`; el registro, como dato no confiable |
+| Repetir según una política | Primera versión | C5, C8, fase 2 | `retry` por clase; un error de código no se repite |
+| Saber cuándo no conviene compilar fuera | Primera versión | C6, C16, fase 2 | Con tiempos medidos; si faltan, lo dice |
+| Decidir entre este PC y otra máquina | Primera versión | C16, fase 2 | El usuario decide con tiempos medidos; elección automática en C30 |
+
+### A.3 Machine Learning e inteligencia artificial
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Entrenar desde cero modelos que caben en una máquina | Posterior | C34, fase 6 | Con el programa del proyecto |
+| Entrenar desde cero un modelo de lenguaje grande | No conviene o no es viable | Sección 18 | Excede un presupuesto personal; conviene ajustar uno existente |
+| Ajuste de modelos (fine-tuning) | Posterior | C34, fase 6 | Con prueba corta previa |
+| Entrenar con CPU | Primera versión | C9, fase 2 | Tarea normal, sin puntos de control gestionados |
+| Entrenar con GPU | Posterior | C29, C33, C34 y C37, fases 5 y 6 | Espera a un entrenamiento real que sirva de prueba |
+| Varias GPU en una máquina | Posterior | C33, fase 6 | Clave `count`; el reparto lo hace el framework |
+| Varias máquinas de un mismo proveedor | Solo preparar | Extensión futura de T6.3 | Fase 8, si un modelo no cabe en una máquina |
+| Repartir un modelo entre equipos de casa y la nube | No conviene o no es viable | Sección 18 | La red doméstica es el cuello de botella |
+| Inferencia | Posterior | C34, fase 6; servicio, fase 8 | El uso de un servidor local ya existe (A.1) |
+| Evaluación y comparación | Posterior | C33, C34, fase 6 | Con datos no usados al entrenar |
+| Lista o rejilla de valores | Primera versión | C26, fase 4 | En equipos propios, todavía sin tabla de métricas |
+| Búsqueda adaptativa | Posterior | C38, fase 6 | La decide Optuna |
+| Experimentos en paralelo en equipos propios | Primera versión | C26, fase 4 | Tantos como quepan |
+| Experimentos en paralelo en máquinas alquiladas | Posterior | C28, C29, C37, fases 5 y 6 | Tope común y tope por experimento |
+| Conjuntos de datos | Posterior | C35, C36, fase 6 | Nombre, versión, lugares y permisos |
+| Modelos y versiones | Posterior | C34, fase 6 | Con código, datos y métrica de origen |
+| Puntos de control | Posterior | C32, fase 6 | El programa los escribe; Aether los sube y comprueba |
+| Reanudar un entrenamiento que guarda puntos de control | Posterior | C32, fase 6 | Se pierde lo posterior al último punto comprobado |
+| Reanudar un entrenamiento que no los guarda | No conviene o no es viable | Sección 14 | No hay estado que cargar: se empieza de cero |
+| Métricas definidas por el programa | Posterior | C33, fase 6 | El formato `AETHER_REPORT` se fija en C5 |
+| Comparar experimentos | Posterior | C33, fase 6 | Muestra también los fallidos |
+| Parada temprana | Posterior | C33, fase 6 | Reglas `stopWhen`, además de la del framework |
+| Registrar código, entorno y parámetros | Primera versión | C5, C15, fase 2 | Datos y semilla, en la fase 6 |
+| Resultados idénticos bit a bit en cualquier equipo | No conviene o no es viable | Sección 18 | PyTorch [no lo garantiza](https://docs.pytorch.org/docs/2.16/notes/randomness.html) |
+| Recuperar el modelo entrenado | Posterior | C32, C34, fase 6 | Queda en el almacén; se descarga al pedirlo |
+| Scripts de investigación | Primera versión | C9, fase 2 | Tareas normales |
+| Cuaderno ejecutado con parámetros | Posterior | C34, fase 6 | Con Papermill |
+| Cuaderno interactivo | Posterior | Fase 8 | `service` con parada por inactividad |
+| PyTorch, TensorFlow y CUDA | Posterior | C33, C34, fase 6 | Van en la receta; Aether comprueba la compatibilidad |
+| ROCm | Posterior | C33, fase 6 | La sonda lo detecta; depende de framework y tarjeta |
+| Jupyter y MLflow | Posterior | Fase 8 | MLflow, con más de unas decenas de experimentos |
+| Ray como planificador de Aether | No conviene o no es viable | Sección 20 | Añade servicios permanentes; un proyecto puede usarlo por su cuenta |
+| Distinguir lo que garantiza Aether de lo que depende del programa | Posterior | C32, fase 6 | Tabla en la sección 18.9 |
+
+### A.4 Gestión inteligente de recursos
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Arquitectura del procesador | Primera versión | C11, fase 2 | Medida |
+| Núcleos e hilos | Primera versión | C11, fase 2 | Con el límite del grupo de control |
+| Memoria libre de este PC | Ya existe | `crates/aether-worktrees/src/resources.rs:7-12` | No lee la memoria total |
+| Memoria total y libre de cada máquina | Primera versión | C11, fase 2 | Filtro y admisión |
+| GPU disponibles | Posterior | C33, fase 6 | Con la herramienta del fabricante |
+| Modelo de GPU | Posterior | C33, fase 6 | Informativo; se elige por memoria |
+| VRAM | Posterior | C33, fase 6 | La asignada, no la nominal |
+| Compatibilidad con aceleradores | Posterior | C33, fase 6 | La prueba corta lo confirma |
+| Disco libre de este PC | Ya existe | `crates/aether-worktrees/src/resources.rs:7-12` | Del volumen de la cola |
+| Disco libre de cada máquina | Primera versión | C11, C14, fase 2 | Del volumen de trabajo |
+| Velocidad del disco | Primera versión | C11, fase 2 | Solo con una prueba que se pide |
+| Sistema operativo | Primera versión | C11, fase 2 | Medido |
+| Herramientas instaladas | En el diseño previo | C11, C15, fase 2 | Solo las que pide cada receta |
+| Virtualización | Primera versión | C12, fase 2 | Que exista no da permiso para usarla |
+| Ancho de banda | Primera versión | C11, C14, fase 2 | Medido en transferencias reales |
+| Latencia | Primera versión | C10, fase 2 | Medida en cada saludo del enlace |
+| Disponibilidad | Primera versión | C11, fase 2 | Contactos pasados, no una promesa |
+| Carga de este PC | Ya existe | `crates/aether-worktrees/src/resources.rs:92-99` | CPU, memoria, disco y actividad del usuario |
+| Carga de cada máquina | Primera versión | C11, C16, fase 2 | Con la hora de la lectura |
+| Coste declarado de un equipo propio | Primera versión | C11, fase 2 | Lo indica el usuario |
+| Precio de un proveedor, con fecha | Posterior | C28, fase 5 | Si es desconocido, no se alquila |
+| Restricciones de uso y horarios | Primera versión | C12, fase 2 | Las declara el usuario, nunca la máquina |
+| Ubicación geográfica | Primera versión | C11, fase 2 | Declarada, o la región del proveedor |
+| Nivel de confianza | En el diseño previo | C12, fase 2 | Propia, nube conocida o mercado |
+| Criterio: menor coste | Posterior | C28, fase 5 | Los equipos propios no tienen alquiler |
+| Criterio: menor tiempo | Posterior | C30, fase 5 | Cola, envío, preparación, ejecución y vuelta |
+| Criterio: precio y rendimiento | Posterior | C28, fase 5 | Coste hasta terminar, no por hora |
+| Criterio: disponibilidad | Posterior | C30, fase 5 | Con el historial de contactos |
+| Criterio: menor envío de código | Posterior | C30, fase 5 | Dentro del tiempo estimado |
+| Criterio: menor movimiento de datos grandes | Posterior | C36, fase 6 | Tiempo y coste de mover |
+| Criterio: privacidad | Primera versión | C12, C16, fase 2 | Filtro obligatorio, no preferencia |
+| Criterio: equipos propios primero | Posterior | C30, fase 5 | Orden de grupos |
+| Requisitos de sistema, CPU, memoria y disco | En el diseño previo | C16, fase 2 | Clave `needs` |
+| Requisitos de GPU | Posterior | C33, fase 6 | Requiere anunciar `needs.gpu` |
+| Preferir la máquina con la copia preparada | Posterior | C30, fase 5 | Acorta la estimación y decide empates |
+| Preferir la máquina que ya tiene los datos | Posterior | C36, fase 6 | Según `data_places` |
+| Elegir la máquina a mano | En el diseño previo | C8, C22, fases 2 y 4 | «Ejecutar en»; los filtros siguen vigentes |
+| Delegar la elección en Aether | Primera versión | C16, fase 2 | En fase 2 solo destino habitual y filtros; colocación completa en C30 |
+| Cola de compilaciones en este PC | Ya existe | `crates/aether-worktrees/src/semaphore/coordinator.rs:104-110` | Por turnos, compartida entre procesos |
+| Cola y admisión en cada máquina | Cambio de arquitectura | C16, C26, fases 2 y 4 | Turnos; admisión por memoria desde C30 y GPU desde C33 |
+| Prioridades | Posterior | C30, fase 5 | `interactive`, `normal` y `background` |
+| Interrumpir un trabajo para dar paso a otro | Solo preparar | `desired: suspend`, C5 | Solo es seguro con puntos de control |
+| Reserva de recursos | Primera versión | C16, fase 2 | Un trabajo pesado por turno; admisión por cantidades desde C30 |
+| Límites de concurrencia y prevención de sobrecarga | Primera versión | C16, C26, fases 2 y 4 | Lo que no cabe espera o se rechaza |
+
+### A.5 Infraestructura híbrida y multiproveedor
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| PC principal | Ya existe | `crates/aether-worktrees/src/verify.rs:287-338` | Un candidato más, salvo en el repositorio de Aether |
+| Segundo PC con Linux, como ejecutor | En el diseño previo | C11, fase 2 | Por SSH |
+| Segundo PC con Windows, como ejecutor | Posterior | Fase 8 | Hasta entonces, GitHub Actions |
+| Segundo PC como otro puesto de mando | Posterior | Fase 8 | Mientras tanto, `ssh -t servidor aether` |
+| Notebook antiguo | Primera versión | C11, fase 2 | Linux x64 con systemd; no para dirigir un plan |
+| Equipos de la red local | En el diseño previo | C10, C11, fase 2 | Fuera de casa, con una red privada |
+| Servidores propios | En el diseño previo | C11, fase 2 | Primer destino previsto |
+| Servidores dedicados | En el diseño previo | C12, fase 2 | Como uno propio, con su nivel de confianza |
+| VPS | En el diseño previo | C11, fase 2 | El que ya esté contratado |
+| Google Cloud | En el diseño previo | C31, fase 5 | Con hora de fin; creada a mano, desde la fase 2 |
+| AWS | Posterior | Fase 8 | Mediante dstack |
+| Microsoft Azure | Posterior | Fase 8 | Mediante dstack |
+| Hetzner como servidor fijo | Primera versión | C11, fase 2 | Por SSH, como cualquier VPS |
+| Hetzner con alquiler automático | No conviene o no es viable | Sección 13 | Sin hora de fin conocida; [cobra hasta borrar el servidor](https://docs.hetzner.com/cloud/billing/faq/) |
+| DigitalOcean | Posterior | Fase 8 | Mediante dstack; como VPS, desde la fase 2 |
+| RunPod | Posterior | C37, fase 6 | El proveedor detiene a la hora fijada; Aether borra el pod |
+| Vast.ai | Posterior | Fase 8 | Mediante dstack; solo material que podría ser público |
+| Hugging Face Jobs | Posterior | C29, fase 5 | Ejecutor: sin máquina que administrar |
+| Lambda y otros | Posterior | Fase 8 | Mediante dstack |
+| Máquinas por horas | En el diseño previo | C27 a C31, fase 5 | Reserva previa y hasta tres apagados, según el destino |
+| Añadir un proveedor como extensión | Cambio de arquitectura | C27, fase 5 | Adaptador interno; proceso externo solo en fase 8 |
+| Separar administrar lo existente de crear lo nuevo | En el diseño previo | C11 y C31, fases 2 y 5 | El alta por SSH no usa el contrato de proveedor |
+| No suponer las mismas garantías en todos | Posterior | C27, fase 5 | Cada adaptador declara `caps`, `hard_stop` y `max_trust` |
+
+### A.6 Entornos reproducibles y portabilidad
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Contenedores | Posterior | C29, C37, fases 5 y 6 | En Jobs desde la fase 5; no son obligatorios en máquinas propias |
+| Entornos virtuales de Python | Primera versión | C15, fase 2 | Con uv y el archivo de bloqueo |
+| Versiones de lenguajes | Primera versión | C15, fase 2 | Las que declara el proyecto, con mise o rustup |
+| Dependencias bloqueadas | Primera versión | C15, fase 2 | Huellas aparte en el recibo; no cambian `env_id` |
+| Toolchains de compilación | Primera versión | C15, fase 2 | C15 creará `rust-toolchain.toml` para Aether |
+| Imágenes reutilizables | Posterior | C29, C37, fases 5 y 6 | Fijadas por huella, no por etiqueta |
+| Compatibilidad entre controladores y aceleradores | Posterior | C33, fase 6 | El controlador pertenece a la máquina, no a la imagen |
+| Lista permitida para los agentes nocturnos | Ya existe | `src-tauri/src/aether/workbench/night/drivers.rs:197-228` | Los demás agentes heredan casi todo el entorno |
+| Lista permitida para toda ejecución | Primera versión | C2, C9, fases 1 y 2 | Los secretos se piden por nombre |
+| Configuración por proyecto | Ya existe | `crates/aether-worktrees/src/config.rs:99-104` | `.aether/project.json`; no cambia |
+| Recetas por proyecto | Primera versión | C5, fase 2 | En `.aether/recipes/` |
+| Entornos persistentes y efímeros | Primera versión | C15, fase 2 | Copia preparada en equipos propios; limpia en los temporales |
+| Preparar una máquina | En el diseño previo | C11, C15, fase 2 | Instala lo aprobado; lo que pide `sudo` se indica |
+| Validar antes de enviar | En el diseño previo | C15, C16, fase 2 | Lo que falta se dice antes de empezar |
+| Versionar entornos | Primera versión | C15, fase 2 | `env_id`: huella de lo pedido |
+| Identificar el entorno usado | Primera versión | C15, fase 2 | `env_seen`: mismas herramientas, no mismos bytes |
+| Ejecución nativa sin exigir Docker | Primera versión | C15, fase 2 | Valor por defecto |
+
+### A.7 Datos, almacenamiento y artefactos
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Transferencia incremental de código | En el diseño previo | C13, fase 2 | Con Git |
+| Transferencia incremental de datos | Posterior | C35, fase 6 | rclone o restic |
+| Compresión de datos | Posterior | C35, fase 6 | restic; Git ya comprime el código |
+| Reanudar transferencias | Posterior | C35, fase 6 | restic; rclone [no continúa un archivo a medias en S3](https://github.com/rclone/rclone/issues/87) |
+| Deduplicación | Posterior | C35, fase 6 | restic; sin sistema propio |
+| Integridad de los resultados | Primera versión | C14, fase 2 | Tamaño y SHA-256 antes del nombre final |
+| Integridad de los datos | Posterior | C35, fase 6 | La de cada herramienta, anotada en un manifiesto |
+| Caché distribuida entre máquinas | No conviene o no es viable | Sección 29 | Con menos de diez equipos no compensa |
+| Conjuntos de datos persistentes | Posterior | C36, fase 6 | Se suben una vez |
+| Versiones de los datos | Posterior | C36, fase 6 | Una versión publicada no cambia |
+| Almacén de objetos | Posterior | C35, fase 6 | Compatible con S3; se recomienda Cloudflare R2 |
+| Usar una carpeta local en su sitio | Primera versión | C14, fase 2 | `path:`, sin copiarla |
+| Saber en qué lugares está cada dato | Posterior | C36, fase 6 | Tabla `data_places` |
+| Traer solo lo pedido | En el diseño previo | C14, fase 2 | `bring`, `offer` o `never` |
+| Caducidad de resultados y copias en cada máquina | En el diseño previo | C14, fase 2 | Avisa antes de borrar lo no recogido |
+| Retención en el almacén | Posterior | C36, fase 6 | Coste mensual a la vista |
+| Espacio disponible | En el diseño previo | C14, fase 2 | Mínimo libre y limpieza explicada |
+| Coste de mover y guardar | Posterior | C28, C36, fases 5 y 6 | Entra en la estimación y en el tope |
+| No volver a subir un conjunto de 100 GB | Posterior | C35, C36, fase 6 | Después viajan solo los cambios |
+| No descargar cientos de GB sin pedirlo | Primera versión | C14, fase 2 | Más de 100 MB por ejecución nunca vienen solos |
+| Ubicación de los datos al elegir máquina | Posterior | C36, fase 6 | Los datos llegan al almacén antes de alquilar |
+
+### A.8 Autonomía y tolerancia a fallos
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Guardar el intento nocturno antes de lanzarlo | Ya existe | `src-tauri/src/aether/workbench/night/engine.rs:240-242` | Solo en encargos nocturnos |
+| Guardar todo trabajo antes de lanzarlo | Cambio de arquitectura | C4 y C6, fases 1 y 2 | Hoy la misión se guarda después (`src-tauri/src/aether/dispatch/tools.rs:1030-1034`) |
+| Volver a las terminales de este PC | Ya existe | `docs/terminal-host.md:3` | El host sobrevive al cierre de la interfaz |
+| Reconectar con otras máquinas | En el diseño previo | C10, C19, fases 2 y 3 | Desde el último suceso recibido |
+| Reinicio con noches o cadenas locales | Ya existe | `src-tauri/src/persistence/workbenches/night.rs:475-506` | Quedan inciertas o en pausa; no se repiten |
+| Reinicio de otra máquina | En el diseño previo | C9, C26, fases 2 y 4 | Detecta otro arranque y aplica los reintentos |
+| Cortes de red | En el diseño previo | C10, fase 2 | El trabajo sigue; la vista dice cuándo se comprobó |
+| Seguir con el PC apagado | Cambio de arquitectura | C9, C24, fases 2 y 4 | Ejecución suelta, fase 2; planes y agentes, fase 4 |
+| Relevo automático del coordinador | No conviene o no es viable | Sección 29 | Puede haber dos al mando; se reconstruye preguntando |
+| Reinicio inesperado de una máquina | En el diseño previo | C9, C10, fase 2 | Sin recibo, el intento es `lost` |
+| Interrupción de un proveedor | Posterior | C27 a C31, fase 5 | Se confirma con el proveedor antes de sustituir la máquina |
+| Máquinas interrumpibles | Posterior | C32, fase 6 | Solo con trabajos repetibles o puntos de control |
+| Reintentos configurables | Primera versión | C5, C8, fase 2 | Por clase de fallo, sin renovar el presupuesto |
+| Puntos de control | Posterior | C32, fase 6 | Extensión opcional del contrato |
+| Reanudar en otra máquina desde un punto de control | Posterior | C32, fase 6 | Proceso nuevo que carga lo guardado |
+| «Continuar allí» con un agente | En el diseño previo | C25, fase 4 | Sesión nueva con código exacto y resumen |
+| Trasladar un proceso vivo | No conviene o no es viable | Sección 14 | CRIU [tiene límites con dispositivos y conexiones](https://criu.org/What_cannot_be_checkpointed) |
+| Cancelar un proceso del chat en este PC | Ya existe | `src-tauri/src/aether/processes.rs:80-107` | Espera a confirmar el cierre |
+| Cancelar en otra máquina | En el diseño previo | C9, C10, fase 2 | Separa «pedida» de «confirmada» |
+| Pausar un agente entre turnos | Primera versión | C23, C25, fase 4 | No a mitad de una herramienta |
+| Pausar un trabajo con puntos de control | Posterior | C32, fase 6 | Guarda, termina y libera la máquina |
+| Pausar cualquier proceso y liberar su memoria | No conviene o no es viable | Sección 14 | Congelar no libera memoria ni GPU |
+| Evitar duplicados | En el diseño previo | C6, C10, fase 2 | Repetir `start` devuelve el mismo intento |
+| Reconciliar estados | En el diseño previo | C6, C10, fase 2 | Manda el disco de la máquina que ejecuta |
+| Recuperar registros y resultados | En el diseño previo | C10, C14, fase 2 | Registro con tamaño máximo |
+| Trabajos sin supervisor | Primera versión | C9, C10, fase 2 | `lock` libre y sin recibo |
+| Máquinas alquiladas olvidadas | Posterior | C28, fase 5 | Barrido por etiqueta |
+| Avisos dentro de Aether | Primera versión | C20, fase 3 | La política existe; hoy ninguna pantalla la usa |
+| Aviso con el PC apagado | Primera versión | C24, fase 4 | Canal externo con frases fijas |
+| Trabajo de ocho horas con el PC apagado | En el diseño previo | C9, C10, fase 2 | Cuando la máquina confirma que lo aceptó |
+| Distinguir reconectar de reanudar | En el diseño previo | C9, C10, fase 2 | Textos distintos (sección 14.1) |
+| Límites de tiempo y permisos sin el PC | Cambio de arquitectura | C5, C9, fase 2 | El permiso viaja entero y no se renueva |
+| Límites de gasto sin el PC | Posterior | C28, fase 5 | Reserva previa y corte del proveedor |
+
+### A.9 Observabilidad y telemetría
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| CPU de este PC | Ya existe | `crates/aether-worktrees/src/resources.rs:92-99` | Lectura puntual |
+| CPU por máquina y por trabajo | Primera versión | C9, C11, fase 2 | Durante el trabajo |
+| RAM de este PC | Ya existe | `crates/aether-worktrees/src/resources.rs:92-99` | Memoria disponible |
+| RAM por máquina y por trabajo | Primera versión | C9, C11, fase 2 | Guarda el máximo |
+| Uso de GPU | Posterior | C33, fase 6 | Medido |
+| Uso de VRAM | Posterior | C33, fase 6 | Medido |
+| Temperaturas | Posterior | C33, fase 6 | GPU; la CPU, donde el sistema la publique |
+| Vatios de la GPU | Posterior | C33, fase 6 | Si el controlador los da |
+| Consumo total del equipo | No conviene o no es viable | Sección 9 | Ningún contador lo mide; haría falta un enchufe medidor |
+| Disco por máquina y por trabajo | Primera versión | C11, C14, fase 2 | Incluye copias y resultados |
+| Transferencias de red | Primera versión | C14, fase 2 | Solo los bytes que mueve Aether |
+| Tiempo transcurrido | Primera versión | C6, C9, fase 2 | Por fases del intento |
+| Tiempo restante | Primera versión | C6, C16, fase 2 | Con historial; si falta, «sin historial» |
+| Progreso | Primera versión | C5, C9, fase 2 | Lo escribe el programa o se deduce de la herramienta |
+| Coste acumulado | Posterior | C28, fase 5 | Calculado; la factura llega después |
+| Coste final estimado | Posterior | C28, fase 5 | Junto al máximo reservado |
+| Registro en directo | En el diseño previo | C10, fase 2 | Desde el último suceso recibido |
+| Historial de ejecuciones | Primera versión | C6, fase 2 | También en local |
+| Métricas propias del trabajo | Posterior | C33, fase 6 | Se guardan desde C9; se comparan en C33 |
+| Consulta desde el chat y la TUI | Primera versión | C11, C8, C20, fases 2 y 3 | Crece por fases; C40 la completa |
+| Consulta desde el teléfono u otras interfaces | Posterior | Fase 8 | Los sucesos con cursor ya lo permiten |
+| Distinguir medido, estimado y sin dato | Primera versión | C11, fase 2 | Con origen, hora y motivo si falta |
+| Telemetría fuera del dibujo de la pantalla | Ya existe | `src-tauri/src/tui/coordinator.rs:1-4` | La lectura remota seguirá el mismo patrón (C20) |
+
+### A.10 Control de gastos y escalado automático
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Tope de consumo de IA por misión | Ya existe | `src-tauri/src/persistence/budgets.rs:28-36` | Se mide tras gastar; no detiene una factura |
+| Presupuesto por trabajo alquilado | Posterior | C28, fase 5 | De la ejecución, no del intento |
+| Presupuesto por proyecto | En el diseño previo | C28, fase 5 | Hoy solo para consumo de IA |
+| Presupuestos diario y mensual | Posterior | C28, fase 5 | Propuesta: 12 USD al día y 60 al mes |
+| Presupuesto global | En el diseño previo | C28, fase 5 | En la misma tabla |
+| Estimar antes de ejecutar | Posterior | C28, fase 5 | Con el máximo y lo que seguirá cobrándose |
+| Comparar precios | Posterior | C28, C31, C29, C37, fases 5 y 6 | Solo proveedores conectados |
+| Nivel de aviso del consumo de IA | Ya existe | `src-tauri/src/persistence/budgets.rs:83-93` | Avisa al 80 %; exceso al 100 % |
+| Alertas de gasto en máquinas | Posterior | C28, fase 5 | Sobre reserva y gasto calculado |
+| Límites de tiempo | Primera versión | C9, fase 2 | Los aplica la máquina, también sin el PC |
+| Límites de recursos | Primera versión | C9, C16, fase 2 | Memoria y CPU con systemd; sin límite general de VRAM |
+| Confirmar lo que cuesta dinero | En el diseño previo | C28, fase 5 | Al principio, todo alquiler pide tarjeta |
+| Apagado automático | En el diseño previo | C28, C31, fase 5 | Hasta tres apagados, según el destino |
+| Crear una máquina para un trabajo aprobado | En el diseño previo | C31, fase 5 | Reserva el máximo antes |
+| Escalado automático sin una persona | Solo preparar | Reserva previa y hora de fin, C28 | Espera a tres meses de gasto previsto y facturado coincidentes |
+| Eliminar recursos temporales | En el diseño previo | C28, C31, fase 5 | Solo lo creado por Aether, con los resultados comprobados |
+| Detectar máquinas ociosas | Posterior | C28, fase 5 | Encendida y sin trabajo |
+| Detectar recursos que siguen cobrando | En el diseño previo | C28, fase 5 | Barrido por etiqueta al abrir Aether |
+| Costes de disco, IP y transferencia | En el diseño previo | C28, fase 5 | Forman el coste fijo de la ventana (sección 13.3) |
+| Historial del consumo de IA | Ya existe | `src-tauri/src/persistence/usage_ledger.rs:1-6` | Sin precio no cuenta como cero |
+| Historial de gasto en máquinas | Posterior | C28, fase 5 | Estimado y facturado, sin sobrescribir |
+| Interruptores de autonomía por proyecto | Ya existe | `src-tauri/src/persistence/autonomy.rs:80-85` | No contemplan dinero de máquinas |
+| Autorizar gasto dentro de límites previos | Posterior | C28, fase 5 | Política con topes; ningún agente la cambia |
+| Límite de tiempo de máquina con el PC apagado | Posterior | C28, C31, fase 5 | Garantizable si el proveedor fija hora de fin |
+| Factura limitada al céntimo | No conviene o no es viable | Sección 13 | Impuestos, redondeos y retrasos no dependen de Aether |
+
+### A.11 Workflows y automatización
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| A1. Codex implementa en una rama | Ya existe | `src-tauri/src/aether/dispatch/worktree.rs:177-178` | Aquí; en otra máquina, C23 (fase 4) |
+| A2. Otra máquina compila la rama | En el diseño previo | C13, C8, fase 2 | Con los cambios exactos |
+| A3. Otra máquina ejecuta las pruebas | Primera versión | C16, C8, fase 2 | Compila sus propios binarios de prueba |
+| A4. Los errores vuelven a Codex | En el diseño previo | C8, fase 2 | Solo los que causó su cambio |
+| A5. Correcciones automáticas en este PC | Ya existe | `src-tauri/src/aether/workbench/night.rs:267-280` | Encargos nocturnos; dos como máximo |
+| A5. Correcciones de un agente en otra máquina | Primera versión | C23, fase 4 | Encargo al mismo agente |
+| A6. Verificar de nuevo | Primera versión | C8, fase 2 | El ciclo sin intervención llega con C42 (fase 7) |
+| A7. Otro agente revisa en este PC | Ya existe | `src-tauri/src/aether/workbench/night/schedule.rs:36-50` | Claude o Codex; solo de noche |
+| A7. Revisión dentro de un flujo entre máquinas | Posterior | C42, fase 7 | La opinión de un modelo no autoriza a integrar |
+| A8. Presentar el resultado sin integrar | Ya existe | `src-tauri/src/aether/workbench/night/engine.rs:188-195` | Termina «Sin integración automática» |
+| Integrar o publicar de forma automática | No conviene o no es viable | Sección 29 | Decide la persona |
+| B1. Un agente prepara el script | Ya existe | `src-tauri/src/aether/dispatch/worktree.rs:177-178` | Misión normal |
+| B2. Encontrar una GPU compatible | Posterior | C33, fase 6 | Filtros y prueba corta |
+| B3. Preparar el entorno | Primera versión | C15, fase 2 | La parte de GPU, en la fase 6 |
+| B4. Sincronizar los datos | Posterior | C35, C36, fase 6 | Una subida al almacén |
+| B5. Experimentos en paralelo | Posterior | C26, C29, C37, fases 4, 5 y 6 | En CPU propia, desde la fase 4 |
+| B6. Comparar resultados | Posterior | C33, fase 6 | Métrica, tiempo y coste |
+| B7. Elegir el mejor | Posterior | C41, C42, fase 7 | Paso `select`, con regla fija |
+| B8. Traer lo necesario | En el diseño previo | C14, fase 2 | Como en cualquier trabajo |
+| B9. Apagar lo temporal | En el diseño previo | C28, C31, fase 5 | Obligación del motor, no un paso |
+| Dependencias entre misiones en este PC | Ya existe | `src-tauri/src/aether/pipeline.rs:14` | Cadenas de seis pasos como máximo |
+| Dependencias entre trabajos de varias máquinas | Cambio de arquitectura | C41, C42, fase 7 | Motor condicional; la sustitución requiere además C43 y P25 |
+| Ejecución paralela dentro de un flujo | Posterior | C42, fase 7 | Las series sueltas, en la fase 4 |
+| Condiciones | Posterior | C41, fase 7 | Sobre hechos del recibo, nunca sobre texto |
+| Reintentos dentro de un flujo | Posterior | C42, fase 7 | Un fallo de infraestructura no gasta una pasada |
+| Cancelar un flujo completo | Posterior | C42, fase 7 | Muestra las máquinas sin confirmar |
+| Aprobación humana entre pasos | Ya existe | `src-tauri/src/aether/pipeline.rs:56-59` | En las cadenas actuales |
+| Aprobación ligada a la huella de lo aprobado | Primera versión | C5, C22, fases 2 y 4 | Cambiar algo obliga a aprobar de nuevo |
+| Límite de iteraciones | Posterior | C41, fase 7 | `max` obligatorio |
+| Que un agente pida recursos sin permisos ilimitados | Posterior | C39, fase 7 | Sobre delegado, vacío por defecto y sin dinero |
+| Que un agente cree otros agentes por esa vía | No conviene o no es viable | Sección 19 | Multiplica el gasto; la profundidad es uno |
+
+### A.12 Seguridad, privacidad y confianza
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Autenticación entre máquinas | En el diseño previo | C10, C11, fase 2 | Clave SSH por máquina y huella del servidor fijada |
+| Comunicación cifrada | En el diseño previo | C10, fase 2 | La de SSH |
+| No copiar sesiones ni credenciales de los CLI | En el diseño previo | C21, fase 3 | Se inicia sesión en cada máquina con la orden oficial |
+| Sacar claves de argumentos y archivos legibles | Primera versión | C2, fase 1 | Hoy la del puente va en ellos (`src-tauri/src/aether/mcp_bridge.rs:123-129`) |
+| Permisos por máquina, proyecto y trabajo | Primera versión | C5, C12, C22, fases 2 y 4 | Denegados por defecto |
+| Carpetas, entorno y límites propios por ejecución | Primera versión | C9, C15, fase 2 | La misma cuenta puede leer otras carpetas |
+| Aislamiento en contenedor con salida de red controlada | Posterior | Fase 8 | Para código ajeno en máquinas con sesiones |
+| Separar niveles de confianza | Primera versión | C12, fase 2 | Tres; desde la fase 5, por oferta |
+| Restringir qué proyectos salen del PC | Primera versión | C12, fase 2 | Clases `public`, `private` y `restricted` |
+| Restringir qué conjuntos de datos salen | Posterior | C36, fase 6 | La misma clase, por conjunto |
+| Proteger el código privado | Primera versión | C12, C13, fase 2 | Permiso por proyecto; la tarjeta dice qué sale |
+| Código privado en un mercado de terceros | No conviene o no es viable | Sección 12 | El dueño del equipo puede leerlo |
+| Acceso a los conjuntos de datos | Posterior | C35, C36, fase 6 | Permisos temporales y limitados |
+| Proteger secretos | Primera versión | C2, C9, C12, fases 1 y 2 | Por referencia; solo al paso que los declara |
+| Auditoría de acciones en este PC | Ya existe | `src-tauri/src/persistence.rs:120-129` | Sin máquina ni huella de aprobación |
+| Auditoría con máquina, ejecución y aprobación | Primera versión | C6, C22, fases 2 y 4 | El recibo completa el registro |
+| Revocar una máquina | Primera versión | C12, fase 2 | Si no responde, queda «pendiente» |
+| Enumerar lo que hay que rotar al quitar una máquina | Primera versión | C12, fase 2 | Claves, secretos y sesiones que tuvo |
+| Rotar credenciales de forma automática | No conviene o no es viable | Sección 12 | Exigiría guardar claves de administración de cada proveedor |
+| Límites de ejecución | Primera versión | C9, C12, fase 2 | Se aplica el más estricto |
+| Comprobar lo que vuelve | Primera versión | C13, C14, fase 2 | Cuarentena; nada se abre ni se ejecuta solo |
+| Marcar resultados de agentes como datos | Ya existe | `src-tauri/src/aether/pipeline/coordinator.rs:406` | En las cadenas actuales |
+| Limitar lo que un texto hostil puede provocar | Primera versión | C8, C22, fases 2 y 4 | Nunca autoriza; tras leer texto remoto, todo pide tarjeta |
+| Detectar siempre instrucciones maliciosas | No conviene o no es viable | Sección 29 | Los filtros publicados se han superado con ataques adaptativos |
+| Mínimo privilegio | Cambio de arquitectura | C2, C12, fases 1 y 2 | De heredar el entorno a conceder cada cosa |
+| Vincular una máquina sin darle proyectos ni credenciales | Primera versión | C11, fase 2 | Solo permite ver su salud y ser candidata |
+| Usar máquinas de un mercado de terceros | Posterior | Fase 8 | Solo con datos y código que podrían ser públicos |
+
+### A.13 Experiencia de usuario y lenguaje natural
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| 1. «Compila Aether en la máquina más potente…» | Primera versión | C8, C7, fase 2 | La más rápida que sirva para Windows, no la mayor |
+| 2. «Ejecuta las pruebas de todos los agentes…» | Primera versión | C8, C26, fases 2 y 4 | Una a una, fase 2; en serie, fase 4 |
+| 3. «Entrena este modelo durante la noche…» | Posterior | C29 y C32 a C34, fases 5 y 6 | Ejemplo 25.4 |
+| 4. «Busca la opción más económica…» | Posterior | C28, C29, C37, fases 5 y 6 | Coste total, no solo por hora |
+| 5. «Ejecuta estos 20 experimentos…» · lanzarlos | Primera versión | C26, fase 4 | Con CPU propia |
+| 5. «…y compárame los resultados» | Posterior | C33, fase 6 | Ejemplo 25.6 |
+| 6. «Procesa estos 100 GB…» | Posterior | C35, C36, fase 6 | Ejemplo 25.7 |
+| 7. «Utiliza primero mis computadores…» | Posterior | C30, fase 5 | Grupos en orden |
+| 7. «…y solamente alquila si no hay capacidad» | Posterior | C28, C31, fase 5 | Propone; alquila solo con tarjeta o política |
+| 8. «Muéstrame qué máquinas están encendidas…» | Primera versión | C11, C20, fases 2 y 3 | Sin respuesta es «sin contacto», no «apagada» |
+| 8. «…y cuánto dinero estoy gastando» | Posterior | C28, fase 5 | Calculado y facturado por separado |
+| 9. «Guarda el modelo, apaga la máquina y notifícame» | Posterior | C28, C32, C34, fases 5 y 6 | No borra la máquina sin comprobar el modelo |
+| 10. «Reanuda el entrenamiento desde el último checkpoint…» | Posterior | C32, fase 6 | Ejemplo 25.5 |
+| 11. «¿Me conviene más localmente…?» · equipos propios | Primera versión | C16, fase 2 | Con tiempos medidos |
+| 11. «…o enviarlo a la nube?» | Posterior | C28, fase 5 | Añade el coste |
+| 12. «¿Cuánto tiempo y dinero me ahorré…?» | Posterior | C28, fase 5 | Se mide desde C6; solo cuenta lo comparable |
+| Uso sin ser especialista | Primera versión | C11, C8, fase 2 | Tarjeta breve, sin SSH ni Docker |
+| Control técnico para usuarios avanzados | Primera versión | C5, C8, fase 2 | Receta editable; guardarla exige aprobar de nuevo |
+
+### A.14 Escalabilidad y arquitectura a largo plazo
+
+| Capacidad | Estado | Dónde | Nota breve |
+|---|---|---|---|
+| Una sola máquina | Ya existe | `crates/aether-worktrees/src/verify.rs:287-338` | La fase 2 añade registro y tiempos |
+| Dos equipos | En el diseño previo | C10, C11, fase 2 | Uno dirige y otro ejecuta |
+| Un grupo pequeño de equipos propios | Primera versión | C11, C16, fase 2 | Lista común que muestra las diferencias |
+| Equipos propios y nube | En el diseño previo | C27 a C31, fase 5 | GitHub Actions entra antes, en la fase 2 |
+| Varios servidores con GPU | Posterior | C29, C33, C34 y C37, fases 5 y 6 | Un trabajo por servidor |
+| Decenas de trabajos a la vez | Primera versión | C16, C26, fases 2 y 4 | Sin medir; cada máquina gestiona su cola |
+| Varios proveedores a la vez | Posterior | C29, C37, fases 5 y 6; dstack, fase 8 | Cada trabajo corre en uno solo |
+| Componentes independientes, contratos y adaptadores | Cambio de arquitectura | C5, C9, C27, fases 2 y 5 | Recetas, carpeta del intento y dos interfaces internas |
+| Kubernetes, Nomad o Ray como base | No conviene o no es viable | Secciones 20 y 21 | Exigen servicios permanentes; no conocen ramas, sesiones ni topes |
+| Slurm y Kubernetes como destino existente | Posterior | Fase 8 | Primero mediante dstack, con acceso real a uno |
+| Docker | Posterior | C29, C37, fases 5 y 6 | Entorno opcional, nunca obligatorio |
+| BuildKit administrado por Aether | No conviene o no es viable | Sección 20 | `docker build` ya lo usa |
+| Caché remota de compilación compartida | No conviene o no es viable | Sección 17 | Basta la copia preparada; sccache, en máquinas vacías |
+| Separar el motor de la interfaz | Solo preparar | Funciones comunes de entrega y final, C18 | Espera a una de las condiciones de la sección 4.7 |
+| Sin penalización para quien usa un solo PC | Primera versión | C5, C6, fase 2 | Presupuesto por comprobar con E5 (ejemplo 25.9) |
+
+### A.15 Recuento por estado
+
+Las 370 filas son capacidades o matices, no 370 entregas independientes. La clasificación refleja el orden revisado: elegir por coste, ordenar grupos y admitir por cantidades exige la fase 5; la fase 2 filtra por compatibilidad y respeta el destino elegido. Las filas «Posterior» que remiten a flujos declarativos o a la fase 8 son condicionales.
+
+| Apartado | Ya existe | En el diseño previo | Cambio de arquitectura | Primera versión | Posterior | Solo preparar | No conviene o no es viable | Total |
+|---|---|---|---|---|---|---|---|---|
+| A.1 | 5 | 3 | 3 | 9 | 12 | 0 | 2 | 34 |
+| A.2 | 4 | 10 | 0 | 7 | 1 | 2 | 2 | 26 |
+| A.3 | 0 | 0 | 0 | 5 | 22 | 1 | 5 | 33 |
+| A.4 | 4 | 4 | 1 | 18 | 16 | 1 | 0 | 44 |
+| A.5 | 1 | 8 | 1 | 2 | 10 | 0 | 1 | 23 |
+| A.6 | 2 | 2 | 0 | 10 | 3 | 0 | 0 | 17 |
+| A.7 | 0 | 4 | 0 | 3 | 13 | 0 | 1 | 21 |
+| A.8 | 4 | 11 | 3 | 5 | 7 | 0 | 3 | 33 |
+| A.9 | 3 | 1 | 0 | 10 | 8 | 0 | 1 | 23 |
+| A.10 | 4 | 8 | 0 | 2 | 9 | 1 | 1 | 25 |
+| A.11 | 7 | 4 | 1 | 5 | 12 | 0 | 2 | 31 |
+| A.12 | 2 | 3 | 1 | 14 | 4 | 0 | 3 | 27 |
+| A.13 | 0 | 0 | 0 | 7 | 11 | 0 | 0 | 18 |
+| A.14 | 1 | 2 | 1 | 3 | 4 | 1 | 3 | 15 |
+| **Total** | 37 | 60 | 11 | 100 | 132 | 6 | 24 | **370** |
+| **Porcentaje** | 10,0 % | 16,2 % | 3,0 % | 27,0 % | 35,7 % | 1,6 % | 6,5 % | 100 % |
+
+«En el diseño previo» no significa «implementado». Para presupuestar una capacidad hay que leer también su columna «Dónde» y las dependencias de la sección 27.
+
+[Volver al índice](#indice)
