@@ -181,9 +181,13 @@ fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expect
 }
 
 fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String> {
-    let Some(copies) = transfers::saved_copies(db, record)? else {
+    let saved = transfers::saved_copies(db, record)?;
+    let unrecorded = saved.is_none();
+    if unrecorded && (record.plan.run.recipe.name != "release" || record.outcome != Some(super::store::Outcome::Passed)) {
         return Ok(vec!["Linux: sin registro local de descarga.".into()]);
-    };
+    }
+    // The first cut may precede even the first per-file database checkpoint.
+    let copies = saved.unwrap_or_else(|| std::array::from_fn(|_| SavedCopy::Partial));
     let dir = transfers::directory(db, record)?;
     let mut cursor = db.dir.clone();
     if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
@@ -191,12 +195,17 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
         let std::path::Component::Normal(part) = component else { return Err(INVALID.into()); };
         cursor.push(part);
         if fs::symlink_metadata(&cursor).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(vec!["Linux: faltan las copias retenidas.".into()]);
+            let missing = if unrecorded {
+                "Linux: sin registro local de descarga."
+            } else {
+                "Linux: faltan las copias retenidas."
+            };
+            return Ok(vec![missing.into()]);
         }
         if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
     }
     let mut lines = vec!["Copia Linux · comparación local con la última descarga, sin ejecutar.".into()];
-    for (name, copy) in transfers::FILES.into_iter().zip(copies) {
+    for (index, (name, copy)) in transfers::FILES.into_iter().zip(copies).enumerate() {
         let state = match copy {
             SavedCopy::Complete { bytes, sha256 } => recheck_file(&dir.join(name), bytes, &sha256),
             SavedCopy::Partial | SavedCopy::Missing | SavedCopy::TooLarge | SavedCopy::NotVerified | SavedCopy::LowDisk => FileState::Missing,
@@ -208,11 +217,25 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
             FileState::Unsafe => "inseguro o ilegible",
             FileState::Extra => "archivo extra detectado",
         };
+        if state == FileState::Missing {
+            match transfers::partial_bytes(&dir, record, index) {
+                Ok(Some((n, total))) => {
+                    lines.push(format!("  {name}: {n} de {total} bytes parciales comprobados · falta comprobar el archivo final"));
+                    continue;
+                }
+                Err(_) => {
+                    lines.push(format!("  {name}: fragmentos no verificables; consérvalos separados, no se usarán como copia final"));
+                    continue;
+                }
+                Ok(None) => {}
+            }
+        }
         lines.push(format!("  {name}: {status}"));
     }
     for entry in fs::read_dir(&dir).map_err(|_| INVALID)? {
         let name = entry.map_err(|_| INVALID)?.file_name();
         let known = name.to_str().is_some_and(|s| transfers::FILES.contains(&s)
+            || transfers::is_part(&dir, s)
             || (s == ".receive.lock" && private::length(&dir.join(s)).is_ok_and(|len| len == Some(0))));
         if !known {
             lines.push("  archivo adicional o bloque parcial detectado; nombre omitido".into());

@@ -40,6 +40,9 @@ fn interrupted_collection_resumes_without_overwriting_other_finals_or_requiring_
         Ok(reply(body,&content))
     },|_| Some(4096)).unwrap();
     assert!(report.contains("4/5"),"{report}");
+    let partial = super::super::local_files::summary(&db, &project, r.id()).unwrap();
+    assert!(partial.contains(&format!("{} de {} bytes parciales comprobados", CHUNK, content.len())), "{partial}");
+    assert!(!partial.contains("archivo adicional"));
     let again = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
         if body["file"] == FILES[0] && first.replace(false) { assert_eq!(body["offset"],CHUNK as u64); }
         Ok(reply(body,&content))
@@ -59,6 +62,105 @@ fn interrupted_collection_resumes_without_overwriting_other_finals_or_requiring_
     assert!(changed.contains("4/5") && changed.contains("sin verificar"),"{changed}");
     assert_eq!(fs::read(path).unwrap(),b"edited");
     assert_eq!(db.lookup(&project,r.id()).unwrap().revision,r.revision);
+}
+
+#[test]
+fn a_changed_remote_manifest_cannot_rebind_an_interrupted_partial() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let original = vec![42;CHUNK+23];
+    let changed = vec![43;CHUNK+23];
+    let first = collect_with(&db,&r,r.challenge(),12,&|_,_,body| {
+        if body["file"] == FILES[0] && body["offset"] != 0 { return Err("interrupted".into()); }
+        Ok(reply(body,&original))
+    },|_|Some(4096)).unwrap();
+    assert!(first.contains("4/5"),"{first}");
+
+    let calls = Cell::new(0);
+    let second = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
+        calls.set(calls.get()+1);
+        Ok(reply(body,&changed))
+    },|_|Some(4096)).unwrap();
+    assert!(second.contains("4/5") && second.contains("incompleta"),"{second}");
+    assert_eq!(calls.get(),1, "four already-complete files must not be fetched");
+    let dir = directory(&db,&r).unwrap();
+    assert!(!dir.join(FILES[0]).exists());
+    assert_eq!(fs::read(dir.join(format!(".{}.0.part",FILES[0]))).unwrap(),original[..CHUNK]);
+}
+
+#[test]
+fn an_unbound_or_changed_partial_is_not_adopted_or_silently_replaced() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let content = vec![42;CHUNK+23];
+    let first = collect_with(&db,&r,r.challenge(),12,&|_,_,body| {
+        if body["file"] == FILES[0] && body["offset"] != 0 { return Err("interrupted".into()); }
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(first.contains("4/5"),"{first}");
+
+    let dir = directory(&db,&r).unwrap();
+    let part = dir.join(format!(".{}.0.part",FILES[0]));
+    fs::write(&part,b"tampered").unwrap();
+    let local = super::super::local_files::summary(&db, &project, r.id()).unwrap();
+    assert!(local.contains("fragmentos no verificables") && !local.contains("bytes parciales comprobados"), "{local}");
+    let calls = Cell::new(0);
+    let report = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
+        calls.set(calls.get()+1);
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(report.contains("4/5") && report.contains("incompleta"),"{report}");
+    assert_eq!(calls.get(),0, "do not fetch over a damaged partial or refetch completed files");
+    assert_eq!(fs::read(part).unwrap(),b"tampered");
+    assert!(!dir.join(FILES[0]).exists());
+}
+
+#[test]
+fn losing_resume_metadata_does_not_adopt_or_delete_legacy_part_files() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let content = vec![42;CHUNK+23];
+    let first = collect_with(&db,&r,r.challenge(),12,&|_,_,body| {
+        if body["file"] == FILES[0] && body["offset"] != 0 { return Err("interrupted".into()); }
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(first.contains("4/5"),"{first}");
+
+    let dir = directory(&db,&r).unwrap();
+    let part = dir.join(format!(".{}.0.part",FILES[0]));
+    fs::remove_file(dir.join(".resume-0.json")).unwrap();
+    fs::remove_file(dir.join(".resume-0-0.json")).unwrap();
+    let calls = Cell::new(0);
+    let report = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
+        calls.set(calls.get()+1);
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(report.contains("4/5") && report.contains("incompleta"),"{report}");
+    assert_eq!(calls.get(),0, "do not fetch over a damaged partial or refetch completed files");
+    assert_eq!(fs::read(part).unwrap(),content[..CHUNK]);
+}
+
+#[test]
+fn a_durable_block_stamp_can_reconcile_a_cut_before_part_publication() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db,&project);
+    let content = vec![42;CHUNK+23];
+    let first = collect_with(&db,&r,r.challenge(),12,&|_,_,body| {
+        if body["file"] == FILES[0] && body["offset"] != 0 { return Err("interrupted".into()); }
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(first.contains("4/5"),"{first}");
+
+    let dir = directory(&db,&r).unwrap();
+    fs::remove_file(dir.join(format!(".{}.0.part",FILES[0]))).unwrap();
+    let offset = Cell::new(false);
+    let resumed = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
+        if body["file"] == FILES[0] && !offset.replace(true) { assert_eq!(body["offset"],0); }
+        Ok(reply(body,&content))
+    },|_|Some(4096)).unwrap();
+    assert!(resumed.contains("5/5"),"{resumed}");
+    assert!(offset.get());
+    assert_eq!(fs::read(dir.join(FILES[0])).unwrap(),content);
 }
 
 #[test]
@@ -159,4 +261,43 @@ fn completed_file_progress_is_saved_before_a_later_transport_refusal() {
     assert!(matches!(&copies[0],Copy::Complete { bytes,sha256 } if *bytes == content.len() as u64 && sha256 == &digest));
     for copy in &copies[1..] { assert!(!matches!(copy,Copy::Complete { .. })); }
     assert_eq!(fs::read(directory(&db,&r).unwrap().join(FILES[0])).unwrap(),content);
+}
+
+#[test]
+fn malformed_part_names_never_shift_offsets_or_become_cleanup_candidates() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db, &project);
+    let dir = directory(&db,&r).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    for suffix in ["part", "00.part", "+0.part", "1.part", "18446744073709551615.part"] {
+        let path = dir.join(format!(".{}.{suffix}", FILES[0]));
+        fs::write(&path, b"untrusted").unwrap();
+        let report = collect_with(&db, &r, r.challenge(), 12, &|_, _, msg| {
+            assert_ne!(msg["file"], FILES[0], "unknown partial must not be adopted");
+            Ok(reply(msg,b"abc"))
+        }, |_| Some(4096)).unwrap();
+        assert!(report.contains("4/5"), "{report}");
+        assert_eq!(fs::read(&path).unwrap(), b"untrusted");
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn a_complete_unrecorded_file_cannot_supersede_an_earlier_binding() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release(&mut db, &project);
+    let original = vec![9; CHUNK + 1];
+    let changed = vec![8; CHUNK + 1];
+    collect_with(&db,&r,r.challenge(),12,&|_,_,msg| {
+        if msg["file"] == FILES[0] && msg["offset"] != 0 { return Err("cut".into()); }
+        Ok(reply(msg,&original))
+    }, |_| Some(4096)).unwrap();
+    let dir = directory(&db, &r).unwrap();
+    let path = dir.join(FILES[0]);
+    fs::write(&path, &changed).unwrap();
+    let report = collect_with(&db, &r, r.challenge(), 13,
+        &|_,_,msg| Ok(reply(msg, &changed)), |_| Some(4096)).unwrap();
+    assert!(report.contains("4/5") && report.contains("sin verificar"), "{report}");
+    assert_eq!(fs::read(path).unwrap(), changed);
+    assert!(dir.join(".resume-0.json").is_file());
 }

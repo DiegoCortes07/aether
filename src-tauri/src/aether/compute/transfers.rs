@@ -15,6 +15,8 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+mod partials;
+pub(super) use partials::{is_part, partial_bytes};
 
 pub(super) use super::evidence::BINARIES as FILES;
 const CHUNK: usize = 640 * 1024;
@@ -41,7 +43,7 @@ fn render(dir: &Path, copies: &[Copy], reused: &[bool;5]) -> String {
     for (index,(name,copy)) in FILES.iter().zip(copies).enumerate() {
         let state = match copy {
             Copy::Complete { bytes,sha256 } => format!("{bytes} bytes · SHA-256 {sha256}{}",if reused[index] { " · copia local reutilizada" } else { "" }),
-            Copy::Partial => "incompleta; repite la recogida para continuar".into(),
+            Copy::Partial => "incompleta o sin enlace verificable; revisa /compilar archivos <id> y consulta antes de mover los restos".into(),
             Copy::Missing => "sin copia disponible en el nodo".into(),
             Copy::TooLarge => "supera 128 MiB; se quedó en el nodo".into(),
             Copy::NotVerified => "copia existente sin verificar; no se reemplazó".into(),
@@ -132,6 +134,7 @@ fn collect_with(
             if let Some(len) = length(&path)? {
                 if len == *bytes && hash_file(&path,len)? == *sha256 {
                     reused[index] = true;
+                    partials::discard_staging(&dir, &r, index, &target.wire_sha, &checkpoint[index]);
                 } else {
                     copies[index] = Copy::NotVerified;
                 }
@@ -151,6 +154,8 @@ fn collect_with(
                     Err("SSH rechazó la clave del servidor. Se bloqueó el equipo y se detuvo la descarga.".into())
                 }
                 Err(_) => Ok(Err(Copy::Partial)),
+                Ok(response) if response["rid"] == rid && super::controller::refused(&response) =>
+                    Err(super::controller::OTHER.into()),
                 Ok(response) => Ok(chunk(&request,&response).and_then(|part| {
                     if expected.is_some_and(|(size,hash)| part.total != size || part.digest != hash) {
                         return Err(Copy::NotVerified);
@@ -159,12 +164,13 @@ fn collect_with(
                 })),
             }
         };
-        copies[index] = receive(&dir,name,fetch,|| available(&dir))?;
+        copies[index] = partials::receive(&dir, &r, index, &target.wire_sha, fetch, || available(&dir))?;
         // Keep the last successful binding even if a new download is interrupted.
         if expected.is_none() {
             checkpoint[index] = copies[index].clone();
             save_copies(db,&r,&checkpoint,now)?;
         }
+        partials::discard_staging(&dir, &r, index, &target.wire_sha, &copies[index]);
     }
     Ok(render(&dir,&copies,&reused))
 }
@@ -208,69 +214,6 @@ fn chunk(request:&Value, response:&Value) -> Result<Chunk,Copy> {
     let bytes = r["data_b64"].as_str().and_then(decode64).ok_or(Copy::Partial)?;
     if bytes.len() as u64 != expected || r["chunk_sha256"] != sha256(&bytes) { return Err(Copy::Partial); }
     Ok(Chunk { total,digest:digest.to_owned(),bytes })
-}
-
-fn receive(
-    dir:&Path, name:&str, fetch:impl Fn(u64)->Result<Result<Chunk,Copy>,String>,
-    free:impl Fn()->Option<u64>,
-) -> Result<Copy,String> {
-    let final_path = dir.join(name);
-    if let Some(length) = length(&final_path)? {
-        if length == 0 || length > MAX_FILE { return Ok(Copy::NotVerified); }
-        let Ok(last) = fetch(length)? else { return Ok(Copy::NotVerified) };
-        return Ok(if last.total == length && hash_file(&final_path,length)? == last.digest {
-            Copy::Complete { bytes:length,sha256:last.digest }
-        } else { Copy::NotVerified });
-    }
-
-    // Chunks are immutable. A crash can leave an incomplete temporary file,
-    // never a half-written chunk that could shift the next offset.
-    let mut parts = Vec::new();
-    let mut offset = 0;
-    while offset < MAX_FILE {
-        let path = dir.join(format!(".{name}.{offset}.part"));
-        let Some(n) = length(&path)? else { break };
-        if n == 0 || n > CHUNK as u64 || offset+n > MAX_FILE { return Ok(Copy::Partial); }
-        parts.push((path,n));
-        offset += n;
-        if n < CHUNK as u64 { break; }
-    }
-    let mut current = match fetch(offset)? { Ok(c) => c, Err(problem) => return Ok(problem) };
-    let reserve = (current.total * 2 - offset).div_ceil(1024*1024) + MIN_FREE_MIB;
-    if free().is_none_or(|n| n < reserve) { return Ok(Copy::LowDisk); }
-    loop {
-        if !current.bytes.is_empty() {
-            let path = dir.join(format!(".{name}.{offset}.part"));
-            publish(&path,|out| out.write_all(&current.bytes).map_err(|_| UNSAFE.to_owned()))?;
-            let n = current.bytes.len() as u64;
-            parts.push((path,n));
-            offset += n;
-        }
-        if offset == current.total { break; }
-        if current.bytes.is_empty() { return Ok(Copy::Partial); }
-        let next = match fetch(offset)? { Ok(c) => c, Err(problem) => return Ok(problem) };
-        if next.total != current.total || next.digest != current.digest { return Ok(Copy::Partial); }
-        current = next;
-    }
-    let assembled = publish(&final_path,|out| {
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        for (part,n) in &parts {
-            let mut data = Vec::new();
-            open_read_private(part)?.take(n+1).read_to_end(&mut data).map_err(|_| UNSAFE)?;
-            if data.len() as u64 != *n { return Err(UNSAFE.into()); }
-            hash.update(&data);
-            out.write_all(&data).map_err(|_| UNSAFE)?;
-        }
-        if hex(hash.finish().as_ref()) != current.digest { return Err("digest".into()); }
-        Ok(())
-    });
-    // Only discard this collector's staged names, never the final artifact.
-    if assembled.is_ok() || assembled.as_ref().err().map(String::as_str) == Some("digest") {
-        for (path,_) in parts { let _ = fs::remove_file(path); }
-    }
-    if assembled.is_err() { return Ok(Copy::Partial); }
-    if hash_file(&final_path,current.total)? != current.digest { return Ok(Copy::NotVerified); }
-    Ok(Copy::Complete { bytes:current.total,sha256:current.digest })
 }
 
 pub(super) fn hash_file(path:&Path, length:u64)->Result<String,String> {

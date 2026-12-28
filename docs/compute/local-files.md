@@ -9,3 +9,5 @@ Por sistema, el resumen separa los bytes locales que coinciden de los bytes del 
 Si se han comprobado los diez binarios de los recibos originales de una ejecución cerrada y los ZIP no figuraban como vencidos, verás una indicación para revisar manualmente la retención en GitHub. Antes, confirma y respalda los recibos y registros del proveedor. Una copia posterior al cierre no cambia esa evidencia original. Compute no borra nada ni declara que sea seguro eliminarlo.
 
 Una coincidencia local solo confirma que esos bytes coinciden con su recibo guardado. No certifica integración, no consulta GitHub ni el equipo Linux, no restaura un artefacto borrado y nunca ejecuta ni abre una interfaz de un binario.
+
+En una descarga Linux interrumpida, el contador de bytes parciales incluye solo los bloques consecutivos que vuelven a coincidir con sus huellas y con el manifiesto del intento. Puede aparecer incluso antes de que termine el primer archivo. No cuenta como binario recuperado: aún falta comprobar la huella final. Si los fragmentos son ilegibles o contradictorios, el comando lo indica sin modificarlos.
