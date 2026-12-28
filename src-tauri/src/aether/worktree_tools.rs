@@ -471,9 +471,9 @@ fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&F
             step(&format!("{subject}: {}", result.outcome.token()));
         }
     };
-    let report = match isolated_base {
-        Some((base, resolver)) => integrate::apply_verified_merge_resolving(&plan, base, &mut observe, resolver),
-        None => integrate::apply_batch(&plan, &mut observe),
+    let (report, measured_peaks) = match isolated_base {
+        Some((base, resolver)) => integrate::apply_verified_merge_resolving_with_memory_peaks(&plan, base, &mut observe, resolver),
+        None => integrate::apply_batch_with_memory_peaks(&plan, &mut observe),
     };
     let kind = match plan.verify {
         integrate::VerifyChoice::Quick => Some(crate::aether::compute::measurements::Kind::Quick),
@@ -481,7 +481,7 @@ fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&F
         integrate::VerifyChoice::None => None,
     };
     if let Some(kind) = kind.filter(|_| !measured_steps.is_empty()) {
-        crate::aether::compute::measurements::record_product_steps(kind, &measured_steps);
+        crate::aether::compute::measurements::record_product_steps(kind, &measured_steps, &measured_peaks);
     }
     if !report.refused.is_empty() {
         return Err(format!("integración rechazada: {}", report.refused.join("; ")));
@@ -541,12 +541,12 @@ fn run_integration(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&F
         ));
     }
     step(&format!("recompilando {}", plan.base.branch));
-    let build_report = verify::run(base_wt, &build_plan, &mut |event| verification_step(&format!("recompilación de {}", plan.base.branch), &event, &mut |s| {
+    let (build_report, build_peaks) = verify::run_with_memory_peaks(base_wt, &build_plan, &mut |event| verification_step(&format!("recompilación de {}", plan.base.branch), &event, &mut |s| {
         step(s);
         show("Recompilación", s);
     }));
     crate::aether::compute::measurements::record_product_steps(
-        crate::aether::compute::measurements::Kind::Build, &build_report.steps,
+        crate::aether::compute::measurements::Kind::Build, &build_report.steps, &build_peaks,
     );
     let step_lines: Vec<String> = build_report.steps.iter().map(step_summary).collect();
     match build_report.outcome() {

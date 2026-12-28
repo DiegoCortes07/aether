@@ -11,14 +11,31 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         return apply(plan, observer);
     }
     let Some(base_worktree) = plan.base_worktree.as_deref() else { return apply(plan, observer) };
-    apply_candidate(plan, base_worktree, None, observer, None)
+    apply_candidate(plan, base_worktree, None, observer, None, None)
+}
+
+/// Opt-in variant that returns process-tree memory observations separately from
+/// the public integration report. Policy and queue behavior are unchanged.
+pub fn apply_batch_with_memory_peaks(
+    plan: &Plan,
+    observer: &mut dyn FnMut(Progress),
+) -> (Report, Vec<verify::MemoryPeak>) {
+    if !plan.verifies_batch() {
+        return super::apply_with_memory_peaks(plan, observer);
+    }
+    let Some(base_worktree) = plan.base_worktree.as_deref() else {
+        return super::apply_with_memory_peaks(plan, observer);
+    };
+    let mut peaks = Vec::new();
+    let report = apply_candidate(plan, base_worktree, None, observer, None, Some(&mut peaks));
+    (report, peaks)
 }
 
 /// Strict, opt-in execution for an approved project. Even a single diverged
 /// branch must be checked on a detached candidate, never on the agent's tree.
 /// Refuse rather than falling back to a per-branch update or cleanup.
 pub fn apply_verified_merge(plan: &Plan, approved_base: &str, observer: &mut dyn FnMut(Progress)) -> Report {
-    verified_candidate(plan, approved_base, observer, None)
+    verified_candidate(plan, approved_base, observer, None, None)
 }
 
 /// Strict verified merge with an opt-in text-conflict resolver. Only genuine text
@@ -29,7 +46,19 @@ pub fn apply_verified_merge_resolving(
     observer: &mut dyn FnMut(Progress),
     resolver: &mut ConflictResolver<'_>,
 ) -> Report {
-    verified_candidate(plan, approved_base, observer, Some(resolver))
+    verified_candidate(plan, approved_base, observer, Some(resolver), None)
+}
+
+/// Strict verified merge with per-step memory observations and a conflict resolver.
+pub fn apply_verified_merge_resolving_with_memory_peaks(
+    plan: &Plan,
+    approved_base: &str,
+    observer: &mut dyn FnMut(Progress),
+    resolver: &mut ConflictResolver<'_>,
+) -> (Report, Vec<verify::MemoryPeak>) {
+    let mut peaks = Vec::new();
+    let report = verified_candidate(plan, approved_base, observer, Some(resolver), Some(&mut peaks));
+    (report, peaks)
 }
 
 fn verified_candidate(
@@ -37,13 +66,14 @@ fn verified_candidate(
     approved_base: &str,
     observer: &mut dyn FnMut(Progress),
     resolver: Option<&mut ConflictResolver<'_>>,
+    peaks: Option<&mut Vec<verify::MemoryPeak>>,
 ) -> Report {
     let refuse = |reason: &str| Report { results: Vec::new(), refused: vec![reason.to_owned()] };
     let Some(base_worktree) = plan.base_worktree.as_deref() else { return refuse("no hay worktree para la base") };
     if approved_base.is_empty() || !strict_merge_plan(plan) {
         return refuse("el plan no permite una fusión aislada con verificación completa");
     }
-    apply_candidate(plan, base_worktree, Some(approved_base), observer, resolver)
+    apply_candidate(plan, base_worktree, Some(approved_base), observer, resolver, peaks)
 }
 
 fn strict_merge_plan(plan: &Plan) -> bool {
@@ -53,8 +83,15 @@ fn strict_merge_plan(plan: &Plan) -> bool {
         && !plan.entries.is_empty() && plan.entries.iter().all(|e| e.action == Action::Integrate && e.head.is_some())
 }
 
-fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str>, observer: &mut dyn FnMut(Progress), mut resolver: Option<&mut super::ConflictResolver<'_>>) -> Report {
-    let run = Run { plan, base_worktree };
+fn apply_candidate(
+    plan: &Plan,
+    base_worktree: &Path,
+    approved_base: Option<&str>,
+    observer: &mut dyn FnMut(Progress),
+    mut resolver: Option<&mut super::ConflictResolver<'_>>,
+    mut peaks: Option<&mut Vec<verify::MemoryPeak>>,
+) -> Report {
+    let run = Run { plan, base_worktree, peaks: None };
     let first = plan.entries.iter().position(|entry| entry.action == Action::Integrate).unwrap();
     let mut failure = None;
     let mut evidence = None;
@@ -119,7 +156,18 @@ fn apply_candidate(plan: &Plan, base_worktree: &Path, approved_base: Option<&str
         }
         run.batch_unchanged(&before)?;
         run.nothing_overwritten_ref(&candidate)?;
-        let verification = verify::run(&path, plan.verification.as_ref().unwrap(), &mut |event| observer(Progress::Verification(event)));
+        let mut forward = |event| observer(Progress::Verification(event));
+        let verification = if let Some(peaks) = peaks.as_deref_mut() {
+            let (report, observed) = verify::run_with_memory_peaks(
+                &path,
+                plan.verification.as_ref().unwrap(),
+                &mut forward,
+            );
+            peaks.extend(observed);
+            report
+        } else {
+            verify::run(&path, plan.verification.as_ref().unwrap(), &mut forward)
+        };
         let passed = verification.outcome() == verify::Outcome::Passed;
         if !passed {
             let mut result = EntryResult::new(&plan.entries[first], Outcome::VerificationFailed,

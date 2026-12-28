@@ -23,7 +23,13 @@ use std::{
 };
 
 mod batch;
-pub use batch::{apply_batch, apply_verified_merge, apply_verified_merge_resolving};
+pub use batch::{
+    apply_batch,
+    apply_batch_with_memory_peaks,
+    apply_verified_merge,
+    apply_verified_merge_resolving,
+    apply_verified_merge_resolving_with_memory_peaks,
+};
 
 /// Refuses a candidate that would replace an untracked or ignored path in the target worktree.
 /// Shared by batch integration and the single-mission `/merge` path.
@@ -570,6 +576,25 @@ pub enum Progress<'a> {
 
 /// Executes a plan. This is the explicit confirmation: nothing asks again.
 pub fn apply(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
+    apply_inner(plan, observer, None)
+}
+
+/// Optional measurement path for callers that already record local step results.
+/// The ordinary apply path and all integration policy remain unchanged.
+pub fn apply_with_memory_peaks(
+    plan: &Plan,
+    observer: &mut dyn FnMut(Progress),
+) -> (Report, Vec<verify::MemoryPeak>) {
+    let mut peaks = Vec::new();
+    let report = apply_inner(plan, observer, Some(&mut peaks));
+    (report, peaks)
+}
+
+fn apply_inner(
+    plan: &Plan,
+    observer: &mut dyn FnMut(Progress),
+    peaks: Option<&mut Vec<verify::MemoryPeak>>,
+) -> Report {
     let mut report = Report { results: Vec::new(), refused: Vec::new() };
     // Facts may have changed since the plan was shown; the preconditions are read again.
     let blockers = base_blockers(&plan.checkout, &plan.base);
@@ -589,7 +614,7 @@ pub fn apply(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         }
     };
 
-    let run = Run { plan, base_worktree: &base_worktree };
+    let mut run = Run { plan, base_worktree: &base_worktree, peaks };
     let mut stopped = false;
     for entry in &plan.entries {
         let result = match entry.action {
@@ -617,6 +642,7 @@ pub fn apply(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
 struct Run<'a> {
     plan: &'a Plan,
     base_worktree: &'a Path,
+    peaks: Option<&'a mut Vec<verify::MemoryPeak>>,
 }
 
 impl Run<'_> {
@@ -650,7 +676,7 @@ impl Run<'_> {
         Ok(facts)
     }
 
-    fn integrate(&self, entry: &PlanEntry, observer: &mut dyn FnMut(Progress)) -> EntryResult {
+    fn integrate(&mut self, entry: &PlanEntry, observer: &mut dyn FnMut(Progress)) -> EntryResult {
         let Some(branch) = entry.branch.as_deref() else { return EntryResult::new(entry, Outcome::Skipped, entry.reason.clone()) };
         // 1. The base moved with every earlier integration: read this branch again.
         let facts = match self.recheck(entry, branch) {
@@ -757,8 +783,8 @@ impl Run<'_> {
     }
 
     /// Steps 2 to 5 for one branch checked out at `worktree`.
-    fn integrate_in(&self, entry: &PlanEntry, branch: &str, facts: &Entry, worktree: &Path, observer: &mut dyn FnMut(Progress)) -> EntryResult {
-        let base = self.base();
+    fn integrate_in(&mut self, entry: &PlanEntry, branch: &str, facts: &Entry, worktree: &Path, observer: &mut dyn FnMut(Progress)) -> EntryResult {
+        let base = self.plan.base.branch.as_str();
         let rebase = self.plan.strategy == Strategy::Rebase;
         let mut updated = false;
 
@@ -803,7 +829,14 @@ impl Run<'_> {
             Err(problem) => return EntryResult::new(entry, Outcome::Failed, format!("{problem}; no se integró")),
         };
         let verification = self.plan.verification.as_ref().map(|steps| {
-            verify::run(worktree, steps, &mut |event| observer(Progress::Verification(event)))
+            let mut forward = |event| observer(Progress::Verification(event));
+            if let Some(peaks) = self.peaks.as_deref_mut() {
+                let (report, observed) = verify::run_with_memory_peaks(worktree, steps, &mut forward);
+                peaks.extend(observed);
+                report
+            } else {
+                verify::run(worktree, steps, &mut forward)
+            }
         });
         // Check even a failed step: it may have moved the branch or left edits to recover.
         let unchanged = self.check_gate(worktree, branch, &candidate, &base_before);

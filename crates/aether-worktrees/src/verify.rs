@@ -18,6 +18,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod peak;
+pub use peak::MemoryPeak;
+
 /// Per-step limit when the config sets none.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 /// How much of a step's output its result keeps.
@@ -285,9 +288,29 @@ pub enum Event<'a> {
 
 /// Runs the plan in the checkout whose top level is `checkout`.
 pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Report {
+    run_inner(checkout, plan, observer, false).0
+}
+
+/// Runs the same plan and event flow as [`run`], collecting per-step memory
+/// peaks separately so the public `StepResult` literal contract stays intact.
+pub fn run_with_memory_peaks(
+    checkout: &Path,
+    plan: &Plan,
+    observer: &mut dyn FnMut(Event),
+) -> (Report, Vec<MemoryPeak>) {
+    run_inner(checkout, plan, observer, true)
+}
+
+fn run_inner(
+    checkout: &Path,
+    plan: &Plan,
+    observer: &mut dyn FnMut(Event),
+    collect_memory: bool,
+) -> (Report, Vec<MemoryPeak>) {
     let mut report = Report { level: plan.level, source: plan.source, steps: Vec::new(), not_run: Vec::new() };
+    let mut peaks = Vec::new();
     if plan.steps.is_empty() {
-        return report;
+        return (report, peaks);
     }
     let checkout_name = checkout.file_name().and_then(OsStr::to_str).unwrap_or("checkout");
     let label = if plan.level == Level::Build {
@@ -311,8 +334,9 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
                 step: plan.steps[0].clone(), status: StepStatus::Failed, exit_code: None,
                 duration: Duration::ZERO, accelerator: None, output_tail: line, failed_tests: Vec::new(),
             });
+            peaks.push(MemoryPeak::Unknown("process_not_started"));
             report.not_run = plan.steps[1..].to_vec();
-            return report;
+            return (report, peaks);
         }
     };
     let held_slot = guard.as_ref().map(semaphore::Guard::held_env_value);
@@ -323,10 +347,11 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
         let accelerator = accelerator_for_step(step, plan);
         let applied = accelerator.map(|accelerator| format!("{}={}", accelerator.variable, accelerator.value));
         observer(Event::StepStarted { index, total: plan.steps.len(), step, accelerator: applied.as_deref() });
-        let result = run_step(checkout, step, plan, accelerator, applied, held_slot, observer);
+        let (result, peak) = run_step(checkout, step, plan, accelerator, applied, held_slot, collect_memory, observer);
         observer(Event::StepFinished { result: &result });
         let passed = result.status == StepStatus::Passed;
         report.steps.push(result);
+        peaks.push(peak);
         if !passed {
             report.not_run = plan.steps[index + 1..].to_vec();
             break;
@@ -334,7 +359,7 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
     }
     write_receipt(checkout, &report, start_head.as_deref());
     drop(guard);
-    report
+    (report, peaks)
 }
 
 /// A way to make one project type's steps faster by pointing an environment variable at a tool
@@ -430,8 +455,9 @@ fn run_step(
     accelerator: Option<&Accelerator>,
     applied: Option<String>,
     held_slot: Option<&str>,
+    collect_memory: bool,
     observer: &mut dyn FnMut(Event),
-) -> StepResult {
+) -> (StepResult, MemoryPeak) {
     let started = Instant::now();
     let mut tail = Tail::default();
     let mut failed_tests = FailedTestCollector::default();
@@ -441,13 +467,13 @@ fn run_step(
         tail.push(line);
     };
 
-    let (status, exit_code) = match start_step(checkout, step, plan, accelerator, held_slot) {
+    let (status, exit_code, peak) = match start_step(checkout, step, plan, accelerator, held_slot, collect_memory) {
         // A step that cannot even start explains why where its output would have been.
         Err(problem) => {
             deliver(true, problem, &mut tail, &mut failed_tests);
-            (StepStatus::Failed, None)
+            (StepStatus::Failed, None, MemoryPeak::Unknown("process_not_started"))
         }
-        Ok(mut child) => {
+        Ok((mut child, monitor)) => {
             let (sender, lines) = mpsc::channel::<(bool, String)>();
             forward_lines(child.stdout.take(), false, sender.clone());
             forward_lines(child.stderr.take(), true, sender);
@@ -475,15 +501,17 @@ fn run_step(
                 deliver(from_stderr, line, &mut tail, &mut failed_tests);
             }
 
-            match (timed_out, exit.and_then(|status| status.code())) {
+            let (status, exit_code) = match (timed_out, exit.and_then(|status| status.code())) {
                 (true, _) => (StepStatus::TimedOut, None),
                 (false, Some(0)) => (StepStatus::Passed, Some(0)),
                 (false, code) => (StepStatus::Failed, code),
-            }
+            };
+            let peak = monitor.map_or(MemoryPeak::Unknown("measurement_not_requested"), |monitor| monitor.sample());
+            (status, exit_code, peak)
         }
     };
     let failed_tests = if status == StepStatus::Passed { Vec::new() } else { failed_tests.into_vec() };
-    StepResult {
+    (StepResult {
         step: step.clone(),
         status,
         exit_code,
@@ -491,11 +519,18 @@ fn run_step(
         accelerator: applied,
         output_tail: tail.text(),
         failed_tests,
-    }
+    }, peak)
 }
 
 /// Starts the step's process with piped output, or says why it cannot be started.
-fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>, held_slot: Option<&str>) -> Result<Child, String> {
+fn start_step(
+    checkout: &Path,
+    step: &Step,
+    plan: &Plan,
+    accelerator: Option<&Accelerator>,
+    held_slot: Option<&str>,
+    collect_memory: bool,
+) -> Result<(Child, Option<peak::Monitor>), String> {
     let cwd = if step.cwd.is_empty() { checkout.to_path_buf() } else { checkout.join(&step.cwd) };
     if !cwd.is_dir() {
         return Err(format!("no existe el directorio {} del paso (cwd) dentro del checkout", step.cwd_label()));
@@ -518,7 +553,15 @@ fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Ac
     if let Some(held) = held_slot {
         command.env(semaphore::HELD_ENV, held);
     }
-    command.spawn().map_err(|error| format!("no se pudo ejecutar {}: {error}", step.argv[0]))
+    if collect_memory {
+        peak::spawn(&mut command)
+            .map(|(child, monitor)| (child, Some(monitor)))
+            .map_err(|error| format!("no se pudo ejecutar {}: {error}", step.argv[0]))
+    } else {
+        command.spawn()
+            .map(|child| (child, None))
+            .map_err(|error| format!("no se pudo ejecutar {}: {error}", step.argv[0]))
+    }
 }
 
 /// Sends every line of `stream` to `sender` from its own thread. Output that is not UTF-8

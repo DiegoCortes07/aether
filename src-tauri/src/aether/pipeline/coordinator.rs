@@ -71,9 +71,9 @@ fn quick_verify(worktree: &Path) -> Result<(), String> {
     let governing = config::load(worktree)?;
     let plan = verify::plan(worktree, &governing, verify::Level::Quick);
     if plan.steps.is_empty() { return Err("no hay verificación rápida configurada ni detectada".to_owned()); }
-    let report = verify::run(worktree, &plan, &mut |_| {});
+    let (report, peaks) = verify::run_with_memory_peaks(worktree, &plan, &mut |_| {});
     crate::aether::compute::measurements::record_product_steps(
-        crate::aether::compute::measurements::Kind::Quick, &report.steps,
+        crate::aether::compute::measurements::Kind::Quick, &report.steps, &peaks,
     );
     match report.outcome() {
         verify::Outcome::Passed => Ok(()),
