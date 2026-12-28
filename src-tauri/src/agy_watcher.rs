@@ -416,15 +416,19 @@ impl AgyWatcher {
         });
 
         // A replay this file asked for and has not had yet (`replay_history`): it reads the file's history.
-        let replay_due = |f: &Followed| !f.replayed && f.history_until > 0 && !replay.is_empty()
-            && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()));
+        // Replaying a parent conversation also replays its preexisting subagent children so they appear nested.
+        let wants = |id: &str| replay.contains(id) || id.strip_prefix("agy:").is_some_and(|raw| replay.contains(raw));
+        let replay_due = |f: &Followed, spawned: &HashMap<String, AgySubagentMeta>| !f.replayed && f.history_until > 0 && !replay.is_empty()
+            && (wants(f.parser.session_id())
+                || f.parser.parent_session_id().is_some_and(wants)
+                || spawned.get(&f.conversation).is_some_and(|m| wants(&m.parent_session_id)));
         for path in order {
             // Nothing to read and nothing to emit: same length, everything read, no replay due and no subagent metadata
             // to attach. Then the guard is skipped too (about five lookups per file, twice a second); it runs again
             // before any read, on the first tick the file changes or has something else to do.
             let Ok(meta) = std::fs::metadata(&path) else { continue; };
             let idle = files.get(&path).is_some_and(|f| meta.len() == f.last_len && f.cursor.offset() == f.last_len
-                && !replay_due(f) && !spawned.contains_key(&f.conversation));
+                && !replay_due(f, &spawned) && !spawned.contains_key(&f.conversation));
             if idle { continue; }
             if !controlled_file(&path) { continue; }
             let Ok(meta) = std::fs::metadata(&path) else { continue; };
@@ -440,7 +444,8 @@ impl AgyWatcher {
                     f.replayed = true;
                 }
                 f.last_len = meta.len();
-                if replay_due(f) {
+                let was_replayed = f.replayed;
+                if replay_due(f, &spawned) {
                     f.replayed = true;
                     if !f.parser.is_hidden() {
                         replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
@@ -448,12 +453,12 @@ impl AgyWatcher {
                 }
                 let mut held_meta: Option<crate::model::AgentEvent> = None;
                 let now = now_ms();
-                let had_emitted = f.replayed && f.cursor.offset() > 0;
+                let had_emitted = was_replayed && f.cursor.offset() > 0;
                 if let Some(m) = spawned.get(&f.conversation) {
                     if let Some(ev) = f.parser.attach_meta(m, now) {
                         if had_emitted {
                             pending.push(ev);
-                        } else {
+                        } else if replay_self.is_none() {
                             // A child that was never emitted yet: its metadata (role, model, parent brief) goes out only together
                             // with the first lines it really produces, never alone for a purely historical child.
                             held_meta = Some(ev);
@@ -1079,6 +1084,86 @@ mod tests {
                 && e.effort.as_deref() == Some("high")
         }));
         let _ = std::fs::remove_dir_all(&agy_dir);
+    }
+
+    #[test]
+    fn agy_watcher_replays_preexisting_subagent_children_when_parent_is_replayed() {
+        let root = std::env::temp_dir().join(format!("agy-replay-kids-{}", uuid::Uuid::new_v4()));
+        let parent_path = root.join("parent-1/.system_generated/logs/transcript.jsonl");
+        let child_path = root.join("child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(child_path.parent().unwrap()).unwrap();
+
+        let parent_user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-03T02:49:30Z","content":"investigate subagents"}"#;
+        let parent_invoke = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-11-03T02:49:35Z",
+            "content": "Delegating",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": {
+                    "Model": "\"flash\"",
+                    "Prompt": "\"Map codebase\"",
+                    "Role": "\"Codebase Researcher\"",
+                    "TypeName": "\"research\""
+                }
+            }]
+        }).to_string();
+        let parent_created = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-11-03T02:49:36Z",
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\"\n}\n"
+        }).to_string();
+        std::fs::write(&parent_path, format!("{parent_user}\n{parent_invoke}\n{parent_created}\n")).unwrap();
+
+        let child_step0 = serde_json::json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-11-03T02:49:37Z",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Map codebase\n</SYSTEM_MESSAGE>"
+        }).to_string();
+        let child_done = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-11-03T02:50:10Z",
+            "content": "Mapped"
+        }).to_string();
+        std::fs::write(&child_path, format!("{child_step0}\n{child_done}\n")).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![root.clone()]);
+        w.scan();
+        w.follow_once();
+        assert!(events.lock().unwrap().is_empty(), "preexisting parent and child stay silent until replayed");
+
+        w.replay_history(["agy:parent-1".to_string()]);
+        w.follow_once();
+
+        let seen = events.lock().unwrap();
+        assert!(seen.iter().any(|e| e.session_id == "agy:parent-1"), "parent history is replayed");
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "agy:child-1").collect();
+        assert!(!child_evs.is_empty(), "preexisting subagent child replays alongside its parent");
+        assert!(child_evs.iter().all(|e| {
+            e.parent_session_id.as_deref() == Some("agy:parent-1")
+                && e.actor.as_deref() == Some("Codebase Researcher")
+                && e.model.as_deref() == Some("flash")
+        }), "replayed child events carry parent, role, and model: {child_evs:?}");
+        assert!(child_evs.iter().any(|e| e.kind == Kind::TurnEnd), "replayed child preserves its turn end");
+        assert!(child_evs.iter().all(|e| e.id != "agy:child-1:meta"),
+            "replaying a historical child must not emit a synthetic live SessionStart: {child_evs:?}");
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time in ms (civil-from-days), so fixtures can be recent.

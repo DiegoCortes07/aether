@@ -86,6 +86,8 @@ impl SubState {
 /// One sub-agent of the selected session, of either shape (a child session, or one that lives inside the session).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Sub {
+    /// Raw internal session/actor key for matching against radar rows; never rendered.
+    pub(super) key: String,
     pub(super) id: String,
     /// What it was launched as (`Explore`, `general-purpose`, …), or «subagente».
     pub(super) role: String,
@@ -164,6 +166,7 @@ impl Sub {
             _ => seen.ended_ms.unwrap_or(seen.last_ms),
         };
         Sub {
+            key: seen.key.clone(),
             id: seen.id.clone(),
             role: seen.role.as_deref().and_then(field).unwrap_or_else(|| NO_ROLE.to_owned()),
             model: seen.model.as_deref().and_then(field),
@@ -236,13 +239,13 @@ impl Model {
     }
 }
 
-/// Only the role labels of `id`'s sub-agents (`sub.id -> role`), without building the parent's full `Model`,
+/// Only the role labels of `id`'s sub-agents (`sub.key -> role`), without building the parent's full `Model`,
 /// `radar::detail`, mascot, modified files, last message, or last prompt.
 pub(super) fn subagent_roles(events: &[AgentEvent], rows: &[SessionRow], id: &str, now: u64) -> Option<std::collections::HashMap<String, String>> {
     fn collect(subs: &[agents::SubAgent], roles: &mut std::collections::HashMap<String, String>) {
         for seen in subs {
             let role = seen.role.as_deref().and_then(field).unwrap_or_else(|| NO_ROLE.to_owned());
-            roles.insert(seen.id.clone(), role);
+            roles.insert(seen.key.clone(), role);
             collect(&seen.subagents, roles);
         }
     }

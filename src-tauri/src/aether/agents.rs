@@ -155,6 +155,10 @@ fn act(events: &[&AgentEvent]) -> Act {
 }
 
 fn act_mode(events: &[&AgentEvent], detailed: bool) -> Act {
+    act_stream(events, detailed, false)
+}
+
+fn act_stream(events: &[&AgentEvent], detailed: bool, turn_ends_stream: bool) -> Act {
     let tool_of = |e: &AgentEvent| clean(e.tool.as_deref().unwrap_or("tool"), 40);
     let mut a = Act { first_ts: events.first().map_or(0, |e| e.ts), ..Act::default() };
     let mut activity: VecDeque<&AgentEvent> = if detailed { VecDeque::with_capacity(KEPT_ACTIVITY + 1) } else { VecDeque::new() };
@@ -177,7 +181,11 @@ fn act_mode(events: &[&AgentEvent], detailed: bool) -> Act {
         a.first_ts = a.first_ts.min(e.ts);
         a.last_ts = a.last_ts.max(e.ts);
         if e.model.is_some() { model = e.model.as_ref(); }
-        if a.label.is_none() { a.label = e.actor.clone(); }
+        if let Some(actor) = e.actor.as_deref().filter(|s| !s.trim().is_empty()) {
+            if a.label.is_none() || (a.label.as_deref() == Some("subagent") && actor != "subagent") {
+                a.label = Some(actor.to_owned());
+            }
+        }
         let tool = e.tool.as_deref().unwrap_or("tool");
         if detailed {
             if matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) {
@@ -229,7 +237,18 @@ fn act_mode(events: &[&AgentEvent], detailed: bool) -> Act {
                 if let Some(started) = started { over = Some((started, *e)); }
                 if let Some(at) = e.call_id.as_deref().and_then(|id| cmd_of.get(id)) { cmds[*at].2 = e.status; }
             }
-            Kind::TurnEnd => open.clear(),
+            Kind::ModelCall if turn_ends_stream => { a.ended = None; a.errored = false; }
+            Kind::TurnEnd => {
+                open.clear();
+                if turn_ends_stream {
+                    let status = if e.detail.as_deref() == Some(crate::model::TURN_ABORTED) {
+                        None
+                    } else {
+                        e.status
+                    };
+                    a.ended = Some(status);
+                }
+            }
             Kind::Error => a.errored = true,
             _ => {}
         }
@@ -626,7 +645,8 @@ impl<'a> Ctx<'a> {
     fn session_act_mode(&self, id: &str, detailed: bool) -> Act {
         let row = self.rows[id];
         let evs = self.events_of(id);
-        let mut a = act_mode(&own_events(row.parent.is_some(), evs), detailed);
+        let is_child = row.parent.is_some();
+        let mut a = act_stream(&own_events(is_child, evs), detailed, is_child);
         // Includes actor activity but excludes replayed lineage and retained
         // metadata. Use the same clock for state, "now" and lastActivityAt.
         a.last_ts = row.last_ts;
@@ -760,6 +780,8 @@ pub(crate) struct Message {
 /// `executing`, `Actors::brief`), so the terminal and AETHER never disagree about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubAgent {
+    /// Raw internal session/actor key for matching against radar rows; never displayed or serialized.
+    pub(crate) key: String,
     pub(crate) id: String,
     /// What it was launched as (`Explore`, `general-purpose`, …); `None` when nothing named it.
     pub(crate) role: Option<String>,
@@ -883,10 +905,11 @@ fn seen_commands(a: &Act) -> Vec<Command> {
 }
 
 /// A sub-agent from what it did, with the same cleaning and the same caps `child_view` and `actors` apply.
-fn seen(id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64, subagents: Vec<SubAgent>) -> SubAgent {
+fn seen(key: String, id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64, subagents: Vec<SubAgent>) -> SubAgent {
     let st = state(a, now);
     let (started, ended) = span(a, st);
     SubAgent {
+        key,
         id,
         role: a.label.as_deref().map(|l| clean(l, 30)),
         model: model.map(|m| clean(m, 40)),
@@ -920,7 +943,7 @@ impl Ctx<'_> {
     fn child_seen(&self, id: &str, depth: usize) -> SubAgent {
         let a = self.session_act(id);
         let nested = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_seen(c, depth + 1)).collect();
-        seen(ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
+        seen(id.to_owned(), ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
     }
 
     /// `actors`, typed.
@@ -929,7 +952,7 @@ impl Ctx<'_> {
         actors.ids.iter().map(|&id| {
             let a = actors.act(id);
             let linked = actors.brief(id);
-            seen(clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())
+            seen(id.to_owned(), clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())
         }).collect()
     }
 }

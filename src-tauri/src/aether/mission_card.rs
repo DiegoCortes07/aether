@@ -212,7 +212,7 @@ mod tests {
     fn a_card_says_where_its_task_is_and_then_the_call_its_agent_is_at() {
         let call = |tool: &str, on: &str, ts: u64, ok: Option<bool>| Activity { ts, tool: tool.into(), detail: Some(on.into()), ended: ok.is_some(), ok };
         let sub = |role: Option<&str>, at: Option<Activity>, subagents: Vec<SubAgent>| SubAgent {
-            id: "s".into(), role: role.map(str::to_owned), model: None, state: "working", open: None, at, task: None, started_ms: None,
+            key: "s".into(), id: "s".into(), role: role.map(str::to_owned), model: None, state: "working", open: None, at, task: None, started_ms: None,
             ended_ms: None, last_ms: 0, files: vec![], commands: vec![], activity: vec![], messages: vec![], subagents,
         };
         let seen = |at: Option<Activity>, subagents: Vec<SubAgent>| Observed { open: vec![], at, commands: vec![], subagents };

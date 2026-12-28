@@ -467,7 +467,7 @@ const WORKTREE_LINK_TTL: Duration = Duration::from_secs(60);
 
 fn collect_sub_roles(subs: &[detail::Sub], out: &mut std::collections::HashMap<String, String>) {
     for sub in subs {
-        out.insert(sub.id.clone(), sub.role.clone());
+        out.insert(sub.key.clone(), sub.role.clone());
         collect_sub_roles(&sub.subs, out);
     }
 }
