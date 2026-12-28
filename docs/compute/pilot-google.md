@@ -2,7 +2,7 @@
 
 Qué se probó de verdad, qué falló y qué hay que corregir. Cada fila indica si es una **observación** en la VM o una **lectura** de código o manuales. El alcance de los pilotos está en [Qué falta comprobar](pilots.md).
 
-**Estado (2026-12-28):** la VM está creada y activa, con la configuración prevista según la ficha de la consola que pegó el usuario. Aún no hay sonda SSH de Aether, compilación remota ni sesión de Codex. El nodo instalado sale de `68432ac7`, sin publicar en GitHub.
+**Estado (2026-12-28):** la VM está creada y activa, con la configuración prevista según la ficha de la consola que pegó el usuario. Codex tiene sesión propia en la VM y completó una prueba a mano. Aún no hay sonda SSH de Aether, encargo con `/llevar` ni compilación remota. El nodo instalado sale de `68432ac7`, sin publicar en GitHub.
 
 ## Pasos
 
@@ -15,7 +15,7 @@ Qué se probó de verdad, qué falló y qué hay que corregir. Cada fila indica 
 | 5. Alta con `/equipos`, sonda SSH y permiso del proyecto | Pendiente |
 | 6. Corte y vínculo con `/gasto manual` | Pendiente |
 | 7. Primera compilación remota | Pendiente |
-| 8. Agentes en la VM | Se adelanta a la compilación. Cuentas creadas: una exclusiva para Codex 0.180.0 (se probará con `/llevar`) y otra para abrir a mano Claude 2.1.352 y Antigravity 1.6.4. `bwrap`, el aislamiento que usa Codex, funciona dentro de una unidad con los límites del nodo. Falta iniciar sesión |
+| 8. Agentes en la VM | Se adelanta a la compilación. Cuentas creadas: una exclusiva para Codex 0.180.0 (se probará con `/llevar`) y otra para abrir a mano Claude 2.1.352 y Antigravity 1.6.4. `bwrap`, el aislamiento que usa Codex, funciona dentro de una unidad con los límites del nodo. Codex: sesión de ChatGPT iniciada con código de dispositivo; `codex exec --sandbox workspace-write`, lanzado a mano, creó el archivo pedido con el modelo `gpt-6.3-astra`. Falta el mismo recorrido con `/llevar`, y entrar en Claude y Antigravity |
 | 9. Apagar, revisar discos, IP y cargos | Pendiente |
 
 ## Máquina elegida
