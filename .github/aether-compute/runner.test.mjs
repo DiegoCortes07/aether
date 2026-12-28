@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, sourceStateReason, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
+import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, sourceStateReason, createResourceSampler, waitForCommand, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
 
@@ -30,6 +30,59 @@ test('candidate source evidence requires exact HEAD and no tracked, indexed, or 
   // A later clean checkout cannot re-attribute products made in a dirty step.
   assert.equal(sourceStateReason(commit, commit, '', true, [{ step: 'candidate_source' }]), 'candidate_previously_changed');
   assert.equal(sourceStateReason(commit, commit, '', true, [{ step: 'full_suite' }]), null);
+});
+
+test('command observation waits for close, preserving nonzero and launch errors', async () => {
+  const callbacks = {};
+  const observed = waitForCommand(() => ({ once(event, fn) { callbacks[event] = fn; } }));
+  callbacks.close(7);
+  assert.deepEqual(await observed, { status: 7, error: null });
+
+  const unavailable = new Error('launch');
+  const failed = waitForCommand(() => ({ once(event, fn) { callbacks[event] = fn; } }));
+  callbacks.error(unavailable);
+  callbacks.close(-1);
+  assert.deepEqual(await failed, { status: null, error: unavailable });
+  assert.deepEqual(await waitForCommand(() => { throw unavailable; }), { status: null, error: unavailable });
+});
+
+test('resource sampler reports bounded low free memory and volume with the initial total', () => {
+  const samples = [
+    { memory: { total_mib: 8192, free_mib: 4096 }, volume: { total_mib: 100000, free_mib: 80000 } },
+    { memory: { total_mib: 8192, free_mib: 3072 }, volume: { total_mib: 100000, free_mib: 50000 } },
+  ];
+  const sampler = createResourceSampler(() => samples.shift());
+  sampler.sample();
+  sampler.sample();
+  assert.deepEqual(sampler.finish(), {
+    scope: 'runner-v1', period_ms: 2000, count: 2,
+    memory: { total_mib: 8192, start_free_mib: 4096, low_free_mib: 3072 },
+    volume: { total_mib: 100000, start_free_mib: 80000, low_free_mib: 50000 },
+  });
+});
+
+test('resource sampler nulls only unavailable, changing, oversized, or failed metric categories', () => {
+  const samples = [
+    { memory: { total_mib: 4096, free_mib: 2000 }, volume: { total_mib: 100000, free_mib: 90000 } },
+    { memory: { total_mib: 4096, free_mib: 1500 }, volume: { total_mib: 100001, free_mib: 80000 } },
+  ];
+  const sampler = createResourceSampler(() => samples.shift());
+  sampler.sample();
+  sampler.sample();
+  assert.equal(sampler.finish().memory.low_free_mib, 1500);
+  assert.equal(sampler.finish().volume, null);
+
+  let calls = 0;
+  const unavailable = createResourceSampler(() => {
+    calls += 1;
+    if (calls === 1) throw new Error('do not retain this text');
+    return { memory: { total_mib: 2 ** 30 + 1, free_mib: 1 }, volume: null };
+  });
+  unavailable.sample();
+  unavailable.sample();
+  assert.deepEqual(unavailable.finish(), {
+    scope: 'runner-v1', period_ms: 2000, count: 2, memory: null, volume: null,
+  });
 });
 
 function elf64X64() {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { maxGlibc, exceeds } from '../../scripts/check-glibc.mjs';
@@ -15,6 +16,9 @@ const MAX_OUTPUT_BYTES = 96 * 1024 * 1024;
 const MAX_SINGLE_OUTPUT_BYTES = 128 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 512 * 1024;
 const MAX_FAILED_TEST_BYTES = 128 * 1024;
+const RESOURCE_SAMPLE_PERIOD_MS = 2000;
+const MAX_RESOURCE_SAMPLES = 10000;
+const MAX_RESOURCE_MIB = 2 ** 30;
 const CHILD_ENV_NAMES = new Set([
   'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE',
   'LOCALAPPDATA', 'APPDATA', 'CARGO_HOME', 'RUSTUP_HOME', 'SYSTEMDRIVE',
@@ -232,6 +236,87 @@ export function sourceStateReason(expectedHead, actualHead, statusOutput, availa
   return null;
 }
 
+function validResourceMetric(metric) {
+  return metric && Number.isInteger(metric.total_mib) && metric.total_mib > 0 && metric.total_mib <= MAX_RESOURCE_MIB
+    && Number.isInteger(metric.free_mib) && metric.free_mib >= 0 && metric.free_mib <= metric.total_mib;
+}
+
+export function createResourceSampler(read) {
+  let count = 0;
+  const state = {
+    memory: { valid: true, total: null, start: null, low: null },
+    volume: { valid: true, total: null, start: null, low: null },
+  };
+  const record = (name, value) => {
+    const current = state[name];
+    if (!current.valid) return;
+    if (!validResourceMetric(value) || (current.total !== null && current.total !== value.total_mib)) {
+      current.valid = false;
+      return;
+    }
+    if (current.total === null) {
+      current.total = value.total_mib;
+      current.start = value.free_mib;
+    }
+    current.low = current.low === null ? value.free_mib : Math.min(current.low, value.free_mib);
+  };
+  return {
+    sample() {
+      if (count >= MAX_RESOURCE_SAMPLES) return;
+      count += 1;
+      let observed;
+      try { observed = read(); } catch {
+        state.memory.valid = false;
+        state.volume.valid = false;
+        return;
+      }
+      record('memory', observed?.memory);
+      record('volume', observed?.volume);
+    },
+    finish() {
+      while (count < 2) this.sample();
+      const summarize = (value) => value.valid && value.total !== null
+        ? { total_mib: value.total, start_free_mib: value.start, low_free_mib: value.low } : null;
+      return {
+        scope: 'runner-v1', period_ms: RESOURCE_SAMPLE_PERIOD_MS,
+        count, memory: summarize(state.memory), volume: summarize(state.volume),
+      };
+    },
+  };
+}
+
+function bytesToMib(bytes) {
+  if (typeof bytes === 'number') {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
+    bytes = BigInt(bytes);
+  }
+  if (typeof bytes !== 'bigint' || bytes < 0n) return null;
+  const mib = bytes / 1048576n;
+  if (mib > BigInt(MAX_RESOURCE_MIB)) return null;
+  return Number(mib);
+}
+
+function readResourceObservation(dir) {
+  let memory = null;
+  try {
+    const candidate = { total_mib: bytesToMib(os.totalmem()), free_mib: bytesToMib(os.freemem()) };
+    if (validResourceMetric(candidate)) memory = candidate;
+  } catch { /* unavailable metrics stay null */ }
+
+  let volume = null;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const stats = fs.statfsSync(dir, { bigint: true });
+      const candidate = {
+        total_mib: bytesToMib(stats.blocks * stats.bsize),
+        free_mib: bytesToMib(stats.bavail * stats.bsize),
+      };
+      if (validResourceMetric(candidate)) volume = candidate;
+    }
+  } catch { /* unavailable metrics stay null */ }
+  return { memory, volume };
+}
+
 function candidateSourceReason(dir, expectedHead, failures) {
   const env = verifyEnvironment(process.env);
   let actualHead;
@@ -350,7 +435,7 @@ function baseReceipt(input) {
     run: input.run || null, attempt: input.attempt, spec_sha: input.specSha || null,
     platform: process.env.PLATFORM_ID, suite: { status: 'not_run', command: 'node scripts/verify.mjs full' },
     build: { status: 'not_run', command: 'node scripts/verify.mjs release' },
-    smoke_tests: [], outputs: [], failures: [], versions: {}, step_times_ms: {}, provider_run_id: process.env.PROVIDER_RUN_ID,
+    smoke_tests: [], outputs: [], failures: [], versions: {}, step_times_ms: {}, resource_samples: {}, provider_run_id: process.env.PROVIDER_RUN_ID,
     provider_run_attempt: process.env.GITHUB_RUN_ATTEMPT, checked_commit: null, base_failed_tests: null,
   };
 }
@@ -390,14 +475,38 @@ function writeReceipt(receipt, dir = evidenceDir()) {
   fs.renameSync(tmp, target);
 }
 
-function run(program, args, cwd, label, receipt, action) {
+export function waitForCommand(launch) {
+  return new Promise((resolve) => {
+    try {
+      const child = launch();
+      let error = null;
+      // A spawn error also emits close. Keep the log handle open until the
+      // child's stdio is closed; an error event alone is not a terminal exit.
+      child.once('error', (cause) => { error = cause; });
+      child.once('close', (code) => resolve({
+        error, status: !error && Number.isInteger(code) && code >= 0 ? code : null,
+      }));
+    } catch (error) {
+      resolve({ error, status: null });
+    }
+  });
+}
+
+async function run(program, args, cwd, label, receipt, action) {
   const started = Date.now();
-  // A large suite must not hit spawnSync's pipe ceiling. Never replay arbitrary workflow commands.
+  // Send output to a private file rather than buffering an entire suite.
   const file = path.join(process.env.RUNNER_TEMP, `compute-${process.pid}-${label}.log`);
   const fd = fs.openSync(file, 'wx+', 0o600);
   let result, scanOutput = '', inspectionComplete = false;
+  const sampler = createResourceSampler(() => readResourceObservation(cwd));
+  sampler.sample();
+  const timer = setInterval(() => sampler.sample(), RESOURCE_SAMPLE_PERIOD_MS);
   try {
-    result = spawnSync(program, args, { cwd, env: verificationCommandEnvironment(process.env, action), stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
+    result = await waitForCommand(() => spawn(program, args, {
+      cwd, env: verificationCommandEnvironment(process.env, action),
+      stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd'),
+    }));
+    sampler.sample();
     const size = fs.fstatSync(fd).size;
     const scanBytes = !result.error && Number.isInteger(result.status) && result.status !== 0
       && size <= MAX_FAILURE_SCAN_BYTES ? Buffer.alloc(size) : null;
@@ -415,14 +524,19 @@ function run(program, args, cwd, label, receipt, action) {
     result ??= { error, status: null };
     inspectionComplete = false;
   } finally {
+    clearInterval(timer);
     fs.closeSync(fd);
     fs.unlinkSync(file);
   }
+  if (!receipt.resource_samples || typeof receipt.resource_samples !== 'object' || Array.isArray(receipt.resource_samples)) {
+    receipt.resource_samples = {};
+  }
+  receipt.resource_samples[label] = sampler.finish();
   const elapsed = Date.now() - started;
   receipt.step_times_ms[label] = elapsed;
   const status = !result.error && result.status === 0 ? 'passed' : 'failed';
   console.log(`${label}: ${status} (${elapsed} ms)`);
-  if (result.error || result.status !== 0) {
+  if (status !== 'passed') {
     receipt.failures.push({
       step: label, exit_code: result.status,
       error: safeFailureReason({ error: result.error, output: scanOutput, inspectionComplete }),
@@ -538,7 +652,7 @@ function verifyCandidate(input) {
   return dir;
 }
 
-function main(action) {
+async function main(action) {
   if (action === 'prepare') {
     const input = envInputs();
     const control = process.env.CONTROL_SHA?.toLowerCase();
@@ -562,7 +676,7 @@ function main(action) {
       versions[name] = value.length <= 120 && /^[A-Za-z0-9 .()+_-]*$/.test(value) ? value : 'unavailable';
     }
     receipt.versions = versions;
-    const done = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt, 'setup');
+    const done = await run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt, 'setup');
     if (!sourceStateGuard(receipt, candidate, input.commit, 'setup')) return;
     receipt.dependencies = done.status;
     writeReceipt(receipt);
@@ -570,7 +684,7 @@ function main(action) {
     return;
   }
   if (action === 'suite') {
-    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, 'suite');
+    const done = await run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, 'suite');
     if (!sourceStateGuard(receipt, candidate, input.commit, 'suite')) return;
     let report;
     try {
@@ -590,7 +704,7 @@ function main(action) {
     clearProductBinaries(candidate, process.env.PLATFORM_ID);
     receipt.build.status = 'failed';
     writeReceipt(receipt);
-    const done = run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt, 'build');
+    const done = await run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt, 'build');
     if (!sourceStateGuard(receipt, candidate, input.commit, 'build')) return;
     receipt.build.status = done.status;
     writeReceipt(receipt);
@@ -696,7 +810,7 @@ function main(action) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { main(process.argv[2]); }
+  try { await main(process.argv[2]); }
   catch (error) {
     try {
       const receipt = readReceipt();

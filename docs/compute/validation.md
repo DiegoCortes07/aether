@@ -78,6 +78,8 @@ Compute registra `ImageOS`, `ImageVersion` y las versiones observadas de Node, n
 
 ## Límites del productor
 
+- Durante `dependencies`, `full_suite` y `release_build`, se muestrea cada ~2 s y al terminar la RAM libre del ejecutor y el espacio libre del volumen de trabajo. `resource_samples` informa MiB, cantidad de muestras y el mínimo observado; cada categoría queda `null` si falta una lectura o no es plausible. Es el estado del ejecutor completo (incluido el sistema operativo), no el máximo exacto del proceso ni una medición apta para cancelar, admitir o dimensionar trabajos.
+
 - El recibo se limita a 512 KiB. En vez de copiar texto libre del registro o del proceso, guarda códigos de fallo y nombres de pruebas acotados. No pegues secretos en los nombres de las pruebas.
 - El límite conjunto de los binarios es de 96 MiB por plataforma, con margen para el recibo y el ZIP de 100 MiB que admite el PC. Una salida vacía, enlazada, ausente o demasiado grande no descarta las demás. Si falta un producto, la plataforma no queda aprobada.
 - Tras todas las pruebas de arranque, el controlador prepara una carpeta nueva y revalida el tamaño y SHA-256 de cada copia. Solo se suben las rutas explícitas del recibo y los cinco nombres de esa plataforma. Sin una carpeta final preparada, no se intenta subir el directorio de trabajo.
