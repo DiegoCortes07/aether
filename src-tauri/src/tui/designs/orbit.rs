@@ -60,11 +60,19 @@ fn seam(sheet: &mut Sheet, x: i32, ink: ratatui::style::Color) {
     }
 }
 
-/// The planet in the right column, measured from the column's corner: its orbit, its own radius and the first row
-/// under it.
-fn globe(column: Rect) -> (Orbit, f64, i32) {
-    let (radius, planet) = if column.width >= BIG.0 && column.height >= BIG.1 { (20.0, 9.7) } else { (13.0, 6.2) };
-    (Orbit::centered(column.width, radius), planet, radius as i32 + 2)
+/// The planet in the right column, measured from the column's corner.
+struct Globe {
+    orbit: Orbit,
+    /// The planet's own radius, and how far the sky it has by day reaches. In pixels.
+    radius: f64,
+    sky: f64,
+    /// The first row under it.
+    below: i32,
+}
+
+fn globe(column: Rect) -> Globe {
+    let (orbit, radius, sky) = if column.width >= BIG.0 && column.height >= BIG.1 { (20.0, 9.7, 22.0) } else { (13.0, 6.2, 14.6) };
+    Globe { orbit: Orbit::centered(column.width, orbit), radius, sky, below: orbit as i32 + 2 }
 }
 
 /// Each visible agent has the same fixed position as in the rail. Finished sessions, which have no
@@ -83,7 +91,7 @@ fn moons<'a>(agents: &'a [Agent<'a>], content: &Content) -> Vec<(&'a Agent<'a>, 
 
 pub(super) fn agents_at(p: &layout::Panels, content: &Content) -> Vec<(Rect, String)> {
     if p.quota.height <= 1 { return Vec::new(); }
-    let (orbit, _, _) = globe(p.quota);
+    let orbit = globe(p.quota).orbit;
     let agents = agents(content);
     let mut out: Vec<(Rect, String)> = moons(&agents, content).into_iter().filter_map(|(agent, angle)| {
         let (x, y) = orbit.cell(angle);
@@ -103,18 +111,21 @@ fn render_column(frame: &mut Frame, view: &View) {
         return;
     }
     let tones = theme::tones();
-    let (orbit, planet, below) = globe(column);
+    let Globe { orbit, radius, sky, below } = globe(column);
     let agents = agents(content);
+    // The column starts at its seam; its sky goes on to the edge of the screen.
+    let open = Rect { width: view.area.right().saturating_sub(column.x), ..column };
+    planet::sky(&mut Sheet::new(frame.buffer_mut(), open), orbit.cx, orbit.cy, radius, sky);
     let mut sheet = Sheet::new(frame.buffer_mut(), column);
-    planet::draw(&mut sheet, orbit.cx, orbit.cy, planet, 0.0);
+    planet::draw(&mut sheet, orbit.cx, orbit.cy, radius, 0.0);
     for (agent, angle) in moons(&agents, content) {
         let (symbol, ink) = match (&agent.telling, agent.selected) {
             (roster::Telling::Alert(..), _) => (if agent.row.state == "error" { "×" } else { "◆" }, agent.said().1),
-            (roster::Telling::Done(_), false) => ("●", tones.ok),
-            (roster::Telling::Done(_), true) => ("◉", tones.ok),
+            (roster::Telling::Done(_), false) => ("●", tones.fills.ok),
+            (roster::Telling::Done(_), true) => ("◉", tones.fills.ok),
             (roster::Telling::Resting, _) => ("○", agent.tone()),
-            (_, true) => ("◉", agent.tone()),
-            (_, false) => ("●", agent.tone()),
+            (_, true) => ("◉", agent.fill()),
+            (_, false) => ("●", agent.fill()),
         };
         let (x, y) = orbit.cell(angle);
         sheet.mark(x, y, symbol, ink, true);

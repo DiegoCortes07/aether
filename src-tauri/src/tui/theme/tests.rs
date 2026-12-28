@@ -538,6 +538,243 @@ fn contrast_is_checked_on_composed_words_not_on_pixels_or_individual_tokens() {
     activate(0);
 }
 
+// ---------- by day: the light themes made from their planet ----------
+
+/// The palettes with a `Tones::day`, in selector order.
+const DAY: [&str; 4] = ["selene", "alba", "nácar", "duna"];
+
+/// The ink, the ground and the glyph of one cell, and the ink and the ground it is shown in.
+type Shown = (&'static str, (Color, Color), (Color, Color));
+
+/// Repaints a row of cells in the theme in use and checks how each is shown.
+fn shows(cells: &[Shown]) {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, cells.len() as u16, 1);
+    begin_frame(area);
+    let mut buf = Buffer::empty(area);
+    for (cell, (symbol, (ink, ground), _)) in buf.content.iter_mut().zip(cells) {
+        cell.set_symbol(symbol).set_style(Style::new().fg(*ink).bg(*ground));
+    }
+    repaint(&mut buf, Rect::default());
+    for (cell, (symbol, drawn, shown)) in buf.content.iter().zip(cells) {
+        assert_eq!((cell.fg, cell.bg), *shown, "{}: {symbol} in {drawn:?}", active_theme());
+    }
+}
+
+/// A drawing has to be seen, not read. Every other palette has one tone of each colour for both.
+#[test]
+fn only_the_themes_made_from_a_planet_have_a_livelier_tone_to_draw_with() {
+    for palette in PALETTES.iter() {
+        let (name, t) = (palette.name, &palette.tones);
+        assert_eq!(t.day.is_some(), DAY.contains(&name), "{name}");
+        if t.day.is_none() {
+            assert_eq!(t.fills, Accents { accent: t.accent, accent2: t.accent2, ok: t.ok, warn: t.warn, err: t.err }, "{name}");
+            assert_eq!(t.agent_fills, t.agents, "{name}");
+            continue;
+        }
+        let fills = [t.fills.accent, t.fills.accent2, t.fills.ok, t.fills.warn, t.fills.err].into_iter().chain(t.agent_fills);
+        for (fill, ink) in fills.zip([t.accent, t.accent2, t.ok, t.warn, t.err].into_iter().chain(t.agents)) {
+            let (seen, read) = (contrast(fill, t.bg), contrast(ink, t.bg));
+            assert!(seen >= 3.0 && seen < AA && read >= AA, "{name}: {fill:?} {seen:.2}, {ink:?} {read:.2}");
+        }
+        assert!(luminance(t.sky[5]) > luminance(t.bg), "{name}: its sun is light, not ink");
+        // An accent gave up some contrast for its colour. What is read for long did not.
+        for ground in [t.bg, t.plate] {
+            assert!(contrast(t.text, ground) >= 15.0, "{name}: plain text on {ground:?}: {:.2}", contrast(t.text, ground));
+        }
+    }
+}
+
+#[test]
+fn by_day_a_cell_draws_or_writes_with_its_colour_by_its_glyph() {
+    let card = mix(CANVAS, AMBER, 0.14);
+    for name in DAY {
+        assert!(preview_theme(name));
+        let t = tones();
+        let veils = t.day.expect("a day").veils;
+        shows(&[
+            // Words, frames and the marks beside a word.
+            ("a", (EMERALD, CANVAS), (t.ok, t.bg)),
+            ("✻", (BRANDS[0], CANVAS), (t.agents[0], t.bg)),
+            ("─", (CYAN, CANVAS), (t.accent, t.bg)),
+            ("─", (FAINT, CANVAS), (t.faint, t.bg)),
+            ("▎", (LAVENDER, CANVAS), (t.accent, t.bg)),
+            ("█", (CYAN, CANVAS), (t.accent, t.bg)),
+            ("▌", (RUBY, SURFACE), (t.err, t.plate)),
+            // Bars, the edge of a question and the rule in an agent's colour.
+            ("━", (EMERALD, CANVAS), (t.fills.ok, t.bg)),
+            ("━", (FAINT, CANVAS), (t.line, t.bg)),
+            ("▃", (LAVENDER, CANVAS), (t.fills.accent, t.bg)),
+            ("▄", (LAVENDER, CANVAS), (t.fills.accent, t.bg)),
+            ("█", (CYAN, TRACK), (t.fills.accent, t.line)),
+            ("▌", (AMBER, SURFACE), (t.fills.warn, t.plate)),
+            ("─", (BRANDS[0], CANVAS), (t.agent_fills[0], t.bg)),
+            // Pixels, on both sides of their cell; what is behind them on a card is the card.
+            ("▀", (EMERALD, RUBY), (t.fills.ok, t.fills.err)),
+            ("▄", (BRANDS[3], card), (t.agent_fills[3], veils.warn)),
+        ]);
+    }
+    // At night there is one tone for all of it.
+    assert!(preview_theme("marte"));
+    let t = tones();
+    shows(&[("a", (EMERALD, CANVAS), (t.ok, t.bg)), ("━", (EMERALD, CANVAS), (t.ok, t.bg)), ("▀", (EMERALD, BRANDS[0]), (t.ok, t.agents[0]))]);
+    activate(0);
+}
+
+/// The one of a detail or of a notice, which is drawn in its brand and recoloured.
+#[test]
+fn by_day_a_mascot_out_of_a_scene_is_the_same_as_in_one() {
+    use super::super::sprite::{shades, EYE};
+    let eye = Color::Rgb(EYE.0, EYE.1, EYE.2);
+    for name in DAY {
+        assert!(preview_theme(name));
+        for (brand, fill) in BRANDS.into_iter().zip(tones().agent_fills) {
+            let ([light, dark], [lit, shaded]) = (shades(brand, false), shades(fill, true));
+            shows(&[("▀", (light, brand), (lit, fill)), ("▄", (dark, eye), (shaded, eye))]);
+        }
+    }
+    activate(0);
+}
+
+/// `colour` as the pixel of a picture in the theme called `name`.
+fn pixel(name: &str, colour: Color) -> Color {
+    remap_with(&mut Derived::default(), find(name).unwrap(), colour, Part::Pixel, false)
+}
+
+/// The small planet of the rail and of the windows (`universe::figure`), from its lit core to its shadow, and its glow.
+#[test]
+fn by_day_the_small_planet_goes_from_light_to_shadow_and_has_a_sky_round_it() {
+    use super::super::universe::{orbit::TRACK, BODY, RING};
+    let ball = [Color::Rgb(0xff, 0xf6, 0xff), Color::Rgb(0xdc, 0xc8, 0xff), BODY, Color::Rgb(0x8f, 0x72, 0xd6), Color::Rgb(0x62, 0x4c, 0xa6)];
+    let glow = [Color::Rgb(0x2e, 0x27, 0x62), Color::Rgb(0x1c, 0x1a, 0x40)];
+    for name in DAY {
+        let t = &PALETTES[find(name).unwrap()].tones;
+        let ball = ball.map(|colour| luminance(pixel(name, colour)));
+        assert!(ball.windows(2).all(|pair| pair[0] > pair[1]), "{name}: {ball:?}");
+        let [inner, outer] = glow.map(|colour| luminance(pixel(name, colour)));
+        assert!(ball[3] < inner && inner < outer && outer < luminance(t.bg), "{name}: a sky and not a shadow: {inner:.2} {outer:.2}");
+        assert_eq!(pixel(name, TRACK), t.line, "{name}: its orbit is a line");
+        assert!(contrast(pixel(name, BODY), t.bg) >= 3.0, "{name}: the pixel letters have the colour of the body");
+        let [near, far] = [RING, Color::Rgb(0x9a, 0x5a, 0x86)].map(|colour| contrast(pixel(name, colour), t.bg));
+        assert!(near >= 3.0 && near > far, "{name}: the near half of the ring {near:.2}, the far one {far:.2}");
+    }
+}
+
+/// The name over the rail goes from LAVENDER to RING, and its lit edge half way to RING from white (`wordmark_ink`).
+#[test]
+fn by_day_the_name_over_the_rail_goes_through_the_three_colours_of_the_theme() {
+    use super::super::universe::{BRIGHT_STAR, RING};
+    let close = |a: Color, b: Color| match (a, b) {
+        (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) => r.abs_diff(x).max(g.abs_diff(y)).max(b.abs_diff(z)) <= 4,
+        other => panic!("{other:?}"),
+    };
+    for name in DAY {
+        let logo = PALETTES[find(name).unwrap()].tones.day.expect("a day").logo;
+        for (at, along) in [0.0, 0.5, 0.95].into_iter().enumerate() {
+            let expected = if at == 2 { mix(logo[1], logo[2], 0.9) } else { logo[at] };
+            for drawn in [mix(LAVENDER, RING, along), mix(BRIGHT_STAR, RING, along / 2.0)] {
+                assert!(close(pixel(name, drawn), expected), "{name} {along}: {drawn:?} is {:?}, not {expected:?}", pixel(name, drawn));
+            }
+        }
+    }
+}
+
+#[test]
+fn by_day_what_is_said_in_an_accent_stands_on_a_clean_tint() {
+    let ring = super::super::universe::RING;
+    for name in DAY {
+        let t = &PALETTES[find(name).unwrap()].tones;
+        let veils = t.day.expect("a day").veils;
+        for (accent, veil) in [(LAVENDER, veils.accent), (CYAN, veils.accent), (ring, veils.accent2), (EMERALD, veils.ok), (AMBER, veils.warn), (RUBY, veils.err), (GOLD, veils.warn)] {
+            assert_eq!(under(name, tint(accent)), veil, "{name}: the pill of {accent:?}");
+        }
+        for (accent, veil) in [(EMERALD, veils.ok), (AMBER, veils.warn), (RUBY, veils.err), (GOLD, veils.warn)] {
+            assert_eq!(under(name, mix(NIGHT, accent, 0.14)), veil, "{name}: the card of {accent:?}");
+        }
+        assert_eq!(under(name, SELECTED_BG), veils.accent, "{name}: the selected row");
+        assert_eq!(under(name, mix(NIGHT, RUBY, 0.07)), veils.err, "{name}: an error");
+        assert_eq!(under(name, mix(NIGHT, AMBER, 0.07)), mix(t.bg, veils.warn, 0.5), "{name}: an answered question is quieter");
+        // The words that changed in a line stand on a deeper tint than the line, and are read on it.
+        let deeper = under(name, mix(NIGHT, EMERALD, 0.3));
+        assert!(luminance(deeper) < luminance(veils.ok) && contrast(t.text, deeper) >= AA, "{name}: {deeper:?}");
+        // The same blend written with is an ink thinned, as in every theme: a tint would not be seen.
+        let ink = remap_with(&mut Derived::default(), find(name).unwrap(), tint(LAVENDER), Part::Ink, false);
+        assert_eq!(ink, mix(t.bg, t.accent, 0.2), "{name}");
+    }
+}
+
+/// A shape is seen and not read: by day it keeps a tone that is too light to read a letter in.
+#[test]
+fn by_day_a_moon_and_an_icon_keep_the_tone_a_letter_would_lose() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 3, 1);
+    for name in DAY {
+        assert!(preview_theme(name));
+        let t = tones();
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for (x, symbol) in ["●", "a"].into_iter().enumerate() {
+            buf[(x as u16, 0)].set_symbol(symbol).set_style(Style::new().fg(t.fills.warn).bg(t.bg));
+            keep(x as u16, 0, Some(t.fills.warn), Some(t.bg));
+        }
+        buf[(2, 0)].set_symbol("●").set_style(Style::new().fg(AMBER).bg(CANVAS));
+        repaint(&mut buf, Rect::default());
+        assert_eq!(buf[(0, 0)].fg, t.fills.warn, "{name}: a moon");
+        assert!(contrast(buf[(1, 0)].fg, t.bg) >= AA, "{name}: a letter: {:?}", buf[(1, 0)]);
+        assert_eq!(buf[(2, 0)].fg, t.warn, "{name}: a mark that is no scene's says its state in ink");
+        // On the selected row the icon of an agent has the colour it has on every other row.
+        let selected = t.day.expect("a day").veils.accent;
+        for (at, key) in ["claude", "codex", GENTLE_SHELL, "agy", "opencode", "deepseek"].into_iter().enumerate() {
+            shows(&[(identity(key).icon, (BRANDS[at], SELECTED_BG), (t.agents[at], selected))]);
+        }
+    }
+    activate(0);
+}
+
+/// The key of a button that was not chosen, and any other word that is dimmed on purpose.
+#[test]
+fn by_day_a_dimmed_word_can_be_read_and_is_quieter_than_the_ones_beside_it() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 2, 1);
+    for name in DAY {
+        assert!(preview_theme(name));
+        let t = tones();
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for (cell, ink) in buf.content.iter_mut().zip([mix(CANVAS, CYAN, 0.5), NEUTRAL]) {
+            cell.set_symbol("2").set_style(Style::new().fg(ink).bg(CANVAS));
+        }
+        repaint(&mut buf, Rect::default());
+        let (dimmed, beside) = (contrast(buf.content[0].fg, t.bg), contrast(buf.content[1].fg, t.bg));
+        assert!((AA..beside).contains(&dimmed), "{name}: {dimmed:.2} beside {beside:.2}");
+    }
+    activate(0);
+}
+
+/// The star of a running turn (`chat::breathing_star`) and the dimmed marks: quieter is paler, never a dark ink.
+#[test]
+fn by_day_a_star_breathes_without_a_jump_and_a_dimmed_mark_is_quieter_than_a_lit_one() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 11, 1);
+    for name in DAY {
+        assert!(preview_theme(name));
+        let t = tones();
+        begin_frame(area);
+        let mut buf = Buffer::empty(area);
+        for x in 0..9u16 {
+            buf[(x, 0)].set_symbol("✦").set_style(Style::new().fg(mix(LAVENDER, CALM, f32::from(x) / 8.0)).bg(CANVAS));
+        }
+        for (x, colour) in [(9u16, LAVENDER), (10, mix(CANVAS, LAVENDER, 0.4))] {
+            buf[(x, 0)].set_symbol("●").set_style(Style::new().fg(colour).bg(CANVAS));
+        }
+        repaint(&mut buf, Rect::default());
+        let seen: Vec<f64> = buf.content.iter().map(|cell| contrast(cell.fg, t.bg)).collect();
+        assert!(seen[..9].windows(2).all(|pair| pair[1] < pair[0]) && seen[8] >= 3.0, "{name}: {:.2?}", &seen[..9]);
+        assert!((3.0..seen[9]).contains(&seen[10]), "{name}: lit {:.2}, dimmed {:.2}", seen[9], seen[10]);
+    }
+    activate(0);
+}
+
 #[test]
 fn a_frame_is_repainted_in_the_active_theme_and_the_default_leaves_it_untouched() {
     use ratatui::buffer::Buffer;

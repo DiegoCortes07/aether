@@ -104,6 +104,33 @@ fn the_planet_stays_inside_its_radius_and_the_moon_on_its_orbit() {
 }
 
 #[test]
+fn the_sky_of_the_planet_goes_out_into_the_background_the_same_way_all_round() {
+    let area = Rect::new(0, 0, 30, 15);
+    let painted = |name: &str| {
+        assert!(theme::wear(name));
+        let mut buf = night(area.width, area.height);
+        planet::sky(&mut Sheet::new(&mut buf, area), 15.0, 14.5, 6.2, 14.6);
+        buf
+    };
+    for name in ["medianoche", "claro"] { assert_eq!(painted(name), night(area.width, area.height), "{name} has none"); }
+    for name in ["selene", "alba", "nácar", "duna"] {
+        let buf = painted(name);
+        let tones = theme::tones();
+        let halo = tones.day.unwrap().halo;
+        // Two pixels of the same row, at the same distance on each side of the centre.
+        for (x, y) in [(3, 7), (8, 3), (14, 7)] { assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (buf[(29 - x, y)].fg, buf[(29 - x, y)].bg), "{name} {x},{y}"); }
+        assert_eq!(buf[(14, 7)].bg, halo[0], "{name}: against the planet it is its first tone");
+        assert_eq!(buf[(0, 0)].bg, NIGHT, "{name}: out of its reach nothing is painted");
+        let far = |colour: Color| match (colour, tones.bg) {
+            (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) => [(r, x), (g, y), (b, z)].iter().map(|(a, b)| i32::from(a.abs_diff(*b))).sum::<i32>(),
+            other => panic!("{other:?}"),
+        };
+        let steps: Vec<i32> = (0..=9).map(|x| far(buf[(x, 7)].bg)).collect();
+        assert!(steps[0] <= 6 && steps[9] > 20, "{name}: {steps:?}");
+    }
+}
+
+#[test]
 fn the_planet_stays_centred_at_both_sizes_and_across_column_widths() {
     for (width, radius, size) in [(28, 13, 6.2), (29, 13, 6.2), (40, 20, 9.7), (41, 20, 9.7), (42, 20, 9.7)] {
         let area = Rect::new(0, 0, width, 24);
@@ -139,6 +166,43 @@ fn a_tank_shows_what_is_left_and_a_flag_never_leaves_a_low_sky() {
     assert!(flown, "the cloth is on the screen even over a strip of ten rows");
 }
 
+/// In a strip of 120 by 13 the sun stands at the pixel 10 of the column 53, and in the column 90 the far hills start at
+/// the pixel 13, the near ones at the 18 and the ground at the 21.
+#[test]
+fn by_day_the_colony_has_a_sun_of_light_and_hills_that_go_pale_with_the_distance() {
+    let bright = |colour: Color| match colour {
+        Color::Rgb(r, g, b) => u16::from(r) + u16::from(g) + u16::from(b),
+        other => panic!("{other:?}"),
+    };
+    for name in ["selene", "alba", "nácar", "duna"] {
+        assert!(theme::wear(name));
+        let tones = theme::tones();
+        let strip = colony::backdrop(120, 13);
+        let pixel = |x: u16, py: u16| {
+            let cell = strip.cells.iter().find(|cell| (cell.0, cell.1) == (x, py / 2)).unwrap();
+            if py % 2 == 0 { cell.2 } else { cell.3 }
+        };
+        let [sun, far, near] = [(53, 10), (90, 14), (90, 19)].map(|(x, py)| bright(pixel(x, py)));
+        let sky = bright(tones.bg);
+        assert!(sun > sky && sky > far && far > near, "{name}: sun {sun}, sky {sky}, hills {far} and {near}");
+        assert!(near > bright(mix(tones.planet[1], tones.sunk, 0.25)), "{name}: there is air before the near ones too");
+    }
+}
+
+/// The antennae, an eye and the mouth of `sprite::CODEX`: its rows 0, 3 and 4.
+#[test]
+fn a_mascot_has_the_lights_of_the_night_or_of_the_day_and_the_same_dark_eyes() {
+    for (name, day) in [("medianoche", false), ("claro", false), ("selene", true), ("duna", true)] {
+        assert!(theme::wear(name));
+        let mut buf = night(12, 4);
+        let area = buf.area;
+        let tone = theme::agent_fill("codex");
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, "codex", None, tone, false, false);
+        let [light, dark] = sprite::shades(tone, day);
+        assert_eq!((buf[(4, 0)].fg, buf[(3, 1)].bg, buf[(5, 2)].fg), (light, Color::Rgb(20, 24, 30), dark), "{name}");
+    }
+}
+
 #[test]
 fn the_name_is_as_wide_as_it_says() {
     let mut buf = night(40, 4);
@@ -146,4 +210,21 @@ fn the_name_is_as_wide_as_it_says() {
     bright_logo(&mut Sheet::new(&mut buf, area), 0, 1);
     let last = (0..40).rfind(|x| (0..4).any(|y| buf[(*x, y)].symbol() != " " || buf[(*x, y)].bg != NIGHT)).unwrap();
     assert!(i32::from(last) < LOGO_COLS, "{last}");
+}
+
+/// The first and the last column of the name, in the colours the theme says it goes between.
+#[test]
+fn the_name_has_the_two_accents_of_its_theme_and_by_day_the_three_colours_of_its_planet() {
+    for name in ["medianoche", "claro", "selene", "alba", "nácar", "duna"] {
+        assert!(theme::wear(name));
+        let tones = theme::tones();
+        let mut buf = night(40, 4);
+        let area = buf.area;
+        bright_logo(&mut Sheet::new(&mut buf, area), 0, 0);
+        let stops = tones.day.map_or(vec![tones.accent, tones.accent2], |day| day.logo.to_vec());
+        // «A» has its left leg in the first column, «H» in the thirteenth: half way.
+        for (x, along) in [(0, 0.0), (13, 0.5)] {
+            assert_eq!(buf[(x, 1)].fg, ramp(&stops, along), "{name}: column {x}");
+        }
+    }
 }

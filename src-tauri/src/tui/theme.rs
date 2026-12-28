@@ -35,7 +35,7 @@ mod palettes;
 #[cfg(test)]
 mod tests;
 
-use palettes::{Palette, BRANDS, PALETTES};
+use palettes::{Accents, Palette, BRANDS, PALETTES};
 pub(super) use palettes::Tones;
 
 /// Mascot and brand colour of one agent.
@@ -118,10 +118,20 @@ pub(super) fn agent_tone(key: &str) -> Color {
     brand_tone(key).unwrap_or_else(|| tones().accent)
 }
 
+/// The same agent drawn and not written: its moon, its dome, its mascot. Only by day is it another tone.
+pub(super) fn agent_fill(key: &str) -> Color {
+    let tones = tones();
+    brand_at(key).map_or(tones.fills.accent, |at| tones.agent_fills[at])
+}
+
 /// A plain shell has no agent colour; keep the focus or idle colour of its terminal.
 pub(super) fn brand_tone(key: &str) -> Option<Color> {
+    brand_at(key).map(|at| tones().agents[at])
+}
+
+fn brand_at(key: &str) -> Option<usize> {
     let own = identity(key).color;
-    BRANDS.iter().position(|brand| *brand == own).map(|at| tones().agents[at])
+    BRANDS.iter().position(|brand| *brand == own)
 }
 
 /// The identity of a session: its source when that is Gentle Shell, else its agent.
@@ -262,6 +272,11 @@ pub(super) fn divider() -> Span<'static> {
 // The scenes of the designs (`tui::scene`) are the exception: they are painted with the final colours of the theme
 // (`tones`), which no table could tell from the default palette's. Each cell they paint is noted (`keep`), and `repaint`
 // leaves alone what is still there of them; words, windows and marks drawn over a scene are recoloured as always.
+//
+// By day (`Tones::day`: the light themes made from their planet) one colour is not enough for everything a cell does
+// with it (`Part`): a word takes its ink, a bar (`draws`) a livelier tone of it, the small planet and the name the tones
+// of the big planet (`pictured`), and a ground that is a thin blend of an accent is the clean tint the palette has for it
+// (`veiled`). Every other theme has one tone for all of it.
 
 /// Every colour the screen is drawn with on purpose, once each, named where it is drawn: the constants of this module,
 /// the chat's own (`chat.rs`: its code background, code text, chips, strong text, inline code, code strings and numbers
@@ -411,12 +426,117 @@ fn channels(colour: Color) -> Option<[f32; 3]> {
     Some([f32::from(r), f32::from(g), f32::from(b)])
 }
 
-/// A colour that is a mix of two colours of `SOURCE`, as the same mix of their colours in `palette`: the pair it lies
-/// nearest to, within `TOLERANCE`. A mix with an accent (a pill's tint, a bar) is found exactly. The dark colours of the
-/// canvas sit so close together that a dark mix may be found between another dark pair than the one it was made from;
-/// those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on «claro»).
-fn derived(palette: &Palette, colour: Color) -> Option<Color> {
-    if let Some(agent) = dressed_brand(palette, colour) { return Some(agent); }
+/// What a cell does with a colour. A palette has one tone for all of it but by day (`Tones::day`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    /// It writes with it: a word, the stroke of a frame, a mark beside a word.
+    Ink,
+    /// It draws with it: a bar, a column.
+    Fill,
+    /// It is a pixel of a picture: a mascot, the small planet, the name (`pictured`).
+    Pixel,
+    /// It is what a word stands on.
+    Ground,
+}
+
+impl Part {
+    /// Whether by day it takes the livelier tones (`Tones::fills`).
+    fn lively(self) -> bool {
+        matches!(self, Part::Fill | Part::Pixel)
+    }
+}
+
+/// The accent a colour of `SOURCE` is, of the ones in `accents`: the halo, the keys and AETHER's own hue are all «here».
+fn accent_of(accents: &Accents, source: Color) -> Option<Color> {
+    match source {
+        FOCUS | CYAN | LAVENDER => Some(accents.accent),
+        super::universe::RING => Some(accents.accent2),
+        EMERALD => Some(accents.ok),
+        AMBER => Some(accents.warn),
+        RUBY => Some(accents.err),
+        _ => None,
+    }
+}
+
+/// What the entry `at` of `SOURCE` is in `palette` for `part`. By day what is left to fill of a bar is the pale track of
+/// every other one: the tone of a rule is nearly as strong there as the one of a fill.
+fn dyed(palette: &Palette, at: usize, part: Part) -> Color {
+    let tones = &palette.tones;
+    if part.lively() && tones.day.is_some() {
+        let own = if SOURCE[at] == FAINT { Some(tones.line) } else { accent_of(&tones.fills, SOURCE[at]) };
+        if let Some(own) = own { return own; }
+    }
+    palette.colours[at]
+}
+
+/// How much of `accent` there is in `colour`, when it is a blend of it over the canvas.
+fn share_of(accent: Color, colour: Color) -> Option<f32> {
+    share_between(CANVAS, accent, colour)
+}
+
+/// How far `colour` is on the way from `base` to `to`, when it is a blend of the two: measured along the channel where
+/// they are farthest apart, which says it best.
+fn share_between(base: Color, to: Color, colour: Color) -> Option<f32> {
+    let (c, base, to) = (channels(colour)?, channels(base)?, channels(to)?);
+    let widest = (0..3).max_by(|a, b| (to[*a] - base[*a]).abs().total_cmp(&(to[*b] - base[*b]).abs()))?;
+    let t = (c[widest] - base[widest]) / (to[widest] - base[widest]);
+    (0..3).all(|k| (base[k] + (to[k] - base[k]) * t - c[k]).abs() <= 1.0).then_some(t)
+}
+
+/// By day, the ground a thin blend of an accent over the night is: the clean tint `veils` has for that accent, because an
+/// ink thinned over a pale ground only dirties it. Past a fifth of the accent its ink (`dye`) comes in, and past a third
+/// the blend is a shade of the ink, not a ground.
+fn veiled(veils: &Accents, dye: impl Fn(Color) -> Option<Color>, colour: Color) -> Option<Color> {
+    // The card of an answered question is half as loud as an open one's; an error is said whole.
+    if colour == mix(CANVAS, AMBER, 0.07) { return Some(mix(dye(CANVAS)?, veils.warn, 0.5)); }
+    if colour == mix(CANVAS, RUBY, 0.07) { return Some(veils.err); }
+    let thin = |accent: Color| share_of(accent, colour).filter(|t| (0.1..=0.35).contains(t));
+    // Gold has no tint of its own and is read on this one however fresh the news are: a deeper one would drown it.
+    if thin(GOLD).is_some() { return Some(veils.warn); }
+    [AMBER, RUBY, EMERALD, CYAN, LAVENDER, FOCUS, super::universe::RING].into_iter().find_map(|accent| {
+        let past = (thin(accent)? - 0.21).max(0.0) * 2.0;
+        Some(mix(accent_of(veils, accent)?, dye(accent)?, past))
+    })
+}
+
+/// By day, a pixel of the pictures that are drawn out of the scenes, in the colours of the night. The small planet and its
+/// orbit take the tones of the big one (`universe::by_day`); the name goes through the three of the theme, its lit edge
+/// too, which at night starts in white and goes half the way (`wordmark_ink`); and a mascot keeps its eyes and has the
+/// light and the dark part of the tone its body takes.
+fn pictured(palette: &Palette, colour: Color) -> Option<Color> {
+    use super::universe::{by_day, BRIGHT_STAR, RING};
+    let tones = &palette.tones;
+    let day = tones.day.as_ref()?;
+    if let Some(own) = by_day(colour, tones) { return Some(own); }
+    let edge = || share_between(BRIGHT_STAR, RING, colour).map(|t| t * 2.0);
+    if let Some(along) = share_between(LAVENDER, RING, colour).or_else(edge).filter(|t| (0.0..=1.0).contains(t)) {
+        return Some(super::scene::ramp(&day.logo, f64::from(along)));
+    }
+    let (r, g, b) = super::sprite::EYE;
+    if colour == Color::Rgb(r, g, b) { return Some(colour); }
+    BRANDS.iter().zip(tones.agent_fills).find_map(|(brand, fill)| {
+        let at = super::sprite::shades(*brand, false).iter().position(|shade| *shade == colour)?;
+        Some(super::sprite::shades(fill, true)[at])
+    })
+}
+
+/// A colour that is a mix of two colours of `SOURCE`, as the same mix of their colours in `palette` for `part`: the pair
+/// it lies nearest to, within `TOLERANCE`. A mix with an accent (a pill's tint, a bar) is found exactly. The dark colours
+/// of the canvas sit so close together that a dark mix may be found between another dark pair than the one it was made
+/// from; those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on
+/// «claro»). By day a thin blend of an accent is a tint of its own unless it writes (`veiled`).
+fn derived(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
+    // A picture may be made of the table's colours too, and says first what they are in it.
+    if part == Part::Pixel {
+        let known = || SOURCE.iter().position(|source| *source == colour).map(|at| dyed(palette, at, part));
+        if let Some(pixel) = pictured(palette, colour).or_else(known) { return Some(pixel); }
+    }
+    if let Some(agent) = dressed_brand(palette, colour, part) { return Some(agent); }
+    let dye = |source: Color| SOURCE.iter().position(|known| *known == source).map(|at| dyed(palette, at, part));
+    let day = palette.tones.day.as_ref();
+    let veils = day.filter(|_| part != Part::Ink).map(|day| &day.veils);
+    // The name of a code block's language: nearly all of an accent, and by day an accent has no contrast to spare.
+    if day.is_some() && colour == mix(super::chat::CODE_BG, LAVENDER, 0.85) { return dye(LAVENDER); }
     // Tints are semantic palette blends. Resolve them from their exact source pair
     // before the approximate pair search, where nearby colors can otherwise win.
     for (base, accent, amount) in [
@@ -429,9 +549,8 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
         (CYAN, CANVAS, 0.5),
     ] {
         if colour == mix(base, accent, amount) {
-            let base = SOURCE.iter().position(|source| *source == base)?;
-            let accent = SOURCE.iter().position(|source| *source == accent)?;
-            return Some(mix(palette.colours[base], palette.colours[accent], amount));
+            let veil = veils.filter(|_| base == CANVAS).and_then(|veils| accent_of(veils, accent));
+            return veil.or_else(|| Some(mix(dye(base)?, dye(accent)?, amount)));
         }
     }
     // The confirmation prompt uses the user-message surface in alternate themes.
@@ -446,11 +565,15 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
         let b = channels(accent)?;
         let t = (c[2] - a[2]) / (b[2] - a[2]);
         if (0.0..=limit).contains(&t) && (0..3).all(|i| (a[i] + (b[i] - a[i]) * t - c[i]).abs() <= 1.0) {
-            let start = SOURCE.iter().position(|source| *source == CANVAS)?;
-            let end = SOURCE.iter().position(|source| *source == accent)?;
-            return Some(mix(palette.colours[start], palette.colours[end], t));
+            // By day the light on the selected row goes from the accent's clean tint into the background.
+            let veil = veils.and_then(|veils| accent_of(veils, accent));
+            return match veil {
+                Some(veil) => Some(mix(dye(CANVAS)?, veil, t / limit)),
+                None => Some(mix(dye(CANVAS)?, dye(accent)?, t)),
+            };
         }
     }
+    if let Some(ground) = veils.and_then(|veils| veiled(veils, dye, colour)) { return Some(ground); }
     let mut best: Option<(f32, usize, usize, f32)> = None;
     for i in 0..SOURCE.len() {
         for j in i + 1..SOURCE.len() {
@@ -470,27 +593,25 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
             }
         }
     }
-    best.map(|(_, i, j, t)| mix(palette.colours[i], palette.colours[j], t))
+    best.map(|(_, i, j, t)| mix(dyed(palette, i, part), dyed(palette, j, part), t))
 }
 
 /// An agent's brand colour, or a tint of it over the canvas (a pill's ground, a moon's trail), as `palette` draws that
 /// agent. A palette that keeps the brands has nothing to say but for Antigravity's, which is its `FOCUS`. The tints of
-/// Antigravity's are the tints of `FOCUS`: they cannot be told apart.
-fn dressed_brand(palette: &Palette, colour: Color) -> Option<Color> {
+/// Antigravity's are the tints of `FOCUS`: they cannot be told apart, but nothing draws with a thinned `FOCUS`, so in a
+/// drawing they are the agent's.
+fn dressed_brand(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
+    let own = if part.lively() { &palette.tones.agent_fills } else { &palette.tones.agents };
     if let Some(at) = BRANDS.iter().position(|brand| *brand == colour) {
         let halo = palette.colours[SOURCE.iter().position(|source| *source == FOCUS)?];
-        return if palette.dresses_agents { Some(palette.tones.agents[at]) } else { (at == AGY).then_some(halo) };
+        return if palette.dresses_agents { Some(own[at]) } else { (at == AGY).then_some(halo) };
     }
     if !palette.dresses_agents { return None; }
-    let (c, base) = (channels(colour)?, channels(CANVAS)?);
-    BRANDS.iter().enumerate().filter(|(at, _)| *at != AGY).find_map(|(at, brand)| {
-        let brand = channels(*brand)?;
-        // Along the channel the brand is farthest from the canvas in, which says best how much of it there is.
-        let widest = (0..3).max_by(|a, b| (brand[*a] - base[*a]).abs().total_cmp(&(brand[*b] - base[*b]).abs()))?;
-        let t = (c[widest] - base[widest]) / (brand[widest] - base[widest]);
+    let told_apart = |at: usize| at != AGY || (part.lively() && palette.tones.day.is_some());
+    BRANDS.iter().enumerate().filter(|(at, _)| told_apart(*at)).find_map(|(at, brand)| {
         // Under a tenth everything is canvas, and any reading of it is as good.
-        let on_it = (0.1..1.0).contains(&t) && (0..3).all(|k| (base[k] + (brand[k] - base[k]) * t - c[k]).abs() <= 1.0);
-        on_it.then(|| mix(palette.colours[0], palette.tones.agents[at], t))
+        let t = share_of(*brand, colour).filter(|t| (0.1..1.0).contains(t))?;
+        Some(mix(palette.colours[0], own[at], t))
     })
 }
 
@@ -511,38 +632,44 @@ pub(super) fn under(name: &str, colour: Color) -> Color {
 /// purpose must be, so `/theme` recolours it; the tests of a block that picks its own colours check them with this.
 #[cfg(test)]
 pub(super) fn themed(colour: Color) -> bool {
-    SOURCE.contains(&colour) || derived(&PALETTES[0], colour).is_some()
+    SOURCE.contains(&colour) || derived(&PALETTES[0], colour, Part::Ground).is_some()
 }
+
+/// What `derived` found, by palette, colour and part.
+type Derived = std::collections::HashMap<(usize, Color, Part), Color>;
 
 thread_local! {
-    static DERIVED_CACHE: std::cell::RefCell<std::collections::HashMap<(usize, Color), Color>> = std::cell::RefCell::default();
+    static DERIVED_CACHE: std::cell::RefCell<Derived> = std::cell::RefCell::default();
 }
 
-fn derived_in(cache: &mut std::collections::HashMap<(usize, Color), Color>, index: usize, colour: Color) -> Color {
-    if let Some(found) = cache.get(&(index, colour)) {
+fn derived_in(cache: &mut Derived, index: usize, colour: Color, part: Part) -> Color {
+    if let Some(found) = cache.get(&(index, colour, part)) {
         return *found;
     }
     if cache.len() >= 4096 {
         cache.clear();
     }
-    let found = derived(&PALETTES[index], colour).unwrap_or(colour);
-    cache.insert((index, colour), found);
+    let found = derived(&PALETTES[index], colour, part).unwrap_or(colour);
+    cache.insert((index, colour, part), found);
     found
 }
 
-/// `colour` in palette `index`: the table's colour at its place, a mix of two of them as that mix, anything else as it
-/// is. `exact_only` keeps every colour that is not in the table (inside an attached terminal's pane).
-fn remap_with(cache: &mut std::collections::HashMap<(usize, Color), Color>, index: usize, colour: Color, exact_only: bool) -> Color {
+/// `colour` in palette `index` for `part`: the table's colour at its place, a mix of two of them as that mix, anything
+/// else as it is. `exact_only` keeps every colour that is not in the table (inside an attached terminal's pane).
+fn remap_with(cache: &mut Derived, index: usize, colour: Color, part: Part, exact_only: bool) -> Color {
     if index == 0 || colour == Color::Reset {
         return colour;
     }
+    if part == Part::Pixel {
+        return derived_in(cache, index, colour, part);
+    }
     if let Some(at) = SOURCE.iter().position(|source| *source == colour) {
-        return PALETTES[index].colours[at];
+        return dyed(&PALETTES[index], at, part);
     }
     if exact_only {
         return colour;
     }
-    derived_in(cache, index, colour)
+    derived_in(cache, index, colour, part)
 }
 
 /// `colour`, one the screen is drawn with, as the theme in use shows it: for what is mixed into a cell that is final.
@@ -560,7 +687,7 @@ fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
     if exact_only {
         return colour;
     }
-    DERIVED_CACHE.with_borrow_mut(|cache| derived_in(cache, index, colour))
+    DERIVED_CACHE.with_borrow_mut(|cache| derived_in(cache, index, colour, Part::Ground))
 }
 
 /// What the scenes painted in this frame, cell by cell: the ink and the ground that are final already.
@@ -579,9 +706,12 @@ impl Kept {
     }
 }
 
+/// An ink, its ground and whether it draws a shape (`is_shape`).
+type Pair = (Color, Color, bool);
+
 thread_local! {
     static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default();
-    static READABLE_CACHE: std::cell::RefCell<std::collections::HashMap<(usize, Color, Color), (Color, Color)>> = std::cell::RefCell::default();
+    static READABLE_CACHE: std::cell::RefCell<std::collections::HashMap<(usize, Pair), (Color, Color)>> = std::cell::RefCell::default();
 }
 
 /// A new frame of `area`: nothing of it is final yet. Retains `cells` capacity across frames.
@@ -625,14 +755,26 @@ fn relative_light(colour: Color) -> Option<f64> {
     Some(0.2126 * linear[r as usize] + 0.7152 * linear[g as usize] + 0.0722 * linear[b as usize])
 }
 
+/// The contrast a word needs (WCAG AA), and the one that by day is enough for a shape (`is_shape`).
+const WORD: f64 = 4.5;
+const SHAPE: f64 = 3.0;
+
+/// Whether a glyph is seen and not read: a moon, a star, the icon of an agent (`identity`).
+fn is_shape(symbol: &str) -> bool {
+    matches!(symbol, "●" | "◉" | "○" | "✦" | "⋆" | "✻" | "⬡" | "❀" | "ϟ" | "◈" | "◇")
+}
+
 /// A badge can reverse the two colours and a scene can supply just the background. Only the final pair
-/// knows which ink will read. Preserve the hue first, then try the palette's own dark and light inks.
-fn readable_pair(ink: Color, ground: Color, t: &Tones) -> (Color, Color) {
+/// knows which ink will read, at a contrast of `least`. Preserve the hue first, then try the palette's own dark and
+/// light inks.
+fn readable_pair(ink: Color, ground: Color, least: f64, t: &Tones) -> (Color, Color) {
     let Some(bg) = relative_light(ground) else { return (ink, ground) };
-    let reads = |colour| relative_light(colour).is_some_and(|fg| fg.max(bg) + 0.05 >= 4.5 * (fg.min(bg) + 0.05));
+    let reads = |colour| relative_light(colour).is_some_and(|fg| fg.max(bg) + 0.05 >= least * (fg.min(bg) + 0.05));
     if reads(ink) { return (ink, ground); }
     let deeper = mix(ink, t.text, 0.35);
-    for candidate in [deeper, t.soft, t.text, t.bg, t.plate] {
+    // A word too faint for that was dimmed on purpose, and by day it stays the quieter one.
+    let quiet = if t.day.is_some() { t.mute } else { t.soft };
+    for candidate in [deeper, quiet, t.soft, t.text, t.bg, t.plate] {
         if reads(candidate) { return (candidate, ground); }
     }
     // In the middle of a gradient neither end of a tinted palette may reach AA.
@@ -643,6 +785,22 @@ fn readable_pair(ink: Color, ground: Color, t: &Tones) -> (Color, Color) {
 fn carries_text(symbol: &str) -> bool {
     symbol.chars().next().is_some_and(|c| {
         !c.is_whitespace() && !matches!(c, '─'..='▟' | '\u{2800}'..='\u{28ff}' | '·' | '⋅' | '✧' | '∙')
+    })
+}
+
+/// Whether a cell draws with its ink instead of writing with it, by its glyph and by the colours it has before it is
+/// repainted: a bar, a column, a pixel. The stroke of a frame and the mark beside a word are as thin as a letter and take
+/// a letter's ink.
+fn draws(cell: &ratatui::buffer::Cell) -> bool {
+    cell.symbol().chars().next().is_some_and(|glyph| match glyph {
+        '━' | '▀'..='▇' => true,
+        // The edge of a question, which is as wide as a bar. The ones of a danger and of an error warn in their ink.
+        '▌' if cell.fg == AMBER || share_of(AMBER, cell.fg).is_some_and(|t| t > 0.3) => true,
+        // A block, or the eighths of one, over the empty part of a bar.
+        '█'..='▏' => cell.bg == TRACK,
+        // The rule that opens an agent's summary and the frame of its window are its colour, not words.
+        '─'..='╿' => BRANDS.contains(&cell.fg),
+        _ => false,
     })
 }
 
@@ -672,9 +830,9 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
     } else {
         (0, 0, 0, 0)
     };
-    // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, exact_only)`.
-    let mut last_fg = (Color::Reset, false, Color::Reset);
-    let mut last_bg = (Color::Reset, false, Color::Reset);
+    // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, part, exact_only)`.
+    let mut last_fg = ((Color::Reset, Part::Ink, false), Color::Reset);
+    let mut last_bg = ((Color::Reset, Part::Ground, false), Color::Reset);
     let tones = &PALETTES[index].tones;
     let mut last_pair = None;
     KEPT.with_borrow_mut(|kept| {
@@ -698,37 +856,39 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
                                 other => other,
                             };
                         }
+                        // By day what is drawn and what is written part ways. A cell of pixels is drawn on both sides,
+                        // but half a cell in LAVENDER is one of the columns of a running turn (`chat::breathing_mark`).
+                        let by_day = tones.day.is_some() && !exact_only;
+                        let drawing = by_day && draws(cell);
+                        let pixels = drawing && (cell.symbol() == "▀" || cell.symbol() == "▄" && cell.fg != LAVENDER);
                         if cell.fg != Color::Reset && ink != Some(cell.fg) {
-                            if cell.fg == last_fg.0 && exact_only == last_fg.1 {
-                                cell.fg = last_fg.2;
-                            } else {
-                                let mapped = remap_with(cache, index, cell.fg, exact_only);
-                                last_fg = (cell.fg, exact_only, mapped);
-                                cell.fg = mapped;
+                            let part = if pixels { Part::Pixel } else if drawing { Part::Fill } else { Part::Ink };
+                            let asked = (cell.fg, part, exact_only);
+                            if asked != last_fg.0 {
+                                last_fg = (asked, remap_with(cache, index, asked.0, asked.1, exact_only));
                             }
+                            cell.fg = last_fg.1;
                         }
                         if cell.bg != Color::Reset && ground != Some(cell.bg) {
-                            if cell.bg == last_bg.0 && exact_only == last_bg.1 {
-                                cell.bg = last_bg.2;
-                            } else {
-                                let mapped = remap_with(cache, index, cell.bg, exact_only);
-                                last_bg = (cell.bg, exact_only, mapped);
-                                cell.bg = mapped;
+                            let asked = (cell.bg, if pixels { Part::Pixel } else { Part::Ground }, exact_only);
+                            if asked != last_bg.0 {
+                                last_bg = (asked, remap_with(cache, index, asked.0, asked.1, exact_only));
                             }
+                            cell.bg = last_bg.1;
                         }
                         if light && carries_text(cell.symbol()) {
-                            let pair = (cell.fg, cell.bg);
+                            let pair: Pair = (cell.fg, cell.bg, by_day && is_shape(cell.symbol()));
                             let resolved = match last_pair {
                                 Some((previous, resolved)) if previous == pair => resolved,
                                 _ => {
-                                    let key = (index, pair.0, pair.1);
+                                    let key = (index, pair);
                                     if let Some(&cached) = readable.get(&key) {
                                         cached
                                     } else {
                                         if readable.len() >= 2048 {
                                             readable.clear();
                                         }
-                                        let computed = readable_pair(pair.0, pair.1, tones);
+                                        let computed = readable_pair(pair.0, pair.1, if pair.2 { SHAPE } else { WORD }, tones);
                                         readable.insert(key, computed);
                                         computed
                                     }

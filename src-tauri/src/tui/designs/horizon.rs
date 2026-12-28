@@ -104,7 +104,7 @@ pub(super) fn render(frame: &mut Frame, view: &View) {
     let (highest, lowest) = (last, i32::from(input_box.y) - i32::from(area.y) - 1);
     for (agent, (x, y)) in lights(&agents, &world) {
         let y = y.clamp(highest, lowest.max(highest));
-        sheet.mark(x, y, if agent.selected { "◉" } else { "●" }, agent.tone(), true);
+        sheet.mark(x, y, if agent.selected { "◉" } else { "●" }, agent.fill(), true);
     }
     if !alone {
         render_line(&mut sheet, view, &agents);
@@ -180,6 +180,7 @@ fn render_line(sheet: &mut Sheet, view: &View, agents: &[Agent]) {
     let agents_end = render_rest(sheet, view, left + after, y, resting, hidden, room);
 
     // The quotas from the right edge inwards, in their order: what is left of the tightest window of each.
+    let calm = if tones.day.is_some() { tones.fills.accent } else { tones.soft };
     let mut right = left + width;
     for gauge in view.quota.gauges().iter().rev() {
         let (value, ink, bar) = match &gauge.said {
@@ -194,7 +195,7 @@ fn render_line(sheet: &mut Sheet, view: &View, agents: &[Agent]) {
         let mut at = sheet.right(right, y, &value, ink, warned) - 1;
         if let Some((share, short)) = bar {
             at -= 8;
-            sheet.bar(at, y, 8, share, left_ink(short, tones.soft), tones.line);
+            sheet.bar(at, y, 8, share, left_fill(short, calm), tones.line);
             at -= 1;
         }
         sheet.mark(at - 1, y, theme::identity(gauge.brand).icon, theme::agent_tone(gauge.brand), false);

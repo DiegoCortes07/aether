@@ -18,8 +18,10 @@ Los quince temas sirven para las cinco interfaces. En `/theme`, cada fila muestr
 
 | Fondo | Paletas |
 |---|---|
-| Claro | `claro`, `selene`, `alba`, `nácar` (vidrio marino y mora), `duna` (marfil, índigo y óxido) |
+| Claro | `claro`, `selene` (luna plateada en cielo azul), `alba` (sol dorado al amanecer), `nácar` (perla rosa sobre agua turquesa), `duna` (planeta de arena al atardecer) |
 | Oscuro | `constelación`, `alto-contraste`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `manglar` (verde profundo, nectarina y menta), `prisma` (ciruela, coral y azul hielo) |
+
+`selene`, `alba`, `nácar` y `duna` toman sus colores de su planeta: el de Órbita tiene cielo detrás y el sol de Colonia y el borde de Horizonte son de luz. Lo que se dibuja, como mascotas, lunas, barras y cúpulas, lleva un tono más vivo que las letras, que mantienen un contraste de 4,5 o más.
 
 ## Los tres diseños
 

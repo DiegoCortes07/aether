@@ -102,6 +102,13 @@ fn the_palette_shades_the_brand_colour_towards_white_and_black() {
 }
 
 #[test]
+fn by_day_the_light_part_of_a_mascot_is_closer_to_its_body_and_the_dark_one_is_the_same() {
+    let tone = Color::Rgb(96, 2, 202);
+    assert_eq!(shades(tone, false), [Color::Rgb(183, 141, 231), Color::Rgb(48, 1, 101)]);
+    assert_eq!(shades(tone, true), [Color::Rgb(144, 78, 218), Color::Rgb(48, 1, 101)]);
+}
+
+#[test]
 fn the_mascot_wears_the_s19_brand_colour_and_the_unknown_agent_the_claude_sprite() {
     // claude row 1 is `..########..`: column 2 is body over body
     assert_eq!(cell(&mascot("claude", None), 0, 2).1, Some(Color::Rgb(244, 140, 95)));

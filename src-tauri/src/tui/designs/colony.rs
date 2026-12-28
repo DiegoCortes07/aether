@@ -96,20 +96,25 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
     let ground = colony::ground(rows);
     let navigating = view.state.focus == Focus::Navigation;
     sheet.lay(&colony::backdrop(area.width, rows));
-    let name = theme::mix(tones.text, tones.accent, 0.2);
-    scene::logo(sheet, 3, (ground - 16).clamp(0, 5), |_| name);
+    let high = (ground - 16).clamp(0, 5);
+    if tones.day.is_some() {
+        scene::bright_logo(sheet, 3, high);
+    } else {
+        let name = theme::mix(tones.text, tones.accent, 0.2);
+        scene::logo(sheet, 3, high, |_| name);
+    }
 
     let agents = agents(content);
     let (domes, hidden) = domes(area, &agents);
     let (_, step, tank_step) = spacing(area);
     let words = i32::from(rows);
     for (cx, agent) in &domes {
-        let tone = agent.tone();
+        let tone = agent.fill();
         let done = matches!(agent.telling, roster::Telling::Done(_));
         colony::dome(sheet, *cx, ground, DOME, tone, !done);
         // Working state is readable in the row, while the mascot remains anchored to its dome.
         scene::mascot(sheet, cx + DOME, ground - MASCOT, &agent.row.agent, agent.row.source.as_deref(), tone, false, done);
-        if done { colony::flag(sheet, *cx, ground, tones.ok); }
+        if done { colony::flag(sheet, *cx, ground, tones.fills.ok); }
         let left = cx - DOME - 1;
         let ink = if agent.selected && navigating { tones.accent } else { tones.text };
         sheet.text(left, words, &roster::called(agent.row), ink, true, (step - 2) as usize);
@@ -120,7 +125,7 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
         } else { left };
         sheet.text(from, words + 1, &said, colour, false, (step - 2 - (from - left)) as usize);
     }
-    for (cx, agent) in huts(&agents) { colony::dome(sheet, cx, ground, HUT, agent.tone(), agent.selected && navigating); }
+    for (cx, agent) in huts(&agents) { colony::dome(sheet, cx, ground, HUT, agent.fill(), agent.selected && navigating); }
     let resting = agents.iter().filter(|agent| agent.rests()).count();
     let first = domes.first().map_or(sheet.width() / 2, |(cx, _)| cx - DOME - 1);
     let on = agents.iter().find(|agent| agent.rests() && agent.selected && navigating);
@@ -146,7 +151,7 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
         let cells = (tank_step - 1) as usize;
         match &gauge.said {
             Said::Left { left, short, label, .. } => {
-                colony::tank(sheet, x, ground, Some(f64::from(*left) / 100.0), left_ink(*short, tones.accent));
+                colony::tank(sheet, x, ground, Some(f64::from(*left) / 100.0), left_fill(*short, tones.fills.accent));
                 let at = sheet.text(x, words, &format!("{left}%"), left_ink(*short, tones.text), true, cells);
                 sheet.text(at + 1, words, label, tones.mute, false, (x + cells as i32 - at - 1).max(0) as usize);
             }

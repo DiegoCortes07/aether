@@ -134,6 +134,70 @@ fn orbit_shows_the_planet_and_agent_moons_without_a_dotted_track() {
     }
 }
 
+/// By day the planet has a sky of its own: from the seam to the edge of the screen, and nothing is read on it.
+#[test]
+fn only_by_day_orbit_has_a_sky_and_it_stays_round_its_planet() {
+    interface::set(Interface::Orbit);
+    let content = content();
+    for (width, height, below) in [(160, 36, 15), (300, 90, 22)] {
+        let area = Rect::new(0, 0, width, height);
+        let p = panels(area, true, 1).unwrap();
+        for theme in theme::theme_names() {
+            assert!(theme::wear(theme));
+            let tones = theme::tones();
+            let terminal = paint(area, &writing(), &content, 1);
+            let buf = terminal.backend().buffer();
+            let bare = |x: u16, y: u16| [theme::CANVAS, tones.bg].contains(&buf[(x, y)].bg);
+            let column = p.quota;
+            assert_eq!(bare(column.x + column.width / 2, column.y + 2), tones.day.is_none(), "{theme} {area:?}: over the planet");
+            assert!((column.y..column.bottom()).all(|y| bare(p.aether.right(), y)), "{theme} {area:?}: the seam");
+            assert!([below, below + 1].iter().all(|row| (column.x..area.right()).all(|x| bare(x, column.y + row))), "{theme} {area:?}: what is said under it");
+            let hits = agents_at(area, &p, &content);
+            let moon = |id: &str| {
+                let (at, _) = hits.iter().find(|(_, of)| of == id).unwrap_or_else(|| panic!("{theme}: no {id} in {hits:?}"));
+                &buf[(at.x, at.y)]
+            };
+            for (id, ink) in [("busy", theme::agent_fill("claude")), ("end", tones.fills.ok), ("ask", tones.warn)] {
+                assert_eq!(moon(id).fg, ink, "{theme} {area:?}: the moon of {id}");
+            }
+        }
+    }
+}
+
+/// What a design draws of an agent and of a quota is in the tones to draw with, which only by day are not the ones to read.
+#[test]
+fn horizon_and_colony_draw_in_the_livelier_tones_of_the_day() {
+    // Wide enough for the bars of Horizonte.
+    let area = Rect::new(0, 0, 240, 50);
+    let content = content();
+    for theme in ["selene", "alba", "nácar", "duna", "claro", "marte"] {
+        assert!(theme::wear(theme));
+        let tones = theme::tones();
+        let day = tones.day.is_some();
+        let claude = (theme::agent_fill("claude"), theme::agent_tone("claude"));
+        assert_eq!(claude.0 != claude.1, day, "{theme}");
+        for design in [Interface::Horizon, Interface::Colony] {
+            interface::set(design);
+            let terminal = paint(area, &writing(), &content, 1);
+            let buf = terminal.backend().buffer();
+            let drawn = |glyph: &str| buf.content.iter().filter(|cell| cell.symbol() == glyph).map(|cell| cell.fg).collect::<HashSet<_>>();
+            let (bars, moons) = (drawn("━"), drawn("●"));
+            if design == Interface::Horizon {
+                let calm = if day { tones.fills.accent } else { tones.soft };
+                assert!(bars.contains(&calm) && bars.contains(&tones.fills.warn), "{theme}: the quotas in {bars:?}");
+                assert!(moons.contains(&claude.0), "{theme}: the light of claude in {moons:?}");
+            } else {
+                assert!(bars.contains(&claude.0), "{theme}: the mission of claude in {bars:?}");
+                // The left leg of the «A», over the sky.
+                let name = tones.day.map_or(theme::mix(tones.text, tones.accent, 0.2), |day| day.logo[0]);
+                assert_eq!(buf[(3, 3)].fg, name, "{theme}: the name");
+            }
+            let inked = bars.contains(&tones.warn) || bars.contains(&claude.1);
+            assert!(!day || !inked, "{theme} {design:?}: a bar in ink: {bars:?}");
+        }
+    }
+}
+
 /// Órbita reports every known window, not only the one with the least remaining quota.
 #[test]
 fn orbit_quota_details_show_each_window_and_explain_overflow() {
