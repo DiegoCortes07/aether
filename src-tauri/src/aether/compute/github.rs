@@ -4,7 +4,7 @@ use super::{
     source::{sha, GithubSource},
     store::{Observation, Phase, Record, Store},
 };
-use crate::aether::{cloud::github_api, workspace::Runner};
+use crate::aether::{cloud::github_api_args, workspace::Runner};
 use aether_run::{sha256, Effects, Permit, Recipe, RetryBudget, Run};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,8 +130,11 @@ struct Client<'a> {
 
 impl Client<'_> {
     fn api(&self, method: &str, route: &str, args: &[String]) -> Result<String, String> {
-        github_api(self.runner, self.dir, &self.src.slug, method, route, args)
-            .map_err(|_| "GitHub no respondió. Revisa el acceso de gh sin reenviar la petición".to_owned())
+        let args = github_api_args(&self.src.slug, method, route, args);
+        match self.runner.run_saved_gh(&args, self.dir) {
+            Ok((0, output)) => Ok(output),
+            _ => Err("GitHub no respondió. Revisa la sesión guardada de gh sin reenviar la petición".into()),
+        }
     }
 
     fn get(&self, route: &str, jq: &str) -> Result<Value, String> {

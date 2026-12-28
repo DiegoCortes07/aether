@@ -36,9 +36,8 @@ pub(super) fn download(
     let route = format!("repos/{slug}/actions/artifacts/{artifact_id}/zip");
     let mut command = Command::new("gh");
     command.args(["api", "--hostname", "github.com", "--method", "GET", &route])
-        .current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .env_remove("GH_REPO").env_remove("GH_HOST")
-        .env("GH_PROMPT_DISABLED", "1").env("GH_PAGER", "").env("PAGER", "");
+        .current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::aether::workspace::pin_saved_gh(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

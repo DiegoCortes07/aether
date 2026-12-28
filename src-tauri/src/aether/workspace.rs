@@ -97,6 +97,18 @@ pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
         .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh");
 }
 
+/// Only the session explicitly named in the Compute confirmation is eligible.
+/// Do not read the values of inherited tokens or pass them to gh.
+pub(crate) fn pin_saved_gh(cmd: &mut std::process::Command) {
+    for name in ["GH_REPO","GH_HOST","GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GITHUB_ENTERPRISE_TOKEN","GH_DEBUG"] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1").env("GH_PAGER", "").env("PAGER", "")
+        .env("GH_NO_UPDATE_NOTIFIER","1").env("GH_NO_EXTENSION_UPDATE_NOTIFIER","1");
+}
+
+enum ChildPolicy { Normal, ReadOnlyGit, GitHub, SavedGitHub }
+
 /// Runs a program in a folder and returns (exit code, stdout+stderr).
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
@@ -111,6 +123,9 @@ pub trait Runner: Send + Sync {
     /// `gh` with its arguments, for the read-only GitHub client. `keep_tail` asks for the LAST bytes of a long output instead of
     /// an error (a CI log). The default is plain `run`, so every other runner behaves as before.
     fn run_gh(&self, args: &[String], cwd: &Path, _keep_tail: bool) -> Result<(i32, String), String> { self.run("gh", args, cwd) }
+
+    /// Separate from ordinary GitHub operations, which retain their existing credential policy.
+    fn run_saved_gh(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run_gh(args, cwd, false) }
 }
 
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -167,7 +182,11 @@ impl Runner for SystemRunner {
 
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_readonly_git(args, cwd) }
 
-    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, false, None, false) }
+    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, ChildPolicy::Normal, None) }
+
+    fn run_saved_gh(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        self.exec_up_to(OUTPUT_LIMIT, "gh", args, cwd, ChildPolicy::SavedGitHub, None)
+    }
 
     fn run_gh(&self, args: &[String], cwd: &Path, keep_tail: bool) -> Result<(i32, String), String> {
         self.exec("gh", args, cwd, true, keep_tail.then_some(TAIL_KEEP))
@@ -178,7 +197,8 @@ impl SystemRunner {
     /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
     /// instead of failing when the output is long.
     pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
-        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail, false)
+        let policy = if gh_env { ChildPolicy::GitHub } else { ChildPolicy::Normal };
+        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, policy, keep_tail)
     }
 
     fn cached_autocrlf(&self, cwd: &Path) -> Option<&'static str> {
@@ -197,7 +217,7 @@ impl SystemRunner {
         AUTOCRLF_LOOKUPS.with(|c| c.set(c.get() + 1));
         let query = CHECKOUT_EOL.map(str::to_owned);
         // Only cache clean query outcomes (0 = set, 1 = unset); never cache cancellations or errors.
-        let mode = match self.exec_up_to(256, "git", &query, cwd, false, None, true) {
+        let mode = match self.exec_up_to(256, "git", &query, cwd, ChildPolicy::ReadOnlyGit, None) {
             Ok((0, value)) => match value.trim().to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Some("true"),
                 "input" => Some("input"),
@@ -223,13 +243,13 @@ impl SystemRunner {
             if let Some(mode) = self.cached_autocrlf(cwd) {
                 let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
                 adjusted.extend_from_slice(args);
-                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, false, None, true);
+                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, ChildPolicy::ReadOnlyGit, None);
             }
         }
-        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, false, None, true)
+        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, ChildPolicy::ReadOnlyGit, None)
     }
 
-    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>, readonly_git: bool) -> Result<(i32, String), String> {
+    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, policy: ChildPolicy, keep_tail: Option<usize>) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Condvar, Mutex};
@@ -238,7 +258,7 @@ impl SystemRunner {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
-        if readonly_git {
+        if matches!(policy, ChildPolicy::ReadOnlyGit) {
             cmd.env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG").env("GIT_ALLOW_PROTOCOL", "")
                 .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat").env("PAGER", "cat")
                 .env("GIT_TERMINAL_PROMPT", "0").env("GIT_ATTR_NOSYSTEM", "1");
@@ -246,7 +266,11 @@ impl SystemRunner {
                 cmd.env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1");
             }
         }
-        if gh_env { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
+        match policy {
+            ChildPolicy::GitHub => { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
+            ChildPolicy::SavedGitHub => pin_saved_gh(&mut cmd),
+            _ => {}
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

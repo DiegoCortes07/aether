@@ -32,9 +32,7 @@ pub(super) fn same_account(before: Option<&Remote>, after: &Remote) -> Result<()
 
 /// Shared transport for the two closed workflows. The caller supplies a validated slug,
 /// a fixed method and a route constructed from validated fields, never an arbitrary URL.
-pub(in crate::aether) fn api(
-    runner: &dyn Runner, root: &Path, repository: &str, method: &str, route: &str, extra: &[String],
-) -> Result<String, String> {
+pub(in crate::aether) fn api_args(repository: &str, method: &str, route: &str, extra: &[String]) -> Vec<String> {
     let endpoint = match route {
         "user" | "graphql" => route.to_owned(),
         "" => format!("repos/{repository}"),
@@ -43,6 +41,13 @@ pub(in crate::aether) fn api(
     let mut args: Vec<String> = ["api", "--hostname", "github.com", "--method", method, "-H", VERSION, &endpoint]
         .iter().map(|s| s.to_string()).collect();
     args.extend_from_slice(extra);
+    args
+}
+
+fn api(
+    runner: &dyn Runner, root: &Path, repository: &str, method: &str, route: &str, extra: &[String],
+) -> Result<String, String> {
+    let args = api_args(repository, method, route, extra);
     match runner.run_gh(&args, root, false) {
         Ok((0, output)) => Ok(output),
         // Neither the API body nor CLI diagnostics are safe to put in the journal.
