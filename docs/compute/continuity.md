@@ -23,4 +23,4 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 
 ## Al volver
 
-Una vez que el nodo confirma el cierre correcto, `/llevar resultado <id>` solicita una oferta de los cambios. Revisa la base y el tamaño antes de autorizar `/llevar recoger <id> <huella del paquete>`. La [recogida reanudable](results.md) comprueba el paquete en una cuarentena local, sin modificar el proyecto.
+Una vez que el nodo confirma el cierre correcto, `/llevar archivos <id>` comprueba lo guardado en el PC sin consultar al equipo. Si falta la oferta, `/llevar resultado <id>` solicita una oferta de los cambios. Revisa la base y el tamaño antes de autorizar `/llevar recoger <id> <huella del paquete>`. La [recogida reanudable](results.md) comprueba el paquete en una cuarentena local, sin modificar el proyecto.

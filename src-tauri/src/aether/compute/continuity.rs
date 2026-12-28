@@ -17,7 +17,7 @@ mod activity;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -189,7 +189,7 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     if r.phase != Phase::Ended {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
     } else if result_target(r).is_ok() {
-        let _ = write!(out,"\nEl proceso terminó. Para pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
+        let _ = write!(out,"\nEl proceso terminó. Para ver las copias locales: /llevar archivos {id}\nPara pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
     }
     Ok(out)
 }
@@ -206,6 +206,7 @@ pub(super) fn command(
             let r = db.lookup(project,id)?;
             return activity::command(db,&r,words.len()==3,&now,request);
         }
+        ["archivos",id] => return results::inventory(db, &db.lookup(project, id)?),
         ["resultado",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Preview,&now,request),
         ["recoger",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Collect(key),&now,request),
         ["parche",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Patch(key),&now,request),

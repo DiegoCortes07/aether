@@ -246,6 +246,8 @@ fn empty_offer_never_requests_bytes_or_claims_success() {
     let response = continuity::command(&mut db,&repo,&p,&cmd,||20,&|_,_,q|
         Ok(json!({"rid":q["rid"],"ok":true,"result":b})),||Ok(())).unwrap();
     assert!(response.contains("sin cambios") && !response.contains("recoger"));
+    let local = inventory(&db, &r).unwrap();
+    assert!(local.contains("sin cambios") && !local.contains("/llevar recoger"));
     let collect = format!("recoger {} {}",r.id(),challenge(&b).unwrap());
     assert!(continuity::command(&mut db,&repo,&p,&collect,||21,&never,||Ok(())).is_err());
 }
@@ -261,4 +263,98 @@ fn pin_failure_stops_follow_up_requests_and_does_not_expose_transport_errors() {
         Err("host_key_rejected: private details".into()),||Ok(())).unwrap_err();
     assert!(error.contains("bloqueado") && !error.contains("private details"));
     assert!(continuity::command(&mut db,&repo,&p,&cmd,||21,&never,||Ok(())).is_err());
+}
+
+#[test]
+fn inventory_without_offer_is_read_only_and_points_to_remote_preview() {
+    let pc = temp();
+    let base = base_repo(&pc.0);
+    let repo = Checkout::new(&SystemRunner, &pc.0);
+    let (_state, db, _, r) = completed(&repo, &base);
+    let dir = db.dir.join("results").join(r.id());
+    assert!(!dir.exists());
+    let text = inventory(&db, &r).unwrap();
+    let mut db = db;
+    let route = format!("archivos {}", &r.id()[..12]);
+    let local = continuity::command(&mut db, &repo, &r.plan.run.project, &route, || 50, &never,
+        || panic!("a passive inventory never needs a fresh terminal listing")).unwrap();
+    assert_eq!(text, local);
+    assert!(continuity::command(&mut db, &repo, &r.plan.run.project, &format!("{route} extra"), || 51,
+        &never, || panic!("unexpected idle probe")).is_err());
+    assert!(!dir.exists(), "inventory does not create the results directory");
+    assert!(text.contains(r.id()));
+    assert!(text.contains("remoto: /llevar resultado"));
+    assert!(!text.contains("sin cambios"));
+}
+
+#[test]
+fn inventory_rehashes_complete_pack_and_only_offers_local_patch_export() {
+    let pc = temp();
+    let base = base_repo(&pc.0);
+    let repo = Checkout::new(&SystemRunner, &pc.0);
+    let (_state, db, _, r) = completed(&repo, &base);
+    let payload = b"frozen pack bytes with sufficient length";
+    let b = manifest(&r, payload, &"c".repeat(40));
+    let dir = db.dir.join("results").join(r.id());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("offer.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    fs::write(dir.join("result.pack"), payload).unwrap();
+
+    let text = inventory(&db, &r).unwrap();
+    let key = challenge(&b).unwrap();
+    assert!(text.contains("paquete local completo"));
+    assert!(text.contains(&b.sha256));
+    assert!(text.contains(&format!("local: /llevar parche {} {key}", r.id())));
+    assert!(!text.contains("integrado"));
+    assert!(!text.contains("aprobado para"));
+}
+
+#[test]
+fn inventory_counts_only_verified_retained_parts_and_never_trusts_a_prefix_as_complete() {
+    let pc = temp();
+    let base = base_repo(&pc.0);
+    let repo = Checkout::new(&SystemRunner, &pc.0);
+    let (_state, db, _, r) = completed(&repo, &base);
+    let payload = vec![42; CHUNK_BYTES + 3];
+    let b = manifest(&r, &payload, &"d".repeat(40));
+    let dir = db.dir.join("results").join(r.id());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("offer.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    let mut first = sha256(&payload[..CHUNK_BYTES]).into_bytes();
+    first.extend_from_slice(&payload[..CHUNK_BYTES]);
+    fs::write(dir.join("0.part"), first).unwrap();
+
+    let text = inventory(&db, &r).unwrap();
+    assert!(text.contains("1/2 bloques locales con huella coincidente"));
+    assert!(text.contains("524288"));
+    assert!(text.contains(&format!("remoto: /llevar recoger {} {}", r.id(), challenge(&b).unwrap())));
+    assert!(!text.contains("paquete local completo"));
+}
+
+#[test]
+fn inventory_rejects_wrong_identity_and_reports_corrupt_local_bytes_without_export_command() {
+    let pc = temp();
+    let base = base_repo(&pc.0);
+    let repo = Checkout::new(&SystemRunner, &pc.0);
+    let (_state, db, _, r) = completed(&repo, &base);
+    let payload = b"frozen pack bytes with sufficient length";
+    let mut b = manifest(&r, payload, &"e".repeat(40));
+    b.run = "f".repeat(32);
+    let dir = db.dir.join("results").join(r.id());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("offer.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    assert!(inventory(&db, &r).is_err());
+
+    let b = manifest(&r, payload, &"e".repeat(40));
+    fs::write(dir.join("offer.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    fs::write(dir.join("0.part"), b"untrusted chunk prefix").unwrap();
+    let text = inventory(&db, &r).unwrap();
+    assert!(text.contains("fragmento local no verificado"));
+    assert!(!text.contains("local: /llevar parche"));
+
+    fs::write(dir.join("result.pack"), b"wrong local pack").unwrap();
+    let text = inventory(&db, &r).unwrap();
+    assert!(text.contains("hay un paquete local"));
+    assert!(!text.contains("SHA-256 verificado"));
+    assert!(!text.contains("local: /llevar parche"));
 }

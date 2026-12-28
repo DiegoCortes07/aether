@@ -138,7 +138,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     Command { name: "equipos", usage: "/equipos [proyecto|preparar|instantanea|enviar|ver|permiso|ayuda …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
     Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes, créditos y simulaciones locales; el gasto real está desactivado", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "revisa actividad local, compilaciones, envíos, Codex y avisos sin contactar equipos", takes_args: true },
-    Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver | confirmar | actualizar | cancelar | actividad | resultado | recoger | parche", about: "sesión nueva en un equipo de confianza y recogida de cambios en cuarentena", takes_args: true },
+    Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver | confirmar | actualizar | cancelar | actividad | archivos | resultado | recoger | parche", about: "sesión nueva en un equipo de confianza y recogida de cambios en cuarentena", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },

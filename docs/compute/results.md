@@ -19,3 +19,7 @@ Esta ruta necesita un nodo con `agent_result` y `agent_recv`. No se admiten paqu
 ## Sacar un parche sin tocar tu rama
 
 Después de la recogida, `/llevar parche <id> <huella del paquete>` vuelve a comprobar la copia y genera [un parche privado](quarantine.md#exportar-un-resultado-como-parche-privado) para revisión. Es una operación local sin SSH. El parche representa los cambios del agente **desde la base aprobada**, no las modificaciones que hayas hecho mientras tanto. No se aplica ni se añade al índice.
+
+## Consultar lo retenido sin conexión
+
+`/llevar archivos <id>` identifica el proyecto con Git local, igual que las demás órdenes de la carpeta. El inventario solo lee la oferta y los bloques que ya existen en el almacenamiento privado: no crea una copia de resultados, no contacta al nodo ni recorre el contenido del checkout. Revalida la oferta contra el resultado Codex completado; para una copia completa, vuelve a comprobar tamaño y SHA-256 del paquete. Una oferta ausente indica el siguiente paso remoto `/llevar resultado <id>`; una copia completa ofrece el siguiente paso local `/llevar parche <id> <huella>`. Los fragmentos válidos se cuentan como parciales, nunca como prueba del paquete final. Una huella inválida o datos incompletos no se muestran como cero ni habilitan exportación. El inventario no implica aprobación, integración, verificación del código ni disponibilidad remota.

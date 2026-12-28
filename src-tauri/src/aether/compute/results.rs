@@ -18,10 +18,16 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+mod inventory;
 
 const INVALID: &str = "el resultado no coincide con la oferta sellada; no se abrió ni se sustituyó ningún archivo";
 const NEED_OFFER: &str = "antes de recoger, revisa la oferta con /llevar resultado <id>";
 const MIB: u64 = 1024 * 1024;
+
+/// Offline inventory of retained result bytes for `/llevar archivos <id>`.
+pub(super) fn inventory(db: &Store, r: &Record) -> Result<String, String> {
+    inventory::inspect(db, r)
+}
 
 fn encode(b: &Bundle) -> Result<Vec<u8>, String> {
     serde_json::to_vec(b).map_err(|_| INVALID.into())
@@ -126,6 +132,16 @@ fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, Str
 
 /// Each immutable part stores its checksum and data together. A torn transfer
 /// can only leave an unpublished temporary file, never an accepted prefix.
+/// Both inventory and resumption use the same exact chunk envelope. Its
+/// checksum detects a torn write; only the complete offer digest binds a pack.
+fn retained_part(path: &Path, size: usize) -> Result<Vec<u8>, String> {
+    let part = private::read(path, (64 + size) as u64)?;
+    if part.len() != 64 + size || &part[..64] != sha256(&part[64..]).as_bytes() {
+        return Err(INVALID.into());
+    }
+    Ok(part)
+}
+
 fn receive(
     dir: &Path, b: &Bundle, free_mb: Option<u64>,
     mut fetch: impl FnMut(u64) -> Result<Value, String>,
@@ -147,10 +163,7 @@ fn receive(
         let size = CHUNK_BYTES.min(b.bytes as usize - bytes.len());
         let path = dir.join(format!("{offset}.part"));
         if private::length(&path)?.is_some() {
-            let part = private::read(&path, (64 + size) as u64)?;
-            if part.len() != 64 + size || &part[..64] != sha256(&part[64..]).as_bytes() {
-                return Err(INVALID.into());
-            }
+            let part = retained_part(&path, size)?;
             bytes.extend_from_slice(&part[64..]);
         } else {
             let data = decode(b, offset, size, fetch(offset)?)?;
