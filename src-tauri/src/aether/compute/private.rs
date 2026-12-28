@@ -13,11 +13,28 @@ pub(super) fn publish(path:&Path, write:impl FnOnce(&mut File) -> Result<(),Stri
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
     let mut out = opts.write(true).create_new(true).open(&temp).map_err(|_| UNSAFE)?;
+    // Keep the created object pinned across the user-supplied write and the
+    // no-replace link. A substituted staging name is not ours to clean up.
+    let identity = file_identity(&out).ok_or(UNSAFE)?;
     let result = write(&mut out).and_then(|_| out.sync_all().map_err(|_| UNSAFE.to_owned()));
+    if !same_file(&temp, &out) || file_identity(&out) != Some(identity) {
+        return Err(UNSAFE.into());
+    }
+    if let Err(error) = result.and_then(|_| fs::hard_link(&temp, path).map_err(|_| UNSAFE.to_owned())) {
+        if same_file(&temp, &out) { let _ = fs::remove_file(&temp); }
+        return Err(error);
+    }
+
+    // There are intentionally two names for a moment. Use the no-follow
+    // descriptor check here, then require a single link again after cleanup.
+    let points_to_writer = |name: &Path| options().open(name)
+        .is_ok_and(|file| file_identity(&file) == Some(identity));
+    if !points_to_writer(&temp) || !points_to_writer(path) { return Err(UNSAFE.into()); }
+    fs::remove_file(&temp).map_err(|_| UNSAFE)?;
     drop(out);
-    let result = result.and_then(|_| fs::hard_link(&temp,path).map_err(|_| UNSAFE.to_owned()));
-    let _ = fs::remove_file(&temp);
-    result
+    let published = open_read_private(path)?;
+    if file_identity(&published) != Some(identity) { return Err(UNSAFE.into()); }
+    Ok(())
 }
 
 pub(super) fn safe_dir(dir:&Path) -> bool {

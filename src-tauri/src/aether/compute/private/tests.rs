@@ -34,3 +34,40 @@ fn files_and_locks_never_follow_symlinks() {
     assert!(open_read_private(&path).is_err());
     assert!(lock(&path).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_staging_name_never_publishes_or_unlinks_the_replacement() {
+    use std::io::Write;
+    for fail_write in [false, true] {
+        let (_tmp, db, _) = super::super::remote::tests::fixture(super::super::machines::Role::Build);
+        let target = db.dir.join("result");
+        let mut swapped = None;
+        let outcome = publish(&target, |writer| {
+            writer.write_all(b"original").unwrap();
+            let temp = fs::read_dir(&db.dir).unwrap().map(|entry| entry.unwrap().path())
+                .find(|name| name.extension().is_some_and(|ext| ext == "new") && same_file(name, writer)).unwrap();
+            fs::rename(&temp, db.dir.join("moved")).unwrap();
+            fs::write(&temp, b"different").unwrap();
+            swapped = Some(temp);
+            if fail_write { Err("interrupted".into()) } else { Ok(()) }
+        });
+        assert!(outcome.is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(swapped.unwrap()).unwrap(), b"different");
+        assert_eq!(fs::read(db.dir.join("moved")).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn interrupted_publication_removes_its_own_temporary_file_only() {
+    let (_tmp, db, _) = super::super::remote::tests::fixture(super::super::machines::Role::Build);
+    let target = db.dir.join("result");
+    let mut temporary = None;
+    assert_eq!(publish(&target, |writer| {
+        temporary = fs::read_dir(&db.dir).unwrap().map(|entry| entry.unwrap().path())
+            .find(|name| name.extension().is_some_and(|ext| ext == "new") && same_file(name, writer));
+        Err("interrupted".into())
+    }).unwrap_err(), "interrupted");
+    assert!(!target.exists() && !temporary.unwrap().exists());
+}
