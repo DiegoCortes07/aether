@@ -3326,9 +3326,14 @@ impl Aether {
         let mut reply = match answered {
             Some(r) => r,
             None => {
-                let fresh = standalone && !self.plan_mode();
+                let planning = self.plan_mode();
                 // A notice draft is a single action. Its payload cannot become a search or a backlog.
-                if let Some(reply) = fresh.then(|| self.goal_chat(text, session_id, save_transcript)).flatten() {
+                let fresh = standalone && !planning;
+                // Unrelated options must not swallow a cancellation. A button's own label, however,
+                // came from the model and must never register or remove a subscription.
+                let goal_input = independent_input && !option_reply && !planning;
+                if let Some(reply) = goal_input.then(|| self.goal_chat(text, session_id, save_transcript)).flatten() {
+                    if !standalone { self.clear_offered_options(); }
                     self.finish_turn(&reply, save_transcript)
                 } else if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
                     self.finish_turn(&question, save_transcript)

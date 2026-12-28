@@ -365,6 +365,39 @@ fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() 
 }
 
 #[test]
+fn explicit_goal_commands_supersede_unrelated_options_but_an_option_cannot_arm_a_watch() {
+    let id = "goal-session-12345678";
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| emit(store, now - 100, id, cwd, Kind::Prompt, None));
+    r.aether.bind_conversation("tui");
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"¿Qué color prefieres?","options":["Rojo","Verde"]}"#.into());
+    let options_open = || r.aether.last_options.lock().unwrap().contains_key(&Some("tui".to_owned()));
+    for (command, expected, count) in [
+        ("Avísame cuando termine #12345678", "Aviso registrado", 1),
+        ("¿Qué avisos tengo pendientes?", "#12345678", 1),
+        ("Ya no me avises #12345678", "Quité", 0),
+    ] {
+        r.aether.say("Propón dos colores").unwrap();
+        assert!(options_open());
+        let before = r.prompts().len();
+        let reply = r.aether.say(command).unwrap().reply;
+        assert!(reply.contains(expected), "{command}: {reply}");
+        assert_eq!(r.prompts().len(), before, "a local command is not an option choice");
+        assert!(!options_open(), "the previous choices must no longer be active");
+        assert_eq!(r.memory.goal_watches("tui").unwrap().len(), count);
+    }
+
+    let label = "Avísame cuando termine #12345678";
+    r.aether.record_offered_options(&[label.to_owned(), "Nada".into()]);
+    r.aether.say(label).unwrap();
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty(), "a model-generated button is not a command");
+    let after = crate::collector::now_ms() + 1;
+    emit(&r.store, after, id, &r.host.cwd, Kind::Message, Some("AETHER:TASK_DONE"));
+    attention::Lookout::default().check(&r.aether, after + 1);
+    assert!(r.says().iter().all(|s| !s.contains("no verifiqué")));
+}
+
+#[test]
 fn a_goal_rejects_an_id_shared_by_two_sources_at_registration() {
     let id = "common-session";
     let now = crate::collector::now_ms();
