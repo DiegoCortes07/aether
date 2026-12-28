@@ -274,8 +274,9 @@ pub(super) fn divider() -> Span<'static> {
 // leaves alone what is still there of them; words, windows and marks drawn over a scene are recoloured as always.
 //
 // By day (`Tones::day`: the light themes made from their planet) one colour is not enough for everything a cell does
-// with it (`Part`): a word takes its ink, a bar or a pixel (`draws`) a livelier tone of it, and a ground that is a thin
-// blend of an accent is the clean tint the palette has for it (`veiled`). Every other theme has one tone for the three.
+// with it (`Part`): a word takes its ink, a bar (`draws`) a livelier tone of it, the small planet and the name the tones
+// of the big planet (`pictured`), and a ground that is a thin blend of an accent is the clean tint the palette has for it
+// (`veiled`). Every other theme has one tone for all of it.
 
 /// Every colour the screen is drawn with on purpose, once each, named where it is drawn: the constants of this module,
 /// the chat's own (`chat.rs`: its code background, code text, chips, strong text, inline code, code strings and numbers
