@@ -4,4 +4,5 @@ mod evidence;
 mod github;
 mod machines;
 mod source;
+mod ssh;
 mod store;
