@@ -258,9 +258,18 @@ impl Drop for ToolActivity<'_> {
 pub(super) struct Draft {
     text: String,
     clipped: bool,
+    closed_for_question: bool,
 }
 
 impl Draft {
+    /// Called under the draft lock. A question can only close the stream
+    /// before this whole delta or after it has reached the chat.
+    pub(super) fn stream(&mut self, text: &str, emit: impl FnOnce()) {
+        if self.closed_for_question { return; }
+        self.push(text);
+        emit();
+    }
+
     pub(super) fn append_interrupted(&mut self, visible: Draft) {
         self.push(&visible.text);
         self.clipped |= visible.clipped;
@@ -296,6 +305,63 @@ impl Draft {
         let notice = "\n[Avance recortado: el final supera el límite de la respuesta.]";
         let end = clean.floor_char_boundary(room.saturating_sub(notice.len()).min(clean.len()));
         format!("{}{notice}", &clean[..end])
+    }
+}
+
+/// The same filter for a streamed preview and the validated speech of a tool call.
+pub(crate) fn answer_before_question(text: &str) -> Option<String> {
+    let text = super::response::sanitize_answer(&super::protocol::final_answer(text));
+    super::backlog::is_substantive_pre_ask_answer(&text).then_some(text)
+}
+
+/// The dispatcher shows the picker/card *inside* the tool, before it returns
+/// Ask. Only that call may close its visible answer; a refused or successful
+/// tool must not turn an intermediate draft into a claim of completion.
+pub(super) enum BeforeAsk {
+    Stream(Arc<Mutex<Draft>>),
+    Speech(String),
+    Published(String),
+}
+
+thread_local! {
+    static BEFORE_ASK: std::cell::Cell<Option<BeforeAsk>> = const { std::cell::Cell::new(None) };
+}
+
+impl BeforeAsk {
+    /// As with the call hint, keep this on the synchronous dispatch thread.
+    /// Restore the outer scope even if the tool unwinds.
+    pub(super) fn during<T>(source: Option<Self>, dispatch: impl FnOnce() -> T) -> (T, Option<String>) {
+        struct Restore(Option<BeforeAsk>);
+        impl Drop for Restore {
+            fn drop(&mut self) { BEFORE_ASK.set(self.0.take()); }
+        }
+        let _restore = Restore(BEFORE_ASK.replace(source));
+        let result = dispatch();
+        let published = match BEFORE_ASK.take() {
+            Some(Self::Published(text)) => Some(text),
+            _ => None,
+        };
+        (result, published)
+    }
+
+    pub(super) fn publish(aether: &super::Aether) {
+        let text = match BEFORE_ASK.take() {
+            Some(Self::Stream(draft)) => {
+                let mut draft = draft.lock().unwrap_or_else(|e| e.into_inner());
+                // Stop accepting deltas before releasing the lock. The final
+                // Say itself may call out to a sink and must not hold it.
+                draft.closed_for_question = true;
+                draft.render(crate::assistant::Limits::default().output_bytes)
+            }
+            Some(Self::Speech(text)) => text,
+            other => {
+                BEFORE_ASK.set(other);
+                return;
+            }
+        };
+        if !super::backlog::is_substantive_pre_ask_answer(&text) { return; }
+        aether.publish_turn_say(text.clone(), true, true);
+        BEFORE_ASK.set(Some(Self::Published(text)));
     }
 }
 

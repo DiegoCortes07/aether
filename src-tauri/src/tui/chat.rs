@@ -1058,6 +1058,18 @@ impl Log {
         true
     }
 
+    /// A final Say normally closes the preview before the question arrives.
+    /// A direct card or waiting row can also be the first event to close it.
+    fn close_draft_for_question(&mut self) {
+        if self.draft.is_none() { return; }
+        let answer = match self.entries.back() {
+            Some(Entry::Aether { text, is_final: false }) => crate::aether::turn_progress::answer_before_question(text),
+            _ => None,
+        };
+        self.drop_draft();
+        if let Some(text) = answer { self.push(Entry::Aether { text, is_final: true }); }
+    }
+
     pub(super) fn push_diff(&mut self, diff: &str) {
         self.drop_draft();
         // The user just said yes to this very diff on its card, which is still there.
@@ -1142,7 +1154,7 @@ impl Log {
     /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
     /// carries no duration (the call is not over).
     pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
-        self.drop_draft();
+        self.close_draft_for_question();
         self.push_tool(tool, true, argument, None);
         if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
@@ -1266,7 +1278,7 @@ impl Log {
             AetherEvent::Tool { tool, ok, summary } => { self.tool_result(tool, *ok, summary, None, None); }
             AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
-                self.drop_draft();
+                self.close_draft_for_question();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
                 // until the panel knows the engine holds it. Options that still waited are closed: only the newest
                 // selector is ever open (chat-decision-selector S2d).

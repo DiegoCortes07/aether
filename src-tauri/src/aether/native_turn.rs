@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::turn_progress::{self, Brake, Draft, IdleClock, IDLE_TIMEOUT};
+use super::turn_progress::{self, BeforeAsk, Brake, Draft, IdleClock, IDLE_TIMEOUT};
 use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
@@ -350,6 +350,7 @@ struct ToolLog {
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
     draft: Arc<Mutex<Draft>>,
+    stream_visible: bool,
     idle: IdleClock,
     window: Option<super::computer::Access>,
     ticket: Option<super::lease::Ticket>,
@@ -404,6 +405,10 @@ struct TurnTools {
 }
 
 impl TurnTools {
+    fn before_ask(&self) -> Option<BeforeAsk> {
+        (self.stream_visible && self.delegation_only.is_none()).then(|| BeforeAsk::Stream(self.draft.clone()))
+    }
+
     fn effect_free_tools() -> Vec<Value> {
         vec![
             json!({
@@ -700,7 +705,12 @@ impl TurnTools {
         // Do not hold `self.sources` across tool execution so parallel read-only calls never serialize on it.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut call_sources = response::Sources::default();
-        let outcome = self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref());
+        let (outcome, published) = BeforeAsk::during(self.before_ask(), || {
+            self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut call_sources), self.original.as_deref())
+        });
+        if let Some(answer) = published {
+            self.committed_answers.lock().unwrap_or_else(|e| e.into_inner()).push(answer);
+        }
         self.sources.lock().unwrap_or_else(|e| e.into_inner()).absorb(call_sources);
         if self.delegation_only.is_none() { self.aether.track_launch(&call, &outcome, super::unlaunched::Origin::Turn); }
         match outcome {
@@ -832,6 +842,7 @@ impl Aether {
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
+            stream_visible: input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none(),
             idle: idle_timeout.into(),
             window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
@@ -903,7 +914,6 @@ impl Aether {
         };
         let (done, timed_out) = (DoneSignal::new(), AtomicBool::new(false));
         let previous = input.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let is_non_api = crate::assistant::api::Engine::from_id(input.engine).is_none();
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
             if text.is_empty() || host.asked_flag.load(Ordering::Acquire) { return; }
@@ -920,13 +930,14 @@ impl Aether {
                 draft.push_str(text);
                 first
             };
-            input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-            if first_words { self.latency.first_text(); }
-            if input.save_transcript && is_non_api {
-                self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-            } else if input.save_transcript && first_words {
-                self.emit_console_block(|| ConsoleMessage::Writing);
-            }
+            input.draft.lock().unwrap_or_else(|e| e.into_inner()).stream(text, || {
+                if first_words { self.latency.first_text(); }
+                if host.stream_visible {
+                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                } else if input.save_transcript && first_words {
+                    self.emit_console_block(|| ConsoleMessage::Writing);
+                }
+            });
         };
         runner.watch_listing(&host.listed);
         runner.attach_host(host.clone());
@@ -1022,6 +1033,7 @@ impl Aether {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
+            let mut committed = committed;
             if asked.deferred {
                 if !asked.later.is_empty() {
                     let mut group = vec![asked.call.clone()];
@@ -1034,7 +1046,10 @@ impl Aether {
                     asked.call = batch;
                 }
                 let _transport = crate::persistence::transport_scope("mcp");
-                let outcome = self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original);
+                let (outcome, published) = BeforeAsk::during(host.before_ask(), || {
+                    self.dispatch_call_with_origin(&asked.call, input.user, input.profile, None, host.budget, None, original)
+                });
+                committed.extend(published);
                 self.track_launch(&asked.call, &outcome, super::unlaunched::Origin::Turn);
                 match outcome {
                     ToolOutcome::Ask(question) => asked.question = question,
@@ -1042,7 +1057,6 @@ impl Aether {
                 }
             }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
-            let mut committed = committed;
             if let Some(left) = self.unlaunched_before(&asked.call) {
                 self.speak_turn(&left, true, input.save_transcript);
                 committed.push(left);

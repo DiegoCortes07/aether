@@ -2293,6 +2293,29 @@ fn the_header_of_a_block_counts_its_lines_once_it_is_whole_and_a_cut_line_says_i
 }
 
 #[test]
+fn a_waiting_tool_or_a_card_closes_the_live_table_without_erasing_it() {
+    let text = "Comparación:\n\n| Fuente | Estado |\n| --- | --- |\n| Web | Pendiente |";
+    for waiting in [true, false] {
+        let mut log = Log::default();
+        log.apply(&delta(text));
+        if waiting {
+            log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando tu elección".into() });
+        }
+        log.apply(&confirm(&[]));
+        for answered in [false, true] {
+            if answered {
+                assert!(log.answer_card(Some(0)));
+                log.apply(&say("Agente iniciado.", true));
+            }
+            let screen = plain(&rows(&log, 72, 50));
+            assert_eq!(screen.iter().filter(|line| line.contains("Web") && line.contains('│') && line.contains("Pendiente")).count(), 1, "{screen:?}");
+            assert!(matches!(log.entries().next(), Some(Entry::Aether { text: shown, is_final: true }) if shown == text));
+            assert!(log.draft.is_none());
+        }
+    }
+}
+
+#[test]
 fn a_table_has_its_columns_lined_up_in_cells_and_its_inline_marks_drawn() {
     let source = "Cambios:\n| Archivo | Cambio | Riesgo |\n|:--|:-:|--:|\n| `theme.rs` | **+1** color | bajo |\n| 界.rs | a \\| b | medio |\n| solo |\nfin";
     for (lines, lead) in [(answer(source, 60), "   "), (markdown(source, 60, Paper::flush(theme::CANVAS)), "")] {
