@@ -52,6 +52,10 @@ pub(super) fn owner(app: &Aether, path: &Path, commit: &str) -> Result<Owner, St
         return Err(UNKNOWN.into());
     }
     let live = validate_live(stage, session, &target)?;
+    if crate::assistant::actions::targets(&sessions).iter()
+        .filter_map(|target| target.owner.as_ref()).filter(|other| other.session_id == live.session_id).count() != 1 {
+        return Err(UNKNOWN.into());
+    }
     if session.program != stage.program || session.started_ms != started_ms { return Err(UNKNOWN.into()); }
 
     // The current engine has richer state than the durable roster. If it still
@@ -120,12 +124,19 @@ fn fresh_host(app: &Aether) -> Result<Vec<SessionInfo>, String> {
 }
 
 fn validate_live(stage: &MissionStage, session: &SessionInfo, target: &Path) -> Result<ExpectedOwner, String> {
-    if stage.hosted.is_empty() || stage.program.is_empty() || !session.alive
+    if stage.hosted.is_empty() || session.id != stage.hosted || stage.program.is_empty() || !session.alive
         || session.program != stage.program || session.started_ms != stage.host_started_ms.unwrap_or(0)
         || !same_path(&session.cwd, target)
     { return Err(UNKNOWN.into()); }
-    let owner = protocol::native_launch_owner(session).ok_or_else(|| UNKNOWN.to_owned())?;
-    if owner.run_id.as_deref() != Some(stage.hosted.as_str()) { return Err(UNKNOWN.into()); }
+    // The host replaces its native launch marker with a feed link. Bind either
+    // form to the persisted launch, never a shell run or a guessed feed owner.
+    protocol::native_launch_run(&session.id, &session.program, &session.cwd, session.started_ms)
+        .ok_or_else(|| UNKNOWN.to_owned())?;
+    let owner = crate::assistant::actions::targets(std::slice::from_ref(session))
+        .pop().and_then(|target| target.owner).ok_or_else(|| UNKNOWN.to_owned())?;
+    if owner.run_id.as_ref().is_some_and(|id| id != &stage.hosted) || !protocol::accepts_owner(session, &owner) {
+        return Err(UNKNOWN.into());
+    }
     Ok(owner)
 }
 

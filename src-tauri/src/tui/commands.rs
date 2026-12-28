@@ -134,7 +134,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     // After `budget`, so `/b` still completes to `/budget`.
     Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
     Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
-    Command { name: "compilar", usage: "/compilar [full [commit]|ver|confirmar|actualizar|recoger|cancelar|cerrar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
+    Command { name: "compilar", usage: "/compilar [full|release|destinos|ver|confirmar|actualizar|recoger|cancelar|cerrar|entrega|avisar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
     Command { name: "equipos", usage: "/equipos [acción …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
     Command { name: "gasto", usage: "/gasto [acción …]", about: "límites y créditos de Compute; las simulaciones no gastan, el uso real pide confirmación", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [avisos [visto <número>]]", about: "estado local de Codex y avisos de Compute sin consultar los equipos", takes_args: true },

@@ -1,4 +1,5 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
+mod author;
 mod compile;
 mod continuity;
 mod delivery;
@@ -59,7 +60,19 @@ impl Aether {
                 let path = self.compute_folder(folder.ok_or_else(compile::help)?)?;
                 let repo = Checkout::new(self.runner.as_ref(), &path);
                 let project = db.project(&repo.project_key()?)?;
-                compile::command(&mut db,&repo,&project,args,now_ms)?
+                if args.split_whitespace().next() == Some("avisar") {
+                    let _turn = self.turn.try_lock().map_err(|_| "Hay un turno en curso.")?;
+                    if self.pending.try_lock().map_err(|_| "Hay una acción en curso.")?.is_some() {
+                        return Err("Resuelve primero la confirmación pendiente.".into());
+                    }
+                    author::command(&mut db, &project, args["avisar".len()..].trim_start(), now_ms,
+                        |sha| ownership::owner(self, &path, sha),
+                        |owner, text| self.assistant.execute_approved_compute_notice(
+                            &owner.terminal_id, owner.started_ms, &owner.live, text,
+                        ).map(|_| ()).map_err(|_| "envío no confirmado".to_owned()))?
+                } else {
+                    compile::command(&mut db, &repo, &project, args, now_ms)?
+                }
             }
             "gasto" => spending::command(&mut db, args, now_ms())?,
             "equipos" => {

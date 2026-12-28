@@ -98,7 +98,9 @@ fn feedback_line(sha: &str, project: &str, platform: Platform, tests: &[String])
         return None;
     }
     let text = tests.iter().map(|name| format!("- {name}")).collect::<Vec<_>>().join("\n");
-    Some(format!("Commit {sha} · proyecto {project} · {} · pruebas nuevas:\n{text}", platform.id()))
+    // Only display prefixes. The record and authorization retain both full IDs.
+    Some(format!("Commit {} · proyecto {} · {} · pruebas nuevas:\n{text}",
+        &sha[..12], &project[..project.len().min(12)], platform.id()))
 }
 
 pub(super) fn compare(db: &Store, r: &Record, candidate: &ValidatedEvidence) -> Option<Difference> {
@@ -143,7 +145,9 @@ pub(in crate::aether::compute) fn feedback(db: &Store, r: &Record) -> Result<Str
                 let Some(line) = feedback_line(&r.plan.run.source_sha, &r.plan.run.project, part.platform, &delta.new) else {
                     return Ok(String::new());
                 };
-                sections.push(line);
+                let versions = serde_json::to_vec(&evidence.versions).map_err(|_| "no hay identidad del entorno")?;
+                let environment = aether_run::sha256(&versions);
+                sections.push(format!("Entorno {} · {line}", &environment[..12]));
             }
             _ => return Ok(String::new()),
         }

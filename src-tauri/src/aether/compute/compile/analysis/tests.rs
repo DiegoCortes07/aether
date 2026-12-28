@@ -78,9 +78,9 @@ fn passed_flaky_requires_a_complete_test_failure_then_a_clean_pass_in_the_same_e
 
 #[test]
 fn author_feedback_is_bounded_and_contains_only_safe_new_test_names() {
-    let sha = "a".repeat(40);
+    let sha = "a1".repeat(20);
     let rendered = feedback_line(&sha, "project-123", Platform::WindowsX64, &["crate::new_case".into()]).unwrap();
-    assert!(rendered.contains(&sha) && rendered.contains("project-123") && rendered.contains("windows-x64"));
+    assert!(rendered.contains(&sha[..12]) && !rendered.contains(&sha) && rendered.contains("project-123") && rendered.contains("windows-x64"));
     assert!(rendered.contains("crate::new_case") && !rendered.contains("crate::old_case"));
     assert_eq!(feedback_line(&sha, "project-123", Platform::WindowsX64, &[]), None);
     assert_eq!(feedback_line(&sha, "project-123", Platform::WindowsX64, &["test; rm -rf".into()]), None);

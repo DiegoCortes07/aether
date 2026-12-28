@@ -32,3 +32,5 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 - [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. No alquilan equipos ni migran una sesión.
 
 `/comp` sigue completando `/compact` y `/computer` conserva su función.
+
+`/compilar avisar <id>` prepara un [aviso a la misión local](author.md) con las pruebas nuevas frente a la base. Revisa la misión y el texto antes de autorizar el intento. No envía el registro ni vuelve a ejecutar las pruebas.
