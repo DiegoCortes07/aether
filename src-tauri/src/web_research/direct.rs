@@ -64,7 +64,7 @@ fn search_with(
 
 fn post(request: Request<'_>, stop: &AtomicBool) -> Result<(u16, Vec<u8>), String> {
     let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(90)).build();
+        .timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build();
     let mut req = agent.post(request.wire.endpoint()).set("Content-Type", "application/json").set("Accept", "application/json");
     req = match request.wire {
         Wire::OpenAi => req.set("Authorization", &format!("Bearer {}", request.key)),
