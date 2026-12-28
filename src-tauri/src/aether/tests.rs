@@ -96,6 +96,7 @@ impl Terminals for Host {
 
 pub(super) struct Rig {
     pub(super) aether: Arc<Aether>,
+    store: Arc<EventStore>,
     seq: Arc<Seq>,
     host: Arc<Host>,
     memory: Arc<Memory>,
@@ -324,7 +325,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     e.project = Some(cwd.clone());
     store.push(e);
     more(&store, &cwd);
-    let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
+    let assistant = Arc::new(Assistant::new(store.clone(), provider, None, Limits::default()));
     let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), screen_for: Mutex::new(None), screen: Mutex::new(None), extra: Mutex::new(vec![]), disconnected: AtomicBool::new(false) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -339,7 +340,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while aether.snapshot.get().host_observed.is_none() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
     assert!(aether.snapshot.get().host_observed.is_some(), "test host did not warm");
-    Rig { aether, seq, host, memory, events, folder }
+    Rig { aether, store, seq, host, memory, events, folder }
 }
 
 /// Blocks host discovery until explicitly released, without leaving a blocked thread on failure.

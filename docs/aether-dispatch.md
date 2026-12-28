@@ -41,6 +41,16 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 `/mission`, `/new` y `/compare` son solicitudes de propuesta, no confirmaciones de ejecución. Argumentos malformados, carpetas no aprobadas, modelos inválidos o programas no iniciables pueden rechazar el lanzamiento; corrige el campo señalado y revisa la nueva tarjeta. Puedes mantener varias misiones, pero cada una tiene ID, base, rama, estado y confirmación propios; una misión fallida no acredita ni cancela por sí sola las demás.
 
+### Aviso explícito de una tarea pendiente
+
+En un chat guardado, selecciona la sesión en Radar y escribe **«avísame cuando termine»**. También puedes indicar una etiqueta única, por ejemplo «avísame cuando termine #12345678». AETHER confirma si pudo registrar el aviso. No basta con mencionar una tarea ni con que el modelo prometa avisarte.
+
+- **Consultar o cancelar:** «¿Qué avisos tengo pendientes?» o «ya no me avises #12345678». El aviso pertenece a ese chat y al identificador completo de la sesión. No se hereda al copiar mensajes a otro chat. Al deshacer la solicitud, borrar el chat u ocultar al agente, el aviso desaparece.
+- **Qué llega solo:** con AETHER abierto y ese chat activo, un informe de cierre reciente del agente principal produce un aviso, aunque estés hablando de otro tema. Si está activa la proactividad, también puede llegar una advertencia previa de bloqueo, inactividad, fallo repetido o conflicto de edición. Una confirmación abierta o un turno en curso aplazan el aviso.
+- **Límites:** el seguimiento se conserva al reabrir el chat, pero depende de los eventos que Radar aún pueda observar. No confunde una pausa ni el cierre de una terminal con un trabajo entregado. Si detecta un reinicio, cierra el aviso anterior sin atribuirle el resultado nuevo. No verifica cambios, contesta permisos, ejecuta tareas ni integra ramas.
+
+Es distinto de `/watch`, que sigue el estado de una terminal alojada durante la ejecución actual.
+
 ### Pedir varios agentes en un mensaje
 
 Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los prepara todos, sin que tengas que pedir los que faltan. La pantalla del primero lista también los demás, cada uno con su modelo y su tarea, bajo «También lanza»; si confirmas en la tarjeta, bajo «Con este mismo «sí» también lanzo». Solo entran en esa lista las misiones en su propia rama. Un agente en una carpeta directa, o uno con una tarea de riesgo, tiene su propia pantalla. Di cuántos son o nombra los proyectos: si la frase no lo deja claro, AETHER entiende un solo agente.

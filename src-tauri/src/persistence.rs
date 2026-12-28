@@ -26,6 +26,7 @@ mod autonomy_tests;
 pub(crate) mod conversations;
 pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
+pub(crate) mod goal_watches;
 mod chat_sessions;
 pub(crate) use chat_sessions::ChatSessionCursor;
 pub(crate) mod chat_events;
@@ -386,6 +387,23 @@ CREATE TABLE IF NOT EXISTS hidden_agents (
   hidden_at INTEGER NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0
 );
+-- A local notification request, not an autonomous action or a transcript marker.
+CREATE TABLE IF NOT EXISTS aether_goal_watches (
+  user_turn INTEGER PRIMARY KEY,
+  conversation TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  after_ms INTEGER NOT NULL,
+  alerted INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(conversation, tag)
+);
+CREATE TRIGGER IF NOT EXISTS aether_goal_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_goal_watches WHERE user_turn = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_goal_hide AFTER INSERT ON hidden_agents BEGIN
+  DELETE FROM aether_goal_watches WHERE session_id = NEW.session_id
+    OR substr(session_id, -length(NEW.session_id) - 1) = ':' || NEW.session_id;
+END;
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   source INTEGER NOT NULL,
   session_id TEXT NOT NULL,

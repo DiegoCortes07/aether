@@ -327,3 +327,90 @@ fn attention_uses_terminal_exit_and_deduplicates_even_when_the_lookout_restarts(
     assert_eq!(r.memory.aether_turns(10).len(), 1);
     assert!(r.host.log.lock().unwrap().is_empty() && r.prompts().is_empty());
 }
+
+#[test]
+fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() {
+    let now = crate::collector::now_ms();
+    let id = "goal-session-12345678";
+    let r = with_events(|store, cwd| emit(store, now - 100, id, cwd, Kind::Prompt, None));
+    r.aether.bind_conversation("tui");
+    let ack = r.aether.say("Avísame cuando termine #12345678").unwrap().reply;
+    assert!(ack.contains("Aviso registrado") && ack.contains("#12345678"), "{ack}");
+    let armed = crate::collector::now_ms();
+    let mut lookout = attention::Lookout::default();
+    emit(&r.store, armed + 1, id, &r.host.cwd, Kind::TurnEnd, None);
+    emit(&r.store, armed + 2, "other-12345678", &r.host.cwd, Kind::Message, Some("AETHER:TASK_DONE"));
+    lookout.check(&r.aether, armed + 3);
+    assert_eq!(r.says(), [ack.clone()], "a turn pause and another ID with the same tag do not complete it");
+
+    emit(&r.store, armed + 4, id, &r.host.cwd, Kind::Message, Some("Informe privado\nAETHER:TASK_DONE"));
+    let busy = r.aether.turn.lock().unwrap();
+    lookout.check(&r.aether, armed + 5);
+    assert_eq!(r.says(), [ack], "a busy chat defers the notice");
+    drop(busy);
+    attention::Lookout::default().check(&r.aether, armed + 6);
+    lookout.check(&r.aether, armed + 7);
+    let says = r.says();
+    assert_eq!(says.len(), 2, "{says:?}");
+    assert!(says[1].contains("#12345678") && says[1].contains("no verifiqué"), "{}", says[1]);
+    assert!(!says[1].contains("privado"));
+    let saved = r.memory.conversation_turns("tui", 10);
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[2].text, says[1]);
+    assert!(r.prompts().is_empty() && r.host.log.lock().unwrap().is_empty());
+    assert!(r.events().iter().all(|event| !matches!(event, AetherEvent::Suggestions { .. })));
+}
+
+#[test]
+fn a_goal_needs_one_visible_root_and_cancellation_uses_the_saved_chat_not_the_roster() {
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| {
+        for id in ["alpha-12345678", "beta-12345678", "hidden-agent"] {
+            emit(store, now - 10, id, cwd, Kind::Prompt, None);
+        }
+    });
+    r.aether.bind_conversation("tui");
+    r.memory.hide_agent("hidden-agent", now).unwrap();
+    for request in ["avísame cuando termine #12345678", "avísame cuando termine #en-agent", "avísame cuando termine"] {
+        assert!(!r.aether.say(request).unwrap().reply.contains("Aviso registrado"));
+    }
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty());
+    let ack = r.aether.say_scoped("Avísame cuando termine", false, Some("alpha-12345678")).unwrap().reply;
+    assert!(ack.contains("Aviso registrado"), "{ack}");
+    assert_eq!(r.memory.goal_watches("tui").unwrap().len(), 1);
+    assert!(r.aether.say("¿Qué avisos tengo pendientes?").unwrap().reply.contains("#12345678"));
+    r.memory.hide_agent("beta-12345678", now).unwrap();
+    assert!(r.aether.say("Ya no me avises #12345678").unwrap().reply.contains("Quité"));
+    emit(&r.store, crate::collector::now_ms() + 1, "alpha-12345678", &r.host.cwd, Kind::Message, Some("AETHER:TASK_DONE"));
+    attention::Lookout::default().check(&r.aether, crate::collector::now_ms() + 5);
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty());
+    assert!(r.says().iter().all(|s| !s.contains("no verifiqué")));
+    assert!(r.prompts().is_empty());
+}
+
+#[test]
+fn only_a_proactive_chat_warns_once_about_a_new_matching_block_and_still_waits_for_the_report() {
+    let id = "watched";
+    let r = with_events(|store, cwd| emit(store, crate::collector::now_ms(), id, cwd, Kind::Prompt, None));
+    r.aether.bind_conversation("tui");
+    r.aether.say("Avísame cuando termine #watched").unwrap();
+    let at = crate::collector::now_ms() + 1;
+    let due = at + crate::monitor::BLOCK_MS + 1;
+    let mut lookout = attention::Lookout::default();
+    let request = AgentEvent::new(Agent::Claude, id, at, Kind::PermissionRequest);
+    r.aether.monitor.observe_at(&request, at);
+    r.aether.monitor.tick_at(due);
+    lookout.check(&r.aether, due);
+    assert_eq!(r.says().len(), 1, "the watch alone does not opt in to proactive warnings");
+    r.memory.set_settings(&AutonomySettings { enabled: true, proactive: true, ..none() }, due).unwrap();
+    lookout.check(&r.aether, due);
+    attention::Lookout::default().check(&r.aether, due + 1);
+    assert_eq!(r.says().len(), 2);
+    assert!(r.says()[1].contains("permiso") && r.says()[1].contains("sigue activo"));
+    emit(&r.store, due + 2, id, &r.host.cwd, Kind::Message, Some("AETHER:TASK_DONE"));
+    lookout.check(&r.aether, due + 3);
+    assert_eq!(r.says().len(), 3);
+    assert!(r.says()[2].contains("informe"));
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty());
+    assert!(r.host.log.lock().unwrap().is_empty() && r.prompts().is_empty());
+}

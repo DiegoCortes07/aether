@@ -3327,7 +3327,9 @@ impl Aether {
             None => {
                 let fresh = standalone && !self.plan_mode();
                 // A notice draft is a single action. Its payload cannot become a search or a backlog.
-                if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
+                if let Some(reply) = fresh.then(|| self.goal_chat(text, session_id, save_transcript)).flatten() {
+                    self.finish_turn(&reply, save_transcript)
+                } else if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
                     self.finish_turn(&question, save_transcript)
                 } else if let Some(answer) = (web_reason.is_none() && (standalone || web_action || web_direct_prefix))
                     .then(|| self.web_chat(text.trim(), &engine)).flatten() {

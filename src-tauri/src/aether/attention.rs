@@ -11,6 +11,10 @@ const REPLY: &str = "Responde a #";
 const RETRY_MS: u64 = 60_000;
 
 mod questions;
+mod goals;
+#[cfg(test)]
+#[path = "attention/goal_tests.rs"]
+mod goal_tests;
 
 /// Owned by the lookout thread, not a second scheduler. A fresh prompt opens a new
 /// episode in the same session. Remember a clean Git probe too: tomorrow's edits
@@ -19,6 +23,11 @@ mod questions;
 pub(super) struct Lookout {
     episodes: HashMap<String, Episode>,
     announced: Vec<super::live_wait::Signal>,
+}
+
+enum Claim<'a> {
+    Episode { kind: &'a str, started: u64 },
+    Goal { chat: &'a str, watch: &'a crate::persistence::goal_watches::GoalWatch, finished: bool },
 }
 
 #[derive(Default)]
@@ -87,15 +96,16 @@ impl Lookout {
         }).collect();
         self.episodes.retain(|id, _| rows.iter().any(|r| r.id == *id));
         if rows.is_empty() { return; }
+        let mut by_id: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+        for e in events.iter().filter(|e| root(e)) {
+            by_id.entry(&e.session_id).or_default().push(e);
+        }
+        goals::notify(aether, &rows, &by_id, now);
         let host = aether.assistant.terminals();
         let terminals = match host.as_ref() {
             Some(host) => match host.list() { Ok(list) => list, Err(_) => return },
             None => vec![],
         };
-        let mut by_id: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-        for e in events.iter().filter(|e| root(e)) {
-            by_id.entry(&e.session_id).or_default().push(e);
-        }
         for row in &rows {
             let Some(own) = by_id.get(row.id.as_str()) else { continue };
             let last = own.iter().copied().rev().find(|e| matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt));
@@ -126,7 +136,7 @@ impl Lookout {
                 draft = format!("{RESUME}{}", notice_tag(&row.id));
                 text.push_str(&format!("\nNo vi una declaración de fin. En el registro figura: {notice}.\nPara continuar con su conversación, escribe «{draft}». Te pediré confirmación."));
             }
-            if !draft.is_empty() && aether.send_notice(row, kind, started, text, draft, now) {
+            if !draft.is_empty() && aether.send_notice(row, Claim::Episode { kind, started }, text, draft, now) {
                 episode.delivered = true;
             }
         }
@@ -160,7 +170,7 @@ impl Episode {
 
 impl Aether {
     /// No interruption of an active turn, approval or draft. A busy chat retries on the next look.
-    fn send_notice(&self, row: &SessionRow, kind: &str, episode: u64, text: String, draft: String, now: u64) -> bool {
+    fn send_notice(&self, row: &SessionRow, claim: Claim<'_>, text: String, draft: String, now: u64) -> bool {
         let Ok(_turn) = self.turn.try_lock() else { return false };
         if self.question_expires().is_some() || self.backlog.lock().unwrap().is_some() { return false; }
         // Git can take time. Do not offer a stale resume after a newer prompt or a late declaration.
@@ -168,12 +178,21 @@ impl Aether {
         if self.hidden_session_ids().contains(read_progress::bare_session_id(&row.id)) { return false; }
         let conversation = self.conversation_key();
         if let Some(memory) = self.assistant.memory() {
-            match memory.add_agent_notice(conversation.as_deref(), &row.id, kind, episode, &text, now) {
+            let stored = match claim {
+                Claim::Episode { kind, started } => memory.add_agent_notice(conversation.as_deref(), &row.id, kind, started, &text, now),
+                Claim::Goal { chat, watch, finished } => {
+                    if conversation.as_deref() != Some(chat) || (!finished && !memory.settings().effective().proactive) {
+                        return false;
+                    }
+                    memory.post_goal_notice(chat, watch, finished, &text, now)
+                }
+            };
+            match stored {
                 Ok(true) => continuous::record(&memory, conversation.as_deref(), "aether", &text),
                 Ok(false) => return true, // another window already recorded it
                 Err(_) => return false,
             }
-        }
+        } else if matches!(claim, Claim::Goal { .. }) { return false; }
         let engine = self.me.get().cloned().unwrap_or_default();
         Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
         if !draft.is_empty() && draft.chars().count() <= super::protocol::SUGGESTION_CHARS && self.conversation_key() == conversation {

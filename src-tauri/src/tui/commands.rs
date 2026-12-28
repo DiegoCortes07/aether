@@ -98,7 +98,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     Command { name: "roots", usage: "/roots [add|remove <ruta>]", about: "carpetas raíz de trabajo: lista, añade o quita (add y remove piden confirmación)", takes_args: true },
     // After `status`, `send` and `stop`: `/s`, `/se` and `/st` still complete to `/status`, `/send` and `/status`.
     Command { name: "setup", usage: "/setup", about: "diagnóstico del entorno y cómo configurar proveedor, claves y raíces", takes_args: false },
-    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa al terminar, pedir permiso o quedar en reposo; en chat: «avísame cuando termine #etiqueta»", takes_args: true },
     Command { name: "web", usage: "/web [modo|proveedor|clave-archivo|sin-clave|probar]", about: "búsqueda web: modo auto, preguntar, siempre o local; proveedor auto, exa o tavily", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.

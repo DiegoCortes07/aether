@@ -150,7 +150,7 @@ Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de C
 | `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
 | `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
 | `/roots` | `/roots` o `/roots add o remove <ruta>` | Lista raíces de trabajo; añadir o quitar solicita confirmación. Revisa la ruta: cambia dónde pueden operar tareas. |
-| `/watch` | `/watch [off] [agente]` | Lista o configura avisos al terminar, pedir permiso o quedar inactivo; `off <agente>` deja de vigilar esa sesión. |
+| `/watch` | `/watch [off] [agente]` | Lista o configura avisos al terminar, pedir permiso o quedar inactivo durante esta ejecución; `off <agente>` deja de vigilar esa sesión. Para esperar el informe en un chat guardado, escribe [«avísame cuando termine #etiqueta»](aether-dispatch.md#aviso-explícito-de-una-tarea-pendiente). |
 | `/alerts` | `/alerts` | Lista sesiones que necesitan atención por permisos o errores. |
 | `/alias` | `/alias <agente> [nombre]` | Renombra una terminal en este equipo; sin nombre, quita el alias. |
 | `/worktrees` | `/worktrees [repo]` | Lista worktrees de misiones y del repositorio opcional. |
