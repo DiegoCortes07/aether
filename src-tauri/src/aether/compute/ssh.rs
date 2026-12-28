@@ -25,7 +25,11 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
     let allowed_state = match machine.state.as_str() {
         "pairing" => matches!(op,"hello"|"probe"),
         "active" => true,
-        "paused" => matches!(op,"hello"|"probe"|"status"|"cancel"|"recv"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events"|"agent_suspend"|"agent_checkpoint"|"agent_checkpoint_recv"),
+        "paused" => matches!(op,
+            "hello" | "probe" | "status" | "cancel" | "recv" | "storage"
+            | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
+            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+        ),
         _ => false,
     };
     if !allowed_state || !alias_ok(id) || !endpoint_ok(&machine.host, &machine.user, machine.port) {
@@ -178,7 +182,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     // Normal status and individual chunks retain their short deadline.
     let deadline = Instant::now() + match op {
         "agent_result" | "agent_suspend" => Duration::from_secs(540),
-        "preflight" => Duration::from_secs(90),
+        "preflight" | "agent_preflight" => Duration::from_secs(90),
         _ => TIMEOUT,
     };
     let status=loop {
@@ -204,7 +208,11 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if bytes.len()>MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
     let rid=body.get("rid").and_then(Value::as_u64).ok_or_else(||"request rid must be an unsigned integer".to_owned())?;
     let op=body.get("op").and_then(Value::as_str).ok_or_else(||"request must be an aether-node v1 operation".to_owned())?;
-    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,"hello"|"probe"|"preflight"|"start"|"status"|"cancel"|"recv"|"put"|"agent_start"|"agent_status"|"agent_cancel"|"agent_result"|"agent_recv"|"agent_events"|"agent_suspend"|"agent_checkpoint"|"agent_checkpoint_recv") {
+    if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
+        "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "put"
+        | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv"
+    ) {
         return Err("request must be an aether-node v1 operation".into());
     }
     Ok((bytes,rid,op))
@@ -291,10 +299,29 @@ mod tests {
         assert_eq!(unbound["sent_ms"], 123);
         assert!(gate_message(&registry, None, &hello, 0).is_err());
         assert!(gate_message(&registry, Some(&"A".repeat(64)), &hello, 123).is_err());
-        for op in ["probe", "preflight", "start", "put", "status", "recv", "agent_start", "agent_cancel"] {
+        for op in ["probe", "preflight", "start", "put", "status", "recv", "storage",
+                   "agent_preflight", "agent_start", "agent_cancel"] {
             let body = json!({"op":op, "rid":7, "v":1});
             assert!(gate_message(&registry, None, &body, 123).is_err(), "{op}");
             assert!(gate_message(&registry, Some(&"b".repeat(64)), &body, 123).is_ok());
+        }
+    }
+
+    #[test]
+    fn storage_can_inspect_a_paused_attempt_but_agent_readiness_needs_an_active_host() {
+        let mut machine = pinned_machine("builder", IDENTITY);
+        for op in ["agent_preflight", "storage"] {
+            let query = json!({"v":1,"op":op,"rid":2});
+            assert_eq!(validate_request(&query).unwrap().2, op);
+            for state in ["active", "paused", "pairing", "blocked", "removed"] {
+                machine.state = state.into();
+                assert_eq!(safe_machine(&machine, op).is_ok(),
+                    state == "active" || state == "paused" && op == "storage",
+                    "{op} on {state}");
+            }
+        }
+        for op in ["agent_storage", "cleanup", "storage_delete", "preflight_agent"] {
+            assert!(validate_request(&json!({"v":1,"op":op,"rid":2})).is_err());
         }
     }
 
