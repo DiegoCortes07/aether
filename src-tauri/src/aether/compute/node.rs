@@ -142,7 +142,7 @@ fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Va
     let step = raw.get("step")?.as_str()?;
     let cargo_step = matches!(step,"cargo_fetch_0" | "cargo_fetch_1" | "cargo_fetch_2" | "cargo_fetch_3" | "cargo_fetch_4");
     let allowed_step = match recipe {
-        "full" => step == "npm_install" || cargo_step || step == "verify_full",
+        "full" => matches!(step, "full_loopback_probe" | "npm_install" | "verify_full") || cargo_step,
         "release" => cargo_step || step == "verify_release",
         _ => false,
     };
@@ -168,6 +168,7 @@ pub(super) fn progress_summary(record: &Record) -> Option<String> {
     let step = progress.get("step")?.as_str()?;
     validated_progress(receipt, record, state)?;
     let label = match step {
+        "full_loopback_probe" => "Comprobación de red privada",
         "npm_install" => "Instalación offline de npm",
         "cargo_fetch_0" => "Preparación de Cargo (1/5)",
         "cargo_fetch_1" => "Preparación de Cargo (2/5)",

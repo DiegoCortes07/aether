@@ -153,3 +153,21 @@ fn capped_log_has_no_inferred_silence_or_failure() {
     assert_eq!(live.phase,Phase::Active);
     assert!(live.outcome.is_none());
 }
+
+#[test]
+fn loopback_preflight_is_not_a_passing_test_or_a_release_step() {
+    let (_temp, mut db, project) = fixture(Role::Build);
+    let draft = propose(&mut db, &project, &"d".repeat(40), "full", "lab", 100).unwrap();
+    let started = execute(&mut db, &draft, Action::Start(draft.challenge()), || 101, ack).unwrap();
+    let progress = json!({"step":"full_loopback_probe","log_bytes":0,"capped":false,"silence_secs":null});
+    let live = execute(&mut db, &started, Action::Status, || 102, |_,_,body| Ok(json!({
+        "rid":body["rid"],"ok":true,"result":{"run":draft.id(),"attempt":1,"epoch":1,
+            "spec_sha":draft.plan.route["wire_sha"],"state":"running","outcome":null,"exit_code":null,
+            "progress":progress}
+    }))).unwrap();
+    assert!(progress_summary(&live).unwrap().contains("red privada"));
+    assert_eq!(live.outcome, None);
+    let mut release = live;
+    release.plan.run.recipe.name = "release".into();
+    assert!(progress_summary(&release).is_none());
+}

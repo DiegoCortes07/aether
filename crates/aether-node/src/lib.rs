@@ -8,6 +8,7 @@ pub mod checkout;
 pub mod incoming;
 mod artifacts;
 pub(crate) mod control;
+mod isolation;
 mod readiness;
 mod progress;
 pub use progress::Snapshot as BuildProgress;
@@ -162,6 +163,9 @@ pub enum UnitState { Active, Inactive }
 pub trait Backend {
     fn systemd_persistent(&self) -> bool { false }
     fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
+    fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
+        self.validate_environment(&run.project)
+    }
     fn validate_target_space(&self, _: &Path) -> Result<(), String> { Ok(()) }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
@@ -244,7 +248,7 @@ impl<B: Backend> Node<B> {
         { return Response::Denied { rid, reason: "node_disallows_retries_effects_and_unsupported_limits".into() }; }
         let project = match self.config.projects.get(&run.project) { Some(p) => p, None => return Response::Denied { rid, reason: "project_not_allowed".into() } };
         let recipe = match fixed_recipe(&run, project) { Ok(name) => name, Err(reason) => return Response::Denied { rid, reason } };
-        if let Err(reason) = self.backend.validate_environment(&run.project) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
+        if let Err(reason) = self.backend.validate_recipe_environment(&run) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
         if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         let recipe_sha = sha256(&serde_json::to_vec(&run.recipe).unwrap_or_default());
         let binding = ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
@@ -527,7 +531,7 @@ impl<B: Backend> Node<B> {
         drop(guard);
         let output = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join("output.log"))
             .map_err(|_| "attempt log unavailable".to_owned())?;
-        self.backend.validate_environment(&run_spec.project)?;
+        self.backend.validate_recipe_environment(&run_spec)?;
         let remaining = identity.permit_deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(identity.max_active_secs);
         if remaining == 0 { return Err("attempt permit expired before execution".into()); }
         // Measure only the worker's recipe. Offer, queue and later polling
@@ -586,6 +590,10 @@ impl Backend for SystemdBackend {
         matches!(linger, Ok(o) if o.status.success() && o.stdout == b"yes\n")
             && matches!(manager, Ok(o) if o.status.success())
             && matches!(transient, Ok(o) if o.status.success())
+    }
+    fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
+        if run.recipe.name == "full" { isolation::trusted_installation()?; }
+        self.validate_environment(&run.project)
     }
     fn validate_environment(&self, project: &str) -> Result<(), String> {
         let mut observed = BTreeMap::new();
@@ -716,22 +724,29 @@ impl Backend for SystemdBackend {
         let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024 }));
         let spec_sha = sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?);
         let deadline = Instant::now() + Duration::from_secs(seconds);
+        let full_verify = run.recipe.name == "full";
+        let supervisor_netns = if full_verify { Some(isolation::namespace_id()?) } else { None };
         let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<std::process::ExitStatus, String> {
             let left = deadline.saturating_duration_since(Instant::now()).as_secs();
             if left == 0 { return Err("build permit expired during offline preparation".into()); }
             let _ = progress::begin(attempt_dir, &run.id, attempt, run.epoch, &spec_sha, &run.recipe.name, step);
             let inaccessible = format!("/run/user/{} /run/dbus/system_bus_socket /run/systemd/private /etc/ssh", unsafe { libc::geteuid() });
+            let loopback_full = isolation::is_loopback_full_step(&run.recipe.name, step);
+            let step_runtime = if step == "full_loopback_probe" { left.min(5) } else { left };
+            let family_property = if loopback_full { "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" } else { "--property=RestrictAddressFamilies=AF_UNIX" };
+            let allow_property = loopback_full.then_some("--property=IPAddressAllow=localhost");
             let mut child = Command::new("/usr/bin/systemd-run")
                 .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
                 .arg(format!("--unit={child_unit}"))
                 .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
                     "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs", "--property=PrivateTmp=yes",
-                    "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any",
-                    "--property=RestrictAddressFamilies=AF_UNIX", "--property=ProtectProc=invisible", "--property=ProcSubset=pid",
-                    "--property=TimeoutStopSec=300s"])
+                    "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any"])
+                .arg(family_property)
+                .args(["--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=TimeoutStopSec=300s"])
+                .args(allow_property)
                 .arg(format!("--property=BindsTo={wrapper}"))
                 .arg(format!("--property=After={wrapper}"))
-                .arg(format!("--property=RuntimeMaxSec={left}s"))
+                .arg(format!("--property=RuntimeMaxSec={step_runtime}s"))
                 .arg(format!("--property=WorkingDirectory={}", checkout.display()))
                 // ProtectHome=tmpfs hides the supervisor and its queue. Only
                 // these fresh directories are rebound into the child namespace.
@@ -762,7 +777,12 @@ impl Backend for SystemdBackend {
             let _ = out_reader.join(); let _ = err_reader.join();
             Ok(status)
         };
-        if run.recipe.name == "full" {
+        if full_verify {
+            let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
+            let status = run_step("full_loopback_probe", &format!("{unit}-full-probe.service"),
+                isolation::HELPER,
+                &["__internal-loopback-probe", "--supervisor-netns", netns])?;
+            if !status.success() { return Ok(status); }
             let status = run_step("npm_install", &format!("{unit}-npm.service"), "/usr/bin/npm", &["ci", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"])?;
             if !status.success() { return Ok(status); }
         }
@@ -774,8 +794,13 @@ impl Backend for SystemdBackend {
         let lockfiles = ["src-tauri/Cargo.lock", "crates/aether-desktop/Cargo.lock", "crates/aether-run/Cargo.lock", "crates/aether-worktrees/Cargo.lock", "crates/aether-node/Cargo.lock"];
         let lock_digest: Vec<_> = lockfiles.iter().map(|path| checkout.join(path)).map(|path| fs::read(&path).map(|bytes| sha256(&bytes)).map_err(|_| "Cargo lockfile unavailable")).collect::<Result<_, _>>()?;
         let terminal_unit = job_unit(&wrapper)?;
-        let verify_step = if run.recipe.name == "full" { "verify_full" } else { "verify_release" };
-        let status = run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?;
+        let verify_step = if full_verify { "verify_full" } else { "verify_release" };
+        let status = if full_verify {
+            let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
+            run_step(verify_step, &terminal_unit, isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?
+        } else {
+            run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?
+        };
         if status.success() && lockfiles.iter().zip(lock_digest).any(|(path, digest)| fs::read(checkout.join(path)).map_or(true, |bytes| sha256(&bytes) != digest)) {
             return Ok(std::process::ExitStatus::from_raw(256));
         }
@@ -980,6 +1005,8 @@ pub fn serve_stdio<B: Backend>(node: &Node<B>, input: impl Read, mut output: imp
 /// CLI entry. Public only so the tiny binary wrapper stays testable and does no argument interpretation.
 pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     match args {
+        [command, ..] if command == "__internal-loopback-probe" => isolation::internal_loopback_probe(args),
+        [command, ..] if command == "__internal-full-verify" => isolation::internal_full_verify(args),
         [command, ..] if matches!(command.as_str(), "agent-serve" | "agent-exec") => {
             agent::cli(args, input, output)
         }

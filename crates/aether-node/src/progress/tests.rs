@@ -55,3 +55,11 @@ fn clock_rollback_never_invents_recent_output_and_linked_logs_are_ignored() {
     assert!(read().is_none());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn loopback_preflight_is_a_full_only_step() {
+    let bytes = record("full_loopback_probe");
+    let read = |recipe| parse_record(&bytes, &"a".repeat(32), 1, 7, &"b".repeat(64), recipe);
+    assert_eq!(read("full").as_deref(), Some("full_loopback_probe"));
+    assert_eq!(read("release"), None);
+}

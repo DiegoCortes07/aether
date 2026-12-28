@@ -6,7 +6,7 @@
 
 | Campo | Significado |
 |---|---|
-| `step` | Uno de los pasos fijos `npm_install`, `cargo_fetch_0`–`cargo_fetch_4`, `verify_full` o `verify_release`, compatible con la receta. |
+| `step` | Uno de los pasos fijos `full_loopback_probe` (sonda de red privada, sin ejecutar la batería), `npm_install`, `cargo_fetch_0`–`cargo_fetch_4`, `verify_full` o `verify_release`, compatible con la receta. |
 | `log_bytes` | Bytes actualmente retenidos en el registro combinado, dentro del límite del permiso. |
 | `capped` | El registro alcanzó su límite; después de eso, el silencio no se puede medir con ese archivo. |
 | `silence_secs` | Segundos desde la última escritura observada cuando existe salida y el registro no está al límite; en otro caso es desconocido. |

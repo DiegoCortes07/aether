@@ -1,0 +1,70 @@
+use super::*;
+
+#[test]
+fn preflight_requires_a_different_network_namespace() {
+    assert!(validate_probe("net:[10]", "net:[10]", &["lo".into()], || true).is_err());
+    assert!(validate_probe("net:[10]", "net:[11]", &["lo".into()], || true).is_ok());
+}
+
+#[test]
+fn preflight_rejects_unknown_or_missing_interfaces() {
+    assert!(validate_probe("net:[10]", "net:[11]", &[], || true).is_err());
+    assert!(validate_probe("net:[10]", "net:[11]", &["lo".into(), "eth0".into()], || true).is_err());
+}
+
+#[test]
+fn preflight_rejects_unusable_loopback() {
+    assert!(validate_probe("net:[10]", "net:[11]", &["lo".into()], || false).is_err());
+}
+
+#[test]
+fn internal_role_accepts_only_the_fixed_full_recipe_shape() {
+    let accepted = ["__internal-full-verify", "--supervisor-netns", "net:[10]"].map(str::to_owned);
+    assert_eq!(expected_supervisor_namespace(&accepted), Some("net:[10]"));
+    for rejected in [
+        vec!["__internal-full-verify".into(), "--supervisor-netns".into(), "net:[10]".into(), "scripts/other.mjs".into()],
+        vec!["__internal-full-verify".into(), "--supervisor-netns".into(), "not-a-namespace".into()],
+        vec!["__internal-full-verify".into(), "--supervisor-netns".into()],
+    ] {
+        assert!(expected_supervisor_namespace(&rejected).is_none());
+    }
+}
+
+#[test]
+fn loopback_capability_probe_is_a_distinct_non_build_role() {
+    let accepted = ["__internal-loopback-probe", "--supervisor-netns", "net:[10]"].map(str::to_owned);
+    assert_eq!(probe_args(&accepted), Some("net:[10]"));
+    assert!(expected_supervisor_namespace(&accepted).is_none());
+    let with_command = ["__internal-loopback-probe", "--supervisor-netns", "net:[10]", "full"].map(str::to_owned);
+    assert!(probe_args(&with_command).is_none());
+}
+
+#[test]
+fn loopback_allowance_is_scoped_to_the_full_verification_step() {
+    assert!(is_loopback_full_step("full", "full_loopback_probe"));
+    assert!(is_loopback_full_step("full", "verify_full"));
+    for (recipe, step) in [("full", "npm_install"), ("full", "cargo_fetch_0"), ("release", "verify_release"), ("release", "full_loopback_probe")] {
+        assert!(!is_loopback_full_step(recipe, step));
+    }
+}
+
+#[test]
+fn isolation_is_established_before_the_first_socket_operation() {
+    for (outer, inner, interface) in [
+        ("net:[10]", "net:[10]", "lo"),
+        ("net:[010]", "net:[10]", "lo"),
+        ("net:[11]", "net:[10]", "eth0"),
+        ("net:[11]", "unknown", "lo"),
+    ] {
+        let result = validate_probe(outer, inner, &[interface.to_owned()], || panic!("no socket before isolation"));
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn internal_entry_point_requires_a_protected_admin_installation() {
+    assert!(admin_protected(0, 0o100755));
+    assert!(!admin_protected(1000, 0o100755));
+    assert!(!admin_protected(0, 0o100775));
+    assert!(!admin_protected(0, 0o100757));
+}

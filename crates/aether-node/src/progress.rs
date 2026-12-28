@@ -70,7 +70,7 @@ fn parse_record(bytes: &[u8], run: &str, attempt: u32, epoch: u64, spec_sha: &st
 fn valid_step(step: &str, recipe: &str) -> bool {
     let cargo = matches!(step,"cargo_fetch_0" | "cargo_fetch_1" | "cargo_fetch_2" | "cargo_fetch_3" | "cargo_fetch_4");
     match recipe {
-        "full" => step == "npm_install" || cargo || step == "verify_full",
+        "full" => super::isolation::is_loopback_full_step(recipe, step) || step == "npm_install" || cargo,
         "release" => cargo || step == "verify_release",
         _ => false,
     }
