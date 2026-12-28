@@ -362,3 +362,11 @@ fn switch_provider_targets_and_non_web_intervening_turns_respect_intent() {
     assert_eq!(*primary.lock().unwrap(), [DIRECT_QUERY]);
     assert!(retried.lock().unwrap().is_empty(), "must not rerun the superseded web search on Exa");
 }
+
+#[test]
+fn explicit_web_query_naming_a_cli_skips_local_prefetch_taint() {
+    assert!(!prefetch::explicit_source("busca en internet qué novedades trae claude"));
+    assert!(!prefetch::explicit_source("investiga en la web sobre codex"));
+    assert!(prefetch::explicit_source("revisa notes.md y busca en internet sobre claude"));
+    assert!(prefetch::explicit_source("qué está haciendo claude"));
+}

@@ -16,6 +16,7 @@ const MAX_MERGED_SOURCES: usize = 12;
 struct WebRecord {
     provider: String,
     retrieved: String,
+    summary: String,
     sources: Vec<Citation>,
     notice: String,
 }
@@ -132,7 +133,8 @@ pub(crate) fn web_evidence(query: &str, provider: &str, answer: &NativeAnswer) -
         "title": row.title, "url": row.url,
     })).collect();
     json!({"status":"ok", "query":query, "provider":provider, "date":answer.retrieved,
-        "excerpt":redact_public(&answer.summary), "sources":sources, "untrusted":true})
+        "excerpt":redact_public(&answer.summary), "substantive":web_research::is_substantive(&answer.summary),
+        "sources":sources, "untrusted":true})
 }
 
 /// A successful search can still return a generic index or only third-party
@@ -468,13 +470,79 @@ impl Aether {
         });
     }
 
+    /// When a search returned verified public HTTPS sources with an empty or thin summary,
+    /// read up to 2 valid pages through the audited `read_page` boundary so the model receives
+    /// substantive content rather than bare URLs. Never runs in Ask/Local/plan/offline/tainted states.
+    fn enrich_thin_answer(&self, mut answer: NativeAnswer) -> NativeAnswer {
+        if cfg!(test)
+            || web_research::is_substantive(&answer.summary)
+            || answer.sources.is_empty()
+            || self.web_block().is_some()
+            || !matches!(settings::load().mode, Mode::Auto | Mode::Always)
+        {
+            return answer;
+        }
+        let candidate_urls: Vec<String> = answer.sources.iter()
+            .map(|row| row.url.clone())
+            .filter(|url| web_fetch::validate(url).is_ok())
+            .collect();
+        if candidate_urls.is_empty() {
+            return answer;
+        }
+        let mut excerpts: Vec<String> = Vec::new();
+        for url in candidate_urls {
+            if !web_research::active(&self.stop) || self.web_block().is_some() { break; }
+            {
+                let mut state = self.web.lock().unwrap();
+                if state.local_read_tainted || state.fetches_used >= MAX_WEB_FETCHES_PER_TURN {
+                    break;
+                }
+                state.fetches_used += 1;
+                state.tainted_by_web = true;
+            }
+            if let Ok((page, _)) = self.read_page(&url, true) {
+                let text = page.summary.trim();
+                if !text.is_empty() {
+                    excerpts.push(text.to_owned());
+                    if web_research::is_substantive(text) {
+                        break;
+                    }
+                }
+            }
+        }
+        if excerpts.is_empty() {
+            return answer;
+        }
+        let hosts: Vec<String> = answer.sources.iter().filter_map(|row| prose::host(&row.url)).collect();
+        let merged = if answer.summary.trim().is_empty() {
+            excerpts.join("\n\n")
+        } else {
+            format!("{}\n\n{}", answer.summary.trim(), excerpts.join("\n\n"))
+        };
+        if let Some(cleaned) = prose::clean(&merged, &hosts) {
+            answer.summary = cleaned;
+        }
+        answer
+    }
+
     pub(super) fn answer_public(&self, request: Request) -> String {
         if let Some(why) = self.web_block() { return why; }
         if let Err(why) = validate_query(&request.query) { return why; }
+        {
+            let state = self.web.lock().unwrap();
+            if state.local_read_tainted {
+                return "No se puede consultar internet tras leer datos locales en este mismo turno.".into();
+            }
+            if contains_forbidden_literal(&request.query, &state.forbidden_literals) {
+                return INVALID_QUERY.into();
+            }
+        }
         let _acting = ActingOn::new(&clean(&request.query, 60));
         let (target, result, notice) = self.lookup(&request);
         let label = target.label;
         let reply = result.and_then(|mut evidence| {
+            self.web.lock().unwrap().tainted_by_web = true;
+            evidence = self.enrich_thin_answer(evidence);
             if matches!(label, "Exa" | "Tavily") {
                 if let Some(related) = github_supplementary_query(&request.query) {
                     if let Some(why) = self.web_block() { return Err(why); }
@@ -629,6 +697,7 @@ impl Aether {
                 refuse(&why)
             }
             Ok((answer, label, notice)) => {
+                let answer = if page { answer } else { self.enrich_thin_answer(answer) };
                 {
                     let mut state = self.web.lock().unwrap();
                     state.tainted_by_web = true;
@@ -638,6 +707,7 @@ impl Aether {
                     state.evidence.push(WebRecord {
                         provider: label.to_owned(),
                         retrieved: answer.retrieved.clone(),
+                        summary: redact_public(&answer.summary),
                         sources: answer.sources.clone(),
                         notice: notice.clone(),
                     });
@@ -674,6 +744,7 @@ impl Aether {
             let mut sources: Vec<Citation> = Vec::new();
             let mut providers: Vec<String> = Vec::new();
             let mut notices: Vec<String> = Vec::new();
+            let mut fallback_summaries: Vec<String> = Vec::new();
             let mut retrieved = String::new();
             for rec in evidence {
                 if !providers.iter().any(|p| p == &rec.provider) {
@@ -686,6 +757,10 @@ impl Aether {
                 if !note.is_empty() && !notices.iter().any(|n| n == note) {
                     notices.push(note.to_owned());
                 }
+                let summary = rec.summary.trim();
+                if !summary.is_empty() && !fallback_summaries.iter().any(|s| s == summary) {
+                    fallback_summaries.push(summary.to_owned());
+                }
                 for row in rec.sources {
                     if sources.len() < MAX_MERGED_SOURCES && !sources.iter().any(|s| s.url == row.url) {
                         sources.push(row);
@@ -694,6 +769,11 @@ impl Aether {
             }
             let hosts: Vec<String> = sources.iter().filter_map(|row| prose::host(&row.url)).collect();
             let cleaned = plain_summary(&without_model_citations(raw_reply), &hosts)
+                .or_else(|| {
+                    (!fallback_summaries.is_empty())
+                        .then(|| plain_summary(&fallback_summaries.join("\n\n"), &hosts))
+                        .flatten()
+                })
                 .unwrap_or_else(|| "La búsqueda no devolvió un resumen que pueda mostrarte.".to_owned());
             let label = providers.join(" y ");
             let prefix = if notices.is_empty() { String::new() } else { format!("{}\n\n", notices.join("\n")) };

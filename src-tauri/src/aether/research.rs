@@ -127,6 +127,13 @@ fn outside(text: &str) -> bool {
         .iter().any(|cue| padded.contains(*cue))
 }
 
+/// Whether `user` explicitly directs the question to the public web (e.g. «busca en internet sobre Claude»)
+/// without opting out (`sin internet`). Used to skip automatic local prefetch that would taint the turn.
+pub(super) fn is_explicit_web_turn(user: &str) -> bool {
+    let text = words(user);
+    outside(&text) && !declines_lookup(&fold_ascii(user))
+}
+
 /// Whether the user's raw turn explicitly asked to search or research (used only in opt-in Mode::Ask).
 pub(super) fn explicit_web_request(user: &str) -> bool {
     let text = words(user);
@@ -649,18 +656,54 @@ fn redact_public(text: &str) -> String {
     out
 }
 
-/// One printed call, in the shapes models write them. `prints_calls` knows the lists.
+/// One printed call object (`{"tool":...}` or `{"name":...,"args"|"arguments"|"input"|"parameters":...}`),
+/// scoped to `{...}` spans so ordinary technical prose quoting a key name (`"tool":`) is not wiped.
 fn prints_one_call(text: &str) -> bool {
-    let text = text.replace('\'', "\"").replace("\\\"", "\"");
-    let key = |name: &str| text.match_indices(&format!("\"{name}\"")).any(|(at, found)| text[at + found.len()..].trim_start().starts_with(':'));
-    key("tool") || key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| key(name))
+    let normalized = text.replace('\'', "\"").replace("\\\"", "\"");
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = normalized.len();
+        for (offset, &b) in bytes[i..].iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let span = &normalized[i..end];
+        let has_key = |name: &str| {
+            let needle = format!("\"{name}\"");
+            span.match_indices(&needle).any(|(at, found)| span[at + found.len()..].trim_start().starts_with(':'))
+        };
+        if has_key("tool")
+            || (has_key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| has_key(name)))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The words of a model or a page without secrets, printed calls or addresses that are not a verified source's.
 fn plain_summary(raw: &str, hosts: &[String]) -> Option<String> {
     let text = protocol::final_answer(&redact_public(raw));
-    if prints_one_call(&text) || protocol::prints_calls(&text) { return None; }
-    prose::clean(&text, hosts).filter(|text| !protocol::prints_calls(text))
+    if prints_one_call(&text) || protocol::prints_calls(&text) || protocol::printed_native_call(&text) {
+        return None;
+    }
+    prose::clean(&text, hosts).filter(|text| !prints_one_call(text) && !protocol::prints_calls(text))
 }
 
 fn render(answer: NativeAnswer, label: &str) -> Option<String> {

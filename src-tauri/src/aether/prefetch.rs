@@ -32,10 +32,18 @@ fn file_word(word: &str) -> Option<String> {
     (EXTENSIONS.contains(&ext.as_str()) && relative && path.len() <= 200).then_some(path)
 }
 
-/// A source the user named explicitly, not a guess from words like “project” or “agent”.
-pub(super) fn explicit_source(user: &str) -> bool {
+fn names_local_file_or_worktree(user: &str) -> bool {
     words(user).any(|word| file_word(word).is_some() || word.eq_ignore_ascii_case("worktree"))
-        || (asks_about_an_agent(user) && named_harness(user).is_some())
+}
+
+/// A source the user named explicitly, not a guess from words like “project” or “agent”.
+/// Explicit web searches mentioning a CLI product («busca en internet qué trae Claude») skip
+/// agent prefetch so automatic local reads do not taint outgoing web calls.
+pub(super) fn explicit_source(user: &str) -> bool {
+    names_local_file_or_worktree(user)
+        || (!super::research::is_explicit_web_turn(user)
+            && asks_about_an_agent(user)
+            && named_harness(user).is_some())
 }
 
 /// A name worth searching for: an identifier, a binary or a flag (`aether-observer`, `--terminal-host`, `crate-type`),
