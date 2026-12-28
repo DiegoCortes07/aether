@@ -2617,6 +2617,74 @@ fn envelope_no_progress_warns_before_a_single_synthesis_only_step() {
     assert!(r.prompts()[1].contains("list_workspaces ->"));
 }
 
+// Both the envelope and native turn conclude a visible Draft before calling this shared close path.
+const SEVEN_AGENT_SYNTHESIS: &str = "Agente 1: índice listo. Agente 2: API revisada. Agente 3: pruebas pendientes. \
+Agente 4: permisos verificados. Agente 5: migración bloqueada. Agente 6: métricas estables. \
+Agente 7: documentación lista. Balance: falta validar la migración.";
+
+fn assert_budgeted_interruption_keeps_synthesis(reason: turn_progress::Brake, progress_bytes: usize, streamed: bool) {
+    use turn_progress::{Brake, Draft};
+    let r = rig(&[], none());
+    let events = r.aether.console_events();
+    let budget = Limits::default().output_bytes;
+    let mut draft = Draft::default();
+    draft.stream(&"á".repeat(progress_bytes / "á".len()), || {});
+    if streamed { draft.stream(&format!("\n\n{SEVEN_AGENT_SYNTHESIS}"), || {}); }
+    draft.conclude(SEVEN_AGENT_SYNTHESIS);
+    let mut sources = response::Sources::default();
+    sources.local("read_file", true);
+    let reply = r.aether.interrupt_turn(reason, &draft, &["Validar con el equipo".into()], &sources, false, false, false);
+
+    let checkpoint = reason == Brake::Checkpoint;
+    let (opening, stop) = if checkpoint {
+        ("Llegué al límite de pasos antes de concluir. Límite: límite de pasos.", TurnStopReason::StepLimit)
+    } else {
+        ("Me detuve porque las llamadas se repetían sin progreso. Límite: bucle.", TurnStopReason::RepeatedCalls)
+    };
+    assert!(reply.starts_with(opening));
+    assert_eq!(reply.contains("¿Quieres que continúe?"), checkpoint);
+    assert!(reply.contains("### Pendiente\n- Validar con el equipo"));
+    assert!(reply.contains("### Fuentes consultadas (este turno)\n- Lectura de archivos (disponible): contenido leído (acotado)"));
+    assert!(reply.contains("Avance recortado"), "progress clipping must be disclosed");
+    assert!(reply.len() <= budget && !reply.contains('\u{fffd}'), "bounded UTF-8 reply");
+    // A console receiver replaces the rig's normal event sink.
+    let events: Vec<_> = events.try_iter().collect();
+    assert!(events.iter().any(|event| matches!(event, ConsoleMessage::TurnStopped(actual) if *actual == stop)));
+    let answers: Vec<_> = events.iter().filter_map(|event| match event {
+        ConsoleMessage::Event(e) => match &e.event {
+            AetherEvent::Say { text, is_final: true } => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
+    assert!(answers == [&reply], "the console gets exactly one identical final answer");
+    assert!(r.prompts().is_empty() && r.host.log.lock().unwrap().is_empty());
+    assert_eq!(reply.matches(SEVEN_AGENT_SYNTHESIS).count(), 1, "the final synthesis must survive exactly once");
+}
+
+#[test]
+fn checkpoint_keeps_the_synthesis_when_progress_fills_the_output_budget() {
+    assert_budgeted_interruption_keeps_synthesis(turn_progress::Brake::Checkpoint, Limits::default().output_bytes + 10, false);
+}
+
+#[test]
+fn loop_keeps_the_streamed_synthesis_when_the_ledger_and_pending_reduce_room() {
+    let progress_bytes = Limits::default().output_bytes - SEVEN_AGENT_SYNTHESIS.len() - 16;
+    assert_budgeted_interruption_keeps_synthesis(turn_progress::Brake::Loop, progress_bytes, true);
+}
+
+#[test]
+fn checkpoint_keeps_small_progress_and_does_not_repeat_the_streamed_synthesis() {
+    use turn_progress::{Brake, Draft};
+    let r = rig(&[], none());
+    let mut draft = Draft::default();
+    draft.stream("Revisé las notas.\n\nSíntesis: falta un dato.", || {});
+    draft.conclude("Síntesis: falta un dato.");
+    let reply = r.aether.interrupt_turn(Brake::Checkpoint, &draft, &[], &response::Sources::default(), false, false, false);
+    assert_eq!(reply, "Llegué al límite de pasos antes de concluir.\n\n### Avance\nRevisé las notas.\n\nSíntesis: falta un dato.\n\n### Pendiente\n- Completar y verificar la respuesta.\n\n¿Quieres que continúe?");
+    assert_eq!(r.says(), [reply]);
+}
+
 #[test]
 fn unknown_tools_and_made_up_targets_are_refused_not_executed() {
     let r = rig(&[
