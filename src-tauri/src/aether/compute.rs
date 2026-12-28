@@ -29,6 +29,7 @@ mod ssh;
 mod store;
 mod transfers;
 mod upload;
+pub(crate) mod vm;
 
 use super::{workspace, Aether};
 use crate::collector::now_ms;
@@ -91,12 +92,22 @@ impl Aether {
             "equipos" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
                 let verb = args.split_whitespace().next();
-                if matches!(verb, Some("enviar" | "instantanea" | "permiso" | "proyecto" | "preparar" | "perdida")) {
+                if verb == Some("conectar") {
+                    let line = vm::pasted(args).ok_or("Pega la línea completa que muestra el instalador: empieza por «aether-vm1:» y termina en «:fin».")?;
+                    vm::connect(&mut db, &line, now_ms(), &ssh::request)?
+                } else if matches!(verb, Some("enviar" | "instantanea" | "instalador" | "permiso" | "proyecto" | "preparar" | "perdida")) {
                     let path = self.compute_folder(folder.ok_or("selecciona un proyecto o usa /equipos @\"ruta absoluta\"")?)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
                     let project = db.project(&repo.project_key()?)?;
                     if args == "proyecto" {
                         format!("Identificador de proyecto para la política del nodo: {project}")
+                    } else if verb == Some("instalador") {
+                        let another = match args["instalador".len()..].trim() {
+                            "" => false,
+                            "nuevo" => true,
+                            _ => return Err("Usa /equipos instalador, o /equipos instalador nuevo para otra máquina.".into()),
+                        };
+                        vm::installer(&db, &repo, &project, another)?
                     } else if verb == Some("instantanea") {
                         snapshot::command(&db, &repo, &project, args["instantanea".len()..].trim_start())?
                     } else if verb == Some("enviar") {

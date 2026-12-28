@@ -168,6 +168,14 @@ fn limit_environment(cmd: &mut Command) {
     }
 }
 
+/// An OpenSSH program without a console window and with the limited environment.
+pub(super) fn command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    limit_environment(&mut cmd);
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    cmd
+}
+
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
 /// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
 pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
@@ -178,10 +186,8 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let (key, identity) = safe_machine(machine, op)?;
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
-    let mut cmd = Command::new("ssh");
+    let mut cmd = command("ssh");
     cmd.args(args).current_dir(root);
-    limit_environment(&mut cmd);
-    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
     let (job, mut child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, std::process::Stdio::piped())
         .map_err(|_| "remote outcome unknown: SSH could not start")?;
     let Some(mut stdin)=child.stdin.take() else { stop(&mut child); return Err("remote outcome unknown: SSH input unavailable".into()); };

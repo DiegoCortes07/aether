@@ -37,7 +37,7 @@ fn fixture() -> (Temp, Store, Machine, String) {
     let active = machines::record_probe(&store.conn, &machine.id, &Probe {
         host_key: key(7), role: Some(Role::Build), projects: vec![project.clone()], linux: true,
         x64: true, systemd_persistent: true, memory_mib: 8192, tools: vec!["cargo".into()],
-        state_id: "a".repeat(64), boot_id: "b".repeat(64),
+        state_id: "a".repeat(64), boot_id: "b".repeat(64), stops_ms: None,
     }, 11).unwrap();
     (temp, store, active, project)
 }

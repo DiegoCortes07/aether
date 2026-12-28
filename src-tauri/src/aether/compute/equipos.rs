@@ -355,6 +355,7 @@ fn parse_probe(
         systemd_persistent: r.get("systemd_persistent").and_then(Value::as_bool) == Some(true),
         memory_mib: r.get("memory_mib").and_then(Value::as_u64).ok_or("Memoria inválida")?,
         tools,
+        stops_ms: r.get("stops_ms").and_then(Value::as_u64).filter(|at| *at > state.now_ms),
         state_id: state.state_id,
         boot_id: state.boot_id,
     })
@@ -464,8 +465,31 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     if !matches!(machine.state.as_str(), "pairing" | "active") {
         return Err("Máquina pausada/bloqueada/removida: probe no permitido.".into());
     }
+    let Checked { machine: updated, facts, agents, .. } = check(s, &machine, now, t)?;
+    let stops = facts.stops_ms.map(|at| format!(" Se apaga sola a las {}.", s.clock(at))).unwrap_or_default();
+    let label: String = described(&agents).map(|text| format!(" {text}.")).collect();
+    let reboot = machine.boot_id.as_deref().filter(|previous| *previous != facts.boot_id)
+        .map(|_| " El identificador de arranque cambió desde la prueba anterior; la identidad persistente coincide.")
+        .unwrap_or("");
+    Ok(format!(
+        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label}{reboot}{stops} No se concedieron permisos; cada proyecto requiere autorización explícita.",
+        updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
+        facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
+    ))
+}
+
+pub(super) struct Checked {
+    pub machine: machines::Machine,
+    pub facts: machines::Probe,
+    pub agents: machines::Agents,
+    /// The machine runs a program that this Aether did not make.
+    pub outdated: bool,
+}
+
+/// Ask a machine who it is and what it can do, and record the answer. It never grants anything.
+pub(super) fn check(s: &Store, machine: &machines::Machine, now: u64, t: &Transport<'_>) -> Result<Checked, String> {
     let started = std::time::Instant::now();
-    let hello = t(&s.dir, &machine, &json!({"op":"hello","v":1,"rid":1}))
+    let hello = t(&s.dir, machine, &json!({"op":"hello","v":1,"rid":1}))
         .map_err(|error| transport_error(s, &machine.id, machine.revision, now, error))?;
     let hello_state = check_hello(&hello, 1, &machine.id)?;
     if !observation::clock_ok(hello_state.now_ms, now) {
@@ -489,15 +513,8 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key, &hello_state, probe_sent_ms)?;
     let agents = if facts.role == Some(machines::Role::Agent) { remote_agents(&answer["result"])? } else { machines::Agents::new() };
     let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,&agents,Some(machine.revision),now)?;
-    let label: String = described(&agents).map(|text| format!(" {text}.")).collect();
-    let reboot = machine.boot_id.as_deref().filter(|previous| *previous != facts.boot_id)
-        .map(|_| " El identificador de arranque cambió desde la prueba anterior; la identidad persistente coincide.")
-        .unwrap_or("");
-    Ok(format!(
-        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label}{reboot} No se concedieron permisos; cada proyecto requiere autorización explícita.",
-        updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
-        facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
-    ))
+    let outdated = answer["result"]["source"].as_str() != Some(super::vm::node_source().as_str());
+    Ok(Checked { machine: updated, facts, agents, outdated })
 }
 fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<String,String>{
     if w.len() == 4 {
@@ -580,4 +597,4 @@ fn replace_pin(s: &mut Store, w: &[String], now: u64) -> Result<String, String> 
     Ok(format!("Nuevo pin guardado localmente ({new_fingerprint}); permisos revocados. Repite la comprobación de identidad antes de otorgar permisos. No se conectó."))
 }
 
-const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | perdida <alias> <id completo> | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";
+const HELP:&str="/equipos | instalador [nuevo] | conectar <línea del instalador> | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | perdida <alias> <id completo> | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";

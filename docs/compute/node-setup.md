@@ -1,5 +1,7 @@
 # Aprovisionamiento manual del nodo Linux
 
+[El instalador](vm-installer.md) hace todo esto con un solo archivo. Aquí se describe qué exige el nodo y por qué.
+
 Este documento configura un trabajador Linux x64 dedicado. No instala servicios ni accede a una máquina remota. El operador provisiona previamente sistema, herramientas, repositorios y caches; el nodo solo ejecuta el SHA local aprobado. El piloto real queda pendiente.
 
 ## Cuenta y herramientas

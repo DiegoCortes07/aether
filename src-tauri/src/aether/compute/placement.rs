@@ -144,7 +144,7 @@ fn bind_preview(
     machine: &Machine,
     now: u64,
 ) -> Result<(remote::Target, Recipe), String> {
-    let run = super::node::plan(project, &"0".repeat(40), level, &machine.id, now)?;
+    let run = super::node::plan(&db.conn, project, &"0".repeat(40), level, &machine.id, now)?;
     let wire = remote::encode(&run)?;
     let target = remote::Target::bind(&db.conn, &run, Role::Build, &wire)?;
     Ok((target, run.recipe))

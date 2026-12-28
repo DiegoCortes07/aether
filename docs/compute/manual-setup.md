@@ -1,5 +1,7 @@
 # Preparación manual y vista previa de /equipos
 
+El camino corto es [un archivo y una línea](vm-installer.md). Esta página sirve para preparar la máquina paso a paso.
+
 `/equipos preparar <alias> <build|agent>` muestra un JSON de referencia local para el proyecto seleccionado. Es una vista previa, no un instalador: no se conecta, no consulta Google, no lee una clave privada, no escribe política y no concede permisos. El JSON contiene valores de ejemplo deliberadamente inválidos hasta que el operador los complete y revise.
 
 ## Ruta breve

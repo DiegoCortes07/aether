@@ -219,6 +219,7 @@ impl AgentNode {
                         "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms
                     }
                 });
+                super::add_machine_facts(&mut answer["result"], super::power::stops_ms(now_ms));
                 // Codex keeps the fields of the first protocol, which an older Aether reads.
                 if let Some((codex, version)) = installed.get(PROFILE_CODEX) {
                     answer["result"]["codex_version"] = json!(version);

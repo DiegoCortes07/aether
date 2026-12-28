@@ -171,6 +171,18 @@ impl Store {
         self.project_by_hash(&sha256(key.as_bytes())).optional().map_err(error)
     }
 
+    /// That moment on the clock of this PC, for a person.
+    pub fn clock(&self, at_ms: u64) -> String {
+        self.conn.query_row("SELECT strftime('%H:%M',?1/1000,'unixepoch','localtime')", [at_ms], |r| r.get(0))
+            .unwrap_or_else(|_| "una hora desconocida".into())
+    }
+
+    /// Whether this registry gave that ID to a project.
+    pub fn knows_project(&self, id: &str) -> Result<bool, String> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM compute_projects WHERE project_id=?1)",
+            [id], |r| r.get(0)).map_err(error)
+    }
+
     fn project_by_hash(&self, hash: &str) -> rusqlite::Result<String> {
         self.conn.query_row("SELECT project_id FROM compute_projects WHERE location_key=?1",
             [hash], |r| r.get(0))

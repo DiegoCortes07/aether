@@ -118,8 +118,8 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) 
     machines::initialize(&db.conn)?;
     let expires = now.saturating_add(remote::EXPIRY);
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let spec = AgentSpec::new(&id, project, &commit, &machine, profile, summary,
-        expires.saturating_add(4 * 60 * 60 * 1000))
+    let deadline = remote::deadline(&db.conn, &machine, now, expires.saturating_add(4 * 60 * 60 * 1000), 30)?;
+    let spec = AgentSpec::new(&id, project, &commit, &machine, profile, summary, deadline)
         .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
     let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
     let continuation = if let Some((old, binding)) = previous {

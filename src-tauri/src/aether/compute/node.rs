@@ -19,13 +19,13 @@ pub(super) fn propose(
 ) -> Result<Record,String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
-    let run = plan(project,commit,level,machine,now)?;
+    let run = plan(&db.conn,project,commit,level,machine,now)?;
     let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
     db.propose(run,json!(target),now,now.saturating_add(remote::EXPIRY))
 }
 
 pub(super) fn plan(
-    project: &str, commit: &str, level: &str, machine: &str, now: u64,
+    db: &rusqlite::Connection, project: &str, commit: &str, level: &str, machine: &str, now: u64,
 ) -> Result<Run, String> {
     if !matches!(level, "full" | "release") || matches!(machine, "aqui" | "aquí") {
         return Err("elige full o release y un equipo Linux registrado; no se usará este PC".into());
@@ -35,7 +35,8 @@ pub(super) fn plan(
     let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
-        effects:Effects::None, deadline_ms:expires.saturating_add(limits.time_secs * 1000),
+        effects:Effects::None,
+        deadline_ms:remote::deadline(db, machine, now, expires.saturating_add(limits.time_secs * 1000), 45)?,
     };
     let recipe = Recipe {
         recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),

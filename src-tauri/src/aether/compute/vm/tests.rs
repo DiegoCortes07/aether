@@ -1,0 +1,309 @@
+use super::*;
+use crate::aether::compute::{node, remote::{self, tests::Temp}, store::{Observation, Outcome, Store}};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+
+const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const STOPS: u64 = 8 * 60 * 60 * 1000;
+
+/// A registry with one project and the keys an installer would have made.
+fn lab() -> (Temp, Store, String) {
+    let temp = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    fs::create_dir(&temp.0).unwrap();
+    let mut store = Store::open(&temp.0).unwrap();
+    machines::initialize(&store.conn).unwrap();
+    controller::enroll(&store.conn).unwrap();
+    let project = store.project("vm-test").unwrap();
+    fake_keys(&store.dir, FIRST);
+    (temp, store, project)
+}
+
+fn fake_keys(root: &Path, set: &str) {
+    let folder = controller::keys(root).join(set);
+    store::private_dir(&controller::keys(root)).unwrap();
+    store::private_dir(&folder).unwrap();
+    for (number, slot) in SLOTS.iter().enumerate() {
+        fs::write(folder.join(slot), "PRIVATE HALF").unwrap();
+        fs::write(folder.join(slot).with_extension("pub"), format!("{} aether\n", public(number as u8 + 1))).unwrap();
+    }
+}
+
+fn public(fill: u8) -> String {
+    let mut blob = 11u32.to_be_bytes().to_vec();
+    blob.extend(b"ssh-ed25519");
+    blob.extend(32u32.to_be_bytes());
+    blob.extend([fill; 32]);
+    format!("ssh-ed25519 {}", machines::b64_encode(&blob))
+}
+
+fn label(store: &Store, set: &str, slot: &str) -> String {
+    controller::for_key(&store.dir, &controller::keys(&store.dir).join(set).join(slot)).unwrap()[..12].to_owned()
+}
+
+/// What the installer prints for these accounts: slot, user and name in the policy.
+fn printed(store: &Store, project: &str, host: &str, pin: u8, accounts: &[(&str, &str, &str)]) -> String {
+    let accounts: Vec<_> = accounts.iter()
+        .map(|(slot, user, id)| json!([slot, user, label(store, FIRST, slot), id])).collect();
+    seal(&json!({"v":1,"set":FIRST,"host":host,"port":22,"google":false,"project":project,
+        "pin":public(pin).strip_prefix("ssh-ed25519 ").unwrap(),"accounts":accounts}))
+}
+
+fn seal(value: &Value) -> String {
+    let body = machines::b64_encode(value.to_string().as_bytes()).replace('+', "-").replace('/', "_");
+    let body = body.trim_end_matches('=');
+    format!("{PREFIX}{body}.{}{END}", &sha256(body.as_bytes())[..8])
+}
+
+/// A machine that answers as the node does. `state` is the identity of its disk.
+fn answers<'a>(project: &'a str, state: &'a str, seen: &'a RefCell<Vec<String>>)
+    -> impl Fn(&Path, &machines::Machine, &Value) -> Result<Value, String> + 'a
+{
+    move |_, machine, body| {
+        let op = body["op"].as_str().unwrap();
+        seen.borrow_mut().push(format!("{op} {}@{}", machine.user, machine.host));
+        let role = if machine.user == "aether-build" { "build" } else { "agent" };
+        let mut result = json!({"machine":machine.id,"state_id":state.repeat(32),"boot_id":"b".repeat(64),"now_ms":1000,
+            "stops_ms":STOPS,"source":node_source()});
+        if op == "hello" {
+            for (name, value) in [("use",json!(1)),("min",json!(1)),("max",json!(1)),("caps",json!(["hello","probe"]))] { result[name] = value; }
+        } else {
+            let tools: &[&str] = if role == "build" { &["git","aether-node","node","npm","cargo","rustc"] } else { &["git","aether-node","codex","claude"] };
+            for (name, value) in [("role",json!(role)),("projects",json!([project])),("linux",json!(true)),("arch",json!("x64")),
+                ("systemd_persistent",json!(true)),("memory_mib",json!(16_000)),("tools",json!(tools)),
+                ("network",json!(role == "agent")),("spending",json!(false))] { result[name] = value; }
+            if role == "agent" {
+                for (name, value) in [("codex_version","codex-cli 0.180.0"),("session_alias","vm"),("model","gpt-6.3-astra")] { result[name] = json!(value); }
+                result["agents"] = json!({"codex":{"session_alias":"vm","version":"codex-cli 0.180.0","model":"gpt-6.3-astra"},
+                    "claude":{"session_alias":"vm","version":"2.1.358 (Claude Code)","model":"opus"}});
+            }
+        }
+        Ok(json!({"rid":body["rid"],"ok":true,"result":result}))
+    }
+}
+
+const BOTH: &[(&str, &str, &str)] = &[("agent-1", "aether-agent", "nube"), (BUILD, "aether-build", "nube-compila")];
+
+#[test]
+fn the_installer_carries_every_source_file_of_the_node() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = Vec::new();
+    let mut folders = vec![root.join("crates/aether-node"), root.join("crates/aether-run")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                if !matches!(name, "tests" | "target") { folders.push(path); }
+            } else if (name.ends_with(".rs") && name != "tests.rs") || matches!(name, "Cargo.toml" | "Cargo.lock") {
+                found.push(path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/"));
+            }
+        }
+    }
+    found.sort();
+    let mut carried: Vec<_> = SOURCES.iter().map(|(path, _)| path.to_string()).collect();
+    carried.sort();
+    assert_eq!(carried, found);
+}
+
+#[test]
+fn the_installer_holds_public_keys_and_labels_and_is_the_same_the_next_time() {
+    let (_temp, store, project) = lab();
+    let text = script(&store.dir, FIRST, &project, "https://github.com/owner/repo.git").unwrap();
+    assert!(text.starts_with(&format!("#!/bin/bash\n{MARK}")) && !text.contains('\r'));
+    assert!(!text.contains("PRIVATE HALF"));
+    for (number, slot) in SLOTS.iter().enumerate() {
+        let key = controller::keys(&store.dir).join(FIRST).join(slot);
+        let line = format!("'{} {}'", controller::for_key(&store.dir, &key).unwrap(), public(number as u8 + 1));
+        assert!(text.contains(&line), "{slot}");
+    }
+    assert!(text.contains(&format!("PROJECT='{project}'\nPROJECT_URL='https://github.com/owner/repo.git'\nSOURCE='{}'\n", node_source())));
+    assert_eq!(text, script(&store.dir, FIRST, &project, "https://github.com/owner/repo.git").unwrap());
+    for unsafe_url in ["https://github.com/a/b'; reboot #", "https://github.com/a/$(id)", "a\nb"] {
+        assert!(script(&store.dir, FIRST, &project, unsafe_url).is_err(), "{unsafe_url}");
+    }
+}
+
+#[test]
+fn a_new_installer_replaces_its_own_file_and_no_other() {
+    let (temp, ..) = lab();
+    let mine = format!("#!/bin/bash\n{MARK}one\n");
+    assert_eq!(write(&temp.0, &mine).unwrap(), temp.0.join(FILE));
+    assert_eq!(write(&temp.0, &mine.replace("one", "two")).unwrap(), temp.0.join(FILE));
+    assert!(fs::read_to_string(temp.0.join(FILE)).unwrap().ends_with("two\n"));
+    fs::write(temp.0.join(FILE), "#!/bin/bash\necho mine\n").unwrap();
+    assert_eq!(write(&temp.0, &mine).unwrap(), temp.0.join("aether-vm-2.sh"));
+    assert_eq!(fs::read_to_string(temp.0.join(FILE)).unwrap(), "#!/bin/bash\necho mine\n");
+}
+
+#[test]
+fn a_key_is_made_once_and_its_label_does_not_depend_on_the_address() {
+    if ssh::command("ssh-keygen").arg("-?").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+        return; // An optional Windows feature.
+    }
+    let (_temp, store, _) = lab();
+    let made = keys(&store.dir, "nube2").unwrap();
+    assert_eq!(made, keys(&store.dir, "nube2").unwrap());
+    assert_eq!(made.len(), SLOTS.len());
+    assert_eq!(made.iter().collect::<std::collections::BTreeSet<_>>().len(), SLOTS.len());
+    let folder = controller::keys(&store.dir).join("nube2");
+    assert!(fs::read_to_string(folder.join(BUILD)).unwrap().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2 * SLOTS.len(), "no temporary file is left");
+    assert_eq!(sets(&store.dir), ["nube", "nube2"]);
+
+    let account = |host| Account { id:"nube", host, user:"aether-agent", port:22, trust:MachineTrust::Own, pin:&public(9), identity:folder.join("agent-1").to_str().unwrap() }.adopted(&store);
+    let label = controller::for_machine(&store.dir, &account("first.invalid")).unwrap();
+    assert!(made[0].starts_with(&label));
+    assert_eq!(label, controller::for_machine(&store.dir, &account("second.invalid")).unwrap());
+}
+
+impl Account<'_> {
+    fn adopted(self, store: &Store) -> machines::Machine { machines::adopt(&store.conn, &self, 1).unwrap() }
+}
+
+#[test]
+fn the_pasted_line_is_recognized_however_the_terminal_cut_it() {
+    let line = "aether-vm1:abcdefghij.12345678:fin";
+    for text in [line.to_owned(), format!("  {line}\n"), "aether-vm1:abc\r\ndefghij.1234\n  5678:fin".into(),
+        format!("Listo. Copia la línea:\n\n{line}\n\nusuario@vm:~$ "), format!("/equipos conectar {line}")] {
+        assert_eq!(pasted(&text).as_deref(), Some(line), "{text:?}");
+    }
+    assert_eq!(pasted("aether-vm1:abc").as_deref(), Some("aether-vm1:abc"), "cut short: the command explains it");
+    assert_eq!(pasted("¿qué es aether-vm1: y para qué sirve?"), None);
+    assert_eq!(pasted("compila la rama"), None);
+}
+
+#[test]
+fn a_pasted_line_connects_its_accounts_and_allows_only_its_project() {
+    let (_temp, mut store, project) = lab();
+    let other = store.project("another").unwrap();
+    let seen = RefCell::new(Vec::new());
+    let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    let out = connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    assert!(out.contains("aether-agent: Claude, Codex") && out.contains("aether-build: lista para compilar"), "{out}");
+    assert!(out.contains(&format!("se apaga sola a las {}", store.clock(STOPS))), "{out}");
+    assert_eq!(*seen.borrow(), ["hello aether-agent@203.0.113.7", "probe aether-agent@203.0.113.7",
+        "hello aether-build@203.0.113.7", "probe aether-build@203.0.113.7"]);
+    for (id, build, agent) in [("nube", false, true), ("nube-compila", true, false)] {
+        let grant = machines::get_grant(&store.conn, id, &project).unwrap();
+        assert_eq!((grant.build, grant.agent), (build, agent), "{id}");
+        assert_eq!(machines::get_grant(&store.conn, id, &other).unwrap(), Default::default());
+        assert_eq!(machines::get(&store.conn, id).unwrap().unwrap().state, "active");
+    }
+}
+
+#[test]
+fn a_line_that_is_damaged_or_from_another_installer_never_reaches_the_machine() {
+    let (_temp, mut store, project) = lab();
+    let nobody = |_: &Path, _: &machines::Machine, _: &Value| -> Result<Value, String> { panic!("must not reach SSH") };
+    let good = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    let mut cut = good.clone();
+    cut.remove(PREFIX.len() + 20);
+    assert_eq!(connect(&mut store, &cut, 1, &nobody).unwrap_err(), DAMAGED);
+    assert_eq!(connect(&mut store, good.trim_end_matches(END), 1, &nobody).unwrap_err(), DAMAGED);
+
+    let line = |change: &dyn Fn(&mut Value)| {
+        let mut value = json!({"v":1,"set":FIRST,"host":"203.0.113.7","port":22,"google":true,"project":project,
+            "pin":public(9).strip_prefix("ssh-ed25519 ").unwrap(),"accounts":[["agent-1","aether-agent",label(&store, FIRST, "agent-1"),"nube"]]});
+        change(&mut value);
+        seal(&value)
+    };
+    let foreign = [
+        line(&|v| v["project"] = json!("d".repeat(64))),
+        line(&|v| v["set"] = json!("../../other")),
+        line(&|v| v["set"] = json!("nube7")),
+        line(&|v| v["accounts"][0][0] = json!("../agent-1")),
+        line(&|v| v["accounts"][0][0] = json!("agent-2")),
+        line(&|v| v["accounts"][0][2] = json!("0".repeat(12))),
+        line(&|v| v["accounts"][0][2] = json!("")),
+    ];
+    let refused = [
+        line(&|v| v["accounts"][0][1] = json!("root")),
+        line(&|v| v["accounts"][0][3] = json!("github")),
+        line(&|v| v["host"] = json!("-oProxyCommand=x")),
+        line(&|v| v["pin"] = json!("AAAA")),
+    ];
+    let damaged = [line(&|v| v["v"] = json!(2)), line(&|v| v["extra"] = json!(1)), line(&|v| v["accounts"] = json!([]))];
+    for text in &foreign { assert_eq!(connect(&mut store, text, 1, &nobody).unwrap_err(), FOREIGN); }
+    for text in &damaged { assert_eq!(connect(&mut store, text, 1, &nobody).unwrap_err(), DAMAGED); }
+    for text in &refused { assert!(connect(&mut store, text, 1, &nobody).is_err()); }
+    assert!(machines::list(&store.conn).unwrap().is_empty());
+}
+
+#[test]
+fn an_account_that_does_not_answer_is_reported_and_gets_no_permission() {
+    let (_temp, mut store, project) = lab();
+    let seen = RefCell::new(Vec::new());
+    let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    let node = answers(&project, "a1", &seen);
+    let half = |root: &Path, machine: &machines::Machine, body: &Value| {
+        if machine.user == "aether-build" { Err("remote outcome unknown: SSH transport failed".to_owned()) } else { node(root, machine, body) }
+    };
+    let out = connect(&mut store, &line, 1000, &half).unwrap();
+    assert!(out.contains("aether-agent: Claude, Codex") && out.contains("aether-build: no quedó lista."), "{out}");
+    assert!(!machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
+    // The same line again finishes what was missing.
+    let out = connect(&mut store, &line, 1000, &node).unwrap();
+    assert!(out.contains("aether-build: lista para compilar"), "{out}");
+    assert!(machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
+}
+
+#[test]
+fn a_new_address_keeps_an_open_run_and_a_new_machine_starts_without_permissions() {
+    let (_temp, mut store, project) = lab();
+    let seen = RefCell::new(Vec::new());
+    let first = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    connect(&mut store, &first, 1000, &answers(&project, "a1", &seen)).unwrap();
+    let plan = node::propose(&mut store, &project, COMMIT, "full", "nube-compila", 1001).unwrap();
+    let accept = |_: &Path, _: &machines::Machine, body: &Value| Ok(json!({"rid":body["rid"],"ok":true,"result":{
+        "run":plan.id(),"attempt":1,"state":"accepted","duplicate":false}}));
+    let run = node::execute(&mut store, &plan, remote::Action::Start(plan.challenge()), || 1002, accept).unwrap();
+
+    // Google gave the same machine another address: its open run is still followed there.
+    let moved = printed(&store, &project, "203.0.113.8", 9, BOTH);
+    connect(&mut store, &moved, 1003, &answers(&project, "a1", &seen)).unwrap();
+    assert!(machines::get_grant(&store.conn, "nube", &project).unwrap().agent);
+    let asked = RefCell::new(String::new());
+    let run = node::execute(&mut store, &run, remote::Action::Status, || 1004, |_: &Path, machine: &machines::Machine, body: &Value| {
+        *asked.borrow_mut() = machine.host.clone();
+        Ok(json!({"rid":body["rid"],"ok":true,"result":{"run":plan.id(),"attempt":1,"state":"running","job":"x","stage":"verify"}}))
+    }).map(|_| store.lookup(&project, plan.id()).unwrap()).unwrap();
+    assert_eq!(*asked.borrow(), "203.0.113.8");
+
+    // Another machine in its place is not the one that was authorized.
+    let recreated = printed(&store, &project, "203.0.113.8", 10, BOTH);
+    let why = connect(&mut store, &recreated, 1005, &|_, _, _| panic!("must not reach SSH")).unwrap_err();
+    assert!(why.contains(&format!("/equipos perdida nube-compila {}", run.id())), "{why}");
+    let run = store.lookup(&project, run.id()).unwrap();
+    store.observe(&run, Observation::Finished(Outcome::Incomplete, &json!({"local_only":true})), 1005).unwrap();
+    let fail = |_: &Path, _: &machines::Machine, _: &Value| Err("remote outcome unknown".to_owned());
+    connect(&mut store, &recreated, 1006, &fail).unwrap();
+    for id in ["nube", "nube-compila"] {
+        assert_eq!(machines::get_grant(&store.conn, id, &project).map(|g| (g.build, g.agent)).unwrap(), (false, false));
+        let machine = machines::get(&store.conn, id).unwrap().unwrap();
+        assert_eq!((machine.state.as_str(), machine.state_id), ("pairing", None));
+    }
+    connect(&mut store, &recreated, 1000, &answers(&project, "c3", &seen)).unwrap();
+    assert!(machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
+}
+
+#[test]
+fn the_address_of_a_machine_paired_by_hand_passes_to_the_installer() {
+    let (_temp, mut store, project) = lab();
+    let identity = store.dir.join("by-hand").to_str().unwrap().to_owned();
+    machines::begin_pairing(&store.conn, "manual", "203.0.113.7", "aether-agent", 22, MachineTrust::Own, &public(9), Some(&identity), 1).unwrap();
+    let seen = RefCell::new(Vec::new());
+    let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    let old = machines::get(&store.conn, "manual").unwrap().unwrap();
+    assert_eq!((old.state.as_str(), old.host.as_str()), ("removed", "manual.removed.invalid"));
+    assert!(machines::get_grant(&store.conn, "nube", &project).unwrap().agent);
+
+    // The installer keeps the name that account already had in its policy, now with the new key.
+    let (_temp, mut store, project) = lab();
+    let identity = store.dir.join("by-hand").to_str().unwrap().to_owned();
+    machines::begin_pairing(&store.conn, "lab-agent", "203.0.113.7", "aether-agent", 22, MachineTrust::Own, &public(9), Some(&identity), 1).unwrap();
+    let line = printed(&store, &project, "203.0.113.7", 9, &[("agent-1", "aether-agent", "lab-agent")]);
+    connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    let same = machines::get(&store.conn, "lab-agent").unwrap().unwrap();
+    assert!(same.state == "active" && same.identity_file.unwrap().contains("compute-ssh-keys"));
+}

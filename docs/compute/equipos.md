@@ -6,6 +6,15 @@ accounts, or contact a machine while listing, adding, viewing, pausing,
 resuming, changing a pin, or removing a registry entry. External billing is not
 queried; a Google VM remains in the user's Google account.
 
+## Guided setup
+
+`/equipos instalador` writes one file to run on the VM, and the line that file prints, pasted in the chat, registers,
+probes and grants its accounts at once. See [vm-installer.md](vm-installer.md). The rest of this page is the manual path.
+
+- `/equipos instalador [nuevo]`: write the file for the selected project. It contacts nothing. `nuevo` prepares another
+  machine, with its own keys.
+- `/equipos conectar <line>`: what pasting the line runs. It contacts that machine and grants only that project.
+
 ## Manual setup
 
 1. On the Linux VM, install the supported `aether-node` binary at

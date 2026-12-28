@@ -27,6 +27,7 @@ pub(super) fn check_destination(mut previous: Target, current: &Target) -> Resul
     previous.wire_sha.clone_from(&current.wire_sha);
     previous.machine_revision = current.machine_revision;
     previous.manual_window.clone_from(&current.manual_window);
+    previous.stops_ms = current.stops_ms;
     if previous != *current {
         return Err("cambiaron el equipo, el usuario, la identidad, el perfil o el permiso desde la suspensión".into());
     }

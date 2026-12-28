@@ -13,6 +13,7 @@ mod isolation;
 mod gate;
 mod idle;
 mod readiness;
+mod power;
 mod preflight;
 mod progress;
 mod storage;
@@ -110,7 +111,7 @@ pub enum Response {
     Uploaded { rid: u64, result: Value },
     Preflight { rid: u64, result: Value },
     Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64 },
-    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64 },
+    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64, stops_ms: Option<u64> },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
     Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
     Cancelled { rid: u64, state: String },
@@ -131,7 +132,11 @@ impl Response {
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","put"]}}),
-            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}}),
+            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms, stops_ms } => {
+                let mut reply = json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}});
+                add_machine_facts(&mut reply["result"], *stops_ms);
+                reply
+            }
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
                 let mut response = json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,
@@ -146,6 +151,12 @@ impl Response {
             Self::Error { rid, reason } => failure(*rid,"error",reason),
         }
     }
+}
+
+/// What only a machine prepared by the installer of Aether can say. An older Aether does not read it.
+fn add_machine_facts(result: &mut Value, stops_ms: Option<u64>) {
+    if let Some(at) = stops_ms { result["stops_ms"] = json!(at); }
+    if let Some(source) = option_env!("AETHER_NODE_SOURCE") { result["source"] = json!(source); }
 }
 
 fn memory_mib() -> u64 {
@@ -258,7 +269,7 @@ impl<B: Backend> Node<B> {
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
             Request::Probe { .. } => match remote_facts(&self.state_dir, false, self.backend.boot_identity()) {
-                Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms },
+                Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms, stops_ms: power::stops_ms(now_ms) },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
             Request::Put { upload, .. } => {

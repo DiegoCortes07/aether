@@ -64,6 +64,8 @@ pub(crate) struct Probe {
     pub tools: Vec<String>,
     pub state_id: String,
     pub boot_id: String,
+    /// When the machine stops by itself, if it has that timer on.
+    pub stops_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +146,11 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
            state_id TEXT NOT NULL CHECK(length(state_id)=64),
            boot_id TEXT NOT NULL CHECK(length(boot_id)=64)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_power (
+           machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+           boot_id TEXT NOT NULL CHECK(length(boot_id)=64),
+           stops_ms INTEGER NOT NULL CHECK(stops_ms > 0)
          ) STRICT;"
     ).map_err(sql)
 }
@@ -291,6 +298,80 @@ pub(crate) fn begin_pairing(db: &Connection, id: &str, host: &str, user: &str, p
     Ok(machine)
 }
 
+/// An account prepared by an installer, reached with a key that this PC made for it.
+pub(super) struct Account<'a> {
+    pub id: &'a str,
+    pub host: &'a str,
+    pub user: &'a str,
+    pub port: u16,
+    pub trust: MachineTrust,
+    pub pin: &'a str,
+    pub identity: &'a str,
+}
+
+/// Register the account, or follow it to its new address. The same server key and user are the same account:
+/// it keeps its permissions and its history. With another one it starts again, without any permission.
+pub(super) fn adopt(db: &Connection, account: &Account<'_>, now_ms: u64) -> Result<Machine, String> {
+    let Account { id, host, user, port, trust, pin, identity } = *account;
+    let (key, fingerprint) = parse_pin(pin)?;
+    if !alias_ok(id) || !endpoint_ok(host, user, port) || !identity_ok(identity) {
+        return Err(fail("El instalador describió una cuenta que Aether no admite."));
+    }
+    let now = db_integer(now_ms)?;
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    let holder: Option<String> = tx.query_row(
+        "SELECT machine_id FROM compute_machines WHERE host=?1 AND username=?2 AND port=?3 AND machine_id!=?4",
+        params![host, user, port, id], |r| r.get(0)).optional().map_err(sql)?;
+    if let Some(old) = holder {
+        // Another entry had this address. It can no longer be reached there, so it only keeps its history.
+        no_open_runs(&tx, &old)?;
+        forget_authorizations(&tx, &old, now)?;
+        tx.execute("UPDATE compute_machines SET state='removed',host=machine_id||'.removed.invalid',revision=revision+1
+            WHERE machine_id=?1", [&old]).map_err(sql)?;
+    }
+    match get_tx(&tx, id)? {
+        None => {
+            tx.execute("INSERT INTO compute_machines(machine_id,host,username,port,identity_file_ref,trust,pinned_host_key,fingerprint,state,created_ms)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pairing',?9)",
+                params![id, host, user, port, identity, trust.as_str(), key, fingerprint, now]).map_err(sql)?;
+        }
+        Some(current) => {
+            let same = current.fingerprint == fingerprint && current.user == user;
+            // The approval of an open run names the key it is followed with.
+            if !same || current.identity_file.as_deref() != Some(identity) { no_open_runs(&tx, id)?; }
+            if !same { forget_authorizations(&tx, id, now)?; }
+            tx.execute("UPDATE compute_machines SET host=?2,username=?3,port=?4,identity_file_ref=?5,trust=?6,
+                pinned_host_key=?7,fingerprint=?8,revision=revision+1,
+                state=CASE WHEN ?9 AND state IN ('active','paused') THEN 'active' ELSE 'pairing' END WHERE machine_id=?1",
+                params![id, host, user, port, identity, trust.as_str(), key, fingerprint, same]).map_err(sql)?;
+        }
+    }
+    let machine = get_tx(&tx, id)?.ok_or_else(|| fail("machine entry disappeared"))?;
+    tx.commit().map_err(sql)?;
+    Ok(machine)
+}
+
+fn no_open_runs(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
+    let open: Option<String> = tx.query_row(
+        "SELECT run_id FROM runs WHERE destination=?1 AND state IN ('offered','active','uncertain') LIMIT 1",
+        [id], |r| r.get(0)).optional().map_err(sql)?;
+    open.map_or(Ok(()), |run| Err(format!(
+        "«{id}» tiene un trabajo sin cerrar. Espera a que termine; si esa máquina ya no existe, ciérralo con /equipos perdida {id} {run}")))
+}
+
+/// Everything someone allowed or a probe reported about the account that was there before.
+fn forget_authorizations(tx: &Transaction<'_>, id: &str, now: i64) -> Result<(), String> {
+    for table in ["compute_machine_agent_profiles", "compute_machine_agents", "compute_machine_roles",
+        "compute_machine_projects", "compute_machine_observations", "compute_machine_power"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE machine_id=?1"), [id]).map_err(sql)?;
+    }
+    tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
+        params![id, now]).map_err(sql)?;
+    tx.execute("UPDATE compute_machines SET observed_fingerprint=NULL,linux=NULL,x64=NULL,systemd_persistent=NULL,
+        memory_mib=NULL,tools_json='[]' WHERE machine_id=?1", [id]).map_err(sql)?;
+    Ok(())
+}
+
 fn read_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Machine> {
     let tools_json: String = row.get(14)?;
     let trust: String = row.get(5)?;
@@ -341,6 +422,17 @@ pub(crate) fn list(db: &Connection) -> Result<Vec<Machine>, String> {
     let mut stmt = db.prepare(&format!("{} ORDER BY m.machine_id", select_machine(db)?)).map_err(sql)?;
     let rows = stmt.query_map([], read_machine).map_err(sql)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+}
+
+/// When the machine stops by itself, as its last probe said.
+pub(super) fn stops_ms(db: &Connection, id: &str) -> Result<Option<u64>, String> {
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_power')", [], |r| r.get(0),
+    ).map_err(sql)?;
+    if !known { return Ok(None); }
+    let at: Option<i64> = db.query_row("SELECT stops_ms FROM compute_machine_power WHERE machine_id=?1", [id], |r| r.get(0))
+        .optional().map_err(sql)?;
+    at.map(from_db_integer).transpose().map_err(sql)
 }
 
 /// Project ids the authenticated host last reported in its pinned probe.
@@ -480,6 +572,15 @@ pub(super) fn record_verified_probe(
     tx.execute("INSERT INTO compute_machine_observations(machine_id,state_id,boot_id) VALUES(?1,?2,?3)
         ON CONFLICT(machine_id) DO UPDATE SET boot_id=excluded.boot_id
         WHERE state_id=excluded.state_id", params![id,probe.state_id,probe.boot_id]).map_err(sql)?;
+    // Every answer works it out again from the clock, so the first one of each start stays while they agree:
+    // a proposal is bound to it.
+    match probe.stops_ms {
+        Some(at) => tx.execute("INSERT INTO compute_machine_power(machine_id,boot_id,stops_ms) VALUES(?1,?2,?3)
+            ON CONFLICT(machine_id) DO UPDATE SET boot_id=excluded.boot_id,stops_ms=excluded.stops_ms
+            WHERE boot_id!=excluded.boot_id OR abs(stops_ms-excluded.stops_ms)>60000",
+            params![id, probe.boot_id, db_integer(at)?]),
+        None => tx.execute("DELETE FROM compute_machine_power WHERE machine_id=?1", [id]),
+    }.map_err(sql)?;
     let machine = get_tx(&tx, id)?.ok_or_else(|| fail("machine entry disappeared"))?;
     tx.commit().map_err(sql)?;
     Ok(machine)
@@ -670,7 +771,7 @@ mod tests {
     fn probe(host_key: String) -> Probe {
         Probe { host_key, role: Some(Role::Build), projects: (b'a'..=b'f').map(|c| (c as char).to_string().repeat(64)).collect(),
             linux: true, x64: true, systemd_persistent: true, memory_mib: 16384, tools: vec!["cargo".into(), "rustc".into()],
-            state_id: "a".repeat(64), boot_id: "b".repeat(64) }
+            state_id: "a".repeat(64), boot_id: "b".repeat(64), stops_ms: None }
     }
     fn paired(db: &Connection) -> Machine {
         let key_file = if cfg!(windows) { "C:/lab/compute" } else { "/home/user/.ssh/compute" };

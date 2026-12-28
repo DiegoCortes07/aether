@@ -2351,6 +2351,10 @@ impl State {
             let command = text.strip_prefix('/').unwrap_or(&text);
             return if command.trim().is_empty() { Action::None } else { self.command(command) };
         }
+        // The line an installer of a machine ends with is a command, however the terminal cut it when it was copied.
+        if let Some(line) = crate::aether::compute::vm::pasted(&text) {
+            return self.command(&format!("equipos conectar {line}"));
+        }
         // The line as typed decides (rule 5): a chip whose text starts with `/` is still a message.
         match text.strip_prefix('/').filter(|_| line.starts_with('/')) {
             Some(command) if command.trim().is_empty() => Action::None,

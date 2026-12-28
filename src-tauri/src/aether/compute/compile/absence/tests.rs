@@ -23,7 +23,7 @@ fn proposed(db: &mut Store, project: &str, destination: &str, now: u64) -> Recor
         };
         return github::propose(db, project, &commit, &source, now).unwrap();
     }
-    let run = node::plan(project, &commit, "full", destination, now).unwrap();
+    let run = node::plan(&db.conn, project, &commit, "full", destination, now).unwrap();
     let wire = remote::encode(&run).unwrap();
     let target = json!({
         "role":"build", "machine":destination, "user":"builder", "host":"builder.invalid", "port":22,
@@ -123,7 +123,7 @@ fn invalid_target_is_visible_as_unknown_instead_of_an_empty_or_accepted_view() {
     let temp = Temp::new();
     let mut db = temp.open();
     let project = db.project("invalid-route").unwrap();
-    let run = node::plan(&project, &"a".repeat(40), "release", "lab", 10).unwrap();
+    let run = node::plan(&db.conn, &project, &"a".repeat(40), "release", "lab", 10).unwrap();
     db.propose(run, json!({"untrusted":"never shown"}), 10, 20).unwrap();
     let view = absence(&db, None, 11, false).unwrap();
     assert!(view.contains("destino sin validar") && !view.contains("never shown"));

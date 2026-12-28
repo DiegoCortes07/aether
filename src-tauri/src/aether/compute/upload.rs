@@ -77,7 +77,8 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u
         "kind":"task","source":"project","steps":[{"run":["aether-node","put"],"cwd":"."}],
         "limits":{"timeSecs":2700,"logMb":1},"effects":"external"}"#)?;
     let permit = Permit { version:1,run:id.clone(),limits:recipe.limits.clone(),
-        retries:RetryBudget::default(),effects:Effects::External,deadline_ms:now.saturating_add(2_700_000) };
+        retries:RetryBudget::default(),effects:Effects::External,
+        deadline_ms:remote::deadline(&db.conn,machine,now,now.saturating_add(2_700_000),20)? };
     let run = Run::new(&id,project,&commit,machine,"pc",recipe,permit)?;
     // Reject missing permissions before inspecting a potentially large history.
     Target::bind(&db.conn,&run,role,"")?;

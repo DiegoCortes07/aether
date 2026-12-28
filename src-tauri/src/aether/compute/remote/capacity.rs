@@ -93,6 +93,7 @@ mod tests {
             wire_sha: "a".repeat(64),
             profile: None,
             manual_window: None,
+            stops_ms: None,
             registry: None,
             state_id: Some("b".repeat(64)),
         }

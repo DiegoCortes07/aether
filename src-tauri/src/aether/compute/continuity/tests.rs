@@ -214,7 +214,7 @@ fn probe(db: &Store, project: &str, agents: &[(&str, &str, &str)]) {
         session_alias: "work".into(), codex_version: (*version).into(), model: (*model).into(),
     })).collect();
     machines::record_verified_probe(&db.conn, "lab", &machines::Probe {
-        state_id: "a".repeat(64), boot_id: "b".repeat(64), host_key: machine.pinned_host_key, role: Some(Role::Agent),
+        state_id: "a".repeat(64), boot_id: "b".repeat(64), stops_ms: None, host_key: machine.pinned_host_key, role: Some(Role::Agent),
         projects: vec![project.into()], linux: true, x64: true, systemd_persistent: true, memory_mib: 15_900,
         tools: ["git", "aether-node"].into_iter().chain(agents.iter().map(|agent| agent.0)).map(String::from).collect(),
     }, &found, None, 5).unwrap();
