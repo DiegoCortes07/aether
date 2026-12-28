@@ -80,7 +80,7 @@ impl Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Hello { rid: u64, machine: String },
-    Probe { rid: u64, projects: Vec<String> },
+    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
     Status { rid: u64, run: String, attempt: u32, state: String, outcome: Option<String>, exit_code: Option<i32> },
     Cancelled { rid: u64, state: String },
@@ -94,7 +94,7 @@ impl Response {
     pub fn to_value(&self) -> Value {
         match self {
             Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel"]}}),
-            Self::Probe { rid, projects } => json!({"rid":rid,"ok":true,"result":{"projects":projects,"network":false,"spending":false}}),
+            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, state, outcome, exit_code } => json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,"state":state,"outcome":outcome,"exit_code":exit_code}}),
             Self::Cancelled { rid, state } => json!({"rid":rid,"ok":true,"result":{"state":state}}),
@@ -106,6 +106,14 @@ impl Response {
     }
 }
 
+fn memory_mib() -> u64 {
+    fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemTotal:").and_then(|v| v.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok()))).unwrap_or(0) / 1024
+}
+
+fn available_tools() -> Vec<String> {
+    [ ("aether-node", std::env::current_exe().ok()), ("node", Some(PathBuf::from("/usr/bin/node"))), ("git", Some(PathBuf::from("/usr/bin/git"))), ("cargo", Some(PathBuf::from("/usr/bin/cargo"))), ("rustc", Some(PathBuf::from("/usr/bin/rustc"))) ].into_iter().filter_map(|(name, path)| path.filter(|p| p.exists()).map(|_| name.to_owned())).collect()
+}
+
 fn failure(rid: u64, code: &str, reason: &str) -> Value { json!({"rid":rid,"ok":false,"error":{"code":code,"reason":reason}}) }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +121,7 @@ pub enum UnitState { Active, Inactive }
 
 /// Narrow OS seam; implementations may only materialize an approved local commit and run the fixed recipe.
 pub trait Backend {
+    fn systemd_persistent(&self) -> bool { false }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
     fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
@@ -151,7 +160,7 @@ impl<B: Backend> Node<B> {
         if request.version() != VERSION { return Response::Denied { rid, reason: "unsupported_version".into() }; }
         match request {
             Request::Hello { .. } => Response::Hello { rid, machine: self.config.machine.clone() },
-            Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect() },
+            Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone() },
             Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
             Request::Status { run, attempt, epoch, .. } => self.status(rid, run, attempt, epoch),
             Request::Cancel { run, attempt, epoch, mode, grace_s, .. } => self.cancel(rid, run, attempt, epoch, mode, grace_s),
@@ -159,6 +168,7 @@ impl<B: Backend> Node<B> {
     }
 
     fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
+        if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         if !valid_run_id(&run_id) || attempt == 0 || epoch == 0 || !lower_hex(&spec_sha, 64) {
             return Response::Denied { rid, reason: "invalid_identity".into() };
         }
@@ -267,7 +277,7 @@ impl<B: Backend> Node<B> {
         let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         let dir = self.state_dir.join("runs").join(&run).join(attempt.to_string());
         if !dir.exists() {
-            if run_dir.join(format!("cancelled-{attempt}.json")).exists() {
+            if self.state_dir.join("runs").join(&run).join(format!("cancelled-{attempt}.json")).exists() {
                 return Response::Status { rid, run, attempt, state: "ended".into(), outcome: Some("refused".into()), exit_code: None };
             }
             return Response::Status { rid, run, attempt, state: "not_found".into(), outcome: None, exit_code: None };
@@ -318,7 +328,7 @@ impl<B: Backend> Node<B> {
                 Err(_) => Response::Error { rid, reason: "tombstone_write_failed".into() },
             };
         }
-        let identity: Identity = match read_json(&dir.join("identity.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
+        let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
         if epoch != identity.epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
         if dir.join("receipt.json").exists() { return Response::Cancelled { rid, state: "ended".into() }; }
         let state = State { version: 1, state: "stopping".into(), desired: "stop".into(), at_ms: now_ms() };
@@ -392,6 +402,14 @@ impl Node<SystemdBackend> {
 pub struct SystemdBackend;
 
 impl Backend for SystemdBackend {
+    fn systemd_persistent(&self) -> bool {
+        if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64") { return false; }
+        let uid = unsafe { libc::geteuid() };
+        let linger = Command::new("/usr/bin/loginctl").args(["show-user", &uid.to_string(), "--property=Linger", "--value"]).env_clear().env("PATH", "/usr/bin:/bin").output();
+        let manager = Command::new("/usr/bin/systemctl").args(["--user", "is-system-running"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).output();
+        let transient = Command::new("/usr/bin/systemd-run").args(["--user", "--quiet", "--collect", "/usr/bin/true"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir()).status();
+        matches!(linger, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "yes") && matches!(manager, Ok(o) if o.status.success()) && matches!(transient, Ok(s) if s.success())
+    }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String> {
         if !lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
         let meta = fs::symlink_metadata(repo).map_err(|_| "source repository unavailable")?;

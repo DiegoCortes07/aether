@@ -47,3 +47,11 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 ## Fuera de alcance
 
 No hay instalación del nodo, servidor SSH, transferencia de archivos, fetch remoto, secretos, CLI arbitrario, lista/stream de eventos, descarga de artefactos, GPU, sustitución de máquina ni control de gasto. `serve` no ofrece shell. El subcomando interno `exec --run <id> --attempt <n>` solo acepta identidad guardada y aprobación vigente; nunca recibe argv de trabajo. No se hicieron pruebas reales en esta máquina.
+
+El nodo es una herramienta Linux independiente. El plan Linux de comprobación rápida añade su chequeo de tipos; el completo añade sus pruebas. CI de Linux también compila su versión de distribución sin instalarla ni publicarla. No cambia la lista de los cinco programas que recibe el usuario de escritorio.
+
+## Viabilidad de la máquina y límites actuales
+
+`probe` devuelve `role: build`, `machine`, `linux`, `arch`, `systemd_persistent`, `memory_mib`, `tools`, `projects`, `network: false` y `spending: false`. `systemd_persistent` solo es verdadero en Linux x64 cuando loginctl confirma linger, el gestor de usuario responde y systemd-run puede lanzar un servicio transitorio. El inicio se rechaza si esas condiciones fallan. `tools` contiene nombres simples en minusculas y solo comprueba rutas fijas; nunca consulta almacenes de credenciales.
+
+Esta entrega aun requiere endurecimiento antes de usarse en una VM real: el checkout actual no conserva `.git` porque usa `git archive`; la politica aun no fija caches offline; el aislamiento del servicio no prueba el bloqueo de sockets systemd ni el cierre por muerte del supervisor; y no se verifican permisos de red privada/metadata. Estos puntos son trabajo pendiente, no garantias. No hay transferencia ni acceso remoto.

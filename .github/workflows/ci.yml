@@ -46,6 +46,11 @@ jobs:
       - name: cargo test (aether-run)
         run: cargo test --locked --manifest-path crates/aether-run/Cargo.toml
 
+      - name: Test and build the standalone Linux node
+        run: |
+          cargo test --locked --manifest-path crates/aether-node/Cargo.toml
+          cargo build --locked --release --manifest-path crates/aether-node/Cargo.toml
+
       - name: cargo test (aether-desktop)
         run: cargo test --manifest-path crates/aether-desktop/Cargo.toml
 

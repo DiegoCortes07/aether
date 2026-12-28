@@ -6,6 +6,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct FakeBackend { starts: Cell<u32>, active: Cell<bool> }
 impl Backend for FakeBackend {
+    fn systemd_persistent(&self) -> bool { true }
     fn validate_source(&self, _repo: &Path, _commit: &str) -> Result<(), String> { Ok(()) }
     fn materialize(&self, _repo: &Path, _commit: &str, _checkout: &Path) -> Result<(), String> { Ok(()) }
     fn unit_state(&self, _unit: &str) -> Result<aether_node::UnitState, String> { Ok(if self.active.get() { aether_node::UnitState::Active } else { aether_node::UnitState::Inactive }) }
@@ -47,6 +48,19 @@ fn start(run: &Run, approval: Approval) -> Request {
     let spec = serde_json::to_string(run).unwrap();
     Request::Start { v: 1, rid: 1, run: run.id.clone(), attempt: 1, epoch: 1,
         spec_sha: aether_run::sha256(spec.as_bytes()), spec, approval }
+}
+
+#[test]
+fn probe_reports_build_capabilities_and_machine_identity() {
+    let (node, root, _) = setup();
+    let value = node.handle(Request::Probe { v: 1, rid: 9 }).to_value();
+    let result = &value["result"];
+    assert_eq!(result["role"], "build");
+    assert_eq!(result["machine"], "machine-1");
+    assert_eq!(result["systemd_persistent"], true);
+    assert!(result["memory_mib"].as_u64().is_some());
+    assert!(result["tools"].as_array().is_some());
+    drop(node); let _ = fs::remove_dir_all(root);
 }
 
 #[test]

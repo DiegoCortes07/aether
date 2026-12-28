@@ -48,14 +48,17 @@ export function steps(level, extra = []) {
   const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
   // `npm test` is what CI runs; quick runs the same script tests directly with node.
   const scripts = ['node', ['--test', '.github/aether-cloud/runner.test.mjs', '.github/aether-compute/runner.test.mjs', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.'];
+  const linuxNode = (action) => process.platform !== 'linux' ? [] : [
+    ['cargo', [action, '--locked', '--manifest-path', 'crates/aether-node/Cargo.toml', ...(action === 'check' ? ['--all-targets'] : [])], '.'],
+  ];
   const contractCheck = ['cargo', ['check', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml', '--all-targets'], '.'];
   // Quick type-checks the crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
-  if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts, contractCheck];
+  if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts, contractCheck, ...linuxNode('check')];
   // The desktop engine is a library of the main crate, which already type-checks it; its own suite takes seconds.
   const desktop = ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.'];
   const contract = ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'], '.'];
-  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, contract, npmTest];
+  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, contract, npmTest, ...linuxNode('test')];
   if (level === 'build') {
     return [
       ['cargo', ['build'], 'src-tauri'],
