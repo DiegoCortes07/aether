@@ -32,7 +32,8 @@ use std::{
 };
 
 const MAX_AGENT_BYTES: usize = 128 * 1024;
-const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+// LimitFSIZE applies to the worker's staging writes as well as the CLI log.
+pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -329,6 +330,9 @@ impl AgentNode {
         if SystemdBackend.validate_source(&source, &spec.run.source_sha).is_err() {
             return failure(rid, "denied", "commit_not_available_locally");
         }
+        if super::checkout::inspect_object_files(&source, MAX_LOG_BYTES).is_err() {
+            return failure(rid, "denied", "agent_source_limits");
+        }
         let Ok(exe) = std::env::current_exe() else {
             return failure(rid, "error", "node_executable_unavailable");
         };
@@ -603,7 +607,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             &spec.run.source_sha, &node.policy.machine, "agent", project.allow_import)?;
         SystemdBackend.validate_source(&source, &spec.run.source_sha)?;
         ensure_private_dir(&checkout)?;
-        SystemdBackend.materialize(&source, &spec.run.source_sha, &checkout)?;
+        super::checkout::materialize_with_file_limit(&source, &spec.run.source_sha, &checkout, MAX_LOG_BYTES)?;
 
         // No shell, resume/session selector, account material, SSH agent or API
         // key inherited from the initiating client. Auth stays on the trusted VM.

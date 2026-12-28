@@ -125,53 +125,93 @@ pub fn validate_source_path(path: &Path) -> Result<(), String> {
 /// Copy a regular-file tree without preserving hard links or following symlinks.
 /// The caller supplies a fresh destination; every output is owner-only.
 pub fn copy_regular_tree(source: &Path, target: &Path, max_entries: usize) -> Result<(), String> {
-    if max_entries == 0 { return Err("copy entry limit is zero".into()); }
-    let source_meta = fs::symlink_metadata(source).map_err(|_| "copy source unavailable")?;
-    if !source_meta.is_dir() || source_meta.file_type().is_symlink() { return Err("copy source is not a real directory".into()); }
-    fs::create_dir(target).map_err(|_| "copy destination is not fresh")?;
-    fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|_| "copy destination unavailable")?;
-    let mut entries = 0usize;
-    let mut bytes = 0u64;
-    copy_dir(source, target, &mut entries, &mut bytes, max_entries, 0)
+    copy_objects(source, target, max_entries, MAX_OBJECT_BYTES)
 }
 
-fn copy_dir(source: &Path, target: &Path, entries: &mut usize, bytes: &mut u64, limit: usize, depth: usize) -> Result<(), String> {
-    if depth > MAX_TREE_DEPTH { return Err("source object tree exceeds depth limit".into()); }
-    for entry in fs::read_dir(source).map_err(|_| "source directory unreadable")? {
-        let entry = entry.map_err(|_| "source directory unreadable")?;
-        *entries = entries.checked_add(1).ok_or("copy entry count overflow")?;
-        if *entries > limit { return Err("source tree exceeds entry limit".into()); }
-        let from = entry.path();
-        let to = target.join(entry.file_name());
-        let meta = fs::symlink_metadata(&from).map_err(|_| "source entry unavailable")?;
-        if meta.file_type().is_symlink() { return Err("source tree contains a symlink".into()); }
-        if meta.is_dir() {
-            fs::create_dir(&to).map_err(|_| "destination directory unavailable")?;
-            fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).map_err(|_| "destination directory unavailable")?;
-            copy_dir(&from, &to, entries, bytes, limit, depth + 1)?;
-        } else if meta.is_file() {
-            if bytes.checked_add(meta.len()).ok_or("source size overflow")? > MAX_OBJECT_BYTES { return Err("source object store exceeds 8 GiB".into()); }
-            let input = OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&from).map_err(|_| "source file unavailable")?;
-            let opened = input.metadata().map_err(|_| "source file unavailable")?;
-            if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino()
-                || opened.len() != meta.len() {
-                return Err("source object changed before copy".into());
-            }
-            let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to).map_err(|_| "destination file unavailable")?;
-            let copied = io::copy(&mut input.take(meta.len() + 1), &mut output).map_err(|_| "source file copy failed")?;
-            if copied != meta.len() { return Err("source object size changed during copy".into()); }
-            *bytes = bytes.checked_add(copied).ok_or("source size overflow")?;
-            output.sync_all().map_err(|_| "destination file sync failed")?;
-        } else {
-            return Err("source tree contains a special file".into());
-        }
+/// Screen the raw mirror before accepting a unit with LimitFSIZE. This is
+/// metadata only. The same bounds are applied again to the actual copy.
+pub(crate) fn inspect_object_files(repo: &Path, file_limit: u64) -> Result<(), String> {
+    validate_source_path(repo)?;
+    ObjectBudget::new(MAX_CHECKOUT_ENTRIES, file_limit).visit(&repo.join("objects"), None, 0)
+}
+
+fn copy_objects(source: &Path, target: &Path, max_entries: usize, file_limit: u64) -> Result<(), String> {
+    if max_entries == 0 { return Err("copy entry limit is zero".into()); }
+    ObjectBudget::new(max_entries, file_limit).visit(source, Some(target), 0)
+}
+
+struct ObjectBudget {
+    remaining_entries: usize,
+    remaining_bytes: u64,
+    file_limit: u64,
+}
+
+impl ObjectBudget {
+    fn new(remaining_entries: usize, file_limit: u64) -> Self {
+        Self { remaining_entries, remaining_bytes: MAX_OBJECT_BYTES, file_limit }
     }
-    File::open(target).and_then(|file| file.sync_all()).map_err(|_| "destination directory sync failed".into())
+
+    fn visit(&mut self, source: &Path, target: Option<&Path>, depth: usize) -> Result<(), String> {
+        if depth > MAX_TREE_DEPTH { return Err("source object tree exceeds depth limit".into()); }
+        let source_meta = fs::symlink_metadata(source).map_err(|_| "copy source unavailable")?;
+        if !source_meta.is_dir() { return Err("copy source is not a real directory".into()); }
+        if let Some(target) = target {
+            fs::create_dir(target).map_err(|_| "copy destination is not fresh")?;
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|_| "copy destination unavailable")?;
+        }
+        for entry in fs::read_dir(source).map_err(|_| "source directory unreadable")? {
+            let entry = entry.map_err(|_| "source directory unreadable")?;
+            self.remaining_entries = self.remaining_entries.checked_sub(1)
+                .ok_or("source tree exceeds entry limit")?;
+            let from = entry.path();
+            let to = target.map(|dest| dest.join(entry.file_name()));
+            let meta = fs::symlink_metadata(&from).map_err(|_| "source entry unavailable")?;
+            if meta.file_type().is_symlink() { return Err("source tree contains a symlink".into()); }
+            if meta.is_dir() {
+                self.visit(&from, to.as_deref(), depth + 1)?;
+            } else if meta.is_file() {
+                if meta.len() > self.file_limit { return Err("source file exceeds worker limit".into()); }
+                self.remaining_bytes = self.remaining_bytes.checked_sub(meta.len())
+                    .ok_or("source object store exceeds 8 GiB")?;
+                if let Some(to) = to { copy_object_file(&from, &to, &meta)?; }
+            } else {
+                return Err("source tree contains a special file".into());
+            }
+        }
+        if let Some(target) = target {
+            File::open(target).and_then(|file| file.sync_all()).map_err(|_| "destination directory sync failed")?;
+        }
+        Ok(())
+    }
+}
+
+fn copy_object_file(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    let mut input = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(from).map_err(|_| "source file unavailable")?;
+    let opened = input.metadata().map_err(|_| "source file unavailable")?;
+    if !same_regular_file(meta, &opened) { return Err("source object changed before copy".into()); }
+    let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(to).map_err(|_| "destination file unavailable")?;
+    // Never write a sentinel byte beyond the approved length: at the unit
+    // ceiling that can deliver SIGXFSZ. Probe for growth on the input only.
+    let copied = io::copy(&mut (&mut input).take(meta.len()), &mut output)
+        .map_err(|_| "source file copy failed")?;
+    if copied != meta.len() || input.read(&mut [0u8]).map_err(|_| "source file unavailable")? != 0
+        || !input.metadata().is_ok_and(|after| same_regular_file(meta, &after))
+        || !fs::symlink_metadata(from).is_ok_and(|after| same_regular_file(meta, &after)) {
+        return Err("source object changed during copy".into());
+    }
+    output.sync_all().map_err(|_| "destination file sync failed".into())
 }
 
 pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), String> {
+    materialize_with_file_limit(repo, commit, checkout, MAX_OBJECT_BYTES)
+}
+
+pub(crate) fn materialize_with_file_limit(
+    repo: &Path, commit: &str, checkout: &Path, file_limit: u64,
+) -> Result<(), String> {
     if !is_lower_hex(commit, 40) { return Err("commit must be a full SHA".into()); }
     validate_source_path(repo)?;
     let checkout_meta = fs::symlink_metadata(checkout).map_err(|_| "checkout destination unavailable")?;
@@ -180,7 +220,7 @@ pub fn materialize(repo: &Path, commit: &str, checkout: &Path) -> Result<(), Str
         return Err("checkout destination must be an empty private directory".into());
     }
     let git_dir = init_detached(checkout, commit)?;
-    copy_history(repo, commit, &git_dir.join("objects"))?;
+    history::copy_with_limit(repo, commit, &git_dir.join("objects"), file_limit)?;
     check_tree(&git_tree(checkout, commit)?)?;
     git(checkout, &["checkout", "--detach", "--force", commit])?;
     let head = git(checkout, &["rev-parse", "HEAD"])?;
@@ -350,7 +390,7 @@ fn open_release_source(root: &Path, source: &Path) -> Result<(File, fs::Metadata
     let canonical = fs::canonicalize(source).map_err(|_| "release output unavailable")?;
     if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.len() == 0 || !canonical.starts_with(root)
-        || !same_release_file(&metadata, &path_metadata) {
+        || !same_regular_file(&metadata, &path_metadata) {
         return Err("required release output is not a bounded regular file".into());
     }
     Ok((file, metadata))
@@ -361,13 +401,13 @@ fn verify_release_source(root: &Path, source: &Path, file: &File, before: &fs::M
     let after = file.metadata().map_err(|_| "release output unavailable")?;
     let path_metadata = fs::symlink_metadata(source).map_err(|_| "release output unavailable")?;
     let canonical = fs::canonicalize(source).map_err(|_| "release output unavailable")?;
-    if !canonical.starts_with(root) || !same_release_file(before, &after) || !same_release_file(before, &path_metadata) {
+    if !canonical.starts_with(root) || !same_regular_file(before, &after) || !same_regular_file(before, &path_metadata) {
         return Err("release output changed during collection".into());
     }
     Ok(())
 }
 
-fn same_release_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+fn same_regular_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.is_file() && right.is_file() && !right.file_type().is_symlink()
         && left.dev() == right.dev() && left.ino() == right.ino() && left.uid() == right.uid()
         && left.mode() == right.mode() && left.len() == right.len() && left.nlink() == right.nlink()

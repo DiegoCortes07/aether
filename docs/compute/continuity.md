@@ -9,6 +9,10 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 3. Revisa el proyecto y el commit, el equipo y su huella, el usuario de Linux, la referencia de identidad de SSH, la cuenta declarada, la versión y el modelo. El modelo podrá leer el código y trabajar en su propia copia. **No confirmes** si la cuenta, el acceso a la red del modelo o el coste de la VM no están autorizados. La sonda no entra en la cuenta ni verifica el saldo.
 4. Solo si coincide todo, usa la orden que muestra la tarjeta: `/llevar confirmar <id> <huella> <usuario> <alias-de-sesión> sin-pago`. La propuesta vence a los 15 minutos. Si cambia la identidad o el permiso, crea una nueva. No hay alternativa automática ni ejecución en el PC.
 
+### Si el nodo rechaza la copia antes de iniciar
+
+La cuenta de Codex tiene un límite de 64 MiB por archivo, también mientras prepara Git. Revisa el **almacén de objetos del agente**: un paquete puede superar el límite aunque cada fichero del proyecto sea pequeño. El nodo comprueba también enlaces, tipos, profundidad, entradas y tamaño total. No reescribe el espejo original ni amplía el límite. Corrige la copia dedicada en el equipo antes de preparar otra propuesta. Un rechazo no es una espera por cuota.
+
 ## Si se agota la cuota
 
 Esperar es la opción predeterminada. No se cambia de cuenta, no se reanuda el proceso y no se crea otro intento. Si quieres guardar lo que alcanzó a hacer, revisa `/llevar ver <id>`. Solo una espera por cuota confirmada muestra **`/llevar suspender <id> pausa-…`**. La huella de lanzamiento no sirve. Suspender pide al nodo cerrar ese intento con un paquete parcial; no es lo mismo que cancelar.

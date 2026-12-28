@@ -21,6 +21,48 @@ fn oversized_blobs_and_repeated_expansion_are_rejected_before_checkout() {
 }
 
 #[test]
+fn agent_source_screen_is_read_only_and_the_worker_checks_again_before_copying() {
+    let root = Temp::new();
+    let objects = root.0.join("objects");
+    let pack = objects.join("pack/one.pack");
+    fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    fs::write(&pack, b"1234").unwrap();
+    assert!(inspect_object_files(&root.0, 4).is_ok());
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    let exact = root.0.join("exact");
+    copy_objects(&objects, &exact, MAX_CHECKOUT_ENTRIES, 4).unwrap();
+    assert_eq!(fs::read(exact.join("pack/one.pack")).unwrap(), b"1234");
+
+    // The mirror changed after the advisory check. A signal from copying a
+    // too-large pack could otherwise kill the supervisor itself.
+    fs::write(&pack, b"12345").unwrap();
+    let next = root.0.join("next");
+    assert!(copy_objects(&objects, &next, MAX_CHECKOUT_ENTRIES, 4).is_err());
+    assert!(!next.join("pack/one.pack").exists());
+    assert!(inspect_object_files(&root.0, 4).is_err());
+    let build = root.0.join("build");
+    copy_regular_tree(&objects, &build, MAX_CHECKOUT_ENTRIES).unwrap();
+    assert_eq!(fs::read(build.join("pack/one.pack")).unwrap(), b"12345");
+    assert_eq!(fs::read(&pack).unwrap(), b"12345");
+}
+
+#[test]
+fn agent_source_screen_rejects_objects_over_the_actual_unit_ceiling_and_links() {
+    let root = Temp::new();
+    let objects = root.0.join("objects");
+    fs::create_dir(&objects).unwrap();
+    let path = objects.join("oversize");
+    let limit = crate::agent::MAX_LOG_BYTES;
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(limit + 1).unwrap();
+    assert!(inspect_object_files(&root.0, limit).is_err());
+    file.set_len(limit).unwrap();
+    assert!(inspect_object_files(&root.0, limit).is_ok());
+    std::os::unix::fs::symlink(&path, objects.join("link")).unwrap();
+    assert!(inspect_object_files(&root.0, limit).is_err());
+}
+
+#[test]
 fn shared_git_runner_is_fixed_and_rejects_output_over_its_bound() {
     let root = Temp::new();
     let version = git_output(&root.0, &["--version"], 4096).unwrap();

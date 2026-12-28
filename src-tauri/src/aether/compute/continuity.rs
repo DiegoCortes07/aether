@@ -131,7 +131,7 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
         if let (Some(code), Some(reason)) = (error["code"].as_str(),error["reason"].as_str()) {
             if super::controller::denial(reply).is_some()
                 || matches!((code,reason), ("refused","agent_worker_busy")
-                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally"
+                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally" | "agent_source_limits"
                     | "project_not_allowed" | "permit_expired" | "approval_missing_mismatched_or_expired"))
             {
                 return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now);
@@ -197,6 +197,8 @@ fn state(r:&Record, now:u64) -> &'static str {
             Some(Outcome::Refused) if reason == Some("state_changed") => super::controller::STATE,
             Some(Outcome::Refused) if reason == Some("clock_doubtful") => super::controller::CLOCK,
             Some(Outcome::Refused) if reason == Some("commit_not_available_locally") => "rechazado: falta el commit en el equipo",
+            Some(Outcome::Refused) if reason == Some("agent_source_limits") =>
+                "rechazado antes de iniciar el encargo · revisa el almacén Git dedicado del agente: sin enlaces, hasta 64 MiB por archivo, 8 GiB en total y un millón de entradas",
             Some(Outcome::Refused) if reason == Some("agent_worker_busy") => "rechazado: hay otro encargo sin cerrar en el equipo",
             Some(Outcome::Refused) => "rechazado antes de iniciar · revisa usuario, perfil, permisos y plazo",
             _ => "resultado incompleto",

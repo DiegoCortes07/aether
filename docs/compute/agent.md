@@ -95,6 +95,13 @@ The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a
 Git data boundary, not account isolation. The agent still needs a dedicated,
 trusted account and the existing per-file limit applies during preparation.
+Before a new attempt, the agent role checks the physical Git object files,
+including pack files, against the 64 MiB limit. It repeats the bounds during
+copy, without writing an extra byte at the ceiling. A failed screen is a
+pre-launch refusal (`agent_source_limits`), not quota exhaustion. If preparing
+a dedicated bare mirror, use small packs (for example, target 48 MiB) and
+check the actual sizes; an individual large object may defeat the target.
+Aether does not rewrite the operator's mirror or relax the service limit.
 
 ## Limits
 

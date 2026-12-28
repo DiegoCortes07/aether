@@ -299,8 +299,11 @@ fn quota_checkpoint_needs_its_own_confirmed_intent_and_reconciles_without_resend
 }
 
 #[test]
-fn a_different_controller_cannot_start_or_switch_the_agent() {
-    for (reason, hint) in [("other_registry", "otro registro"), ("clock_doubtful", "reloj"), ("state_changed", "estado persistente")] {
+fn typed_admission_failures_do_not_reuse_an_agent_confirmation() {
+    for (reason, hint) in [
+        ("other_registry", "otro registro"), ("clock_doubtful", "reloj"),
+        ("state_changed", "estado persistente"), ("agent_source_limits", "64 MiB"),
+    ] {
         let (temp, mut db, project) = remote::tests::fixture(Role::Agent);
         let repo = Checkout::new(&Local, &temp.0);
         command(&mut db, &repo, &project, "lab codex -- Revisar el parser", || 10, &none, || Ok(())).unwrap();
