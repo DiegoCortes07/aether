@@ -67,20 +67,40 @@ impl Collection {
 pub(in crate::aether::compute) fn latest(
     db: &Store, r: &Record, part: &Part,
 ) -> Result<Option<ValidatedEvidence>, String> {
+    Ok(load(db, r, part)?.map(|stored| stored.collection.evidence))
+}
+
+struct Stored {
+    collection: Collection,
+    body: String,
+    seal: String,
+    spec: String,
+    archive_id: String,
+    archive_sha: String,
+    archive_size: u64,
+}
+
+fn load(db: &Store, r: &Record, part: &Part) -> Result<Option<Stored>, String> {
     if r.phase != Phase::Ended { return Ok(None); }
     let exists: bool = db.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='compute_actions_copies')",
         [], |row| row.get(0)).map_err(|_| INVALID)?;
     if !exists { return Ok(None); }
-    let row: Option<(String,String)> = db.conn.query_row(
-        "SELECT body,seal FROM compute_actions_copies WHERE run_id=?1 AND platform=?2",
-        params![r.id(),part.platform.id()], |row| Ok((row.get(0)?,row.get(1)?)),
+    let row: Option<(String,String,String,String,String,u64)> = db.conn.query_row(
+        "SELECT body,seal,spec,archive_id,archive_sha,archive_size FROM compute_actions_copies WHERE run_id=?1 AND platform=?2",
+        params![r.id(),part.platform.id()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional().map_err(|_| INVALID)?;
-    let Some((body, seal)) = row else { return Ok(None); };
+    let Some((body, seal, spec, archive_id, archive_sha, archive_size)) = row else { return Ok(None); };
     if body.len() > MAX_ROW || sha256(body.as_bytes()) != seal { return Err(INVALID.into()); }
-    let saved: Collection = serde_json::from_str(&body).map_err(|_| INVALID)?;
-    saved.check(db, r, part)?;
-    Ok(Some(saved.evidence))
+    let collection: Collection = serde_json::from_str(&body).map_err(|_| INVALID)?;
+    collection.check(db, r, part)?;
+    if spec != collection.spec || spec != r.digest
+        || archive_id != collection.archive.id.to_string()
+        || archive_sha != collection.archive.digest || archive_size != collection.archive.bytes
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Some(Stored { collection, body, seal, spec, archive_id, archive_sha, archive_size }))
 }
 
 pub(super) fn remember(
@@ -108,15 +128,34 @@ pub(super) fn remember(
             PRIMARY KEY(run_id,platform)
         ) STRICT;"
     ).map_err(|_| INVALID)?;
-    let changed = db.conn.execute(
-        "INSERT INTO compute_actions_copies(run_id,platform,spec,archive_id,archive_sha,archive_size,body,seal)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(run_id,platform) DO UPDATE SET body=excluded.body,seal=excluded.seal
-         WHERE spec=excluded.spec AND archive_id=excluded.archive_id AND archive_sha=excluded.archive_sha
-           AND archive_size=excluded.archive_size",
-        params![r.id(),part.platform.id(),r.digest,saved.archive.id.to_string(),saved.archive.digest,
-            saved.archive.bytes,body,sha256(body.as_bytes())],
-    ).map_err(|_| INVALID)?;
+    let changed = if let Some(previous) = load(db, r, part)? {
+        if previous.spec != saved.spec || previous.archive_id != saved.archive.id.to_string()
+            || previous.archive_sha != saved.archive.digest || previous.archive_size != saved.archive.bytes
+        {
+            return Err(INVALID.into());
+        }
+        let mut old_evidence = previous.collection.evidence;
+        old_evidence.destination = saved.evidence.destination.clone();
+        if old_evidence != saved.evidence { return Err(INVALID.into()); }
+        // Only a validated destination change for the same immutable archive is
+        // replaceable. The exact previously read bytes/seal guard this update
+        // against a concurrent writer or corruption after validation.
+        db.conn.execute(
+            "UPDATE compute_actions_copies SET body=?1,seal=?2
+             WHERE run_id=?3 AND platform=?4 AND spec=?5 AND archive_id=?6 AND archive_sha=?7
+               AND archive_size=?8 AND body=?9 AND seal=?10",
+            params![body,sha256(body.as_bytes()),r.id(),part.platform.id(),previous.spec,
+                previous.archive_id,previous.archive_sha,previous.archive_size,previous.body,previous.seal],
+        ).map_err(|_| INVALID)?
+    } else {
+        // Never turn a row created after the check into an implicit repair.
+        db.conn.execute(
+            "INSERT INTO compute_actions_copies(run_id,platform,spec,archive_id,archive_sha,archive_size,body,seal)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(run_id,platform) DO NOTHING",
+            params![r.id(),part.platform.id(),saved.spec,saved.archive.id.to_string(),saved.archive.digest,
+                saved.archive.bytes,body,sha256(body.as_bytes())],
+        ).map_err(|_| INVALID)?
+    };
     if changed != 1 { return Err(INVALID.into()); }
     Ok(())
 }

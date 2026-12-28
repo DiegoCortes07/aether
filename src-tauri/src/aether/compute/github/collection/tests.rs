@@ -1,6 +1,6 @@
 use super::*;
 use crate::aether::compute::evidence::FileEvidence;
-use crate::aether::compute::github::tests::{fixture, provider_run, ready, user, repository, Api};
+use crate::aether::compute::github::tests::{fixture, provider_run, ready, user, repository, Api, Temp};
 use serde_json::json;
 
 fn jobs(p: &Record) -> Value {
@@ -165,6 +165,101 @@ fn retained(root: &Path, slug: &str, id: u64, digest: &str, want: &ExpectedIdent
             sha256:aether_run::sha256(content),smoke:CheckStatus::Passed,tested_on:Some(want.platform)});
     }
     Ok(e)
+}
+
+fn finished_with_retained_copy() -> (Temp, Store, Record, Report) {
+    let (temp, mut db, p) = fixture();
+    let started = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)), &mut db, &p,
+        p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let api = response(&p, jobs(&p), artifacts(&p));
+    let ended = refresh_with(&api, &mut db, &started, Request::Collect(p.challenge(), None), || 301, retained).unwrap().0;
+    for platform in [Platform::WindowsX64, Platform::LinuxX64] {
+        let api = response(&ended, jobs(&ended), artifacts(&ended));
+        refresh_with(&api, &mut db, &ended, Request::Collect(p.challenge(), Some(platform)), || 302, retained).unwrap();
+    }
+    let report = Report::read(&ended).unwrap().unwrap();
+    (temp, db, ended, report)
+}
+
+fn persisted_copy_row(db: &Store, record: &Record, platform: Platform) -> (String, String, String, String, String, i64, String, String) {
+    db.conn.query_row("SELECT run_id,platform,spec,archive_id,archive_sha,archive_size,body,seal
+        FROM compute_actions_copies WHERE run_id=?1 AND platform=?2", rusqlite::params![record.id(), platform.id()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))).unwrap()
+}
+
+#[test]
+fn late_copy_columns_must_match_the_validated_sealed_body_and_refusal_never_repairs_it() {
+    for column in ["spec", "archive_id", "archive_sha", "archive_size"] {
+        let (_temp, mut db, ended, report) = finished_with_retained_copy();
+        let part = &report.parts[0];
+        let before = persisted_copy_row(&db, &ended, part.platform);
+        match column {
+            "spec" => { db.conn.execute("UPDATE compute_actions_copies SET spec='different' WHERE run_id=?1 AND platform=?2", rusqlite::params![ended.id(), part.platform.id()]).unwrap(); }
+            "archive_id" => { db.conn.execute("UPDATE compute_actions_copies SET archive_id='999' WHERE run_id=?1 AND platform=?2", rusqlite::params![ended.id(), part.platform.id()]).unwrap(); }
+            "archive_sha" => { db.conn.execute("UPDATE compute_actions_copies SET archive_sha='sha256:wrong' WHERE run_id=?1 AND platform=?2", rusqlite::params![ended.id(), part.platform.id()]).unwrap(); }
+            _ => { db.conn.execute("UPDATE compute_actions_copies SET archive_size=999 WHERE run_id=?1 AND platform=?2", rusqlite::params![ended.id(), part.platform.id()]).unwrap(); }
+        }
+        let corrupt = persisted_copy_row(&db, &ended, part.platform);
+        assert!(super::super::copies::latest(&db, &ended, part).is_err(), "{column}");
+        assert!(super::super::copies::remember(&db, &ended, part, part.evidence.as_ref().unwrap()).is_err(), "{column}");
+        assert_eq!(persisted_copy_row(&db, &ended, part.platform), corrupt, "refusal must not repair the row");
+        assert_ne!(before, corrupt);
+        let api = response(&ended, jobs(&ended), artifacts(&ended));
+        assert!(refresh_with(&api, &mut db, &ended, Request::Collect(ended.challenge(), None), || 400,
+            |_, _, _, _, _, _| panic!("corrupt saved evidence must refuse before downloading")).is_err(), "{column}");
+        assert_eq!(persisted_copy_row(&db, &ended, part.platform), corrupt, "normal re-fetch cannot repair the row");
+    }
+}
+
+#[test]
+fn sealed_late_body_disagreement_is_rejected_even_when_its_sha_is_recomputed() {
+    let (_temp, db, ended, report) = finished_with_retained_copy();
+    let part = &report.parts[0];
+    let before = persisted_copy_row(&db, &ended, part.platform);
+    let mut body: Value = serde_json::from_str(&before.6).unwrap();
+    body["archive"]["id"] = json!(999);
+    let body = serde_json::to_string(&body).unwrap();
+    let seal = aether_run::sha256(body.as_bytes());
+    db.conn.execute("UPDATE compute_actions_copies SET body=?1,seal=?2 WHERE run_id=?3 AND platform=?4",
+        rusqlite::params![body, seal, ended.id(), part.platform.id()]).unwrap();
+    assert!(super::super::copies::latest(&db, &ended, part).is_err());
+}
+
+#[test]
+fn oversized_saved_body_is_rejected_without_being_replaced() {
+    let (_temp, db, ended, report) = finished_with_retained_copy();
+    let part = &report.parts[0];
+    let oversized = "x".repeat(512 * 1024 + 1);
+    let seal = aether_run::sha256(oversized.as_bytes());
+    db.conn.execute_batch("PRAGMA ignore_check_constraints=ON;").unwrap();
+    db.conn.execute("UPDATE compute_actions_copies SET body=?1,seal=?2 WHERE run_id=?3 AND platform=?4",
+        rusqlite::params![oversized, seal, ended.id(), part.platform.id()]).unwrap();
+    let row = persisted_copy_row(&db, &ended, part.platform);
+    assert!(super::super::copies::latest(&db, &ended, part).is_err());
+    assert!(super::super::copies::remember(&db, &ended, part, part.evidence.as_ref().unwrap()).is_err());
+    assert_eq!(persisted_copy_row(&db, &ended, part.platform), row);
+}
+
+#[test]
+fn late_copy_columns_remain_bound_when_the_closed_original_had_no_archive_id() {
+    let (_temp, mut db, p) = fixture();
+    let started = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)), &mut db, &p,
+        p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let no_artifacts = response(&p, jobs(&p), json!({"total":0,"rows":[]}));
+    let running = refresh_with(&no_artifacts, &mut db, &started, Request::Status, || 301, retained).unwrap().0;
+    let closed = close_incomplete(&mut db, &running, p.challenge(), 302).unwrap();
+    let part = Report::read(&closed).unwrap().unwrap().parts[1].clone();
+    assert!(part.artifact.is_none());
+
+    let files = response(&closed, jobs(&closed), artifacts(&closed));
+    refresh_with(&files, &mut db, &closed, Request::Collect(p.challenge(), Some(Platform::LinuxX64)), || 303, retained).unwrap();
+    let latest_row = persisted_copy_row(&db, &closed, Platform::LinuxX64);
+    assert!(super::super::copies::latest(&db, &closed, &part).unwrap().is_some());
+    db.conn.execute("UPDATE compute_actions_copies SET archive_size=archive_size+1 WHERE run_id=?1 AND platform=?2",
+        rusqlite::params![closed.id(), Platform::LinuxX64.id()]).unwrap();
+    let corrupt = persisted_copy_row(&db, &closed, Platform::LinuxX64);
+    assert_ne!(latest_row, corrupt);
+    assert!(super::super::copies::latest(&db, &closed, &part).is_err());
 }
 
 #[test]
