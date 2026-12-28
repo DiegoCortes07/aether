@@ -1,0 +1,104 @@
+//! User-typed commands only. No invocation via assistant tool arguments,
+//! no implicit publication and no "try it locally" on executor failure.
+use super::{
+    evidence::{CheckStatus, FailureKind, Platform},
+    github::{self, Remote, Request},
+    source::Checkout,
+    store::{Outcome, Phase, Record, Store},
+};
+
+#[cfg(test)]
+mod tests;
+mod cards;
+mod analysis;
+
+const HELP: &str = "Trabajos de este proyecto · /compilar full [SHA completo] [en github] prepara una propuesta local.\n/compilar ver <id> · actualizar <id> · recoger <id> <huella> [windows|linux|todos] · cancelar <id> <huella> · cerrar <id> <huella>";
+const FOLDER: &str = "selecciona un proyecto en el radar o escribe /compilar @\"ruta absoluta del proyecto\" full";
+const LOCAL: &str = "Compute no ejecuta pruebas en este PC ni lo usa como alternativa; conserva el flujo local habitual para una petición explícita";
+const ORIGIN: &str = "el origin actual no coincide con el destino de la solicitud; no se accedió a GitHub";
+
+/// Only an explicit leading @ overrides the selection. Quotes here delimit
+/// a path, not a shell string; backslashes in a Windows path remain literal.
+pub(super) fn folder_prefix<'a>(args: &'a str, selected: Option<&'a str>) -> Result<(Option<&'a str>, &'a str), String> {
+    if args.chars().any(char::is_control) { return Err(FOLDER.into()); }
+    let args = args.trim();
+    let Some(path) = args.strip_prefix('@') else { return Ok((selected, args)) };
+    let (dir, rest) = if let Some(q) = path.strip_prefix('"') {
+        q.split_once('"').ok_or(FOLDER)?
+    } else {
+        path.split_once(char::is_whitespace).unwrap_or((path,""))
+    };
+    if dir.trim().is_empty() || dir.contains('"')
+        || (path.starts_with('"') && !rest.is_empty() && !rest.starts_with(char::is_whitespace)) {
+        return Err(FOLDER.into());
+    }
+    Ok((Some(dir), rest.trim()))
+}
+
+pub(super) fn help() -> String {
+    format!("{HELP}\n{FOLDER}.\n/equipos: servidores y permisos · /gasto: límites de Compute · /cost: modelos")
+}
+
+pub(super) fn command(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, args: &str, now: impl Fn() -> u64,
+) -> Result<String, String> {
+    if args.len() > 512 || args.chars().any(char::is_control) { return Err(HELP.into()); }
+    let words = args.split_whitespace().collect::<Vec<_>>();
+    let (record, note) = match words.as_slice() {
+        [] | ["lista"] => return cards::list(db, project, now()),
+        ["ayuda"] | ["help"] => return Ok(help()),
+        ["aquí" | "aqui"] | ["full", "aquí" | "aqui"] => return Err(LOCAL.into()),
+        ["full", tail @ ..] => {
+            let (explicit, target) = match tail {
+                [] => (None, "github"),
+                [sha] => (Some(*sha), "github"),
+                ["en", target] => (None, *target),
+                [sha, "en", target] => (Some(*sha), *target),
+                _ => return Err(HELP.into()),
+            };
+            if target != github::DESTINATION { return Err("destino no configurado para compilar; consulta /equipos".into()); }
+            let commit = repo.select(explicit)?;
+            let src = repo.github(&commit)?;
+            (github::propose(db, project, &commit, &src, now())?, String::new())
+        }
+        ["ver", id] => (db.lookup(project,id)?, String::new()),
+        ["cerrar", id, challenge] => {
+            let r = db.lookup(project,id)?;
+            (github::close_incomplete(db, &r, challenge, now())?, String::new())
+        }
+        [verb, id, tail @ ..] => {
+            let r = db.lookup(project, id)?;
+            let args = (*verb, tail);
+            if let ("cancelar", [challenge]) = args {
+                if r.phase == Phase::Proposed && *challenge == r.challenge() {
+                    let cancelled = db.request_stop(&r, now())?;
+                    return cards::show(db, &cancelled, now());
+                }
+            }
+            let src = github::source(&r)?;
+            if !repo.slug()?.eq_ignore_ascii_case(&src.slug) { return Err(ORIGIN.into()); }
+            match args {
+                ("confirmar", [challenge, login, policy]) => {
+                    repo.select(Some(&r.plan.run.source_sha))?;
+                    (github::launch(repo.runner, db, &r, challenge, login, policy, &now)?, String::new())
+                }
+                ("actualizar", []) => github::refresh(repo.runner, db, &r, Request::Status, &now)?,
+                ("cancelar", [challenge]) => (github::cancel(repo.runner, db, &r, challenge, &now)?, String::new()),
+                ("recoger", [challenge, selection @ ..]) => {
+                    let platform = match selection {
+                        [] | ["todos"] => None,
+                        ["windows" | "windows-x64"] => Some(Platform::WindowsX64),
+                        ["linux" | "linux-x64"] => Some(Platform::LinuxX64),
+                        _ => return Err(HELP.into()),
+                    };
+                    github::refresh(repo.runner, db, &r, Request::Collect(challenge, platform), &now)?
+                }
+                _ => return Err(HELP.into()),
+            }
+        }
+        _ => return Err(HELP.into()),
+    };
+    let mut output = cards::show(db,&record,now())?;
+    if !note.is_empty() { output.push('\n'); output.push_str(&note); }
+    Ok(output)
+}

@@ -186,6 +186,17 @@ impl Store {
         Ok(result)
     }
 
+    /// Baselines may have fallen off the interactive history window.
+    pub fn for_commit(&self, project: &str, commit: &str, destination: &str) -> Result<Vec<Record>, String> {
+        let sql = format!("{SELECT} WHERE r.project_id=?1 AND r.commit_sha=?2 AND r.destination=?3
+            AND r.state='ended' AND a.receipt IS NOT NULL ORDER BY r.changed_ms DESC,r.run_id LIMIT 16");
+        let mut stmt = self.conn.prepare(&sql).map_err(error)?;
+        let mut rows = stmt.query(params![project, commit, destination]).map_err(error)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(error)? { records.push(Record::decode(row)?); }
+        Ok(records)
+    }
+
     pub fn propose(&mut self, run: Run, route: Value, now: u64, expires: u64) -> Result<Record, String> {
         self.writable()?;
         if expires <= now || expires > run.permit.deadline_ms || !route.is_object()

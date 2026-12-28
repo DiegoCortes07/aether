@@ -282,6 +282,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
     /// the turn thread. The default engine has none.
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
+    /// A direct, user-typed Compute command. It is separate from the model's tool dispatcher.
+    fn compute_command(&self, _command: &str, _args: &str, _folder: Option<&str>) -> Result<String, String> {
+        Err(NO_DIRECT.to_owned())
+    }
     /// The exact host terminal id the user's word names (`/open`). Blocking.
     fn resolve_terminal(&self, _reference: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
     /// `/open` of a terminal the user had hidden: shows it again and returns it; `None` when it was not hidden. Blocking.
@@ -418,6 +422,9 @@ impl Engine for aether::Aether {
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
+    }
+    fn compute_command(&self, command: &str, args: &str, folder: Option<&str>) -> Result<String, String> {
+        aether::Aether::compute_command(self, command, args, folder)
     }
     fn resolve_terminal(&self, reference: &str) -> Result<String, String> {
         aether::Aether::resolve_terminal(self, reference)

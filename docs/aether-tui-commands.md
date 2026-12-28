@@ -105,6 +105,18 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
 | `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
 
+## Compute: trabajo fuera del PC
+
+Estas órdenes son directas: no pasan por el modelo. [Ejemplos y permisos](compute/chat.md).
+
+| Orden | Ejemplo | Qué hace |
+|---|---|---|
+| `/compilar` | `/compilar full en github` | Prepara pruebas y binarios de Windows y Linux desde un commit publicado. Sin argumentos, muestra el historial. No compila en este PC. |
+| `/equipos` | `/equipos ayuda` | Máquinas Linux, comprobaciones y permisos de cada proyecto. |
+| `/llevar` | `/llevar` | Transferencia a una sesión nueva con resumen; no traslada credenciales. |
+| `/ausencia` | `/ausencia` | Continuidad y tareas que dependen de tu PC. |
+| `/gasto` | `/gasto` | Límites y simulaciones locales de máquinas. Para modelos usa `/cost` y `/budget`. |
+
 ## Terminales, agentes y misiones
 
 | Comando | Uso | Efecto y límites |

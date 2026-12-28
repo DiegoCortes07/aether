@@ -1,4 +1,5 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
+mod compile;
 mod download;
 mod evidence;
 mod github;
@@ -6,3 +7,47 @@ mod machines;
 mod source;
 mod ssh;
 mod store;
+
+use super::{workspace, Aether};
+use crate::collector::now_ms;
+use source::Checkout;
+use std::path::{Path, PathBuf};
+use store::Store;
+
+impl Aether {
+    fn compute_folder(&self, input: &str) -> Result<PathBuf, String> {
+        let path = Path::new(input);
+        if !path.is_absolute() || input.starts_with("//") || input.starts_with(r"\\") {
+            return Err("elige una carpeta de proyecto local con ruta absoluta".into());
+        }
+        let path = workspace::real_path(path)?;
+        self.inside_roots(&path)?;
+        Ok(path)
+    }
+
+    /// Only the direct chat command has this entry point. A model, startup,
+    /// notification or periodic refresh cannot approve a proposal.
+    pub(crate) fn compute_command(&self, command: &str, args: &str, selected: Option<&str>) -> Result<String, String> {
+        if command == "compilar" && (matches!(args,"ayuda" | "help") || (args.is_empty() && selected.is_none())) {
+            return Ok(compile::help());
+        }
+        let data = self.assistant.memory().and_then(|m| m.live_data_dir())
+            .ok_or("Compute necesita una carpeta de datos persistente; no se envió nada")?;
+        let mut db = Store::open(&data)?;
+        let mut body = match command {
+            "compilar" => {
+                let (folder, args) = compile::folder_prefix(args,selected)?;
+                let path = self.compute_folder(folder.ok_or_else(compile::help)?)?;
+                let repo = Checkout::new(self.runner.as_ref(), &path);
+                let project = db.project(&repo.project_key()?)?;
+                compile::command(&mut db,&repo,&project,args,now_ms)?
+            }
+            "equipos" | "gasto" | "ausencia" | "llevar" => return Err("esta operación de Compute aún no está disponible".into()),
+            _ => return Err("orden de Compute desconocida".into()),
+        };
+        if !db.read_only && db.snapshot(now_ms()).is_err() {
+            body.push_str("\nAviso: no se pudo crear la copia diaria del historial. No repitas el envío.");
+        }
+        Ok(body)
+    }
+}

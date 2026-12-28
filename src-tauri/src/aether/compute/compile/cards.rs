@@ -1,0 +1,121 @@
+use super::*;
+use std::fmt::Write;
+
+fn phase(r: &Record, now: u64) -> &'static str {
+    if let Some(done) = r.outcome {
+        return match done {
+            Outcome::Passed => "verificada", Outcome::Failed => "falló",
+            Outcome::Incomplete => "incompleta", Outcome::Refused => "rechazada", Outcome::Cancelled => "cancelada",
+        };
+    }
+    if r.stop_requested { return "parada solicitada; final por confirmar"; }
+    match r.phase {
+        Phase::Proposed if r.plan.expires_ms <= now => "propuesta vencida",
+        Phase::Proposed => "espera tu confirmación",
+        Phase::Offered | Phase::Uncertain => "envío sin confirmar; no lo repitas",
+        Phase::Active => "enviada",
+        Phase::Ended => "sin veredicto",
+    }
+}
+
+fn remote(status: Option<Remote>) -> &'static str {
+    match status {
+        None => "sin datos", Some(Remote::Running) => "en curso", Some(Remote::Queued) => "en cola",
+        Some(Remote::Success) => "correcto", Some(Remote::Cancelled) => "cancelado", Some(Remote::Failure) => "falló",
+    }
+}
+
+fn result(check: &CheckStatus) -> &'static str {
+    match check {
+        CheckStatus::Passed => "correcto", CheckStatus::Failed => "falló",
+        CheckStatus::NotRun => "no ejecutado", CheckStatus::NotAvailable => "sin datos",
+        CheckStatus::FormatOnly => "solo formato",
+    }
+}
+
+pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String> {
+    let mut out = help();
+    let mut count = 0;
+    for record in db.list(Some(project))? {
+        if record.phase == Phase::Proposed && record.plan.expires_ms <= now { continue; }
+        count += 1;
+        let run = &record.plan.run;
+        let mut state = phase(&record,now);
+        if run.destination == github::DESTINATION && record.phase == Phase::Active && !record.stop_requested {
+            if let Some(report) = github::Report::read(&record)? {
+                state = if report.state.complete() { "terminó · faltan resultados" } else { remote(Some(report.state)) };
+            }
+        }
+        let _ = write!(out, "\n{:.12} · {} en {} · {:.12} · {state}", record.id(), run.recipe.name, run.destination, run.source_sha);
+    }
+    if count == 0 { out.push_str("\nNo hay trabajos en este proyecto."); }
+    Ok(out)
+}
+
+pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
+    let run = &r.plan.run;
+    let src = github::source(r)?;
+    let id = r.id();
+    let key = r.challenge();
+    let mut out = format!("{} · {} · {id}\nGitHub Actions · {} · proyecto {:.12}\nCommit {} en origin/{}\nControl {} en origin/{}\nHuella: {key}",
+        run.recipe.name, phase(r,now), src.slug, run.project, run.source_sha, src.branch, src.control, src.default);
+    if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        out.push_str("\nWindows y Linux x64 · pruebas completas y release · 150 min por sistema + preparación (10 min).\nSolo GitHub cubre los dos sistemas. Usará el commit ya publicado; no se envían cambios locales ni se crean ramas.");
+        let _ = write!(out, "\nÚltima duración medida, sin cola ni descarga: {}",
+            analysis::last(db,r).unwrap_or_else(|| "sin datos".into()));
+        out.push_str("\nArchivos sin firmar por sistema: aether-tui, aether-observer, agent-radar-history, aether-agy-statusline y aether-worktrees. No se ejecutan en este PC.");
+        out.push_str("\nCargo autorizado: 0 USD. Consume cuota y almacenamiento. No puedo verificar la facturación. Confirma solo sin medio de pago (sin-pago) o con bloqueo efectivo a cero, también para almacenamiento (bloqueo-cero). Una alerta no basta.");
+        let _ = write!(out, "\nAutorizas una ejecución y su consulta con tu sesión de gh. No pegues tokens. Válida {} s:\n/compilar confirmar {id} {key} <usuario-gh> <sin-pago|bloqueo-cero>",
+            (r.plan.expires_ms - now).div_ceil(1000));
+    }
+    if let Some(handle) = &r.handle {
+        let _ = write!(out, "\nhttps://github.com/{}/actions/runs/{handle} · intento 1", src.slug);
+    }
+    if let Some(report) = github::Report::read(r)? {
+        let _ = write!(out, "\nGitHub: {} · preparación: {}", remote(Some(report.state)), remote(report.prepare));
+        for part in &report.parts {
+            let _ = write!(out, "\n\n{} · trabajo: {}",part.platform.id(),remote(part.job));
+            if let Some(file) = &part.artifact {
+                let _ = write!(out, " · {} bytes{}\n{}",file.bytes,
+                    if file.expired { " · no disponible" } else { "" }, file.digest);
+            }
+            let Some(e) = &part.evidence else {
+                out.push_str("\nSin recibo comprobado."); continue;
+            };
+            let _ = write!(out,"\nDependencias: {} · pruebas: {} · release: {}",
+                result(&e.dependencies), result(&e.suite), result(&e.build));
+            if let Some(ms) = analysis::elapsed(e) { let _ = write!(out," · {} s",ms.div_ceil(1000)); }
+            if e.failures.iter().any(|f| f.kind == FailureKind::Infrastructure) {
+                out.push_str("\nFallo de infraestructura. No se pide corregir el código.");
+            } else if e.suite == CheckStatus::Failed {
+                if let Some(delta) = analysis::compare(db,r,e) {
+                    let _ = write!(out, "\n{} pruebas ya fallaban en la base.", delta.previous.len());
+                    let message = delta.message();
+                    if !message.is_empty() { let _ = write!(out, "\n{message}"); }
+                } else {
+                    out.push_str("\nNo se pudo comprobar si ya fallaba.");
+                    if let Some(base) = src.base.as_deref().filter(|base| *base != run.source_sha) {
+                        let _ = write!(out," Puedes proponer la misma receta en la base: /compilar full {base}");
+                    }
+                }
+            }
+            if !e.missing_outputs.is_empty() { let _ = write!(out,"\nFaltan: {}", e.missing_outputs.join(", ")); }
+            for file in &e.outputs {
+                let smoke = file.tested_on.map_or_else(|| result(&file.smoke), Platform::id);
+                let _ = write!(out,"\n{} · {} bytes · arranque: {} · SHA-256 {}",file.name,file.bytes,smoke,file.sha256);
+            }
+            if let Some(folder) = &e.destination {
+                let _ = write!(out,"\nCopia sin firmar · no ejecutada aquí: {folder}");
+            }
+        }
+        if report.state.complete() && r.phase != Phase::Ended {
+            let _ = write!(out, "\nSi ya no hay resultados recuperables, cierra como incompleta: /compilar cerrar {id} {key}");
+        }
+    }
+    if r.phase != Phase::Proposed && r.account.is_some() {
+        if r.phase != Phase::Ended { let _ = write!(out, "\n/compilar actualizar {id}"); }
+        let _ = write!(out, "\n/compilar recoger {id} {key} <windows|linux|todos>");
+    }
+    if r.phase != Phase::Ended { let _ = write!(out, "\n/compilar cancelar {id} {key}"); }
+    Ok(out)
+}
