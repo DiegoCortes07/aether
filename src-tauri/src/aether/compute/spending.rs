@@ -93,7 +93,7 @@ fn usage() -> String {
      /gasto credit-reading <concesión> <saldo-micro> <corte-ms-UTC>\n\
      /gasto settle <id-simulación> <concesión> <id-factura> <micro> <cargos-incluidos-hasta-ms-UTC>\n\
      /gasto recovery [reconcile <id-simulación> | stop <id-simulación>]\n\
-     /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>\n\
+     /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC> [retencion <horas|?>]\n\
      /gasto google-readback <id-manual>\n\
      /gasto manual ayuda|lista|crear|revisar|margen|vincular|vinculos|cerrar|confirmar ...\n\
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
@@ -122,6 +122,9 @@ pub(super) fn command(store: &mut Store, args: &str, now: u64) -> Result<String,
         return manual::command(store, &words, now);
     }
     if words.first() == Some(&"help") { return Ok(usage()); }
+    if words.first() == Some(&"google-plan") {
+        return google_plan(&words, db_time(now)?);
+    }
     store.writable()?;
     initialize(&store.conn)?;
     let now = db_time(now)?;
@@ -138,7 +141,6 @@ pub(super) fn command(store: &mut Store, args: &str, now: u64) -> Result<String,
         "stop" => stop_fake(&mut store.conn, &words, now),
         "stop-all" if words.len() == 1 => stop_all_fake(&mut store.conn, now),
         "recovery" => recovery::command(&mut store.conn, &words, now),
-        "google-plan" => google_plan(&words, now),
         "google-readback" => google_readback(&words),
         _ => Err(usage()),
     }
@@ -530,8 +532,10 @@ fn optional_micro(raw: &str, field: &str) -> Result<Option<i64>, String> {
 }
 
 fn google_plan(words: &[&str], now: i64) -> Result<String, String> {
-    if words.len() != 8 { return Err(usage()); }
+    if words.len() != 8 && !(words.len() == 10 && words[8] == "retencion") { return Err(usage()); }
     let hours = integer(words[1], "horas")?;
+    let retention_assumed = words.len() == 8;
+    let retention_hours = if retention_assumed { Some(hours) } else { optional_hours(words[9])? };
     let machine = optional_micro(words[2], "máquina")?;
     let gpu = optional_micro(words[3], "GPU")?;
     let active_disk = optional_micro(words[4], "disco activo")?;
@@ -542,23 +546,60 @@ fn google_plan(words: &[&str], now: i64) -> Result<String, String> {
         || deadline as u64 > now as u64 + (hours as u64).saturating_mul(HOUR_MS) {
         return Err("plan inválido: requiere hasta 72 h y una fecha de fin futura dentro de esa ventana".into());
     }
-    let total = match (machine, gpu, active_disk, retained_disk, egress) {
-        (Some(machine), Some(gpu), Some(active), Some(retained), Some(egress)) => {
-            let hourly = machine.checked_add(gpu).and_then(|n| n.checked_add(active)).and_then(|n| n.checked_add(retained));
-            Some(hourly.and_then(|n| n.checked_mul(hours)).and_then(|n| n.checked_add(egress))
-                .ok_or_else(|| "costo total fuera del rango entero; no se estimó".to_owned())?)
-        }
+    let active_total = match (machine, gpu, active_disk) {
+        (Some(vm), Some(gpu), Some(disk)) => Some(vm.checked_add(gpu)
+            .and_then(|n| n.checked_add(disk))
+            .and_then(|n| n.checked_mul(hours))
+            .ok_or_else(|| "subtotal de VM + GPU + disco activo fuera del rango entero; no se estimó".to_owned())?),
+        _ => None,
+    };
+    let retained_total = match (retained_disk, retention_hours) {
+        (Some(rate), Some(retention_hours)) => Some(rate.checked_mul(retention_hours)
+            .ok_or_else(|| "subtotal de disco retenido fuera del rango entero; no se estimó".to_owned())?),
+        _ => None,
+    };
+    let total = match (active_total, retained_total, egress) {
+        (Some(active), Some(retained), Some(egress)) => Some(active.checked_add(retained)
+            .and_then(|n| n.checked_add(egress))
+            .ok_or_else(|| "costo total fuera del rango entero; no se estimó".to_owned())?),
         _ => None,
     };
     let show = |value: Option<i64>, unit: &str| value.map(|n| money(n, "USD"))
         .unwrap_or_else(|| format!("precio desconocido ({unit}); total no estimable"));
-    let cost = total.map(|n| format!("total bruto ingresado {}", money(n, "USD")))
-        .unwrap_or_else(|| "total bruto no estimable: hay precios desconocidos".into());
+    let active_show = active_total.map(|n| money(n, "USD"))
+        .unwrap_or_else(|| "no estimable: falta una tarifa".into());
+    let retained_show = retained_total.map(|n| money(n, "USD"))
+        .unwrap_or_else(|| "no estimable: falta la tarifa o la retención".into());
+    let retention_label = if retention_assumed {
+        format!("retención no indicada; se asume la misma duración de la VM: {hours} h")
+    } else {
+        retention_hours.map_or_else(|| "retención desconocida (ingresada como ?)".into(),
+            |value| format!("retención ingresada: {value} h"))
+    };
+    let cost = total.map(|n| format!("total bruto: {}", money(n, "USD")))
+        .unwrap_or_else(|| "total bruto no estimable: hay tarifas o retención desconocidas".into());
     Ok(format!(
-        "Plan offline para Google/Linux; no se consultó Google, no se despachó nada y no se activa el gasto. Horizonte {hours} h; fin_ms_UTC={deadline} (revisión manual obligatoria). Componentes manuales por hora: VM {}, GPU {}, disco activo {}, disco retenido {}; salida total {}. {}. Confirma si GPU ya está incluida en VM. IP, operaciones, snapshots y almacenamiento externo pueden generar otros cargos; no se presumen incluidos ni gratuitos. Antes: /equipos para revisar capacidad, /cost para comparar modelos, /budget para límites de modelos. Operador: comprobar copia/checkpoint antes de borrar; decidir si el disco conserva datos y su costo; verificar VM, discos e IP huérfanos en consola, detener y volver a leer el estado manualmente. No hay auto-reemplazo ni parada remota garantizada.",
+        "Google/Linux · plan local. No se consultó Google ni se inició nada; no se activa el gasto.\n\
+         Horizonte activo {hours} h; fin_ms_UTC={deadline} (revisión manual obligatoria).\n\
+         Tarifas por hora: VM {}, GPU {}, disco activo {}, disco retenido {}.\n\
+         Subtotal VM + GPU + disco activo x {hours} h: {active_show}.\n\
+         Subtotal disco retenido x {} h: {retained_show} ({retention_label}).\n\
+         Salida una vez: {}. Estimación · {cost}.\n\
+         Confirma si la GPU ya está incluida en la VM. Puede haber cargos adicionales por más retención, IP, operaciones, snapshots o almacenamiento externo.\n\
+         Revisa /equipos para capacidad, /cost y /budget para modelos. Antes de borrar, comprueba la copia de tus datos. Revisa en la consola la VM, los discos y la IP tras detenerla. No hay reemplazo automático ni parada remota garantizada.",
         show(machine, "micro/h"), show(gpu, "micro/h"), show(active_disk, "micro/h"),
-        show(retained_disk, "micro/h"), show(egress, "micro"), cost,
+        show(retained_disk, "micro/h"),
+        retention_hours.map_or_else(|| "?".into(), |n| n.to_string()), show(egress, "micro"),
     ))
+}
+
+fn optional_hours(raw: &str) -> Result<Option<i64>, String> {
+    if raw == "?" { return Ok(None); }
+    let value = integer(raw, "horas de retención")?;
+    if !(0..=GOOGLE_PLAN_HOURS as i64).contains(&value) {
+        return Err(format!("horas de retención deben estar entre 0 y {GOOGLE_PLAN_HOURS}, o ?"));
+    }
+    Ok(Some(value))
 }
 
 fn google_readback(words: &[&str]) -> Result<String, String> {

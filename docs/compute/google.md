@@ -5,11 +5,13 @@ Aether solo prepara aquí un plan local. No se conecta a Google, no consulta la 
 ## Plan local
 
 1. Revisa máquinas y capacidad con `/equipos`; compara los costes de modelos con `/cost`; consulta límites de modelos con `/budget`.
-2. Registra una propuesta explícita con `/gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>`.
-3. Ingresa solo precios que hayas comprobado manualmente, todos en millonésimas de USD. Usa `?` cuando un concepto sea desconocido. Si algún concepto es `?`, Aether informa total no estimable; jamás lo muestra como cero ni como precio actual.
-4. Revisa por separado máquina, GPU, disco activo, disco retenido y salida. Confirma si la GPU está incluida en el precio de VM antes de sumar ambas líneas. La fecha final sirve para una revisión humana: esta ruta no instala temporizadores ni promete una parada automática.
+2. Prepara el cálculo local con `/gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC> [retencion <horas|?>]`.
+3. Ingresa solo precios que hayas comprobado manualmente, todos en millonésimas de USD. Usa `?` cuando un precio o la retención sean desconocidos. Si falta un precio o la duración del disco retenido, el total no es estimable; jamás se muestra como cero ni como precio actual.
+4. El plan calcula por separado `(VM + GPU + disco activo) × horas activas`, `disco retenido × horas de retención` y salida una vez. La salida no se multiplica por horas. Confirma si la GPU está incluida en el precio de VM antes de sumar ambas líneas. La fecha final acota la revisión humana: esta ruta no instala temporizadores ni promete una parada automática.
 
-El plan no escribe una reserva, no despacha Fake ni autoriza gasto. Las simulaciones se despachan exclusivamente al proveedor Fake y tienen su propio tope bruto, fecha final e id de simulación.
+La retención es independiente del plazo activo de la VM. Agrega `retencion 12` para indicar 12 horas (el máximo del ensayo es 72), o `retencion ?` si no sabes cuánto conservarás el disco. `retencion 0` significa que ingresaste cero horas. Si omites esa parte, se conserva el significado anterior: el disco retenido se calcula por las mismas horas que la VM; el resultado lo identifica expresamente como supuesto, no como dato confirmado.
+
+El plan no escribe en el registro de gasto ni genera una reserva, no despacha Fake ni autoriza gasto. Los importes son solo una estimación de los componentes ingresados: más retención, IP, almacenamiento, operaciones u otros cargos pueden aumentar el costo. Las simulaciones se despachan exclusivamente al proveedor Fake y tienen su propio tope bruto, fecha final e id de simulación.
 
 ## VM creada manualmente y lectura de huérfanos
 

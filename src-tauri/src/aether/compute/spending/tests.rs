@@ -111,8 +111,10 @@ fn google_plan_and_readback_are_inert_and_stop_all_targets_only_fake() {
     let mut s = store();
     let plan = run(&mut s, "google-plan 24 1000000 ? 20000 10000 ? 86400010", 10).unwrap();
     assert!(plan.contains("precio desconocido") && plan.contains("no se activa") && plan.contains("/equipos"), "{plan}");
-    let rentals: i64 = s.conn.query_row("SELECT COUNT(*) FROM compute_spend_rentals", [], |r| r.get(0)).unwrap();
-    assert_eq!(rentals, 0, "an offline Google plan does not create even a Fake run");
+    assert!(plan.contains("retención no indicada") && plan.contains("misma duración de la VM: 24 h"), "{plan}");
+    assert!(plan.contains("Subtotal VM + GPU + disco activo") && plan.contains("disco retenido x 24 h"), "{plan}");
+    let tables: i64 = s.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='compute_spend_rentals'", [], |r| r.get(0)).unwrap();
+    assert_eq!(tables, 0, "an offline Google plan does not initialize or write the ledger");
     run(&mut s, "limit global USD 100000000", 10).unwrap();
     run(&mut s, "simulate fake-a l4 1 1000000 0 USD 3600010", 10).unwrap();
     run(&mut s, "simulate fake-b l4 1 1000000 0 USD 3600010", 10).unwrap();
@@ -122,6 +124,51 @@ fn google_plan_and_readback_are_inert_and_stop_all_targets_only_fake() {
     assert!(stopped.contains("2 simulaciones Fake") && stopped.contains("recurso real fue consultado"), "{stopped}");
     let real_count: i64 = s.conn.query_row("SELECT COUNT(*) FROM compute_fake_resources WHERE state='active'", [], |r| r.get(0)).unwrap();
     assert_eq!(real_count, 0);
+}
+
+#[test]
+fn google_plan_separates_active_retained_and_one_time_costs_without_persisting() {
+    let mut s = store();
+    let plan = run(&mut s, "google-plan 3 100 200 10 20 30 10800010 retencion 2", 10).unwrap();
+    assert!(plan.contains("Subtotal VM + GPU + disco activo x 3 h: USD 0.000930"), "{plan}");
+    assert!(plan.contains("Subtotal disco retenido x 2 h: USD 0.000040"), "{plan}");
+    assert!(plan.contains("Salida una vez: USD 0.000030"), "{plan}");
+    assert!(plan.contains("total bruto: USD 0.001000"), "{plan}");
+    let tables: i64 = s.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='compute_spend_rentals'", [], |r| r.get(0)).unwrap();
+    assert_eq!(tables, 0, "a plan is an offline preview only");
+}
+
+#[test]
+fn google_plan_zero_retention_is_explicit_and_unknown_retention_blocks_total() {
+    let mut s = store();
+    let zero = run(&mut s, "google-plan 3 100 200 10 20 30 10800010 retencion 0", 10).unwrap();
+    assert!(zero.contains("Subtotal disco retenido x 0 h: USD 0.000000"), "{zero}");
+    assert!(zero.contains("total bruto: USD 0.000960"), "{zero}");
+
+    let retained_longer = run(&mut s, "google-plan 3 100 200 10 20 30 10800010 retencion 72", 10).unwrap();
+    assert!(retained_longer.contains("Horizonte activo 3 h"), "{retained_longer}");
+    assert!(retained_longer.contains("Subtotal disco retenido x 72 h: USD 0.001440"), "{retained_longer}");
+
+    let unknown = run(&mut s, "google-plan 3 100 200 10 20 30 10800010 retencion ?", 10).unwrap();
+    assert!(unknown.contains("retención desconocida") && unknown.contains("Subtotal disco retenido x ? h: no estimable"), "{unknown}");
+    assert!(unknown.contains("total bruto no estimable"), "{unknown}");
+}
+
+#[test]
+fn google_plan_rejects_bad_retention_and_checked_arithmetic_overflow() {
+    let mut s = store();
+    for command in [
+        "google-plan 3 100 200 10 20 30 10800010 retencion",
+        "google-plan 3 100 200 10 20 30 10800010 retencion many",
+        "google-plan 3 100 200 10 20 30 10800010 retencion -1",
+        "google-plan 3 100 200 10 20 30 10800010 retencion 73",
+        "google-plan 3 100 200 10 20 30 10800010 retencion 2 extra",
+    ] {
+        assert!(run(&mut s, command, 10).is_err(), "accepted {command}");
+    }
+    assert!(run(&mut s, "google-plan 72 9223372036854775807 0 0 0 0 259200010", 10).is_err(), "active subtotal overflow refuses an estimate");
+    assert!(run(&mut s, "google-plan 1 9223372036854775807 0 0 0 1 3600010 retencion 0", 10).is_err(), "gross total overflow refuses an estimate");
+    assert!(run(&mut s, "google-plan 1 0 0 0 9223372036854775807 0 3600010 retencion 2", 10).is_err(), "retained disk multiplication overflow refuses an estimate");
 }
 
 #[test]
