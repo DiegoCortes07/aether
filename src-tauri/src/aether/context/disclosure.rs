@@ -42,7 +42,7 @@ impl Cuts {
     pub fn note(&self) -> String {
         let mut parts = Vec::new();
         if self.older { parts.push("history: older messages omitted"); }
-        if self.tails { parts.push("history: message tails shortened"); }
+        if self.tails { parts.push("history: message tails shortened or middles omitted"); }
         if self.memory { parts.push("conversation_memory: tail omitted"); }
         if self.recall { parts.push("recall: originals not included"); }
         if self.world { parts.push("world: part or all omitted"); }

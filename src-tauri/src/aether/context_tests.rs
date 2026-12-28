@@ -267,7 +267,9 @@ fn persistent_chat_keeps_a_complete_recent_reply_when_prompt_space_is_available(
     assert!(prompt.contains("earlier question 0"), "the extension must not evict history that already fit");
     let (ordinary, _, _) = fit_prompt("world", &history, "follow up", &mut vec![], &mut false,
         &mut false, false, USER_CHARS, Budget::from(limit), "", "", &Guests::none());
-    assert!(!ordinary.contains("END-OF-LONG-REPLY"), "the normal prompt cap stays unchanged");
+    assert!(ordinary.contains("END-OF-LONG-REPLY") && !ordinary.contains(&reply));
+    let excerpt = section(&ordinary, "history").lines().last().unwrap().strip_prefix("aether: ").unwrap();
+    assert!(excerpt.chars().count() <= crate::aether::MAX_HISTORY_TURN_CHARS, "the normal prompt cap stays unchanged");
     assert!(prompt.len() + limit / 16 <= limit, "the bounded extension leaves the normal byte reserve");
 }
 
@@ -292,8 +294,10 @@ fn fit_prompt_uses_larger_engine_budget_for_older_turns_and_long_options() {
         "", &history, "pregunta", &mut small_results, &mut small_omitted, &mut small_shortened,
         false, USER_CHARS, crate::assistant::Limits::default().input_bytes, "", "", &crate::aether::known_sessions::Guests::none(),
     );
-    assert!(!small.contains("2. SEGUNDA-OPCION-COMPLETA"));
-    assert!(!small.contains("4. CUARTA-OPCION-COMPLETA"));
+    assert!(!small.contains("2. SEGUNDA-OPCION-COMPLETA"), "the middle is still clipped");
+    assert!(small.contains("4. CUARTA-OPCION-COMPLETA"));
+    assert!(small.contains("aether: contexto ") && small.contains(" … ") && !small.contains(&proposal),
+        "the short window keeps the last options, not all the lead-in");
     assert_eq!(small_kept, crate::aether::HISTORY_TURNS);
 
     let (mut large_results, mut large_omitted, mut large_shortened) = (Vec::new(), false, false);
