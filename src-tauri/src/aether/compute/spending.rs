@@ -3,6 +3,7 @@
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use super::store::Store;
+mod recovery;
 
 const SCHEMA: &str = include_str!("spending/schema.sql");
 const MICRO: i64 = 1_000_000;
@@ -83,6 +84,7 @@ fn usage() -> String {
      /gasto confirm-credit <concesión> <cargos-incluidos-hasta-ms-UTC>\n\
      /gasto credit-reading <concesión> <saldo-micro> <corte-ms-UTC>\n\
      /gasto settle <id-simulación> <concesión> <id-factura> <micro> <cargos-incluidos-hasta-ms-UTC>\n\
+     /gasto recovery [reconcile <id-simulación> | stop <id-simulación>]\n\
      /gasto google-plan <horas> <máquina-micro/h|?> <GPU-micro/h|?> <disco-activo-micro/h|?> <disco-retenido-micro/h|?> <salida-micro|?> <fin-ms-UTC>\n\
      /gasto google-readback <id-manual>\n\
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
@@ -107,6 +109,7 @@ pub(super) fn command(store: &mut Store, args: &str, now: u64) -> Result<String,
         "reconcile" => reconcile(&mut store.conn, &words, now),
         "stop" => stop_fake(&mut store.conn, &words, now),
         "stop-all" if words.len() == 1 => stop_all_fake(&mut store.conn, now),
+        "recovery" => recovery::command(&mut store.conn, &words, now),
         "google-plan" => google_plan(&words, now),
         "google-readback" => google_readback(&words),
         _ => Err(usage()),
@@ -304,6 +307,10 @@ fn simulate(db: &mut rusqlite::Connection, words: &[&str], now: i64) -> Result<S
         }
         return Ok(format!("La simulación Fake {simulation_id} ya existe en estado {state}; sin repetir creación."));
     }
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM compute_fake_resources WHERE token=?1)",
+        [simulation_id], |row| row.get::<_,bool>(0)).map_err(sql)? {
+        return Err("identidad Fake sin reserva; no se reutiliza ni se reemplaza. Revisa /gasto recovery.".into());
+    }
     for scope in ["global".to_owned(), "provider:fake".to_owned()] {
         let cap: Option<i64> = tx.query_row("SELECT max_micro FROM compute_spend_limits WHERE scope=?1 AND currency=?2", params![scope,code], |r| r.get(0)).optional().map_err(sql)?;
         if let Some(cap) = cap {
@@ -351,20 +358,61 @@ fn simulate(db: &mut rusqlite::Connection, words: &[&str], now: i64) -> Result<S
     Ok(format!("Solo Fake: respuesta incierta en create; id de simulación {simulation_id}, reserva bruta {}. Cobertura manual reservada: {}. Usa reconcile; no se reintentará ni sustituirá automáticamente.",money(max,code),money(covered,code)))
 }
 
+/// A token alone is not a receipt. Do not reconcile another resource or
+/// release its reservation on a crossed provider, offer or deadline.
+fn fake_binding(db: &rusqlite::Connection, token: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM compute_fake_resources f
+            LEFT JOIN compute_spend_rentals r ON r.token=f.token WHERE f.token=?1
+            AND (f.resource_id!='fake-'||f.token OR (r.token IS NOT NULL AND
+                (r.provider!='fake' OR r.offer!=f.offer OR r.deadline_ms!=f.deadline_ms))))",
+        [token], |row| row.get(0),
+    ).map_err(sql)
+}
+
 fn reconcile(db: &mut rusqlite::Connection, words: &[&str], now: i64) -> Result<String,String> {
     if words.len()!=2 || !ident(words[1]) { return Err(usage()); }
-    let fake = Fake;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let current: Option<(String,i64)> = tx.query_row("SELECT state,deadline_ms FROM compute_spend_rentals WHERE token=?1", [words[1]], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
     let Some((state,deadline)) = current else { return Err("no encuentro esa simulación local".into()) };
-    if state == "stopped" { return Ok("La simulación ya está detenida; no hay recurso real que consultar.".into()); }
-    let Some(resource) = fake.lookup(&tx,words[1])? else {
-        return Ok(format!("Estado incierto para Fake {0}; no se encontró identidad local, no se reintenta y no se libera la reserva.",words[1]));
-    };
-    tx.execute("UPDATE compute_spend_rentals SET state='active',changed_ms=?2 WHERE token=?1 AND state IN ('intended','uncertain')",params![words[1],now]).map_err(sql)?;
-    tx.commit().map_err(sql)?;
-    let late = if now > deadline { "; límite vencido, sin reemplazo automático" } else { "" };
-    Ok(format!("Reconciliación local Fake: recurso {resource} activo{late}; no es un recurso ni una confirmación de Google u otro proveedor."))
+    if !fake_binding(&tx, words[1])? { return Err("La identidad no coincide; se conserva la reserva.".into()); }
+    let active_resource = Fake.lookup(&tx,words[1])?;
+    let observed: Option<(String,String)> = tx.query_row(
+        "SELECT state,resource_id FROM compute_fake_resources WHERE token=?1", [words[1]],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(sql)?;
+    match observed {
+        Some((fake_state, resource)) if fake_state == "active" && state != "stopped" => {
+            let resource = active_resource.unwrap_or(resource);
+            tx.execute("UPDATE compute_spend_rentals SET state='active',changed_ms=?2 WHERE token=?1 AND state IN ('intended','uncertain')",
+                params![words[1],now]).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            let late = if now >= deadline { "; límite vencido, sin reemplazo automático ni parada garantizada" } else { "" };
+            Ok(format!("Reconciliación local Fake: recurso {resource} activo{late}; sigue reservado; no es un recurso ni una confirmación de Google u otro proveedor."))
+        }
+        Some((fake_state, resource)) if fake_state == "active" => {
+            let resource = active_resource.unwrap_or(resource);
+            Ok(format!("Inconsistencia local: Fake {resource} sigue activo aunque el ledger dice detenido; usa /gasto stop {}. No se liberó ninguna reserva.",words[1]))
+        }
+        Some((fake_state, resource)) if fake_state == "stopped" => {
+            let held: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM compute_spend_credit_reservations WHERE token=?1 AND released_ms IS NULL)",
+                [words[1]], |row| row.get(0),
+            ).map_err(sql)?;
+            if state == "stopped" && !held {
+                return Ok(format!("Fake {resource} ya estaba detenido y conciliado; no se cambió el ledger."));
+            }
+            tx.execute("UPDATE compute_spend_rentals SET state='stopped',gone_ms=COALESCE(gone_ms,?2),changed_ms=?2 WHERE token=?1",
+                params![words[1],now]).map_err(sql)?;
+            tx.execute("UPDATE compute_spend_credit_reservations SET released_ms=?2 WHERE token=?1 AND released_ms IS NULL",
+                params![words[1],now]).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            Ok(format!("Fake confirma que {resource} está detenido; la parada se reconcilió y solo entonces se liberó la cobertura reservada."))
+        }
+        Some((fake_state, _)) => Err(format!("estado Fake desconocido ({fake_state}); no se libera cobertura")),
+        None if state == "stopped" => Ok("Ledger detenido, pero no hay recibo Fake que pruebe su estado; no se liberó cobertura. Revisa la identidad local antes de actuar.".into()),
+        None => Ok(format!("Estado incierto para Fake {}; no se encontró identidad local; no se reintenta ni se libera la reserva.",words[1])),
+    }
 }
 
 fn stop_fake(db: &mut rusqlite::Connection, words: &[&str], now: i64) -> Result<String,String> {
@@ -372,45 +420,77 @@ fn stop_fake(db: &mut rusqlite::Connection, words: &[&str], now: i64) -> Result<
     let fake = Fake;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
     let state: Option<String> = tx.query_row("SELECT state FROM compute_spend_rentals WHERE token=?1",[words[1]],|r|r.get(0)).optional().map_err(sql)?;
-    let Some(state)=state else { return Err("no encuentro esa simulación local".into()) };
-    if state == "stopped" { return Ok("La simulación Fake ya estaba detenida.".into()); }
-    if !fake.stop(&tx,words[1],now)? { return Err("Fake no confirmó el stop; se conserva la reserva incierta".into()); }
-    tx.execute("UPDATE compute_spend_rentals SET state='stopped',gone_ms=?2,changed_ms=?2 WHERE token=?1",params![words[1],now]).map_err(sql)?;
+    if !fake_binding(&tx, words[1])? { return Err("La identidad no coincide; se conserva la reserva.".into()); }
+    let fake_state: Option<String> = tx.query_row("SELECT state FROM compute_fake_resources WHERE token=?1",[words[1]],|r|r.get(0)).optional().map_err(sql)?;
+    if state.is_none() && fake_state.is_none() { return Err("no encuentro esa simulación local".into()); }
+    let held: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM compute_spend_credit_reservations WHERE token=?1 AND released_ms IS NULL)",
+        [words[1]], |row| row.get(0),
+    ).map_err(sql)?;
+    if fake_state.as_deref() == Some("stopped") && state.as_deref().is_none_or(|value| value == "stopped") && !held {
+        return Ok("La simulación Fake ya estaba detenida y conciliada.".into());
+    }
+    match fake_state.as_deref() {
+        Some("active") => {
+            if !fake.stop(&tx,words[1],now)? { return Err("Fake no confirmó el stop; se conserva la reserva incierta".into()); }
+        }
+        Some("stopped") => {}
+        None => return Err("no hay recibo Fake de parada; se conserva la reserva incierta".into()),
+        _ => return Err("estado Fake no reconocido; se conserva la reserva incierta".into()),
+    }
+    tx.execute("UPDATE compute_spend_rentals SET state='stopped',gone_ms=COALESCE(gone_ms,?2),changed_ms=?2 WHERE token=?1",params![words[1],now]).map_err(sql)?;
     tx.execute("UPDATE compute_spend_credit_reservations SET released_ms=?2 WHERE token=?1 AND released_ms IS NULL",params![words[1],now]).map_err(sql)?;
     tx.commit().map_err(sql)?;
-    Ok("Detenida solo la simulación falsa local; no confirma recursos reales ni cancela nada en Google.".into())
+    Ok("Fake confirmó la parada: detenida solo la simulación falsa local; su reserva local ya es liberable; no confirma recursos reales ni cancela nada en Google.".into())
 }
 
 fn stop_all_fake(db: &mut rusqlite::Connection, now: i64) -> Result<String, String> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    let unresolved: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM compute_spend_rentals r LEFT JOIN compute_fake_resources f ON f.token=r.token
-         WHERE r.provider='fake' AND r.state IN ('uncertain','active') AND (f.token IS NULL OR f.state!='active')",
-        [], |r| r.get(0),
-    ).map_err(sql)?;
-    let ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT token FROM compute_fake_resources WHERE state='active' ORDER BY token").map_err(sql)?;
-        let rows = stmt.query_map([], |r| r.get(0)).map_err(sql)?;
+    let ids: Vec<(String,String)> = {
+        let mut stmt = tx.prepare("SELECT token,state FROM compute_fake_resources ORDER BY token").map_err(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?))).map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)?
     };
     let fake = Fake;
-    for id in &ids {
-        if !fake.stop(&tx, id, now)? {
-            return Err(format!("no se confirmó stop-all de Fake {id}; se conservan reservas y estado"));
+    let mut reconciled = 0usize;
+    for (id, fake_state) in &ids {
+        if !fake_binding(&tx, id)? { continue; }
+        let needs_close: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compute_spend_rentals WHERE token=?1 AND state!='stopped')
+                    OR EXISTS(SELECT 1 FROM compute_spend_credit_reservations WHERE token=?1 AND released_ms IS NULL)",
+            [id], |row| row.get(0),
+        ).map_err(sql)?;
+        if fake_state == "stopped" && !needs_close { continue; }
+        match fake_state.as_str() {
+            "active" if !fake.stop(&tx, id, now)? => {
+                return Err(format!("no se confirmó stop-all de Fake {id}; se conservan reservas y estado"));
+            }
+            "active" | "stopped" => {}
+            _ => return Err(format!("estado Fake no reconocido para {id}; stop-all conserva el ledger")),
         }
         tx.execute(
-            "UPDATE compute_spend_rentals SET state='stopped',gone_ms=?2,changed_ms=?2 WHERE token=?1",
+            "UPDATE compute_spend_rentals SET state='stopped',gone_ms=COALESCE(gone_ms,?2),changed_ms=?2 WHERE token=?1",
             params![id, now],
         ).map_err(sql)?;
+        reconciled += 1;
         tx.execute(
             "UPDATE compute_spend_credit_reservations SET released_ms=?2 WHERE token=?1 AND released_ms IS NULL",
             params![id, now],
         ).map_err(sql)?;
     }
+    let unresolved: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM compute_spend_rentals r
+         WHERE (r.state IN ('intended','uncertain','active') OR
+                (r.state='stopped' AND EXISTS(SELECT 1 FROM compute_spend_credit_reservations x
+                 WHERE x.token=r.token AND x.released_ms IS NULL)))
+           AND NOT EXISTS(SELECT 1 FROM compute_fake_resources f WHERE f.token=r.token AND f.state='stopped'
+               AND r.provider='fake' AND f.resource_id='fake-'||r.token AND f.offer=r.offer AND f.deadline_ms=r.deadline_ms)",
+        [], |r| r.get(0),
+    ).map_err(sql)?;
     tx.commit().map_err(sql)?;
     Ok(format!(
-        "stop-all detuvo {} simulaciones Fake locales; quedan {unresolved} identidades inciertas sin recurso Fake activo y sus reservas se conservan. Ningún recurso real fue consultado, detenido ni confirmado.",
-        ids.len(),
+        "stop-all reconcilió {} simulaciones Fake locales (detenidas o ya detenidas); quedan {unresolved} sin prueba Fake de parada, con sus reservas conservadas. Ningún recurso real fue consultado, detenido ni confirmado.",
+        reconciled,
     ))
 }
 

@@ -136,7 +136,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
     Command { name: "compilar", usage: "/compilar [full|release|destinos|ver|confirmar|actualizar|recoger|cancelar|cerrar|entrega|avisar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
     Command { name: "equipos", usage: "/equipos [acción …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
-    Command { name: "gasto", usage: "/gasto [acción …]", about: "límites y créditos de Compute; las simulaciones no gastan, el uso real pide confirmación", takes_args: true },
+    Command { name: "gasto", usage: "/gasto [status|recovery|google-plan|help …]", about: "topes, créditos y simulaciones locales; el gasto real está desactivado", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [avisos [visto <número>]]", about: "estado local de Codex y avisos de Compute sin consultar los equipos", takes_args: true },
     Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver | confirmar | actualizar | cancelar", about: "sesión nueva en un equipo de confianza; pide confirmación para entregar el resumen", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },

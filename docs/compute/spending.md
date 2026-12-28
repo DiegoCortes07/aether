@@ -12,6 +12,8 @@
 - Añade `full` al final de `simulate` para exigir cobertura manual completa. Si no cabe, la transacción revierte antes de crear siquiera el recurso Fake.
 - `/gasto reconcile <id-simulación>`: reconcilia la simulación local. No reintenta crear recursos ni sustituye una respuesta incierta.
 - `/gasto stop <id-simulación>`: detiene solo el recurso Fake local. No detiene recursos reales.
+- `/gasto recovery`: inspecciona topes brutos, filas inciertas, límites vencidos, reservas retenidas y recursos Fake huérfanos. Es solo lectura; muestra coste bruto, plazo, causa y caminos manuales.
+- `/gasto recovery reconcile <id-simulación>` y `/gasto recovery stop <id-simulación>`: acciones explícitas sobre una única identidad Fake. La primera solo consulta el token idempotente; la segunda libera cobertura únicamente tras constatar o confirmar una parada Fake.
 - `/gasto credit <proveedor> <concesión> <MONEDA> <micro> <vence-ms-UTC> <cobertura>`: registra una concesión ingresada manualmente como `pending`; no se cuenta como saldo disponible.
 - `/gasto confirm-credit <concesión> <cargos-incluidos-hasta-ms-UTC>`: registra confirmación manual y una primera lectura fechada usando el importe de la concesión. El corte puede ser pasado; el crédito no reduce el tope bruto ni equivale a una consulta de factura.
 - `/gasto credit-reading <concesión> <saldo-micro> <corte-ms-UTC>`: registra otra lectura manual, fechada e idempotente por concesión/corte. Una lectura de más de 24 horas no es utilizable; los saldos pendientes, vencidos o atrasados nunca se cuentan.
@@ -24,6 +26,10 @@ El estado de créditos distingue importe registrado, reservado y disponible. Las
 
 ## Límites y comportamiento
 
-El registro y las reservas usan transacciones SQLite serializadas, de modo que simulaciones concurrentes comparten el mismo tope y crédito disponible. Una creación Fake incierta conserva su reserva hasta reconciliar, liquidar o detener el recurso Fake; no se repite ni reemplaza automáticamente. Una fecha límite vencida se informa para revisión, pero no representa una garantía de parada de un proveedor real.
+El registro y las reservas usan transacciones SQLite serializadas, de modo que simulaciones concurrentes comparten el mismo tope y crédito disponible. Una creación Fake incierta conserva su reserva hasta reconciliar, liquidar o detener el recurso Fake; no se repite ni reemplaza automáticamente. Si falta la identidad Fake o no hay prueba de parada, `recovery`, `stop` y `stop-all` conservan la reserva incierta. Un stop confirmado y una factura tardía se concilian por identidad, sin contar dos veces el mismo recibo. Una fecha límite vencida se informa para revisión, pero no detiene nada por sí sola ni representa una garantía de parada de un proveedor real.
+
+`/gasto recovery` nunca inspecciona una cuenta ni cambia datos. Para una fila incierta, ejecuta `/gasto recovery reconcile <id>` para buscar solo el recurso Fake idempotente, o `/gasto recovery stop <id>` para la parada local explícita. Si una fila está huérfana o falta identidad, el informe explica por qué no se puede liberar cobertura. `stop-all` sigue siendo una operación explícita y limitada a Fake; no implica borrar ni detener una VM externa.
 
 Google y los demás proveedores reales permanecen inactivos. `google-plan` requiere precios ingresados manualmente para VM, GPU, disco activo, disco retenido y salida; no comprueba si la GPU ya está incluida, no consulta tarifas actuales y no activa el plan. `stop-all` solo actúa sobre Fake. Si el usuario creó una VM manualmente en Google, debe comprobar fuera de Aether el estado, los cargos, la cobertura, la fecha límite, discos, IPs y parada. Aether no afirma que esa VM exista, no la controla y no puede prometer que haya sido detenida. Usa `/equipos` para revisar capacidad de máquinas, `/cost` para comparar costes de modelos y `/budget` para sus límites.
+
+Un ID no basta para liberar una reserva. Si la identidad de Fake, el proveedor, la oferta o la fecha de fin no coinciden, se conserva la reserva y se indica la discrepancia. Una simulación nueva no reutiliza un ID huérfano.
