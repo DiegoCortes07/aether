@@ -13,7 +13,7 @@ Usa una [cuenta de agente de confianza](agent.md), distinta de la usada para com
 
 Esperar es la opción predeterminada. No se cambia de cuenta, no se reanuda el proceso y no se crea otro intento. Si quieres guardar lo que alcanzó a hacer, revisa `/llevar ver <id>`. Solo una espera por cuota confirmada muestra **`/llevar suspender <id> pausa-…`**. La huella de lanzamiento no sirve. Suspender pide al nodo cerrar ese intento con un paquete parcial; no es lo mismo que cancelar.
 
-El PC registra la autorización **antes** de enviarla. El nodo exige el código de salida original y comprueba que el servicio ya no está activo antes de sellar. La suspensión se registra como trabajo incompleto, nunca como éxito. Si la respuesta se pierde o el nodo no es compatible, usa `/llevar actualizar <id>`: no deduzcas que se guardó el trabajo. Sin confirmación no se puede recoger. Un aviso de actividad no sustituye al recibo. Si pediste cancelar, no se autoriza la recogida parcial.
+El PC registra la autorización **antes** de enviarla. El nodo exige el código de salida original y comprueba que el servicio ya no está activo antes de sellar. La suspensión se registra como trabajo incompleto, nunca como éxito. Si la respuesta se pierde o el nodo no es compatible, usa `/llevar actualizar <id>`: no deduzcas que se guardó el trabajo. Sin confirmación no se puede recoger. Un aviso de actividad no sustituye al recibo. Si pediste cancelar, no se autoriza la recogida parcial. Una suspensión confirmada permite [pedir el manifiesto del trabajo parcial](results.md#trabajo-parcial-tras-agotar-la-cuota) con `/llevar parcial <id>`.
 
 ## Al volver
 

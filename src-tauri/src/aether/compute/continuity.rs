@@ -18,7 +18,7 @@ pub(super) mod suspension;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n/llevar actividad <id> [actualizar] · /llevar archivos <id> (local)\n/llevar resultado <id> · parcial <id> (suspensión) · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -175,7 +175,7 @@ fn state(r:&Record, now:u64) -> &'static str {
     }
 }
 
-fn show(r:&Record,now:u64) -> Result<String,String> {
+fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
     let (saved,_) = route(r)?;
     let target = saved.target;
     let info = target.profile.as_ref().ok_or(INVALID)?;
@@ -201,6 +201,8 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     }
     if r.phase != Phase::Ended {
         let _ = write!(out,"\n/llevar cancelar {id} {key}");
+    } else if suspension::target(db,r).is_ok() {
+        let _ = write!(out,"\nCopias locales: /llevar archivos {id}\nVer la oferta de trabajo parcial sin descargar el paquete: /llevar parcial {id}");
     } else if result_target(r).is_ok() {
         let _ = write!(out,"\nEl proceso terminó. Para ver las copias locales: /llevar archivos {id}\nPara pedir al equipo que prepare los cambios, sin integrarlos: /llevar resultado {id}");
     }
@@ -214,13 +216,14 @@ pub(super) fn command(
     if args.len() > 4608 || args.chars().any(char::is_control) { return Err(HELP.into()); }
     let words: Vec<_> = args.split_whitespace().collect();
     let (id,action) = match words.as_slice() {
-        ["ver",id] => return show(&db.lookup(project,id)?,now()),
+        ["ver",id] => return show(db,&db.lookup(project,id)?,now()),
         ["actividad",id] | ["actividad",id,"actualizar"] => {
             let r = db.lookup(project,id)?;
             return activity::command(db,&r,words.len()==3,&now,request);
         }
         ["archivos",id] => return results::inventory(db, &db.lookup(project, id)?),
         ["resultado",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Preview,&now,request),
+        ["parcial",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Partial,&now,request),
         ["recoger",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Collect(key),&now,request),
         ["parche",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Patch(key),&now,request),
         ["actualizar",id] => (*id,Action::Status),
@@ -229,7 +232,8 @@ pub(super) fn command(
         ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
         _ if args.contains(" -- ") => {
             idle()?;
-            return show(&propose(db,repo,project,args,now())?,now());
+            let draft = propose(db,repo,project,args,now())?;
+            return show(db,&draft,now());
         }
         _ => return Err(HELP.into()),
     };
@@ -238,7 +242,8 @@ pub(super) fn command(
     let target = &saved.target;
     if let Action::Stop(key) = action {
         if r.phase == Phase::Proposed && r.challenge() == key {
-            return show(&db.request_stop(&r,now())?,now());
+            let stopped = db.request_stop(&r,now())?;
+            return show(db,&stopped,now());
         }
     }
     if matches!(action,Action::Start(_)) {
@@ -254,7 +259,7 @@ pub(super) fn command(
     let response = remote::send(db,&r,target,&wire,action,&now,request)?;
     let saved = update(db,&response.record,&response.value.unwrap_or_default(),
         &target.wire_sha,matches!(action,Action::Start(_)),now())?;
-    let mut view = show(&saved,now())?;
+    let mut view = show(db,&saved,now())?;
     if response.blocked {
         view.push_str("\nSSH rechazó la huella. Equipo bloqueado: revisa /equipos antes de volver a consultar.");
     }
@@ -265,8 +270,8 @@ pub(super) fn command(
 /// The node can report activity, seal an already-ended result, or read its immutable bytes.
 pub(super) enum Query<'a> {
     Events,
-    Offer,
-    Chunk { digest: &'a str, offset: u64 },
+    Offer(results::Kind),
+    Chunk { kind: results::Kind, digest: &'a str, offset: u64 },
 }
 
 pub(super) fn query(
@@ -279,7 +284,7 @@ pub(super) fn query(
     if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
     let target = match &action {
         Query::Events => bound_target(&current)?,
-        _ => result_target(&current)?,
+        Query::Offer(kind) | Query::Chunk { kind, .. } => kind.target(db, &current)?,
     };
     let rid = RID.fetch_add(1, Ordering::Relaxed);
     let mut body = json!({"v":1,"rid":rid,"run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,
@@ -289,9 +294,15 @@ pub(super) fn query(
             body["op"] = json!("agent_events");
             body["after"] = json!(0);
         }
-        Query::Offer => body["op"] = json!("agent_result"),
-        Query::Chunk { digest, offset } => {
-            body["op"] = json!("agent_recv");
+        Query::Offer(kind) => body["op"] = json!(match kind {
+            results::Kind::Completed => "agent_result",
+            results::Kind::Checkpoint => "agent_checkpoint",
+        }),
+        Query::Chunk { kind, digest, offset } => {
+            body["op"] = json!(match kind {
+                results::Kind::Completed => "agent_recv",
+                results::Kind::Checkpoint => "agent_checkpoint_recv",
+            });
             body["sha256"] = json!(digest);
             body["offset"] = json!(offset);
         }

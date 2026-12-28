@@ -126,6 +126,8 @@ fn completed(repo: &Checkout<'_>, base: &str) -> (Temp, Store, String, Record) {
         }}))
     }, ||Ok(())).unwrap();
     assert!(view.contains(&format!("/llevar {preview}")));
+    let partial = format!("parcial {}", r.id());
+    assert!(continuity::command(&mut db,repo,&p,&partial,||13,&never,||Ok(())).is_err());
     let ended = db.lookup(&p,r.id()).unwrap();
     (state, db, p, ended)
 }
@@ -357,4 +359,77 @@ fn inventory_rejects_wrong_identity_and_reports_corrupt_local_bytes_without_expo
     assert!(text.contains("hay un paquete local"));
     assert!(!text.contains("SHA-256 verificado"));
     assert!(!text.contains("local: /llevar parche"));
+}
+
+#[test]
+fn suspended_work_has_a_distinct_offer_key_and_quarantine_path_and_never_passes() {
+    use super::super::store::Outcome;
+    let pc = temp();
+    let worker = temp();
+    let base = base_repo(&pc.0);
+    assert_eq!(base_repo(&worker.0),base);
+    let repo = Checkout::new(&SystemRunner,&pc.0);
+    let (_state,mut db,p) = fixture_for(Role::Agent, &repo.project_key().unwrap());
+    let proposal = format!("lab codex {base} -- Document this change");
+    continuity::command(&mut db,&repo,&p,&proposal,||1,&never,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let id = draft.id();
+    let start = format!("confirmar {id} {} builder work sin-pago",draft.challenge());
+    let reply = |q:&Value,state:&str,reason:&str| Ok(json!({"rid":q["rid"],"ok":true,"result":{
+        "run":q["run"],"attempt":1,"epoch":1,"spec_sha":q["spec_sha"],
+        "state":state,"reason":reason,"exit_code":2,"quota_until_ms":null
+    }}));
+    let wait = continuity::command(&mut db,&repo,&p,&start,||2,&|_,_,q|
+        reply(q,"waiting","quota"),||Ok(())).unwrap();
+    let invoke = |db:&mut Store,args:&str,request:&Transport<'_>| {
+        continuity::command(db,&repo,&p,args,||3,request,||panic!("no agent is launched"))
+    };
+    let partial = format!("parcial {id}");
+    assert!(invoke(&mut db,&partial,&never).is_err());
+    let suspend = wait.lines().find(|line| line.starts_with("/llevar suspender ")).unwrap();
+    let saved = invoke(&mut db,suspend.strip_prefix("/llevar ").unwrap(),&|_,_,q| {
+        assert_eq!(q["op"],"agent_suspend");
+        reply(q,"suspended","quota_checkpoint")
+    }).unwrap();
+    assert!(saved.contains(&partial));
+    assert!(invoke(&mut db,&format!("resultado {id}"),&never).is_err());
+    let local = format!("archivos {id}");
+    assert!(invoke(&mut db,&local,&never).unwrap().contains(&partial));
+    let r = db.lookup(&p,id).unwrap();
+    let target = continuity::suspension::target(&db,&r).unwrap();
+    fs::write(worker.0.join("README.md"),"unfinished").unwrap();
+    git(&worker.0,&["commit","-qam","checkpoint"]);
+    let commit = git(&worker.0,&["rev-parse","HEAD"]);
+    let pack = SystemRunner.local_compute_pack(&worker.0,&commit,Some(&base)).unwrap();
+    let b = Bundle {
+        run:id.into(), project:p.clone(), base:base.clone(), spec_sha:target.wire_sha, commit, files:1,
+        ..offer(&pack)
+    };
+    let preview = invoke(&mut db,&partial,&|_,_,q| {
+        assert_eq!(q["op"],"agent_checkpoint");
+        Ok(json!({"rid":q["rid"],"ok":true,"result":b}))
+    }).unwrap();
+    let collect = preview.lines().find_map(|line| line.strip_prefix("/llevar ").filter(|line|
+        line.starts_with("recoger "))).unwrap();
+    assert!(collect.contains("parcial-") && preview.contains("trabajo parcial"));
+    let wrong = format!("recoger {id} {}",challenge(&b).unwrap());
+    assert!(invoke(&mut db,&wrong,&never).is_err());
+    let report = invoke(&mut db,collect,&|_,_,q| {
+        assert_eq!(q["op"],"agent_checkpoint_recv");
+        assert_eq!(q["sha256"],b.sha256);
+        Ok(json!({"rid":q["rid"],"ok":true,"result":block(&b,&pack,0)}))
+    }).unwrap();
+    assert!(report.contains("trabajo parcial") && report.contains("cuarentena"));
+    assert!(db.dir.join("checkpoints").join(id).join("result.pack").is_file());
+    assert!(!db.dir.join("results").join(id).exists());
+    let patch = collect.replacen("recoger ","parche ",1);
+    let inventory = invoke(&mut db,&local,&never).unwrap();
+    assert!(inventory.contains(&patch) && inventory.contains("trabajo parcial"));
+    assert!(invoke(&mut db,&patch,&never).unwrap().contains("trabajo parcial"));
+    assert_eq!(git(&pc.0,&["rev-parse","HEAD"]),base);
+    assert_eq!(fs::read_to_string(pc.0.join("README.md")).unwrap(),"base\n");
+    let closed = db.lookup(&p,id).unwrap();
+    assert_eq!(closed.outcome,Some(Outcome::Incomplete));
+    assert_eq!(closed.revision,r.revision);
+    assert!(super::super::briefing::overview(&db,Some(&p),4,true,"").contains("trabajo parcial"));
 }

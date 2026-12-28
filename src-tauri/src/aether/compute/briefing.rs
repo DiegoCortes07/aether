@@ -48,7 +48,7 @@ fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<
     let records = db.history(project, History::Agent).map_err(|_| "no se pudo leer el historial local de Compute".to_owned())?;
     let items: Vec<_> = records.iter()
         .filter(|r| report || (r.phase != Phase::Ended && !(r.phase == Phase::Proposed && r.plan.expires_ms <= now)))
-        .map(|record| classify(record, now))
+        .map(|record| classify(db, record, now))
         .collect();
     let scope = if project.is_some() { "proyecto seleccionado" } else { "todos los proyectos locales" };
     let mut out = format!("Codex · {scope} · no se consultó ningún equipo ni se reintentó ningún encargo.\n");
@@ -96,7 +96,7 @@ fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<
     Ok(out)
 }
 
-fn classify(record: &Record, now: u64) -> Item<'_> {
+fn classify<'a>(db: &Store, record: &'a Record, now: u64) -> Item<'a> {
     match record.phase {
         Phase::Proposed if record.plan.expires_ms <= now => Item {
             record, group: Group::Proposal, status: "propuesta vencida · no se envió", action: None,
@@ -121,6 +121,9 @@ fn classify(record: &Record, now: u64) -> Item<'_> {
         },
         Phase::Active => Item {
             record, group: Group::Active, status: "aceptado por el equipo · sin resultado final", action: Some("/llevar actualizar"),
+        },
+        Phase::Ended if continuity::suspension::target(db,record).is_ok() => Item {
+            record, group: Group::Review, status: "suspendido por cuota · trabajo parcial sin validar", action: Some("/llevar parcial"),
         },
         Phase::Ended if record.outcome == Some(Outcome::Passed) && continuity::result_target(record).is_ok() => Item {
             record, group: Group::Review, status: "proceso finalizado · comprueba los cambios", action: Some("/llevar resultado"),

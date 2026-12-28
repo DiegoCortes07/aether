@@ -5,7 +5,7 @@
 - [Actividad local](ownership.md): misiones de esta ventana y muestra parcial de terminales. Los procesos locales y las descargas en curso necesitan que este PC siga encendido.
 - [Compilaciones](build-absence.md): propuestas, envíos sin respuesta, trabajos aceptados y recibos por recuperar. `/compilar ver <id>` es local; `/compilar actualizar <id>` sí consulta el destino autorizado.
 - [Transferencias de código](transfer-absence.md): distingue propuestas de paquetes a medio enviar y de cargas aceptadas. No reanuda nada.
-- Codex: respuestas inciertas, pausas por cuota y encargos abiertos. Para ver resultados cerrados, usa `/ausencia informe`. Para revisar las notificaciones locales, `/ausencia avisos`.
+- Codex: respuestas inciertas, pausas por cuota y encargos abiertos. Para ver resultados cerrados, usa `/ausencia informe`. Si confirmaste una suspensión por cuota y el nodo la guardó, verás el trabajo parcial con la orden `/llevar parcial <id>`; no es una ejecución aprobada. Para revisar las notificaciones locales, `/ausencia avisos`.
 - Sin proyecto seleccionado se suman todos los proyectos y se muestran totales de las obligaciones manuales de Google que siguen abiertas, sin alias ni consultas de facturación. En un proyecto solo aparece un recordatorio de `/gasto manual lista`, pues el registro de máquinas es global.
 
 Puedes delimitar el historial a un proyecto con `/ausencia @"ruta absoluta del proyecto" informe`. Un proyecto todavía sin historial nunca se sustituye por la vista global. El informe añade los cierres recientes de compilaciones y de Codex.

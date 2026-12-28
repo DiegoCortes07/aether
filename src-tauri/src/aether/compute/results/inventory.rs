@@ -6,19 +6,18 @@ const INVENTORY_UNKNOWN: &str = "el resultado retenido no pudo validarse; no se 
 
 /// Summarize only already-retained local result bytes. This never contacts the
 /// node, creates a directory, examines a checkout, or invokes Git.
-pub(super) fn inspect(db: &Store, r: &Record) -> Result<String, String> {
-    // Reuse the same completed-result identity fence as collection and patch export.
-    let target = continuity::result_target(r)?;
-    let Some(dir) = result_dir(db, r.id())? else {
-        return Ok(no_offer(r.id()));
+pub(super) fn inspect(db: &Store, r: &Record, kind: Kind) -> Result<String, String> {
+    let target = kind.target(db, r)?;
+    let Some(dir) = result_dir(db, r.id(), kind)? else {
+        return Ok(no_offer(r.id(), kind));
     };
     let offer_path = dir.join("offer.json");
-    if private::length(&offer_path)?.is_none() { return Ok(no_offer(r.id())); }
+    if private::length(&offer_path)?.is_none() { return Ok(no_offer(r.id(), kind)); }
     let b = offer(&offer_path, r, &target.wire_sha, false, || unreachable!())?;
     if b.files == 0 {
         return Ok(format!("Resultado {}: la oferta sellada indica sin cambios; no hay paquete que recoger ni se contactó al equipo.", r.id()));
     }
-    let key = challenge(&b)?;
+    let key = kind.key(&b)?;
     let pack = dir.join("result.pack");
     if let Some(size) = private::length(&pack)? {
         if size != b.bytes || sha256(&private::read(&pack, b.bytes).map_err(|_| INVENTORY_UNKNOWN)?) != b.sha256 {
@@ -44,18 +43,19 @@ pub(super) fn inspect(db: &Store, r: &Record) -> Result<String, String> {
         format!(" Siguiente paso remoto: /llevar recoger {} {key}", r.id())
     };
     Ok(format!(
-        "Resultado {}: oferta sellada y ligada al encargo completado. {status}{next} La huella de fragmentos parciales no certifica el paquete final; no se contactó al equipo.",
+        "Resultado {}: oferta sellada y ligada al intento confirmado. {status}{next} La huella de fragmentos parciales no certifica el paquete final; no se contactó al equipo.",
         r.id()
     ))
 }
 
-fn no_offer(id: &str) -> String {
-    format!("Resultado {id}: no hay una oferta local retenida. No se contactó al equipo. Siguiente paso remoto: /llevar resultado {id}")
+fn no_offer(id: &str, kind: Kind) -> String {
+    let verb = match kind { Kind::Completed => "resultado", Kind::Checkpoint => "parcial" };
+    format!("Resultado {id}: no hay una oferta local retenida. No se contactó al equipo. Siguiente paso remoto: /llevar {verb} {id}")
 }
 
-fn result_dir(db: &Store, id: &str) -> Result<Option<std::path::PathBuf>, String> {
+fn result_dir(db: &Store, id: &str, kind: Kind) -> Result<Option<std::path::PathBuf>, String> {
     if !private::safe_dir(&db.dir) { return Err(private::UNSAFE.into()); }
-    let results = db.dir.join("results");
+    let results = db.dir.join(kind.folder());
     if !directory_exists_or_absent(&results)? { return Ok(None); }
     let dir = results.join(id);
     if !directory_exists_or_absent(&dir)? { return Ok(None); }
