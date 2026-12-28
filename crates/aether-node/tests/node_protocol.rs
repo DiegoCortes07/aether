@@ -5,9 +5,9 @@ use std::{cell::Cell, fs::{self, OpenOptions, Permissions}, io::Cursor, os::unix
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, capacity_ready: Cell<bool>, idle_timeout: Cell<bool>, state_dir: PathBuf }
+struct FakeBackend { starts: Cell<u32>, cancels: Cell<u32>, active: Cell<bool>, viable: Cell<bool>, environment_ready: Cell<bool>, capacity_ready: Cell<bool>, idle_timeout: Cell<bool>, deadline_timeout: Cell<bool>, boot: Cell<u8>, state_dir: PathBuf }
 impl Backend for FakeBackend {
-    fn boot_identity(&self) -> Result<String, String> { Ok("b".repeat(32)) }
+    fn boot_identity(&self) -> Result<String, String> { Ok(((b'a' + self.boot.get()) as char).to_string().repeat(32)) }
     fn systemd_persistent(&self) -> bool { self.viable.get() }
     fn validate_environment(&self, _project: &str) -> Result<(), String> { if self.environment_ready.get() { Ok(()) } else { Err("toolchain fingerprint is missing".into()) } }
     fn validate_target_space(&self, _path: &Path) -> Result<(), String> { if self.capacity_ready.get() { Ok(()) } else { Err("target volume has less than 40 GiB free".into()) } }
@@ -24,12 +24,13 @@ impl Backend for FakeBackend {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(run.recipe.name, "full");
         assert_eq!(attempt, 1);
-        assert_eq!(seconds, run.permit.limits.time_secs.min(run.recipe.limits.time_secs));
+        assert!(seconds > 0 && seconds <= run.permit.limits.time_secs.min(run.recipe.limits.time_secs));
         assert!(lock_is_available(&self.state_dir));
         let state: serde_json::Value = serde_json::from_slice(
             &fs::read(checkout.parent().unwrap().join("state.json")).unwrap()).unwrap();
         assert_eq!(state["state"], "running");
         if self.idle_timeout.get() { return Ok(aether_node::RecipeOutcome::IdleTimedOut); }
+        if self.deadline_timeout.get() { return Ok(aether_node::RecipeOutcome::PermitTimedOut); }
         Ok(aether_node::RecipeOutcome::Exited(std::process::ExitStatus::from_raw(0)))
     }
     fn cancel(&self, _unit: &str, _grace_s: u32) -> Result<(), String> {
@@ -71,7 +72,7 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (project, policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let state_dir = root.join("state");
-    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), state_dir }).unwrap();
+    let node = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();
     (node, root, run)
 }
 
@@ -192,6 +193,24 @@ fn confirmed_idle_timeout_is_a_terminal_non_test_receipt_and_replays_exactly() {
     fs::write(root.join("state/runs").join(&run.id).join("1/receipt.json"), forged.to_string()).unwrap();
     assert!(matches!(node.handle(Request::Status { v: 1, rid: 4, run: run.id.clone(), attempt: 1, epoch: 1 }), Response::Conflict { .. }));
     drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn confirmed_permit_timeout_is_terminal_without_a_success_exit_code() {
+    let (node, root, run) = setup();
+    node.backend().deadline_timeout.set(true);
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    assert_eq!(node.exec_attempt(&run.id, 1).unwrap(), 1);
+    let reply = node.handle(Request::Status { v: 1, rid: 2, run: run.id.clone(), attempt: 1, epoch: 1 }).to_value();
+    assert_eq!(reply["result"]["outcome"], "timed_out");
+    assert!(reply["result"]["exit_code"].is_null());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -341,7 +360,10 @@ fn start_is_idempotent_and_mismatched_digest_conflicts() {
         source_sha: run.source_sha.clone(), destination: run.destination.clone(), recipe_sha, limits: run.permit.limits.clone() }, u64::MAX).unwrap();
     let request = start(&run, approval);
     assert!(matches!(node.handle(request.clone()), Response::Accepted { .. }));
+    let budget_path = root.join("state/runs").join(&run.id).join("1/budget.json");
+    let original_budget = fs::read(&budget_path).expect("the accepted attempt seals its clock budget");
     assert!(matches!(node.handle(request), Response::Accepted { .. }));
+    assert_eq!(fs::read(&budget_path).unwrap(), original_budget, "duplicate start never refreshes the deadline origin");
     let mut changed = run.clone(); changed.recipe.title = "different frozen recipe".into();
     let changed_spec = serde_json::to_string(&changed).unwrap();
     let changed_approval = Approval::bind(changed_spec.as_bytes(), ApprovalBinding { project: changed.project.clone(), source_sha: changed.source_sha.clone(),
@@ -352,6 +374,44 @@ fn start_is_idempotent_and_mismatched_digest_conflicts() {
     assert!(matches!(node.handle(changed_request), Response::Conflict { .. }));
     assert_eq!(node.backend().starts.get(), 1);
     drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn build_attempt_with_missing_or_corrupt_budget_never_enters_running_state() {
+    for corrupt in [false, true] {
+        let (node, root, run) = setup();
+        let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+        let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+            project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+            recipe_sha, limits: run.permit.limits.clone(),
+        }, u64::MAX).unwrap();
+        assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+        let attempt = root.join("state/runs").join(&run.id).join("1");
+        let budget = attempt.join("budget.json");
+        if corrupt { fs::write(&budget, b"not-json").unwrap(); } else { fs::remove_file(&budget).unwrap(); }
+        assert!(node.exec_attempt(&run.id, 1).is_err());
+        assert!(!attempt.join("state.json").exists(), "invalid budget fails before worker execution state is published");
+        assert!(!attempt.join("receipt.json").exists(), "invalid budget cannot manufacture a completion receipt");
+        drop(node);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_build_budget_from_another_boot_is_refused_before_running_state() {
+    let (node, root, run) = setup();
+    let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
+    let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha, limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    node.backend().boot.set(2);
+    let attempt = root.join("state/runs").join(&run.id).join("1");
+    assert!(node.exec_attempt(&run.id, 1).is_err());
+    assert!(!attempt.join("state.json").exists());
+    drop(node);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -411,7 +471,7 @@ fn restart_with_unresolved_launch_marker_never_starts_the_attempt_twice() {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true })].into_iter().collect() };
     let state_dir = root.join("state");
-    let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), state_dir }).unwrap();
+    let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();
     assert!(matches!(restarted.handle(request), Response::Status { state, .. } if state == "uncertain"));
     assert_eq!(restarted.backend().starts.get(), 0);
     drop(restarted); let _ = fs::remove_dir_all(root);
@@ -507,7 +567,7 @@ fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
     let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         ("a".repeat(64), policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
-    let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), state_dir }).unwrap();
+    let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();
     assert!(matches!(other_process.handle(start(&second, approval)), Response::Refused { reason, .. } if reason == "worker_busy"));
     assert_eq!(node.backend().starts.get(), 1);
     assert_eq!(other_process.backend().starts.get(), 0);

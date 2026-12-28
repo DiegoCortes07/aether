@@ -1,5 +1,6 @@
 //! Controller-bound SSH envelope for the two account-scoped service roles.
 use super::{lower_hex, state_id};
+use super::budget::Origin;
 use serde::{Deserialize, Deserializer};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -90,6 +91,14 @@ fn new_work(op: &str) -> bool {
         "agent_checkpoint" | "agent_checkpoint_recv")
 }
 
+fn capture_build_origin(role: Role, op: &str, sent_ms: u64) -> Result<Option<Origin>, String> {
+    if role == Role::Build && op == "start" {
+        Origin::capture(Some(sent_ms)).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn clock_ok(op: &str, sent_ms: u64, now_ms: Option<u64>) -> Result<(), &'static str> {
     if sent_ms == 0 { return Err("clock_doubtful"); }
     if let Some(now) = now_ms {
@@ -152,14 +161,20 @@ pub(super) fn cli(args: &[String], original_command: Option<&str>, input: impl R
     cli_with(args, original_command, input, output, |role, envelope, op, body, output| match role {
         Role::Build => {
             if serde_json::from_slice::<super::Request>(body).is_err() { return 2; }
+            let origin = match capture_build_origin(role, op, envelope.sent_ms) {
+                Ok(origin) => origin,
+                Err(reason) => return write_failure(output, envelope.rid, "denied", &reason),
+            };
             let node = super::load_config().and_then(|config| super::state_dir()
                 .and_then(|state| super::Node::new(config, state, super::SystemdBackend).map_err(|_| String::from("state unavailable"))));
             match node {
-                Ok(node) => {
+                Ok(mut node) => {
                     let now = super::clock_ms();
                     if let Err(reason) = authorize_state(&node.state_dir, op, envelope.sent_ms, envelope.state_id.as_deref(), now) {
                         return write_failure(output, envelope.rid, "denied", reason);
                     }
+                    // Exactly one request is served by this private node instance.
+                    node.gated_start_origin = origin;
                     if super::serve_stdio(&node, io::Cursor::new(body), output).is_ok() { 0 } else { 2 }
                 }
                 Err(_) => 2,

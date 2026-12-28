@@ -28,6 +28,9 @@ fn both_absolute_expiry_and_active_ceiling_count_time_asleep() {
         assert_eq!(window.at(8_000, 100_000).unwrap(), 100_000);
         assert_eq!(window.at(67_999, 100_000).unwrap(), 159_999);
         assert!(window.at(68_000, 100_000).is_err());
+        assert_eq!(window.live(68_000, 100_000), Ok(false));
+        assert!(window.live(1, 100_000).is_err());
+        assert_eq!(window.live(9_000, 100_000), Ok(true));
         assert!(window.at(9_000, 160_000).is_err());
     }
     assert!(Window::new(origin(), 100_000, 300).is_err());

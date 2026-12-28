@@ -192,9 +192,14 @@ pub trait Backend {
 pub enum RecipeOutcome {
     Exited(std::process::ExitStatus),
     IdleTimedOut,
+    PermitTimedOut,
 }
 
 impl RecipeOutcome {
+    fn at_finish(self, live: Result<bool, String>) -> Result<Self, String> {
+        if live? { Ok(self) } else { Ok(Self::PermitTimedOut) }
+    }
+
     fn invalid_evidence() -> Self {
         use std::os::unix::process::ExitStatusExt;
         // A clean exit is insufficient if the locks or release outputs changed.
@@ -223,13 +228,13 @@ struct Receipt { version: u8, run: String, attempt: u32, epoch: u64, outcome: St
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Tombstone { version: u8, run: String, attempt: u32, epoch: u64, desired: String, at_ms: u64 }
 
-pub struct Node<B: Backend> { config: Config, state_dir: PathBuf, backend: B }
+pub struct Node<B: Backend> { config: Config, state_dir: PathBuf, backend: B, gated_start_origin: Option<budget::Origin> }
 
 impl<B: Backend> Node<B> {
     pub fn new(config: Config, state_dir: PathBuf, backend: B) -> Result<Self, String> {
         config.validate()?;
         ensure_private_dir(&state_dir).map_err(|_| "state directory unavailable".to_owned())?;
-        let node = Self { config, state_dir, backend };
+        let node = Self { config, state_dir, backend, gated_start_origin: None };
         ensure_private_dir(&node.state_dir.join("runs")).map_err(|_| "state directory unavailable".to_owned())?;
         Ok(node)
     }
@@ -295,14 +300,26 @@ impl<B: Backend> Node<B> {
             Ok(checked) => checked,
             Err(reason) => return Response::Denied { rid, reason },
         };
+        let origin = self.gated_start_origin;
+        let boot = match self.backend.boot_identity() {
+            Ok(value) if lower_hex(&value, 32) => value,
+            _ => return Response::Denied { rid, reason: "permit_clock_unavailable".into() },
+        };
+        let permit = match budget::Budget::issue(origin, &run, attempt, &spec_sha, &boot) {
+            Ok(value) => value,
+            Err(reason) => return Response::Denied { rid, reason },
+        };
         if let Err(reason) = self.backend.validate_recipe_environment(&run) { return Response::Denied { rid, reason: format!("build_environment_unavailable: {reason}") }; }
         if !self.backend.systemd_persistent() { return Response::Denied { rid, reason: "worker_not_viable".into() }; }
         let recipe_sha = sha256(&serde_json::to_vec(&run.recipe).unwrap_or_default());
         let binding = ApprovalBinding { project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
             recipe_sha, limits: run.permit.limits.clone() };
-        if !approval.matches(spec.as_bytes(), &binding, now_ms()) { return Response::Denied { rid, reason: "approval_missing_mismatched_or_expired".into() }; }
-        let remaining = run.permit.deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(run.permit.limits.time_secs).min(run.recipe.limits.time_secs);
-        if remaining == 0 { return Response::Denied { rid, reason: "permit_expired".into() }; }
+        let effective_ms = match permit.effective_ms() {
+            Ok(value) => value,
+            Err(reason) => return Response::Denied { rid, reason },
+        };
+        if !approval.matches(spec.as_bytes(), &binding, effective_ms) { return Response::Denied { rid, reason: "approval_missing_mismatched_or_expired".into() }; }
+        let remaining = match permit.remaining_secs() { Ok(value) => value, Err(reason) => return Response::Denied { rid, reason } };
         let Ok(source) = incoming::source_for(&self.state_dir, &project.source_bare, &run.project,
             &run.source_sha, &self.config.machine, "build", project.allow_import) else {
             return Response::Denied { rid, reason: "commit_not_available_locally".into() };
@@ -343,6 +360,8 @@ impl<B: Backend> Node<B> {
             || write_json_atomic(&staging, "owner.json", &identity).is_err()
             || write_json_atomic(&staging, "approval.json", &approval).is_err()
             || write_bytes_atomic(&staging, "spec.json", spec.as_bytes()).is_err()
+            || staging.join("budget.json").exists()
+            || permit.publish(&staging).is_err()
         { return Response::Error { rid, reason: "attempt_preparation_failed".into() }; }
         if sync_dir(&staging).is_err() || fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
             return Response::Conflict { rid, reason: "attempt_publish_uncertain".into() };
@@ -351,6 +370,17 @@ impl<B: Backend> Node<B> {
             return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
         }
         let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return Response::Error { rid, reason: "node_executable_unavailable".into() } };
+        let remaining = match permit.remaining_secs() {
+            Ok(value) if permit.effective_ms().is_ok_and(|now| approval.matches(spec.as_bytes(), &binding, now)) =>
+                value.min(remaining),
+            _ => {
+                // The reservation is durable but we have not contacted the manager.
+                if self.mark_outcome(&attempt_dir, &identity, "refused").is_err() {
+                    return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+                }
+                return Response::Refused { rid, reason: "permit_expired".into() };
+            }
+        };
         drop(lock_guard);
         match self.backend.start(&unit, remaining, &exe, &run_id, attempt, &attempt_dir.join("checkout")) {
             Ok(()) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: false },
@@ -569,9 +599,13 @@ impl<B: Backend> Node<B> {
             &identity.commit, &self.config.machine, "build", project.allow_import)?;
         if self.backend.validate_source(&source, &identity.commit).is_err() { return Err("approved commit no longer available".into()); }
         let approval: Approval = read_json(&dir.join("approval.json"))?;
+        let boot = self.backend.boot_identity()?;
+        if !lower_hex(&boot, 32) { return Err("permit clock unavailable or inconsistent".into()); }
+        let permit = budget::Budget::load(&dir, &run_spec, attempt, &identity.spec_sha, &boot)?;
+        let effective_ms = permit.effective_ms()?;
         let binding = ApprovalBinding { project: run_spec.project.clone(), source_sha: run_spec.source_sha.clone(), destination: run_spec.destination.clone(),
             recipe_sha: sha256(&serde_json::to_vec(&run_spec.recipe).map_err(|_| "saved recipe invalid")?), limits: run_spec.permit.limits.clone() };
-        if !approval.matches(&spec_bytes, &binding, now_ms()) {
+        if !approval.matches(&spec_bytes, &binding, effective_ms) {
             self.mark_outcome(&dir, &identity, "refused")?;
             return Err("approved request expired or changed before execution".into());
         }
@@ -581,15 +615,23 @@ impl<B: Backend> Node<B> {
         let output = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join("output.log"))
             .map_err(|_| "attempt log unavailable".to_owned())?;
         self.backend.validate_recipe_environment(&run_spec)?;
-        let remaining = identity.permit_deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(identity.max_active_secs);
-        if remaining == 0 { return Err("attempt permit expired before execution".into()); }
+        let remaining = permit.remaining_secs()?;
         // Measure only the worker's recipe. Offer, queue and later polling
         // latency are not evidence of time spent compiling.
+        let started_ms = budget::boot_ms()?;
         let started = std::time::Instant::now();
         let result = self.backend.run_recipe(&run_spec, attempt, &dir.join("checkout"), remaining, output)?;
-        let elapsed = started.elapsed().as_nanos().div_ceil(1_000_000_000);
-        let active_secs = u64::try_from(elapsed).ok().filter(|s| *s > 0 && *s <= remaining);
-        let code = match result { RecipeOutcome::Exited(status) => status.code(), RecipeOutcome::IdleTimedOut => None };
+        let result = result.at_finish(permit.live())?;
+        // Instant has sub-millisecond precision; the boot clock also charges
+        // suspension. A wall-clock change is never evidence of CPU time.
+        let elapsed_ms = budget::boot_ms()?.checked_sub(started_ms).ok_or("boot clock regressed")?;
+        let elapsed = started.elapsed().max(Duration::from_millis(elapsed_ms));
+        let active_secs = u64::try_from(elapsed.as_nanos().div_ceil(1_000_000_000)).ok()
+            .filter(|s| *s > 0 && *s <= remaining);
+        let code = match result {
+            RecipeOutcome::Exited(status) => status.code(),
+            RecipeOutcome::IdleTimedOut | RecipeOutcome::PermitTimedOut => None,
+        };
         let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let desired_stop = match read_json::<State>(&dir.join("state.json")) {
             Ok(state) if state.version == 1 && state.desired == "stop" => true,
@@ -598,7 +640,7 @@ impl<B: Backend> Node<B> {
         };
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
             outcome: (if desired_stop { "refused" } else { match result {
-                RecipeOutcome::IdleTimedOut => "timed_out",
+                RecipeOutcome::IdleTimedOut | RecipeOutcome::PermitTimedOut => "timed_out",
                 RecipeOutcome::Exited(status) if status.success() => "ok",
                 RecipeOutcome::Exited(_) => "failed",
             }}).into(), exit_code: code, active_secs,
@@ -744,6 +786,11 @@ impl Backend for SystemdBackend {
             return Err("unsupported fixed recipe or idle limit".into());
         }
         let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
+        let saved_spec = fs::read(attempt_dir.join("spec.json")).map_err(|_| "saved spec unavailable")?;
+        let digest = sha256(&saved_spec);
+        let boot = kernel_boot_identity()?;
+        let permit = budget::Budget::load(attempt_dir, run, attempt, &digest, &boot)?;
+        let seconds = seconds.min(permit.remaining_secs()?);
         let home = attempt_dir.join("home");
         fs::create_dir(&home).map_err(|_| "attempt home must be fresh")?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).map_err(|_| "attempt home unavailable")?;
@@ -766,12 +813,12 @@ impl Backend for SystemdBackend {
         let wrapper = unit_name(&run.id, attempt);
         let budget = Arc::new(Mutex::new(BoundedLog { file: output, remaining: run.permit.limits.log_mb.min(run.recipe.limits.log_mb) as u64 * 1024 * 1024, total: 0 }));
         let idle_enabled = run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900);
-        let spec_sha = sha256(&serde_json::to_vec(run).map_err(|_| "run serialization failed")?);
+        let spec_sha = digest.clone();
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let full_verify = run.recipe.name == "full";
         let supervisor_netns = if full_verify { Some(isolation::namespace_id()?) } else { None };
         let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<RecipeOutcome, String> {
-            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+            let left = permit.remaining_secs()?.min(deadline.saturating_duration_since(Instant::now()).as_secs());
             if left == 0 { return Err("build permit expired during offline preparation".into()); }
             let _ = progress::begin(attempt_dir, &run.id, attempt, run.epoch, &spec_sha, &run.recipe.name, step);
             let inaccessible = format!("/run/user/{} /run/dbus/system_bus_socket /run/systemd/private /etc/ssh", unsafe { libc::geteuid() });
@@ -824,6 +871,20 @@ impl Backend for SystemdBackend {
             let mut sampled_at = Instant::now();
             let step_started = Instant::now();
             let status = loop {
+                let live = permit.live();
+                if live != Ok(true) {
+                    let stopped = stop_and_confirm_child(child_unit);
+                    if stopped != idle::Stop::Confirmed {
+                        // Never block behind a live --wait client or its pipes.
+                        // Returning ends the wrapper to which the service is bound.
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        return Err("permit check failed and exact child stop was not confirmed".into());
+                    }
+                    let _ = child.wait();
+                    let _ = out_reader.join(); let _ = err_reader.join();
+                    return RecipeOutcome::PermitTimedOut.at_finish(live);
+                }
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
                     Ok(None) => {}
@@ -856,7 +917,7 @@ impl Backend for SystemdBackend {
                 std::thread::sleep(Duration::from_millis(250));
             };
             let _ = out_reader.join(); let _ = err_reader.join();
-            stop.conclude(status)
+            stop.conclude(status)?.at_finish(permit.live())
         };
         if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
@@ -895,7 +956,7 @@ impl Backend for SystemdBackend {
             }
         }
         if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
-        Ok(RecipeOutcome::Exited(status))
+        RecipeOutcome::Exited(status).at_finish(permit.live())
     }
 }
 
@@ -1268,6 +1329,16 @@ fn serve_unavailable(mut input: impl Read, mut output: impl Write) -> i32 {
 #[cfg(test)]
 mod build_unit_tests {
     use super::*;
+
+    #[test]
+    fn confirmed_expiry_is_not_lost_to_the_final_clock_check() {
+        use std::os::unix::process::ExitStatusExt;
+        let success = RecipeOutcome::Exited(std::process::ExitStatus::from_raw(0));
+        assert_eq!(success.at_finish(Ok(true)), Ok(success));
+        assert_eq!(success.at_finish(Ok(false)), Ok(RecipeOutcome::PermitTimedOut));
+        assert_eq!(RecipeOutcome::PermitTimedOut.at_finish(Ok(false)), Ok(RecipeOutcome::PermitTimedOut));
+        assert!(success.at_finish(Err("clock".into())).is_err());
+    }
 
     #[test]
     fn invalid_evidence_is_a_failed_recipe_not_a_timeout() {

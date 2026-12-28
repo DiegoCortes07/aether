@@ -73,6 +73,10 @@ impl Window {
         Ok(Self { origin, end_ms })
     }
 
+    fn live(&self, boot_ms: u64, wall_ms: u64) -> Result<bool, String> {
+        Ok(self.origin.current(boot_ms, wall_ms)? < self.end_ms)
+    }
+
     fn at(&self, boot_ms: u64, wall_ms: u64) -> Result<u64, String> {
         let now = self.origin.current(boot_ms, wall_ms)?;
         if now >= self.end_ms { return Err(EXPIRED.into()); }
@@ -142,6 +146,12 @@ impl Budget {
     /// Use for admission, approval rechecks and supervision even when silent.
     pub(crate) fn effective_ms(&self) -> Result<u64, String> {
         self.window.at(boot_ms()?, clock_ms().ok_or(CLOCK)?)
+    }
+
+    /// Distinguish a known cutoff from missing clock evidence. A stopped
+    /// worker can still attest to expiry without obtaining a new permit.
+    pub(crate) fn live(&self) -> Result<bool, String> {
+        self.window.live(boot_ms()?, clock_ms().ok_or(CLOCK)?)
     }
 
     /// Never round up a systemd grant, even by a fraction of a second.

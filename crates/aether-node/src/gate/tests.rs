@@ -49,6 +49,14 @@ fn valid_build_gate_routes_the_original_inner_bytes_once() {
 }
 
 #[test]
+fn only_a_gated_build_start_captures_a_permit_clock_origin() {
+    assert!(capture_build_origin(Role::Build, "start", 1).unwrap().is_some());
+    assert!(capture_build_origin(Role::Build, "status", 1).unwrap().is_none());
+    assert!(capture_build_origin(Role::Agent, "start", 1).unwrap().is_none());
+    assert!(capture_build_origin(Role::Build, "start", 0).is_err());
+}
+
+#[test]
 fn valid_agent_gate_routes_only_after_registry_match() {
     let bytes = envelope(FULL, &inner(7, 1));
     let called = Cell::new(false);
