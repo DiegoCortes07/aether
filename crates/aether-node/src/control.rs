@@ -26,6 +26,17 @@ pub(super) struct Output {
     pub stdout: Vec<u8>,
 }
 
+/// Only call for the owned end of a private pipe, never for inherited stdio.
+pub(super) fn nonblocking(pipe: &impl AsRawFd) -> Result<(), ()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: the pipe remains borrowed and open for both fcntl calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Runs one fixed program with a cleared environment and bounded stdout.
 /// The process group is killed on timeout or output overflow; no pipe-reader
 /// threads are joined, so an inherited pipe cannot hang a caller.
@@ -55,10 +66,8 @@ pub(super) fn run(
         terminate(&mut child);
         Failure::Io
     })?;
-    // This pipe is owned by us; no other reader shares its flags.
     let fd = stdout.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if nonblocking(&stdout).is_err() {
         terminate(&mut child);
         return Err(Failure::Io);
     }

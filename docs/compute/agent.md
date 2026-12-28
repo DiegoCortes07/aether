@@ -52,6 +52,15 @@ argv, fallback model, or automatic retry. The environment is cleared; only
 the trusted account's home, fixed system path, locale, and explicitly
 configured `CODEX_HOME` are passed.
 
+The authenticated `agent_start` envelope fixes the clock origin before policy,
+repository, or version checks. Raw local starts use a local origin instead. A
+private seal binds that origin to the exact run, attempt, spec digest, and
+kernel boot; it is published with the accepted status and is never renewed.
+The worker checks the sealed `CLOCK_BOOTTIME` budget before preparation, again
+after checkout immediately before spawning, before sending the summary, and
+while polling Codex. Missing, expired, inconsistent, or rebooted clocks fail
+closed; an old accepted record never receives a new budget.
+
 The model network is explicitly enabled because Codex needs its service; the
 policy requires `spending: false`, but this is an operator-owned policy claim,
 not a billing guarantee. The node never accepts an API key as an environment
@@ -71,12 +80,14 @@ provider diagnostics are included in responses.
 
 The worker compares the entire approved policy, including `codexPath` and
 `codexHome`, just before spawning. If checkout, log setup, version, policy or
-process creation fails **before** the task process exists, only a still-running
-attempt of the same identity may be marked `ended/agent_failed`. No exit code
+process creation fails **before** the task process exists, the same
+`accepted`/`running` attempt may be marked `ended/agent_failed`. No exit code
 is invented. A concurrent cancellation or stop takes precedence.
 
 Once the child may have received the task, a delivery or wait error does not
-prove termination. The worker cannot report success or trigger a replacement.
+prove termination. Input writes and child supervision are deadline-aware; a
+clock failure or expiry stops the child and exits the wrapper so systemd kills
+the remaining unit cgroup. The worker cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
 JSON log, at 64 MiB. It is not a total disk quota.
 

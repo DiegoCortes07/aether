@@ -11,6 +11,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 use state::{StatusRecord, valid_identity, write_status};
+use crate::budget::{Budget, Origin};
 use aether_run::{agent::AgentSpec, sha256, Approval};
 use super::{control, Backend, SystemdBackend};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -135,7 +137,12 @@ impl AgentNode {
         Self { policy, root, read_boot: || Ok("d".repeat(32)) }
     }
 
+    #[cfg(test)]
     fn handle(&self, request: Request) -> Value {
+        self.handle_with_origin(request, None)
+    }
+
+    fn handle_with_origin(&self, request: Request, origin: Option<Origin>) -> Value {
         let rid = request.rid();
         if request.version() != VERSION {
             return failure(rid, "denied", "unsupported_version");
@@ -203,7 +210,7 @@ impl AgentNode {
                 codex_version,
                 model,
                 ..
-            } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model),
+            } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model, origin),
             Request::Status { run, attempt, epoch, spec_sha, .. } => {
                 self.status(rid, &run, attempt, epoch, &spec_sha)
             }
@@ -266,7 +273,8 @@ impl AgentNode {
 
     #[allow(clippy::too_many_arguments)]
     fn start(&self, rid: u64, run: String, attempt: u32, epoch: u64, digest: String,
-        frozen: String, approval: Approval, session_alias: String, codex_version: String, model: String) -> Value
+        frozen: String, approval: Approval, session_alias: String, codex_version: String, model: String,
+        origin: Option<Origin>) -> Value
     {
         if !valid_identity(&run, attempt, epoch, &digest) || sha256(frozen.as_bytes()) != digest {
             return failure(rid, "denied", "invalid_identity_or_digest");
@@ -292,7 +300,19 @@ impl AgentNode {
         let Ok(binding) = spec.approval_binding() else {
             return failure(rid, "denied", "invalid_approval_binding");
         };
-        if !approval.matches(frozen.as_bytes(), &binding, now_ms()) {
+        let boot = match (self.read_boot)() {
+            Ok(boot) => boot,
+            Err(_) => return failure(rid, "denied", "permit_clock_unavailable"),
+        };
+        let budget = match Budget::issue(origin, &spec.run, attempt, &digest, &boot) {
+            Ok(budget) => budget,
+            Err(_) => return failure(rid, "denied", "permit_clock_unavailable"),
+        };
+        let approved_at = match budget.effective_ms() {
+            Ok(now) => now,
+            Err(_) => return failure(rid, "denied", "permit_expired"),
+        };
+        if !approval.matches(frozen.as_bytes(), &binding, approved_at) {
             return failure(rid, "denied", "approval_missing_mismatched_or_expired");
         }
         if !agent_systemd_persistent() || !codex_version_matches(&self.policy) {
@@ -311,20 +331,27 @@ impl AgentNode {
         let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
         if let Some(result) = self.existing(rid, &run, &digest) { return result; }
         if self.unresolved_exists() { return failure(rid, "refused", "agent_worker_busy"); }
-        let now = now_ms();
-        let seconds = (spec.run.permit.deadline_ms.saturating_sub(now) / 1000)
-            .min(spec.run.permit.limits.time_secs);
-        if now == 0 || seconds == 0 || !approval.matches(frozen.as_bytes(), &binding, now) {
+        let now = match budget.effective_ms() { Ok(now) => now, Err(_) => return failure(rid, "denied", "permit_expired") };
+        if !approval.matches(frozen.as_bytes(), &binding, now) {
             return failure(rid, "denied", "permit_expired");
         }
-        let Ok(mut status) = self.publish(&spec, &frozen, &approval) else {
+        let Ok(status) = self.publish_with_budget(&spec, attempt, &frozen, &approval, &budget) else {
             return failure(rid, "error", "attempt_publish_uncertain");
         };
         drop(guard);
+        let seconds = match budget.remaining_secs() {
+            Ok(seconds) => seconds,
+            Err(_) => {
+                let _ = launch::fail_before_spawn(self, &run, attempt, epoch, &digest);
+                return failure(rid, "denied", "permit_expired");
+            }
+        };
         if start_unit(&unit_name(&run, attempt), seconds, &exe, &run, attempt, epoch).is_err() {
             // A timeout can race a successful start. Do not overwrite newer durable state.
+            let mut status = status;
             status.state = "uncertain".into();
             status.reason = Some("launch_uncertain".into());
+            return status_response(rid, status);
         }
         status_response(rid, status)
     }
@@ -431,16 +458,30 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
 /// registry have been checked by the outer gate. SSH authenticates the user.
 pub(super) fn serve_gated<W: Write>(envelope: &super::gate::Envelope, op: &str, body: &[u8], output: &mut W) -> i32 {
     if serde_json::from_slice::<Request>(body).is_err() { return 2; }
+    let origin = if op == "agent_start" {
+        match Origin::capture(Some(envelope.sent_ms)) {
+            Ok(origin) => Some(origin),
+            Err(_) => {
+                let response = failure(envelope.rid, "denied", "permit_clock_unavailable");
+                return if serde_json::to_writer(&mut *output, &response).is_ok()
+                    && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 };
+            }
+        }
+    } else { None };
     let (policy, root) = match load() { Ok(values) => values, Err(_) => return 2 };
     let node = match AgentNode::new(policy, root) { Ok(node) => node, Err(_) => return 2 };
     if let Err(reason) = super::gate::authorize_state(&node.root, op, envelope.sent_ms, envelope.state_id.as_deref(), super::clock_ms()) {
         let response = failure(envelope.rid, "denied", reason);
         return if serde_json::to_writer(&mut *output, &response).is_ok() && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 };
     }
-    serve(&node, std::io::Cursor::new(body), output)
+    serve_with_origin(&node, std::io::Cursor::new(body), output, origin)
 }
 
 fn serve(node: &AgentNode, input: impl Read, mut output: impl Write) -> i32 {
+    serve_with_origin(node, input, &mut output, None)
+}
+
+fn serve_with_origin(node: &AgentNode, input: impl Read, mut output: impl Write, mut origin: Option<Origin>) -> i32 {
     // One object per forced-command SSH session; the client closes stdin.
     let mut bytes = Vec::new();
     if input.take(super::MAX_REQUEST_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() { return 2; }
@@ -448,7 +489,8 @@ fn serve(node: &AgentNode, input: impl Read, mut output: impl Write) -> i32 {
         failure(0, "error", "request_too_large")
     } else {
         match serde_json::from_slice::<Request>(&bytes) {
-            Ok(request) if bytes.len() <= MAX_AGENT_BYTES || matches!(&request, Request::Put { .. }) => node.handle(request),
+            Ok(request) if bytes.len() <= MAX_AGENT_BYTES || matches!(&request, Request::Put { .. }) =>
+                node.handle_with_origin(request, origin.take()),
             _ if bytes.len() > MAX_AGENT_BYTES => failure(0, "error", "request_too_large"),
             _ => failure(0, "error", "invalid_request"),
         }
@@ -518,10 +560,24 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     let dir = node.run_dir(run, attempt);
     let checkout = dir.join("checkout");
     let guard = node.guard()?;
-    let (mut status, spec) = node.checked(run, None, true)?;
+    let (mut status, spec) = node.checked(run, None, false)?;
     if status.state != "accepted" || checkout.try_exists().unwrap_or(true) {
         return Err("duplicate or stopped agent".into());
     }
+    if node.checked(run, Some(&status.spec_sha), true).is_err() {
+        drop(guard);
+        return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+    }
+    let budget = (node.read_boot)().and_then(|boot| {
+        Budget::load(&dir, &spec.run, attempt, &status.spec_sha, &boot)
+    });
+    let budget = match budget {
+        Ok(value) if value.effective_ms().is_ok() => value,
+        _ => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    };
     status.state = "running".into();
     write_status(&dir, &status)?;
     drop(guard);
@@ -583,7 +639,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
     }
     match current.checked(run, Some(&status.spec_sha), true) {
-        Ok((record, _)) if record.state == "running" => {}
+        Ok((record, _)) if record.state == "running" && budget.remaining_secs().is_ok() => {}
         _ => {
             drop(guard);
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
@@ -596,18 +652,28 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    let delivered = child.stdin.take().is_some_and(|mut stdin| {
-        stdin.write_all(spec.summary.as_bytes()).and_then(|_| stdin.flush()).is_ok()
+    // Keep the cancellation fence through the single nonblocking input write.
+    // The child receives EOF before we begin monitoring its exit.
+    let delivered = child.stdin.take().is_some_and(|stdin| {
+        budget.effective_ms().is_ok() && launch::deliver(stdin, spec.summary.as_bytes()).is_ok()
     });
     drop(guard);
-    if !delivered {
-        let _ = child.kill();
-        let _ = child.wait();
-        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
-    }
-    let exit = match child.wait() {
+    let outcome = if delivered {
+        launch::supervise(
+            || budget.effective_ms().is_ok(),
+            || child.try_wait().map_err(|_| ()),
+            || thread::sleep(Duration::from_millis(200)),
+        )
+    } else { Err(()) };
+    let exit = match outcome {
         Ok(exit) => exit,
-        Err(_) => return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha),
+        Err(()) => {
+            // Do not block waiting for the CLI. Exiting the wrapper lets
+            // KillMode=control-group cover descendants. No receipt is claimed.
+            let _ = child.kill();
+            let _ = child.try_wait();
+            return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+        }
     };
     let quota = exit.code().is_some_and(|code| code != 0) && has_explicit_quota_signal(&log_path);
     let _guard = node.guard()?;

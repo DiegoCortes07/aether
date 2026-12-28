@@ -101,10 +101,18 @@ impl AgentNode {
         self.root.join("runs").join(run).join(attempt.to_string())
     }
 
-    /// Caller holds guard. A partial publish is not grounds for relaunch.
+    // Legacy records may still be inspected and cancelled but cannot run.
+    #[cfg(test)]
     pub(super) fn publish(&self, spec: &AgentSpec, wire: &str, approval: &Approval)
         -> Result<StatusRecord, String>
     {
+        self.publish_inner(spec, wire, approval, None)
+    }
+
+    /// Caller holds guard. A partial publish is not grounds for relaunch.
+    fn publish_inner(
+        &self, spec: &AgentSpec, wire: &str, approval: &Approval, budget: Option<&Budget>,
+    ) -> Result<StatusRecord, String> {
         let run = &spec.run;
         let digest = sha256(wire.as_bytes());
         let parent = self.root.join("runs").join(&run.id);
@@ -123,11 +131,22 @@ impl AgentNode {
         write_json_atomic(&dir, "owner.json", &identity)?;
         write_bytes_atomic(&dir, "spec.json", wire.as_bytes())?;
         write_json_atomic(&dir, "approval.json", approval)?;
+        if let Some(budget) = budget { budget.publish(&dir)?; }
         write_json_atomic(&dir, "status.json", &status)?;
         let _ = super::events::record_initial(&dir, &status);
         sync_dir(&parent)?;
         sync_dir(&self.root.join("runs"))?;
         Ok(status)
+    }
+
+    /// The caller holds the agent guard while publishing both the attempt
+    /// status and its immutable permit clock seal.
+    pub(super) fn publish_with_budget(
+        &self, spec: &AgentSpec, attempt: u32, wire: &str, approval: &Approval,
+        budget: &crate::budget::Budget,
+    ) -> Result<StatusRecord, String> {
+        if attempt != 1 { return Err("invalid agent attempt".into()); }
+        self.publish_inner(spec, wire, approval, Some(budget))
     }
 
     /// Only the worker can omit the wire digest; its trusted unit contains the run ID.
@@ -155,9 +174,10 @@ impl AgentNode {
         }
         if launch {
             let approval: Approval = read_json(&dir.join("approval.json"))?;
-            let now = now_ms();
-            if now == 0 || now >= spec.run.permit.deadline_ms
-                || !approval.matches(&bytes, &spec.approval_binding()?, now)
+            let boot = (self.read_boot)()?;
+            let budget = Budget::load(&dir, &spec.run, owner.attempt, &digest, &boot)?;
+            budget.remaining_secs()?;
+            if !approval.matches(&bytes, &spec.approval_binding()?, budget.effective_ms()?)
             {
                 return Err("agent authorization expired or changed".into());
             }

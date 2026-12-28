@@ -28,6 +28,7 @@ fn follows(previous: &Event, current: &Event, complete: bool) -> bool {
     if previous.at_ms > current.at_ms { return false; }
     match (previous.state.as_str(), current.state.as_str(), current.reason.as_deref()) {
         ("accepted", "running", _) | ("accepted", "ended", Some("cancelled")) => true,
+        ("accepted", "ended", Some("agent_failed")) if current.exit_code.is_none() => true,
         ("running", "waiting" | "stopping", _) => true,
         ("running", "ended", Some("agent_failed" | "completed")) => true,
         ("waiting", "ended", Some("quota_stopped_by_user"))
@@ -78,6 +79,14 @@ mod tests {
         let skipped = [all[0].clone(), event(2, "waiting", Some("quota"), Some(1))];
         assert!(!valid_history(&skipped, true));
         assert!(valid_history(&skipped, false));
+    }
+
+    #[test]
+    fn failed_before_spawn_has_no_process_exit_or_running_event() {
+        let accepted = event(1, "accepted", None, None);
+        assert!(valid_history(&[accepted.clone(), event(2, "ended", Some("agent_failed"), None)], true));
+        assert!(!valid_history(&[accepted.clone(), event(2, "ended", Some("agent_failed"), Some(1))], true));
+        assert!(!valid_history(&[accepted, event(2, "ended", Some("completed"), Some(0))], true));
     }
 
     #[test]
