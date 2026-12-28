@@ -2,7 +2,7 @@
 //! bytes, always into a new private directory and never into the checkout.
 use super::*;
 use super::super::{
-    download::download, evidence::{CheckStatus, ExpectedIdentity, Platform, ValidatedEvidence},
+    download::{download, SPACE}, evidence::{CheckStatus, ExpectedIdentity, Platform, ValidatedEvidence, MAX_ARCHIVE_BYTES},
     store::Outcome,
 };
 
@@ -192,7 +192,7 @@ fn refresh_with(
                 notes.push(format!("{os}: aún no hay archivo disponible."));
                 continue;
             };
-            if file.expired || file.bytes > 100 * 1024 * 1024 {
+            if file.expired || file.bytes > MAX_ARCHIVE_BYTES {
                 notes.push(format!("{os}: archivo no disponible o mayor de 100 MiB."));
                 continue;
             }
@@ -220,6 +220,14 @@ fn refresh_with(
                         r = persist(store, &r, &report, false).map_err(|_| format!(
                             "no se pudo guardar el recibo; conserva los archivos en {} y vuelve a consultar", path.display()))?;
                     }
+                }
+                Err(reason) if reason == SPACE => {
+                    let target = match part.platform {
+                        Platform::WindowsX64 => "windows",
+                        Platform::LinuxX64 => "linux",
+                    };
+                    notes.push(format!("{os}: {SPACE} Para recuperar solo esta plataforma: /compilar recoger {} {} {target}",
+                        r.id(), r.challenge()));
                 }
                 Err(_) => notes.push(format!("{os}: no se pudo descargar o comprobar; no se certificó ninguna copia nueva.")),
             }

@@ -31,3 +31,7 @@ La aplicación registra la autorización y reserva un único intento **antes** d
 Si falta una copia local, repite `/compilar recoger <id> <huella> windows` o pide `linux` con los mismos permisos y la misma cuenta. Mientras el archivo siga disponible, la descarga usa una carpeta nueva; no se sobreescribe ni se elimina la anterior. Se conserva en el registro local la ruta más reciente de cada sistema, ligada al intento de Actions y al identificador, tamaño y SHA-256 del artefacto. Si cambian estos datos, Compute se detiene.
 
 `/compilar ver <id>` diferencia la copia posterior del recibo usado para el veredicto. [`/compilar archivos <id>`](local-files.md) comprueba la copia más reciente sin conectarse. Aunque un artefacto llegue tarde, una ejecución cerrada como incompleta sigue incompleta: una nueva descarga no modifica el resultado, no valida la integración y nunca relanza el trabajo.
+
+## Si el PC se queda sin espacio
+
+Antes de pedir cada ZIP, Compute exige al menos **712 MiB libres comprobables** (100 MiB de archivo, 100 MiB expandidos y 512 MiB de reserva). Si no hay espacio suficiente o no se puede medir, la ficha indica qué plataforma falta. No vuelvas a compilar: tras liberar espacio, recupera solo ese sistema con `/compilar recoger <id> <huella> windows` o `linux`. Los recibos ya guardados se conservan. Esta comprobación no reserva espacio frente a otras aplicaciones ni evita las consultas previas de cuenta y metadatos.

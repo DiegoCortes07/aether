@@ -14,3 +14,9 @@
 The outer ZIP is limited to 100 MiB, expanded content to 100 MiB, receipt JSON to 2 MiB and the archive to six entries: one `receipt.json` plus at most five platform-specific executables. Outputs must be the exact names declared for `windows-x64` or `linux-x64`; paths, links, duplicate/case-colliding entries, Windows-unsafe names and unlisted files are rejected. ZIP entries are hashed while streamed; untrusted binaries are not loaded into memory as a whole and are never executed.
 
 The receipt’s run, attempt, spec SHA, commit, checked commit, control SHA, platform and provider run identity must exactly match the caller’s trusted identity. The GitHub API archive digest, receipt manifest, ZIP content and each smoke-test file digest are separate checks. The downloader caps raw stdout at 100 MiB, uses a 120-second timeout, suppresses stderr and prompts, and removes its own private temporary archive after validation. It never extracts through ZIP path names or runs accepted binaries.
+
+## Download preflight
+
+Before creating the ZIP temporary file or invoking `gh`, the downloader requires an existing private Compute root and, when retaining files, a fresh destination exactly one level below that root. It samples free space for the 100 MiB archive, up to 100 MiB of extracted outputs, and a 512 MiB reserve. Unknown or insufficient free space stops the ZIP request locally. The Actions coordinator may already have read metadata and checked the account; it reports which platform needs space, without changing the destination or losing the other platform’s receipt.
+
+If reading or writing the bounded response fails, the owned `gh` process tree is terminated before the stream workers are joined. Cleanup checks that a temporary archive still identifies the file opened by the downloader. A substituted path is left untouched; existing outputs are never overwritten.

@@ -10,8 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+use super::evidence::{MAX_ARCHIVE_BYTES, MAX_EXPANDED_BYTES};
+const RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+const REQUIRED_SPACE_MB: u64 = (MAX_ARCHIVE_BYTES + MAX_EXPANDED_BYTES + RESERVE_BYTES) / (1024 * 1024);
 const TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const SPACE: &str = "No hay espacio libre verificable suficiente para guardar y expandir el archivo de resultados (mínimo 712 MiB, incluida reserva). Libera espacio y vuelve a intentar.";
 
 /// Download and validate one archive. Caller is responsible for prior user
 /// confirmation, allowlist selection, and binding `expected` to the selected run.
@@ -27,12 +30,20 @@ pub(super) fn download(
         sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
         return Err("Invalid artifact request.".into());
     }
-    let meta = fs::symlink_metadata(root).map_err(|_| "Trusted download directory unavailable.")?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err("Trusted download directory unavailable.".into());
-    }
+    preflight(root, destination)?;
     let path = temp_path(root);
     let mut file = create_private(&path).map_err(|_| "Could not create a private download file.")?;
+    let secure_file = super::private::same_file(&path, &file)
+        && file.metadata().is_ok_and(|meta| super::private::regular(&meta));
+    if !secure_file {
+        remove_if_same(&path, &file);
+        drop(file);
+        return Err("Could not create a private download file.".into());
+    }
+    let cleanup_file = file.try_clone().map_err(|_| {
+        remove_if_same(&path, &file);
+        "Could not create a private download file."
+    })?;
     let route = format!("repos/{slug}/actions/artifacts/{artifact_id}/zip");
     let mut command = Command::new("gh");
     command.args(["api", "--hostname", "github.com", "--method", "GET", &route])
@@ -43,15 +54,22 @@ pub(super) fn download(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let (job, mut child) = crate::opencode_process::spawn_owned(&mut command)
-        .map_err(|_| { let _ = fs::remove_file(&path); "GitHub CLI unavailable." })?;
+    let (job, mut child) = match crate::opencode_process::spawn_owned(&mut command) {
+        Ok(result) => result,
+        Err(_) => {
+            remove_if_same(&path, &cleanup_file);
+            return Err("GitHub CLI unavailable.".into());
+        }
+    };
     // spawn_owned supplies both pipes. Discard diagnostics, not just the filename:
     // credentials can appear anywhere in gh's stderr.
     let diagnostics = child.stderr.take().map(|mut pipe| thread::spawn(move || {
         let _ = io::copy(&mut pipe, &mut io::sink());
     }));
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill(); let _ = child.wait(); let _ = fs::remove_file(&path);
+        let _ = job.terminate(1);
+        let _ = child.kill(); let _ = child.wait();
+        remove_if_same(&path, &cleanup_file);
         return Err("Could not read artifact response.".into());
     };
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -62,22 +80,49 @@ pub(super) fn download(
     });
     let started = Instant::now();
     let mut timed_out = false;
+    let mut stream_result = None;
     let status = loop {
+        if stream_result.is_none() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    let failed = result.is_err();
+                    stream_result = Some(result);
+                    if failed {
+                        let _ = job.terminate(1);
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    stream_result = Some(Err("Artifact download failed."));
+                    let _ = job.terminate(1);
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(25)),
             Ok(None) => {
                 timed_out = true;
+                let _ = job.terminate(1);
                 let _ = child.kill();
                 break child.wait().ok();
             }
-            Err(_) => { let _ = child.kill(); break child.wait().ok(); }
+            Err(_) => {
+                stream_result = Some(Err("Artifact download failed."));
+                let _ = job.terminate(1);
+                let _ = child.kill();
+                break child.wait().ok();
+            }
         }
     };
     drop(job); // Close descendants before joining readers, including inherited pipes.
     if let Some(reader) = diagnostics { let _ = reader.join(); }
     let _ = reader.join();
-    let stream_result = receiver.try_recv().ok();
+    if stream_result.is_none() { stream_result = receiver.try_recv().ok(); }
     let _ = child.wait();
     let result = match (timed_out, status, stream_result) {
         (true, _, _) => Err("Artifact download timed out."),
@@ -85,16 +130,69 @@ pub(super) fn download(
         (_, _, Some(Err(error))) => Err(error),
         _ => Err("Artifact download failed."),
     };
-    if let Err(error) = result { let _ = fs::remove_file(&path); return Err(error.into()); }
+    if let Err(error) = result {
+        remove_if_same(&path, &cleanup_file);
+        return Err(error.into());
+    }
+    if !super::private::same_file(&path, &cleanup_file) {
+        return Err("Could not confirm private archive identity.".into());
+    }
     let checked = match super::evidence::validate_artifact(&path, api_digest, expected, destination) {
         Ok(checked) => checked,
         Err(_) => {
-            let _ = fs::remove_file(&path);
+            remove_if_same(&path, &cleanup_file);
             return Err("Downloaded artifact did not pass evidence validation.".into());
         }
     };
-    let _ = fs::remove_file(path);
+    remove_if_same(&path, &cleanup_file);
     Ok(checked)
+}
+
+fn remove_if_same(path: &Path, file: &File) {
+    if super::private::same_file(path, file) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn preflight(root: &Path, destination: Option<&Path>) -> Result<(), String> {
+    if !private_root(root) {
+        return Err("Trusted download directory unavailable.".into());
+    }
+    if let Some(path) = destination {
+        if !direct_child(root, path) {
+            return Err("Choose a fresh private download destination.".into());
+        }
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err("Choose a fresh private download destination.".into()),
+        }
+    }
+    if !enough_free_space(aether_worktrees::resources::sample(root).disk_free_mb) {
+        return Err(SPACE.into());
+    }
+    Ok(())
+}
+
+fn private_root(root: &Path) -> bool {
+    if !root.is_absolute() || !super::private::safe_dir(root) { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(root).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    { true }
+}
+
+fn direct_child(root: &Path, destination: &Path) -> bool {
+    use std::path::Component;
+    let Ok(relative) = destination.strip_prefix(root) else { return false; };
+    let mut components = relative.components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn enough_free_space(free_mb: Option<u64>) -> bool {
+    free_mb.is_some_and(|free| free >= REQUIRED_SPACE_MB)
 }
 
 fn copy_capped(reader: &mut impl Read, file: &mut impl Write, limit: u64) -> Result<(), &'static str> {

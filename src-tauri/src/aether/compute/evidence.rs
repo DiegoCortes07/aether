@@ -8,14 +8,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     fmt,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_EXPANDED_BYTES: u64 = 100 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+pub(super) const MAX_EXPANDED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES: usize = 6; // receipt plus the five platform binaries
 const MAX_DIAGNOSTIC_CHARS: usize = 160;
@@ -226,7 +226,10 @@ pub(crate) fn validate_artifact(
     if metadata.file_type().is_symlink() || !metadata.is_file() { return Err(EvidenceError::InvalidArchive); }
     if metadata.len() == 0 || metadata.len() > MAX_ARCHIVE_BYTES { return Err(EvidenceError::TooLarge); }
 
-    let mut archive_file = File::open(archive_path).map_err(|_| EvidenceError::InvalidArchive)?;
+    // Re-open through the private-file policy: a regular-looking path can still
+    // be a hard link to data outside the trusted artifact area.
+    let mut archive_file = super::private::open_read_private(archive_path)
+        .map_err(|_| EvidenceError::InvalidArchive)?;
     let archive_digest = digest_reader(&mut archive_file)?;
     if api_digest != format!("sha256:{archive_digest}") { return Err(EvidenceError::DigestMismatch); }
     archive_file.seek(SeekFrom::Start(0))?;

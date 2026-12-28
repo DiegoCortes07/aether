@@ -2,7 +2,7 @@
 //! It can neither reopen the attempt nor change its recorded verdict or tests.
 use super::{collection::{Artifact, Part}, positive, Account};
 use super::super::{
-    evidence::{Platform, ValidatedEvidence},
+    evidence::{Platform, ValidatedEvidence, MAX_ARCHIVE_BYTES},
     store::{Phase, Record, Store},
 };
 use aether_run::sha256;
@@ -43,7 +43,7 @@ impl Collection {
         let a = &self.archive;
         if r.phase != Phase::Ended || r.digest != self.spec || r.handle.as_ref() != Some(&self.provider_run)
             || e.run != r.id() || e.attempt != "1" || e.platform != part.platform || e.commit != r.plan.run.source_sha
-            || a.id == 0 || a.bytes == 0 || a.bytes > 100 * 1024 * 1024 || a.expired
+            || a.id == 0 || a.bytes == 0 || a.bytes > MAX_ARCHIVE_BYTES || a.expired
             || !a.digest.strip_prefix("sha256:").is_some_and(|s| s.len() == 64
                 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
             || part.artifact.as_ref().is_some_and(|original|

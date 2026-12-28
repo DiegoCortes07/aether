@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -114,6 +115,16 @@ fn rejects_outer_digest_mismatch_before_acceptance() {
     let expected = expected();
     let path = make_archive(&folder, receipt(&expected, &[]), &[]);
     assert!(matches!(validate_artifact(&path, "sha256:0000", &expected, None), Err(EvidenceError::DigestMismatch)));
+}
+
+#[test]
+fn rejects_an_archive_with_an_untrusted_hard_link() {
+    let folder = TestFolder::new();
+    let expected = expected();
+    let source = make_archive(&folder, receipt(&expected, &[]), &[]);
+    let alias = folder.0.join("artifact-alias.zip");
+    fs::hard_link(&source, &alias).unwrap();
+    assert!(matches!(validate(&alias, &expected, None), Err(EvidenceError::InvalidArchive)));
 }
 
 #[test]

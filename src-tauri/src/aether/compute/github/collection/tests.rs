@@ -196,3 +196,27 @@ fn late_evidence_stays_separate_from_an_incomplete_verdict_and_locks_the_artifac
     assert!(refresh_with(&replacement,&mut db,&r,request,||304,|_,_,_,_,_,_| panic!("artifact changed")).is_err());
     assert_eq!(db.lookup(&p.plan.run.project,p.id()).unwrap().revision,closed.revision);
 }
+
+#[test]
+fn low_space_names_the_affected_platform_and_preserves_the_other_receipt_for_resume() {
+    let (_tmp, mut store, p) = fixture();
+    let offered = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)),
+        &mut store, &p, p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let api = || response(&p, jobs(&p), artifacts(&p));
+    let (paused, notes) = refresh_with(&api(), &mut store, &offered, Request::Collect(p.challenge(), None), || 300,
+        |dir, slug, id, digest, expected, path| {
+            if id == 62 { return Err(crate::aether::compute::download::SPACE.into()); }
+            receive(dir, slug, id, digest, expected, path)
+        }).unwrap();
+    assert!(notes.contains("712 MiB") && notes.contains("linux-x64"));
+    assert!(notes.contains(&format!("/compilar recoger {} {} linux", p.id(), p.challenge())));
+    assert_eq!(paused.phase, Phase::Active);
+    let saved = Report::read(&paused).unwrap().unwrap();
+    assert!(saved.parts[0].evidence.is_some() && saved.parts[1].evidence.is_none());
+    let (completed, _) = refresh_with(&api(), &mut store, &paused, Request::Collect(p.challenge(), Some(Platform::LinuxX64)),
+        || 301, |dir, slug, id, digest, expected, path| {
+            assert_eq!(id, 62);
+            receive(dir, slug, id, digest, expected, path)
+        }).unwrap();
+    assert_eq!(completed.outcome, Some(Outcome::Passed));
+}
