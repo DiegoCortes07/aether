@@ -17,6 +17,7 @@ pub fn valid_state(state: &str, reason: Option<&str>, code: Option<i32>) -> bool
     matches!((state, reason, code),
         ("accepted" | "running" | "stopping", None, None)
         | ("waiting", Some("quota"), Some(1..=255))
+        | ("suspended", Some("quota_checkpoint"), Some(1..=255))
         | ("ended", Some("completed"), Some(0))
         | ("ended", Some("agent_failed"), None | Some(1..=255))
         | ("ended", Some("cancelled"), None)
@@ -29,11 +30,13 @@ fn follows(previous: &Event, current: &Event, complete: bool) -> bool {
         ("accepted", "running", _) | ("accepted", "ended", Some("cancelled")) => true,
         ("running", "waiting" | "stopping", _) => true,
         ("running", "ended", Some("agent_failed" | "completed")) => true,
-        ("waiting", "ended", Some("quota_stopped_by_user")) => previous.exit_code == current.exit_code,
+        ("waiting", "ended", Some("quota_stopped_by_user"))
+        | ("waiting", "suspended", Some("quota_checkpoint")) => previous.exit_code == current.exit_code,
         ("stopping", "ended", Some("cancelled")) => true,
         // Missing sidecar writes can skip intermediate transitions, never
         // resurrect the agent or permit a different outcome after a stop.
-        ("accepted", "waiting" | "stopping" | "ended", _) | ("running", "ended", _) => !complete,
+        ("accepted", "waiting" | "stopping" | "ended" | "suspended", _)
+        | ("running", "ended" | "suspended", _) => !complete,
         _ => false,
     }
 }
@@ -75,6 +78,27 @@ mod tests {
         let skipped = [all[0].clone(), event(2, "waiting", Some("quota"), Some(1))];
         assert!(!valid_history(&skipped, true));
         assert!(valid_history(&skipped, false));
+    }
+
+    #[test]
+    fn a_checkpoint_preserves_the_quota_exit_and_never_resumes_an_attempt() {
+        let mut events = vec![
+            event(1, "accepted", None, None),
+            event(2, "running", None, None),
+            event(3, "waiting", Some("quota"), Some(73)),
+            event(4, "suspended", Some("quota_checkpoint"), Some(73)),
+        ];
+        assert!(valid_history(&events, true));
+        events.push(event(5, "running", None, None));
+        assert!(!valid_history(&events, false));
+        events.truncate(4);
+        for code in [None, Some(0), Some(1), Some(256)] {
+            events[3].exit_code = code;
+            assert!(!valid_history(&events, true));
+        }
+        events[2] = event(3, "suspended", Some("quota_checkpoint"), Some(73));
+        assert!(!valid_history(&events[..3], true));
+        assert!(!valid_state("ended", Some("quota_checkpoint"), Some(73)));
     }
 
     #[test]

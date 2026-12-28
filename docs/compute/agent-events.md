@@ -16,7 +16,7 @@ Una consulta `agent_events` exige la identidad congelada completa y un cursor ex
 {"rid":12,"ok":true,"result":{"run":"<run>","attempt":1,"epoch":1,"spec_sha":"<digest>","after":0,"events":[{"seq":1,"at_ms":1790000000000,"state":"accepted","reason":null,"exit_code":null}],"complete":true}}
 ```
 
-Cada evento representa un estado guardado: `accepted`, `running`, `waiting`, `stopping` o `ended`. `reason` y `exit_code` son nulos cuando no aplican. `at_ms` es la hora Unix UTC en milisegundos capturada al observar la transición; no se inventan marcas de tiempo para estados históricos. Los eventos salen en orden creciente de `seq`; solo se devuelven secuencias mayores que `after`.
+Cada evento representa un estado guardado: `accepted`, `running`, `waiting`, `stopping`, `suspended` o `ended`. Una suspensión por cuota (`quota_checkpoint`) solo sigue a una espera con el mismo código de salida no nulo en un historial completo y no se puede volver a ejecutar ese intento. El evento no autoriza a recuperar un paquete ni acredita que el trabajo esté terminado. `reason` y `exit_code` son nulos cuando no aplican. `at_ms` es la hora Unix UTC en milisegundos capturada al observar la transición; no se inventan marcas de tiempo para estados históricos. Los eventos salen en orden creciente de `seq`; solo se devuelven secuencias mayores que `after`.
 
 `complete` solo es verdadero cuando el sidecar íntegro conserva una historia continua desde el estado aceptado y su último evento coincide con el estado durable actual. Si falta o se daña el registro, o una escritura auxiliar falla, se devuelve una lista vacía/incompleta o una historia marcada incompleta; el nodo no reconstruye transiciones pasadas. Un cursor posterior a la última secuencia se rechaza.
 

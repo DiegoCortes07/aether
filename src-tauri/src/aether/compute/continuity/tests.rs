@@ -208,6 +208,11 @@ fn activity_is_opt_in_persists_without_replay_and_never_advances_or_retries_the_
         },||Ok(())).unwrap_err();
         assert!(!result.contains("private material"));
     }
+    let mut saved = events.to_vec();
+    saved.push(event(4,"suspended",Some("quota_checkpoint"),Some(1)));
+    let observed = command(&mut db,&repo,&p,&update,||17,&|_,_,q|
+        Ok(activity_page(q,&saved,true)),||Ok(())).unwrap();
+    assert!(observed.contains("suspendido") && !observed.contains("/llevar recoger"));
     machines::set_grant(&db.conn,"lab",&p,Role::Agent,false,1,17).unwrap();
     assert!(command(&mut db,&repo,&p,&update,||18,&none,||Ok(())).is_err());
     let local = command(&mut db,&repo,&p,&local,||19,&none,||Ok(())).unwrap();

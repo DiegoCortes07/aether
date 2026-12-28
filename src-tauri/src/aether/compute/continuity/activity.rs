@@ -87,6 +87,7 @@ impl History {
                 ("running",_) => "supervisor en marcha",
                 ("stopping",_) => "parada solicitada",
                 ("waiting",Some("quota")) => "en espera por cuota · sin reintento ni sustitución",
+                ("suspended",Some("quota_checkpoint")) => "intento suspendido por cuota · trabajo parcial, no validado",
                 ("ended",Some("quota_stopped_by_user")) => "espera por cuota cerrada por el usuario",
                 ("ended",Some("cancelled")) => "cancelación registrada",
                 ("ended",Some("agent_failed")) => "fallo del proceso registrado",
