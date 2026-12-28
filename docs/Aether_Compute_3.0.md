@@ -2551,3 +2551,576 @@ Las fases 5 a 7 tienen un criterio propio en su puerta de salida (sección 26).
 | Adaptar un proveedor o un CLI a cambios ajenos cuesta más horas que el producto en un trimestre | Cada trimestre | Se retira ese adaptador |
 
 [Volver al índice](#indice)
+
+---
+
+<a id="s25"></a>
+
+## 25. Ejemplos completos de flujos de ejecución
+
+Los nueve ejemplos siguen el mismo recorrido: una receta describe el trabajo, una tarjeta lo autoriza, un intento lo ejecuta en una máquina y un recibo demuestra cómo terminó. Los tres primeros, el noveno y parte del octavo caben en la primera versión funcional (fases 1 a 4); los demás necesitan las fases 5 a 7. Nada de esto existe todavía, salvo lo que se cita del código actual.
+
+`taller` es un servidor Linux propio, siempre encendido, con tres cuentas del sistema: `taller` compila y no guarda sesiones ni secretos, `taller-agentes` tiene las sesiones de los CLI y `taller-planes` continúa los planes con sus propias claves. Los códigos con la letra C son unidades de la sección 26. Nombres, tamaños y velocidades son ilustrativos; los precios, del 27-12-2026. Los pasos, recetas y cálculos completos están en T25.
+
+### 25.1 Ejecutable de Windows con GitHub Actions
+
+**Tramo 2A (C7, GitHub Actions; C8, `/compilar`).** Es el primer resultado útil y no exige servidor. La petición es «compila esta rama y tráeme el ejecutable de Windows».
+
+Aether descarta las máquinas Linux, porque un `.exe` solo se da por probado en Windows, y también el PC, que en este repositorio solo puede editar (`AGENTS.md:9`). Queda GitHub. El commit debe estar ya publicado, como exige el piloto actual (`src-tauri/src/aether/cloud/github.rs:150-157`). La tarjeta muestra commit, duración, coste máximo y archivos que volverán. GitHub prueba y compila; Aether descarga solo lo aprobado y comprueba las huellas.
+
+Los cambios sin confirmar llegan en el tramo 2B (C17), con una rama temporal y solo en un repositorio privado (pregunta P11).
+
+**Coste.** Gratuito en un repositorio público; en uno privado, al menos 0,76 USD por vez, a [0,010 USD por minuto](https://docs.github.com/en/billing/reference/actions-runner-pricing), y el plan gratuito incluye [12 USD al mes](https://docs.github.com/en/billing/concepts/product-billing/github-actions): unas 15 ejecuciones. Hasta que exista el control de gasto (C28), Aether solo lo usará ahí sin método de pago o con un presupuesto de GitHub que detenga el uso. La prueba E0 dirá si la compilación cabe en esa máquina.
+
+**Qué se ve:** «Ejecutable listo: compilado y probado en Windows, commit 156275c · sin firmar · [Abrir carpeta]». Aether no lo ejecuta.
+
+**Si falla:** un error del código vuelve al agente que lo escribió. Si GitHub no contesta al lanzar, aparece «Envío sin confirmar en GitHub Actions» y se busca el trabajo antes de enviar otro.
+
+### 25.2 Compilar y probar en un servidor propio, con cambios sin confirmar
+
+**Tramo 2B (C13, código de ida y vuelta; C16, elección de máquina).** Codex trabaja en una misión y tiene cambios sin confirmar. La persona escribe `/compilar` y la tarjeta propone `taller`, la máquina habitual del proyecto.
+
+Aether crea una instantánea, un commit privado con esos cambios, sin tocar los archivos de Codex, y la envía por SSH. La primera vez viaja todo el historial; la tarjeta lo dice. `taller` prueba y compila en la carpeta que conserva entre ejecuciones, y el PC trae el ejecutable de Linux. Una instantánea sirve para probar, no para publicar.
+
+Si las pruebas fallan, el error se muestra enseguida, marcado «comprobando si ya fallaba». Aether busca el recibo del commit base; si no lo hay, repite solo las pruebas fallidas, en limpio y en la base.
+
+| Resultado | Qué ocurre |
+|---|---|
+| Pasan al repetirlas | «Correcto al repetir en copia limpia». No se corrige nada |
+| Todas fallaban ya en la base | «Ya fallaba antes de tus cambios». Codex no recibe nada |
+| Alguna es nueva | Codex recibe solo las nuevas y un extracto del registro |
+
+Se permiten dos correcciones (propuesta), igual que el tope nocturno actual (`src-tauri/src/aether/workbench/night.rs:267-280`). Un fallo de la máquina, la red o el disco nunca se envía a Codex.
+
+**Integrar** lo decide la persona. Antes, Aether compara los archivos del resultado con los que siguen sin confirmar. Donde el PC solo puede usar Git, `/merge` exige un recibo válido de ese mismo commit, emitido por una máquina autorizada; el de una instantánea no basta.
+
+**Qué se ve:** «Compilado y probado en taller · ejecutable de Linux listo» o «2 pruebas nuevas fallan; otras 3 ya fallaban · enviado a Codex (1 de 2)».
+
+### 25.3 Tres agentes trabajando y el PC apagado
+
+**Fase 4 (C23, agente remoto; C24, entrega del plan).** Codex, Claude Code y Antigravity tienen una tarea cada uno en `taller-agentes`. Antigravity solo estará si la prueba E1 demuestra que conserva su sesión sin escritorio (pregunta P29).
+
+La persona escribe `/ausencia`. Aether enumera qué seguirá y qué se detendrá, y ofrece llevar al servidor los agentes locales (C25). Al aprobar, entrega el plan a `taller-planes`. Solo cuando esa cuenta confirma que lo guardó en disco aparece «Ya puedes apagar este PC».
+
+- **Codex termina.** Entrega un commit y las pruebas que ejecutó él mismo. La comprobación independiente se pide al volver; encadenarla sin el PC llega con los guiones de la fase 7 (C39).
+- **Claude Code pregunta** si conserva una columna antigua. Sale un aviso con una frase fija, sin contenido del proyecto. En una máquina propia, el agente espera sin límite mientras nadie necesite su memoria.
+- **Antigravity falla.** Si agota su cuota, espera a la renovación sin cambiar de cuenta. Si su proceso muere, sus archivos se conservan y no se repite solo.
+
+**Qué se ve al volver:** «1 entregado, pendiente de comprobar · 1 espera tu respuesta · 1 se interrumpió a las 03:12, con 4 archivos cambiados», con las acciones **Ver cambios**, **Responder** y **Reanudar**. No se ha integrado nada. `taller-planes` sigue dirigiendo esos trabajos hasta que terminen y el PC actúa a través de ella.
+
+**Si falla la entrega:** el PC muestra «Entrega sin confirmar en taller-planes» y no decide nada sobre esos trabajos hasta conocer la respuesta.
+
+### 25.4 Entrenamiento nocturno con tope de 10 USD
+
+**Fase 6 (C32 a C34) sobre Hugging Face Jobs (C29, fase 5).** «Entrena este modelo durante la noche con una GPU de al menos 24 GB, guarda cada 15 minutos, no gastes más de 10 dólares, conserva el modelo, apaga la máquina y avísame».
+
+Aether muestra las ofertas y la persona elige la [L4, a 0,80 USD por hora](https://huggingface.co/docs/hub/jobs-pricing). La A10G cuesta 1,00: solo compensa si es más de 1,25 veces más rápida con ese programa, y aún no se ha medido. RunPod tiene ofertas más baratas, pero exige construir otro adaptador (C37); T25.4 compara las cinco opciones por lo que costaría terminar.
+
+1. **Aprobar.** La tarjeta reserva 9,02 USD: 10 horas, la prueba corta y un 10 % de margen.
+2. **Prueba corta.** Quince minutos como máximo para comprobar GPU, memoria, guardado y reanudación, y medir la velocidad. Si el resto no cabe en la reserva, Aether para y pregunta.
+3. **Entrenar.** Cada 15 minutos se guarda un punto de control en el espacio privado de Hugging Face, sin coste hasta [100 GB](https://huggingface.co/docs/hub/storage-limits). El programa debe colaborar; Aether aporta un ayudante opcional.
+4. **Cerrar.** Se exporta el modelo, se comprueba su huella, se confirma que el trabajo terminó y `taller-planes` avisa.
+
+**Qué se ve:** «Entrenamiento terminado · eval_loss 1,31 · modelo guardado y comprobado · 6,60 USD calculados de 10».
+
+**Si falla:** al acercarse la hora de fin, guarda, exporta el mejor punto y avisa. Una pérdida `nan` detiene el gasto. El corte lo aplica Hugging Face, aunque el PC y `taller` estén apagados; en ese caso, el aviso llega al abrir Aether.
+
+### 25.5 Se pierde la máquina y se reanuda en otra GPU
+
+**Fase 6, solo si se construye C37 (RunPod).** Un entrenamiento con tope de 10 USD debe acabar antes de las 09:00. El PC está apagado y dirige `taller-planes`. La persona ha permitido alquilar una sustituta, algo desactivado por defecto (pregunta P8).
+
+A las 02:52 la RTX 4090 deja de responder. Aether pregunta a RunPod, pide eliminarla y espera la confirmación. El último punto comprobado es de las 02:40. Con 4,62 USD ya gastados, busca otra GPU que quepa en lo que queda y elige una A40 de 48 GB, que costará como máximo 3,53 USD hasta las 09:00. El total máximo es 9,37 USD con margen: cambiar de máquina no renueva el presupuesto.
+
+Si el primer paso registrado no es posterior al guardado, el programa ignoró el punto y Aether lo detiene antes de pagar dos veces lo mismo.
+
+**Qué se ve:** «Reanudado desde las 02:40: se perdieron 12 min» y, en el detalle, «otra GPU; continuación equivalente, no idéntica».
+
+**Si falla:** un punto dañado lleva al anterior. Sin GPU compatible, dinero o permiso para sustituir, la ejecución espera con el punto conservado.
+
+### 25.6 Veinte experimentos comparados
+
+**Fase 6 para lanzarlos y compararlos (C26, C33 y C29); fase 7 para encadenarlo todo con un guion (C39).**
+
+1. Claude prepara el script y una prueba sin GPU comprueba que funciona. Hasta aquí no se alquila nada.
+2. La persona revisa los cambios y aprueba una sola tarjeta para los 20 experimentos, de cuatro en cuatro, con 1,75 USD como máximo cada uno.
+3. Una tabla muestra configuración, métrica, tiempo y coste. El criterio de elección se fija antes de lanzar y no lo decide un modelo.
+4. El elegido se evalúa con datos que los experimentos no usaron. Vuelve el informe; el modelo queda en el almacén.
+
+El máximo es de 37 USD y dura hasta 8 horas y 20 minutos, sin contar esperas. Supera los topes iniciales: antes hay que subir a mano los de dinero y los alquileres simultáneos, de uno a cuatro.
+
+**Si falla:** con 17 correctos de 20 se compara con 17 y se nombran los que faltan; con menos de 10 no se elige ninguno. Si los primeros están muy cerca, Aether propone repetirlos con otras semillas.
+
+Un formato declarativo (C41 y C42) solo se construirá si el guion resulta insuficiente. T25.6 contiene ambos.
+
+### 25.7 Procesar 100 GB fuera y traer solo el informe
+
+**Fase 5 si caben en Hugging Face (C29); fase 6 para otros almacenes (C35 y C36).** Son 41.233 archivos en el PC, unos 62 GB comprimidos, con 20 Mbps de subida.
+
+Un agente escribe el programa sin leer los datos y lo prueba con el 1 % de los archivos. Después Aether compara: 1,4 horas en el PC; fuera, unas 8 horas de subida y 2 de proceso, por menos de 0,10 USD. **Recomienda el PC** y lo explica.
+
+Si la persona prefiere hacerlo fuera, los datos se suben antes de encender nada y una interrupción no obliga a empezar de cero. Solo vuelven el informe y un resumen, de 50 MB como máximo. El PC debe seguir encendido durante la subida, no durante el proceso.
+
+Aether se niega si los datos son `restricted`, si falta permiso para ese destino o si no se conoce el precio.
+
+### 25.8 Máquinas propias primero, alquiler solo si hace falta
+
+**Fase 2 para usar equipos propios (C16); fase 5 para proponer un alquiler (C30, colocación completa).** La preferencia se guarda una vez, en `compute.json`.
+
+| Situación | Decisión |
+|---|---|
+| `taller` cumple y está libre | Se ejecuta allí |
+| Está ocupado | Espera su turno allí |
+| La espera supera 30 minutos (P7) | Tarjeta: esperar gratis o alquilar, con importe máximo y hora de fin |
+| Ningún equipo propio cumple | Se dice qué falta y se muestran ofertas |
+| `taller` no responde | «Sin contacto desde las 14:20». Lo enviado no se duplica en otro sitio |
+
+Cambiar a una máquina de pago nunca es silencioso. Si el trabajo ya esperaba en la cola de `taller`, Aether lo retira antes de lanzarlo en otra.
+
+### 25.9 Un solo PC después de actualizar Aether
+
+**Fase 1 y tramo 2A.** La persona actualiza y sigue como antes, sin asistentes, cuentas, preguntas ni procesos nuevos.
+
+La fase 1 solo cambia lo interno: la misión se guarda antes de lanzarse e integrar es más seguro. Desde el tramo 2A, la primera misión o compilación crea `runs.db` y guarda duración y memoria máxima. El límite es de 20 ms más al abrir y 5 MB más de memoria, por comprobar con la prueba E5.
+
+Si se cierra Aether a mitad de una compilación local, esta termina con el chat, como hoy (`src-tauri/src/aether/processes.rs:127-134`), y se muestra «Se interrumpió a las 18:40». Los agentes siguen en su host (`docs/terminal-host.md:3`).
+
+Se puede volver a la versión anterior: `project.json` y `radar_memory.db` no cambian y `runs.db` sirve mientras sea compatible. Si `runs.db` no se puede abrir, Aether lo dice y no lanza trabajos con seguimiento; el chat y los agentes abiertos continúan.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s26"></a>
+
+## 26. Roadmap de implementación por fases
+
+El primer resultado útil llega pronto: ocho unidades de trabajo bastan para pedir `/compilar` y recibir el ejecutable de GitHub Actions, sin servidor. La primera versión funcional, con agentes que siguen con el PC apagado, son las fases 1 a 4: 26 unidades. Cada fase deja algo utilizable y permite parar sin perder lo hecho.
+
+### 26.1 Resumen
+
+| Fase | Qué puedes hacer al terminar | Unidades | Líneas (estimación) |
+|---|---|---|---|
+| 0. Pruebas | Saber si el sistema es viable y si hace falta | E0–E5 | 0 |
+| 1. Base local | Validar en GitHub y no perder misiones ni archivos | 4 | 800–3.800 |
+| 2A. Compilar en GitHub | Pedir `/compilar` y seguir usando el PC | 4 | 2.700–8.500 |
+| 2B. Compilar en tus máquinas | Lo mismo en equipos propios, también con cambios sin confirmar | 9 | 5.400–17.400 |
+| 3. Ver y manejar agentes | Dirigir desde el PC agentes de otra máquina | 4 | 2.700–8.500 |
+| 4. Lanzar allí y apagar | Dejar agentes, series y horarios en marcha con el PC apagado | 5 | 4.200–12.500 |
+| 5. Alquilar | Usar máquinas de pago con tope de gasto | 5 | 3.100–10.000 |
+| 6. Datos y GPU | Entrenar fuera, cortar y reanudar | 7 | 3.500–11.900 |
+| 7. Automatización | Un agente o un guion encadena trabajos dentro de tus límites | 5 | 3.100–10.000 |
+| 8. Amplitud | Lo que un caso real haya pedido | Según condición | Sin estimar |
+
+**Tamaños.** S, hasta 400 líneas; M, 400–1.500; L, 1.500–4.000. Incluyen pruebas y documentación, sin contar el código que se borra. Para comprobarlos, la columna «Comparable» cita un módulo actual parecido, con sus líneas. Las rutas son relativas a `src-tauri/src/`; `worktrees/` es `crates/aether-worktrees/src/`, y «con pruebas» suma su archivo de pruebas.
+
+**Reglas comunes.** Cada unidad se entrega en su rama con sus pruebas, y se valida en Windows y Linux fuera del PC. No puede añadir fallos a la lista conocida (sección 23.6) ni superar los límites de la sección 24.1. El commit validado avanza `develop`, con tu autorización; `main` no se toca. Los archivos y las demás pruebas de cada unidad están en T23.10.
+
+### 26.2 Primera versión funcional: fases 1 a 4
+
+Son 26 unidades y entre 15.800 y 50.700 líneas (estimación). La revisión del plan adelantó el primer resultado útil y a la vez subió el tamaño, que antes era de 13.900 a 44.000: el canal SSH (C10), el alta y los permisos de máquinas (C11 y C12) y la entrega del plan (C24) estaban infravalorados.
+
+| Incluye | No incluye |
+|---|---|
+| Máquinas Linux x64 por SSH: propias, o de nube creadas a mano | Alquiler desde Aether (fase 5) |
+| Compilar en Linux y Windows con GitHub Actions; en Linux, también en tus máquinas | Máquina Windows propia, macOS |
+| Los cinco CLI en modo interactivo; cuatro en autónomo | OpenCode autónomo |
+| Apagar el PC con trabajos, series o agentes ya entregados | Flujos declarados de varios pasos |
+| «Continuar allí» con sesión nueva, código exacto y resumen (P24) | Trasladar la conversación original |
+
+### 26.3 Fase 0. Pruebas sin construir
+
+Los pasos y el coste están en T23. Cada prueba pide tu autorización.
+
+**Qué obtienes sin escribir código.** Usar desde el PC un Aether instalado en el servidor, dar tareas a sus agentes y apagar el PC. Faltarán la lista única, compilar con una orden y los avisos.
+
+**Qué abre cada una.** E0 (validar en GitHub) abre el tramo 2A. E1 (los cinco CLI en un servidor), E2 (compilar allí) y la conclusión de E3 (dos semanas de uso real) abren el 2B. La fase 3 exige además que un CLI conserve su sesión y que falte la lista única o uses los otros tres CLI. E4 (Google) precede a C31, y E5 (medidas del PC), a C2. La fase 1 no espera a E1, E2 ni E3.
+
+### 26.4 Fase 1. Base local
+
+Mejora Aether aunque nunca haya otra máquina.
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C1, S. Validación en GitHub | Flujo manual para un commit exacto: batería completa y ejecutables en Windows y Linux, 150 minutos; versión de Rust fijada (P16) | `.github/workflows/aether-cloud.yml` (139) | Devuelve por sistema el resultado, los ejecutables y las pruebas que ya fallaban |
+| C2, M. Host de terminales | Aceptar un host de otra compilación si sabe lo necesario; `host.json` privado; más claves retiradas del entorno | `terminal/host.rs` (1.350) | Otro usuario no lee `host.json`; ninguna línea de órdenes contiene la clave del puente MCP |
+| C3, M. Integración local | `/merge` con la comprobación de la integración por lotes; una misión por carpeta, salvo `shared_branch` | `worktrees/integrate.rs` (1.060) | Un archivo ignorado que la rama pisaría detiene `/merge`, se nombra y no cambia nada |
+| C4, S. Misión guardada | Guardarla antes de lanzar; un solo dueño de la recuperación | `persistence/missions.rs` (292) | Un corte tras lanzar conserva la misión; con dos procesos, solo recupera uno |
+
+C1 va primero porque valida todo lo demás. C3 reutiliza `nothing_overwritten_ref` (`crates/aether-worktrees/src/integrate.rs:880`) y avanza con `--ff-only --no-overwrite-ignore`. C4 corrige que la misión se guarde después de lanzar y se ignore el error (`src-tauri/src/aether/dispatch/tools.rs:1031-1034`), con una función que ya existe (`src-tauri/src/persistence/missions.rs:161`).
+
+**Puerta de salida.** Dos semanas de uso diario (propuesta), que pueden coincidir con E3, sin perder una misión y con los límites de la sección 24.1.
+
+**Si se para aquí.** Aether local queda más seguro y sus cambios se validan sin tu PC.
+
+### 26.5 Fase 2. Compilar y probar fuera (prioridad)
+
+**Tramo 2A. Con GitHub Actions, sin servidor**
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C5, L. `aether-run` | Tipos, contrato 1 mínimo, estados, permiso, aprobación y `decide()`, que elige el paso siguiente | `worktrees/verify.rs`, `worktrees/detect.rs`, `worktrees/config.rs`, con pruebas (2.216) | Los ejemplos se leen igual en los dos sistemas; una clave desconocida en un permiso se rechaza |
+| C6, M. `runs.db` | Solo las tablas que se usan; tiempos y memoria máxima, también en local | `persistence/verify_receipts.rs`, con pruebas (1.008) | Una versión anterior abre y escribe la base; `radar_memory.db` no cambia |
+| C7, M. GitHub Actions | Ejecutor para commits publicados, Windows y Linux; descarga con huella | `aether/github_ci.rs`, con pruebas (645) | Perder la respuesta no lanza dos veces; el recibo de un `.exe` probado lleva `windows-x64` en `tested_on` |
+| C8, M. `/compilar` | Tarjeta, lista de ejecuciones, clases de fallo y error a quien escribió el código | `tui/chat/mission_card.rs`, `aether/comparison/preview.rs` (1.158) | Con fallos previos en la base y uno nuevo, el agente recibe solo el nuevo; un disco lleno nunca pide corregir código |
+
+Hasta que exista C28 (dinero), C7 solo se usa en un repositorio privado sin método de pago o con un presupuesto de GitHub que detenga el uso. Con C8, `/merge` en un proyecto que prohíbe compilar en el PC se admite solo con un recibo válido del mismo commit, emitido por una máquina autorizada.
+
+**Puerta de salida.** Diez `/compilar` seguidos de Aether en Windows y Linux, sin pasos manuales ni compilar en el PC (propuesta).
+
+**Si se para aquí.** Tu prioridad queda cubierta para commits publicados.
+
+**Tramo 2B. Con máquinas propias**
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C9, L. Supervisor | `aether-node exec` para Linux: límites, permiso, fin de todo el árbol de procesos, recibo y distribución | `terminal/host.rs`; `verify/exec.rs`, con pruebas (2.958) | Con el PC apagado, un permiso vencido detiene el trabajo; matar el supervisor no deja procesos |
+| C10, L. Canal SSH | Enviar, consultar y reconciliar tras un corte | `terminal/protocol.rs`, `terminal/client.rs` (3.656) | Fila `start` de la matriz de cortes, 100 repeticiones |
+| C11, M. Añadir una máquina | Pantalla de alta: instalar el nodo, huella, clave restringida, sonda, ficha con coste y baja | `setup/claude.rs`, `setup/agy.rs` (660) | Una huella distinta bloquea la conexión; la baja dice qué queda allí |
+| C12, M. Permisos | Permisos por proyecto que aplica la máquina, secretos y `/equipos` | `persistence/autonomy.rs`, `aether/autonomy_tools.rs` (746) | La máquina rechaza un proyecto sin permiso; ningún archivo conserva un secreto |
+| C13, M. Código | Ida y vuelta por Git, cambios sin confirmar y cuarentena | `verify/snapshot.rs`, con pruebas (814) | Llega idéntico a lo aprobado; si choca con un archivo tuyo sin confirmar, se nombra antes de integrar |
+| C14, M. Resultados | Salidas declaradas, disco mínimo y limpieza | `aether/cloud/evidence.rs`, `persistence/verify_receipts.rs` (430) | Si falta una salida obligatoria, el trabajo falla; un nombre peligroso para Windows se rechaza |
+| C15, M. Entornos | Comprobar y preparar herramientas; copia preparada | `worktrees/detect.rs`, con pruebas (525) | Alternar dos commits da lo mismo que compilar en limpio |
+| C16, M. Elección | Filtro por sistema y herramientas, destino por defecto, un trabajo pesado a la vez y última duración aquí y allí | `aether/dispatch/router.rs`, con pruebas (598) | La cola del PC no cambia; en el repositorio de Aether, el PC no es candidato |
+| C17, S. Rama temporal | Cambios sin confirmar en GitHub Actions, con permiso propio (P11) | `aether/git_tools/publish.rs` (247) | Sin permiso no sale nada; nunca en un repositorio público |
+
+En Windows, el trabajo local sigue el camino actual. Una ejecución aceptada por la máquina termina aunque apagues el PC. Una máquina de nube creada a mano se añade como cualquier otra; su precio, apagado y borrado quedan a tu cargo.
+
+**Puerta de salida.** Otros diez `/compilar` en tu servidor, parte con cambios sin confirmar, y las filas de la matriz de cortes que nombran estas unidades (T23.8).
+
+**Si se para aquí.** Los agentes siguen en el PC, pero ya no compiten con las compilaciones.
+
+### 26.6 Fase 3. Ver y manejar agentes de otra máquina
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C18, M. Extracción | Separar de la interfaz la entrega de la tarea y el criterio de «terminó» | `aether/first_task.rs` (639) | Las pruebas actuales no cambian de resultado |
+| C19, M. Terminal remota | Abrir por SSH la terminal de un agente, sin puertos ni reenvíos | `tui/terminal_view/attached.rs` (925) | Al cortar la red, ninguna tecla llega a otra terminal y se muestra «sin contacto» con su hora |
+| C20, M. Actividad | Estado, permisos y avisos remotos en Aether | `monitor.rs`, `notify.rs` (812) | Tras una hora sin conexión, cada aviso aparece una vez y en orden |
+| C21, L. Los cinco CLI | Detección, inicio de sesión oficial, variables de cada CLI, equipamiento aprobado y web | `setup.rs`, `setup/` (2.681) | Cada CLI muestra versión, sesión y un turno de prueba; Aether no lee ni copia credenciales |
+
+**Puerta de salida.** Una tarea real completa con cada CLI preparado, manejada desde el PC, con agentes y compilaciones en cuentas distintas.
+
+**Si se para aquí.** Todos los agentes están en una lista, aunque se lancen a mano en el servidor.
+
+### 26.7 Fase 4. Lanzar allí y apagar el PC
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C22, M. «Ejecutar en» | Selector de máquina, política y aprobación ligada a la huella | `aether/launch_selection.rs`, `aether/dispatch/control.rs` (1.299) | Cambiar un byte aprobado invalida la aprobación |
+| C23, L. Agente remoto | Modos interactivo y autónomo, encargos y vigilante | `aether/workbench/night/drivers.rs`, `aether/workbench/night/drivers/`, `aether/first_task.rs` (1.889) | Los mismos casos pasan en local y en remoto; un corte antes de escribir la tarea nunca da «terminada» |
+| C24, L. Entrega y ausencia | Entregar el plan, decidir allí con el PC apagado, `/ausencia`, aviso externo e informe | `aether/workbench/night/engine.rs`, `aether/workbench/night/engine/pass.rs`; `away.rs`, con pruebas (1.545) | «Ya puedes apagar este PC» solo aparece con el plan aceptado; tras reiniciar el servidor, el plan continúa |
+| C25, M. «Continuar allí» | Llevar tarea, código, instrucciones y resumen; ida y vuelta | `aether/edit/handoff.rs` (890) | Llegan los cambios sin confirmar; nunca hay dos agentes activos con la misma tarea |
+| C26, M. Series y horarios | Varios elementos a la vez; horarios con temporizadores de systemd | `aether/workbench/night/schedule.rs`, `aether/workbench/night/daemon.rs` (551) | Veinte elementos, tres a la vez: uno falla y no se repiten los demás; una cita se dispara una vez |
+
+OpenCode queda en modo interactivo, porque los turnos autónomos actuales no lo admiten (`src-tauri/src/aether/workbench/night/drivers.rs:134`).
+
+**Puerta de salida.** Una noche con el PC apagado, una compilación, una serie y un agente. `/ausencia` debe decir qué seguirá y ofrecer llevar los agentes locales; por la mañana, el informe es completo y nada se ha repetido. Un mes después se revisa la sección 24.4.
+
+**Si se para aquí.** El producto está completo para equipos propios.
+
+### 26.8 Fase 5. Alquilar
+
+C27, C28 y C29 pueden ir justo después del tramo 2A y de C9, porque Hugging Face Jobs no necesita máquina propia ni canal SSH. Compilar allí exige diez unidades, 6.900–21.400 líneas: C3, C4, C5, C6, C7, C8, C9, C27, C28 y C29. C30 y C31 necesitan además el tramo 2B. Qué va primero lo decides tú (P31).
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C27, M. Proveedores | Interfaces internas, registro de proveedores y proveedor falso | `aether/cloud/operations.rs`, `aether/cloud/state.rs` (534) | Crear y perder la respuesta no crea dos máquinas |
+| C28, L. Dinero | Topes, reservas, hasta tres apagados, búsqueda de olvidadas, `/gasto` y «Detener todo lo alquilado» | `persistence/budgets.rs`, `persistence/usage_ledger.rs`, `tui/chat/usage_card.rs` (1.902) | Peticiones simultáneas nunca superan el tope; sin precio no se crea nada |
+| C29, M. Hugging Face Jobs | Primero CPU y contenedor, después GPU; código y resultados en tu espacio privado | `aether/cloud/github.rs`, `.github/aether-cloud/runner.mjs` (470) | Límite de tiempo y de espera siempre, un único intento, y el proveedor lo corta |
+| C30, M. Colocación | Grupos de máquinas, criterios, paso a la nube y reparto por memoria | `aether/dispatch/ranking.rs`, `aether/dispatch/router.rs`, con pruebas (897) | Dos trabajos que no caben juntos esperan y dicen por qué |
+| C31, M. Google | Máquinas con hora de fin | `aether/cloud/github.rs`, `aether/cloud/operations.rs` (438) | Los pasos de E4 desde Aether; al terminar no queda disco ni dirección |
+
+C31 se abre cuando necesites una máquina alquilada con disco, por ejemplo para agentes.
+
+**Puerta de salida.** Diez alquileres pequeños con menos del 10 % de diferencia entre cálculo y factura, y ninguno olvidado.
+
+**Si se para aquí.** Se alquila con tope, sin reanudar entrenamientos.
+
+### 26.9 Fase 6. Datos y GPU
+
+No empieza sin un entrenamiento real que sirva de prueba (P19). Las cuatro últimas unidades esperan, además, a que un caso exija otro almacén u otro proveedor.
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C32, L. Puntos de control | Detección, subida, conservación y reanudación | `aether/edit/checkpoint.rs`, `aether/edit/handoff.rs`, con pruebas (2.696) | Uno a medias no se ofrece; se reanuda en otra máquina |
+| C33, M. GPU y métricas | Sonda, compatibilidad, parada temprana y comparación | `aether/comparison.rs`, `aether/comparison/` (1.309) | Se descarta una máquina con menos VRAM de la declarada |
+| C34, M. Entrenamiento | Recetas, ayudante de Python, prueba corta y registro de modelos | `persistence/response_benchmarks.rs`, con pruebas (927) | Un error de datos aparece antes de pagar horas |
+| C35, M. Motores de datos | `rclone` y `restic` | `verify/exec.rs` (672) | Cinco cortes en 10 GB repiten como máximo el 10 % (T23.8) |
+| C36, M. Catálogo | Versiones, caché, coste de mover y privacidad | `persistence/live_journal.rs`, `persistence/live_tests.rs` (836) | Aether no transfiere datos `restricted` fuera de las máquinas autorizadas |
+| C37, M. RunPod | Trabajo sin SSH que deja todo en un almacén | `aether/cloud/github.rs`, `aether/cloud/operations.rs` (438) | Termine con 0 o con 1, se ejecuta una vez y nada sigue cobrando |
+| C38, S. Optuna | Búsqueda de parámetros sobre una serie | `.github/aether-cloud/runner.mjs` (297) | Reiniciar no repite las terminadas |
+
+C36 no impide que un programa con red libre saque los datos que lee (sección 12.11). La máquina de sustitución con el PC apagado queda desactivada (P8).
+
+**Puerta de salida.** El entrenamiento se corta a propósito, se reanuda en otra máquina y pierde como máximo un intervalo entre puntos de control.
+
+**Si se para aquí.** C32 sirve para cualquier trabajo largo.
+
+### 26.10 Fase 7. Automatización
+
+C41, C42 y C43 (2.300–7.000 líneas) solo se abren si dos flujos reales no se pueden escribir bien como un guion que usa `aether_run`.
+
+| Unidad | Contenido | Comparable | Aceptación |
+|---|---|---|---|
+| C39, M. `aether_run` | Un agente o un guion pide, espera y cancela trabajos dentro de tus límites | `aether/mcp_tools.rs`, `aether/mcp_serve.rs`, `aether/mcp_rpc.rs` (906) | Sin límites delegados solo propone; cien peticiones iguales dan una tarjeta |
+| C40, M. Chat | Las siete herramientas completas | `aether/native_tools.rs`, `aether/native_schemas.rs` (975) | Cada una produce su tarjeta a partir de una frase |
+| C41, M. Formato | Flujos declarados y su validador | `aether/pipeline.rs`, `aether/pipeline/tools.rs` (701) | Un `repeat` sin máximo se rechaza |
+| C42, L. Motor | Decide los pasos en la máquina responsable | `aether/workbench/coordinator.rs`, `aether/workbench/night/engine.rs`, `aether/workbench/night/engine/pass.rs`, `aether/workbench/night/schedule.rs` (1.715) | Cortarlo en cada paso no repite efectos externos |
+| C43, M. Retirada | Noche, cadenas y comparación como recetas (P25) | `aether/pipeline/coordinator.rs` (416) | Las noches nuevas dan el mismo resultado |
+
+**Puerta de salida.** Un guion real encadena compilar, probar y corregir dentro de sus límites. Con C43, cinco noches seguidas con el motor nuevo.
+
+**Si se para aquí.** Puede pararse antes de C42 o después de C43; entre ambas habría dos motores en mantenimiento.
+
+### 26.11 Fase 8. Amplitud
+
+Cada pieza se abre solo con su condición. La lista completa, con lo que queda preparado hoy, está en la sección 29.1.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s27"></a>
+
+## 27. Dependencias entre fases
+
+**Para compilar en GitHub no hace falta montar un servidor ni terminar el canal SSH.** El orden recomendado de la sección 26 prioriza resultados útiles. Las dependencias de código de esta sección explican qué se puede separar; no sustituyen las pruebas de entrada, el permiso de cada operación ni la validación externa de cada unidad.
+
+### 27.1 Grafo
+
+Rutas principales, no todas las aristas. Cada flecha significa «habilita parte de».
+
+```text
+                  ┌─► GitHub Actions ─► /compilar ─────────────┐
+contrato ─► datos ┤                                             ├─► elección ─► agentes ─► entrega
+    │             └─► canal SSH ─► alta ─► permisos y entornos ─┘
+    ├─► supervisor ────┘
+    └─► proveedores ─► reserva ─► Jobs ─► puntos de control ─► entrenamiento
+```
+
+### 27.2 Dependencias completas
+
+En cada celda se lee «unidad: requisitos directos». El guion significa que no depende de otra unidad de código. Para una entrega acumulada se incluyen también los requisitos de los requisitos.
+
+| Fase | Unidad: necesita |
+|---|---|
+| 1 | C1: — · C2: — · C3: — · C4: C3 |
+| 2A | C5: — · C6: C5, C4 · C7: C5, C6 · C8: C6, C7 |
+| 2B | C9: C5 · C10: C6, C9 · C11: C10 · C12: C11 · C13: C3, C10 · C14: C10 · C15: C9, C11 · C16: C12, C15, C8 · C17: C13, C7 |
+| 3 | C18: — · C19: C2, C11 · C20: C19 · C21: C12, C19 |
+| 4 | C22: C12, C16 · C23: C13, C20, C21, C22, C18 · C24: C22, C23 · C25: C23 · C26: C8, C24 |
+| 5 | C27: C5 · C28: C6, C8, C27 · C29: C9, C7, C28 · C30: C16, C28 · C31: C11, C28 |
+| 6 | C32: C9, C29 · C33: C11, C8 · C34: C32, C33 · C35: C14 · C36: C35, C30 · C37: C28, C35, C32 · C38: C26, C33 |
+| 7 | C39: C22, C26 · C40: C24, C28, C39 · C41: C39 · C42: C24, C41 · C43: C42 |
+
+- E0 abre 2A. E5 aporta la referencia antes del cambio de host (C2). El servidor propio se habilita tras E1, E2 y la conclusión de E3; si no aporta valor, se detiene esa ruta.
+- La fase 3 necesita además al menos un CLI viable. La fase 4 exige demostrar entrega, recuperación y control con el PC apagado, no solo que una terminal se vea a distancia.
+- Se pueden adelantar C27, C28 y C29 tras 2A y el supervisor C9, sin desplegar SSH. El cierre mínimo de dependencias de código para Jobs comprende las diez unidades de 26.8, **no** la experiencia completa de las fases anteriores. Google exige además alta y E4. El orden respecto de agentes se decide en P31.
+- Entrenamiento exige un caso real. En automatización, C39 y C40 no requieren construir el motor de flujos. C41, C42 y C43 solo se abren con los dos casos de 26.10.
+
+### 27.3 Camino crítico
+
+Estas son cadenas, no el coste total de llegar al resultado: faltan ramas paralelas. Las cifras son estimaciones del borrador en líneas modificadas, sin convertirlas en fechas.
+
+| Objetivo | Cadena | Líneas |
+|---|---|---|
+| Pedir una compilación | C5 → C6 → C7 → C8 | 2.700 a 8.500 |
+| Elegir máquina propia | C5 → C9 → C10 → C11 → C12 → C16 | 5.700 a 16.500 |
+| Entregar un plan, por número de unidades | C3 → C4 → C6 → C10 → C11 → C12 → C16 → C22 → C23 → C24 | 6.900 a 21.400 |
+| Entregar un plan, por tamaño | C5 → C9 → C10 → C11 → C12 → C21 → C23 → C24 | 9.800 a 27.000 |
+| Ejecutar en Hugging Face Jobs | C5 → C6 → C7 → C8 → C28 → C29 | 4.600 a 14.000 |
+
+### 27.4 Qué puede avanzar en paralelo
+
+La validación en GitHub, el host y la protección de archivos se pueden preparar por separado. Tras el contrato se pueden diseñar el supervisor y las interfaces de proveedor sin bloquear el registro. La extracción de la lógica de encargos puede adelantarse sin prometer todavía agentes remotos. Se propone no abrir más de dos unidades a la vez con una sola máquina de validación.
+
+### 27.5 Archivos que tocan varias unidades
+
+T23.10 relaciona cada unidad con sus archivos y casos de aceptación. En particular, hay que coordinar un solo turno de escritura en despacho de misiones, cliente de terminal, registro de herramientas del chat y comandos de la TUI. Separar primero la lógica reutilizable y después conectar la interfaz. Un cambio de orden por P31 no permite dos integraciones simultáneas de `develop`.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s28"></a>
+
+## 28. Decisiones que debemos tomar ahora para evitar futuras reescrituras
+
+Estas decisiones afectan a datos guardados, a formatos que leerán otras máquinas o a identificadores. Cambiarlas después obligaría a migrar o a rehacer piezas ya usadas. Todo lo demás puede decidirse cuando llegue su fase, y varios formatos se dejan a propósito como borrador hasta que tengan un primer uso real.
+
+### 28.1 Decisiones con respuesta recomendada
+
+| N.º | Decisión | Respuesta recomendada | Qué habría que rehacer si se deja abierta |
+|---|---|---|---|
+| D1 | Unidad básica del sistema | La ejecución (`run`) con intentos; el agente es una clase | Cinco tablas distintas de «qué está en marcha», una por función |
+| D2 | Quién crea los identificadores | Quien pide, antes de enviar nada | Toda la prevención de duplicados |
+| D3 | Dónde está la verdad de un trabajo remoto | En el disco de la máquina que lo ejecuta; el PC tiene un índice | Cada máquina dependería de que el PC esté encendido |
+| D4 | Carpeta del intento y reglas de su cerrojo | Las de la sección 6, con versión, desde el primer trabajo remoto | Un nodo nuevo no entendería los trabajos empezados por el anterior, o habría dos intentos vivos |
+| D5 | Dónde se guarda la máquina | En el intento. El trabajo repartido entre varias añadirá su propia tabla cuando exista | Un trabajo no podría continuar en otra máquina sin perder su historia |
+| D6 | Intención y hecho | `desired` separado de `state` | «Cancelado» y «cancelación pedida» serían lo mismo en todas las pantallas |
+| D7 | Encargos de un agente | Tabla propia, separada de los intentos | Un flujo esperaría a que muera el proceso, no a que acabe la tarea |
+| D8 | Dónde viven las recetas | `.aether/recipes/`, sin tocar `project.json` | Los Aether ya instalados rechazarían el proyecto |
+| D9 | Datos nuevos | Archivo nuevo `runs.db`, con versión que separa compatibilidad y pasos; la base actual no se migra | Volver a la versión anterior sería imposible |
+| D10 | Estados | Texto validado en Rust, sin listas cerradas en SQL | Reconstruir tablas por cada estado nuevo |
+| D11 | Aprobación | Huella sobre los bytes exactos que viajan, con máquinas, límites y recetas | Habría que invalidar todas las aprobaciones guardadas |
+| D12 | Permiso | Viaja entero, no se renueva y la máquina solo lo reduce | Apagar el PC detendría los trabajos |
+| D13 | Presupuesto | Pertenece a la ejecución; cada intento recibe lo ya consumido | Cada reanudación autorizaría de nuevo el gasto completo |
+| D14 | Dinero | Enteros con moneda; «desconocido» es distinto de cero y bloquea alquilar | Historial de gasto sin valor |
+| D15 | `effects` | Campo obligatorio; `external` por defecto en agentes y órdenes libres | Repeticiones con efectos dobles |
+| D16 | Proveedor y ejecutor | Dos interfaces separadas | Rehacer la interfaz con dstack o Slurm |
+| D17 | Reintentos | Solo los hace Aether; los de otras herramientas, y sus reinicios automáticos, se desactivan | No se sabría cuántas veces se ejecutó ni cuánto costó |
+| D18 | Procedencia de cada dato de una máquina | Medido, descubierto, declarado por el proveedor, por ti o desconocido | Rehacer inventario, elección y vistas |
+| D19 | Medir desde el primer día | Duración por fases, memoria máxima y estado de la copia, también en local | Lo que no se registró no se recupera; sin ello no hay estimación ni ahorro |
+| D20 | Quién decide si un trabajo cabe | La propia máquina, con su cola; nunca el PC desde fuera | Dos sitios creerían tener la misma memoria libre |
+| D21 | Compilado y probado | Dos campos distintos en el recibo | Se podría publicar un `.exe` que nunca se ejecutó en Windows |
+| D22 | Tamaño del primer contrato | Solo lo que usa compilar. Cada campo posterior llega con la unidad que lo usa, como opcional anunciado por la máquina | Congelar formatos sin uso obligaría antes a una versión 2 |
+| D23 | Permisos por máquina y proyecto | Denegados por defecto y enviados a la propia máquina | Pasar de permitido a denegado rompería lo que ya funcione |
+| D24 | Quién manda sobre una ejecución | `owner` y `epoch` viajan fuera de la petición congelada; una máquina rechaza un `epoch` menor desde la primera versión | Dos equipos podrían dirigir el mismo plan tras una respuesta perdida |
+| D25 | Rutas de otra máquina | Tipo propio que el PC nunca normaliza con reglas de Windows | Errores difíciles de detectar en cada función que use rutas |
+| D26 | Qué es una máquina dada de alta | Una cuenta del sistema. El mismo equipo puede tener una para compilar, otra para agentes y otra para dirigir planes | Separar después las sesiones, los secretos y las compilaciones obligaría a dar de alta todo otra vez |
+
+Quedan reservados, sin uso todavía, los campos `sig` (firma del recibo) y `actor` (persona que pide).
+
+### 28.2 Lo que conviene hacer ya, aunque Compute no se construya
+
+Son las cuatro unidades de la fase 1 (sección 26.4):
+
+1. **Validar en GitHub un commit exacto**, en Windows y Linux, con la batería completa y los ejecutables finales, y fijar la versión de Rust (C1).
+2. **No entregar a cada agente claves que no necesita** y proteger el archivo con la clave del host de terminales (C2).
+3. **Evitar que `/merge` sobrescriba un archivo ignorado**, con la comprobación que ya usa la integración por lotes (C3).
+4. **Guardar la misión antes de lanzar el agente** (C4). Hoy se guarda después y el error se ignora (`src-tauri/src/aether/dispatch/tools.rs:1033`). Un corte en ese momento deja la terminal y una línea de auditoría, pero no el encargo ni su vínculo con la misión.
+
+### 28.3 Cómo se mantiene reversible cada una
+
+Los formatos llevan número de versión y rechazan lo que no entienden cuando se trata de permisos o límites. Quitar una máquina, un proveedor o una herramienta externa no impide leer trabajos anteriores. Dejar de usar Compute consiste en dejar de crear ejecuciones: la base, las misiones y el chat actuales no dependen de él.
+
+`runs.db` no es del todo prescindible. Sin una copia se recuperan los recibos que siguen en tus máquinas, pero se pierden la lista de máquinas, los permisos, los topes, las aprobaciones, el gasto, los trabajos locales y los recibos de GitHub Actions. Por eso Aether guarda siete copias diarias en el propio PC (sección 14.10).
+
+Una decisión es menos reversible que las demás: publicar código en un repositorio público. Borrar la rama no borra su contenido.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s29"></a>
+
+## 29. Funcionalidades que conviene posponer deliberadamente
+
+Posponer no es olvidar: cada pieza tiene una condición que la abre y se dice con exactitud qué queda preparado hoy. Las que no convienen se separan al final, con su alternativa.
+
+### 29.1 Se posponen
+
+| Funcionalidad | Por qué esperar | Qué queda preparado | Qué la abre |
+|---|---|---|---|
+| Mover la conversación original de un agente | Depende del formato interno de cada CLI, que cambia sin aviso | Un intento suspendido y otro que continúa con `resume_from` | Una prueba de conformidad superada para ese CLI y esa versión |
+| Formato declarativo de flujos y su motor | Un guion que pide trabajos por `aether_run` ya puede encadenar, repetir y esperar | Trabajos hijos con clave estable y borrador del formato (T19) | Dos flujos reales que no se puedan escribir bien como guion |
+| Servicios de larga duración y cuadernos | Ningún uso actual los pide | La clase `service` está reservada; sus campos no existen todavía | Un servicio que se quiera mantener más de una semana |
+| Máquina Windows propia como destino | GitHub Actions ya compila y prueba en Windows | El supervisor declara sistema y capacidades | Disponer del equipo y de la licencia de Visual Studio, o que el disco o la memoria de GitHub no basten |
+| WSL2 en otro PC con Windows | systemd funciona dentro, pero la instancia puede cerrarse aunque haya servicios. Sirve para trabajos cortos, no para agentes con el PC apagado ni para dirigir planes | Se añade como una máquina Linux más | Tener un segundo PC con Windows y ningún Linux; se prueba en E1 |
+| macOS | Exige equipos Apple y adaptar partes propias de Linux | Sistema y arquitectura en la receta | Un proyecto que lo necesite |
+| Más nubes, Slurm y Kubernetes mediante dstack | Cada destino añade mantenimiento y riesgo de gasto | Las dos interfaces de proveedor | Necesitar un cuarto destino de alquiler o tener acceso real a un clúster |
+| Adaptadores como programas externos | Hoy todos los escribiría Aether; un protocolo publicado sin autores ajenos solo añade mantenimiento | Las mismas operaciones, como interfaz interna | Que alguien ajeno quiera escribir uno, o la llegada de dstack |
+| Un trabajo repartido entre varias máquinas | Requiere red rápida dentro de un mismo proveedor | Nada todavía: añadirá su tabla y su campo | Un modelo que no quepa en una máquina con varias GPU |
+| Mercado de terceros (Vast.ai, RunPod Community) | El dueño del equipo puede leer lo que se ejecuta | Nivel de confianza por oferta y clase de datos | Datos y código que podrían ser públicos |
+| Cola compartida entre varios orígenes | Con un solo origen, el PC basta | `owner`, `epoch` e identificador del registro | Dos equipos que lancen trabajo a la vez |
+| Aislamiento en contenedor y salida de red controlada | Pide permisos de administrador en cada servidor. Mientras tanto separan las cuentas del sistema (D26) | Nada todavía: exigirá dos campos nuevos en el permiso | Ejecutar código ajeno sin revisar o admitir a otra persona |
+| Escalado automático de máquinas | Exige una máquina encendida con una clave que puede gastar | Reserva previa y hora de fin obligatoria | Tres meses de gasto previsto que coincida con el facturado |
+| Interrumpir un trabajo para dar paso a otro | Solo es seguro con puntos de control | `desired: suspend` | Colas frecuentes con trabajos que guardan su estado |
+| Memoria Engram y servidores MCP en otras máquinas | Copiar una memoria crea dos versiones que hay que reconciliar | Lista de equipamiento con huella | Uso real de agentes remotos y la falta observada |
+| MLflow, W&B y paneles de métricas | Con pocas ejecuciones basta la comparación de Aether | Nada todavía; será un enlace en la ejecución | Más de unas decenas de experimentos por proyecto |
+| Agentes alojados por su proveedor | Las interfaces consultadas están en vista previa | La interfaz de ejecutor | Que sean estables y acepten el flujo de verificación |
+| Ver los trabajos desde el teléfono | Es otro producto; el aviso cubre lo urgente. Para Claude ya existe Remote Control | Sucesos con posición y el aviso externo | Uso frecuente fuera de casa |
+| Separar el motor de la interfaz | No aporta por sí mismo ninguna de las capacidades pedidas | Funciones de entrega y de final compartidas | Una de las tres condiciones de la sección 4.7 |
+
+### 29.2 No conviene construirlo
+
+| Idea | Motivo | Alternativa |
+|---|---|---|
+| Un planificador de clúster propio | Sería el Kubernetes propio que se quería evitar | La cola en disco de cada máquina; Slurm o Kubernetes existentes, a través de dstack |
+| Un adaptador propio por cada nube | Multiplica el mantenimiento para una sola persona | Tres propios (Hugging Face Jobs, Google y RunPod); el siguiente, por dstack |
+| Un sistema de almacenamiento propio | rclone, restic y Hugging Face ya lo resuelven | Aether guarda nombres, lugares y permisos |
+| Una caché distribuida entre todas las máquinas | Con menos de diez equipos cuesta más de lo que ahorra | Un almacén como origen y una copia por máquina |
+| Relevo automático del registro o del responsable | Con dos equipos puede haber dos al mando a la vez | El estado queda en disco y continúa al volver |
+| Entrenar un modelo grande entre equipos de casa | La red doméstica es el cuello de botella | Una GPU mayor o varios experimentos independientes |
+| Alojar servicios públicos o de producción | Aether no ofrece alta disponibilidad ni guardias | Un proveedor de alojamiento |
+| Suscripciones personales en máquinas temporales o ajenas | Codex lo limita a infraestructura privada de confianza. Claude permite un token de suscripción creado por el usuario; no usarlo ahí es una regla prudente de Aether, porque el token quedaría expuesto | Clave de API con tope, o una máquina propia permanente |
+| Detectar instrucciones maliciosas como barrera de seguridad | Los filtros publicados se han saltado con ataques adaptativos | Limitar lo que un texto puede provocar |
+| Integrar o publicar de forma automática | Una revisión automática lee el mismo contenido que escribió otro agente | El flujo termina en una decisión humana |
+
+### 29.3 Por dónde se cortaría si hubiera que elegir
+
+El orden de valor es este: fase 1, tramo 2A (compilar con GitHub Actions), tramo 2B (máquinas propias) y fases 3 y 4 (agentes remotos). Cada corte deja algo que funciona. El alquiler con Hugging Face Jobs puede adelantarse justo después del tramo 2A, porque no necesita ninguna máquina propia. La fase 6 no debería empezar sin un entrenamiento real, ni la segunda mitad de la fase 7 sin dos flujos que la justifiquen.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="s30"></a>
+
+## 30. Preguntas abiertas que requieren tu decisión
+
+Cada pregunta trae una recomendación. Las del primer grupo son las que hacen falta para empezar la fase 0; el resto puede responderse al llegar a su fase.
+
+### 30.1 Antes de empezar
+
+| N.º | Pregunta | Recomendación | Qué cambia según la respuesta |
+|---|---|---|---|
+| P1 | ¿Qué equipos tienes, con qué sistema, cuánta memoria y cuáles pueden quedarse encendidos? | Usar uno propio con Linux, o en el que puedas instalarlo. Para compilar Aether, 16 GB; solo para agentes, 4 GB. Si no hay ninguno, una máquina de nube encendida las dos semanas de la prueba (coste en T23) | Sin máquina, solo se puede avanzar con GitHub Actions, que ya cubre el tramo 2A |
+| P4 | Si la primera máquina es de Google, ¿has sido antes cliente de pago o has gastado la prueba gratuita? | Si no la has usado, gastarla en la fase 0: 300 USD durante 90 días cubren las pruebas sin factura. No sirve para GPU mientras la cuenta sea de prueba | El coste de la fase 0 |
+| P15 | ¿El repositorio de Aether es público o privado en GitHub? | Dato necesario para la primera prueba | En uno privado, la máquina de Windows es menor y consume minutos incluidos o de pago |
+| P12 | ¿Aceptas que un servidor propio guarde sesiones de tus CLI y código en claro? | Sí, en un equipo de tu plena confianza y en una cuenta distinta de la que compila. En la misma cuenta, cualquier dependencia que se ejecute al compilar podría leer esas sesiones | Sin ello no puede alojar agentes con el PC apagado |
+| P29 | ¿Qué cuentas trabajarán en el servidor, y cuáles sin nadie delante? | Empezar con una sola, en una sola máquina. Para Codex sin navegador hay que activar el código de dispositivo en ChatGPT; si Antigravity no conserva la sesión sin escritorio, dejarlo en el PC | Qué se prueba en E1 |
+| P27 | ¿Autorizas medir en tu PC una batería completa y una compilación final (prueba E5)? | Sí, una sola vez; `AGENTS.md` exige una petición expresa | Sin ella, la comparación usa tiempos deducidos de fechas de archivos |
+| P28 | ¿Qué validará el código de Compute, en Linux y en Windows? | GitHub Actions para los dos. El servidor de P1, además, si tiene 16 GB o más. Exige publicar la rama que se valida | Sin validación externa no se puede dar por terminada ninguna unidad |
+| P3 | Si el Aether del servidor abierto desde tu terminal, GitHub Actions y las herramientas de Claude y Codex cubren dos semanas de trabajo real, ¿te basta con la fase 1? | Decidirlo con el resultado de la prueba E3, no antes | Evita construir algo que ya tienes |
+
+### 30.2 Alcance y orden
+
+| N.º | Pregunta | Recomendación |
+|---|---|---|
+| P31 | Después de compilar con GitHub Actions, ¿qué va primero: tus propias máquinas y los agentes remotos, o el alquiler? | Tus máquinas y los agentes, que son tus objetivos originales. El alquiler con Hugging Face Jobs puede adelantarse si no tienes ningún equipo Linux |
+| P2 | ¿Hay o habrá un equipo tuyo siempre encendido? | Sí, aunque sea modesto. Con él, las noches no cuestan alquiler |
+| P24 | ¿Aceptas «Continuar allí» con una sesión nueva y un resumen, en lugar de la conversación original, en la primera versión? | Sí; la conversación nativa se añade por CLI cuando su prueba pase |
+| P25 | ¿Aceptas empezar la automatización con guiones y dejar las noches y cadenas actuales como están hasta que dos flujos reales justifiquen un motor nuevo? | Sí; evita mantener dos motores |
+| P26 | ¿Qué debe hacer un agente cuando su cuenta alcanza el límite de uso? | Esperar a la hora de renovación y avisar; nunca cambiar de cuenta solo |
+
+### 30.3 Privacidad y permisos
+
+| N.º | Pregunta | Recomendación |
+|---|---|---|
+| P9 | ¿Hay proyectos o datos que nunca deban salir de tus equipos? Incluye a Anthropic, OpenAI y los demás proveedores de modelos | Marcarlos `restricted` antes de añadir la primera máquina: ningún agente trabajará en ellos sin una autorización que nombre al proveedor |
+| P10 | ¿Puede tu código privado ir a una nube conocida? | Sí, con permiso por proyecto; al mercado de terceros, no |
+| P11 | ¿Puedes publicar ramas en GitHub para compilar cambios sin confirmar? | En un repositorio privado, sí. En uno público, nunca: borrar la rama no borra su contenido. Alternativa: un repositorio privado aparte, solo para ramas temporales |
+| P13 | ¿Puede un agente lanzar pruebas ya aprobadas sin preguntar? Decir que sí equivale a dejarle ejecutar su propio código en esas máquinas | Empezar con propuestas. Después, solo en cuentas sin sesiones ni secretos, con un máximo por tarea y 0 USD |
+| P14 | ¿Por qué canal quieres el aviso con el PC apagado? | ntfy, con un nombre de tema largo y aleatorio tratado como un secreto, y frases fijas sin contenido del proyecto |
+| P32 | ¿Quieres una copia del registro fuera del PC, y cuánto se conservan los recibos? | Siete copias diarias en el PC siempre. En otra máquina, solo cifrada. Recibos, 2 años; registros, 30 días |
+
+### 30.4 Compilación
+
+| N.º | Pregunta | Recomendación |
+|---|---|---|
+| P16 | ¿Aceptas fijar la versión de Rust del proyecto? | Sí |
+| P17 | ¿Quieres firmar los ejecutables de Windows? | Decidirlo antes de repartirlos a otras personas; para uso propio no hace falta |
+| P18 | ¿Pedir un trabajo desde Aether cuenta como la asignación expresa de una máquina que exige `AGENTS.md`? | Sí, solo para las recetas `full` y `release` y en los destinos que tú añadas |
+| P30 | ¿Tienes proyectos con submódulos, Git LFS o sin Git que quieras enviar fuera? | Si no, la primera versión los rechaza con el motivo; sin Git, ofrece crear un repositorio local |
+
+### 30.5 Dinero
+
+| N.º | Pregunta | Recomendación |
+|---|---|---|
+| P5 | ¿Qué topes quieres por plan, día y mes, y en qué moneda? | 10, 12 y 60 USD para empezar, con el coste mensual de las máquinas fijas incluido |
+| P6 | ¿Desde qué importe quieres ver siempre una tarjeta? | Todo alquiler al principio; más adelante, 5 USD |
+| P7 | Si tus equipos están ocupados, ¿cuánto se espera antes de proponer un alquiler? | 30 minutos, y siempre como propuesta |
+| P8 | Si una GPU se pierde de noche, ¿puede Aether alquilar otra dentro del mismo tope? | Desactivado al principio. Permitirlo después solo si la receta lo admite, hay un punto de control comprobado y una máquina propia encendida guarda una clave limitada del proveedor |
+
+### 30.6 Datos y aprendizaje automático
+
+| N.º | Pregunta | Recomendación |
+|---|---|---|
+| P19 | ¿Qué entrenamiento real y con qué datos servirá para aceptar la fase 6? | Sin uno, no empezar esa fase |
+| P20 | ¿Qué usas para entrenar? | Si no hay preferencia, Trainer de Hugging Face y el marcador `DONE.json` |
+| P21 | ¿Qué almacén de datos quieres primero? | Hasta 100 GB y con Hugging Face Jobs, su espacio privado incluido. Con más datos o varias nubes, Backblaze B2 hasta unas cuatro lecturas completas al mes y Cloudflare R2 si se lee más |
+| P22 | ¿Qué velocidad de subida tienes en casa? | Medirla: decide si enviar 100 GB tiene sentido |
+| P23 | ¿Tienes algún conjunto de más de 10 GB que quieras procesar fuera? | Si no, dejar los motores de datos para cuando aparezca |
+
+[Volver al índice](#indice)
