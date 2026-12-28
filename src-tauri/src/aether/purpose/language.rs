@@ -19,6 +19,15 @@ pub(super) struct Clause { pub kind: Intent, pub text: String }
 /// Recognizes clear purpose language only. It is not an authorization parser or general NLP model.
 pub(super) fn understand(text: &str) -> Vec<Clause> {
     let Some(parts) = safe_fragments(text) else { return Vec::new(); };
+    // Preserve the amendment cue across a sentence boundary. It matters
+    // when the new wording shares no nouns with the earlier decision.
+    if let [cue, change] = parts.as_slice() {
+        if matches!(normalized(cue).as_str(), "cambie de opinion" | "he cambiado de opinion") {
+            if let [kind @ (Intent::Preference | Intent::Decision | Intent::Constraint)] = classify(change).as_slice() {
+                return vec![Clause { kind: *kind, text: text.trim().to_owned() }];
+            }
+        }
+    }
     parts.into_iter().flat_map(|part| classify(part).into_iter().map(move |kind| Clause {
         kind, text: part.trim().to_owned(),
     })).collect()

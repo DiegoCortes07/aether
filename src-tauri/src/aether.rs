@@ -3333,9 +3333,13 @@ impl Aether {
                 // Unrelated options must not swallow a cancellation. A button's own label, however,
                 // came from the model and must never register or remove a subscription.
                 let goal_input = independent_input && !option_reply && !planning;
-                if let Some(reply) = goal_input.then(|| self.goal_chat(text, session_id, save_transcript)).flatten() {
+                let watch = goal_input.then(|| self.goal_chat(text, session_id, save_transcript)).flatten();
+                let purpose = if goal_input && watch.is_none() && !web_action && !web_direct_prefix {
+                    self.purpose_turn(text, session_id, save_transcript && !private_api, view.is_some())
+                } else { purpose::Frame::default() };
+                if let Some(reply) = watch.as_ref().or(purpose.reply.as_ref()) {
                     if !standalone { self.clear_offered_options(); }
-                    self.finish_turn(&reply, save_transcript)
+                    self.finish_turn(reply, save_transcript)
                 } else if let Some(question) = view.filter(|_| goal_input).and_then(visible_context::ChatView::clarification) {
                     self.finish_turn(&question, save_transcript)
                 } else if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
@@ -3377,7 +3381,11 @@ impl Aether {
                                 self.think_with_origin(&user, limit, &[], session_id, &engine, None, Vec::new(), Vec::new(),
                                     MAX_STEPS, false, None, None, backlog::ToolGate::Observations(&observations))?
                             } else {
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text, view)?
+                                let answer = self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text, view, &purpose)?;
+                                if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none() && self.backlog.lock().unwrap().is_none() {
+                                    if let Some(db) = memory.as_deref() { purpose.record_claims(db, &answer); }
+                                }
+                                answer
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),
@@ -3775,9 +3783,9 @@ impl Aether {
     /// engine the turn started with).
     fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>,
         engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, original: &str,
-        view: Option<&visible_context::ChatView>) -> Result<String, AssistantError> {
+        view: Option<&visible_context::ChatView>, purpose: &purpose::Frame) -> Result<String, AssistantError> {
         let steps = self.plan_for(user);
-        self.think_with_context(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, Some(original), view, backlog::ToolGate::Normal)
+        self.think_with_context(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, Some(original), view, Some(purpose), backlog::ToolGate::Normal)
     }
 
     fn think_with_seed(
@@ -3807,7 +3815,7 @@ impl Aether {
         gate: backlog::ToolGate<'_>,
     ) -> Result<String, AssistantError> {
         self.think_with_context(user, user_limit, history, session_id, engine, profile, initial_results, remaining_steps,
-            max_steps, append_unverified_if_plain_say, delegation_only, original, None, gate)
+            max_steps, append_unverified_if_plain_say, delegation_only, original, None, None, gate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3820,6 +3828,7 @@ impl Aether {
         delegation_only: Option<&Path>,
         original: Option<&str>,
         view: Option<&visible_context::ChatView>,
+        purpose: Option<&purpose::Frame>,
         gate: backlog::ToolGate<'_>,
     ) -> Result<String, AssistantError> {
         let observations = match gate { backlog::ToolGate::Observations(text) => Some(text), _ => None };
@@ -3963,7 +3972,12 @@ impl Aether {
         let web_status = self.web_status_line(engine);
         let mut world = observations.map(str::to_owned).unwrap_or_else(|| {
             let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
-            let anchor = view.and_then(visible_context::ChatView::focused_session).or(session_id)
+            // An incidental Radar cursor must not drag another project into
+            // a focused design turn. Neither reference can authorize a tool.
+            let selected = session_id.filter(|_| purpose.is_none_or(|p| p.context.is_empty())
+                || prefetch::asks_about_an_agent(user) || view.is_some());
+            let anchor = view.and_then(visible_context::ChatView::focused_session)
+                .or_else(|| purpose.and_then(|p| p.anchor.as_deref())).or(selected)
                 .or_else(|| correction.as_ref().or(status.as_ref()).map(|f| f.session_id.as_str()));
             // A unique fallback worktree isn't evidence the user asked about it.
             let named_folder = match &turn_target.target {
@@ -3973,11 +3987,15 @@ impl Aether {
             let scope = ambient::Ambient::for_turn(user, anchor, named_folder, &shared_rows, &snapshot);
             format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{web_status}{}",
                 self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots, &scope),
-                self.selected_session_with(session_id, &snapshot, &events),
+                self.selected_session_with(selected, &snapshot, &events),
                 self.project_state.context(user, &roots, &events),
                 turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
-                context::evidence_with_rows(&events, &shared_rows, &snapshot, session_id, user, crate::collector::now_ms(), &missions, &scope))
+                context::evidence_with_rows(&events, &shared_rows, &snapshot, selected, user, crate::collector::now_ms(), &missions, &scope))
         });
+        if let Some(purpose) = purpose.filter(|p| !p.context.is_empty() && observations.is_none()) {
+            self.mark_local_read_taint();
+            world.insert_str(0, &purpose.context);
+        }
         // TUI context is volatile, untrusted, and belongs only to this dynamic world block. It never enters user text,
         // transcript history, or the stable cache prefix, and is budgeted together with the world by fit_prompt.
         if let Some(view) = view.filter(|_| observations.is_none()) {

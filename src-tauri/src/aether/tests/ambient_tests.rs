@@ -27,6 +27,15 @@ fn two_projects() -> Rig {
 }
 
 #[test]
+fn the_user_can_widen_attention_without_moving_the_radar_cursor() {
+    let r = two_projects();
+    r.aether.say_scoped("¿Cómo van todos los agentes?", false, Some("design-efgh5678")).unwrap();
+    let prompts = r.prompts();
+    let world = section(&prompts[0], "world");
+    assert!(world.contains("CONFIGURAR_HUESPED") && world.contains("MUESTRARIO_PRIVADO"), "{world}");
+}
+
+#[test]
 fn ordinary_questions_leave_out_ambient_work_but_keep_attention_and_permission_facts() {
     let r = two_projects();
     let now = crate::collector::now_ms();

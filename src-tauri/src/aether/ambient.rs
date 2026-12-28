@@ -22,6 +22,10 @@ impl Ambient {
         let lower = user.to_lowercase();
         let words: HashSet<_> = lower.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.' | '#' | ':'))
             .map(|w| w.trim_end_matches(['.', ':'])).filter(|s| !s.is_empty()).collect();
+        if ["todos los agentes", "todas las sesiones", "todos mis agentes", "all agents", "all sessions"]
+            .iter().any(|phrase| lower.contains(phrase)) && named_folder.is_none() {
+            return Self::Overview;
+        }
         let mut sessions: HashSet<String> = anchor
             .filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
             .map(str::to_owned).into_iter().collect();

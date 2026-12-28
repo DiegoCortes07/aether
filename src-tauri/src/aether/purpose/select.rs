@@ -25,6 +25,8 @@ pub(super) fn terms(text: &str) -> BTreeSet<String> {
         "del" | "las" | "los" | "mis" | "datos" | "por" | "cual" | "aqui" | "habiamos" | "hecho" | "puedo"
         | "hola" | "dias" | "buenos" | "buenas" | "tardes" | "noches" | "ver" | "haciendo" | "nuevo" | "nueva"
         | "cancela" | "terminado" | "olvidar" | "acerca" | "cosas" | "sentido" | "entre" | "todos" | "algo"
+        | "todas" | "sacaste" | "informacion" | "esas" | "habia" | "piensas" | "avises" | "vuelvas" | "avisar"
+        | "mismo" | "posteriormente" | "hacerlo" | "nosotros" | "cierto" | "corrige" | "cierta"
         | "tienes" | "conmigo" | "pedi" | "todavia" | "terminamos" | "donde" | "ibamos" | "recuerdas"
         | "proyecto" | "agente" | "sesion" | "proyectos" | "cambiado" | "cambie" | "opinion" | "prefiero"
         | "tema" | "falta" | "hacer" | "sigue" | "siguiente" | "paso" | "avanzar" | "esta" | "funcionando"
