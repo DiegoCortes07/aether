@@ -131,6 +131,7 @@ pub(super) fn show(db: &Store, r: &Record, now: u64) -> Result<String, String> {
         }
         if has_copies || report.parts.iter().any(|part| part.evidence.is_some()) {
             let _ = write!(out,"\nComparar las copias locales con el recibo: /compilar archivos {id}");
+            let _ = write!(out,"\nTiempos y muestras de la máquina: /compilar recursos {id}");
         }
         if newer_retry.is_none() && analysis::feedback(db, r).is_ok_and(|text| !text.is_empty()) {
             let _ = write!(out, "\nRevisar si la misión autora puede recibir los fallos nuevos: /compilar avisar {id}");

@@ -40,6 +40,7 @@ fn receive(_: &Path, slug: &str, id: u64, _: &str, want: &ExpectedIdentity, path
         failed_tests_complete: true, failures: vec![],
         versions: if platform == Platform::LinuxX64 { json!({"glibc_max":"2.35"}) } else { json!({}) },
         step_times_ms: json!({}),
+        resource_samples: Default::default(),
         destination: Some(path.unwrap().display().to_string()),
     };
     for n in 0..5 {

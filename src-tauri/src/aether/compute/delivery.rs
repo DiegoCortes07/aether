@@ -89,7 +89,7 @@ pub(super) fn summary(
             let smoke = "smoke ejecutado y aprobado";
             let _ = writeln!(out, "{} · {} bytes · SHA-256 {} · {}", file.name, file.bytes, file.sha256, smoke);
         }
-        if let Some(ms) = evidence.step_times_ms.get("total").and_then(serde_json::Value::as_u64) {
+        if let Some(ms) = super::compile::analysis::elapsed(evidence) {
             let _ = writeln!(out, "Duración observada: {} s", ms.div_ceil(1000));
         }
     }

@@ -12,6 +12,8 @@ Las órdenes de Compute se escriben directamente en el chat, sin pasar la petici
 
 El ID admite un prefijo no ambiguo de al menos ocho caracteres. La huella es la de la petición exacta, no el commit. Ninguna orden inicia una compilación local como alternativa. Ni recibir un binario ni ver la marca «verificada» equivale a autorizar una publicación o una integración.
 
+Con el recibo guardado, [`/compilar recursos <id>`](measurements.md) muestra tiempos y muestras del equipo de ejecución por etapa. Sin ID, `/compilar recursos` muestra el historial de este PC, no el del servidor.
+
 ## Una receta en tu Linux
 
 En una propuesta Linux vigente, `/compilar comprobar <id> <huella> <usuario> equipo` autoriza **una consulta SSH** antes de decidir. Envía la receta, los identificadores del proyecto e intento y el SHA, sin código, historial ni aprobación de ejecución. El nodo consulta el repositorio local, las versiones y cachés del proyecto, el espacio, la ocupación y systemd (incluida una sonda transitoria de aislamiento). No compila, no reserva plaza, no crea máquinas ni confiere permisos. Un fallo de clave bloquea el equipo.

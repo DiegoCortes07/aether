@@ -112,7 +112,7 @@ Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de C
 | Orden | Ejemplo | Qué hace |
 |---|---|---|
 | [`/compilar`](compute/chat.md) | `/compilar full en github` | Prepara pruebas y binarios de Windows y Linux para un commit publicado. Sin argumentos, muestra el historial. No compila en este PC. |
-| `/compilar destinos`, `recursos` | `/compilar destinos release` | Compara equipos para una receta o muestra medidas previas. Sin sondeos ni reservas. |
+| `/compilar destinos`, [`recursos [id]`](compute/measurements.md) | `/compilar recursos <id>` | Compara equipos para una receta o muestra medidas previas (con ID: ese trabajo; sin ID: este PC). Sin sondeos ni reservas. |
 | `/compilar comprobar`, `confirmar` | `/compilar comprobar <id> <huella> <usuario> equipo` | Consulta por SSH los requisitos de una propuesta Linux. No envía código ni aprueba el inicio. |
 | `/compilar ver`, `actualizar` | `/compilar actualizar <id>` | `ver` lee del PC. `actualizar` consulta el intento remoto; no lo relanza. |
 | [`/compilar recoger`](compute/artifacts.md), [`archivos`](compute/local-files.md) | `/compilar recoger <id> <huella> todos` | Recupera copias de Actions. Usa `windows` o `linux` para una de ellas y `linux` para el nodo. `archivos <id>` verifica lo guardado sin red. |

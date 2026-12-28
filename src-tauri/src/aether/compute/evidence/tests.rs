@@ -205,6 +205,7 @@ fn preserves_null_failed_tests_and_accepts_large_provider_ids() {
     assert_eq!(checked.failed_tests, None);
     assert!(checked.versions.is_null());
     assert!(checked.step_times_ms.is_null());
+    assert!(serde_json::to_value(&checked).unwrap().get("resource_samples").is_none());
 }
 
 #[test]
@@ -321,4 +322,31 @@ fn only_a_canonical_compatible_linux_abi_survives_version_filtering() {
     }
     assert!(safe_versions(None).is_null());
     assert!(compatible_glibc(&serde_json::json!({"glibc_max": 2.35})).is_none());
+}
+
+#[test]
+fn runner_samples_only_preserve_bounded_numbers_from_known_steps() {
+    let folder = TestFolder::new();
+    let identity = expected();
+    let mut value = receipt(&identity, &[]);
+    let sample = serde_json::json!({
+        "scope":"runner-v1","period_ms":2000,"count":3,
+        "memory":{"total_mib":8000,"start_free_mib":5100,"low_free_mib":1300},
+        "volume":{"total_mib":65000,"start_free_mib":22000,"low_free_mib":22001}
+    });
+    value["resource_samples"] = serde_json::json!({
+        "dependencies":sample, "full_suite":sample, "release_build":sample, "unknown":sample
+    });
+    value["resource_samples"]["full_suite"]["count"] = serde_json::json!(10001);
+    value["resource_samples"]["release_build"]["memory"]["label"] = serde_json::json!("untrusted");
+    value["resource_samples"]["release_build"]["volume"]["total_mib"] = serde_json::json!(1099511627776_u64);
+    let checked = validate(&make_archive(&folder, value, &[]), &identity, None).unwrap();
+    let saved = serde_json::to_value(&checked).unwrap();
+    assert_eq!(saved["resource_samples"], serde_json::json!({
+        "dependencies":{"scope":"runner-v1","period_ms":2000,"count":3,
+            "memory":sample["memory"],"volume":null},
+        "release_build":{"scope":"runner-v1","period_ms":2000,"count":3,
+            "memory":null,"volume":null}
+    }));
+    assert_eq!(serde_json::from_value::<ValidatedEvidence>(saved).unwrap(), checked);
 }

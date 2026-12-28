@@ -58,7 +58,7 @@ fn passing_receipt(record: &Record) -> Value {
             "outputs":platform.output_names().map(|name| json!({"name":name,"bytes":10,
                 "sha256":"d".repeat(64),"smoke":"passed","tested_on":platform})).collect::<Vec<_>>(),
             "missing_outputs":[],"all_outputs_present":true,"failed_tests":[],"failed_tests_complete":true,
-            "failures":[],"versions":(if platform == Platform::LinuxX64 { json!({"glibc_max":"2.34"}) } else { json!({}) }),"step_times_ms":{"total":1000},"destination":null
+            "failures":[],"versions":(if platform == Platform::LinuxX64 { json!({"glibc_max":"2.34"}) } else { json!({}) }),"step_times_ms":{"dependencies":1000,"full_suite":2020,"release_build":100},"destination":null
         }
     });
     json!({"state":"success","prepare":"success",
@@ -101,6 +101,7 @@ fn complete_saved_pair_exports_both_receipts_and_all_smoke_facts() {
     assert!(handoff.contains("glibc máxima observada: 2.34"));
     assert!(handoff.contains("smoke ejecutado y aprobado"));
     assert!(handoff.contains("no autoriza integrar"));
+    assert_eq!(handoff.matches("Duración observada: 4 s").count(), 2);
 }
 
 #[test]
@@ -124,4 +125,28 @@ fn a_linux_receipt_without_compatible_abi_cannot_be_handed_off_as_validated() {
         let repo = Checkout::new(&runner, Path::new("."));
         assert!(summary(&db, &repo, &project, ended.id()).is_err());
     }
+}
+
+#[test]
+fn runner_resources_are_an_offline_project_scoped_read_not_a_new_verdict() {
+    let (_temp, mut db, runner, project, active) = fixture(false);
+    let mut receipt = passing_receipt(&active);
+    receipt["parts"][0]["evidence"]["resource_samples"] = json!({
+        "full_suite":{"scope":"runner-v1","period_ms":2000,"count":3,
+            "memory":{"total_mib":8000,"start_free_mib":5100,"low_free_mib":1300},
+            "volume":null}
+    });
+    let ended = db.observe(&active, super::super::store::Observation::Finished(Outcome::Passed, &receipt), 103).unwrap();
+    let repo = Checkout::new(&runner, Path::new("."));
+    let args = format!("recursos {}", ended.id());
+    let view = super::super::compile::command(&mut db, &repo, &project, &args, || panic!()).unwrap();
+    assert!(view.contains("windows-x64"));
+    assert!(view.contains("linux-x64"));
+    assert!(view.contains("Pruebas · 2020 ms · 3 muestras"));
+    assert!(view.contains("RAM: 6700/8000 MiB ocupados"));
+    assert!(view.contains("Disco: sin muestra"));
+    assert!(view.contains("sin muestreo"));
+    assert!(super::super::compile::command(&mut db, &repo, "another-project", &args, || panic!()).is_err());
+    assert!(runner.calls.lock().unwrap().is_empty());
+    assert_eq!(db.lookup(&project, ended.id()).unwrap().receipt, ended.receipt);
 }

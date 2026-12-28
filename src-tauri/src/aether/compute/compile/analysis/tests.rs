@@ -10,7 +10,7 @@ fn failures(names: &[&str]) -> ValidatedEvidence {
         failed_tests:Some(names.iter().map(|s| s.to_string()).collect()), failed_tests_complete:true,
         failures:vec![FailureEvidence{step:"full_suite".into(),kind:FailureKind::Test,exit_code:Some(1)}],
         versions:json!({"image":"win25","image_version":"20261227.1","node":"v24","npm":"11","rustc":"1.93","cargo":"1.93"}),
-        step_times_ms:json!({}), destination:None,
+        step_times_ms:json!({}), resource_samples:Default::default(), destination:None,
     }
 }
 

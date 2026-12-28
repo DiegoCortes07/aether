@@ -7,7 +7,7 @@
 | Ver trabajos y recuperar una descarga | `/compilar`, después `/compilar ver <id>` | No, hasta consultar o recoger |
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Compilar en una VM Linux ya creada | `/equipos proyecto`, [preparación manual](manual-setup.md) | Registrar y preparar es local. La sonda confirmada usa SSH |
-| Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos`](measurements.md) | No |
+| Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
 | Encargar una tarea de Codex | [`/llevar`](continuity.md) | Solo se envía con aprobación del intento; requiere una cuenta remota propia |
 | Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |

@@ -3,6 +3,9 @@
 //! This module verifies provenance and file integrity only. It never executes an
 //! artifact, interprets logs as instructions, calls GitHub, or approves delivery.
 
+mod samples;
+pub(crate) use samples::{RunnerSamples, Usage};
+
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -110,6 +113,8 @@ pub(crate) struct ValidatedEvidence {
     pub failures: Vec<FailureEvidence>,
     pub versions: Value,
     pub step_times_ms: Value,
+    #[serde(default, skip_serializing_if = "RunnerSamples::is_empty")]
+    pub resource_samples: RunnerSamples,
     /// Set only when output files were copied to a new caller-owned directory.
     pub destination: Option<String>,
 }
@@ -172,6 +177,8 @@ struct ReceiptIdentity {
     failures: Vec<FailureRecord>,
     versions: Option<Value>,
     step_times_ms: Option<Value>,
+    #[serde(default)]
+    resource_samples: RunnerSamples,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +319,7 @@ pub(crate) fn validate_artifact(
         failures,
         versions: safe_versions(receipt.versions.as_ref()),
         step_times_ms: safe_metrics(receipt.step_times_ms.as_ref()),
+        resource_samples: receipt.resource_samples,
         destination: destination.map(|path| path.to_string_lossy().into_owned()),
     })
 }

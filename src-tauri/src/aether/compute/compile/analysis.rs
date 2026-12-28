@@ -276,7 +276,7 @@ pub(super) fn passed_flaky(db: &Store, r: &Record) -> Vec<FlakyPlatform> {
 
 /// Sum measured setup, full suite and build time only, not queue time,
 /// upload or time between human refreshes.
-pub(super) fn elapsed(e: &ValidatedEvidence) -> Option<u64> {
+pub(in crate::aether::compute) fn elapsed(e: &ValidatedEvidence) -> Option<u64> {
     ["dependencies","full_suite","release_build"].iter().try_fold(0u64, |sum,key|
         sum.checked_add(e.step_times_ms.get(*key)?.as_u64()?))
 }

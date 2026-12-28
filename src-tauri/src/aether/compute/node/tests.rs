@@ -43,6 +43,8 @@ fn only_a_receipt_for_these_exact_bytes_can_end_a_release() {
     let saved = db.lookup(&project,draft.id()).unwrap();
     assert_eq!(saved.receipt.as_ref().unwrap()["tested_on"],false);
     assert_eq!(saved.receipt.as_ref().unwrap()["active_secs"],137);
+    let resources = crate::aether::compute::compile::resources::summary(&db, &saved).unwrap();
+    assert!(resources.contains("137 s") && resources.contains("sin muestreo"));
     assert_eq!(saved.receipt.as_ref().unwrap()["spec_sha"],valid["spec_sha"]);
     assert_eq!(saved.handle.as_deref(),Some(draft.id()));
 }
