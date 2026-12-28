@@ -1,0 +1,223 @@
+//! Explicit fresh-session transfer. There is no resume path, implicit polling,
+//! execution from a model tool, or provider substitution in this controller.
+use super::{
+    machines::{self, Role},
+    remote::{self, Action, Target, Transport},
+    source::Checkout,
+    store::{Observation, Outcome, Phase, Record, Store},
+};
+use crate::assistant::policy::{content_danger, Danger};
+use aether_run::{agent::{AgentSpec, PROFILE_CODEX, VERSION}, sha256};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fmt::Write;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
+const RECIPE: &str = "codex-agent";
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    target: Target,
+    workspace: String,
+    summary: String,
+}
+
+fn workspace(repo: &Checkout<'_>) -> String {
+    sha256(repo.root.as_os_str().as_encoded_bytes())
+}
+
+fn route(r: &Record) -> Result<(Route,String),String> {
+    let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
+    let spec = AgentSpec {
+        version: VERSION, run: r.plan.run.clone(), profile: PROFILE_CODEX.into(), summary:saved.summary.clone(),
+    };
+    spec.validate().map_err(|_| INVALID)?;
+    let wire = remote::encode(&spec)?;
+    if saved.target.role != Role::Agent || saved.target.profile.is_none()
+        || saved.target.machine != spec.run.destination || saved.target.wire_sha != sha256(wire.as_bytes())
+    {
+        return Err(INVALID.into());
+    }
+    Ok((saved,wire))
+}
+
+fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) -> Result<Record,String> {
+    let (prefix, summary) = args.split_once(" -- ").ok_or(HELP)?;
+    let words: Vec<_> = prefix.split_whitespace().collect();
+    let (machine, sha) = match words.as_slice() {
+        [machine, "codex"] => (*machine, None),
+        [machine, "codex", sha] => (*machine, Some(*sha)),
+        _ => return Err(HELP.into()),
+    };
+    let summary = summary.trim();
+    if summary.is_empty() || !matches!(content_danger(summary), Danger::None) {
+        return Err("escribe una tarea acotada, sin secretos ni instrucciones de alto riesgo".into());
+    }
+    let commit = repo.select(sha)?;
+    db.writable()?;
+    machines::initialize(&db.conn)?;
+    let expires = now.saturating_add(remote::EXPIRY);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let spec = AgentSpec::new(&id, project, &commit, machine, PROFILE_CODEX, summary,
+        expires.saturating_add(4 * 60 * 60 * 1000))
+        .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
+    let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary };
+    db.propose(spec.run, json!(route), now, expires)
+}
+
+/// Never infer an exit from silence or an arbitrary provider message. Refusal
+/// means "not launched" only for typed pre-admission rejections of this start.
+fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u64) -> Result<Record,String> {
+    if start && reply["ok"] == false {
+        let error = &reply["error"];
+        if let (Some(code), Some(reason)) = (error["code"].as_str(),error["reason"].as_str()) {
+            if matches!((code,reason), ("refused","agent_worker_busy")
+                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally"
+                    | "project_not_allowed" | "permit_expired" | "approval_missing_mismatched_or_expired"))
+            {
+                return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now);
+            }
+        }
+    }
+    let value = &reply["result"];
+    let state = value["state"].as_str().unwrap_or_default();
+    let code = value["exit_code"].as_i64();
+    let reason = value["reason"].as_str();
+    if reply["ok"] != true || value["run"] != r.id() || value["attempt"] != 1
+        || value["epoch"] != r.plan.run.epoch || value["spec_sha"] != digest
+        || !value.as_object().is_some_and(|o| o.len() == 8 && o.contains_key("exit_code")
+            && o.contains_key("quota_until_ms") && o.contains_key("reason"))
+        || !value["quota_until_ms"].is_null() || (!value["exit_code"].is_null() && code.is_none())
+        || (!value["reason"].is_null() && reason.is_none())
+    {
+        return db.observe(r,Observation::Unknown,now);
+    }
+    let held = r.receipt.as_ref().is_some_and(|v| v["reason"] == "quota");
+    let outcome = match (state,reason,code) {
+        ("waiting",Some("quota"),Some(1..=255)) => None,
+        ("ended",Some("quota_stopped_by_user"),Some(1..=255)) if r.stop_requested => Some(Outcome::Cancelled),
+        _ if held => return db.observe(r,Observation::Unknown,now),
+        ("accepted" | "running",None,None) => None,
+        ("stopping",None,None) if r.stop_requested => None,
+        ("ended",Some("cancelled"),None) if r.stop_requested => Some(Outcome::Cancelled),
+        ("ended",Some("completed"),Some(0)) => Some(Outcome::Passed),
+        ("ended",Some("agent_failed"),None | Some(1..=255)) => Some(Outcome::Failed),
+        _ => return db.observe(r,Observation::Unknown,now),
+    };
+    let receipt = json!({"state":state,"reason":reason,"exit_code":code,"spec_sha":digest,"attempt":1});
+    match outcome {
+        Some(result) => remote::finish(db,r,result,&receipt,now),
+        None => db.observe(r,Observation::Progress(r.id(), &receipt),now),
+    }
+}
+
+fn state(r:&Record, now:u64) -> &'static str {
+    let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
+    match r.phase {
+        Phase::Proposed if now >= r.plan.expires_ms => "propuesta vencida; no se envió",
+        Phase::Proposed => "propuesta local · no se ha enviado",
+        Phase::Offered | Phase::Uncertain => "no se sabe si está ejecutándose; consulta el mismo id, no repitas",
+        Phase::Active if r.stop_requested => "parada solicitada; falta confirmación",
+        Phase::Active if reason == Some("quota") => "en espera por cuota · sin reintento, cambio de cuenta ni gasto extra",
+        Phase::Active if now >= r.plan.run.permit.deadline_ms => "plazo vencido · no se sabe si terminó; actualiza",
+        Phase::Active => "aceptado por el equipo · sin resultado final",
+        Phase::Ended => match r.outcome {
+            Some(Outcome::Passed) => "Codex terminó · no demuestra pruebas ni integración",
+            Some(Outcome::Cancelled) if reason == Some("quota_stopped_by_user") => "espera por cuota cerrada por ti",
+            Some(Outcome::Cancelled) => "cancelado",
+            Some(Outcome::Failed) => "Codex falló · revisa el equipo; no se reintentará",
+            Some(Outcome::Refused) if reason == Some("commit_not_available_locally") => "rechazado: falta el commit en el equipo",
+            Some(Outcome::Refused) if reason == Some("agent_worker_busy") => "rechazado: hay otro encargo sin cerrar en el equipo",
+            Some(Outcome::Refused) => "rechazado antes de iniciar · revisa usuario, perfil, permisos y plazo",
+            _ => "resultado incompleto",
+        }
+    }
+}
+
+fn show(r:&Record,now:u64) -> Result<String,String> {
+    let (saved,_) = route(r)?;
+    let target = saved.target;
+    let info = target.profile.as_ref().ok_or(INVALID)?;
+    let id = r.id();
+    let key = r.challenge();
+    let mut out = format!("Codex · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
+        state(r,now), target.describe(),info.describe(),r.plan.run.project,r.plan.run.source_sha);
+    if r.phase == Phase::Proposed && r.plan.expires_ms > now {
+        let _ = write!(out,"\nResumen guardado localmente; se enviará al confirmar: «{}»\
+            \nSesión nueva · máximo 4 h · el commit debe estar allí. El modelo podrá leer el proyecto y usar la red de su servicio.\
+            \nConfirma solo si el equipo es de confianza y la cuenta usa tu suscripción sin cargos adicionales. No puedo verificar la facturación.\
+            \nVence en {} s · /llevar confirmar {id} {key} {} {} sin-pago",
+            saved.summary,(r.plan.expires_ms-now).div_ceil(1000),target.user,info.session_alias);
+    } else if !matches!(r.phase,Phase::Proposed | Phase::Ended) {
+        let _ = write!(out,"\n/llevar actualizar {id}");
+    }
+    if r.phase != Phase::Ended {
+        let _ = write!(out,"\n/llevar cancelar {id} {key}");
+    }
+    Ok(out)
+}
+
+pub(super) fn absence(db:&Store, project:Option<&str>, now:u64) -> Result<String,String> {
+    let mut out = String::from("Ausencia · último estado guardado en este PC. No se ha consultado ningún equipo.");
+    let mut count = 0;
+    for r in db.history(project,super::store::History::Agent)? {
+        if r.plan.run.recipe.name != RECIPE || (r.phase == Phase::Proposed && r.plan.expires_ms <= now) { continue; }
+        let _ = write!(out,"\n{:.12} · {} · {:.12} · {} · hace {} min",
+            r.id(),r.plan.run.destination,r.plan.run.source_sha,state(&r,now),now.saturating_sub(r.changed_ms)/60_000);
+        count += 1;
+    }
+    if count == 0 { out.push_str("\nSin encargos recientes de Codex."); }
+    out.push_str("\n/llevar ver <id> · /llevar actualizar <id> consulta el equipo autorizado. Sin avisos externos ni reemplazo automático.");
+    Ok(out)
+}
+
+pub(super) fn command(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:impl Fn()->u64,
+    request:&Transport<'_>, idle:impl FnOnce()->Result<(),String>,
+) -> Result<String,String> {
+    if args.len() > 4608 || args.chars().any(char::is_control) { return Err(HELP.into()); }
+    let words: Vec<_> = args.split_whitespace().collect();
+    let (id,action) = match words.as_slice() {
+        ["ver",id] => return show(&db.lookup(project,id)?,now()),
+        ["actualizar",id] => (*id,Action::Status),
+        ["cancelar",id,key] => (*id,Action::Stop(key)),
+        ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
+        _ if args.contains(" -- ") => {
+            idle()?;
+            return show(&propose(db,repo,project,args,now())?,now());
+        }
+        _ => return Err(HELP.into()),
+    };
+    let r = db.lookup(project,id)?;
+    let (saved,wire) = route(&r)?;
+    let target = &saved.target;
+    if let Action::Stop(key) = action {
+        if r.phase == Phase::Proposed && r.challenge() == key {
+            return show(&db.request_stop(&r,now())?,now());
+        }
+    }
+    if matches!(action,Action::Start(_)) {
+        let profile = target.profile.as_ref().ok_or(INVALID)?;
+        if words[3] != target.user || words[4] != profile.session_alias || saved.workspace != workspace(repo)
+            || !matches!(content_danger(&saved.summary), Danger::None)
+        {
+            return Err("la carpeta, cuenta o sesión no coincide con la propuesta; no se envió nada".into());
+        }
+        repo.select(Some(&r.plan.run.source_sha))?;
+        idle()?;
+    }
+    let response = remote::send(db,&r,target,&wire,action,&now,request)?;
+    let saved = update(db,&response.record,&response.value.unwrap_or_default(),
+        &target.wire_sha,matches!(action,Action::Start(_)),now())?;
+    let mut view = show(&saved,now())?;
+    if response.blocked {
+        view.push_str("\nSSH rechazó la huella. Equipo bloqueado: revisa /equipos antes de volver a consultar.");
+    }
+    Ok(view)
+}

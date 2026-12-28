@@ -28,6 +28,6 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 
 - `/equipos`: equipos, identidad SSH y permisos. No pegues claves privadas en el chat.
 - `/gasto`: límites de máquinas. Se distingue de `/cost` (modelos) y `/budget` (sus topes).
-- `/llevar` y `/ausencia`: continuidad en una máquina de confianza; no son permisos para alquilar recursos.
+- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. No alquilan equipos ni migran una sesión.
 
 `/comp` sigue completando `/compact` y `/computer` conserva su función.

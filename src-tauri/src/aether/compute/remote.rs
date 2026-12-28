@@ -111,6 +111,18 @@ impl Target {
 
     fn reserve(&self, db: &Connection, run: &Run, wire: &str) -> Result<(),String> {
         if Self::bind(db,run,self.role,wire)? != *self { return Err(CHANGED.into()); }
+        // A quota hold or an ambiguous acknowledgement is still a writer.
+        // This is in the same IMMEDIATE transaction as the single offer.
+        if run.recipe.name == "codex-agent" {
+            let busy: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND recipe='codex-agent'
+                    AND state IN ('offered','active','uncertain'))",
+                [&run.project], |row| row.get(0))
+                .map_err(|_| "no se pudo comprobar la titularidad del encargo")?;
+            if busy {
+                return Err("ya hay un agente remoto sin cerrar en este proyecto; revisa /ausencia".into());
+            }
+        }
         // Aliases for the same host must not bypass admission control.
         let busy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN compute_machines m ON r.destination=m.machine_id
@@ -157,6 +169,7 @@ pub(super) fn send(
     let machine = target.current(&db.conn,&old.plan.run)?;
     let account = sha256(encode(target)?.as_bytes());
     let mut message = json!({"v":1,"rid":old.revision,"run":old.id(),"attempt":1,"epoch":old.plan.run.epoch});
+    if target.role == Role::Agent { message["spec_sha"] = json!(target.wire_sha); }
     let (r,verb) = match action {
         Action::Start(key) => {
             if old.phase != Phase::Proposed || key != old.challenge() || old.plan.expires_ms <= now() {
@@ -177,8 +190,10 @@ pub(super) fn send(
         Action::Status => (old,"status"),
         Action::Stop(key) => {
             if key != old.challenge() { return Err("huella incorrecta; no se envió nada".into()); }
-            message["mode"] = json!("stop");
-            message["grace_s"] = json!(15);
+            if target.role == Role::Build {
+                message["mode"] = json!("stop");
+                message["grace_s"] = json!(15);
+            }
             let intent = if old.stop_requested { old } else { db.request_stop(&old,now())? };
             (intent,"cancel")
         }
