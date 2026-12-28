@@ -65,7 +65,9 @@ fn a_draft_never_publishes_or_consults_github_and_requires_a_tracking_ref() {
 fn dirty_head_is_not_selected_silently_but_an_explicit_commit_is_exact() {
     let git = Local { dirty: true, ..Local::default() };
     let repo = Checkout::new(&git, Path::new("."));
-    assert!(repo.select(None).is_err());
+    let error = repo.select(None).unwrap_err();
+    assert!(error.contains(SHA) && error.contains("copia esté limpia"), "{error}");
+    assert!(!error.contains("/compilar") && !error.contains("github"), "{error}");
     assert_eq!(repo.select(Some(SHA)).unwrap(), SHA);
     for bad in ["HEAD", "main", "-v", "12345678", CONTROL] { assert!(repo.select(Some(bad)).is_err()); }
 }

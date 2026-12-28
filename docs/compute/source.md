@@ -1,6 +1,6 @@
 # Qué commit usa Compute
 
-Una propuesta consulta solo Git local. Sin un SHA explícito exige que la copia esté limpia, incluidos los archivos no seguidos. Si hay modificaciones, muestra el commit guardado para que puedas elegirlo deliberadamente. **No** se incluyen cambios sin confirmar.
+Una propuesta consulta solo Git local. Sin un SHA explícito exige que la copia esté limpia, incluidos los archivos no seguidos. Si hay modificaciones, muestra el commit guardado para que puedas elegirlo deliberadamente. **No** se incluyen cambios sin confirmar. Si eliges el SHA, conserva la misma orden y destino. No pases de un equipo privado a Actions para resolver una advertencia de copia sucia. Para la entrega y el aviso al autor se sigue necesitando una copia limpia.
 
 Las carpetas de trabajo que comparten el mismo directorio Git común usan un identificador de proyecto local. Copias distintas no heredan los permisos. Mover una copia puede exigir volver a asociarla. No se envía la ruta local al proveedor.
 

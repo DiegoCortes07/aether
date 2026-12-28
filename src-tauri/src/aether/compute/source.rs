@@ -81,7 +81,8 @@ impl<'a> Checkout<'a> {
         let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"].map(str::to_owned);
         if !matches!(self.runner.compute_listing(&args, self.root), Ok((0, output)) if output.is_empty())
             || self.oid("HEAD").as_ref() != Some(&head) {
-            return Err(format!("no puedo asegurar que la copia esté limpia. No subiré tus cambios. Para usar solo el commit guardado: /compilar full {head}"));
+            return Err(format!("no puedo asegurar que la copia esté limpia. No se envió nada. \
+                Commit observado: {head}. Si la orden admite un SHA explícito, usarlo excluye los cambios locales."));
         }
         Ok(head)
     }
