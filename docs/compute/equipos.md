@@ -78,3 +78,5 @@ Este paso es **opcional** y distinto de pedir una compilación o tarea. Si el co
 6. `/equipos enviar cancelar <id> <huella>` descarta la propuesta o cierra el seguimiento local. No interrumpe otra ventana que esté transmitiendo ni borra copias remotas; el nodo podrá retirar una preparación incompleta vencida.
 
 Tras un acuse final puedes proponer `/compilar` o `/llevar` para el mismo SHA y destino. Cada operación pide su propia confirmación.
+
+Para incluir cambios aún sin commit, empieza por [una instantánea privada](snapshot.md): `/equipos instantanea` desde la raíz del proyecto. Crear ese commit solo guarda objetos en tu Git local. La transferencia sigue necesitando otra propuesta, un permiso por equipo y proyecto y la confirmación del historial exacto. No se publica ninguna rama.

@@ -78,7 +78,8 @@ impl<'a> Checkout<'a> {
             return Ok(commit.to_owned());
         }
         let head = self.oid("HEAD").ok_or("el proyecto aún no tiene un commit")?;
-        if self.git(&["status", "--porcelain=v1", "--untracked-files=normal"]).as_deref() != Some("")
+        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"].map(str::to_owned);
+        if !matches!(self.runner.compute_listing(&args, self.root), Ok((0, output)) if output.is_empty())
             || self.oid("HEAD").as_ref() != Some(&head) {
             return Err(format!("no puedo asegurar que la copia esté limpia. No subiré tus cambios. Para usar solo el commit guardado: /compilar full {head}"));
         }

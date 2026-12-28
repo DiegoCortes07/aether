@@ -16,6 +16,7 @@ pub(super) mod pack;
 mod placement;
 mod private;
 mod remote;
+mod snapshot;
 mod source;
 mod spending;
 mod ssh;
@@ -79,12 +80,14 @@ impl Aether {
             "equipos" => {
                 let (folder, args) = compile::folder_prefix(args, selected)?;
                 let verb = args.split_whitespace().next();
-                if matches!(verb, Some("enviar" | "permiso" | "proyecto")) {
+                if matches!(verb, Some("enviar" | "instantanea" | "permiso" | "proyecto")) {
                     let path = self.compute_folder(folder.ok_or("selecciona un proyecto o usa /equipos @\"ruta absoluta\"")?)?;
                     let repo = Checkout::new(self.runner.as_ref(), &path);
                     let project = db.project(&repo.project_key()?)?;
                     if args == "proyecto" {
                         format!("Identificador de proyecto para la política del nodo: {project}")
+                    } else if verb == Some("instantanea") {
+                        snapshot::command(&db, &repo, &project, args["instantanea".len()..].trim_start())?
                     } else if verb == Some("enviar") {
                         upload::command(&mut db, &repo, &project, args["enviar".len()..].trim_start(), now_ms, &ssh::request)?
                     } else {

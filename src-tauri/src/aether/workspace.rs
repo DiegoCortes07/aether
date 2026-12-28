@@ -132,7 +132,9 @@ pub trait Runner: Send + Sync {
 
     /// Bounded NUL-delimited listings may legitimately exceed the ordinary 64 KiB cap.
     fn compute_listing(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
-        self.run_readonly_git(args, cwd)
+        let mut command = vec!["--no-replace-objects".into(), "-c".into(), "core.fsmonitor=false".into()];
+        command.extend_from_slice(args);
+        self.run_readonly_git(&command, cwd)
     }
 
     /// Git for an explicitly confirmed read-only worktree; production overrides this with safer config isolation.
@@ -249,12 +251,26 @@ impl Runner for SystemRunner {
             || !args.iter().any(|s| s == "-z") {
             return Err("se esperaba una lista de rutas de Git".into());
         }
+        if args[0] == "status" {
+            // Even status can execute clean filters or recurse into a submodule.
+            // Reject their presence before examining a selected working tree.
+            let config = ["config", "--no-includes", "--name-only", "--get-regexp",
+                r"^(filter\.|include(if)?\.|core\.(worktree|sparsecheckout)$)"].map(str::to_owned);
+            let (code, matched) = self.exec_up_to(OUTPUT_LIMIT, "git", &config, cwd, ChildPolicy::ReadOnlyGit, None)?;
+            if code != 1 || !matched.is_empty() { return Err("configuración Git incompatible con Compute".into()); }
+            let index = ["ls-files", "--stage", "-z"].map(str::to_owned);
+            let (code, paths) = self.exec_up_to(LONG_LIMIT, "git", &index, cwd, ChildPolicy::ReadOnlyGit, None)?;
+            if code != 0 || paths.split_terminator('\0').any(|record| record.starts_with("160000 ")) {
+                return Err("no se puede comprobar el índice local sin submódulos".into());
+            }
+        }
         let mut cmd = vec!["--no-replace-objects".into(), "--no-optional-locks".into(),
             "-c".into(), "core.untrackedCache=false".into()];
         if let Some(mode) = self.cached_autocrlf(cwd) {
             cmd.extend(["-c".to_owned(), format!("core.autocrlf={mode}")]);
         }
         cmd.extend_from_slice(args);
+        if args[0] == "status" { cmd.push("--ignore-submodules=all".to_owned()); }
         self.exec_up_to(LONG_LIMIT, "git", &cmd, cwd, ChildPolicy::ReadOnlyGit, None)
     }
 
