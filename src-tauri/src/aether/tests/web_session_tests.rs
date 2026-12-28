@@ -204,7 +204,7 @@ fn bidirectional_taint_blocks_local_tools_after_web_and_web_after_local_read() {
     // 2. After a local read succeeds in a turn, outgoing web_search is refused.
     let r2 = rig(&[], none());
     let read_then_web = serde_json::json!({"calls":[
-        {"tool":"read_file","args":{"folder":r2.folder(),"path":"notes.md"}},
+        {"tool":"read_file","args":{"folder":r2.folder.to_string_lossy(),"path":"notes.md"}},
         {"tool":"web_search","args":{"query":"calendario de eclipses"}}
     ]}).to_string();
     {

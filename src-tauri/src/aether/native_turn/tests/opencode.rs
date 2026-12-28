@@ -505,14 +505,14 @@ impl NativeRunner for RecoverOpenCodeMarkup {
         -> Result<NativeAnswer, AssistantError>
     {
         let _client = Mcp::open(&req.mcp_config);
-        let cursor = uuid::Uuid::from_u128(75).to_string();
+        let cursor = "ses_opencode_markup_75";
         match self.attempts.fetch_add(1, Ordering::SeqCst) {
             0 => {
-                session.observe(&cursor);
+                session.observe(cursor);
                 answer("Remembered.")
             }
             1 => {
-                assert_eq!(session.resume.as_deref(), Some(cursor.as_str()));
+                assert_eq!(session.resume.as_deref(), Some(cursor));
                 *self.rejected_bridge.lock().unwrap() = Some(req.mcp_config.clone());
                 emit("DISCARDED_OPENCODE_MARKUP");
                 Err(AssistantError::new(crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"))

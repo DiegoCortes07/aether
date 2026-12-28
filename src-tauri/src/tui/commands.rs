@@ -72,7 +72,6 @@ pub(crate) const COMMANDS: [Command; 84] = [
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
     Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
     Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
-    Command { name: "web", usage: "/web [status|modo auto|preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]", about: "configura y prueba la búsqueda web; nunca muestra la clave", takes_args: true },
     Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
     Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
     Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },
@@ -100,6 +99,8 @@ pub(crate) const COMMANDS: [Command; 84] = [
     // After `status`, `send` and `stop`: `/s`, `/se` and `/st` still complete to `/status`, `/send` and `/status`.
     Command { name: "setup", usage: "/setup", about: "diagnóstico del entorno y cómo configurar proveedor, claves y raíces", takes_args: false },
     Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    // After `watch`, so `/w` still completes to `/watch` as it did before `/web` existed.
+    Command { name: "web", usage: "/web [status|modo auto|preguntar|siempre|local|proveedor auto|exa|tavily|clave-archivo <ruta>|sin-clave|probar]", about: "configura y prueba la búsqueda web; nunca muestra la clave", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.
     Command { name: "alias", usage: "/alias <agente> [nombre]", about: "pone nombre a una terminal en este equipo; sin nombre, se lo quita", takes_args: true },

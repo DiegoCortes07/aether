@@ -2207,6 +2207,16 @@ fn codex_discard_after_reads(count: usize, recovery: &str) -> (Rig, Arc<Fake>, A
     (r, fake, envelope)
 }
 
+/// The reply is the answer and, after it, the offer to look on the web that a turn answered from local documents makes.
+/// Both are said once and both are kept, in that order and with nothing else.
+fn said_with_the_web_offer(r: &Rig, reply: &str) {
+    let says = r.final_says();
+    assert_eq!(says.join("\n\n"), reply);
+    assert_eq!((says.len(), says[1].as_str()), (2, "Respondí con documentos locales. ¿Lo busco en internet?"));
+    let kept: Vec<String> = r.aether.history().iter().rev().take(2).rev().map(|turn| turn.text.clone()).collect();
+    assert_eq!(kept, says);
+}
+
 #[test]
 fn codex_discard_answers_from_the_read_in_the_same_turn_without_replaying_it() {
     let (r, fake, envelope) = codex_discard_after_reads(18, r#"{"say":"La memoria usa un índice local."}"#);
@@ -2214,8 +2224,7 @@ fn codex_discard_answers_from_the_read_in_the_same_turn_without_replaying_it() {
     let reply = r.aether.say(question).unwrap().reply;
     assert!(reply.starts_with("La memoria usa un índice local."), "{reply}");
     assert!(reply.contains("Fuentes consultadas") && reply.contains("Lectura de archivos"), "{reply}");
-    assert_eq!(r.final_says(), [reply.clone()]);
-    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    said_with_the_web_offer(&r, &reply);
     assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
     assert_eq!(tool_starts(&r), 18);
     let prompt = &envelope.prompts()[0];
@@ -2232,7 +2241,7 @@ fn codex_discard_never_dispatches_a_call_from_the_last_ask() {
     assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "list_workspaces")));
     assert!(reply.contains("Lectura de archivos") && !reply.contains("NOT_AN_ANSWER"), "{reply}");
     assert!(!reply.contains("No pude pensar ahora") && !reply.contains("Vuelve a preguntarme"), "{reply}");
-    assert_eq!(r.final_says(), [reply]);
+    said_with_the_web_offer(&r, &reply);
 }
 
 #[test]
@@ -3535,8 +3544,7 @@ fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
     let reply = r.aether.say("Check the notes.").unwrap().reply;
     assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
     assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
-    assert_eq!(r.final_says(), [reply.clone()]);
-    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    said_with_the_web_offer(&r, &reply);
     assert_eq!(tool_starts(&r), 3);
 }
 

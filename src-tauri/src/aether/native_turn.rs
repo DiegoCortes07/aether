@@ -1259,10 +1259,16 @@ impl Aether {
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst) {
                     let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+                    if owed {
+                        // A halfway stop while agents are still owed is discarded, never flushed ahead of the next Ask card.
+                        *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    }
                     if !answer.text.trim().is_empty() {
-                        let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
-                        if draft.is_empty() { draft.push(&answer.text); }
-                        draft.push("\n\n");
+                        if !owed {
+                            let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
+                            if draft.is_empty() { draft.push(&answer.text); }
+                            draft.push("\n\n");
+                        }
                         tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
                     }
                     self.publish_tasks(remaining.labels());

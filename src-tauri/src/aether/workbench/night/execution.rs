@@ -5,8 +5,8 @@ use super::Executor;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecutionTarget {
     #[default]
     Local,
@@ -14,6 +14,52 @@ pub enum ExecutionTarget {
         node_id: String,
         endpoint_ref: String,
     },
+}
+
+impl<'de> Deserialize<'de> for ExecutionTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let kind = map
+            .remove("kind")
+            .ok_or_else(|| D::Error::missing_field("kind"))?;
+        let kind = kind
+            .as_str()
+            .ok_or_else(|| D::Error::custom("kind must be a string"))?;
+        match kind {
+            "local" => {
+                if let Some(extra) = map.keys().next() {
+                    return Err(D::Error::unknown_field(extra, &["kind"]));
+                }
+                Ok(Self::Local)
+            }
+            "remote_node" => {
+                let node_id = map
+                    .remove("node_id")
+                    .ok_or_else(|| D::Error::missing_field("node_id"))?;
+                let endpoint_ref = map
+                    .remove("endpoint_ref")
+                    .ok_or_else(|| D::Error::missing_field("endpoint_ref"))?;
+                if let Some(extra) = map.keys().next() {
+                    return Err(D::Error::unknown_field(
+                        extra,
+                        &["kind", "node_id", "endpoint_ref"],
+                    ));
+                }
+                let node_id = serde_json::from_value(node_id).map_err(D::Error::custom)?;
+                let endpoint_ref =
+                    serde_json::from_value(endpoint_ref).map_err(D::Error::custom)?;
+                Ok(Self::RemoteNode {
+                    node_id,
+                    endpoint_ref,
+                })
+            }
+            other => Err(D::Error::unknown_variant(other, &["local", "remote_node"])),
+        }
+    }
 }
 
 impl ExecutionTarget {

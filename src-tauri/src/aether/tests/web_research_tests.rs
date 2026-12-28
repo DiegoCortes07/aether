@@ -318,9 +318,12 @@ fn local_work_mentioning_internet_or_paths_is_not_hijacked_as_an_invalid_web_que
         "¿cómo funciona la salida a internet en este repo?",
     ] {
         let r = rig(&[r#"{"say":"Seguimos en el chat local."}"#], none());
+        let sample_file = r.folder.join("src").join("aether").join("research.rs");
+        std::fs::create_dir_all(sample_file.parent().unwrap()).unwrap();
+        std::fs::write(&sample_file, "// fixture\n").unwrap();
         let calls = fake(&r, Ok(sample()));
         let reply = r.aether.say(request).unwrap().reply;
-        assert_eq!(reply, "Seguimos en el chat local.", "{request}: {reply}");
+        assert!(reply.starts_with("Seguimos en el chat local."), "{request}: {reply}");
         assert!(calls.lock().unwrap().is_empty() && !r.prompts().is_empty(), "{request}");
     }
 

@@ -758,8 +758,7 @@ mod responses_tests {
         assert_eq!(parser.frame(r#"{"type":"response.output_text.annotation.added","annotation":{}}"#, &mut emit).unwrap(), false);
         assert_eq!(parser.frame(r#"{"type":"response.output_text.done"}"#, &mut emit).unwrap(), false);
         assert_eq!(parser.frame(r#"{"type":"response.function_call_arguments.done"}"#, &mut emit).unwrap(), false);
-        assert!(visible.is_empty());
-
         assert_eq!(parser.frame(r#"{"type":"response.unknown_event"}"#, &mut emit).unwrap_err().code, "invalid");
+        assert!(visible.is_empty());
     }
 }

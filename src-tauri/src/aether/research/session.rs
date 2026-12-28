@@ -279,7 +279,8 @@ impl Aether {
                 s.pending = None;
                 s.switch_ready = false;
                 s.offer = request.as_ref()
-                    .filter(|_| validate_query(user).is_ok() && !is_capability_question(user) && super::provider_intent::detect(user).is_none())
+                    .filter(|_| action(user).is_none() && validate_query(user).is_ok()
+                        && !is_capability_question(user) && super::provider_intent::detect(user).is_none())
                     .map(|r| Input::Search(user.into(), r.choice));
             }
         });

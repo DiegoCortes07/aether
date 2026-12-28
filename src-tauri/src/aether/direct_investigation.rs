@@ -26,11 +26,18 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
-        let same = |arg: &str, expected: &str| call.args[arg].as_str().is_some_and(|s| {
-            s == s.trim() && (s == expected || (cfg!(windows) && s.replace('\\', "/") == expected.replace('\\', "/")))
+        let same = |arg: &str, expected: &str, ignore_case: bool| call.args[arg].as_str().is_some_and(|s| {
+            if s != s.trim() { return false; }
+            if s == expected { return true; }
+            if cfg!(windows) {
+                let (a, b) = (s.replace('\\', "/"), expected.replace('\\', "/"));
+                if ignore_case { a.eq_ignore_ascii_case(&b) } else { a == b }
+            } else {
+                false
+            }
         });
         let allowed = call.tool == "read_file"
-            && self.files.iter().any(|(folder, path)| same("folder", folder) && same("path", path))
+            && self.files.iter().any(|(folder, path)| same("folder", folder, true) && same("path", path, false))
             && (call.args.get("cursor").is_some()
                 || (call.args.get("startLine").is_some() && call.args.get("endLine").is_some()));
         (!allowed).then_some("Solo se permite read_file por rango o cursor en las fuentes solicitadas.")

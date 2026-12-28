@@ -8139,7 +8139,8 @@ mod wave2_reliability_tests {
 
     #[test]
     fn parse_evidence_args_extended_error_lists_gentle_shell_without_echoing_value() {
-        let ok = parse_evidence_args(&serde_json::json!({"source": "gentle-shell"}), true)
+        let gentle = serde_json::json!({"source": "gentle-shell"});
+        let ok = parse_evidence_args(&gentle, true)
             .ok()
             .expect("gentle-shell accepted");
         assert!(matches!(ok.source, Some(Source::Pi)));

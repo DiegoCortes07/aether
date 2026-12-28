@@ -7,7 +7,7 @@ use crate::web_research::{self, prose, Citation, NativeAnswer, NativeSearch};
 use super::investigation_intent::fold as fold_ascii;
 
 mod session;
-pub(super) use session::State;
+pub(super) use session::{State, action};
 pub(crate) use session::web_evidence;
 use web_research::settings::{self, Mode, Provider as Choice};
 

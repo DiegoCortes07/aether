@@ -89,6 +89,7 @@ impl Terminals for Host {
         self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request)
     }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> { self.log.lock().unwrap().push(format!("spawn {program} {cwd}")); Ok("n".into()) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, _: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> { self.spawn(program, cwd, title) }
 }
 
 pub(super) struct Rig {
