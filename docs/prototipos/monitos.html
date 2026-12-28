@@ -72,7 +72,7 @@ button:hover { filter: brightness(1.1) }
 
 <header class="opening">
   <h1>Nuevos monitos para AETHER</h1>
-  <p>El de Claude marca el estilo: cuerpo macizo, ojos en hueco y un solo rasgo propio. Los demás siguen ahora esa regla, y cada sprite grande es el mismo monito de la lista con más detalle. El programa no cambia hasta que elijas.</p>
+  <p>El de Claude marca el estilo: cuerpo macizo, ojos en hueco y un solo rasgo propio. Los demás siguen ahora esa regla, y cada sprite grande es el mismo monito de la lista con más detalle. Elegiste todos los nuevos, con puntos en todas partes: es lo que aparece marcado y lo que dibuja el programa.</p>
   <nav class="family" id="family" aria-label="Ir a un monito"></nav>
 </header>
 
@@ -93,12 +93,12 @@ button:hover { filter: brightness(1.1) }
     <button id="copy" type="button">Copiar para el chat</button>
   </div>
   <div>
-    <h2>Antes de decidir</h2>
+    <h2>Cómo están hechos</h2>
     <ul>
-      <li>Todos ocupan lo mismo que hoy, así que ninguna pantalla se mueve.</li>
+      <li>Todos ocupan lo mismo que los de antes, así que ninguna pantalla se mueve.</li>
       <li>Los nuevos de la lista dejan libre la primera fila de puntos, como el de Claude. Así no se tocan cuando hay muchas sesiones.</li>
-      <li>«Puntos» es el estilo de la lista al doble de tamaño. «Píxel» es más sólido y se distingue mejor de lejos.</li>
-      <li>En Colonia el monito va delante de un paisaje pintado, donde los puntos no caben. Ahí irá siempre el de píxel, salvo que dejes el de hoy.</li>
+      <li>«Puntos» es el estilo de la lista al doble de tamaño. «Píxel» queda aquí solo para comparar.</li>
+      <li>En Colonia el monito va delante de un paisaje pintado. Lleva detrás una sombra de su propio color para que los puntos no se pierdan delante del sol. Cuando el agente termina, cierra los ojos.</li>
       <li>Con puntos, cada celda admite un solo color. Por eso los cuerpos son lisos y el color cambia por zonas, como en las hojas de la rosa.</li>
       <li>Las sesiones, los tiempos y los avisos de la pantalla son de ejemplo.</li>
     </ul>
@@ -107,11 +107,12 @@ button:hover { filter: brightness(1.1) }
 
 <script>
 // ---------- The drawings ----------
-// today:  what `src-tauri/src/tui/sprite.rs` has: `mini` in braille and `sprite` in half-block pixels.
+// today:  what the program had before these: `mini` in braille and `sprite` in half-block pixels.
 // mini:   10 by 8 dots, one ink. `inks` (5 by 2) only when some cells have another one.
-// dots:   24 by 16 dots; `inks` has one letter for each of its 12 by 4 cells.
+// dots:   24 by 16 dots; `inks` has one letter for each of its 12 by 4 cells. `src-tauri/src/tui/sprite.rs` has the same.
 // pixel:  12 by 8 half-block pixels.
-// Letters: `#` body, `a` light, `m` dark, `e` eye, `k` a dark screen, `o` a lit eye; the rose has `r p c g s`.
+// Letters: `#` body, `a` light, `m` dark, `e` eye (in dots, one left unlit), `k` a dark screen, `o` a lit eye; the rose
+// has `r p c g s`.
 const art = (text) => text.trim().split(/\s+/).map((row) => row.replaceAll('·', '.'));
 const AGENTS = {
   claude: {
@@ -125,10 +126,10 @@ const AGENTS = {
       ····################····
       ····################····
       ····################····
-      ····####··####··####····
-      ····####··####··####····
-      ··######··####··######··
-      ··######··####··######··
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ··######ee####ee######··
+      ··######ee####ee######··
       ··####################··
       ··####################··
       ····################····
@@ -139,7 +140,7 @@ const AGENTS = {
   },
   rose: {
     name: 'Gentle Shell', icon: '❀', at: 2,
-    idea: 'La rosa de la lista también se queda; si quieres, con las hojas en verde. El sprite repite su remolino.',
+    idea: 'La rosa de la lista conserva su forma, ahora con las hojas en verde. El sprite repite su remolino.',
     today: { mini: ['⢰⣞⠭⢷⡆', '⠲⣌⣿⣡⠖'], sprite: art('...rrrrrr... ..rppppppr.. .rppcccpppr. .rpccpccppr. ..rppcpppr.. ...rrrrrr... .gg..ss.gg.. ..gggsggg...') },
     mini: { word: 'Hojas verdes', inks: art('##### gg#gg'), rows: art('···####··· ·###··###· ·##·#####· ·###···##· ···####··· ##··##··## ·##·##·##· ··######··') },
     dots: { inks: art('pppppppppppp pppppppppppp gggrrrrrrggg gggggssggggg'), rows: art(`
@@ -163,7 +164,7 @@ const AGENTS = {
   },
   codex: {
     name: 'Codex', icon: '⬡', at: 1,
-    idea: 'Un marcianito con las antenas abiertas. Sin el contorno suelto de hoy, que tapaba la cara.',
+    idea: 'Un marcianito con las antenas abiertas. Sin el contorno suelto de antes, que tapaba la cara.',
     today: { mini: ['⢀⣵⣶⣮⡀', '⠏⣧⠿⣼⠹'], sprite: art('....a..a.... ...######... .##########. .##e####e##. .####mm####. .##########. ..########.. ...##..##...') },
     mini: { rows: art('·········· ·#······#· ··######·· ·########· ##·####·## ##·####·## ########## ··##··##··') },
     dots: { inks: art('aaaaaaaaaaaa ############ ############ ############'), rows: art(`
@@ -173,10 +174,10 @@ const AGENTS = {
       ·······##······##·······
       ·····##############·····
       ···##################···
-      ··#####··######··#####··
-      ··#####··######··#####··
-      ·######··######··######·
-      ·######··######··######·
+      ··#####ee######ee#####··
+      ··#####ee######ee#####··
+      ·######ee######ee######·
+      ·######ee######ee######·
       ·######################·
       ·######################·
       ··####################··
@@ -195,10 +196,10 @@ const AGENTS = {
       ·······##########·······
       ······############······
       ·····##############·····
-      ····####··####··####····
-      ····####··####··####····
-      ····####··####··####····
-      ····####··####··####····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ····####ee####ee####····
       ····################····
       ····################····
       ·····#####····#####·····
@@ -223,10 +224,10 @@ const AGENTS = {
       ··##############····##··
       ·##################·##··
       ·######################·
-      #####··################·
-      #####··################·
-      #####··###############··
-      #####··###############··
+      #####ee################·
+      #####ee################·
+      #####ee###############··
+      #####ee###############··
       #####################···
       ·###################····
       ··################······
@@ -235,7 +236,7 @@ const AGENTS = {
   },
   opencode: {
     name: 'OpenCode', icon: 'ϟ', at: 4,
-    idea: 'Una pantalla con patas. Los ojos van encendidos y el doble de altos que hoy en la lista.',
+    idea: 'Una pantalla con patas. Los ojos van encendidos y el doble de altos que antes en la lista.',
     today: { mini: ['⣾⢛⠛⡛⣷', '⠻⡖⠒⢲⠟'], sprite: art('..########.. .##########. .#ee####ee#. .#ee####ee#. .##########. .##mmmmmm##. .##########. ..##....##..') },
     mini: { rows: art('·········· ·########· ##······## ##·#··#·## ##·#··#·## ##······## ·########· ··##··##··') },
     dots: { inks: art('############ ####aaaa#### ############ mmmmmmmmmmmm'), rows: art(`
@@ -243,10 +244,10 @@ const AGENTS = {
       ··####################··
       ··####············####··
       ··##················##··
-      ··##····##····##····##··
-      ··##····##····##····##··
-      ··##····##····##····##··
-      ··##····##····##····##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
       ··##················##··
       ··####············####··
       ··####################··
@@ -259,7 +260,7 @@ const AGENTS = {
   },
   other: {
     name: 'Desconocido', icon: '◇', at: 6,
-    idea: 'Hoy un agente que AETHER no conoce lleva el sprite de Claude en cian, y en la lista solo un ◇. Este sería el suyo.',
+    idea: 'Antes, un agente que AETHER no conocía llevaba el sprite de Claude en cian, y en la lista solo un ◇. Este es el suyo.',
     today: { sprite: art('............ ..########.. ..#e####e#.. ############ ############ ..########.. ..#.#..#.#.. ..#.#..#.#..') },
     mini: { rows: art('·········· ····##···· ··######·· ###·##·### ###·##·### ·########· ··######·· ····##····') },
     dots: { inks: art('############ ############ ############ ############'), rows: art(`
@@ -267,10 +268,10 @@ const AGENTS = {
       ········########········
       ······############······
       ····################····
-      ···####··######··####···
-      ··#####··######··#####··
-      ·######··######··######·
-      ·######··######··######·
+      ···####ee######ee####···
+      ··#####ee######ee#####··
+      ·######ee######ee######·
+      ·######ee######ee######·
       ·######################·
       ··####################··
       ···##################···
@@ -383,13 +384,18 @@ const draw = (canvas, g, scale) => {
 
 /** The light and the dark part of a body, as `sprite::shades` makes them. */
 const inkOf = (id, tone, T) => (part) => (id === 'rose' && PETALS[part] !== undefined ? PETALS[part]
-  : part === 'a' || part === 'o' ? mix(tone, 0xffffff, T.day ? 0.3 : 0.55) : part === 'm' ? mix(tone, 0, 0.5) : part === 'e' || part === 'k' ? EYE : tone);
+  : part === 'a' || part === 'o' ? mix(tone, 0xffffff, T.day ? 0.2 : 0.55) : part === 'm' ? mix(tone, 0, 0.5) : part === 'e' || part === 'k' ? EYE : tone);
 
 const BITS = [[1, 8], [2, 16], [4, 32], [64, 128]];
-const dotted = (g, x, y, rows, ink) => {
+/** Whether the dot is lit. Asleep, an eye closes downwards to its last row: unlit in a body, lit on a screen. */
+const lit = (rows, x, y, asleep) => {
+  const dot = rows[y][x], last = rows[y + 1]?.[x] !== dot;
+  return dot === 'e' ? asleep && !last : dot === 'o' ? !asleep || last : dot !== '.';
+};
+const dotted = (g, x, y, rows, ink, asleep) => {
   for (let cy = 0; cy < rows.length / 4; cy++) for (let cx = 0; cx < rows[0].length / 2; cx++) {
     let bits = 0;
-    for (let j = 0; j < 4; j++) for (let i = 0; i < 2; i++) if (rows[cy * 4 + j][cx * 2 + i] !== '.') bits |= BITS[j][i];
+    for (let j = 0; j < 4; j++) for (let i = 0; i < 2; i++) if (lit(rows, cx * 2 + i, cy * 4 + j, asleep)) bits |= BITS[j][i];
     if (bits) g.set(x + cx, y + cy, BRAILLE + bits, ink(cx, cy));
   }
 };
@@ -409,11 +415,21 @@ const pixels = (g, x, py, rows, id, tone, T, asleep, today) => rows.forEach((row
   if (asleep && part === 'o' && rows[j + 1][i] === 'o') colour = EYE;
   g.px(x + i, py + j, colour);
 }));
-/** The big one, 12 by 4 cells. */
+/** The big one, 12 by 4 cells. Its dots are as thin as a letter, so they take the ink of one. */
 const sprite = (g, x, y, id, kind, T) => {
   const agent = AGENTS[id], tone = T.fills[agent.at];
-  if (kind === 'puntos') { const ink = inkOf(id, tone, T); dotted(g, x, y, agent.dots.rows, (i, j) => ink(agent.dots.inks[j][i])); }
+  if (kind === 'puntos') { const ink = inkOf(id, T.inks[agent.at], T); dotted(g, x, y, agent.dots.rows, (i, j) => ink(agent.dots.inks[j][i])); }
   else pixels(g, x, y * 2, kind === 'pixel' ? agent.pixel : agent.today.sprite, id, tone, T);
+};
+
+/** The one in dots before a landscape (`scene::mascot`): on a shade of its own colour, deeper the fuller the cell is. */
+const standing = (g, x, y, id, tone, T, asleep) => {
+  const { rows, inks } = AGENTS[id].dots, ink = inkOf(id, tone, T);
+  inks.forEach((parts, j) => [...parts].forEach((part, i) => {
+    const own = ink(part), share = rows.slice(j * 4, j * 4 + 4).reduce((n, row) => n + [...row.slice(i * 2, i * 2 + 2)].filter((dot) => dot !== '.').length, 0) / 8;
+    for (const half of [0, 1]) g.px(x + i, (y + j) * 2 + half, T.day ? mix(T.bg, own, 0.12) : mix(own, T.sunk, 0.78), 0.9 * share);
+  }));
+  dotted(g, x, y, rows, (i, j) => ink(inks[j][i]), asleep);
 };
 
 // ---------- The screen: the list of Órbita, the card, the Bandeja and Colonia ----------
@@ -509,7 +525,8 @@ const screen = (T, current, pick) => {
   [[11, false], [41, true]].forEach(([cx, done]) => {
     dome(g, cx, ground, fill, !done, T);
     if (done) { for (let i = 0; i < 6; i++) g.px(cx, ground - DOME - 2 - i, metalOf(T)); for (let i = 0; i < 6; i++) for (let j = 0; j < 3; j++) g.px(cx + 1 + i, ground - DOME - 7 + j, T.ok); }
-    pixels(g, cx + DOME, ground - 7, rowsOf, current, fill, T, done, old);
+    if (big === 'puntos') standing(g, cx + DOME, (ground - 7) / 2, current, tone, T, done);
+    else pixels(g, cx + DOME, ground - 7, rowsOf, current, fill, T, done, old);
   });
   return [g, rows];
 };
@@ -520,11 +537,11 @@ const screen = (T, current, pick) => {
 const $ = (id) => document.getElementById(id);
 const make = (tag, props = {}, ...kids) => { const el = Object.assign(document.createElement(tag), props); el.append(...kids); return el; };
 const IDS = Object.keys(AGENTS);
-const SPRITES = [['hoy', 'Hoy'], ['puntos', 'Puntos'], ['pixel', 'Píxel']];
-const minisOf = (id) => (AGENTS[id].mini ? [['hoy', 'Hoy'], ['nuevo', AGENTS[id].mini.word ?? 'Nuevo']] : [['hoy', 'Se queda igual']]);
+const SPRITES = [['hoy', 'Antes'], ['puntos', 'Puntos'], ['pixel', 'Píxel']];
+const minisOf = (id) => (AGENTS[id].mini ? [['hoy', 'Antes'], ['nuevo', AGENTS[id].mini.word ?? 'Nuevo']] : [['hoy', 'Se queda igual']]);
 const state = { theme: 'medianoche', version: 'nuevo', current: 'claude' };
-// The two favourites keep their small one; everything else starts in the proposal.
-const chosen = Object.fromEntries(IDS.map((id) => [id, { mini: id === 'claude' || id === 'rose' ? 'hoy' : 'nuevo', sprite: 'puntos' }]));
+// What was chosen: every new one, in dots everywhere. The small one of Claude has no new one.
+const chosen = Object.fromEntries(IDS.map((id) => [id, { mini: id === 'claude' ? 'hoy' : 'nuevo', sprite: 'puntos' }]));
 const TODAY = { mini: 'hoy', sprite: 'hoy' };
 const painted = []; // the still canvases, to paint again with another theme
 let rows = [];
@@ -551,7 +568,7 @@ const tell = () => {
   const word = (list, value) => list.find(([v]) => v === value)[1].toLowerCase();
   $('choice').textContent = IDS.map((id) => {
     const { mini: small, sprite: big } = chosen[id];
-    return `${AGENTS[id].name}. Lista: ${small === 'hoy' ? 'como hoy' : word(minisOf(id), small)}. Sprite: ${big === 'hoy' ? 'como hoy' : word(SPRITES, big)}.`;
+    return `${AGENTS[id].name}. Lista: ${small === 'hoy' ? 'como antes' : word(minisOf(id), small)}. Sprite: ${big === 'hoy' ? 'como antes' : word(SPRITES, big)}.`;
   }).join('\n');
 };
 const dressPage = () => {
@@ -582,7 +599,7 @@ for (const id of IDS) {
   $('agents').append(make('section', { id, className: 'agent' },
     make('div', { className: 'head' }, make('div', {}, make('h2', { textContent: agent.name }), make('p', { textContent: agent.idea })), minis), sprites));
 }
-for (const [value, word] of [['hoy', 'Hoy'], ['nuevo', 'Tu elección']]) $('versions').append(option('version', value, word, state.version === value, (v) => { state.version = v; paintScreen(); }));
+for (const [value, word] of [['hoy', 'Antes'], ['nuevo', 'Tu elección']]) $('versions').append(option('version', value, word, state.version === value, (v) => { state.version = v; paintScreen(); }));
 for (const T of Object.values(THEMES)) $('themes').append(option('theme', T.id, T.name, state.theme === T.id, (v) => { state.theme = v; dressPage(); }));
 
 // The screen follows the monito one is reading about, and a click on its list goes to that one.
