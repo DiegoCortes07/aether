@@ -161,13 +161,13 @@ fn synthetic_turn(
     } else if brief.starts_with("Aether · implement") {
         assert!(!read_only);
         assert!(brief.contains("Descripción concreta"));
-        assert_eq!(e.program, "codex");
+        assert_eq!(e.program, if first { "codex" } else { "claude" });
         std::fs::write(path.join("README.md"), format!("# proj\n{track}\n")).unwrap();
         git(path, &["commit", "-am", "local delivery"]);
         json!({"summary":"Descripción añadida","addressed":["C1"],"checks":["git diff"]})
     } else {
         assert!(read_only);
-        assert_eq!(e.program, "claude");
+        assert_eq!(e.program, if first { "claude" } else { "codex" });
         assert!(brief.contains("Diff observado"));
         assert!(brief.contains(&format!("+{track}")));
         assert!(brief.starts_with("Aether · critic_tech"));
@@ -493,6 +493,24 @@ fn real_visual_artifacts_block_a_clipped_candidate_and_chain_only_after_repair()
             git(path,&["commit","-am",next]);
             return Ok(json!({"summary":"ajuste de la fila","addressed":["C1"],"checks":["git diff"]}).to_string())
         }
+        if brief.starts_with("Aether · supervise") {
+            assert!(ro);
+            return Ok(json!({
+                "summary": "Ronda 1 revisada: V1 reparada y lista para segunda pasada",
+                "track_verdicts": [{
+                    "track": "V1",
+                    "goal_state": "in_progress",
+                    "verification_state": "verified",
+                    "action": "continue",
+                    "reason": "continuar segunda pasada visual",
+                    "pending_items": [],
+                    "pending_verifications": [],
+                    "design_improvements": ["refinar segunda pasada visual"]
+                }],
+                "design_improvements": ["refinar segunda pasada visual"],
+                "extra_proposals": []
+            }).to_string());
+        }
         assert!(brief.starts_with("Aether · critic_visual"));
         let [before,after]=images.unwrap();
         let width=|p:&str| {
@@ -674,4 +692,192 @@ fn detached_queue_survives_client_exit() {
     stream.write_all(b"G").unwrap();
     stream.read_exact(&mut ack).unwrap();
     assert_eq!(ack, *b"D");
+}
+
+#[test]
+fn until_return_absence_shows_allocation_and_closes_cleanly_on_workbench_return() {
+    let w = world();
+    let mut input = args(&w);
+    input["limits"] = json!("hasta que yo vuelva, 4 iteraciones");
+    input["horizon"] = json!("until_return");
+    input["max_ideas"] = json!(2);
+    asked(tool(&w, "workbench_start", input));
+    let cards = confirms(&w);
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].contains("hasta que vuelvas"), "{}", cards[0]);
+    assert!(cards[0].contains("Reparto de ideas entre agentes"), "{}", cards[0]);
+    assert!(cards[0].contains("|F1|codex|claude (sonnet)|"), "{}", cards[0]);
+    assert!(cards[0].contains("|F2|claude (sonnet)|codex|"), "{}", cards[0]);
+    let id = only(&w).id;
+    let initial = git(&w.repo.repo, &["rev-parse", "main"]);
+    yes(&w);
+    let stored = load(&w, &id);
+    assert_eq!(stored.status, WbStatus::Running);
+    let n = stored.night.as_ref().unwrap();
+    assert_eq!(n.grant.horizon, wb::night::Horizon::UntilReturn);
+    assert_eq!(n.grant.deadline, 0);
+    assert!(n.grant.approval_sha.is_some());
+
+    let out = result(tool(&w, "workbench_return", json!({ "id": id })));
+    assert!(out.contains("Regreso registrado") || out.contains("cerrado"), "{out}");
+    let after = load(&w, &id);
+    assert_eq!(after.status, WbStatus::Finished);
+    let n = after.night.as_ref().unwrap();
+    assert!(n.return_requested_ms.is_some());
+    assert!(n.tracks.iter().all(|t| t.status == "partial" && t.reason.contains("volvió")));
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), initial);
+    assert_eq!(spawns(&w), 0);
+}
+
+#[test]
+fn incomplete_turn_pending_verification_and_supervisor_proactive_track_flow_end_to_end() {
+    let w = world();
+    let mut input = args(&w);
+    input["limits"] = json!("hasta que yo vuelva, 6 iteraciones");
+    input["horizon"] = json!("until_return");
+    input["max_ideas"] = json!(3);
+    asked(tool(&w, "workbench_start", input));
+    let id = only(&w).id;
+    yes(&w);
+
+    let initial = git(&w.repo.repo, &["rev-parse", "main"]);
+    w.r.aether
+        .night_run(&w.r.memory, load(&w, &id), |e, path, brief, _, _, ro, _, _, identity| {
+            identity("synthetic-2", &uuid::Uuid::new_v4().to_string())?;
+            if brief.starts_with("Aether · specify") {
+                assert!(ro);
+                return Ok(json!({
+                    "architecture": "README",
+                    "invariants": ["mantener cabecera"],
+                    "criteria": ["Implementar cambio"],
+                    "citation": "README.md:1",
+                    "demo": {"action": "git show HEAD:README.md", "expected": "cambio visible"}
+                }).to_string());
+            }
+            if brief.starts_with("Aether · supervise") {
+                assert!(ro);
+                let already_x1 = brief.contains("\"X1\"");
+                let extra = if already_x1 {
+                    json!([])
+                } else {
+                    json!([{
+                        "title": "Documentar uso básico",
+                        "category": "feature",
+                        "criteria": ["Agregar sección de uso"],
+                        "citation": "README.md:1",
+                        "impact": "Facilita revisar el proyecto",
+                        "measure": "Verificar línea añadida en README",
+                        "quality": "useful"
+                    }])
+                };
+                return Ok(json!({
+                    "summary": "Ronda revisada por el supervisor",
+                    "track_verdicts": [{
+                        "track": "F1",
+                        "goal_state": "incomplete",
+                        "verification_state": "unverified",
+                        "action": "continue",
+                        "reason": "completar trabajo pendiente en F1",
+                        "pending_items": ["cerrar caso borde"],
+                        "pending_verifications": [],
+                        "design_improvements": ["clarificar formato"]
+                    }],
+                    "design_improvements": ["clarificar formato"],
+                    "extra_proposals": extra
+                }).to_string());
+            }
+            if brief.starts_with("Aether · implement") {
+                assert!(!ro);
+                if brief.contains(" / F1 ") {
+                    let prev = std::fs::read_to_string(path.join("README.md")).unwrap_or_default();
+                    if !prev.contains("F1 parcial") {
+                        std::fs::write(path.join("README.md"), "# proj\nF1 parcial\n").unwrap();
+                        git(path, &["commit", "-am", "F1 parcial"]);
+                        return Ok(json!({
+                            "summary": "Avance inicial de F1",
+                            "addressed": [],
+                            "checks": [],
+                            "pending_work": ["cerrar caso borde"],
+                            "goal_state": "incomplete"
+                        }).to_string());
+                    }
+                    std::fs::write(path.join("README.md"), "# proj\nF1 completo\n").unwrap();
+                    git(path, &["commit", "-am", "F1 completo"]);
+                    return Ok(json!({
+                        "summary": "F1 completada",
+                        "addressed": ["C1"],
+                        "checks": ["git status --porcelain"]
+                    }).to_string());
+                }
+                if brief.contains(" / F2 ") {
+                    std::fs::write(path.join("README.md"), "# proj\nF2 lista\n").unwrap();
+                    git(path, &["commit", "-am", "F2 lista"]);
+                    return Ok(json!({
+                        "summary": "F2 implementada con verificación externa pendiente",
+                        "addressed": ["C1"],
+                        "checks": ["git status --porcelain"],
+                        "pending_verifications": ["validar binario en máquina externa"],
+                        "goal_state": "implemented_pending_verification"
+                    }).to_string());
+                }
+                let _ = e;
+                std::fs::write(path.join("README.md"), "# proj\nX1 extra\n").unwrap();
+                git(path, &["commit", "-am", "X1 extra"]);
+                return Ok(json!({
+                    "summary": "Mejora adicional X1",
+                    "addressed": ["C1"],
+                    "checks": ["git status --porcelain"]
+                }).to_string());
+            }
+            assert!(ro && brief.starts_with("Aether · critic_tech"), "{brief}");
+            let title = if brief.contains(" / F1 ") {
+                "medir el caché"
+            } else if brief.contains(" / F2 ") {
+                "optimizar la lectura"
+            } else {
+                "Documentar uso básico"
+            };
+            let pv = if brief.contains(" / F2 ") {
+                json!(["validar binario en máquina externa"])
+            } else {
+                json!([])
+            };
+            Ok(json!({
+                "proof": [{"criterion": "C1", "citation": "README.md:2", "evidence": "cambio en README", "passed": true}],
+                "fidelity": {"original": title, "verdict": "faithful", "citation": "README.md:2", "evidence": "cambio verificado"},
+                "findings": [],
+                "pending_verifications": pv,
+                "design_improvements": ["mantener formato consistente"]
+            }).to_string())
+        })
+        .unwrap();
+
+    let after = load(&w, &id);
+    assert_eq!(after.status, WbStatus::Finished);
+    let n = after.night.as_ref().unwrap();
+    assert_eq!(n.tracks.len(), 3, "proactive X1 added within max_ideas=3: {n:#?}");
+    assert_eq!(n.tracks[2].id, "X1");
+    assert_eq!(n.tracks[2].origin, "supervisor_proposed");
+    assert_eq!(n.tracks[0].status, "ready");
+    assert_eq!(n.tracks[1].goal_state, wb::night::GoalState::ImplementedPendingVerification);
+    assert_eq!(n.tracks[1].verification_state, wb::night::VerificationState::Partial);
+    assert!(n.tracks[1].pending_verifications.iter().any(|s| s.contains("máquina externa")));
+    assert!(!n.round_reviews.is_empty());
+    assert_eq!(git(&w.repo.repo, &["rev-parse", "main"]), initial);
+
+    let report = std::fs::read_to_string(w.reports.join(format!("{id}.md"))).unwrap();
+    assert!(report.contains("Revisiones de ronda"), "{report}");
+    assert!(report.contains("validar binario en máquina externa"), "{report}");
+    assert!(report.contains("X1"), "{report}");
+
+    // Multi-track /discard routes through night_decision cleanly.
+    let discard = w
+        .r
+        .aether
+        .run_direct(&Call {
+            tool: "discard_mission".into(),
+            args: json!({"mission": format!("{id}:F1,X1")}),
+        })
+        .unwrap();
+    assert!(matches!(discard, crate::aether::direct::Direct::Asked(_)));
 }
