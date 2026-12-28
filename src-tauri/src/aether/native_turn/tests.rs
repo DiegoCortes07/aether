@@ -3334,7 +3334,7 @@ fn three_skips_in_a_row_add_the_answer_now_line_and_a_dispatched_call_resets_the
 }
 
 #[test]
-fn a_varied_disciplined_run_dispatches_every_call_as_before() {
+fn a_varied_run_dispatches_every_distinct_call_and_skips_only_the_unchanged_file() {
     let r = rig(true);
     let folder = r.folder();
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -3343,6 +3343,7 @@ fn a_varied_disciplined_run_dispatches_every_call_as_before() {
         for (tool, args) in [
             ("read_file", json!({"folder": folder, "path": "notes.md"})),
             ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", json!({"folder": folder, "path": "notes.md", "line": 1})),
             ("read_file", page(&folder, 1)),
             ("read_file", page(&folder, 2)),
             ("git_status", json!({"folder": folder})),
@@ -3353,8 +3354,14 @@ fn a_varied_disciplined_run_dispatches_every_call_as_before() {
     });
     r.aether.native_turn(&input("revisa", ""), &fake).unwrap();
     let out = out.lock().unwrap().clone();
-    assert!(out.iter().all(|t| !t.contains("not run") && !t.contains("already read")), "{out:?}");
-    assert_eq!(tool_starts(&r), 7, "every call was dispatched");
+    assert_eq!(out.len(), 8);
+    assert!(out[0].contains("FOUND_ME") && out[2].contains("FOUND_ME"));
+    for (i, text) in out.iter().enumerate() {
+        assert_eq!(text.contains("not run"), i == 1, "{out:?}");
+        assert_eq!(text.contains("already read"), i == 1, "{out:?}");
+    }
+    assert_eq!(tool_starts(&r), 7, "every distinct call was dispatched");
+    assert_eq!(r.aether.take_skips().already_read, 1);
 }
 
 #[test]
