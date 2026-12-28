@@ -15,3 +15,7 @@ Usa el mismo proyecto y el equipo de confianza de la propuesta. Si perdiste la c
 - Las partes y el paquete se conservan bajo `compute/results/<id>` en los datos privados de Aether. El repositorio aislado está en `compute/quarantine/<id>`. La recogida no borra la única copia remota, no apaga la VM ni cierra su facturación.
 
 Esta ruta necesita un nodo con `agent_result` y `agent_recv`. No se admiten paquetes de una sesión local, un agente diferente ni un encargo cancelado. El piloto de ida y vuelta en una VM Linux sigue pendiente.
+
+## Sacar un parche sin tocar tu rama
+
+Después de la recogida, `/llevar parche <id> <huella del paquete>` vuelve a comprobar la copia y genera [un parche privado](quarantine.md#exportar-un-resultado-como-parche-privado) para revisión. Es una operación local sin SSH. El parche representa los cambios del agente **desde la base aprobada**, no las modificaciones que hayas hecho mientras tanto. No se aplica ni se añade al índice.

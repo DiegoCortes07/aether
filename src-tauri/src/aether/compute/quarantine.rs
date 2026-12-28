@@ -6,6 +6,8 @@ use std::{fs, io::Write, path::{Path, PathBuf}};
 
 #[cfg(test)]
 mod tests;
+mod export;
+pub(super) use export::export_patch;
 
 const INVALID: &str = "el resultado remoto no coincide con la ejecución aprobada";
 const AMBIGUOUS: &str = "no se pudo actualizar el estado local con seguridad; la cuarentena no autoriza integrar";

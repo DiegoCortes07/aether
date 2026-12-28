@@ -173,6 +173,9 @@ fn separate_manifest_and_collection_leave_local_changes_index_and_refs_untouched
         Ok(json!({"rid":q["rid"],"ok":true,"result":b}))
     },||Ok(())).unwrap();
     assert!(proposal.contains(&collect) && proposal.contains(&b.sha256));
+    let patch = format!("parche {} {}", r.id(), challenge(&b).unwrap());
+    assert!(continuity::command(&mut db,&repo,&p,&patch,||20,&never,||Ok(())).is_err());
+    assert!(!db.dir.join("exports").exists());
     assert_eq!(continuity::command(&mut db,&repo,&p,&preview,||21,&never,||Ok(())).unwrap(),proposal);
     let wrong = format!("recoger {} {}", r.id(), r.challenge());
     assert!(continuity::command(&mut db,&repo,&p,&wrong,||22,&never,||Ok(())).is_err());
@@ -188,6 +191,17 @@ fn separate_manifest_and_collection_leave_local_changes_index_and_refs_untouched
     assert!(!report.contains("from agent"));
     machines::set_grant(&db.conn,"lab",&p,Role::Agent,false,1,24).unwrap();
     assert_eq!(continuity::command(&mut db,&repo,&p,&collect,||25,&never,||Ok(())).unwrap(),report);
+    assert!(report.contains(&patch));
+    let export = continuity::command(&mut db,&repo,&p,&patch,||26,&never,||Ok(())).unwrap();
+    let path = db.dir.join("exports").join(r.id()).join("changes.patch");
+    let bytes = fs::read(&path).unwrap();
+    assert!(export.contains(&sha256(&bytes)) && !export.contains("from agent"));
+    let contents = String::from_utf8(bytes).unwrap();
+    assert!(contents.contains("+from agent") && !contents.contains("unpublished"));
+    assert_eq!(continuity::command(&mut db,&repo,&p,&patch,||27,&never,||Ok(())).unwrap(),export);
+    fs::write(&path,"preserve").unwrap();
+    assert!(continuity::command(&mut db,&repo,&p,&patch,||28,&never,||Ok(())).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(),"preserve");
     assert_eq!(git(&pc.0,&["show-ref"]),refs);
     assert_eq!(fs::read(pc.0.join(".git/index")).unwrap(),index);
     assert_eq!(fs::read_to_string(pc.0.join("README.md")).unwrap(),"unpublished");

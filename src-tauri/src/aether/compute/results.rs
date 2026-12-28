@@ -65,8 +65,11 @@ fn preview(b: &Bundle, machine: &str) -> Result<String, String> {
         \n/llevar recoger {} {}", b.commit, b.files, b.bytes, b.sha256, b.run, challenge(b)?))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Action<'a> { Preview, Collect(&'a str), Patch(&'a str) }
+
 pub(super) fn command(
-    db: &Store, repo: &Checkout<'_>, r: &Record, key: Option<&str>,
+    db: &Store, repo: &Checkout<'_>, r: &Record, action: Action<'_>,
     now: &dyn Fn() -> u64, request: &Transport<'_>,
 ) -> Result<String, String> {
     db.writable()?;
@@ -79,10 +82,21 @@ pub(super) fn command(
         if !private::safe_dir(&dir) { return Err(private::UNSAFE.into()); }
     }
     let _lock = private::lock(&dir.join(".receive.lock"))?;
-    let b = offer(&dir.join("offer.json"), r, &target.wire_sha, key.is_none(), ||
+    let b = offer(&dir.join("offer.json"), r, &target.wire_sha, matches!(action, Action::Preview), ||
         continuity::query(db, r, Query::Offer, now, request))?;
-    let Some(key) = key else { return preview(&b, &target.machine); };
+    let key = match action {
+        Action::Preview => return preview(&b, &target.machine),
+        Action::Collect(key) | Action::Patch(key) => key,
+    };
     if b.files == 0 || key != challenge(&b)? { return Err(NEED_OFFER.into()); }
+
+    if matches!(action, Action::Patch(_)) {
+        let path = dir.join("result.pack");
+        if private::length(&path)?.is_none() {
+            return Err("primero recoge el paquete en este PC; no se contactó al equipo".into());
+        }
+        return quarantine::export_patch(db, repo, &b, &path);
+    }
 
     let started = Instant::now();
     let free = aether_worktrees::resources::sample(&dir).disk_free_mb;
@@ -93,7 +107,8 @@ pub(super) fn command(
         continuity::query(db, r, Query::Chunk { digest: &b.sha256, offset }, now, request)
     })?;
     let report = quarantine::inspect(db, repo, &b, &pack)?;
-    Ok(format!("{report}\nCommit en cuarentena: {}\nSHA-256 del paquete: {}", b.commit, b.sha256))
+    Ok(format!("{report}\nCommit en cuarentena: {}\nSHA-256 del paquete: {}\
+        \nExportar un parche privado sin aplicarlo: /llevar parche {} {key}", b.commit, b.sha256, r.id()))
 }
 
 fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, String> {

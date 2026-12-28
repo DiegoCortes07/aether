@@ -2,6 +2,7 @@
 //! execution from a model tool, or provider substitution in this controller.
 use super::{
     machines::{self, Role},
+    results::{self, Action as ResultAction},
     remote::{self, Action, Target, Transport},
     source::Checkout,
     store::{Observation, Outcome, Phase, Record, Store},
@@ -16,7 +17,7 @@ mod activity;
 #[cfg(test)]
 mod tests;
 
-pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar resultado <id> · recoger <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
+pub(super) const HELP: &str = "/llevar [@\"ruta del proyecto\"] <equipo> codex [SHA completo] -- <resumen sin secretos>\n/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n/llevar actividad <id> [actualizar] · /llevar resultado <id> · recoger <id> <huella del paquete> · parche <id> <huella del paquete>\nSesión nueva en una cuenta dedicada de confianza. Solo usa el commit disponible allí; no copia sesiones, claves ni cambios locales.";
 const INVALID: &str = "esa solicitud no corresponde a una sesión de Codex con estos permisos";
 const RECIPE: &str = "codex-agent";
 
@@ -219,8 +220,9 @@ pub(super) fn command(
             let r = db.lookup(project,id)?;
             return activity::command(db,&r,words.len()==3,&now,request);
         }
-        ["resultado",id] => return super::results::command(db,repo,&db.lookup(project,id)?,None,&now,request),
-        ["recoger",id,key] => return super::results::command(db,repo,&db.lookup(project,id)?,Some(*key),&now,request),
+        ["resultado",id] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Preview,&now,request),
+        ["recoger",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Collect(key),&now,request),
+        ["parche",id,key] => return results::command(db,repo,&db.lookup(project,id)?,ResultAction::Patch(key),&now,request),
         ["actualizar",id] => (*id,Action::Status),
         ["cancelar",id,key] => (*id,Action::Stop(key)),
         ["confirmar",id,key,_,_,"sin-pago"] => (*id,Action::Start(key)),
