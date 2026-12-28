@@ -8,9 +8,15 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
+mod absence;
 
 const UNKNOWN: &str = "no puedo demostrar quién es dueño de este checkout; no se hará nada";
 const BUSY: &str = "hay un agente activo o un lanzamiento sin resolver en este checkout";
+
+/// Local-only absence summary. It never connects to or mutates the terminal host.
+pub(super) fn local_absence(app: &Aether, path: Option<&Path>) -> String {
+    absence::report(app, path)
+}
 
 /// Immutable identity to compare again after user confirmation.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
