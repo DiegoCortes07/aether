@@ -92,6 +92,11 @@ fn usage() -> String {
      Importes en enteros de millonésimas. No consulta cuentas ni activa gasto real.".to_owned()
 }
 
+/// The absence view must not bootstrap the ledger or enumerate VM aliases.
+pub(super) fn manual_summary(store: &Store, now: u64) -> Result<Option<String>, String> {
+    manual::dashboard(&store.conn, db_time(now)?)
+}
+
 /// Local spending interface. `args` excludes the `/gasto` command name.
 pub(super) fn command(store: &mut Store, args: &str, now: u64) -> Result<String, String> {
     let words: Vec<&str> = args.split_whitespace().collect();

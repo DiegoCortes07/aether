@@ -1,5 +1,5 @@
-//! A bounded, local-only operator view of durable Codex handoffs.
-use super::{continuity, store::{History, Outcome, Phase, Record, Store}};
+//! A bounded, local-only operator view. No executor or live terminal interface.
+use super::{compile, continuity, notices, spending, upload, store::{History, Outcome, Phase, Record, Store}};
 use std::fmt::Write;
 
 #[cfg(test)]
@@ -17,18 +17,44 @@ struct Item<'a> {
     action: Option<&'static str>,
 }
 
-/// The direct `/ausencia informe` view; reads local durable facts only.
-pub(super) fn summary(db: &Store, project: Option<&str>, now: u64) -> Result<String, String> {
+pub(super) const SCOPED_COSTS: &str =
+    "Las obligaciones de máquinas no se asignan a proyectos. Revísalas por separado: /gasto manual lista.";
+
+pub(super) fn overview(db: &Store, project: Option<&str>, now: u64, report: bool, local: &str) -> String {
+    let mut sections = vec![format!("Ausencia · último estado guardado en este PC. No se ha consultado ningún equipo.\n{local}")];
+    if project.is_some() {
+        sections.push(SCOPED_COSTS.into());
+    } else {
+        match spending::manual_summary(db, now) {
+            Ok(Some(line)) => sections.push(line),
+            Err(_) => sections.push("Obligaciones manuales: estado desconocido. Revisa /gasto manual lista.".into()),
+            Ok(None) => {}
+        }
+    }
+    for (name, result) in [
+        ("Compilaciones", compile::absence(db, project, now, report)),
+        ("Transferencias", upload::absence(db, project, now)),
+        ("Codex", summary(db, project, now, report)),
+    ] {
+        sections.push(result.unwrap_or_else(|_| format!("{name}: estado desconocido; no se pudo leer el historial local.")));
+    }
+    let unread = notices::unread(db, project).map(|n| n.to_string()).unwrap_or_else(|_| "sin datos".to_owned());
+    let more = if report { "" } else { " · /ausencia informe" };
+    sections.push(format!("Avisos de Compute sin leer: {unread} · /ausencia avisos{more}"));
+    sections.join("\n\n")
+}
+
+fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<String, String> {
     let records = db.history(project, History::Agent).map_err(|_| "no se pudo leer el historial local de Compute".to_owned())?;
     let items: Vec<_> = records.iter()
+        .filter(|r| report || (r.phase != Phase::Ended && !(r.phase == Phase::Proposed && r.plan.expires_ms <= now)))
         .map(|record| classify(record, now))
         .collect();
-    let mut out = String::from(
-        "Ausencia · estado local guardado; no se consultó ningún equipo, no se reintentó ni se modificó ningún encargo.\n",
-    );
-    let _ = writeln!(out, "Alcance: {} · historial de encargos Codex, no actividad de terminales.",
-        if project.is_some() { "proyecto seleccionado" } else { "todos los proyectos locales" });
-    out.push_str("Incluye encargos de Codex abiertos sin límite de antigüedad y hasta 50 finalizados recientemente.\n");
+    let scope = if project.is_some() { "proyecto seleccionado" } else { "todos los proyectos locales" };
+    let mut out = format!("Codex · {scope} · no se consultó ningún equipo ni se reintentó ningún encargo.\n");
+    if report {
+        out.push_str("Incluye todos los encargos abiertos y hasta 50 finalizados recientemente.\n");
+    }
 
     let mut any = false;
     for (group, heading) in [
@@ -45,6 +71,7 @@ pub(super) fn summary(db: &Store, project: Option<&str>, now: u64) -> Result<Str
         let _ = writeln!(out, "\n{heading} ({}):", rows.len());
         for item in rows.iter().take(MAX_PER_GROUP) {
             let id = item.record.id();
+            let id = if report { id } else { id.get(..12).unwrap_or(id) };
             let _ = write!(out, "- {id} · {} · {}", item.status, recency(now, item.record.changed_ms));
             if project.is_none() {
                 let key = &item.record.plan.run.project;
@@ -52,7 +79,7 @@ pub(super) fn summary(db: &Store, project: Option<&str>, now: u64) -> Result<Str
                     let _ = write!(out, " · proyecto {:.12}", key);
                 }
             }
-            if let Some(action) = item.action {
+            if let Some(action) = item.action.filter(|_| report) {
                 let _ = write!(out, " · {action} {id}");
             }
             out.push('\n');
@@ -61,8 +88,11 @@ pub(super) fn summary(db: &Store, project: Option<&str>, now: u64) -> Result<Str
             let _ = writeln!(out, "- {} más; listado limitado a {MAX_PER_GROUP} por grupo.", rows.len() - MAX_PER_GROUP);
         }
     }
-    if !any { out.push_str("\nNo hay encargos de Codex en el historial local que requieran atención.\n"); }
-    out.push_str("\nPara consultar el equipo selecciona el proyecto y usa /llevar actualizar <id>. Un encargo incierto no se relanza automáticamente.");
+    if !any {
+        out.push_str(if report { "Sin encargos de Codex en esta vista." } else { "Sin encargos abiertos ni propuestas vigentes." });
+    } else {
+        out.push_str("/llevar ver <id> abre la ficha local. /llevar actualizar <id> consulta el equipo autorizado. Sin reintentos ni reemplazos automáticos.");
+    }
     Ok(out)
 }
 

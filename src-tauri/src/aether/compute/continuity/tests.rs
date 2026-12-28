@@ -75,8 +75,8 @@ fn fresh_handoff_binds_project_host_account_model_summary_and_never_retries_quot
     };
     let text = command(&mut db,&repo,&p,&status,||14,&wait,||Ok(())).unwrap();
     assert!(text.contains("cuota"));
-    assert!(absence(&db,Some(&p),15).unwrap().contains("cuota"));
-    assert!(!absence(&db,None,15).unwrap().contains("Corregir el parser"));
+    assert!(super::super::briefing::overview(&db, Some(&p), 15, false, "").contains("cuota"));
+    assert!(!super::super::briefing::overview(&db, None, 15, false, "").contains("Corregir el parser"));
     let paused = db.lookup(&p,draft.id()).unwrap();
     assert_eq!(paused.phase,Phase::Active);
     assert_eq!(paused.outcome,None);

@@ -194,20 +194,6 @@ fn show(r:&Record,now:u64) -> Result<String,String> {
     Ok(out)
 }
 
-pub(super) fn absence(db:&Store, project:Option<&str>, now:u64) -> Result<String,String> {
-    let mut out = String::from("Ausencia · último estado guardado en este PC. No se ha consultado ningún equipo.");
-    let mut count = 0;
-    for r in db.history(project,super::store::History::Agent)? {
-        if r.plan.run.recipe.name != RECIPE || (r.phase == Phase::Proposed && r.plan.expires_ms <= now) { continue; }
-        let _ = write!(out,"\n{:.12} · {} · {:.12} · {} · hace {} min",
-            r.id(),r.plan.run.destination,r.plan.run.source_sha,state(&r,now),now.saturating_sub(r.changed_ms)/60_000);
-        count += 1;
-    }
-    if count == 0 { out.push_str("\nSin encargos recientes de Codex."); }
-    out.push_str("\n/llevar ver <id> · /llevar actualizar <id> consulta el equipo autorizado. Sin avisos externos ni reemplazo automático.");
-    Ok(out)
-}
-
 pub(super) fn command(
     db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:impl Fn()->u64,
     request:&Transport<'_>, idle:impl FnOnce()->Result<(),String>,

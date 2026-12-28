@@ -1,6 +1,14 @@
 # Informe de ausencia de Compute
 
-`/ausencia informe` muestra un resumen breve de encargos locales de Codex que pueden requerir atención. Es una lectura del historial durable de Compute: no contacta equipos, no consulta proveedores, no modifica registros y no relanza trabajo.
+`/ausencia` responde «¿qué depende de este PC?» con los últimos datos disponibles. No equivale a una autorización para apagarlo. No consulta equipos ni proveedores, no marca avisos como leídos ni reintenta trabajos. Una sección sin datos o que no se pudo leer no significa que esté todo resuelto.
+
+- [Actividad local](ownership.md): misiones de esta ventana y muestra parcial de terminales. Los procesos locales y las descargas en curso necesitan que este PC siga encendido.
+- [Compilaciones](build-absence.md): propuestas, envíos sin respuesta, trabajos aceptados y recibos por recuperar. `/compilar ver <id>` es local; `/compilar actualizar <id>` sí consulta el destino autorizado.
+- [Transferencias de código](transfer-absence.md): distingue propuestas de paquetes a medio enviar y de cargas aceptadas. No reanuda nada.
+- Codex: respuestas inciertas, pausas por cuota y encargos abiertos. Para ver resultados cerrados, usa `/ausencia informe`. Para revisar las notificaciones locales, `/ausencia avisos`.
+- Sin proyecto seleccionado se suman todos los proyectos y se muestran totales de las obligaciones manuales de Google que siguen abiertas, sin alias ni consultas de facturación. En un proyecto solo aparece un recordatorio de `/gasto manual lista`, pues el registro de máquinas es global.
+
+Puedes delimitar el historial a un proyecto con `/ausencia @"ruta absoluta del proyecto" informe`. Un proyecto todavía sin historial nunca se sustituye por la vista global. El informe añade los cierres recientes de compilaciones y de Codex.
 
 El informe agrupa respuestas inciertas (que no deben relanzarse a ciegas), pausas de cuota sin reintento automático, propuestas que todavía no se enviaron, resultados terminados que requieren revisión y otros resultados cerrados. Presenta identificadores exactos para que el operador consulte el mismo encargo con `/llevar actualizar <id>` o `/llevar ver <id>`. Cuando un resultado Codex terminado cumple las comprobaciones locales de recuperación, el informe ofrece `/llevar resultado <id>`; eso identifica un resultado para revisión, no una aceptación del cambio.
 

@@ -156,6 +156,17 @@ impl Store {
         else { Ok(()) }
     }
 
+    /// A missing selected project is not the same scope as all projects.
+    pub fn find_project(&self, key: &str) -> Result<Option<String>, String> {
+        if key.is_empty() { return Err(INVALID.into()); }
+        self.project_by_hash(&sha256(key.as_bytes())).optional().map_err(error)
+    }
+
+    fn project_by_hash(&self, hash: &str) -> rusqlite::Result<String> {
+        self.conn.query_row("SELECT project_id FROM compute_projects WHERE location_key=?1",
+            [hash], |r| r.get(0))
+    }
+
     /// Map the caller's canonical Git identity to a random, machine-independent project ID.
     pub fn project(&mut self, key: &str) -> Result<String, String> {
         if key.is_empty() { return Err(INVALID.into()); }
@@ -165,7 +176,7 @@ impl Store {
             self.conn.execute("INSERT INTO compute_projects(project_id,location_key) VALUES(?1,?2)
                 ON CONFLICT(location_key) DO NOTHING", params![id, key]).map_err(error)?;
         }
-        self.conn.query_row("SELECT project_id FROM compute_projects WHERE location_key=?1", [key], |r| r.get(0)).map_err(error)
+        self.project_by_hash(&key).map_err(error)
     }
 
     pub fn lookup(&self, project: &str, prefix: &str) -> Result<Record, String> {

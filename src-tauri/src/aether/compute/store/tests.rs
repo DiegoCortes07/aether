@@ -194,3 +194,14 @@ fn other_work_does_not_displace_compilation_history_or_fake_its_route() {
     db.conn.execute("UPDATE runs SET destination='other' WHERE run_id=?1",[first.id()]).unwrap();
     assert!(db.lookup(project,first.id()).is_err());
 }
+
+#[test]
+fn absence_can_distinguish_an_unregistered_scope_without_registering_or_broadening_it() {
+    let temp = Fixture::new();
+    let mut db = temp.open();
+    let project = db.project("known").unwrap();
+    assert_eq!(db.find_project("known").unwrap().as_deref(), Some(project.as_str()));
+    assert!(db.find_project("not-yet-seen").unwrap().is_none());
+    assert!(db.find_project("").is_err());
+    assert_eq!(db.conn.query_row("SELECT count(*) FROM compute_projects", [], |row| row.get::<_,i64>(0)).unwrap(), 1);
+}

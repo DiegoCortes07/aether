@@ -117,19 +117,24 @@ impl Aether {
                 if !inbox && !report && !args.is_empty() {
                     return Err("usa /ausencia [@\"ruta del proyecto\"] [informe | avisos]".into());
                 }
-                let project = if let Some(folder) = folder {
-                    let path = self.compute_folder(folder)?;
-                    let repo = Checkout::new(self.runner.as_ref(), &path);
-                    Some(db.project(&repo.project_key()?)?)
+                let path = folder.map(|f| self.compute_folder(f)).transpose()?;
+                let project = if let Some(root) = path.as_deref() {
+                    let repo = Checkout::new(self.runner.as_ref(), root);
+                    let key = repo.project_key()?;
+                    if inbox {
+                        Some(db.project(&key)?)
+                    } else if let Some(project) = db.find_project(&key)? {
+                        Some(project)
+                    } else {
+                        let local = ownership::local_absence(self, Some(root));
+                        return Ok(format!("Ausencia · sin historial de Compute en el proyecto seleccionado.\n{local}\n{}", briefing::SCOPED_COSTS));
+                    }
                 } else { None };
-                if report {
-                    briefing::summary(&db, project.as_deref(), now_ms())?
-                } else if inbox {
+                if inbox {
                     notices::command(&mut db, project.as_deref(), args["avisos".len()..].trim_start())?
                 } else {
-                    let summary = continuity::absence(&db, project.as_deref(), now_ms())?;
-                    let unread = notices::unread(&db, project.as_deref())?;
-                    format!("{summary}\nAvisos de Compute sin leer: {unread} · /ausencia avisos · /ausencia informe")
+                    let local = ownership::local_absence(self, path.as_deref());
+                    return Ok(briefing::overview(&db, project.as_deref(), now_ms(), report, &local));
                 }
             }
             _ => return Err("orden de Compute desconocida".into()),

@@ -74,7 +74,7 @@ fn report_groups_local_proposal_unknown_quota_and_valid_completed_result_without
     let uncertain = db.observe(&offer, Observation::Unknown, base + 202).unwrap();
     let completed = successful(&mut db, &project, base + 300);
 
-    let report = summary(&db, Some(&project), base + 400).unwrap();
+    let report = summary(&db, Some(&project), base + 400, true).unwrap();
     for text in ["propuesta local · no enviada", "respuesta incierta", "no relanzar", "cuota", "sin reintento", "proceso finalizado · comprueba los cambios", "/llevar resultado"] {
         assert!(report.contains(text), "missing {text:?} in {report}");
     }
@@ -93,11 +93,11 @@ fn project_scope_is_explicit_and_other_projects_do_not_leak_into_selected_report
     let other = db.project("test-briefing-other").unwrap();
     let selected = proposed(&mut db, &project, 9_000_000, serde_json::json!({}));
     let outside = proposed(&mut db, &other, 9_000_001, serde_json::json!({}));
-    let selected_report = summary(&db, Some(&project), 9_000_100).unwrap();
+    let selected_report = summary(&db, Some(&project), 9_000_100, true).unwrap();
     assert!(selected_report.contains("proyecto seleccionado"));
     assert!(selected_report.contains(selected.id()));
     assert!(!selected_report.contains(outside.id()));
-    let all_report = summary(&db, None, 9_000_100).unwrap();
+    let all_report = summary(&db, None, 9_000_100, true).unwrap();
     assert!(all_report.contains("todos los proyectos locales"));
     assert!(all_report.contains(outside.id()));
     assert!(all_report.contains(&other[..12]) && all_report.contains(&project[..12]));
@@ -108,7 +108,7 @@ fn report_is_read_only_and_future_local_timestamps_are_not_misreported_as_recent
     let (_temp, mut db, project) = store();
     let record = proposed(&mut db, &project, 20_000_000, serde_json::json!({}));
     let before = db.lookup(&project, record.id()).unwrap();
-    let report = summary(&db, Some(&project), 10_000_000).unwrap();
+    let report = summary(&db, Some(&project), 10_000_000, true).unwrap();
     let after = db.lookup(&project, record.id()).unwrap();
     assert_eq!((before.revision, before.phase, before.changed_ms), (after.revision, after.phase, after.changed_ms));
     assert!(report.contains("hora local posterior"));
@@ -127,8 +127,41 @@ fn quota_classification_requires_the_exact_local_receipt_shape() {
         "spec_sha":wire_sha, "attempt":1, "untrusted":"must not classify",
     });
     db.observe(&offered, Observation::Progress(offered.id(), &receipt), 9_000_002).unwrap();
-    let report = summary(&db, Some(&project), 9_000_003).unwrap();
+    let report = summary(&db, Some(&project), 9_000_003, true).unwrap();
     assert!(report.contains("estado de espera sin confirmar"));
     assert!(!report.contains("En espera por cuota"));
     assert!(!report.contains("must not classify"));
+}
+
+#[test]
+fn absence_combines_local_observations_without_leaking_global_obligations_or_tasks() {
+    use crate::aether::compute::{node, spending};
+    let (_temp, mut db, project) = store();
+    let other = db.project("outside").unwrap();
+    let external = proposed(&mut db, &other, 1, serde_json::json!({}));
+    let run = node::plan(&project, &"c".repeat(40), "full", "lab", 10).unwrap();
+    let build = db.propose(run, serde_json::json!({"untrusted":"no echo"}), 10, 100).unwrap();
+    spending::command(&mut db, "manual confirmar crear privatelynamed 0 50 unknown unknown unknown unknown", 20).unwrap();
+    let read = super::overview(&db, Some(&project), 80, false, "Local snapshot");
+    assert!(read.contains("Local snapshot") && read.contains("destino sin validar"));
+    assert!(read.contains(&build.id()[..12]) && !read.contains(&external.id()[..12]));
+    assert!(read.contains("No hay transferencias locales pendientes") && read.contains("Avisos de Compute sin leer: 0"));
+    assert!(read.contains("/gasto manual lista") && !read.contains("con corte vencido"));
+    let all = super::overview(&db, None, 80, true, "Local snapshot");
+    assert!(all.contains(external.id()) && all.contains("1 con corte vencido"));
+    for output in [&read, &all] {
+        assert!(!output.contains("privatelynamed") && !output.contains("no echo"));
+        assert!(!output.contains("private operator task") && !output.contains("puedes apagar"));
+    }
+    assert_eq!(db.lookup(&project, build.id()).unwrap().revision, build.revision);
+}
+
+#[test]
+fn an_unreadable_section_cannot_hide_other_actionable_sections_or_suggest_all_clear() {
+    let (_temp, db, project) = store();
+    db.conn.execute_batch("ALTER TABLE runs RENAME TO deliberately_unavailable").unwrap();
+    let view = super::overview(&db, Some(&project), 80, false, "Local data");
+    assert!(view.contains("Local data") && view.contains("Compilaciones: estado desconocido"));
+    assert!(view.contains("Transferencias: estado desconocido") && view.contains("Codex: estado desconocido"));
+    assert!(!view.contains("Sin compilaciones pendientes") && !view.contains("deliberately_unavailable"));
 }
