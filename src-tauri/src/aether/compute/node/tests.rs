@@ -23,7 +23,7 @@ fn only_a_receipt_for_these_exact_bytes_can_end_a_release() {
     assert_eq!(started.phase,Phase::Active);
     assert!(started.outcome.is_none());
     let valid = json!({"run":draft.id(),"attempt":1,"epoch":1,"spec_sha":draft.plan.route["wire_sha"],
-        "state":"ended","outcome":"ok","exit_code":0});
+        "state":"ended","outcome":"ok","exit_code":0,"active_secs":137});
     let mut prev = started;
     for (field,wrong) in [("attempt",json!(2)),("epoch",json!(2)),("spec_sha",json!("0".repeat(64))),
         ("run",json!("b".repeat(32))),("exit_code",json!(3)),("outcome",json!("maybe"))] {
@@ -42,6 +42,7 @@ fn only_a_receipt_for_these_exact_bytes_can_end_a_release() {
     assert_eq!(end.outcome,Some(Outcome::Passed));
     let saved = db.lookup(&project,draft.id()).unwrap();
     assert_eq!(saved.receipt.as_ref().unwrap()["tested_on"],false);
+    assert_eq!(saved.receipt.as_ref().unwrap()["active_secs"],137);
     assert_eq!(saved.receipt.as_ref().unwrap()["spec_sha"],valid["spec_sha"]);
     assert_eq!(saved.handle.as_deref(),Some(draft.id()));
 }

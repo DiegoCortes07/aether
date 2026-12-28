@@ -62,3 +62,7 @@ El nodo solo es apto para una VM configurada manualmente según [node-setup.md](
 Para un intento existente, `status.result` devuelve el run, attempt, epoch y `spec_sha` comprobados contra `owner.json`. Si no existe, `epoch` y `spec_sha` son `null`; un tombstone devuelve su epoch confirmado y `spec_sha: null`. Los recibos terminales tambien deben coincidir con run, attempt, epoch y `spec_sha` del owner persistido; un recibo danado o discordante da `conflict`.
 
 Solo se admite un intento pesado sin recibo terminal por directorio de estado, aunque otro alias/proceso lo solicite. Reservas ambiguas tras reinicio bloquean nuevos trabajos y nunca se relanzan. `cancel` valida el owner o tombstone, persiste `desired: stop` bajo lock y libera el lock antes de llamar a systemd. El supervisor tiene RW solo para su intento y el archivo de lock existente; el intento anidado queda `BindsTo`/`After` del supervisor para detenerse si este desaparece.
+
+## Duración observada
+
+Si el ejecutor midió la receta completa con un reloj monótono, el recibo y la consulta de estado incluyen `active_secs` (segundos, redondeados hacia arriba y dentro del permiso). No se cuenta la espera hasta que el PC vuelva a conectarse. Un recibo anterior o un resultado sin medición no aporta una estimación y no se interpreta como cero.

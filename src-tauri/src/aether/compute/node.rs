@@ -120,6 +120,7 @@ pub(super) fn execute(
         "run":r.id(),"attempt":1,"epoch":r.plan.run.epoch,"spec_sha":result["spec_sha"],
         "state":"ended","outcome":result["outcome"],"exit_code":code,"platform":"linux-x64",
         "recipe":r.plan.run.recipe.name,"tested_on":false,
+        "active_secs":result["active_secs"].as_u64().filter(|s| *s>0 && *s<=r.plan.run.permit.limits.time_secs),
     });
     remote::finish(db,r,outcome,&receipt,now())
 }

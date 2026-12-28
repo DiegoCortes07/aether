@@ -2,7 +2,7 @@
 //! handlers and in the worker. Neither systemd calls nor model I/O hold it.
 
 use super::*;
-use crate::{lock, read_json, replace_json_atomic, sync_dir, write_bytes_atomic, write_json_atomic};
+use crate::{read_json, replace_json_atomic, sync_dir, write_bytes_atomic, write_json_atomic};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -77,17 +77,7 @@ pub(super) fn valid_identity(run: &str, attempt: u32, epoch: u64, digest: &str) 
 
 impl AgentNode {
     pub(super) fn guard(&self) -> Result<File, String> {
-        let path = self.root.join("agent-serve.lock");
-        for _ in 0..40 {
-            match lock(&path) {
-                Ok(file) => return Ok(file),
-                Err(reason) if reason == "state lock busy" => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(reason) => return Err(reason),
-            }
-        }
-        Err("state lock busy".into())
+        crate::worker_lock(&self.root.join("agent-serve.lock"))
     }
 
     fn policy_sha(&self) -> Result<String, String> {

@@ -88,7 +88,7 @@ pub enum Response {
     Hello { rid: u64, machine: String },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
-    Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32> },
+    Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
     Cancelled { rid: u64, state: String },
     Refused { rid: u64, reason: String },
     Conflict { rid: u64, reason: String },
@@ -103,7 +103,12 @@ impl Response {
             Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv"]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
-            Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code } => json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,"epoch":epoch,"spec_sha":spec_sha,"state":state,"outcome":outcome,"exit_code":exit_code}}),
+            Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
+                let mut response = json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,
+                    "epoch":epoch,"spec_sha":spec_sha,"state":state,"outcome":outcome,"exit_code":exit_code}});
+                if let Some(seconds) = active_secs { response["result"]["active_secs"] = json!(seconds); }
+                response
+            }
             Self::Cancelled { rid, state } => json!({"rid":rid,"ok":true,"result":{"state":state}}),
             Self::Refused { rid, reason } => failure(*rid,"refused",reason),
             Self::Conflict { rid, reason } => failure(*rid,"conflict",reason),
@@ -160,7 +165,7 @@ struct State { version: u8, state: String, desired: String, at_ms: u64 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt { version: u8, run: String, attempt: u32, epoch: u64, outcome: String, exit_code: Option<i32>, at_ms: u64, spec_sha: String }
+struct Receipt { version: u8, run: String, attempt: u32, epoch: u64, outcome: String, exit_code: Option<i32>, at_ms: u64, spec_sha: String, #[serde(default)] active_secs: Option<u64> }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -265,7 +270,7 @@ impl<B: Backend> Node<B> {
             Ok(()) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: false },
             Err(_) => match self.backend.unit_state(&unit) {
                 Ok(UnitState::Active) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: true },
-                _ => Response::Status { rid, run: run_id, attempt, epoch: Some(epoch), spec_sha: Some(spec_sha), state: "uncertain".into(), outcome: None, exit_code: None },
+                _ => Response::Status { rid, run: run_id, attempt, epoch: Some(epoch), spec_sha: Some(spec_sha), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             },
         }
     }
@@ -279,7 +284,7 @@ impl<B: Backend> Node<B> {
         if dir.join("receipt.json").exists() {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             if !receipt_matches(&receipt, &identity) { return Response::Conflict { rid, reason: "receipt_identity_mismatch".into() }; }
-            return Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code };
+            return Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code, active_secs: receipt.active_secs };
         }
         if dir.join("state.json").exists() {
             let current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
@@ -289,16 +294,16 @@ impl<B: Backend> Node<B> {
                 Ok(UnitState::Inactive) => {
                     let outcome = if current.desired == "stop" { "refused" } else { "lost" };
                     let _ = self.mark_outcome(dir, &identity, outcome);
-                    Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(outcome.into()), exit_code: None }
+                    Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(outcome.into()), exit_code: None, active_secs: None }
                 }
-                Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None },
+                Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             };
         }
         match self.backend.unit_state(unit) {
             Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "accepted".into(), duplicate: true },
-            Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None },
-            Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None },
-            Ok(UnitState::Inactive) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha), state: "offered".into(), outcome: None, exit_code: None },
+            Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+            Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+            Ok(UnitState::Inactive) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha), state: "offered".into(), outcome: None, exit_code: None, active_secs: None },
         }
     }
 
@@ -312,9 +317,9 @@ impl<B: Backend> Node<B> {
                 let tombstone: Tombstone = match read_json(&tombstone_path) { Ok(value) => value, Err(_) => return Response::Conflict { rid, reason: "tombstone_unreadable".into() } };
                 if tombstone.version != 1 || tombstone.run != run || tombstone.attempt != attempt || tombstone.desired != "stop" { return Response::Conflict { rid, reason: "tombstone_identity_mismatch".into() }; }
                 if tombstone.epoch != epoch { return Response::Denied { rid, reason: "old_epoch".into() }; }
-                return Response::Status { rid, run, attempt, epoch: Some(tombstone.epoch), spec_sha: None, state: "ended".into(), outcome: Some("refused".into()), exit_code: None };
+                return Response::Status { rid, run, attempt, epoch: Some(tombstone.epoch), spec_sha: None, state: "ended".into(), outcome: Some("refused".into()), exit_code: None, active_secs: None };
             }
-            return Response::Status { rid, run, attempt, epoch: None, spec_sha: None, state: "not_found".into(), outcome: None, exit_code: None };
+            return Response::Status { rid, run, attempt, epoch: None, spec_sha: None, state: "not_found".into(), outcome: None, exit_code: None, active_secs: None };
         }
         let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return Response::Conflict { rid, reason: "attempt_identity_unreadable".into() } };
         if identity.version != 1 || identity.run != run || identity.attempt != attempt { return Response::Conflict { rid, reason: "attempt_identity_mismatch".into() }; }
@@ -323,16 +328,16 @@ impl<B: Backend> Node<B> {
         if dir.join("receipt.json").exists() {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             if !receipt_matches(&receipt, &identity) { return Response::Conflict { rid, reason: "receipt_identity_mismatch".into() }; }
-            return Response::Status { rid, run, attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code };
+            return Response::Status { rid, run, attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code, active_secs: receipt.active_secs };
         }
         let proof_epoch = Some(identity.epoch);
         let proof_sha = Some(identity.spec_sha.clone());
         if !dir.join("state.json").exists() {
             return match self.backend.unit_state(&unit_name(&run, attempt)) {
-                Ok(UnitState::Active) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "accepted".into(), outcome: None, exit_code: None },
-                Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None },
-                Ok(UnitState::Inactive) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "offered".into(), outcome: None, exit_code: None },
-                Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None },
+                Ok(UnitState::Active) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "accepted".into(), outcome: None, exit_code: None, active_secs: None },
+                Ok(UnitState::Inactive) if dir.join("launch.json").exists() => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+                Ok(UnitState::Inactive) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "offered".into(), outcome: None, exit_code: None, active_secs: None },
+                Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             };
         }
         let current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
@@ -340,16 +345,16 @@ impl<B: Backend> Node<B> {
         match self.backend.unit_state(&unit_name(&run, attempt)) {
             Ok(UnitState::Active) => {
                 let state = if current.desired == "stop" { "stopping" } else { "running" };
-                Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: state.into(), outcome: None, exit_code: None }
+                Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: state.into(), outcome: None, exit_code: None, active_secs: None }
             }
             Ok(UnitState::Inactive) => {
                 let outcome = if current.desired == "stop" { "refused" } else { "lost" };
                 if self.mark_outcome(&dir, &identity, outcome).is_err() {
                     return Response::Error { rid, reason: "terminal_receipt_write_failed".into() };
                 }
-                Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "ended".into(), outcome: Some(outcome.into()), exit_code: None }
+                Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "ended".into(), outcome: Some(outcome.into()), exit_code: None, active_secs: None }
             }
-            Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None },
+            Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
         }
     }
 
@@ -388,14 +393,14 @@ impl<B: Backend> Node<B> {
         drop(lock_guard);
         match self.backend.cancel(&unit_name(&run, attempt), grace_s) {
             Ok(()) => Response::Cancelled { rid, state: "stopping".into() },
-            Err(_) => Response::Status { rid, run, attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha), state: "uncertain".into(), outcome: None, exit_code: None },
+            Err(_) => Response::Status { rid, run, attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
         }
     }
 
     fn mark_outcome(&self, dir: &Path, identity: &Identity, outcome: &str) -> Result<(), String> {
         if dir.join("receipt.json").exists() { return Ok(()); }
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
-            outcome: outcome.into(), exit_code: None, at_ms: now_ms(), spec_sha: identity.spec_sha.clone() };
+            outcome: outcome.into(), exit_code: None, active_secs: None, at_ms: now_ms(), spec_sha: identity.spec_sha.clone() };
         write_json_atomic(dir, "receipt.json", &receipt)
     }
 
@@ -448,7 +453,7 @@ impl<B: Backend> Node<B> {
     /// Entry point used only by the fixed systemd unit created by `start`.
     pub fn exec_attempt(&self, run: &str, attempt: u32) -> Result<i32, String> {
         if !valid_run_id(run) || attempt == 0 { return Err("invalid internal attempt identity".into()); }
-        let guard = lock(&self.state_dir.join("serve.lock"))?;
+        let guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let dir = self.state_dir.join("runs").join(run).join(attempt.to_string());
         let identity: Identity = read_json(&dir.join("owner.json"))?;
         if identity.run != run || identity.attempt != attempt || identity.version != 1 || !owner_matches_policy(&dir, &identity, &self.config) || dir.join("receipt.json").exists() {
@@ -481,16 +486,21 @@ impl<B: Backend> Node<B> {
         self.backend.validate_environment(&run_spec.project)?;
         let remaining = identity.permit_deadline_ms.saturating_sub(now_ms()).saturating_div(1000).min(identity.max_active_secs);
         if remaining == 0 { return Err("attempt permit expired before execution".into()); }
+        // Measure only the worker's recipe. Offer, queue and later polling
+        // latency are not evidence of time spent compiling.
+        let started = std::time::Instant::now();
         let status = self.backend.run_recipe(&run_spec, attempt, &dir.join("checkout"), remaining, output)?;
+        let elapsed = started.elapsed().as_nanos().div_ceil(1_000_000_000);
+        let active_secs = u64::try_from(elapsed).ok().filter(|s| *s > 0 && *s <= remaining);
         let code = status.code();
-        let _guard = lock(&self.state_dir.join("serve.lock"))?;
+        let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let desired_stop = match read_json::<State>(&dir.join("state.json")) {
             Ok(state) if state.version == 1 && state.desired == "stop" => true,
             Ok(state) if state.version == 1 && state.desired == "run" => false,
             _ => return Err("attempt state became unreadable".into()),
         };
         let receipt = Receipt { version: 1, run: identity.run.clone(), attempt: identity.attempt, epoch: identity.epoch,
-            outcome: (if desired_stop { "refused" } else if status.success() { "ok" } else { "failed" }).into(), exit_code: code,
+            outcome: (if desired_stop { "refused" } else if status.success() { "ok" } else { "failed" }).into(), exit_code: code, active_secs,
             at_ms: now_ms(), spec_sha: identity.spec_sha.clone() };
         write_json_atomic(&dir, "receipt.json", &receipt)?;
         let state = State { version: 1, state: "ended".into(), desired: if desired_stop { "stop" } else { "run" }.into(), at_ms: now_ms() };
@@ -781,6 +791,17 @@ fn ensure_owned_dir(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     Ok(())
+}
+
+/// A status poll may momentarily hold the nonblocking service lock.
+fn worker_lock(path: &Path) -> Result<File,String> {
+    for _ in 0..80 {
+        match lock(path) {
+            Err(reason) if reason == "state lock busy" => std::thread::sleep(std::time::Duration::from_millis(25)),
+            result => return result,
+        }
+    }
+    Err("state lock busy".into())
 }
 
 fn lock(path: &Path) -> Result<File, String> {

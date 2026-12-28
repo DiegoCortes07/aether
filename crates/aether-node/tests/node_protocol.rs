@@ -263,8 +263,9 @@ fn terminal_receipt_must_match_the_persisted_owner() {
     let attempt = root.join("state/runs").join(&run.id).join("1");
     fs::write(attempt.join("receipt.json"), serde_json::to_vec(&serde_json::json!({"version":1,"run":run.id.clone(),"attempt":1,"epoch":1,
         "outcome":"ok","exit_code":0,"at_ms":1,"spec_sha":spec_sha})).unwrap()).unwrap();
+    fs::set_permissions(attempt.join("receipt.json"),Permissions::from_mode(0o600)).unwrap();
     assert!(matches!(node.handle(Request::Status { v: 1, rid: 10, run: run.id.clone(), attempt: 1, epoch: 1 }),
-        Response::Status { epoch: Some(1), spec_sha: Some(_), outcome: Some(outcome), exit_code: Some(0), .. } if outcome == "ok"));
+        Response::Status { epoch: Some(1), spec_sha: Some(_), outcome: Some(outcome), exit_code: Some(0), active_secs: None, .. } if outcome == "ok"));
     fs::write(attempt.join("receipt.json"), br#"{"version":1,"run":"0123456789abcdef0123456789abcdef","attempt":1,"epoch":2,"outcome":"ok","exit_code":0,"at_ms":1,"spec_sha":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#).unwrap();
     assert!(matches!(node.handle(Request::Status { v: 1, rid: 11, run: run.id, attempt: 1, epoch: 1 }),
         Response::Conflict { reason, .. } if reason == "receipt_identity_mismatch"));
@@ -315,6 +316,7 @@ fn worker_creates_running_state_once_and_replaces_it_on_completion() {
     assert_eq!(state["state"], "ended");
     let result = node.handle(Request::Status { v: 1, rid: 2, run: run.id, attempt: 1, epoch: 1 }).to_value();
     assert_eq!(result["result"]["outcome"], "ok");
+    assert!(matches!(result["result"]["active_secs"].as_u64(), Some(1..=600)));
     assert_eq!(result["result"]["spec_sha"], aether_run::sha256(&spec));
     drop(node);
     let _ = fs::remove_dir_all(root);
