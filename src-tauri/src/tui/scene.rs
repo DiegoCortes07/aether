@@ -331,10 +331,14 @@ pub(super) fn logo(sheet: &mut Sheet, x: i32, py: i32, ink: impl Fn(i32) -> Colo
     }
 }
 
-/// The name in the two accents of the theme, one turning into the other.
+/// The name in the two accents of the theme, one turning into the other; by day, in the three colours of its planet.
 pub(super) fn bright_logo(sheet: &mut Sheet, x: i32, py: i32) {
     let tones = theme::tones();
-    logo(sheet, x, py, |col| mix(tones.accent, tones.accent2, f64::from(col) / f64::from(LOGO_COLS)));
+    let along = |col: i32| f64::from(col) / f64::from(LOGO_COLS);
+    match &tones.day {
+        Some(day) => logo(sheet, x, py, |col| ramp(&day.logo, along(col))),
+        None => logo(sheet, x, py, |col| mix(tones.accent, tones.accent2, along(col))),
+    }
 }
 
 // ---------- The mascots ----------

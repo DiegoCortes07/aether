@@ -99,7 +99,16 @@ struct Agent<'a> {
 impl Agent<'_> {
     /// Its colour in the theme in use, final.
     fn tone(&self) -> ratatui::style::Color {
-        theme::agent_tone(if self.row.source.as_deref() == Some("gentle-shell") { "gentle-shell" } else { &self.row.agent })
+        theme::agent_tone(self.key())
+    }
+
+    /// The same to draw with: its moon, its dome.
+    fn fill(&self) -> ratatui::style::Color {
+        theme::agent_fill(self.key())
+    }
+
+    fn key(&self) -> &str {
+        if self.row.source.as_deref() == Some("gentle-shell") { "gentle-shell" } else { &self.row.agent }
     }
 
     fn icon(&self) -> &'static str {

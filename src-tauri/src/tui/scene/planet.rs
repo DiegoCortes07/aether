@@ -1,6 +1,6 @@
-//! The ringed planet of the design Órbita, and the circle its moons go round on. Half-cell pixels with soft edges: nine
-//! samples each, so a planet of twelve columns is round and not a staircase.
-use super::{dress, mix, noise, ramp, Sheet};
+//! The ringed planet of the design Órbita, the sky it has by day, and the circle its moons go round on. Half-cell pixels
+//! with soft edges: nine samples each, so a planet of twelve columns is round and not a staircase.
+use super::{dress, mix, noise, ramp, Picture, Sheet};
 use crate::tui::theme::Tones;
 use ratatui::style::Color;
 use std::cell::RefCell;
@@ -23,9 +23,12 @@ const TURN: f64 = 14.0;
 type Pixel = (i32, i32, Color, f64);
 /// The theme, radius in hundredths of a pixel, step of the turn and axes centred between pixels.
 type Key = (&'static str, i64, i64, [bool; 2]);
+/// The theme, the columns and the rows of a sky, and its centre, planet and reach in hundredths of a pixel.
+type SkyKey = (&'static str, u16, u16, [i64; 4]);
 
 thread_local! {
     static DRAWN: RefCell<Option<(Key, Rc<Vec<Pixel>>)>> = const { RefCell::new(None) };
+    static SKY: RefCell<Option<(SkyKey, Rc<Picture>)>> = const { RefCell::new(None) };
 }
 
 /// The lit surface at (x, y) of a unit sphere turned `spin` radians: 0 is night and 1 the brightest noon.
@@ -98,6 +101,30 @@ pub(in crate::tui) fn draw(sheet: &mut Sheet, cx: f64, cy: f64, radius: f64, spi
     });
     let (cx, cy) = (cx.floor() as i32, cy.floor() as i32);
     for (x, y, colour, solid) in drawn.iter() { sheet.px(cx + x, cy + y, *colour, *solid); }
+}
+
+/// The sky round a planet of `radius`: its light against it, gone into the background `reach` pixels from the centre. To
+/// be painted before the planet. Only by day: at night the planet is all the light there is.
+pub(in crate::tui) fn sky(sheet: &mut Sheet, cx: f64, cy: f64, radius: f64, reach: f64) {
+    let (theme, tones) = dress();
+    let Some(day) = tones.day else { return };
+    let (width, rows) = (sheet.area.width, sheet.area.height.min(((cy + reach) / 2.0).ceil() as u16));
+    let key = (theme, width, rows, [cx, cy, radius, reach].map(|at| (at * 100.0).round() as i64));
+    let picture = SKY.with_borrow_mut(|drawn| match drawn {
+        Some((of, picture)) if *of == key => Rc::clone(picture),
+        _ => {
+            // It starts behind the edge of the planet, which is not solid.
+            let from = radius * 0.9;
+            let fresh = Rc::new(Picture::of(width, 0..rows, tones.bg, |x, y| {
+                let far = (f64::from(x) + 0.5 - cx).hypot(f64::from(y) + 0.5 - cy);
+                let t = ((far - from) / (reach - from)).max(0.0);
+                (t < 1.0).then(|| ramp(&[day.halo[0], day.halo[1], tones.bg], t * t * (3.0 - 2.0 * t)))
+            }));
+            *drawn = Some((key, Rc::clone(&fresh)));
+            fresh
+        }
+    });
+    sheet.lay(&picture);
 }
 
 /// The angle `turn` (0 to 1) of the way round from the top, clockwise.
