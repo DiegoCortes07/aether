@@ -11,12 +11,17 @@ use std::{fmt::Write, fs::OpenOptions};
 
 #[cfg(test)]
 mod tests;
+mod absence;
 
 const CHUNK: usize = 512 * 1024;
 const RECIPE: &str = "source-pack";
 pub(super) const HELP: &str = "/equipos enviar <equipo> [SHA completo] [desde <SHA que ya está allí>]\n/equipos enviar lista · ver <id> · cancelar <id> <huella>\nSe revisa el historial de Git local. No envía cambios sin confirmar ni publica ramas.";
 const CHANGED: &str = "el envío, el permiso o la copia del proyecto cambió o venció; no se enviaron más datos";
 const CUT: &str = "no hay un acuse válido. No se sabe qué llegó; usa el mismo id para reanudar";
+
+pub(super) fn absence(db: &Store, project: Option<&str>, now: u64) -> Result<String, String> {
+    absence::report(db, project, now)
+}
 
 #[derive(Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -4,7 +4,7 @@ use super::super::machines::Machine;
 use std::{cell::{Cell,RefCell},path::Path};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-struct Local(Cell<u8>);
+pub(super) struct Local(pub(super) Cell<u8>);
 
 impl Runner for Local {
     fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32,String),String> {
@@ -27,11 +27,11 @@ impl Runner for Local {
     }
 }
 
-fn no_ssh(_: &Path, _: &Machine, _: &Value) -> Result<Value,String> {
+pub(super) fn no_ssh(_: &Path, _: &Machine, _: &Value) -> Result<Value,String> {
     panic!("unapproved transfer")
 }
 
-fn ack(request:&Value,offset:usize) -> Value {
+pub(super) fn ack(request:&Value,offset:usize) -> Value {
     let u = &request["upload"];
     json!({"rid":request["rid"],"ok":true,"result":{
         "project":u["project"],"commit":u["commit"],"run":u["run"],"sha256":u["sha256"],
