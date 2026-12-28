@@ -16,10 +16,12 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withBuildAdmission } from './build-admission.mjs';
+import { computeFailureReport } from './compute-failure-report.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [level, ...rest] = process.argv.slice(2);
@@ -43,7 +45,7 @@ function sleepSync(ms) {
 
 // Each step: program, arguments, and the folder it runs in. The main crate runs from `src-tauri` so cargo reads
 // `src-tauri/.cargo/config.toml` (the fast linker); cargo finds its config from the current folder, not the manifest.
-export function steps(level, extra = []) {
+export function steps(level, extra = [], computeChecks = false) {
   const worktrees = ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'];
   const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
   // `npm test` is what CI runs; quick runs the same script tests directly with node.
@@ -58,7 +60,16 @@ export function steps(level, extra = []) {
   // The desktop engine is a library of the main crate, which already type-checks it; its own suite takes seconds.
   const desktop = ['cargo', ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'], '.'];
   const contract = ['cargo', ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'], '.'];
-  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, contract, npmTest, ...linuxNode('test')];
+  if (level === 'full') {
+    const plan = [['cargo', ['test', ...extra], 'src-tauri'], worktrees, desktop, contract, npmTest, ...linuxNode('test')];
+    if (!computeChecks || extra.length) return plan;
+    // Preserve cargo test's normal target selection, including doctests.
+    return plan.map(([program, args, folder]) => {
+      if (program !== 'cargo') return [program, args, folder];
+      const rest = args.slice(1).filter((arg) => arg !== '--locked');
+      return [program, ['test', '--locked', '--no-fail-fast', ...rest], folder];
+    });
+  }
   if (level === 'build') {
     return [
       ['cargo', ['build'], 'src-tauri'],
@@ -67,8 +78,8 @@ export function steps(level, extra = []) {
   }
   if (level === 'release') {
     return [
-      ['cargo', ['build', '--release', ...RELEASE_BINS.flatMap((bin) => ['--bin', bin])], 'src-tauri'],
-      ['cargo', ['build', '--release', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+      ['cargo', ['build', '--release', ...(computeChecks ? ['--locked'] : []), ...RELEASE_BINS.flatMap((bin) => ['--bin', bin])], 'src-tauri'],
+      ['cargo', ['build', '--release', ...(computeChecks ? ['--locked'] : []), '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
     ];
   }
   return null;
@@ -77,7 +88,9 @@ export function steps(level, extra = []) {
 // The `release` folder a step writes to, asked to cargo itself so CARGO_TARGET_DIR and every config file count.
 function releaseDir(args, cwd, env) {
   const manifest = args.indexOf('--manifest-path');
-  const asked = spawnSync('cargo', ['metadata', '--no-deps', '--format-version', '1', ...(manifest === -1 ? [] : args.slice(manifest, manifest + 2))],
+  const asked = spawnSync('cargo', ['metadata', '--no-deps', '--format-version', '1',
+    ...(args.includes('--locked') ? ['--locked'] : []),
+    ...(manifest === -1 ? [] : args.slice(manifest, manifest + 2))],
     { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024 });
   try { return path.join(JSON.parse(asked.stdout).target_directory, 'release'); } catch { return null; }
 }
@@ -480,6 +493,10 @@ export function acquireBuildSlot(options = {}) {
 }
 
 export function stepEnvironment(env, program, args, platform = process.platform) {
+  if (Object.keys(env).some((key) => key.toUpperCase() === 'AETHER_COMPUTE_CHECKS')) {
+    env = { ...env };
+    for (const key of Object.keys(env)) if (key.toUpperCase() === 'AETHER_COMPUTE_CHECKS') delete env[key];
+  }
   // A single test can launch several Git processes. One such test per logical
   // CPU on Windows can starve unrelated timers even with just one build slot.
   if (platform !== 'win32' || program !== 'cargo' || args[0] !== 'test') return env;
@@ -499,16 +516,21 @@ function runStep(program, args, cwd, env) {
     const maxCaptured = 2 * 1024 * 1024;
     let captured = '';
     let outputComplete = true;
-    const record = (chunk) => {
-      const text = chunk.toString('utf8');
+    const record = (text) => {
       captured += text;
       if (Buffer.byteLength(captured, 'utf8') > maxCaptured) {
         outputComplete = false;
         captured = captured.slice(-maxCaptured);
       }
     };
-    child.stdout?.on('data', (chunk) => { process.stdout.write(chunk); record(chunk); });
-    child.stderr?.on('data', (chunk) => { process.stderr.write(chunk); record(chunk); });
+    const recordStream = (stream, destination) => {
+      if (!stream) return;
+      const decoder = new StringDecoder('utf8');
+      stream.on('data', (chunk) => { destination.write(chunk); record(decoder.write(chunk)); });
+      stream.on('end', () => record(decoder.end()));
+    };
+    recordStream(child.stdout, process.stdout);
+    recordStream(child.stderr, process.stderr);
     child.on('error', () => resolve({ status: 1, output: captured, outputComplete: false }));
     child.on('close', (code) => resolve({ status: code ?? 1, output: captured, outputComplete: outputComplete && code !== null }));
   });
@@ -524,7 +546,8 @@ export function coordinationCommand(env, argv) {
 }
 
 async function main() {
-  const plan = steps(level, extra);
+  const computeChecks = process.env.AETHER_COMPUTE_CHECKS === '1' && extra.length === 0;
+  const plan = steps(level, extra, computeChecks);
   if (!plan) {
     console.error('uso: node scripts/verify.mjs quick|full|build|release [-- <argumentos de cargo test>]');
     return 2;
@@ -566,7 +589,7 @@ async function main() {
       if (failed && level !== 'full') { report.push(`no ejecutado   ${label}`); continue; }
       console.error(`\n== ${label}`);
       const started = Date.now();
-      const release = level === 'release' ? releaseDir(args, path.join(root, folder), env) : null;
+      const release = level === 'release' ? releaseDir(args, path.join(root, folder), stepEnvironment(env, program, args)) : null;
       if (release) {
         outputs.add(release);
         inUse += freeRunningBinaries(release).length;
@@ -578,9 +601,14 @@ async function main() {
       failed ||= stepFailed;
       outputComplete &&= done.outputComplete;
       if (stepFailed && level === 'full') {
-        const parsed = failureReport(done.output, done);
+        const parsed = computeChecks
+          ? computeFailureReport(done.output, { ...done, program })
+          : failureReport(done.output, done);
         if (!parsed.complete || parsed.names === null) failedTestsComplete = false;
-        else for (const name of parsed.names) if (!failedTests.includes(name)) failedTests.push(name);
+        else for (const name of parsed.names) {
+          if (!failedTests.includes(name)) failedTests.push(name);
+          else if (computeChecks) failedTestsComplete = false; // ambiguous across crates
+        }
       }
       report.push(`${stepFailed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }

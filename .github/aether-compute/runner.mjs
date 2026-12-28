@@ -279,6 +279,12 @@ export function verifyEnvironment(env) {
   return safe;
 }
 
+export function verificationCommandEnvironment(env, action) {
+  const safe = verifyEnvironment(env);
+  if (action === 'suite' || action === 'build') safe.AETHER_COMPUTE_CHECKS = '1';
+  return safe;
+}
+
 export function safeFailureReason({ error, output = '', inspectionComplete = true } = {}) {
   const resource = classifyRunFailure({ error, output, inspectionComplete });
   if (resource === 'timeout') return 'timed out';
@@ -340,14 +346,14 @@ function writeReceipt(receipt, dir = evidenceDir()) {
   fs.renameSync(tmp, target);
 }
 
-function run(program, args, cwd, label, receipt, env = process.env) {
+function run(program, args, cwd, label, receipt, action) {
   const started = Date.now();
   // A large suite must not hit spawnSync's pipe ceiling. Never replay arbitrary workflow commands.
   const file = path.join(process.env.RUNNER_TEMP, `compute-${process.pid}-${label}.log`);
   const fd = fs.openSync(file, 'wx+', 0o600);
   let result, scanOutput = '', inspectionComplete = false;
   try {
-    result = spawnSync(program, args, { cwd, env: verifyEnvironment(env), stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
+    result = spawnSync(program, args, { cwd, env: verificationCommandEnvironment(process.env, action), stdio: ['ignore', fd, fd], windowsHide: true, shell: program.endsWith('.cmd') });
     const size = fs.fstatSync(fd).size;
     const scanBytes = !result.error && Number.isInteger(result.status) && result.status !== 0
       && size <= MAX_FAILURE_SCAN_BYTES ? Buffer.alloc(size) : null;
@@ -509,14 +515,14 @@ function main(action) {
       versions[name] = value.length <= 120 && /^[A-Za-z0-9 .()+_-]*$/.test(value) ? value : 'unavailable';
     }
     receipt.versions = versions;
-    const done = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt);
+    const done = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--ignore-scripts'], candidate, 'dependencies', receipt, 'setup');
     receipt.dependencies = done.status;
     writeReceipt(receipt);
     if (done.status !== 'passed') process.exitCode = 1;
     return;
   }
   if (action === 'suite') {
-    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt);
+    const done = run(process.execPath, ['scripts/verify.mjs', 'full'], candidate, 'full_suite', receipt, 'suite');
     let report;
     try {
       const file = path.join(candidate, '.git', 'aether-last-verify.json');
@@ -535,7 +541,7 @@ function main(action) {
     clearProductBinaries(candidate, process.env.PLATFORM_ID);
     receipt.build.status = 'failed';
     writeReceipt(receipt);
-    const done = run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt);
+    const done = run(process.execPath, ['scripts/verify.mjs', 'release'], candidate, 'release_build', receipt, 'build');
     receipt.build.status = done.status;
     writeReceipt(receipt);
     if (done.status !== 'passed') process.exitCode = 1;

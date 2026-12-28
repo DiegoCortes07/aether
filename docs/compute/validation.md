@@ -20,6 +20,8 @@ Con el marcador, el runner ejecuta el archivo ya copiado al artefacto, no el arc
 
 La toolchain se fija a Rust 1.93.0 solo en este flujo, a partir de la versión de ejemplo de `env_seen` en T6.8; esto no demuestra compatibilidad. No cambia el entorno local ni otros flujos. Su compatibilidad debe confirmarse en la validación externa. La caché Cargo usa el ámbito `compute-31-c1`, distinto de la publicación. La instalación de Node no comparte caché con los flujos de publicación.
 
+Las dos invocaciones de verificación de Compute activan un perfil local al flujo: las pruebas Cargo usan `--locked --no-fail-fast` para continuar con el resto de objetivos aunque uno falle, sin excluir las pruebas de documentación; release usa `--locked`. El modo ordinario de `scripts/verify.mjs`, `npm ci` y los smokes no cambian. Una lista de fallos solo se certifica si el registro completo contiene conteos coherentes y nombres inequívocos (Cargo, o aserciones de Node con un informe TAP o spec coherente); compilaciones fallidas, diagnósticos mixtos, registros cortados o conteos dudosos quedan como desconocidos, nunca como lista vacía.
+
 ## Evidencia por plataforma
 
 Cada artefacto contiene un `receipt.json` y, cuando existen, los binarios en la raíz del artefacto:

@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, environment, extractFailedTests, failureReport, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, stepEnvironment, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { computeFailureReport } from './compute-failure-report.mjs';
 
 test('quick type-checks the crates and runs the script tests; full runs every test of the crates and npm test', () => {
   const quick = steps('quick');
@@ -32,6 +33,34 @@ test('quick type-checks the crates and runs the script tests; full runs every te
     ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
   ]);
   assert.equal(steps('other'), null);
+});
+
+test('Compute full and release profiles lock every Cargo command and make full tests continue across targets', () => {
+  const full = steps('full', [], true);
+  // Selecting --all-targets would exclude doctests and also run benches.
+  assert.ok(full.every(([, args]) => !args.includes('--all-targets')));
+  assert.deepEqual(steps('full', ['filter'], true), steps('full', ['filter']));
+  assert.deepEqual(full.map(([program, args]) => [program, args]), [
+    ['cargo', ['test', '--locked', '--no-fail-fast']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-worktrees/Cargo.toml']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-desktop/Cargo.toml']],
+    ['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-run/Cargo.toml']],
+    [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test']],
+    ...(process.platform === 'linux' ? [['cargo', ['test', '--locked', '--no-fail-fast', '--manifest-path', 'crates/aether-node/Cargo.toml']]] : []),
+  ]);
+  const release = steps('release', [], true);
+  assert.deepEqual(release.map(([, args]) => args), [
+    ['build', '--release', '--locked', ...['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline'].flatMap(bin => ['--bin', bin])],
+    ['build', '--release', '--locked', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
+  ]);
+  assert.deepEqual(steps('full').map(([, args]) => args), [
+    ['test'],
+    ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
+    ['test', '--manifest-path', 'crates/aether-desktop/Cargo.toml'],
+    ['test', '--locked', '--manifest-path', 'crates/aether-run/Cargo.toml'],
+    ['test'],
+    ...(process.platform === 'linux' ? [['test', '--locked', '--manifest-path', 'crates/aether-node/Cargo.toml']] : []),
+  ]);
 });
 
 test('release builds the five optimised binaries, and it is what this repository runs to rebuild', () => {
@@ -703,6 +732,61 @@ test('failure reports require complete capture and machine-readable failure coun
   assert.deepEqual(failureReport(`${rust}\nerror: failed to compile another test target`, { status: 101, outputComplete: true }), { names: null, complete: false });
   assert.deepEqual(failureReport('test result: ok. 2 passed; 0 failed; 0 ignored', { status: 0, outputComplete: true }), {
     names: [], complete: true,
+  });
+});
+
+test('Compute failure reports accept only exact Rust, TAP, or Node spec evidence and fail closed otherwise', () => {
+  const rust = [
+    'test crate::one ... FAILED',
+    'failures:',
+    '    crate::one',
+    'test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out',
+    'error: 1 target failed: aether',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true }), { names: ['crate::one'], complete: true });
+
+  const tap = [
+    'TAP version 13', 'ok 1 - alpha', 'not ok 2 - fails on Windows', '  ---',
+    "  failureType: 'testCodeFailure'", "  code: 'ERR_ASSERTION'", '  ...',
+    'ok 3 - omega', '1..3', '# tests 3', '# suites 0', '# pass 2', '# fail 1',
+    '# cancelled 0', '# skipped 0', '# todo 0', '# duration_ms 3.50',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true }), { names: ['fails on Windows'], complete: true });
+
+  const spec = [
+    '✔ alpha (1.0ms)', '✖ fails on Linux (2.0ms)', '✔ omega (3.0ms)',
+    'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 2', 'ℹ fail 1',
+    'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0', 'ℹ duration_ms 9.0',
+    '✖ failing tests:', 'test at scripts/test.cjs:2:1', '✖ fails on Linux (2.0ms)',
+    '  AssertionError [ERR_ASSERTION]: broken',
+  ].join('\n');
+  assert.deepEqual(computeFailureReport(spec, { status: 1, outputComplete: true }), { names: ['fails on Linux'], complete: true });
+
+  const unknown = { names: null, complete: false };
+  for (const inconsistent of [
+    tap.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), tap.replace('testCodeFailure', 'cancelledByParent'),
+    tap.replace('not ok 2', 'not ok 8'), tap.replace('# cancelled 0', '# cancelled 1'),
+    spec.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), spec.replace('✖ fails on Linux', '✖ different'),
+    spec.replace('ℹ cancelled 0', 'ℹ cancelled 1'), spec.replace('✔ alpha (1.0ms)', ''),
+    `${tap}\n${rust}`, `${spec}\n# fail 1`,
+  ]) assert.deepEqual(computeFailureReport(inconsistent, { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(rust, { status: 101, outputComplete: true, program: 'npm' }), unknown);
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: true, program: 'cargo' }), unknown);
+  assert.deepEqual(computeFailureReport(tap + '\nnpm ERR! lifecycle failed', { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(rust + '\nerror[E0123]: compiler error', { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap.replace('# fail 1', '# fail 2'), { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap.replace('not ok 2 - fails on Windows', 'not ok 2 - fails on Windows\nnot ok 2 - duplicate'), { status: 1, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: could not compile target`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: failed to write: No space left on device`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(`${rust}\nerror: process timed out`, { status: 101, outputComplete: true }), unknown);
+  assert.deepEqual(computeFailureReport(tap, { status: 1, outputComplete: false }), unknown);
+  assert.deepEqual(computeFailureReport('process terminated without a test summary', { status: 1, outputComplete: true }), unknown);
+});
+
+test('Compute profile is not inherited by per-step test or build children', () => {
+  assert.deepEqual(stepEnvironment({ PATH: 'tools', aether_compute_checks: '1' }, 'npm', ['test'], 'win32'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment({ PATH: 'tools', AETHER_COMPUTE_CHECKS: '1' }, 'cargo', ['test'], 'win32'), {
+    PATH: 'tools', RUST_TEST_THREADS: '2',
   });
 });
 

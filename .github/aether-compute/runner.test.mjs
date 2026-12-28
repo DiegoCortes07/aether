@@ -3,9 +3,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
+import { observedImage, isExecutableImage, inspectProduct, assessGlibc, combinedGlibcMaximum, glibcExecutionOptions, validateDispatch, suiteEvidence, classifyRunFailure, verifyEnvironment, verificationCommandEnvironment, markerEnablesRuntimeSmoke, smokeOutputPassed, smokeExecutionOptions, expectedSmokeLine, outputBudgetDecision, reconcileOutputs, safeFailureReason, stageUpload, summarizeFile } from './runner.mjs';
 
 const commit = 'a'.repeat(40);
+
+test('only Compute suite and release commands receive the strict verification profile', () => {
+  const env = { PATH: 'tools', aether_compute_checks: 'caller-value', TOKEN: 'not forwarded' };
+  const base = verifyEnvironment(env);
+  assert.equal(base.AETHER_COMPUTE_CHECKS, undefined);
+  assert.equal(base.TOKEN, undefined);
+  for (const action of ['suite', 'build']) {
+    assert.deepEqual(verificationCommandEnvironment(env, action), { ...base, AETHER_COMPUTE_CHECKS: '1' });
+  }
+  for (const action of ['setup', 'collect']) {
+    assert.deepEqual(verificationCommandEnvironment(env, action), base);
+  }
+});
 
 function elf64X64() {
   const bytes = Buffer.alloc(120);
