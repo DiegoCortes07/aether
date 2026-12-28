@@ -329,3 +329,31 @@ fn low_space_names_the_affected_platform_and_preserves_the_other_receipt_for_res
     assert!(notes.contains("windows-x64: copia local completa revalidada"));
     assert_eq!(completed.outcome, Some(Outcome::Passed));
 }
+
+#[test]
+fn simultaneous_refresh_collection_and_incomplete_closure_cannot_overtake_a_download() {
+    let (temp, mut first, p) = fixture();
+    let mut second = Store::open(&temp.0).unwrap();
+    let offer = launch(&Api::with(ready(r#"{"workflow_run_id":101}"#)),
+        &mut first, &p, p.challenge(), "alice", "sin-pago", || 200).unwrap();
+    let api = || response(&p, jobs(&p), artifacts(&p));
+    let waiting = refresh_with(&api(), &mut first, &offer, Request::Status, || 201, receive).unwrap().0;
+    let windows = Request::Collect(p.challenge(), Some(Platform::WindowsX64));
+    let linux = Request::Collect(p.challenge(), Some(Platform::LinuxX64));
+    let (partial, _) = refresh_with(&api(), &mut first, &waiting, windows, || 202,
+        |root, slug, id, digest, want, path| {
+            let offline = Api::with(vec![]); // No provider reads, let alone downloads.
+            for request in [Request::Status, windows, linux, Request::Collect(p.challenge(), None)] {
+                let error = refresh_with(&offline, &mut second, &waiting, request, || 203,
+                    |_,_,_,_,_,_| panic!("duplicate fetch")).err().unwrap();
+                assert!(error.contains("otra ventana"), "{error}");
+            }
+            assert!(close_incomplete(&mut second, &waiting, p.challenge(), 203).is_err());
+            assert_eq!(second.lookup(&p.plan.run.project, p.id()).unwrap().revision, waiting.revision);
+            receive(root, slug, id, digest, want, path)
+        }).unwrap();
+    assert!(Report::read(&partial).unwrap().unwrap().parts[0].evidence.is_some());
+    // The file remains a rendezvous point, not a persisted busy state.
+    let done = refresh_with(&api(), &mut second, &partial, linux, || 204, receive).unwrap().0;
+    assert_eq!(done.outcome, Some(Outcome::Passed));
+}

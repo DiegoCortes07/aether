@@ -170,6 +170,21 @@ pub(in crate::aether::compute) fn refresh(
     refresh_with(runner, store, old, request, now, download)
 }
 
+/// Preserve completed platforms across windows without holding a SQLite
+/// transaction over provider I/O. Cancellation must not wait on this guard.
+fn collection_guard(store: &Store, record: &Record) -> Result<std::fs::File, String> {
+    use super::super::private;
+    store.writable()?;
+    if record.phase == Phase::Proposed || record.digest.len() != 64
+        || !record.digest.bytes().all(|b| b.is_ascii_hexdigit()) || !private::safe_dir(&store.dir) {
+        return Err(EXPIRED.into());
+    }
+    let lock = store.dir.join(format!(".actions-{}.lock", record.digest));
+    private::lock(&lock).map_err(|_| format!(
+        "No se obtuvo acceso exclusivo. Comprueba si otra ventana está consultando o recogiendo resultados. Si no, revisa los permisos de la carpeta de Compute. Estado local: /compilar ver {}",
+        record.id()))
+}
+
 fn refresh_with(
     runner: &dyn Runner, store: &mut Store, old: &Record, request: Request<'_>, now: impl Fn() -> u64,
     mut fetch: impl FnMut(&Path, &str, u64, &str, &ExpectedIdentity, Option<&Path>) -> Result<ValidatedEvidence, String>,
@@ -179,6 +194,7 @@ fn refresh_with(
         Request::Status if old.phase == Phase::Ended => return Err("la ejecución ya está cerrada; usa ver".into()),
         _ => {}
     }
+    let _guard = collection_guard(store, old)?;
     let (mut r, state) = resolve(runner, store, old, now())?;
     let account = Account::parse(r.account.as_deref().ok_or(ACCOUNT)?)?;
     let src = source(&r)?;
@@ -277,5 +293,6 @@ pub(in crate::aether::compute) fn close_incomplete(
     if challenge != old.challenge() || !Report::read(old)?.is_some_and(|v| v.state.complete()) {
         return Err("primero confirma en GitHub que el trabajo terminó y revisa la huella".into());
     }
+    let _guard = collection_guard(store, old)?;
     store.observe(old, Observation::Finished(Outcome::Incomplete, old.receipt.as_ref().ok_or(WAIT)?), now)
 }
