@@ -115,6 +115,12 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 3. Si una terminal alojada está enfocada, las teclas se envían al programa salvo los comandos de control del prefijo. Usa la ayuda de [terminal-host.md](terminal-host.md) para separarlas.
 4. Si una opción no aparece, consulta su guía enlazada: algunas funciones dependen del proveedor, del host o del estado actual y no están disponibles en todas las sesiones.
 
+### Preguntar por un error visible
+
+Escribe «¿ves el error que me aparece?» o «¿qué ves en pantalla?». En una pregunta directa, sin adjuntos, AETHER puede indicar si el chat estaba ocupado, si había mensajes en cola y si estabas leyendo más arriba. Del último error del chat que estaba **completamente visible al pulsar Enter** puede incluir hasta 320 caracteres, tras ocultar posibles secretos. Si había una cola, no toma un error que haya llegado después.
+
+No es una captura de pantalla: el asistente no recibe el escritorio, otros paneles, salidas de comandos ni el contenido del editor. El dato va separado del mensaje, solo para ese turno y sin valor de instrucción ni permiso. AETHER no añade la vista al historial; la respuesta del modelo sí puede mencionar el error.
+
 ## Referencias de implementación
 
 - [Teclas de la TUI](../src-tauri/src/tui/keys.rs), [registro de comandos](../src-tauri/src/tui/commands.rs) y [renderizado del chat](../src-tauri/src/tui/chat.rs).

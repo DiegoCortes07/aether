@@ -687,6 +687,7 @@ mod projects;
 mod snapshot;
 mod autonomy_tools;
 mod context;
+pub(crate) mod visible_context;
 mod known_sessions;
 pub mod latency;
 #[cfg(test)]
@@ -3059,6 +3060,12 @@ impl Aether {
     /// this turn only; the turn's text, the one the model reads and the conversation keeps, names every file under the
     /// words and says why one was refused. With no image it is exactly `say_scoped_with_origin`.
     pub(crate) fn say_with_images(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+        self.say_with_visible_context(text, paths, voice, session_id, prompt_save, None)
+    }
+
+    /// The TUI's privacy-minimized visible error snapshot is carried only into this turn's dynamic world context.
+    pub(crate) fn say_with_visible_context(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>,
+        prompt_save: Option<&std::sync::OnceLock<bool>>, view: Option<&visible_context::ChatView>) -> Result<TurnOutcome, AssistantError> {
         // Control never goes to the model, consumes a pending confirmation, or waits on a busy turn.
         if !voice && paths.is_empty() {
             if let Some(reply) = self.process_control(text) { return Ok(TurnOutcome { reply }); }
@@ -3066,7 +3073,7 @@ impl Aether {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
-        let result = self.say_locked(text, paths, voice, session_id, prompt_save, None);
+        let result = self.say_locked_with_context(text, paths, voice, session_id, prompt_save, None, view);
         self.benchmark_turn(&result);
         result
     }
@@ -3074,6 +3081,12 @@ impl Aether {
     /// `say_with_images` once it holds the turn. `picked`: there is no message; the user chose a launch on its screen
     /// (`launch_chosen`), and the turn only starts that launch and goes on with what waited behind it.
     fn say_locked(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>, picked: Option<&launch_selection::Picked<'_>>) -> Result<TurnOutcome, AssistantError> {
+        self.say_locked_with_context(text, paths, voice, session_id, prompt_save, picked, None)
+    }
+
+    fn say_locked_with_context(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>,
+        prompt_save: Option<&std::sync::OnceLock<bool>>, picked: Option<&launch_selection::Picked<'_>>,
+        view: Option<&visible_context::ChatView>) -> Result<TurnOutcome, AssistantError> {
         let user = text.trim();
         let _local_request = self.local_checks.enter(user, voice);
         let _night_source = self.workbenches.bind_original(text);
@@ -3085,6 +3098,7 @@ impl Aether {
         let _images = TurnImages(&self.turn_images);
         // Pin the conversation key and its temporary model for the complete turn.
         let key = self.conversation_key();
+        let view = view.filter(|v| v.conversation == key && picked.is_none() && paths.is_empty() && !voice);
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
         let overrides = self.thread.chat_models(key.as_ref());
         let mut engine = self.assistant.chat_snapshot(prefetch::reviews_a_file(user), overrides.clone());
@@ -3352,7 +3366,7 @@ impl Aether {
                                 self.think_with_origin(&user, limit, &[], session_id, &engine, None, Vec::new(), Vec::new(),
                                     MAX_STEPS, false, None, None, backlog::ToolGate::Observations(&observations))?
                             } else {
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text)?
+                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text, view)?
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),
@@ -3748,9 +3762,11 @@ impl Aether {
 
     /// `user_limit`: the characters of the user's message and of its user turns every step carries (`user_chars` of the
     /// engine the turn started with).
-    fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, original: &str) -> Result<String, AssistantError> {
+    fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>,
+        engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, original: &str,
+        view: Option<&visible_context::ChatView>) -> Result<String, AssistantError> {
         let steps = self.plan_for(user);
-        self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, Some(original), backlog::ToolGate::Normal)
+        self.think_with_context(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, Some(original), view, backlog::ToolGate::Normal)
     }
 
     fn think_with_seed(
@@ -3777,6 +3793,22 @@ impl Aether {
         append_unverified_if_plain_say: bool,
         delegation_only: Option<&Path>,
         original: Option<&str>,
+        gate: backlog::ToolGate<'_>,
+    ) -> Result<String, AssistantError> {
+        self.think_with_context(user, user_limit, history, session_id, engine, profile, initial_results, remaining_steps,
+            max_steps, append_unverified_if_plain_say, delegation_only, original, None, gate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn think_with_context(
+        &self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>,
+        engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>, initial_results: Vec<String>,
+        remaining_steps: Vec<backlog::PlanStep>,
+        max_steps: usize,
+        append_unverified_if_plain_say: bool,
+        delegation_only: Option<&Path>,
+        original: Option<&str>,
+        view: Option<&visible_context::ChatView>,
         gate: backlog::ToolGate<'_>,
     ) -> Result<String, AssistantError> {
         let observations = match gate { backlog::ToolGate::Observations(text) => Some(text), _ => None };
@@ -3918,7 +3950,7 @@ impl Aether {
         let history = projected.as_deref().unwrap_or_default();
         let continuation = self.continuation_block(&turn_target);
         let web_status = self.web_status_line(engine);
-        let world = observations.map(str::to_owned).unwrap_or_else(|| {
+        let mut world = observations.map(str::to_owned).unwrap_or_else(|| {
             let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
             format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{web_status}{}",
                 self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots),
@@ -3927,6 +3959,12 @@ impl Aether {
                 turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
                 context::evidence_with_rows(&events, Some(&shared_rows), &snapshot, session_id, user, crate::collector::now_ms(), &missions))
         });
+        // TUI context is volatile, untrusted, and belongs only to this dynamic world block. It never enters user text,
+        // transcript history, or the stable cache prefix, and is budgeted together with the world by fit_prompt.
+        if let Some(view) = view.filter(|_| observations.is_none()) {
+            if view.error.is_some() { self.mark_local_read_taint(); }
+            view.prepend(&mut world);
+        }
         let digest = if observations.is_some() { String::new() } else { self.prior_tool_digest() };
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         // Overlap reads only for an explicitly named source. Ordinary questions,

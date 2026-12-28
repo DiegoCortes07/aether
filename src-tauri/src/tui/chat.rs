@@ -394,6 +394,15 @@ pub(super) struct Log {
     resend: bool,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
+    /// Only coordinates from the last chat frame, never a copy of its rendered text.
+    last_view: std::cell::Cell<Option<ChatFrame>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChatFrame {
+    pushed: usize,
+    offset: usize,
+    error: Option<usize>,
 }
 
 /// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
@@ -867,6 +876,7 @@ impl Log {
     /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {
+        self.last_view.set(None);
         self.entries.clear();
         self.details.replies.clear();
         self.details.focus = None;
@@ -3101,6 +3111,8 @@ pub(super) struct CodeSpot {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// Only error rows can be shared by an explicit question about the chat view.
+    errors: Vec<Block>,
     /// The questions that missions wait on, where their cards say so.
     mission_links: Vec<Link>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
@@ -3468,6 +3480,9 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
             if place.draft { noted.draft_rows = lines.len(); }
             if answer {
                 noted.answers.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+            }
+            if matches!(entry, Entry::Error(_)) && content_rows > 0 {
+                noted.errors.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
             }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - head - title.up;
@@ -3871,6 +3886,7 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+    panel.log().last_view.set(None);
     if panel.render_integrations(frame, inner) { return; }
     let (inner, spectator) = panel.live_test.areas(inner);
     if let Some(area) = spectator {
@@ -4034,6 +4050,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
+    if talk > 0 && width > 2 * MARGIN {
+        let error = visible_noted.errors.iter()
+            .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
+            .map(|block| block.index);
+        panel.log().last_view.set(Some(ChatFrame { pushed: panel.log().pushed(), offset: below, error }));
+    }
     if let Some(row) = visible_noted.activity.iter().copied().find(|shown| shown.up >= below).and_then(|activity| seen(activity.up)) {
         focus_activity(&mut lines[row], width);
     }

@@ -106,6 +106,8 @@ impl Engine for Fake {
 
 #[path = "voice_tests.rs"]
 mod voice_tests;
+#[path = "visible_context_tests.rs"]
+mod visible_context_tests;
 
 fn turn(role: &str, text: &str) -> AetherTurn {
     AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }

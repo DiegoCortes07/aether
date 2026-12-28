@@ -97,6 +97,7 @@ mod pick;
 mod mcp;
 mod pipelines;
 mod prompt;
+mod visible_context;
 mod running;
 mod voice;
 #[cfg(test)]
@@ -252,6 +253,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn say_with_images(&self, text: &str, _images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say_with_origin(text, session, prompt_save)
     }
+    /// An explicit typed question about the chat frame, not an attachment or an approval.
+    fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, _view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_origin(text, session, prompt_save)
+    }
     fn cancel(&self);
     /// A directly typed, local process-control request. `None` means ordinary chat should continue.
     fn process_control(&self, _text: &str) -> Option<String> { None }
@@ -393,6 +398,9 @@ impl Engine for aether::Aether {
     }
     fn say_with_images(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         aether::Aether::say_with_images(self, text, images, false, session, prompt_save).map(drop).map_err(|e| e.message)
+    }
+    fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_visible_context(text, &[], false, session, prompt_save, Some(view)).map(drop).map_err(|e| e.message)
     }
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
@@ -632,6 +640,7 @@ fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String>
 #[derive(Debug)]
 struct Queued {
     text: String,
+    view: Option<aether::visible_context::ChatView>,
     /// The paths of the images the message carries (`Engine::say_with_images`).
     images: Vec<String>,
     session: Option<String>,
@@ -2922,11 +2931,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
         }
         self.long_told = None;
+        let view = if voice || !images.is_empty() || self.asking { None } else { self.chat_view(text) };
+        let message = Queued { text: text.to_owned(), view, images, session: session.map(str::to_owned), prompt_save, voice };
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save, voice });
+            self.queue.push_back(message);
             return Submit::Queued;
         }
-        if self.send_now(engine, text, images, session, prompt_save, voice) { Submit::Sent } else { Submit::Unavailable }
+        if self.send_now(engine, message) { Submit::Sent } else { Submit::Unavailable }
     }
 
     /// Words the desktop took: they stay in the conversation, and the voice is free to listen again.
@@ -2939,7 +2950,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
-    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> bool {
+    fn send_now(&mut self, engine: Arc<dyn Engine>, message: Queued) -> bool {
+        let Queued { text, view, images, session: scope, prompt_save, voice } = message;
+        let text = text.as_str();
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
         // A spoken approval never reaches the engine, sent now or from the queue: only the keyboard approves.
@@ -2958,12 +2971,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
         let length = outgoing.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
-        let (said, scope) = (outgoing.to_owned(), session.map(str::to_owned));
+        let said = outgoing.to_owned();
         // A refused image is said before the turn, read from the files' first bytes; the turn tells the model the same.
         let refused = crate::aether::images::refusals(&images);
         let attached = images.clone();
         let started = if voice {
             self.start(engine, STATE_HEARD, move |engine| engine.say_voice(&said, scope.as_deref()).map(|()| Finished::default()))
+        } else if let Some(view) = view.filter(|_| !answers && chosen.is_none() && attached.is_empty()) {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_about_view(&said, scope.as_deref(), prompt_save.as_deref(), &view).map(|()| Finished::default()))
         } else if attached.is_empty() {
             self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
         } else {
@@ -3030,7 +3045,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
-        self.send_now(engine, &next.text, next.images, next.session.as_deref(), next.prompt_save, next.voice);
+        self.send_now(engine, next);
         true
     }
 
