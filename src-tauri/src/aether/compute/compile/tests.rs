@@ -98,3 +98,18 @@ fn explicit_linux_recipes_are_proposals_for_the_named_ssh_user_not_github_or_loc
         assert_eq!(db.lookup(&project,r.id()).unwrap().outcome,Some(Outcome::Cancelled));
     }
 }
+
+#[test]
+fn resources_is_device_wide_and_never_schedules_work() {
+    let dir = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut db = Store::open(&dir.0).unwrap();
+    let repo = Checkout::new(&Local("org/app"), &dir.0);
+    let project = db.project("one").unwrap();
+    let second = db.project("two").unwrap();
+    let first = command(&mut db, &repo, &project, "recursos", || panic!("not scheduling")).unwrap();
+    assert!(first.contains("sin mediciones locales"));
+    assert_eq!(first, command(&mut db, &repo, &second, "recursos", || 1).unwrap());
+    assert!(command(&mut db, &repo, &project, "recursos full", || 1).is_err());
+    assert!(help().contains("/compilar recursos"));
+}

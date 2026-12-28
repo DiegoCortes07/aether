@@ -1,9 +1,11 @@
 //! Local, non-secret observations from existing deliberate verify/build runs.
-//! This only writes measurements; it never starts or monitors another process.
+//! This only records and reads measurements; it never starts or monitors another process.
 
 use aether_worktrees::verify::{MemoryPeak, StepResult};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::Path;
+
+mod report;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind { Quick, Full, Build }
@@ -12,6 +14,11 @@ impl Kind {
     fn token(self) -> &'static str {
         match self { Self::Quick => "quick", Self::Full => "full", Self::Build => "build" }
     }
+}
+
+/// Read retained local measurements only; this path never initializes or migrates storage.
+pub(super) fn summary(db: &super::store::Store) -> Result<String, String> {
+    report::summary(db)
 }
 
 fn sql_parts(peak: MemoryPeak) -> (Option<i64>, &'static str, &'static str) {

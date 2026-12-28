@@ -61,6 +61,7 @@ impl Aether {
             .ok_or("Compute necesita una carpeta de datos persistente; no se envió nada")?;
         let mut db = Store::open(&data)?;
         let mut body = match command {
+            "compilar" if args.trim_matches(' ') == "recursos" => measurements::summary(&db)?,
             "compilar" => {
                 let (folder, args) = compile::folder_prefix(args,selected)?;
                 let path = self.compute_folder(folder.ok_or_else(compile::help)?)?;
