@@ -2,14 +2,14 @@
 
 Qué se probó de verdad, qué falló y qué hay que corregir. Cada fila indica si es una **observación** en la VM o una **lectura** de código o manuales. El alcance de los pilotos está en [Qué falta comprobar](pilots.md).
 
-**Estado (2026-12-28):** la VM está creada y activa, con la configuración prevista según la ficha de la consola que pegó el usuario. Aún no hay sonda SSH de Aether, compilación remota ni sesión de Codex. Código de partida: `6d1fa421`, sin publicar en GitHub.
+**Estado (2026-12-28):** la VM está creada y activa, con la configuración prevista según la ficha de la consola que pegó el usuario. Aún no hay sonda SSH de Aether, compilación remota ni sesión de Codex. Código: `257be3a4`, sin publicar en GitHub.
 
 ## Pasos
 
 | Paso | Estado |
 |---|---|
-| 1. Crear la VM y comprobar el aislamiento | VM lista (systemd 257, 8 núcleos, 31 GiB de RAM, 93 GB libres); la primera prueba de aislamiento no llegó a ejecutarse (H6) |
-| 2. Aether de esta rama en el PC, sin tocar los datos del Aether de uso diario | Compilación autorizada por el usuario el 2026-12-28; comprobación de tipos en curso, en una carpeta propia de esta rama |
+| 1. Crear la VM y comprobar el aislamiento | VM lista (systemd 257, 8 núcleos, 31 GiB de RAM, 93 GB libres); aislamiento corregido en el código (H8), falta repetir la prueba |
+| 2. Aether de esta rama en el PC, sin tocar los datos del Aether de uso diario | Fusionado `main` (`15244ac9`) en la rama con `257be3a4`; `cargo check` correcto en Windows, pruebas sin ejecutar. Ejecutable compilándose |
 | 3. Herramientas, cuenta de compilación, espejo Git y cachés en la VM | Pendiente |
 | 4. Compilar e instalar `aether-node` en la VM | Pendiente |
 | 5. Alta con `/equipos`, sonda SSH y permiso del proyecto | Pendiente |
@@ -24,6 +24,8 @@ Qué se probó de verdad, qué falló y qué hay que corregir. Cada fila indica 
 
 ## Comprobar el aislamiento antes de instalar nada
 
+En Debian 13 instala antes `dbus-user-session` y ejecuta `systemctl --user start dbus.socket`, o abre otra sesión (H6).
+
 Repite la sonda de `SystemdBackend::systemd_persistent`, pero ejecuta `ls /sys/class/net` en lugar de `true` para ver si la red quedó realmente aislada.
 
 ```bash
@@ -37,7 +39,7 @@ systemd-run --user --quiet --wait --collect --pipe \
   -p KillMode=control-group -p Restart=no -p RestrictAddressFamilies=AF_UNIX \
   -p ProtectProc=invisible -p ProcSubset=pid -p ReadWritePaths=/tmp \
   -p BindReadOnlyPaths=/usr/bin:/usr/bin \
-  -p "InaccessiblePaths=/run/user/$(id -u) /run/dbus/system_bus_socket /run/systemd/private" \
+  -p "InaccessiblePaths=-/run/user/$(id -u) /run/dbus/system_bus_socket /run/systemd/private" \
   /usr/bin/ls /sys/class/net; echo "codigo: $?"
 ```
 
@@ -52,5 +54,6 @@ Se espera `running`, una única interfaz `lo` y `codigo: 0`. Si aparece otra int
 | H3 | Los binarios deben ser compatibles con glibc 2.35 (la de Ubuntu 22.04), pero el nodo necesita un systemd más nuevo que el de esa versión. Lo compilado en la VM puede no cumplir ese límite. | Lectura: `delivery.rs:96`, `evidence.rs:586` y H1 | Para el piloto basta con que compile. Los binarios de entrega seguirían saliendo de GitHub Actions. |
 | H4 | Ubuntu 24.04 restringe con AppArmor los espacios de usuario sin privilegios; probablemente habría que relajarlo con `kernel.apparmor_restrict_unprivileged_userns=0`. | Lectura: informes de Launchpad; sin observar | Preferir Debian 13 mientras no se compruebe. |
 | H5 | En Windows la carpeta de datos es fija: sale de la ruta conocida de Roaming AppData y no hay variable para cambiarla. El Aether de esta rama compartiría datos con el instalado. Fuera de Compute, el diff con `main` no añade tablas ni cambia versiones de esquema. | Lectura: `platform_paths.rs:241` y diff con `156275cf` | Decidir cómo abrirlo antes del alta con `/equipos`. |
-| H6 | En la imagen `debian-13-trixie-v20261215`, `systemctl --user is-system-running` responde `running`, pero `systemd-run --user` termina con código 1: `Failed to connect to user scope bus via local transport: No such file or directory`. Falta el bus de sesión del usuario; se va a probar con el paquete `dbus-user-session`. | **Observación** en la VM, 2026-12-28; la causa está por confirmar | Si se confirma, añadir el paquete a los requisitos de [node-setup.md](node-setup.md): el nodo lanza todo con `systemd-run --user`. |
+| H6 | En la imagen `debian-13-trixie-v20261215`, `systemctl --user is-system-running` responde `running`, pero `systemd-run --user` termina con código 1: `Failed to connect to user scope bus via local transport: No such file or directory`. Con `dbus-user-session` instalado y `dbus.socket` iniciado, existe `/run/user/<uid>/bus` y el error desaparece. | **Observación** en la VM, 2026-12-28 | Añadir el paquete a los requisitos de [node-setup.md](node-setup.md): el nodo lanza todo con `systemd-run --user`. |
 | H7 | La rama no compilaba en Windows con Rust 1.99.1: `aether-worktrees` daba 8 errores (`implementation of FnMut is not general enough`) en `integrate.rs` e `integrate/batch.rs`, porque dos cierres no declaraban el tipo del evento. | **Observación** en el PC, 2026-12-28 | Corregido con `event: verify::Event<'_>`; ese paquete ya pasa `cargo check`. Pruebas sin ejecutar. |
+| H8 | La sonda de aislamiento del nodo fallaba siempre en Debian 13 con código 226: `Failed to set up mount namespacing: /run/user/1000: No such file or directory`. `ProtectHome=tmpfs` ya vacía `/run/user` y después `InaccessiblePaths` pedía ocultar una carpeta que no existe. Cada propiedad funciona sola; el conjunto solo pasa si se quita una de esas dos. La misma lista se usaba en cada paso de compilación. | **Observación** en la VM, 2026-12-28 | Corregido en `isolation::hidden_paths` con el prefijo `-`, que tolera la ausencia y oculta la carpeta si es visible. Falta compilar el nodo y pasar sus pruebas en Linux. |

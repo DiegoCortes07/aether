@@ -753,8 +753,7 @@ impl Backend for SystemdBackend {
             &base_env, Duration::from_secs(5), 128);
         let manager = control::run(Path::new("/usr/bin/systemctl"), &["--user", "is-system-running"],
             &manager_env, Duration::from_secs(5), 256);
-        let inaccessible = format!("/run/user/{uid} /run/dbus/system_bus_socket /run/systemd/private");
-        let inaccessible_arg = format!("--property=InaccessiblePaths={inaccessible}");
+        let inaccessible_arg = format!("--property=InaccessiblePaths={}", isolation::hidden_paths(uid));
         let transient = control::run(Path::new("/usr/bin/systemd-run"), &["--user", "--quiet", "--wait", "--collect",
             "--property=RuntimeMaxSec=2s", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any", "--property=ProtectHome=tmpfs",
             "--property=ProtectSystem=strict", "--property=NoNewPrivileges=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
@@ -902,7 +901,7 @@ impl Backend for SystemdBackend {
             let left = permit.remaining_secs()?.min(deadline.saturating_duration_since(Instant::now()).as_secs());
             if left == 0 { return Err("build permit expired during offline preparation".into()); }
             let _ = progress::begin(attempt_dir, &run.id, attempt, run.epoch, &spec_sha, &run.recipe.name, step);
-            let inaccessible = format!("/run/user/{} /run/dbus/system_bus_socket /run/systemd/private /etc/ssh", unsafe { libc::geteuid() });
+            let inaccessible = format!("{} /etc/ssh", isolation::hidden_paths(unsafe { libc::geteuid() }));
             let loopback_full = isolation::is_loopback_full_step(&run.recipe.name, step);
             let step_runtime = if step == "full_loopback_probe" { left.min(5) } else { left };
             let family_property = if loopback_full { "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" } else { "--property=RestrictAddressFamilies=AF_UNIX" };

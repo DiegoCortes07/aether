@@ -38,6 +38,15 @@ pub(crate) fn trusted_installation() -> Result<(), String> {
     Ok(())
 }
 
+/// Paths of the host that no private unit may reach.
+///
+/// `ProtectHome=tmpfs` already empties `/run/user`, so the runtime directory is missing by the time systemd
+/// applies this list, and a plain entry fails the whole unit with `226/NAMESPACE` (seen on Debian 13, systemd 257).
+/// The `-` tolerates only that absence: a directory that is still visible is hidden all the same.
+pub(crate) fn hidden_paths(uid: u32) -> String {
+    format!("-/run/user/{uid} /run/dbus/system_bus_socket /run/systemd/private")
+}
+
 const NODE: &str = "/usr/bin/node";
 const SCRIPT: &str = "scripts/verify.mjs";
 const FIXED_ENV: &[&str] = &[

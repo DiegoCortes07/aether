@@ -82,3 +82,10 @@ fn strict_checks_belong_only_to_the_fixed_verifiers() {
     let marker = command.get_envs().find(|(name, _)| *name == "AETHER_COMPUTE_CHECKS");
     assert_eq!(marker.and_then(|(_, value)| value), Some(std::ffi::OsStr::new("1")));
 }
+
+#[test]
+fn hidden_paths_tolerate_only_the_runtime_directory_that_protect_home_empties() {
+    let hidden = hidden_paths(1000);
+    let entries: Vec<_> = hidden.split(' ').collect();
+    assert_eq!(entries, ["-/run/user/1000", "/run/dbus/system_bus_socket", "/run/systemd/private"]);
+}
