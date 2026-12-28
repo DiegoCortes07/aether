@@ -7,6 +7,7 @@ pub mod agent;
 pub mod checkout;
 pub mod incoming;
 mod artifacts;
+mod budget;
 pub(crate) mod control;
 mod isolation;
 mod gate;
