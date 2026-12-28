@@ -140,8 +140,17 @@ fn mismatched_idle_limits_are_refused_and_legacy_none_remains_valid() {
 #[test]
 fn probe_reports_build_capabilities_and_machine_identity() {
     let (node, root, _) = setup();
+    let before_hello = node.handle(Request::Probe { v: 1, rid: 7 }).to_value();
+    assert_eq!(before_hello["error"]["reason"], "state_changed");
+    let hello = node.handle(Request::Hello { v: 1, rid: 8 }).to_value();
+    assert_eq!(hello["ok"], true);
     let value = node.handle(Request::Probe { v: 1, rid: 9 }).to_value();
     let result = &value["result"];
+    for key in ["state_id", "boot_id"] {
+        assert_eq!(result[key].as_str().unwrap().len(), 64);
+        assert_eq!(result[key], hello["result"][key]);
+    }
+    assert!(result["now_ms"].as_u64().unwrap() > 0);
     assert_eq!(result["role"], "build");
     assert_eq!(result["machine"], "machine-1");
     assert_eq!(result["systemd_persistent"], true);

@@ -101,8 +101,8 @@ pub enum Response {
     Artifact(Value),
     Progress { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, state: String, progress: BuildProgress },
     Uploaded { rid: u64, result: Value },
-    Hello { rid: u64, machine: String },
-    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String },
+    Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64 },
+    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64 },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
     Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
     Cancelled { rid: u64, state: String },
@@ -121,8 +121,8 @@ impl Response {
                     "spec_sha":spec_sha,"state":state,"outcome":null,"exit_code":null,"progress":progress}
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"caps":["hello","probe","start","status","cancel","recv","put"]}}),
-            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false}}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","start","status","cancel","recv","put"]}}),
+            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}}),
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
                 let mut response = json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,
@@ -225,8 +225,14 @@ impl<B: Backend> Node<B> {
         let rid = request.rid();
         if request.version() != VERSION { return Response::Denied { rid, reason: "unsupported_version".into() }; }
         match request {
-            Request::Hello { .. } => Response::Hello { rid, machine: self.config.machine.clone() },
-            Request::Probe { .. } => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone() },
+            Request::Hello { .. } => match remote_facts(&self.state_dir, true) {
+                Ok((state_id, boot_id, now_ms)) => Response::Hello { rid, machine: self.config.machine.clone(), state_id, boot_id, now_ms },
+                Err(_) => Response::Denied { rid, reason: "state_changed".into() },
+            },
+            Request::Probe { .. } => match remote_facts(&self.state_dir, false) {
+                Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms },
+                Err(_) => Response::Denied { rid, reason: "state_changed".into() },
+            },
             Request::Put { upload, .. } => {
                 let Some(policy) = self.config.projects.get(&upload.project).filter(|p| p.allow_import) else {
                     return Response::Denied { rid, reason: "import_not_allowed".into() };
@@ -959,7 +965,11 @@ fn stop_and_confirm_child(unit: &str) -> idle::Stop {
 fn valid_run_id(value: &str) -> bool { lower_hex(value, 32) }
 fn lower_hex(value: &str, len: usize) -> bool { value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 fn valid_machine_id(value: &str) -> bool { !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
-fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64) }
+fn clock_ms() -> Option<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok()).filter(|&ms| ms != 0)
+}
+fn now_ms() -> u64 { clock_ms().unwrap_or(0) }
 fn home_dir() -> String { std::env::var("HOME").unwrap_or_else(|_| "/".into()) }
 fn runtime_dir() -> String { format!("/run/user/{}", unsafe { libc::geteuid() }) }
 
@@ -1061,6 +1071,75 @@ fn state_dir() -> Result<PathBuf, String> {
     let state = local.join("state");
     ensure_owned_dir(&state).map_err(|_| "state directory unavailable")?;
     Ok(state.join("aether-node"))
+}
+
+const STATE_ID_FILE: &str = ".aether-state-id";
+
+/// Read an opaque ID owned by this role's already-validated state directory.
+/// A missing file is initialized only on hello; malformed existing state is
+/// never repaired because it could be a different or restored state disk.
+fn state_id(root: &Path, create: bool) -> Result<String, String> {
+    fn read_id(path: &Path) -> Result<String, io::Error> {
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() != 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state id file"));
+        }
+        let mut bytes = Vec::with_capacity(65);
+        file.take(65).read_to_end(&mut bytes)?;
+        let text = String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid state id text"))?;
+        if !lower_hex(&text, 64) { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state id")); }
+        Ok(text)
+    }
+
+    let dir = fs::symlink_metadata(root).map_err(|_| String::from("state directory unavailable"))?;
+    if !dir.is_dir() || dir.file_type().is_symlink() || dir.uid() != unsafe { libc::geteuid() } || dir.mode() & 0o077 != 0 {
+        return Err("state directory unavailable".into());
+    }
+    let path = root.join(STATE_ID_FILE);
+    if !create { return read_id(&path).map_err(|_| "state identity unavailable".into()); }
+
+    // Concurrent first hellos serialize around create_new. A loser waits only
+    // briefly for the winner's durable publish, then fails closed.
+    let lock_path = root.join(".aether-state-id.lock");
+    let guard = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&lock_path)
+        .map_err(|_| String::from("state identity unavailable"))?;
+    let meta = guard.metadata().map_err(|_| String::from("state identity unavailable"))?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err("state identity unavailable".into());
+    }
+    let mut locked = false;
+    for _ in 0..40 {
+        if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { locked = true; break; }
+        let code = io::Error::last_os_error().raw_os_error();
+        if code != Some(libc::EWOULDBLOCK) && code != Some(libc::EAGAIN) { return Err("state identity unavailable".into()); }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !locked { return Err("state identity unavailable".into()); }
+    let _guard = guard;
+    if let Ok(id) = read_id(&path) { return Ok(id); }
+    let mut random = [0u8; 32];
+    File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random))
+        .map_err(|_| String::from("state identity unavailable"))?;
+    let value: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)
+        .map_err(|_| String::from("state identity unavailable"))?;
+    file.write_all(value.as_bytes()).and_then(|()| file.sync_all()).map_err(|_| "state identity unavailable")?;
+    sync_dir(root)?;
+    read_id(&path).map_err(|_| "state identity unavailable".into())
+}
+
+fn remote_facts(root: &Path, create: bool) -> Result<(String, String, u64), String> {
+    let id = state_id(root, create)?;
+    let now = clock_ms().ok_or("clock unavailable")?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| "boot identity unavailable")?;
+    let normalized: String = boot.trim().bytes().filter(|byte| *byte != b'-').map(char::from).collect();
+    if !lower_hex(&normalized, 32) { return Err("boot identity unavailable".into()); }
+    let boot_id = aether_run::sha256(format!("aether-node-boot-v1:{normalized}:{id}").as_bytes());
+    Ok((id, boot_id, now))
 }
 
 fn load_config() -> Result<Config, String> {

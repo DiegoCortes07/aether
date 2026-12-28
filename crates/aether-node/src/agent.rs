@@ -141,17 +141,17 @@ impl AgentNode {
                     Err(_) => failure(rid, "denied", "import_rejected"),
                 }
             }
-            Request::Hello { .. } => json!({
-                "rid": rid,
-                "ok": true,
-                "result": {
-                    "use": 1,
-                    "min": 1,
-                    "max": 1,
-                    "machine": self.policy.machine,
-                    "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
-                }
-            }),
+            Request::Hello { .. } => match super::remote_facts(&self.root, true) {
+                Ok((state_id, boot_id, now_ms)) => json!({
+                    "rid": rid, "ok": true,
+                    "result": {
+                        "use": 1, "min": 1, "max": 1, "machine": self.policy.machine,
+                        "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms,
+                        "caps": ["hello", "probe", "agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
+                    }
+                }),
+                Err(_) => failure(rid, "denied", "state_changed"),
+            },
             Request::Probe { .. } => {
                 if !codex_version_matches(&self.policy) {
                     return failure(rid, "denied", "codex_version_mismatch");
@@ -159,6 +159,9 @@ impl AgentNode {
                 if !Path::new("/usr/bin/git").is_file() || std::env::current_exe().is_err() {
                     return failure(rid, "denied", "required_tool_unavailable");
                 }
+                let Ok((state_id, boot_id, now_ms)) = super::remote_facts(&self.root, false) else {
+                    return failure(rid, "denied", "state_changed");
+                };
                 json!({
                     "rid": rid,
                     "ok": true,
@@ -175,7 +178,8 @@ impl AgentNode {
                         "session_alias": self.policy.session_alias,
                         "model": self.policy.model,
                         "network": self.policy.network,
-                        "spending": self.policy.spending
+                        "spending": self.policy.spending,
+                        "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms
                     }
                 })
             },
@@ -412,6 +416,19 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
             }
         _ => 2,
     }
+}
+
+/// Handle a forced-command request after the v2 envelope and controller
+/// registry have been checked by the outer gate. SSH authenticates the user.
+pub(super) fn serve_gated<W: Write>(envelope: &super::gate::Envelope, op: &str, body: &[u8], output: &mut W) -> i32 {
+    if serde_json::from_slice::<Request>(body).is_err() { return 2; }
+    let (policy, root) = match load() { Ok(values) => values, Err(_) => return 2 };
+    let node = match AgentNode::new(policy, root) { Ok(node) => node, Err(_) => return 2 };
+    if let Err(reason) = super::gate::authorize_state(&node.root, op, envelope.sent_ms, envelope.state_id.as_deref(), super::clock_ms()) {
+        let response = failure(envelope.rid, "denied", reason);
+        return if serde_json::to_writer(&mut *output, &response).is_ok() && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 };
+    }
+    serve(&node, std::io::Cursor::new(body), output)
 }
 
 fn serve(node: &AgentNode, input: impl Read, mut output: impl Write) -> i32 {
