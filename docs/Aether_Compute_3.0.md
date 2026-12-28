@@ -6457,3 +6457,193 @@ Las 370 filas son capacidades o matices, no 370 entregas independientes. La clas
 «En el diseño previo» no significa «implementado». Para presupuestar una capacidad hay que leer también su columna «Dónde» y las dependencias de la sección 27.
 
 [Volver al índice](#indice)
+
+---
+
+<a id="anexo-b"></a>
+
+## Anexo B. Correspondencia con el plan 2.2
+
+Casi todo el contenido de 2.2 tiene un lugar en 3.0. Se retiran la sincronización continua, la pantalla de nueve pestañas y las plantillas; se aplazan Colab y el traslado del coordinador. La sección 3 explica los motivos. «§» indica el apartado de 2.2; «Secciones», las de este documento.
+
+### B.1 Requisitos y diseño
+
+**Se conserva**
+
+| Contenido de 2.2 | Secciones |
+|---|---|
+| Apertura. Una identidad y un historial por proyecto, extendidos ahora a todo trabajo | 1.2, 7.2, 15.4 |
+| Apertura. Prueba principal: un agente en el PC y otro en Linux, que compila y corrige sin traer archivos pesados. Se reparte entre las fases 2 y 4, y el cambio integrado no se propaga a los demás equipos | 10.5, 25.1, 25.3 |
+| §1. Abrir proyecto, crear agente, elegir equipo y lanzar | 15.3 |
+| §1. Guardar no inicia máquinas ni autoriza | 6.9 |
+| §1. «Cualquier proyecto»: una receta es una lista de órdenes, y si falta un requisito se dice cuál | 4.6, 11.2 |
+| §1. Máquinas por SSH separadas de los proveedores; cuentas con su entrada oficial | 5.4, 6.7, 12.5 |
+| §2. «Ejecutar en», sin sustitución silenciosa; un Enter aprueba lo que se pudo mostrar | 9.3, 15.3 |
+| §2. Lotes con un equipo por fila, como lanzamientos separados que no duplican los que ya arrancaron | 8.3, 14.5 |
+| §2. «¿Puedo apagar mi PC?»: lo responde la orden `/ausencia` | 15.2 |
+| §3. Análisis del código, repetido sobre un commit posterior | 2 |
+| §3. Servir a proyectos distintos de Aether | 6.3, 17.2 |
+| §3. Recetas con argumentos, plataforma, entradas y salidas | 6.3, 10.4 |
+| §3 y §8. Repositorio con varios componentes: cada paso fija su carpeta (`cwd`) | 6.3 |
+| §3. Cachés separadas y espacio aislado por intento | 6.2, 17.4 |
+| §3. Commit base y cambios pendientes sin publicar la rama; compilar cambios sin integrar; integrar solo si la base no cambió, con los conflictos en una revisión aparte. Hacia GitHub Actions sí hay que publicar | 10.2, 17.3, 17.4 |
+| §4. Equipo con identidad verificada; inventario con fecha y, ahora, el origen de cada dato | 9.1, 12.3 |
+| §4. Cada CLI usa la sesión de su equipo, en una cuenta distinta de la que compila | 12.6, 16.1 |
+| §4. Intención previa, recibo e «inicio incierto» | 8.6, 14.5 |
+| §4. Eventos recuperados desde el último cursor; acciones sobre la máquina exacta; pedir la parada no es confirmarla | 6.5, 14.2, 14.6 |
+| §4. No publicar el canal local en la red | 5.3, 12.3 |
+| §5. Recompilar o probar sin crear un agente | 15.2, 17.1 |
+| §5. Ejecutar, clasificar, corregir, revalidar y entregar: el error llega al agente en la fase 2 y el ciclo completo en la 7 | 17.6, 19.2 |
+| §5. La corrección no puede ocultar el error; registro de cada ronda | 6.8, 6.9, 17.6 |
+| §5. `JobExecutor` y `AgentHost` separados; dónde ejecutar cada operación | 6.6, 6.7, 17.3 |
+| §5. Reservas, monedas sin mezclar y plazo en el proveedor | 13.4, 13.5 |
+| §5. «Liberar espacio» y bytes transferidos | 10.5, 10.8 |
+| §6. Reconectar (fase 3) y ceder la coordinación (fase 4) | 6.9, 14.1 |
+| §6. Recuperación con un solo escritor, sin repetir acciones externas inciertas | 14.2, 14.4 |
+| §6. «Puedes apagar este PC» solo cuando la otra máquina aceptó el plan | 8.6 |
+| §7. Comprobar la GPU antes de enviar datos | 18.4 |
+
+**Cambia**
+
+| Contenido de 2.2 | Qué ocurre en 3.0 | Secciones |
+|---|---|---|
+| §1 y §3. Vincular un proyecto con o sin Git | No hay copias que vincular. Sin Git, Aether ofrece crear un repositorio local (pregunta P30) | 10.2, 10.3 |
+| §1. Detectar, copiar configuración o personalizar | Las recetas se detectan o se escriben, y el entorno se comprueba sin instalar nada | 6.3, 11.2 |
+| §1. Vista previa, órdenes exactas y simulación | La tarjeta muestra órdenes, límites, coste y datos que salen. No hay simulación aparte | 6.9, 15.3 |
+| §1. Ejemplos: API sin Git; Rust y Node; visión en Colab | El primero necesita un repositorio local; el segundo cabe en las fases 2 a 5; el tercero usa una GPU alquilada en la 6 | 10.3, 17.3, 18.7 |
+| §2. Preguntar, repartir según reglas o campaña en el servidor | Orden de máquinas por receta, proyecto o usuario, y una política de autonomía. La campaña es un plan entregado | 6.9, 9.2, 13.8 |
+| §2. Agentes descendientes | Un agente solo pide trabajos dentro de límites delegados, vacíos por defecto. Los subagentes internos se observan, sin ser trabajos | 7.5, 19.5 |
+| §2. Seis niveles de prioridad | Tres | 9.2 |
+| §3. `ProjectId`, `ReplicaId` y `WorkspaceRef` | Proyecto, máquina y copia preparada | 7.2, 10.2 |
+| §3. Perfiles con versión; tablas en la base existente | Petición fija en `spec.json` y archivo `runs.db` aparte | 6.2, 7.1 |
+| §3. Equipo desconectado; eliminar su copia | La máquina guarda su estado y se concilia al volver. Su baja avisa de lo no recogido | 12.10, 14.2 |
+| §3. Una autoridad activa por proyecto | Registro, responsable del plan y ejecutor | 4.3 |
+| §4. Servicio persistente y módulos propuestos | Dos paquetes nuevos, `aether-run` y `aether-node`, que se inician bajo demanda | 4.2, 5.1 |
+| §4. Contrato JSON con `grant_id` y `ownership_epoch` | El permiso viaja en la petición y no se renueva. `epoch` se aplica desde la primera versión | 6.2, 6.9 |
+| §6. Traspaso en siete pasos | «Continuar allí»: el segundo agente no empieza sin el recibo del primero | 8.4, 16.4 |
+
+**Se retira o se aplaza** (secciones 3.3 y 29.1): las nueve pestañas, las plantillas, «Mantener actualizado», «Sincronizar ahora», las tablas de copias y los manifiestos para carpetas sin Git se retiran. Colab (§7), la conversación original (§6) y el traslado del coordinador se aplazan.
+
+### B.2 Fases
+
+| Fase de 2.2 | Equivalente en 3.0 |
+|---|---|
+| P0 Riesgo técnico | Fase 0, sin Colab |
+| P1 Proyecto único y selector | Fases 1 y 4, sin registro de copias |
+| P2 Varios equipos | Fases 2, 3 y 4 |
+| P3 Corrección automática | Fase 2 en lo básico; fase 7, completa |
+| P4 Varios proveedores | GitHub Actions, fase 2; alquiler, 5; GPU, 6; Colab, 8 |
+| P5 Automatización | Fases 4 y 7 |
+| P6 Continuidad y P7 Campaña remota | Fase 4; el traslado del registro se aplaza |
+| Primer corte útil, de P0 a P3 | Fase 2; la primera versión funcional reúne las fases 1 a 4 |
+
+### B.3 Casos que bloquean la entrega
+
+Son los once casos de §8. Solo cambia una parte del cuarto.
+
+| N.º | Caso de 2.2 | Cómo se cumple en 3.0 | Secciones |
+|---|---|---|---|
+| 1 | Dos proyectos con el mismo nombre y varios agentes | Permisos y copias se separan por identificador; cada secreto llega solo a su paso | 7.2, 12.3 |
+| 2 | Monorepo con tres módulos | Una receta por módulo, con su `cwd`; un guion las encadena | 6.3, 19 |
+| 3 | CLI ausente en el PC y presente en otro equipo | «Ejecutar en» lo ofrece allí. Cambiar de máquina invalida la aprobación | 6.9, 15.3 |
+| 4 | Repositorio privado, carpeta sin Git y proyecto con una sola rama | El privado viaja por SSH con permiso; la rama única no cambia. **Cambia:** sin Git hace falta un repositorio local | 10.2, 10.3 |
+| 5 | Instrucciones maliciosas o cambios en CI | Leer la configuración no ejecuta nada; si cambia, hace falta otra aprobación | 6.9, 12.8 |
+| 6 | Compilación de varios GiB | Las cachés se quedan en la máquina; al PC vuelven hasta 100 MB por ejecución | 6.3, 10.5 |
+| 7 | Dos agentes cambian la misma línea y un equipo está desconectado | Cada resultado tiene su referencia; el conflicto se muestra antes de integrar | 10.2, 14.2 |
+| 8 | Compilar la versión de otro agente | Se fija una instantánea de su carpeta; su rama no cambia | 10.2, 25.1 |
+| 9 | Dos ventanas confirman a la vez, o hay un reinicio a mitad | El intento se guarda antes de enviar; un alquiler se busca por etiqueta antes de repetir | 6.2, 8.5, 14.5 |
+| 10 | Linux pasa y Windows falla | Cada plataforma tiene su recibo; Aether exige los dos del mismo commit | 6.8, 17.10 |
+| 11 | Presupuesto vencido a mitad | El supervisor detiene el trabajo, conserva lo parcial y no reintenta; un borrado sin confirmar mantiene la reserva | 8.6, 13.4 |
+
+### B.4 Validación, reversión y preguntas
+
+- **§8.** Validar el desarrollo fuera del PC: 23.1.
+- **§9.** Validar los cinco CLI: 16.5, 23.7 y T16.5. Desactivar la función sin perder trabajos: 28.3. Leer como locales los registros anteriores: 7.1, porque la base actual no se migra. Rechazar un formato desconocido: 6.10.
+- **§10, preguntas 1 a 3.** Rutas de lanzamiento y dependencias locales: 2.4 y 2.5.
+- **§10, 4 y 5.** Desconexión y doble escritura: 8.6 y 14.5.
+- **§10, 6 y 7.** Credenciales y límites de cada CLI: 12.6, 16.2 y T16.
+- **§10, 8.** Qué delegar en el sistema y qué probar antes: 4.2, 20.2 y 26.3.
+- **§10, 9 y 10.** Copias, perfiles y ediciones simultáneas: 6.9, 7.3 y 10.2.
+- **§10, 11.** Pruebas ligadas al código exacto: 6.8 y 17.6.
+- **§10, 12.** Bytes por el PC y coste del almacenamiento: 10.5, 13.7 y 24.2.
+- **§10, entrega.** Viabilidad, hallazgos, primer cambio y abandono: 22.1, 24.5, 26.4 y anexo A.
+
+[Volver al índice](#indice)
+
+---
+
+<a id="anexo-c"></a>
+
+## Anexo C. Resultado de la revisión independiente
+
+Según los tres informes recuperados, la primera redacción completa pasó por nueve revisores que no la habían escrito. Todos son agentes de IA, cada uno con un encargo distinto y con la instrucción de buscar errores, no de confirmar el diseño. No consta una aprobación humana del conjunto. La revisión fue estática: leyeron el código, abrieron páginas oficiales y simularon reglas en pequeño. Nadie compiló Aether, usó un servidor ni contrató nada.
+
+El recuento del primer borrador fue de 130 observaciones: 6 graves, 80 importantes y 44 menores.
+
+| Revisión | Qué buscaba | Graves | Importantes | Menores |
+|---|---|---|---|---|
+| Simplicidad | Sobreingeniería y piezas sin uso | 0 | 9 | 5 |
+| Coherencia | Contradicciones entre secciones | 0 | 10 | 6 |
+| Sistemas distribuidos | Duplicados, pérdidas, reinicios, cortes | 2 | 10 | 4 |
+| Seguridad y privacidad | Límites que no se cumplen, secretos, datos | 2 | 9 | 4 |
+| Dinero | Costes ocultos y topes que no lo son | 0 | 11 | 3 |
+| Código actual | Regresiones y afirmaciones falsas sobre Aether | 0 | 7 | 4 |
+| Cobertura y uso | Peticiones tuyas sin responder | 0 | 10 | 6 |
+| Tecnologías | Productos existentes y dependencias | 0 | 5 | 8 |
+| Construcción | Lo que un programador no podría implementar | 2 | 9 | 4 |
+
+### C.1 Las seis graves y cómo comprobar las correcciones propuestas
+
+| Problema encontrado | Corrección | Sección |
+|---|---|---|
+| Se podía borrar una máquina alquilada antes de guardar su recibo y sus registros | Interrumpir la subida del recibo debe impedir el borrado automático. Tras un borrado externo, buscar el recibo antes de decidir si reintentar | T6.7, T8.5, T14.3, T23.8 |
+| Con el PC apagado, nada volvía a mirar un plan entregado si el responsable se reiniciaba o fallaba | Reiniciar con el PC apagado: el temporizador reactiva la conciliación; un evento repetido no lanza otro trabajo | 5, T6.5, T14.4 |
+| Las frases sobre los límites de un agente eran falsas: con terminal puede leer y usar todo lo que haya en su cuenta | Separar cuentas de compilación, agentes y coordinación. Comprobar que la primera no lee sesiones ni claves de las otras. Los límites de Aether solo gobiernan sus propias vías | 12 y D26 |
+| Un proyecto marcado como restringido podía llegar al proveedor de un modelo a través de un agente o del chat | Sin permiso que nombre al proveedor del modelo, ni agente ni chat reciben esos datos, incluidos registros y resúmenes. Probar ambos caminos | 12.4, P9, T23.9 |
+| Las reglas de arranque permitían dos procesos del mismo intento, o ninguno, tras un corte en un mal momento | Cortar antes y después de publicar la carpeta y el estado. Repetir la misma identidad; nunca relanzar pasos iniciados. El cerrojo libre no basta para declarar pérdida | T6.2, T8.3, T14.1, T23.8 |
+| La clave SSH restringida no dejaba pasar las propias operaciones del diseño | Probar control, bloques, terminal y las dos operaciones Git sobre el repositorio permitido. Deben rechazarse toda otra orden, ruta o reenvío | 12.3, T6.5, T23.9 |
+
+### C.2 Lo que más cambió
+
+1. **GitHub Actions pasa de última pieza de la fase 2 a primera.** El plan anterior exigía siete unidades y un servidor antes de compilar nada fuera, cuando `ci.yml` y `release.yml` ya compilan y prueban Aether en Windows y Linux.
+2. **La fase 1 queda en cuatro mejoras que sirven aunque Compute no se construya.** Los tipos comunes y la base nueva se abren en la fase 2.
+3. **El primer contrato solo contiene lo que usa compilar.** Entrenamiento, series, horarios y flujos quedan como borrador hasta su unidad.
+4. **El primer proveedor de pago es Hugging Face Jobs, no Google.** Tiene saldo prepagado y límite de tiempo propio, y no deja máquinas ni discos olvidados.
+5. **La cola de compilaciones del PC no se toca.** La admisión por cantidades vive solo en las máquinas remotas.
+6. **El motor de flujos deja de ser un hecho.** Primero, un guion que pide trabajos; el motor, solo si dos flujos reales lo necesitan.
+7. **Menos piezas propias:** Git por SSH para mover código, temporizadores de systemd para los horarios y dos tablas para el dinero.
+8. **El documento se divide en plan y referencia técnica.**
+
+Estos cambios adelantan el primer resultado, pero el total estimado sube: el canal SSH, el alta de máquinas y la entrega de planes estaban calculados por debajo de su coste.
+
+### C.3 Lo que no se aceptó, o solo en parte
+
+| Propuesta | Decisión | Motivo |
+|---|---|---|
+| Reducir el plan a 15.000 palabras en un archivo aparte | Un solo archivo con dos partes; la primera es más larga que esa cifra | Pediste 30 secciones con detalle. La separación en dos partes y el resumen inicial cubren la lectura rápida |
+| No crear tipos comunes hasta tener dos destinos en marcha | Se mantienen al abrir la fase 2, reducidos | Los identificadores y los registros guardados son lo más caro de cambiar después |
+| Sustituir el nodo propio por `systemd-run` y el recibo actual | Se mantiene un nodo pequeño | Con el PC apagado alguien debe hacer cumplir la hora de fin, distinguir un corte de un fallo y recoger los resultados |
+| Llevar Google a la fase 8 | Queda en la fase 5, con condición | Alojar agentes en una máquina alquilada es uno de tus objetivos originales y exige un disco persistente |
+| Reducir la unidad de dinero a tamaño medio | Se aceptan las dos tablas, no el tamaño | Incluye el barrido de máquinas olvidadas y varios apagados independientes |
+| Un campo nuevo para enviar el código sin historial | No se añade; la tarjeta avisa y la comprobación de rutas sensibles recorre todo el historial | Las pruebas de Aether necesitan el historial; otro campo complicaría cada receta |
+| Añadir ya campos de aislamiento y de red | Se dice que hoy no existe nada preparado | Un campo con un solo valor posible daría una seguridad aparente |
+
+### C.4 Lo que la revisión no puede asegurar
+
+Ningún revisor comprobó cuánto tarda Aether en compilar fuera, si los cinco CLI conservan su sesión en un servidor, ni si los tamaños estimados son correctos. Los precios son los que recogió la redacción anterior, sin reconfirmación en el cierre. La fase 0 existe para responder a esas preguntas antes de escribir código.
+
+### C.5 Qué se recuperó y qué se completó
+
+El archivo más reciente que ya estaba ensamblado como borrador no incluía las últimas escrituras de las secciones. Se tomó como fuente el conjunto de archivos individuales, no ese ensamblado. La interrupción dejó distintas partes en distintas revisiones.
+
+| Procedencia local | Uso en esta edición |
+|---|---|
+| `Aether_Compute_2.2.md` y `vision.md` | Antecedente y ampliación del encargo. No se sobrescribió la 2.2 |
+| `plan3/doc/00.md`, `01.md`–`30.md`, `A.md`–`C.md` | Texto real del resumen, treinta secciones y anexos. Se conservaron las propuestas; se corrigieron referencias, fases y afirmaciones que no se sostenían tras la revisión |
+| `T6`–`T8`, `T16`–`T20`, `T23`, `T25` | Diez referencias originales. Se conservaron los ejemplos y se ajustaron las reglas de cierre. No se presupone que sus autores hubieran concluido o validado sus cambios |
+| Versión anterior de 13, sección 14 y ejemplos de datos y GPU | **T13 y T14 son ediciones nuevas** a partir de esos materiales. No se encontraron como apartados independientes dentro de la carpeta de secciones |
+| `review1.md`–`review3.md`, `canon2.md` y tabla de renumeración | Criterios de la segunda revisión. Los seis casos de C.1 corresponden a distribuido 1–2, seguridad 1–2 e implementación 1–2. Se actualizaron en particular recuperación, pruebas, criterios de abandono y dependencias (14, 23, 24 y 27) y se recontó el anexo A. En 6 y 17 se distinguió la prueba del código de la prueba del binario exacto |
+
+El recuento de 130 describe la revisión del primer borrador. **No es una certificación de esta edición ni equivale a 130 pruebas superadas.** Las comprobaciones históricas que se citan en la referencia no se repitieron. Los casos de C.1 son condiciones de aceptación para una futura implementación. El siguiente paso es decidir si vale la pena E0, no iniciar recursos ni aprobar en bloque la hoja de ruta.
+
+[Volver al índice](#indice)
