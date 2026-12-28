@@ -157,6 +157,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. Comprueba su estado.",
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
+            Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",
             Some("worker_not_viable") => "Revisa el servicio del equipo con /equipos.",
             Some(_) => "El nodo no admitió la solicitud. Revisa su política, sus límites y el reloj.",
             None => "",

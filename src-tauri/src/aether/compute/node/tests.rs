@@ -76,3 +76,16 @@ fn denial_before_execution_has_no_retry_or_remote_text_in_the_receipt() {
     assert_eq!(refused.outcome,Some(Outcome::Refused));
     assert!(!refused.receipt.unwrap().to_string().contains("private"));
 }
+
+#[test]
+fn low_or_unknown_node_disk_is_a_definite_denial_not_a_lost_launch() {
+    let (_temp,mut db,project) = fixture(Role::Build);
+    let draft = propose(&mut db,&project,&"c".repeat(40),"full","lab",100).unwrap();
+    let refused = execute(&mut db,&draft,Action::Start(draft.challenge()),||101,|_,_,body|
+        Ok(json!({"rid":body["rid"],"ok":false,
+            "error":{"code":"denied","reason":"target_volume_below_safe_free_space"}}))).unwrap();
+    assert_eq!(refused.phase,Phase::Ended);
+    assert_eq!(refused.outcome,Some(Outcome::Refused));
+    assert_eq!(refused.receipt.unwrap()["reason"],"target_volume_below_safe_free_space");
+    assert!(propose(&mut db,&project,&"c".repeat(40),"full","lab",102).is_ok());
+}

@@ -69,7 +69,7 @@ fn refusal(reply: &Value) -> Option<&str> {
     }
     match (error["code"].as_str()?,reason) {
         ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
-            | "worker_not_viable" | "permit_expired" | "approval_missing_mismatched_or_expired")
+            | "worker_not_viable" | "target_volume_below_safe_free_space" | "permit_expired" | "approval_missing_mismatched_or_expired")
         | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),
         _ => None,
     }

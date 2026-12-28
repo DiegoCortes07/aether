@@ -7,8 +7,15 @@ Este documento configura un trabajador Linux x64 dedicado. No instala servicios 
 - Usar una cuenta dedicada sin llaves SSH, tokens, credenciales de nube, sesiones de agente ni acceso a datos personales. No reutilizar una cuenta de escritorio.
 - Usar una cuenta sin privilegios con `HOME` en `/home/<usuario>` (solo letras y números ASCII, punto, guion o guion bajo). No se acepta `root` ni un usuario con política o estado del agente. El directorio de estado `~/.local/state/aether-node` es privado (`0700`); la política en `~/.config/aether-node/policy.json` es privada (`0600`). No permitir que candidatos cambien esos archivos.
 - Proporcionar ejecutables reales en `/usr/bin/git`, `/usr/bin/node`, `/usr/bin/npm`, `/usr/bin/cargo`, `/usr/bin/rustc`, `/usr/bin/env`, `/usr/bin/timeout`, `/usr/bin/loginctl`, `/usr/bin/systemctl` y `/usr/bin/systemd-run`. No depender de `PATH` de usuario, `~/.cargo/bin`, wrappers personales ni variables heredadas.
+- También se requiere `/usr/bin/true`; la sonda de sandbox lo ejecuta dentro del gestor systemd.
 - Habilitar el gestor systemd del usuario y linger. `probe` realiza una sonda acotada de capacidades con timeout; debe confirmar Linux x64, linger y las propiedades de red privada, cgroup y aislamiento. Si systemd no admite cualquiera, el nodo responde no viable; no se relaja el sandbox.
 - El administrador prepara `/var/cache/aether-node` y las entradas de cada proyecto. Padres y entradas deben ser directorios regulares no escribibles por grupo/otros; no se aceptan symlinks, archivos especiales ni nombres de credenciales.
+
+## Espacio de trabajo
+
+Antes de crear un intento, el nodo exige **40 GiB libres** en el volumen que contiene el estado del nodo y los checkouts. La comprobación consulta el espacio disponible del sistema de archivos y falla cerrada si no puede medirlo. El nodo no borra archivos ni amplía discos; el operador debe revisar el volumen y limpiar o ampliarlo manualmente.
+
+El campo `probe.tools` informa la presencia de ejecutables fijos en `/usr/bin`, incluidos `env`, `timeout`, `loginctl`, `systemctl`, `systemd-run` y `true`. Esa lista no acredita versiones ni reemplaza la sonda de viabilidad del gestor systemd. La validación del trabajo compara las cinco versiones de herramientas de `toolchain.json` antes de reservar.
 
 ## Fuentes y caches offline
 

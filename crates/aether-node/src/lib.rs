@@ -7,6 +7,7 @@ pub mod agent;
 pub mod checkout;
 pub mod incoming;
 mod artifacts;
+mod readiness;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
 use serde::{Deserialize, Serialize};
@@ -134,7 +135,7 @@ fn memory_mib() -> u64 {
 fn available_tools() -> Vec<String> {
     let mut tools = Vec::new();
     if std::env::current_exe().is_ok() { tools.push("aether-node".to_owned()); }
-    for name in ["node", "npm", "git", "cargo", "rustc"] {
+    for name in ["node", "npm", "git", "cargo", "rustc", "env", "timeout", "loginctl", "systemctl", "systemd-run", "true"] {
         if executable(Path::new("/usr/bin").join(name).as_path()) { tools.push(name.to_owned()); }
     }
     tools
@@ -153,6 +154,7 @@ pub enum UnitState { Active, Inactive }
 pub trait Backend {
     fn systemd_persistent(&self) -> bool { false }
     fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
+    fn validate_target_space(&self, _: &Path) -> Result<(), String> { Ok(()) }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
     fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
@@ -262,6 +264,9 @@ impl<B: Backend> Node<B> {
             return self.existing_start(rid, &attempt_dir, &unit, &run, attempt, &spec_sha);
         }
         if self.unresolved_attempt_exists() { return Response::Refused { rid, reason: "worker_busy".into() }; }
+        if self.backend.validate_target_space(&run_dir).is_err() {
+            return Response::Denied { rid, reason: "target_volume_below_safe_free_space".into() };
+        }
         let staging = run_dir.join(format!(".{attempt}.pending"));
         if staging.exists() { return Response::Conflict { rid, reason: "incomplete_creation_requires_reconciliation".into() }; }
         if fs::create_dir(&staging).is_err() || fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).is_err() {
@@ -537,6 +542,10 @@ impl<B: Backend> Node<B> {
 pub struct SystemdBackend;
 
 impl Backend for SystemdBackend {
+    fn validate_target_space(&self, path: &Path) -> Result<(), String> {
+        readiness::ensure_target_space(path)
+    }
+
     fn systemd_persistent(&self) -> bool {
         if !cfg!(target_os = "linux") || !cfg!(target_arch = "x86_64") { return false; }
         if !["/usr/bin/env", "/usr/bin/timeout", "/usr/bin/loginctl", "/usr/bin/systemctl", "/usr/bin/systemd-run"].iter().all(|path| executable(Path::new(path))) { return false; }
