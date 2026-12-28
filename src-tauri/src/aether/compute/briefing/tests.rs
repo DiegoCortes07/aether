@@ -37,6 +37,7 @@ fn successful(db: &mut Store, project: &str, now: u64) -> Record {
         host: "machine.invalid".into(),
         port: 22,
         trust: MachineTrust::Own,
+        manual_window: None,
         fingerprint: "SHA256:test".into(),
         identity: "test-key-reference".into(),
         machine_revision: 1,

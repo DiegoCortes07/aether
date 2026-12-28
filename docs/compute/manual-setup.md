@@ -9,6 +9,18 @@
 3. En el host, prepara el usuario Linux dedicado, herramientas, systemd persistente, repositorio bare local y caches requeridos; revisa la política según esta guía.
 4. Solo cuando quieras hacer una conexión real, pide `/equipos probar <alias>`. Revisa el destino, usuario, pin y confirmación exacta; la sonda no concede ACL.
 5. Con un probe compatible y el proyecto declarado por el nodo, concede por separado `/equipos permiso <alias> <build|agent> conceder`. La preview nunca crea esa autorización.
+6. Si la VM es de Google, registra y vincula también el compromiso de apagado. El permiso del proyecto no reemplaza esta revisión.
+
+## Google: fijar un límite antes de enviar trabajo
+
+Registra el equipo como `google`, no como `own`. Si la misma huella de servidor figura como `google`, cambiar el alias o el usuario a `own` no permite omitir este control. El nombre de una obligación de gasto y el alias SSH son independientes. Ejemplo: la declaración se llama `taller` y la cuenta de compilación se registró como `lab`.
+
+1. `/gasto manual crear taller +5h` muestra una propuesta. Revisa el corte absoluto y confirma con la línea que muestra Aether.
+2. Comprueba tú mismo en la consola de Google el estado de la VM, discos, IP y facturación. Si procediera, prepara `/gasto manual revisar taller 1 <corte-ms-UTC> running active reserved open`, usando el corte real y el estado **observado** de cada recurso. Confirma la revisión. Crear la fila por sí solo no basta.
+3. Con la revisión actual de `/gasto manual lista`, usa `/gasto manual vincular taller 2 lab`. Revisa el host, puerto, clave pública y usuario antes de copiar su confirmación. Para Codex, vincula también el alias de la otra cuenta.
+4. Antes de proponer trabajo deja margen para todo el permiso: **2 h 45 min** para una compilación, **4 h 15 min** para Codex o **45 min** para un envío Git. Una revisión posterior o un nuevo sondeo invalidan el vínculo: repite el paso 3 y prepara otra propuesta. Si la revisión cambió durante un envío, cierra su seguimiento antes de preparar otro.
+
+Esta comprobación local no reserva dinero, no consulta la cuenta ni programa el apagado. **La parada y su comprobación siguen a tu cargo.** Una revisión cerrada o vencida no impide consultar, cancelar o recoger resultados de intentos ya autorizados; siguen aplicándose la identidad y los permisos del proyecto. [Registro y límites de gasto](spending.md).
 
 ## Cuentas y roles
 

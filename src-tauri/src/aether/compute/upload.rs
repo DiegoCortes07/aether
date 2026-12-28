@@ -157,7 +157,7 @@ fn transmit(db:&mut Store, mut r:Record, saved:Route, pack:pack::Package,
         let chunk = if probe { &[][..] } else { &pack.bytes[offset..(offset+CHUNK).min(pack.bytes.len())] };
         let rid = r.revision;
         let message = frame(m,rid,offset,chunk);
-        let machine = saved.target.current(&db.conn,&r.plan.run)?;
+        let machine = saved.target.for_upload(&db.conn,&r.plan.run)?;
         if machine.revision!=saved.target.machine_revision || machine.state!="active"
             || now()>=m.expires_ms || db.lookup(&m.project,&m.run)?.revision!=rid { return Err(CHANGED.into()); }
         let reply = match request(&db.dir,&machine,&message) {
@@ -203,7 +203,7 @@ fn send(db:&mut Store, repo:&Checkout<'_>, r:Record, resume:bool, user:&str, key
     let wire = remote::encode(m)?;
     let account = sha256(remote::encode(target)?.as_bytes());
     if resume && r.account.as_ref()!=Some(&account) { return Err(CHANGED.into()); }
-    target.current(&db.conn,&r.plan.run)?;
+    target.for_upload(&db.conn,&r.plan.run)?;
     let pack = pack::prepare(repo.runner,repo.root,&m.commit,m.base.as_deref()).map_err(|_| CHANGED)?;
     if pack.sha256!=m.sha256 || pack.bytes.len() as u64!=m.bytes || pack.commits!=saved.commits {
         return Err(CHANGED.into());

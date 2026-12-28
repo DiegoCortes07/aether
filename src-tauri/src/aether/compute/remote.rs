@@ -39,6 +39,10 @@ pub(super) struct Target {
     pub wire_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<machines::AgentProfile>,
+    // This stays on the PC. Omitting None preserves the identity digest of
+    // earlier approvals for status, cancellation and result collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_window: Option<super::spending::GoogleWindow>,
 }
 
 fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), String> {
@@ -58,7 +62,7 @@ fn allowed(db: &Connection, run: &Run, role: Role) -> Result<(Machine, u64), Str
 impl Target {
     pub fn bind(db: &Connection, run: &Run, role: Role, wire: &str) -> Result<Self, String> {
         let (machine, rev) = allowed(db,run,role)?;
-        let identity = machine.identity_file.filter(|p| machines::identity_ok(p)).ok_or(NO_PERMISSION)?;
+        let identity = machine.identity_file.as_ref().filter(|p| machines::identity_ok(p)).ok_or(NO_PERMISSION)?.clone();
         if machine.state != "active" || machine.linux != Some(true) || machine.x64 != Some(true)
             || machine.systemd_persistent != Some(true) || machine.memory_mib.is_none() {
             return Err(NOT_READY.into());
@@ -80,8 +84,9 @@ impl Target {
             Role::Agent => Some(machines::agent_profile(db,&machine.id)?.ok_or(NOT_READY)?),
             Role::Build => None,
         };
+        let manual_window = Self::window(db, &machine, run)?;
         Ok(Self {
-            role, profile, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
+            role, profile, manual_window, machine:machine.id, user:machine.user, host:machine.host, port:machine.port,
             fingerprint:machine.fingerprint, trust:machine.trust, identity,
             machine_revision:machine.revision, grant_revision:rev, wire_sha:sha256(wire.as_bytes()),
         })
@@ -100,12 +105,46 @@ impl Target {
         Ok(m)
     }
 
+    fn window(db: &Connection, machine: &Machine, run: &Run)
+        -> Result<Option<super::spending::GoogleWindow>, String>
+    {
+        match machine.trust {
+            MachineTrust::Own => {
+                // A second alias or OS user must not bypass the operator's
+                // Google declaration for the same pinned physical host.
+                let known_google: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM compute_machines WHERE fingerprint=?1 AND trust='google')",
+                    [&machine.fingerprint], |row| row.get(0),
+                ).map_err(|_| CHANGED)?;
+                if known_google {
+                    return Err("hay una VM de Google con esta huella; usa su alias google y revisa /gasto manual".into());
+                }
+                Ok(None)
+            }
+            MachineTrust::Google => super::spending::google_window(db, machine, run.permit.deadline_ms).map(Some),
+        }
+    }
+
+    /// An upload sends source even when resuming it. Unlike a status query,
+    /// a new block still needs the window accepted by the operator.
+    pub(super) fn for_upload(&self, db: &Connection, run: &Run) -> Result<Machine, String> {
+        let machine = self.current(db, run)?;
+        if Self::window(db, &machine, run)? != self.manual_window {
+            return Err("cambió la revisión de la VM; cierra el seguimiento y prepara otro envío".into());
+        }
+        Ok(machine)
+    }
+
     pub fn describe(&self) -> String {
         let cost = match self.trust {
             MachineTrust::Own => "equipo propio",
             MachineTrust::Google => "VM manual de Google · el coste y el apagado siguen a tu cargo",
         };
-        format!("{} · {}@{}:{} · {cost}\nHuella del servidor: {} · identidad SSH: {}",
+        let review = self.manual_window.as_ref().map(|w| format!(
+            "\nRegistro manual {} · revisión {} · corte declarado {} ms UTC (sin apagado automático)",
+            w.alias, w.revision, w.cutoff_ms,
+        )).unwrap_or_default();
+        format!("{} · {}@{}:{} · {cost}{review}\nHuella del servidor: {} · identidad SSH: {}",
             self.machine,self.user,self.host,self.port,self.fingerprint,self.identity)
     }
 

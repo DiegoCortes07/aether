@@ -6,6 +6,7 @@
 
 - Solo cuenta un equipo activo cuyo sondeo fijado confirme Linux x64, systemd persistente, al menos 14 GiB de memoria, las herramientas de compilación y el rol `build`.
 - El permiso del proyecto debe existir localmente y el sondeo fijado debe incluir ese mismo ID de proyecto. Identidad o confianza ausentes se excluyen.
+- Si figura como VM de Google, debe tener una [revisión manual vinculada](manual-setup.md#google-fijar-un-límite-antes-de-enviar-trabajo) que declare la VM en marcha y cubra todo el plazo. La recomendación no crea una revisión ni comprueba el proveedor.
 - Un trabajo pesado pendiente, en curso o de resultado incierto mantiene ocupado el destino, aunque se consulte con otro alias de la misma máquina. La consulta no reintenta ni resuelve ese estado.
 - Entre equipos elegibles, el último éxito comparable entre los 100 más recientes de los últimos 90 días se compara solo si coincide el proyecto, receta y cuenta SSH fijada del ejecutor. La duración debe venir de un recibo exitoso ligado al ID, época, intento y hash exactos; solo se acepta `active_secs` entre 1 y 9000. No se infiere tiempo de espera por SSH. Los medidos se ordenan por duración; los demás quedan después, por alias. Sin evidencia comparable, la salida dice «sin historial».
 - La lista explica exclusiones conocidas y oculta la cuenta SSH, el host, la ruta de identidad y la huella.

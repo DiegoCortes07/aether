@@ -24,6 +24,9 @@ queried; a Google VM remains in the user's Google account.
 
    The alias is a policy name, the endpoint is explicit, and the key path may
    contain spaces. Registration does not connect or grant project access.
+   For a manually created Google VM, use `google` rather than `own`; after
+   pairing, [bind its reviewed operator cutoff](manual-setup.md#google-fijar-un-límite-antes-de-enviar-trabajo)
+   before proposing a build, an agent task or a Git transfer.
 4. Run `/equipos probar lab` to inspect the exact account, endpoint, key
    fingerprint, and identity-file reference. Only the matching typed
    confirmation sends the v1 `hello` and `probe` requests. Probe can activate a

@@ -10,6 +10,10 @@ pub(crate) fn fixture(role: Role) -> (Temp, Store, String) {
 }
 
 pub(crate) fn fixture_for(role: Role, location: &str) -> (Temp, Store, String) {
+    fixture_with_trust(role, location, MachineTrust::Own)
+}
+
+pub(crate) fn fixture_with_trust(role: Role, location: &str, trust: MachineTrust) -> (Temp, Store, String) {
     let temp = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
     fs::create_dir(&temp.0).unwrap();
     let mut store = Store::open(&temp.0).unwrap();
@@ -21,7 +25,7 @@ pub(crate) fn fixture_for(role: Role, location: &str) -> (Temp, Store, String) {
     blob.extend([42;32]);
     let pin = format!("ssh-ed25519 {}", machines::b64_encode(&blob));
     let key = temp.0.join("identity reference");
-    machines::begin_pairing(&store.conn, "lab", "lab.invalid", "builder",22,MachineTrust::Google,
+    machines::begin_pairing(&store.conn, "lab", "lab.invalid", "builder",22,trust,
         &pin, key.to_str(),1).unwrap();
     let info = machines::AgentProfile { session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into() };
     machines::record_verified_probe(&store.conn,"lab",&Probe {
@@ -70,4 +74,78 @@ fn never_send_source_to_an_agent_account_or_implicitly_choose_the_pc() {
         assert!(node::propose(&mut db,&project,&"a".repeat(40),"full",alias,5).is_err());
     }
     assert!(db.list(None).unwrap().is_empty());
+}
+
+fn google_review(db: &mut Store, revision: u64, cutoff: u64, state: &str) {
+    let verb = if revision == 0 { "crear" } else { "revisar" };
+    let review = format!("manual confirmar {verb} vm1 {revision} {cutoff} {state} active reserved open");
+    super::super::spending::command(db, &review, 4 + revision).unwrap();
+}
+
+fn link_google(db: &mut Store, revision: u64) {
+    use super::super::spending;
+    let preview = spending::command(db, &format!("manual vincular vm1 {revision} lab"), 6 + revision).unwrap();
+    let confirm = preview.lines().find_map(|line| line.trim().strip_prefix("/gasto manual confirmar ")).unwrap();
+    spending::command(db, &format!("manual confirmar {confirm}"), 7 + revision).unwrap();
+}
+
+#[test]
+fn google_window_is_required_and_bound_without_blocking_status_after_review() {
+    let (_tmp, mut db, project) = fixture_with_trust(Role::Build, "project", MachineTrust::Google);
+    let commit = "a".repeat(40);
+    let propose = |db: &mut Store| node::propose(db, &project, &commit, "full", "lab", 10);
+    assert!(propose(&mut db).is_err());
+    google_review(&mut db, 0, 50_000_000, "running");
+    google_review(&mut db, 1, 5_000_000, "running");
+    // A textual match, or an adequate balance elsewhere, cannot grant a window.
+    assert!(propose(&mut db).is_err());
+    link_google(&mut db, 2);
+    assert!(propose(&mut db).is_err()); // too short for approval + 150 minutes
+    google_review(&mut db, 2, 50_000_000, "running");
+    assert!(propose(&mut db).is_err()); // each manual revision is confirmed independently
+    link_google(&mut db, 3);
+    let old = propose(&mut db).unwrap();
+    let target = node::target(&old).unwrap();
+    assert!(target.describe().contains("vm1"));
+    assert_eq!(target.manual_window.as_ref().unwrap().revision, 3);
+    google_review(&mut db, 3, 60_000_000, "running");
+    link_google(&mut db, 4);
+    assert!(node::execute(&mut db, &old, Action::Start(old.challenge()), ||11, |_,_,_| panic!("stale operator proof")).is_err());
+    assert_eq!(db.lookup(&project, old.id()).unwrap().phase, Phase::Proposed);
+    let fresh = propose(&mut db).unwrap();
+    let sent = node::execute(&mut db, &fresh, Action::Start(fresh.challenge()), ||12, |_, _, message| {
+        assert_eq!(message["op"], "start");
+        assert!(!message.to_string().contains("vm1"));
+        Err("response lost".into())
+    }).unwrap();
+    assert_eq!(sent.phase, Phase::Uncertain);
+    google_review(&mut db, 4, 60_000_000, "stopped");
+    assert!(propose(&mut db).is_err());
+    assert!(node::target(&sent).unwrap().for_upload(&db.conn, &sent.plan.run).is_err());
+    let calls = Cell::new(0);
+    let current = node::execute(&mut db, &sent, Action::Status, ||13, |_, _, message| {
+        assert_eq!(message["op"], "status");
+        calls.set(calls.get() + 1);
+        Err("response lost".into())
+    }).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(current.phase, Phase::Uncertain);
+}
+
+#[test]
+fn another_label_cannot_turn_a_google_host_into_a_free_machine() {
+    let (_tmp, mut db, project) = fixture(Role::Build);
+    let commit = "a".repeat(40);
+    let old = node::propose(&mut db, &project, &commit, "release", "lab", 4).unwrap();
+    // Existing non-Google target bytes must stay stable for status and cancellation.
+    assert!(old.plan.route.get("manual_window").is_none());
+    let original = machines::get(&db.conn, "lab").unwrap().unwrap();
+    machines::begin_pairing(
+        &db.conn, "billing", "lab.invalid", "agent", 22, MachineTrust::Google,
+        &original.pinned_host_key, None, 5,
+    ).unwrap();
+    assert!(node::propose(&mut db, &project, &commit, "release", "lab", 6).is_err());
+    assert!(node::execute(&mut db, &old, Action::Start(old.challenge()), ||7,
+        |_, _, _| panic!("conflicting trust must not reach SSH")).is_err());
+    assert_eq!(db.lookup(&project, old.id()).unwrap().phase, Phase::Proposed);
 }
