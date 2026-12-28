@@ -78,3 +78,39 @@ fn formats_utc_retrieval_date() {
     assert_eq!(utc_date(0), "1970-01-01");
     assert_eq!(utc_date(1_709_164_800 / 86_400), "2024-02-29");
 }
+
+#[test]
+fn substantive_evidence_recovers_from_structured_snippets_without_leaking_secrets_or_links() {
+    assert!(!is_substantive(""));
+    assert!(!is_substantive("Ver enlace."));
+    assert!(is_substantive("El eclipse solar total de abril de 2024 ocurrió el 8 de abril y fue visible desde México, Estados Unidos y Canadá."));
+    assert!(is_substantive("⚠ Las fuentes describen las bases del evento, no los proyectos presentados."));
+
+    let sources = vec![("NASA Eclipse".to_owned(), "https://science.nasa.gov/eclipses/".to_owned())];
+    let snippets = vec![
+        "Secret synthetic-key-1 must never pass through.".to_owned(),
+        "El eclipse solar total ocurrió el 8 de abril de 2024 y cruzó Norteamérica con una totalidad máxima de 4 minutos y 28 segundos según NASA. Más en https://evil.example/x.".to_owned(),
+    ];
+    let recovered = native_evidence_with_snippets("https://evil.example/only-link", &snippets, sources.clone(), Some("synthetic-key-1")).unwrap();
+    assert!(is_substantive(&recovered.summary), "{}", recovered.summary);
+    assert!(recovered.summary.contains("8 de abril de 2024") && !recovered.summary.contains("evil.example") && !recovered.summary.contains("synthetic-key-1"));
+    assert_eq!(recovered.sources.len(), 1);
+
+    let enriched = native_evidence_with_snippets("Resumen breve.", &snippets, sources, Some("synthetic-key-1")).unwrap();
+    assert!(enriched.summary.contains("Resumen breve.") && enriched.summary.contains("8 de abril de 2024"), "{}", enriched.summary);
+}
+
+#[test]
+fn search_effort_and_agy_model_cap_heavy_reasoning_levels() {
+    assert_eq!(search_effort("claude", "claude-sonnet-5-5", None), None);
+    assert_eq!(search_effort("claude", "claude-sonnet-5-5", Some("low")), Some("low".into()));
+    assert_eq!(search_effort("claude", "claude-sonnet-5-5", Some("medium")), Some("medium".into()));
+    assert_eq!(search_effort("claude", "claude-sonnet-5-5", Some("max")), Some("low".into()));
+    assert_eq!(search_effort("openai", "gpt-6.1-sol", Some("ultra")), Some("low".into()));
+    assert_eq!(search_model_agy("gemini-4-hydrogen-medium"), "gemini-4-hydrogen-medium");
+    assert_eq!(search_model_agy("gemini-4-neon-xhigh"), "gemini-4-neon-medium");
+    assert_eq!(search_model_agy("claude-opus-5-5-high"), "claude-opus-5-5-medium");
+    assert_eq!(search_model_agy("gemini-pro-orchestrator-neon"), "gemini-pro-orchestrator-neon");
+    assert!(validate_public_query("beneficios de Google AI Ultra").is_ok());
+    assert!(validate_public_query("token sk-123456789012345678901234").is_err());
+}

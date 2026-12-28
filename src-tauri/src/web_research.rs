@@ -1,7 +1,7 @@
 //! Public web search: isolated native provider tools first, then a search-only
 //! transport for engines without that capability. Both share the same boundary.
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How every search answers, whoever writes it: the information, not a tour of the links.
 macro_rules! answer_style {
@@ -23,8 +23,11 @@ pub(crate) mod settings;
 const UNSAFE_QUERY: &str = "Use a short, single-line public topic without secrets or local context.";
 const MAX_QUERY_BYTES: usize = 400;
 pub(crate) const MAX_RESULTS: usize = 8;
+pub(crate) const SEARCH_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TITLE_CHARS: usize = 160;
+const MAX_SNIPPET_CHARS: usize = 1_200;
+const MAX_SNIPPETS: usize = 8;
 
 /// Native answers are internal values, never a chat tool call or a JSON
 /// envelope that could be interpreted as another action.
@@ -77,9 +80,74 @@ pub(crate) fn active(stop: &AtomicBool) -> bool {
     !stop.load(Ordering::SeqCst) && !crate::offline::enabled()
 }
 
+/// Whether cleaned prose carries substantive public information rather than an empty or minimal stub.
+pub(crate) fn is_substantive(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() { return false; }
+    let words = trimmed.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if trimmed.starts_with('⚠') {
+        words >= 8 && non_ws >= 40
+    } else {
+        words >= 12 && non_ws >= 60
+    }
+}
+
+/// Validates a model-authored or reformulated public query with credential redaction parity.
+pub(crate) fn validate_public_query(query: &str) -> Result<(), String> {
+    validate_query(query)?;
+    if crate::assistant::redact(query) != query {
+        return Err(UNSAFE_QUERY.into());
+    }
+    Ok(())
+}
+
+/// Bounds reasoning effort during an isolated native search turn so heavy chat settings
+/// (`high`/`xhigh`/`max`/`ultra`) do not burn the search deadline before searching.
+pub(crate) fn search_effort(engine: &str, model: &str, current: Option<&str>) -> Option<String> {
+    let level = current?;
+    if matches!(level.to_ascii_lowercase().as_str(), "off" | "none" | "minimal" | "low" | "medium") {
+        return Some(level.to_owned());
+    }
+    for preferred in ["low", "medium"] {
+        if let Some(found) = crate::assistant::models::find_effort(engine, model, preferred) {
+            return Some(found.to_owned());
+        }
+    }
+    None
+}
+
+/// Caps an AGY model ID whose encoded effort is `high`/`xhigh`/`max` down to `medium` (or `low`)
+/// for isolated search turns, returning the original model ID when already bounded or unleveled.
+pub(crate) fn search_model_agy(model: &str) -> String {
+    let Some((_, level)) = crate::assistant::models::split_agy_model_effort(model) else {
+        return model.to_owned();
+    };
+    if matches!(level.as_str(), "off" | "none" | "minimal" | "low" | "medium") {
+        return model.to_owned();
+    }
+    for preferred in ["medium", "low"] {
+        if let Some(capped) = crate::assistant::models::with_effort("agy", model, preferred) {
+            return capped.to_owned();
+        }
+    }
+    model.to_owned()
+}
+
 /// Accept source metadata only from a search result block, never links in the model's answer.
 /// Native transports already return prose; do not send it to another provider for synthesis.
 pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<NativeAnswer, String> {
+    native_evidence_with_snippets(summary, &[], sources, key)
+}
+
+/// Same as `native_evidence`, backstopping an empty or thin model summary with sanitized
+/// structured snippets returned by the search tool itself.
+pub(crate) fn native_evidence_with_snippets(
+    summary: &str,
+    snippets: &[String],
+    sources: Vec<(String, String)>,
+    key: Option<&str>,
+) -> Result<NativeAnswer, String> {
     let secret = key.unwrap_or("\0");
     let mut evidence: Vec<Citation> = Vec::new();
     for (title, url) in sources {
@@ -94,7 +162,27 @@ pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key
         }
     }
     let hosts: Vec<_> = evidence.iter().filter_map(|row| prose::host(&row.url)).collect();
-    let summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
+    let mut summary = if summary.contains(secret) { String::new() } else { prose::clean(summary, &hosts).unwrap_or_default() };
+    if !is_substantive(&summary) && !snippets.is_empty() {
+        let joined = snippets.iter()
+            .filter(|s| !s.trim().is_empty() && !s.contains(secret))
+            .map(|s| source_text(s, MAX_SNIPPET_CHARS))
+            .filter(|s| !s.is_empty() && !s.contains(secret))
+            .take(MAX_SNIPPETS)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(cleaned_snippets) = prose::clean(&joined, &hosts) {
+            let word_count = |text: &str| text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+            if summary.is_empty() {
+                summary = cleaned_snippets;
+            } else if word_count(&cleaned_snippets) > word_count(&summary) {
+                let combined = format!("{summary}\n\n{cleaned_snippets}");
+                if let Some(clean_combined) = prose::clean(&combined, &hosts) {
+                    summary = clean_combined;
+                }
+            }
+        }
+    }
     Ok(NativeAnswer { summary, sources: evidence, retrieved: retrieval_date()? })
 }
 
@@ -212,7 +300,7 @@ pub(crate) fn citation_url(url: &str, key: &str) -> bool {
     })
 }
 
-fn source_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn source_text(raw: &str, max_chars: usize) -> String {
     let mut output = String::new();
     let mut count = 0;
     let mut in_tag = false;
