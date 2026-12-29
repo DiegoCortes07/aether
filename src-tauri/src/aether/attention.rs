@@ -23,6 +23,8 @@ mod goal_tests;
 pub(super) struct Lookout {
     episodes: HashMap<String, Episode>,
     announced: Vec<super::live_wait::Signal>,
+    #[allow(dead_code)]
+    integration_cache: super::purpose::IntegrationCache,
 }
 
 enum Claim<'a> {
@@ -89,24 +91,27 @@ impl Lookout {
         if events.is_empty() { self.episodes.clear(); return; }
         events.sort_by_key(|e| e.ts);
         let hidden = aether.hidden_session_ids();
-        let rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
+        let all_rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
             !row.spawned && row.parent.is_none() && row.state != "interrupted" && usable_id(&row.id)
                 && !hidden.contains(read_progress::bare_session_id(&row.id))
-                && now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS
         }).collect();
+        let rows: Vec<&SessionRow> = all_rows.iter()
+            .filter(|row| now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS)
+            .collect();
         self.episodes.retain(|id, _| rows.iter().any(|r| r.id == *id));
-        if rows.is_empty() { return; }
+        if all_rows.is_empty() { return; }
         let mut by_id: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
         for e in events.iter().filter(|e| root(e)) {
             by_id.entry(&e.session_id).or_default().push(e);
         }
-        goals::notify(aether, &rows, &by_id, now);
+        goals::notify(aether, &all_rows, &by_id, now);
+        if rows.is_empty() { return; }
         let host = aether.assistant.terminals();
         let terminals = match host.as_ref() {
             Some(host) => match host.list() { Ok(list) => list, Err(_) => return },
             None => vec![],
         };
-        for row in &rows {
+        for row in rows {
             let Some(own) = by_id.get(row.id.as_str()) else { continue };
             let last = own.iter().copied().rev().find(|e| matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt));
             if last.is_some_and(AgentEvent::declares_task_done) { continue; }

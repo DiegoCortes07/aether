@@ -1637,6 +1637,28 @@ impl Memory {
         })).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// Approved, successful integration audit rows in `(after, now]` for evidence verification.
+    pub(crate) fn integration_audit_rows(&self, after: u64, now: u64) -> Vec<AuditEntry> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status
+             FROM action_audit_log
+             WHERE approved_by_user = 1 AND execution_status = 'ok'
+               AND action_kind IN ('aether_merge_mission', 'aether_worktrees_integrate', 'aether_agent_integration')
+               AND timestamp > ?1 AND timestamp <= ?2
+             ORDER BY timestamp DESC, id DESC LIMIT 32",
+        ) else { return Vec::new() };
+        stmt.query_map(params![after as i64, now as i64], |r| Ok(AuditEntry {
+            id: r.get(0)?,
+            timestamp: r.get::<_, i64>(1)? as u64,
+            action_kind: r.get(2)?,
+            target_session: r.get(3)?,
+            payload: r.get(4)?,
+            approved_by_user: r.get::<_, i64>(5)? != 0,
+            execution_status: r.get(6)?,
+        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     // ---- AETHER: conversation and working roots ---------------------------------------------------
 
     pub fn aether_add_turn(&self, role: &str, text: &str, ts: u64) -> Result<(), String> {

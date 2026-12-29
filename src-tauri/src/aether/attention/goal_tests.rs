@@ -20,11 +20,15 @@ fn only_a_subsequent_unquoted_root_declaration_counts() {
     assert!(goals::reported(&[&event], 30, 32));
     assert!(!goals::reported(&[&event], 31, 32));
     assert!(!goals::reported(&[&event], 30, 30));
+    // S14 post-restart catch-up: backfilled `bf-` and >2h old events count iff `ts > after`.
+    let bf_after = AgentEvent { id: "bf-replayed".into(), ..event.clone() };
+    assert!(goals::reported(&[&bf_after], 30, 32));
+    assert!(!goals::reported(&[&bf_after], 31, 32));
+    assert!(goals::reported(&[&bf_after], 30, 31 + crate::assistant::LIVE_WINDOW_MS + 60_000));
     let prompt = AgentEvent::new(Agent::Codex, "session", 32, Kind::Prompt);
     assert!(!goals::reported(&[&event, &prompt], 30, 33), "an old report is not the current one");
     for invalid in [
         AgentEvent { kind: Kind::TurnEnd, ..event.clone() },
-        AgentEvent { id: "bf-replayed".into(), ..event.clone() },
         AgentEvent { actor_id: Some("child".into()), ..event.clone() },
         AgentEvent { text: Some("> AETHER:TASK_DONE".into()), ..event.clone() },
         AgentEvent { text: Some("¿Me das permiso?\nAETHER:TASK_DONE".into()), ..event.clone() },

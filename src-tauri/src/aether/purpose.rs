@@ -8,6 +8,7 @@ mod read;
 mod record;
 pub(super) use read::TOOL;
 pub(super) use record::RECORD_TOOL;
+pub(super) use evidence::IntegrationCache;
 
 use super::Aether;
 use super::context::work_state::fold;

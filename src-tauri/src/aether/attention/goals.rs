@@ -121,9 +121,9 @@ impl Aether {
 }
 
 pub(super) fn reported(own: &[&AgentEvent], after: u64, now: u64) -> bool {
-    own.iter().copied().rev().find(|e| root(e) && !e.id.starts_with("bf-") && !assistant::pi_metadata(e)
+    own.iter().copied().rev().find(|e| root(e) && !assistant::pi_metadata(e)
         && matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt))
-        .is_some_and(|e| e.ts > after && e.ts <= now && now - e.ts <= LIVE_WINDOW_MS && e.declares_roster_work_done())
+        .is_some_and(|e| e.ts > after && e.ts <= now && e.declares_roster_work_done())
 }
 
 fn warning(alert: &Alert) -> &'static str {
@@ -150,7 +150,7 @@ pub(super) fn notify(aether: &Aether, rows: &[SessionRow], by_id: &HashMap<&str,
         let tag = short_session(&row.id);
         // Monitor alerts don't include a transcript source. Don't guess in a mixed stream.
         let can_warn = own.len() == events.len() && !watch.alerted;
-        let (finished, text) = if own.iter().any(|e| e.kind == Kind::SessionStart && !e.id.starts_with("bf-")
+        let (finished, text) = if own.iter().any(|e| e.kind == Kind::SessionStart
             && !assistant::pi_metadata(e) && e.ts > watch.after && e.ts <= now) {
             (true, format!("La sesión #{tag} se reinició. Cerré el aviso anterior sin dar la tarea por terminada."))
         } else if reported(&own, watch.after, now) {

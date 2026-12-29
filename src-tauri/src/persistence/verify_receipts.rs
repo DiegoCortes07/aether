@@ -100,7 +100,7 @@ impl Memory {
         let project = masked_project(&input.project);
         let cutoff = now_ms.saturating_sub(policy.max_age_ms) as i64;
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| UNAVAILABLE.to_owned())?;
         tx.execute(
             "INSERT INTO verify_receipts (created_ms,session_id,agent,project,head,fingerprint,command,verdict,exit_code,duration_ms,test_count,integrity,excerpt,source_kind,source_ref)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
