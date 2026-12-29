@@ -126,12 +126,12 @@ fn read(db: &Memory, scope: &Scope, ask: &Ask, budget: usize, seen: &mut Vec<i64
     let mut last_id = None;
     let mut last_cursor: Option<String> = None;
     let mut has_more = false;
-    let encode = |rows: &[Value], next_before: Option<i64>, next_cursor: Option<&str>| fits(json!({
+    let page = |rows: &[Value], next_before: Option<i64>, next_cursor: Option<&str>| json!({
         "untrusted": true,
         "items": rows,
         "nextBefore": next_before,
         "nextCursor": next_cursor,
-    }), budget);
+    });
     for batch in 0..max_batches {
         let book = db.purpose_page(scope, PageQuery {
             view: ask.view,
@@ -146,15 +146,15 @@ fn read(db: &Memory, scope: &Scope, ask: &Ask, budget: usize, seen: &mut Vec<i64
                 let next_b = more_after.then_some(item.id);
                 let next_c = (more_after && !use_before).then_some(item_cursor.as_str());
                 rows.push(json!({"id":item.id, "detail":describe::record(item, now)}));
-                if encode(&rows, next_b, next_c).is_none() {
+                if fits(page(&rows, next_b, next_c), budget).is_none() {
                     rows.pop();
                     if !rows.is_empty() {
                         let prev_c = (!use_before).then_some(last_cursor.as_deref()).flatten();
-                        return encode(&rows, last_id, prev_c).ok_or(SMALL);
+                        return fits(page(&rows, last_id, prev_c), budget).ok_or(SMALL);
                     }
                     // One large item must never prevent access to the next.
                     rows.push(json!({"id":item.id, "readById":true, "status":describe::status(item, now)}));
-                    let page = encode(&rows, next_b, next_c).ok_or(SMALL)?;
+                    let page = fits(page(&rows, next_b, next_c), budget).ok_or(SMALL)?;
                     seen.push(item.id);
                     return Ok(page);
                 }
@@ -174,7 +174,23 @@ fn read(db: &Memory, scope: &Scope, ask: &Ask, budget: usize, seen: &mut Vec<i64
     }
     let next_b = last_id.filter(|_| has_more);
     let next_c = if has_more && !use_before { last_cursor.as_deref() } else { None };
-    encode(&rows, next_b, next_c).ok_or(SMALL)
+    let result = page(&rows, next_b, next_c);
+    if rows.is_empty() {
+        // Only describe the visible scan. Neither peek outside the scope nor drop a cursor
+        // to make room for a hint when the original empty envelope just fits.
+        let reason = match ask.view {
+            _ if has_more => "scan_continues",
+            _ if last_id.is_some() => "no_match",
+            _ if use_before || ask.cursor.is_some() => "end_of_view",
+            View::Pending => "no_pending",
+            View::Closed => "no_closed",
+            View::All => "no_visible_memory",
+        };
+        let mut hinted = result.clone();
+        hinted["emptyReason"] = json!(reason);
+        if let Some(text) = fits(hinted, budget) { return Ok(text); }
+    }
+    fits(result, budget).ok_or(SMALL)
 }
 
 impl Aether {
@@ -198,6 +214,31 @@ impl Aether {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_query_page_preserves_cursor_and_fits_the_original_minimum_budget() {
+        let db = Memory::open_in_memory().unwrap();
+        let scope = Scope { family:"tui".into(), chat:"tui".into(), project:None, overview:true };
+        let minimum = json!({"untrusted":true,"items":[],"nextBefore":null,"nextCursor":null}).to_string();
+        let budget = block(&minimum, "tool_results").len();
+        assert_eq!(read(&db, &scope, &Ask::default(), budget, &mut vec![]).unwrap(), minimum);
+        for n in 0..=256 {
+            let id = db.insert_chat_turn("tui", "user", "a", n + 1).unwrap();
+            let mut item = Purpose::new(&scope, id, n + 1, if n == 0 { "zafiro" } else { "otro" }.to_owned());
+            item.put("state", id, n + 1, "done");
+            db.edit_purposes(&scope, id, &[&item], Some(id)).unwrap();
+        }
+        let search = |args| {
+            let page = read(&db, &scope, &Ask::parse(&args).unwrap(), 2_000, &mut vec![]).unwrap();
+            serde_json::from_str::<Value>(&page).unwrap()
+        };
+        let first = search(json!({"query":"zafiro"}));
+        assert_eq!(first["items"], json!([]));
+        assert_eq!(first["emptyReason"], "scan_continues");
+        assert!(first["nextCursor"].is_string());
+        let next = search(json!({"query":"zafiro","cursor":first["nextCursor"]}));
+        assert!(next["items"][0]["detail"].as_str().unwrap().contains("zafiro"));
+    }
 
     #[test]
     fn next_before_and_unicode_offsets_reach_every_allowed_fact_without_changing_the_book() {

@@ -27,6 +27,8 @@ La continuidad operativa combina dos piezas complementarias:
 - **Plan Mode y contaminación web:** `purpose_record` nunca entra en `READ_ONLY_TOOLS`; queda bloqueada en modo plan, tras una consulta web (`web_tainted`), en compuertas de solo lectura y en `--mcp-serve`.
 - **Revocación automática:** al reemplazar una entrada (`supersede_entry`) o cerrar un propósito/entrada (`completed`, `abandoned`, `superseded`, `lifted`), Aether retira las proyecciones derivadas en otros chats, invalida los cursores activos y limpia la caché portátil.
 
+Si se mezclan `title` y `summary` y se rechazan los argumentos, el error distingue los campos de cada operación sin repetir su contenido.
+
 ### Estado general de los agentes
 
 Para «¿cómo van todos los agentes?», Aether distingue el estado visible de una revisión de entregas. Prioriza permisos pendientes de sesiones activas antes de recortar la evidencia a 12 filas y 8.000 bytes. Indica si hay filas omitidas. Un permiso resuelto es una observación, no autorización para otra acción. Cada agente sin actividad de herramientas observada conserva su marca; el aviso de que una petición no prueba un resultado ni un diff prueba autoría se comparte una sola vez.
@@ -43,5 +45,9 @@ El índice `<purpose_index>` muestra como máximo tres referencias breves cuando
 | `{"query":"VM"}` | Datos relativos al tema (incluidos motivos, alternativas descartadas y nivel epistémico), con origen y antigüedad. Sin filtro, `all` incluye recuerdos y objetivos cerrados. |
 | `{"view":"closed","cursor":"..."}` | Página siguiente mediante `nextCursor` (o `before=nextBefore`). |
 | `{"id":42,"offset":0}` | Detalle de un registro visible. Si no cabe, se continúa por caracteres con `nextOffset`. |
+
+La lista ya incluye la ficha en `items[].detail`. No hace falta pedirla otra vez. Si la ficha no cabe, `readById: true` indica que se puede consultar con su `id` y continuar con `nextOffset`.
+
+En una página vacía, si cabe, `emptyReason` diferencia una memoria sin registros visibles (`no_visible_memory`), una vista sin objetivos pendientes o cerrados (`no_pending` o `no_closed`), una búsqueda sin coincidencias (`no_match`) y el final de una vista (`end_of_view`). Con `scan_continues` sigue habiendo páginas por revisar. Los cursores tienen prioridad sobre esta explicación.
 
 El registro es local y no depende del proveedor. No está disponible para conversaciones sin nombre ni turnos privados. Las decisiones sueltas no cuentan como objetivos abiertos. «Esto solo aplica a este proyecto» restringe el alcance; si no hay un proyecto identificado, queda limitado al chat de origen. El historial original del chat es independiente de este registro.

@@ -453,6 +453,69 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
 }
 
 #[test]
+fn purpose_record_mixed_fields_return_a_safe_repair_without_writing() {
+    let r = chat();
+    for mut args in [
+        serde_json::json!({"op":"upsert_goal","status":"blocked"}),
+        serde_json::json!({"op":"add_entry","entry_type":"blocker"}),
+        serde_json::json!({"op":"supersede_entry","supersedes_id":7}),
+        serde_json::json!({"entry_type":"preference"}),
+    ] {
+        args["title"] = serde_json::json!("private-title");
+        args["summary"] = serde_json::json!("private-summary");
+        let text = record_through_model(&r, "Anota esto para la próxima", vec![args]);
+        assert!(text.contains("refused: argumentos inválidos para purpose_record"), "{text}");
+        for hint in ["upsert_goal", "title", "add_entry", "entry_type", "summary", "supersede_entry", "supersedes_id"] {
+            assert!(text.contains(hint), "missing {hint}: {text}");
+        }
+        assert!(!text.contains("private-"));
+    }
+    let empty = read_through_model(&r, "¿Qué recordamos?", serde_json::json!({}));
+    assert!(empty.contains(r#""items":[]"#));
+}
+
+#[test]
+fn purpose_read_advertises_when_list_detail_is_complete() {
+    for plan in [false, true] {
+        let tools = native_tools::tools_for(plan, "");
+        let tool = tools.iter().find(|t| t["name"] == "purpose_read").unwrap();
+        let id_hint = tool["inputSchema"]["properties"]["id"]["description"].as_str().unwrap();
+        let compact = native_tools::compact_tool_reference(&tools);
+        for marker in ["items[].detail", "readById"] {
+            assert!(RULES.contains(marker) && compact.contains(marker) && id_hint.contains(marker), "{marker}");
+        }
+        assert!(compact.len() < 12_000);
+    }
+}
+
+#[test]
+fn purpose_read_empty_reasons_are_scoped_and_do_not_echo_queries() {
+    let r = chat();
+    let lookup = |args| {
+        let result = read_through_model(&r, "¿Qué acuerdos hay?", args);
+        parse_record_json(&result, 0)
+    };
+    let empty = lookup(serde_json::json!({"query":"unseen-probe"}));
+    assert_eq!(empty["emptyReason"], "no_visible_memory");
+    assert_eq!(empty["untrusted"], true);
+    assert!(!empty.to_string().contains("unseen-probe"));
+    let saved = record_through_model(&r, "Prefiero amatista", vec![
+        serde_json::json!({"op":"add_entry","entry_type":"preference","summary":"Preferimos amatista"}),
+    ]);
+    let id = parse_record_json(&saved, 0)["purposeId"].clone();
+    assert_eq!(lookup(serde_json::json!({"view":"pending"}))["emptyReason"], "no_pending");
+    assert_eq!(lookup(serde_json::json!({"view":"closed"}))["emptyReason"], "no_closed");
+    assert_eq!(lookup(serde_json::json!({"query":"unseen-probe"}))["emptyReason"], "no_match");
+    assert_eq!(lookup(serde_json::json!({"before":id}))["emptyReason"], "end_of_view");
+    let all = lookup(serde_json::json!({}));
+    assert_eq!(all["items"][0]["id"], id);
+    assert!(all.get("emptyReason").is_none());
+    let detail = lookup(serde_json::json!({"id":id}));
+    assert!(detail["detail"].as_str().unwrap().contains("amatista"));
+    assert!(all["items"][0]["detail"].as_str().unwrap().contains("amatista"));
+}
+
+#[test]
 fn purpose_record_advertised_examples_work_and_keep_goal_and_entry_fields_separate() {
     // These are the examples the native model actually sees, not hand-written valid replacements.
     let tools = native_tools::tools_for(false, "");

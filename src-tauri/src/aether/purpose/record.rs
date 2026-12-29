@@ -272,6 +272,9 @@ impl Aether {
             summary: "registro de propósitos".into(),
         });
         ToolOutcome::Result(result.unwrap_or_else(|e| {
+            if e == INVALID && !call.args["title"].is_null() && !call.args["summary"].is_null() {
+                return format!("{INVALID}: no mezcles title y summary. upsert_goal: title; add_entry: entry_type + summary; supersede_entry: supersedes_id + summary. Entradas sin title ni status.");
+            }
             if e.starts_with("refused:") { e } else { format!("refused: {e}") }
         }))
     }
