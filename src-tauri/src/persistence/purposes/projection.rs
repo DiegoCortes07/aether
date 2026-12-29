@@ -82,6 +82,7 @@ pub(super) fn retire(conn: &Connection, root: i64) -> rusqlite::Result<()> {
 
 pub(super) fn revise(conn: &Connection, item: &Purpose) -> rusqlite::Result<bool> {
     let mut changed = item.forget
+        || !item.forget_entries.is_empty()
         || matches!(item.get("state"), Some("done" | "cancelled"))
         || matches!(item.status.as_str(), "completed" | "abandoned" | "superseded" | "lifted");
     if !changed {

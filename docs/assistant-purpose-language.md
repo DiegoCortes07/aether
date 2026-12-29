@@ -1,37 +1,42 @@
 # Lenguaje de continuidad de propósito
 
-El intérprete local reconoce señales claras de objetivos duraderos, estados y controles; no decide permisos ni convierte una conversación casual en una obligación.
+La continuidad operativa combina dos piezas complementarias:
 
-| Mensaje | Señal esperada |
+1. **Controles deterministas sin cuota ni modelo** (`purpose.rs` / `update.rs`): ejecutan localmente las órdenes explícitas de privacidad, borrado, silencio, alcance de proyecto, cierre/pausa y espera explícita (`#etiqueta` o agente seleccionado). Admiten comillas invertidas en línea e identificadores con punto (`auth.rs`, `v2.0`), pero ignoran bloques cercados (` ``` `), citas (`>`) y citas en tercera persona.
+2. **Captura estructurada por el modelo (`purpose_record`) y consulta bajo demanda (`purpose_read`)**: en modo normal sobre conversaciones guardadas y no excluidas, el modelo activo registra objetivos, pasos, decisiones (con `rationale` y alternativas `discarded`), preferencias, restricciones, bloqueos, compromisos prospectivos, hechos semánticos/procedimentales, correcciones y dependencias entre propósitos.
+
+| Mensaje | Ruta determinista local |
 |---|---|
-| «Quiero dejar funcionando una máquina virtual…» | Inicio de objetivo explícito |
-| «Quiero mejorar los monitos» / «Sigamos con lo de ayer» | Inicio explícito / reanudación |
-| «¿Qué nos quedaba pendiente?» / «¿Cómo vamos?» | Consulta de panorama |
-| «Por ahora no quiero seguir con la VM. Centrémonos en el asistente» | Pausa y tema nuevo, sin olvidar la VM |
-| «Dejémoslo para mañana» | Pausa, no cancelación |
-| «Eso ya no es cierto: el bloqueo era la conexión» | Corrección del contexto previo |
-| «No quiero que me vuelvas a avisar sobre ese tema» | Silencio acotado al objetivo |
-| «No utilices esta conversación como contexto futuro» | Exclusión de contexto futuro |
+| «¿Qué nos quedaba pendiente?» / «¿Cómo vamos?» | Índice mínimo + `purpose_read` bajo demanda |
+| «Por ahora no quiero seguir con la VM. Centrémonos en el asistente» | Pausa local de la VM y continúa al modelo para el tema nuevo |
+| «Dejémoslo para mañana» / «Pausa el objetivo de `auth.rs` v2.0» | Pausa determinista sin gastar cuota |
+| «Ese objetivo ya está terminado» / «Esto ya no es necesario» | Cierre determinista (terminado / cancelado) |
+| «Olvida el objetivo de…» / «Olvida esa decisión» | Retiro determinista de memoria de trabajo y sus proyecciones |
+| «No quiero que me vuelvas a avisar sobre ese tema» / «Vuelve a avisarme» | Silencio / reactivación acotados al objetivo |
+| «Esto solamente aplica a este proyecto» | Restricción determinista (`restricted=1`) |
+| «No utilices esta conversación como contexto futuro» / «Vuelve a usar esta conversación como contexto» | Exclusión / reactivación hacia adelante |
+| «Cuando termine #etiqueta seguimos con esto» | Espera explícita ligada al agente o misión |
 
-Las afirmaciones del asistente solo aportan texto de progreso, pendiente, bloqueo, espera o promesa. No demuestran que algo se verificó ni crean decisiones del usuario. Las citas y bloques de código se omiten; el vocabulario es intencionalmente limitado, por lo que paráfrasis ambiguas pueden no reconocerse. `VM` y «máquina virtual» comparten un término normalizado; el filtrado de términos descarta frases genéricas como «¿cómo vamos?».
+### Registro estructurado (`purpose_record`) y disciplina epistémica
+
+`purpose_record` opera en el ámbito fijado por el servidor para el turno actual (nunca acepta `chat`, `project`, `restricted`, `forget`, `mute` ni campos desconocidos). Sus operaciones son `upsert_goal`, `add_entry`, `supersede_entry`, `set_status` y `link_dep`.
+
+- **Niveles epistémicos permitidos al modelo:** `user_direct`, `user_confirmed`, `user_preference`, `hypothesis`, `assistant_suggestion` y `agent_claim`. Los niveles `observed_evidence` y `verified_receipt` no son representables por el modelo y quedan reservados al sistema.
+- **Límites y protecciones:** rechaza secretos de alta confianza (`PRIVATE KEY`, `BEGIN CERTIFICATE`, `bearer `, `sk-`, `xoxb-`, `api_key=`, `secret=`, `token=`), caracteres de control, texto redactable y frases de autorización (`GRANTS`), mientras permite prosa técnica normal (rutas, backticks, descripciones de bugs que mencionan «password»). Impone un máximo de 6 escrituras por turno, 64 entradas activas por propósito y 256 propósitos activos por familia. No permite añadir entradas a un objetivo cerrado sin reabrirlo explícitamente con `set_status -> active`.
+- **Plan Mode y contaminación web:** `purpose_record` nunca entra en `READ_ONLY_TOOLS`; queda bloqueada en modo plan, tras una consulta web (`web_tainted`), en compuertas de solo lectura y en `--mcp-serve`.
+- **Revocación automática:** al reemplazar una entrada (`supersede_entry`) o cerrar un propósito/entrada (`completed`, `abandoned`, `superseded`, `lifted`), Aether retira las proyecciones derivadas en otros chats, invalida los cursores activos y limpia la caché portátil.
 
 ### Cambiar de chat sin volver a explicar el objetivo
 
-En un chat guardado, inicia un trabajo con tus propias palabras. Puedes añadir «el bloqueo es…», «decidimos… porque…» o «falta comprobar…». En otra conversación de la misma familia, pregunta **«¿Cómo vamos?»** o **«¿Cómo queda la VM?»**. El modelo puede consultar el estado sin que nombres el chat. **«Sigamos con…»** cambia el foco sin ejecutar el siguiente paso; si coinciden varios objetivos, especifica el tema. Para distinguir las fuentes, pregunta **«¿De dónde sacaste esa información?»**.
+En un chat guardado, inicia un trabajo o toma decisiones con tus propias palabras (incluidos Markdown, código, voz o imágenes guardadas). En otra conversación de la misma familia o con otro proveedor, pregunta **«¿Cómo vamos?»** o **«¿Cómo queda la VM?»**. El modelo consulta `purpose_read` con el ámbito actual sin que nombres el chat original. Para distinguir el origen, pregunta **«¿De dónde sacaste esa información?»**.
 
-El índice que acompaña al turno muestra como máximo tres referencias breves cuando son pertinentes. No fija un límite a lo consultable. La herramienta de solo lectura `purpose_read` funciona también en modo plan, dentro del ámbito que Aether fijó para ese turno; no admite nombres de conversaciones, rutas, permisos ni operaciones. No cambia el foco ni reconoce avisos por sí misma.
+El índice `<purpose_index>` muestra como máximo tres referencias breves cuando son pertinentes y no fija un límite a lo consultable. `purpose_read` funciona también en modo plan, dentro del ámbito que Aether fijó para ese turno; no admite nombres de conversaciones, rutas, permisos ni operaciones y no cambia el foco por sí misma.
 
-| Consulta interna del modelo | Resultado |
+| Consulta interna del modelo (`purpose_read`) | Resultado |
 |---|---|
 | `{"view":"pending"}` | Objetivos abiertos, incluidos los aplazados. No incluye decisiones independientes. |
-| `{"query":"VM"}` | Datos relativos al tema, con origen y antigüedad. Sin filtro, `all` incluye también recuerdos y objetivos cerrados. |
-| `{"view":"closed","before":75}` | Página de asuntos cerrados anteriores al identificador. Se sigue `nextBefore` hasta que sea nulo, incluso tras una página sin coincidencias. |
+| `{"query":"VM"}` | Datos relativos al tema (incluidos motivos, alternativas descartadas y nivel epistémico), con origen y antigüedad. Sin filtro, `all` incluye recuerdos y objetivos cerrados. |
+| `{"view":"closed","cursor":"..."}` | Página siguiente mediante `nextCursor` (o `before=nextBefore`). |
 | `{"id":42,"offset":0}` | Detalle de un registro visible. Si no cabe, se continúa por caracteres con `nextOffset`. |
 
-El modelo decide qué páginas leer dentro del presupuesto del turno. No se garantiza que consulte todas ni que interprete bien una paráfrasis. Las respuestas requieren un modelo disponible; los controles locales no.
-
-El registro es local y no depende del proveedor. No se crea desde transcripciones copiadas, voz, adjuntos, opciones del modelo ni respuestas a confirmaciones. No está disponible para conversaciones sin nombre ni turnos privados. Las decisiones sueltas no cuentan como objetivos. «Esto solo aplica a este proyecto» restringe el alcance; si no hay un proyecto identificado, queda limitado al chat de origen.
-
-Puedes decir «ese objetivo ya está terminado», «esto ya no es necesario», «olvida el objetivo de…», «olvida esa decisión» o «corrige ese recuerdo: …». Silenciar no cancela un agente. «Vuelve a usar esta conversación como contexto» reactiva la continuidad hacia adelante, sin reconstruir los datos retirados. El historial original es independiente de este registro.
-
-Los avisos explícitos de sesión mantienen su ruta propia. Para asociar una espera a un objetivo actual, indica **«cuando termine #etiqueta seguimos con esto»** o selecciona la sesión y di «cuando termine ese agente seguimos con esto». La señal del agente no es autorización para ejecutar, verificar o integrar.
+El registro es local y no depende del proveedor. No está disponible para conversaciones sin nombre ni turnos privados. Las decisiones sueltas no cuentan como objetivos abiertos. «Esto solo aplica a este proyecto» restringe el alcance; si no hay un proyecto identificado, queda limitado al chat de origen. El historial original del chat es independiente de este registro.

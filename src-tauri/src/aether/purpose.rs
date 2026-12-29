@@ -5,7 +5,9 @@ mod select;
 mod describe;
 mod update;
 mod read;
+mod record;
 pub(super) use read::TOOL;
+pub(super) use record::RECORD_TOOL;
 
 use super::Aether;
 use super::context::work_state::fold;
@@ -33,28 +35,15 @@ pub(super) struct Frame {
     pub(super) context: String,
     pub(super) anchor: Option<String>,
     pub(super) revised: bool,
-    capture: Option<(Scope, i64, i64)>,
 }
 
 impl Frame {
     fn local(answer: impl Into<String>) -> Self { Self { reply: Some(answer.into()), ..Self::default() } }
 
-    fn selected(scope: &Scope, item: &Purpose, turn: i64, now: u64) -> Self {
+    fn selected(item: &Purpose, now: u64) -> Self {
         Self {
             context: describe::index(&[item], false, now),
-            capture: (!item.title.is_empty() && !select::closed(item) && !select::paused(item, now))
-                .then(|| (scope.clone(), item.id, turn)),
             ..Self::default()
-        }
-    }
-
-    pub(super) fn record_claims(&self, db: &Memory, answer: &str) {
-        let Some((scope, id, turn)) = &self.capture else { return };
-        let Ok(Some(book)) = db.purpose_book(scope) else { return };
-        let Some(mut item) = book.items.into_iter().find(|item| item.id == *id) else { return };
-        let now = crate::collector::now_ms();
-        if !select::closed(&item) && !select::paused(&item, now) && update::claims(&mut item, *turn, now, answer) {
-            let _ = db.observe_purpose(scope, &item, None);
         }
     }
 }
@@ -62,10 +51,7 @@ impl Frame {
 /// Apply the existing redactor to the entire input before any clipping. Keep
 /// sensitive exchanges in their original channel, not in derived memory.
 fn safe_text(text: &str) -> bool {
-    let q = fold(text);
     !text.chars().any(|c| c.is_control() && !c.is_whitespace())
-        && !["contrasena", "password", "clave privada", "private key", "api key", "api_key", "bearer ",
-             "token=", "secret=", "credencial", "codigo de acceso"].iter().any(|word| q.contains(word))
         && assistant::redact(text) == text
 }
 
@@ -123,13 +109,16 @@ impl Aether {
 
     /// Only called for a complete, independent, typed human turn. Never for a
     /// dispatch, copied answer, approval, automatic wake, image, voice or plan.
+    /// Deterministic local execution handles ONLY explicit offline controls
+    /// (privacy, forget, mute/unmute, project-only, cancel/done/pause, explicit
+    /// wait). General capture and updates go through `purpose_record`.
     pub(super) fn purpose_turn(&self, text: &str, selected: Option<&str>, saved: bool, visual: bool) -> Frame {
         use Intent::*;
         if text.len() > 2048 || !safe_text(text) { return Frame::default(); }
-        let clauses = language::understand(text);
+        let (clauses, has_non_control) = language::understand_with_rest(text);
         let kind = clauses.first().map(|c| c.kind);
         let privacy = matches!(kind, Some(OptOut | OptIn));
-        let control = matches!(kind, Some(OptOut | OptIn | ForgetGoal | ForgetDecision | Correct | ProjectOnly | Mute | Unmute));
+        let control = clauses.iter().any(|c| c.kind.is_control());
         let unavailable = || if control {
             Frame::local("No cambié la memoria. Este control necesita una conversación guardada, no privada y con un ámbito inequívoco.")
         } else { Frame::default() };
@@ -155,7 +144,7 @@ impl Aether {
         // Questions do not update the goal or turn into local canned answers.
         // The model can also browse records beyond this small relevance pass.
         let query = matches!(kind, Some(Overview | Recall | Source));
-        if query || ids.len() > 1 && kind.is_none() {
+        if query || (ids.len() > 1 && !control) {
             let mut relevant = if !ids.is_empty() { ids }
                 else if kind == Some(Overview) { select::pending(&book) }
                 else { select::focus(&book).into_iter().collect() };
@@ -167,8 +156,8 @@ impl Aether {
             self.thread.portable.saw_purposes(&shown);
             return Frame { context: describe::query(&book, &relevant, now), ..Frame::default() };
         }
-        if kind.is_some() && !visual && !self.plan_mode() {
-            return Frame::change(self, &db, &scope, &mut book, &clauses, turn, now, selected)
+        if control && !visual && !self.plan_mode() {
+            return Frame::change(self, &db, &scope, &mut book, &clauses, has_non_control, turn, now, selected)
                 .unwrap_or_else(Frame::local);
         }
         let chosen = match ids.as_slice() {
@@ -178,9 +167,8 @@ impl Aether {
         };
         let Some(index) = chosen else { return Frame::default() };
         let item = &book.items[index];
-        let mut frame = Frame::selected(&scope, item, turn, now);
+        let mut frame = Frame::selected(item, now);
         self.thread.portable.saw_purposes(&[item.id]);
-        if visual || self.plan_mode() || text.contains(['?', '¿']) { frame.capture = None; }
         if let Some(link) = item.get("wait").and_then(|body| serde_json::from_str::<Link>(body).ok()) {
             let events = self.assistant.events_arc();
             frame.anchor = Probe::new(self, &events, now).session(&link);

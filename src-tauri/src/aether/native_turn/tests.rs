@@ -1058,11 +1058,23 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
 
 #[test]
 fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
-    let fake = Arc::new(Fake::new(|mcp, _, _| {
-        assert!(mcp.names().iter().any(|name| name == "purpose_read"));
-        let (evidence, failed) = mcp.call("purpose_read", json!({"query":"vm"}));
-        assert!(!failed && evidence.contains("entorno de salvia"), "{evidence}");
-        answer("Solicitud leída.")
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_for_fake = turn.clone();
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let idx = turn_for_fake.fetch_add(1, Ordering::SeqCst);
+        let names = mcp.names();
+        assert!(names.iter().any(|name| name == "purpose_read"));
+        if idx == 0 {
+            assert!(names.iter().any(|name| name == "purpose_record"), "normal mode must advertise purpose_record");
+            let (rec, failed) = mcp.call("purpose_record", json!({"op":"upsert_goal","title":"Configurar la VM del entorno de salvia"}));
+            assert!(!failed && rec.contains("\"ok\":true"), "{rec}");
+            answer("Objetivo registrado.")
+        } else {
+            assert!(!names.iter().any(|name| name == "purpose_record"), "plan mode must hide purpose_record");
+            let (evidence, failed) = mcp.call("purpose_read", json!({"query":"vm"}));
+            assert!(!failed && evidence.contains("entorno de salvia"), "{evidence}");
+            answer("Solicitud leída.")
+        }
     }));
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
     r.aether.bind_conversation("tui");

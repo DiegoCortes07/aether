@@ -333,7 +333,7 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str, stamp: Option<crate::assistant::lookups::local::FileStamp>) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) { self.made.push(call.clone()); }
+        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.reads.record_plain(call, stamp, text);
@@ -592,7 +592,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                         Err(why) => (why, true),
                     };
                 }
-                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
+                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
                     && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
@@ -673,7 +673,7 @@ impl TurnTools {
         }
         self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.reached(self.idle.message.current());
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
-        let non_mutating = read_only || research::is_web_tool(&call.tool);
+        let non_mutating = read_only || research::is_web_tool(&call.tool) || super::is_local_memory_write(&call.tool);
         if non_mutating {
             self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         } else if self.delegation_only.is_none() {
@@ -1881,7 +1881,7 @@ impl Aether {
             let has_image_guide = !image_guide.is_empty();
             let has_purpose = self.thread.portable.has_purpose_access();
             let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL)
-                && (has_purpose || name != super::purpose::TOOL)
+                && (has_purpose || !matches!(name, super::purpose::TOOL | super::purpose::RECORD_TOOL))
                 && gate.advertises(name);
             let active = context::active_tools(catalog.iter().map(String::as_str).filter(|name| visible(name)), &gate);
             // Only a runner that carries the schemas in its text pays for building every one of them.

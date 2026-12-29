@@ -29,26 +29,19 @@ pub(crate) struct PageQuery {
 
 const CHANGED: &str = "The saved purpose changed or is not available";
 const MAX_ITEMS: i64 = 192;
-#[allow(dead_code)] // Consumed by purpose_record in Slice 1.2.
 pub(crate) const MAX_ACTIVE_ENTRIES_PER_PURPOSE: i64 = 64;
-#[allow(dead_code)]
 pub(crate) const MAX_ACTIVE_PURPOSES_PER_FAMILY: i64 = 256;
 pub(crate) const CLOSED_STATUSES: &[&str] = &["completed", "abandoned", "superseded", "lifted"];
-#[allow(dead_code)]
 const PURPOSE_STATUSES: &[&str] = &["active", "paused", "blocked", "completed", "abandoned", "superseded", "lifted"];
-#[allow(dead_code)]
 const ENTRY_STATUSES: &[&str] = &["active", "superseded", "lifted", "completed", "abandoned", "dismissed"];
-#[allow(dead_code)]
 const ENTRY_TYPES: &[&str] = &[
     "goal_step", "decision", "preference", "constraint", "correction",
     "commitment", "semantic", "procedural", "blocker", "progress", "hypothesis",
 ];
-#[allow(dead_code)]
 const EPISTEMIC_TIERS: &[&str] = &[
     "user_direct", "user_confirmed", "user_preference", "hypothesis",
     "assistant_suggestion", "agent_claim", "observed_evidence", "verified_receipt",
 ];
-#[allow(dead_code)]
 const DEP_RELATIONS: &[&str] = &["blocks", "requires", "related"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +77,6 @@ pub(crate) struct PurposeDep {
     pub source_turn: i64,
 }
 
-#[allow(dead_code)] // Consumed by purpose_record in Slice 1.2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordOutcome {
     pub purpose_id: i64,
@@ -94,7 +86,6 @@ pub(crate) struct RecordOutcome {
     pub retired: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpsertGoalInput {
     pub id: Option<i64>,
@@ -105,7 +96,6 @@ pub(crate) struct UpsertGoalInput {
     pub wake_at: Option<u64>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct AddEntryInput {
     pub purpose_id: Option<i64>,
@@ -118,7 +108,6 @@ pub(crate) struct AddEntryInput {
     pub session_id: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct SupersedeEntryInput {
     pub purpose_id: Option<i64>,
@@ -131,7 +120,6 @@ pub(crate) struct SupersedeEntryInput {
     pub due_at: Option<u64>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct SetStatusInput {
     pub purpose_id: Option<i64>,
@@ -140,7 +128,6 @@ pub(crate) struct SetStatusInput {
     pub wake_at: Option<u64>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct LinkDepInput {
     pub root: i64,
@@ -192,6 +179,7 @@ pub(crate) struct Purpose {
     pub entries: Vec<PurposeEntry>,
     pub deps: Vec<PurposeDep>,
     pub forget: bool,
+    pub forget_entries: Vec<i64>,
     revision: i64,
 }
 
@@ -216,6 +204,7 @@ impl Purpose {
             entries: Vec::new(),
             deps: Vec::new(),
             forget: false,
+            forget_entries: Vec::new(),
             revision: 0,
         }
     }
@@ -398,6 +387,7 @@ impl Memory {
                             entries: Vec::new(),
                             deps: Vec::new(),
                             forget: false,
+                            forget_entries: Vec::new(),
                         })
                     };
                     items.push(row().map_err(|e| e.to_string())?);
@@ -529,6 +519,10 @@ impl Memory {
                     ],
                 ).map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM aether_purpose_parts WHERE root=?1", [item.id]).map_err(|e| e.to_string())?;
+                for entry_id in &item.forget_entries {
+                    tx.execute("DELETE FROM aether_purpose_entries WHERE id=?1 AND root=?2", params![entry_id, item.id])
+                        .map_err(|e| e.to_string())?;
+                }
             }
             if let Some(turn) = turn {
                 projection::link(&tx, item.id, turn).map_err(|e| e.to_string())?;
@@ -558,7 +552,6 @@ impl Memory {
         Ok(revised)
     }
 
-    #[allow(dead_code)] // Consumed by purpose_record in Slice 1.2.
     pub(crate) fn purpose_upsert_goal(&self, scope: &Scope, turn: i64, now: u64, input: UpsertGoalInput) -> Result<RecordOutcome, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -653,7 +646,6 @@ impl Memory {
         Ok(RecordOutcome { purpose_id, entry_id: None, status, revision, retired })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn purpose_add_entry(&self, scope: &Scope, turn: i64, now: u64, input: AddEntryInput) -> Result<RecordOutcome, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -728,7 +720,6 @@ impl Memory {
         Ok(RecordOutcome { purpose_id: root, entry_id: Some(entry_id), status, revision, retired: false })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn purpose_supersede_entry(&self, scope: &Scope, turn: i64, now: u64, input: SupersedeEntryInput) -> Result<RecordOutcome, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -799,7 +790,6 @@ impl Memory {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn purpose_set_status(&self, scope: &Scope, turn: i64, now: u64, input: SetStatusInput) -> Result<RecordOutcome, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -892,7 +882,6 @@ impl Memory {
         Ok(RecordOutcome { purpose_id: root, entry_id: None, status: input.status, revision: new_rev, retired })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn purpose_link_dep(&self, scope: &Scope, turn: i64, now: u64, input: LinkDepInput) -> Result<RecordOutcome, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -924,7 +913,6 @@ impl Memory {
     }
 }
 
-#[allow(dead_code)]
 fn visible_purpose(conn: &Connection, scope: &Scope, root: i64) -> Result<Option<(String, String, String, i64)>, String> {
     let sql = format!(
         "SELECT p.title, p.kind, p.status, p.revision
@@ -939,7 +927,6 @@ fn visible_purpose(conn: &Connection, scope: &Scope, root: i64) -> Result<Option
     ).optional().map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 fn find_open_by_title(conn: &Connection, scope: &Scope, title: &str) -> Result<Option<i64>, String> {
     let sql = format!(
         "SELECT p.root, p.title
@@ -964,7 +951,6 @@ fn find_open_by_title(conn: &Connection, scope: &Scope, title: &str) -> Result<O
     Ok(None)
 }
 
-#[allow(dead_code)]
 fn is_purpose_closed(conn: &Connection, root: i64, status: &str) -> Result<bool, String> {
     if CLOSED_STATUSES.contains(&status) { return Ok(true); }
     conn.query_row(
@@ -973,7 +959,6 @@ fn is_purpose_closed(conn: &Connection, root: i64, status: &str) -> Result<bool,
     ).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 fn enforce_family_purpose_cap(conn: &Connection, family: &str) -> Result<(), String> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM aether_purposes p
@@ -988,7 +973,6 @@ fn enforce_family_purpose_cap(conn: &Connection, family: &str) -> Result<(), Str
     Ok(())
 }
 
-#[allow(dead_code)]
 fn enforce_purpose_entry_cap(conn: &Connection, root: i64) -> Result<(), String> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM aether_purpose_entries WHERE root=?1 AND status='active'",
@@ -1000,7 +984,6 @@ fn enforce_purpose_entry_cap(conn: &Connection, root: i64) -> Result<(), String>
     Ok(())
 }
 
-#[allow(dead_code)]
 fn session_hidden(conn: &Connection, sid: &str) -> Result<bool, String> {
     let bare = sid.rsplit(':').next().unwrap_or(sid);
     conn.query_row(
@@ -1009,13 +992,11 @@ fn session_hidden(conn: &Connection, sid: &str) -> Result<bool, String> {
     ).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 fn encode_discarded(items: &[DiscardedAlternative]) -> Result<Option<String>, String> {
     if items.is_empty() { return Ok(None); }
     serde_json::to_string(items).map(Some).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 fn cleanup_closed_parts(conn: &Connection, root: i64) -> Result<(), String> {
     conn.execute(
         "DELETE FROM aether_purpose_parts WHERE root=?1 AND slot IN ('wait','after','condition','offer','notify','state')",
@@ -1024,7 +1005,6 @@ fn cleanup_closed_parts(conn: &Connection, root: i64) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn set_focus(conn: &Connection, chat: &str, turn: i64, root: i64) -> Result<(), String> {
     conn.execute(
         "INSERT INTO aether_purpose_focus(conversation,user_turn,root) VALUES (?1,?2,?3)

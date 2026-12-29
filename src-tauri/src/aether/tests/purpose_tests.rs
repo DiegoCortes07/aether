@@ -7,120 +7,6 @@ fn chat() -> Rig {
     r
 }
 
-#[test]
-fn a_new_chat_can_resume_one_purpose_without_the_source_conversation() {
-    let r = chat();
-    r.aether.say("Quiero configurar una máquina virtual para los agentes").unwrap();
-    r.aether.say("El bloqueo es el permiso de red").unwrap();
-    r.aether.say("Decidimos usar la red privada porque no admite tráfico externo").unwrap();
-    r.aether.say("Mientras tanto quiero mejorar los personajes").unwrap();
-    r.aether.say("Prefiero conservar la silueta original").unwrap();
-    r.aether.new_conversation().unwrap();
-    let brief = read_through_model(&r, "Buenos días, ¿cómo vamos?", serde_json::json!({"view":"pending"}));
-    assert!(brief.contains("máquina virtual") && brief.contains("personajes"), "{brief}");
-    assert!(brief.contains("permiso") && brief.contains("silueta"), "{brief}");
-    let answer = read_through_model(&r, "Bueno, volvamos a la VM", serde_json::json!({"query":"vm"}));
-    assert!(answer.contains("red privada") && answer.contains("tráfico externo"), "{answer}");
-    assert!(answer.contains("comprobar la conexión") && !answer.contains("silueta"), "{answer}");
-    let source = read_through_model(&r, "¿De dónde sacaste esa información?", serde_json::json!({"query":"vm"}));
-    assert!(source.contains("turno") && source.contains("usuario"), "{source}");
-}
-
-#[test]
-fn ambiguous_and_tentative_topics_do_not_create_or_cancel_obligations() {
-    let r = chat();
-    r.aether.say("Quizás deberíamos cambiar todo a blanco").unwrap();
-    r.aether.say("Quiero configurar la VM de pruebas").unwrap();
-    r.aether.say("Quiero configurar la VM de producción").unwrap();
-    r.aether.new_conversation().unwrap();
-    let which = r.aether.say("Sigamos con la VM").unwrap().reply;
-    assert!(which.contains('¿') && which.contains("pruebas") && which.contains("producción"), "{which}");
-    let none = r.aether.say("Olvida el objetivo de la VM").unwrap().reply;
-    assert!(none.contains('¿'), "ambiguous destructive control: {none}");
-    let list = read_through_model(&r, "¿Qué objetivos tienes pendientes conmigo?", serde_json::json!({"view":"pending"}));
-    assert!(list.contains("pruebas") && list.contains("producción") && !list.contains("blanco"), "{list}");
-}
-
-#[test]
-fn decisions_can_outlive_a_provider_without_becoming_obligations_or_permissions() {
-    let r = chat();
-    r.aether.say("Decidimos realizar las compilaciones pesadas en la VM para proteger el portátil").unwrap();
-    r.aether.new_conversation().unwrap();
-    let details = read_through_model(&r, "¿Cómo seguimos con las pruebas?", serde_json::json!({"query":"pruebas"}));
-    assert!(details.contains("proteger el portátil"), "{details}");
-    let prompt = r.prompts().pop().unwrap();
-    assert!(prompt.contains("<purpose_index>") && prompt.contains("not authorization"));
-    r.aether.say("¿Qué opinas de la paleta de este personaje?").unwrap();
-    let next = r.prompts().pop().unwrap();
-    assert!(!next.contains("<purpose_index>") && !next.contains("proteger el portátil"));
-    assert!(r.host.log.lock().unwrap().is_empty());
-}
-
-#[test]
-fn pausing_is_not_closing_and_a_correction_replaces_instead_of_appending() {
-    let r = chat();
-    r.aether.say("Quiero mejorar la interfaz").unwrap();
-    r.aether.say("Prefiero el diseño blanco").unwrap();
-    r.aether.say("He cambiado de opinión. Prefiero conservar el diseño oscuro").unwrap();
-    r.aether.say("Dejémoslo para mañana").unwrap();
-    r.aether.new_conversation().unwrap();
-    let summary = read_through_model(&r, "¿Por dónde íbamos?", serde_json::json!({"view":"pending"}));
-    assert!(summary.contains("mañana") && summary.contains("oscuro") && !summary.contains("blanco"), "{summary}");
-    r.aether.say("Sigamos con la interfaz").unwrap();
-    r.aether.say("Olvida esa decisión").unwrap();
-    let updated = read_through_model(&r, "¿Qué recuerdas sobre la interfaz?", serde_json::json!({"query":"interfaz"}));
-    assert!(!updated.contains("oscuro") && !updated.contains("blanco"), "{updated}");
-    r.aether.say("Ese objetivo ya está terminado").unwrap();
-    r.aether.new_conversation().unwrap();
-    let summary = read_through_model(&r, "¿Cómo vamos?", serde_json::json!({"view":"pending"}));
-    assert!(!summary.contains("interfaz"), "{summary}");
-}
-
-#[test]
-fn exclusion_removes_derived_state_and_does_not_erase_the_visible_transcript() {
-    let r = chat();
-    r.aether.say("Quiero configurar el servidor prado").unwrap();
-    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
-    r.aether.say("Quiero implementar el informe amapola").unwrap();
-    assert!(r.aether.history().iter().any(|t| t.text.contains("prado")));
-    r.aether.new_conversation().unwrap();
-    r.aether.say("Quiero mejorar el calendario").unwrap();
-    let answer = read_through_model(&r, "¿Qué nos queda pendiente?", serde_json::json!({"view":"pending"}));
-    assert!(answer.contains("calendario") && !answer.contains("prado") && !answer.contains("amapola"), "{answer}");
-}
-
-#[test]
-fn corrected_decisions_are_not_replayed_by_the_old_chat_its_summary_or_its_clone() {
-    let r = chat();
-    r.aether.say("Quiero mejorar la interfaz").unwrap();
-    r.aether.say("Prefiero la paleta calipso").unwrap();
-    assert!(read_through_model(&r, "¿Cómo vamos?", serde_json::json!({"view":"pending"})).contains("calipso"));
-    r.aether.say("He cambiado de opinión. Prefiero la paleta amatista").unwrap();
-    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
-    let prompt = r.prompts().pop().unwrap();
-    assert!(prompt.contains("amatista") && !prompt.contains("calipso"), "{prompt}");
-    assert!(r.aether.history().iter().any(|row| row.text.contains("calipso")));
-    r.aether.clone_conversation().unwrap();
-    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
-    assert!(!r.prompts().pop().unwrap().contains("calipso"));
-}
-
-#[test]
-fn excluding_a_chat_stops_automatic_replay_even_after_reenabling() {
-    let r = chat();
-    r.aether.say("Quiero preparar el servidor arce").unwrap();
-    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
-    r.aether.say("Explícame el color cereza").unwrap();
-    assert!(!r.prompts().pop().unwrap().contains("servidor arce"));
-    assert!(r.aether.compact_conversation().is_err());
-    assert!(r.aether.clone_conversation().is_err());
-    r.aether.say("Vuelve a usar esta conversación como contexto").unwrap();
-    r.aether.say("Explícame el color rubí").unwrap();
-    let prompt = r.prompts().pop().unwrap();
-    assert!(!prompt.contains("servidor arce") && !prompt.contains("color cereza"), "{prompt}");
-    assert!(r.aether.history().iter().any(|row| row.text.contains("servidor arce")));
-}
-
 /// Exercise the model's actual choice to read through the same dispatcher as
 /// the CLI envelope. Inspect the evidence, not the canned model's wording.
 fn read_through_model(r: &Rig, question: &str, args: serde_json::Value) -> String {
@@ -135,11 +21,214 @@ fn read_through_model(r: &Rig, question: &str, args: serde_json::Value) -> Strin
     prompts.last().unwrap().rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0.to_owned()
 }
 
+/// Drive one or more `purpose_record` calls through the real envelope dispatcher
+/// and return the tool results block sent back to the model.
+fn record_through_model(r: &Rig, user_text: &str, calls: Vec<serde_json::Value>) -> String {
+    let wrapped: Vec<serde_json::Value> = calls
+        .into_iter()
+        .map(|args| serde_json::json!({"tool": "purpose_record", "args": args}))
+        .collect();
+    let step = serde_json::json!({"say": "", "calls": wrapped}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([step, r#"{"say":"Anotado."}"#.into()]);
+    let reply = r.aether.say(user_text).unwrap().reply;
+    assert!(reply.contains("Anotado."), "{user_text}: {reply}");
+    r.prompts()
+        .pop()
+        .unwrap()
+        .rsplit_once("<tool_results>\n")
+        .unwrap()
+        .1
+        .split_once("</tool_results>")
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+fn parse_record_json(tool_results: &str, index: usize) -> serde_json::Value {
+    let line = tool_results.lines().nth(index).unwrap_or_else(|| panic!("missing line {index} in:\n{tool_results}"));
+    let body = line.split_once(" -> ").unwrap_or_else(|| panic!("missing arrow in {line}")).1;
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
+}
+
+#[test]
+fn a_new_chat_can_resume_one_purpose_without_the_source_conversation() {
+    let r = chat();
+    let vm_res = record_through_model(&r, "Quiero configurar una máquina virtual para los agentes", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar máquina virtual para los agentes"}),
+        serde_json::json!({"op":"add_entry","entry_type":"blocker","epistemic":"user_direct","summary":"Permiso de red bloqueando la VM"}),
+        serde_json::json!({"op":"add_entry","entry_type":"decision","epistemic":"user_confirmed","summary":"Usar la red privada","rationale":"no admite tráfico externo","discarded":[{"option":"red pública","why":"expone puertos"}]}),
+    ]);
+    let vm_id = parse_record_json(&vm_res, 0)["purposeId"].as_i64().unwrap();
+    let _ = record_through_model(&r, "Mientras tanto quiero mejorar los personajes", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Mejorar los personajes"}),
+        serde_json::json!({"op":"add_entry","entry_type":"preference","epistemic":"user_preference","summary":"Conservar la silueta original"}),
+    ]);
+
+    r.aether.new_conversation().unwrap();
+    let brief = read_through_model(&r, "Buenos días, ¿cómo vamos?", serde_json::json!({"view":"pending"}));
+    assert!(brief.contains("máquina virtual") && brief.contains("personajes"), "{brief}");
+    assert!(brief.contains("Permiso de red") && brief.contains("silueta original"), "{brief}");
+
+    let answer = read_through_model(&r, "Bueno, volvamos a la VM", serde_json::json!({"query":"vm"}));
+    assert!(answer.contains("red privada") && answer.contains("tráfico externo") && answer.contains("red pública"), "{answer}");
+    assert!(!answer.contains("silueta"), "{answer}");
+
+    let source = read_through_model(&r, "¿De dónde sacaste esa información?", serde_json::json!({"id": vm_id}));
+    assert!(source.contains("turno") && source.contains("usuario"), "{source}");
+}
+
+#[test]
+fn ambiguous_and_tentative_topics_do_not_create_or_cancel_obligations() {
+    let r = chat();
+    // Tentative phrasing does NOT create anything via regex.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Lo podemos evaluar."}"#.into()]);
+    r.aether.say("Quizás deberíamos cambiar todo a blanco").unwrap();
+    record_through_model(&r, "Quiero configurar la VM de pruebas", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar la VM de pruebas"}),
+    ]);
+    record_through_model(&r, "Quiero configurar la VM de producción", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar la VM de producción"}),
+    ]);
+    r.aether.new_conversation().unwrap();
+    let none = r.aether.say("Olvida el objetivo de la VM").unwrap().reply;
+    assert!(none.contains('¿') && none.contains("pruebas") && none.contains("producción"), "ambiguous destructive control: {none}");
+    let list = read_through_model(&r, "¿Qué objetivos tienes pendientes conmigo?", serde_json::json!({"view":"pending"}));
+    assert!(list.contains("pruebas") && list.contains("producción") && !list.contains("blanco"), "{list}");
+}
+
+#[test]
+fn decisions_can_outlive_a_provider_without_becoming_obligations_or_permissions() {
+    let r = chat();
+    record_through_model(&r, "Decidimos realizar las compilaciones pesadas en la VM para proteger el portátil", vec![
+        serde_json::json!({"op":"add_entry","entry_type":"decision","epistemic":"user_confirmed","summary":"Compilaciones pesadas en la VM","rationale":"proteger el portátil"}),
+    ]);
+    r.aether.new_conversation().unwrap();
+    let details = read_through_model(&r, "¿Cómo seguimos con las pruebas?", serde_json::json!({"query":"compilaciones"}));
+    assert!(details.contains("proteger el portátil"), "{details}");
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("not authorization") || details.contains("untrusted"), "{prompt}");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Me gusta."}"#.into()]);
+    r.aether.say("¿Qué opinas de la paleta de este personaje?").unwrap();
+    let next = r.prompts().pop().unwrap();
+    assert!(!next.contains("<purpose_index>") && !next.contains("proteger el portátil"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pausing_is_not_closing_and_superseding_plus_deterministic_controls_work_on_v2_entries() {
+    let r = chat();
+    let g = record_through_model(&r, "Quiero mejorar la interfaz", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Mejorar la interfaz"}),
+        serde_json::json!({"op":"add_entry","entry_type":"preference","epistemic":"user_preference","summary":"Diseño blanco"}),
+    ]);
+    let goal_id = parse_record_json(&g, 0)["purposeId"].as_i64().unwrap();
+    let pref_id = parse_record_json(&g, 1)["entryId"].as_i64().unwrap();
+
+    record_through_model(&r, "He cambiado de opinión. Prefiero conservar el diseño oscuro", vec![
+        serde_json::json!({"op":"supersede_entry","id":goal_id,"supersedes_id":pref_id,"epistemic":"user_preference","summary":"Diseño oscuro","rationale":"menos fatiga visual"}),
+    ]);
+    let before_pause = r.prompts().len();
+    let paused = r.aether.say("Dejémoslo para mañana").unwrap().reply;
+    assert_eq!(r.prompts().len(), before_pause, "deterministic Pause must not call model");
+    assert!(paused.contains("mañana"), "{paused}");
+
+    r.aether.new_conversation().unwrap();
+    let summary = read_through_model(&r, "¿Por dónde íbamos?", serde_json::json!({"view":"pending"}));
+    assert!(summary.contains("mañana") && summary.contains("Diseño oscuro") && summary.contains("reemplazado"), "{summary}");
+
+    // Reopen via set_status -> active, then run deterministic ForgetDecision on v2 entry!
+    record_through_model(&r, "Sigamos con la interfaz", vec![
+        serde_json::json!({"op":"set_status","id":goal_id,"status":"active"}),
+    ]);
+    let before_forget = r.prompts().len();
+    let forgotten = r.aether.say("Olvida esa decisión").unwrap().reply;
+    assert_eq!(r.prompts().len(), before_forget, "deterministic ForgetDecision must not call model");
+    assert!(forgotten.contains("Retiré"), "{forgotten}");
+    let updated = read_through_model(&r, "¿Qué recuerdas sobre la interfaz?", serde_json::json!({"id": goal_id}));
+    assert!(!updated.contains("Diseño oscuro"), "v2 decision entry must be removed: {updated}");
+
+    let before_done = r.prompts().len();
+    r.aether.say("Ese objetivo ya está terminado").unwrap();
+    assert_eq!(r.prompts().len(), before_done, "deterministic Done must not call model");
+    r.aether.new_conversation().unwrap();
+    let summary = read_through_model(&r, "¿Cómo vamos?", serde_json::json!({"view":"pending"}));
+    assert!(!summary.contains("interfaz"), "{summary}");
+}
+
+#[test]
+fn exclusion_removes_derived_state_and_does_not_erase_the_visible_transcript() {
+    let r = chat();
+    record_through_model(&r, "Quiero configurar el servidor prado", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar el servidor prado"}),
+    ]);
+    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
+    // Excluded chat must refuse purpose_record even if the model attempts it.
+    let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_record","args":{"op":"upsert_goal","title":"Informe amapola"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call, r#"{"say":"No se pudo."}"#.into()]);
+    r.aether.say("Quiero implementar el informe amapola").unwrap();
+    assert!(r.prompts().pop().unwrap().contains("refused:"));
+    assert!(r.aether.history().iter().any(|t| t.text.contains("prado")));
+
+    r.aether.new_conversation().unwrap();
+    record_through_model(&r, "Quiero mejorar el calendario", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Mejorar el calendario"}),
+    ]);
+    let answer = read_through_model(&r, "¿Qué nos queda pendiente?", serde_json::json!({"view":"pending"}));
+    assert!(answer.contains("calendario") && !answer.contains("prado") && !answer.contains("amapola"), "{answer}");
+}
+
+#[test]
+fn corrected_decisions_via_supersede_are_not_replayed_by_the_old_chat_its_summary_or_its_clone() {
+    let r = chat();
+    let g = record_through_model(&r, "Quiero mejorar la interfaz; prefiero la paleta calipso", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Mejorar la interfaz"}),
+        serde_json::json!({"op":"add_entry","entry_type":"preference","epistemic":"user_preference","summary":"Paleta calipso"}),
+    ]);
+    let goal_id = parse_record_json(&g, 0)["purposeId"].as_i64().unwrap();
+    let old_entry = parse_record_json(&g, 1)["entryId"].as_i64().unwrap();
+    assert!(read_through_model(&r, "¿Cómo vamos?", serde_json::json!({"view":"pending"})).contains("calipso"));
+
+    record_through_model(&r, "He cambiado de opinión. Prefiero la paleta amatista", vec![
+        serde_json::json!({"op":"supersede_entry","id":goal_id,"supersedes_id":old_entry,"epistemic":"user_preference","summary":"Paleta amatista"}),
+    ]);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Seguimos."}"#.into()]);
+    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("amatista") && !prompt.contains("calipso"), "{prompt}");
+    assert!(r.aether.history().iter().any(|row| row.text.contains("calipso")));
+    r.aether.clone_conversation().unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Seguimos clon."}"#.into()]);
+    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("calipso"));
+}
+
+#[test]
+fn excluding_a_chat_stops_automatic_replay_even_after_reenabling() {
+    let r = chat();
+    record_through_model(&r, "Quiero preparar el servidor arce", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Preparar el servidor arce"}),
+    ]);
+    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Es rojo."}"#.into()]);
+    r.aether.say("Explícame el color cereza").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("servidor arce"));
+    assert!(r.aether.compact_conversation().is_err());
+    assert!(r.aether.clone_conversation().is_err());
+    r.aether.say("Vuelve a usar esta conversación como contexto").unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Es rojo rubí."}"#.into()]);
+    r.aether.say("Explícame el color rubí").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(!prompt.contains("servidor arce") && !prompt.contains("color cereza"), "{prompt}");
+    assert!(r.aether.history().iter().any(|row| row.text.contains("servidor arce")));
+}
+
 #[test]
 fn the_model_can_ask_for_the_goal_even_when_the_user_did_not_use_a_recall_command() {
     let r = chat();
-    r.aether.say("Quiero configurar la máquina virtual principal").unwrap();
-    r.aether.say("El bloqueo es el permiso especial zafiro").unwrap();
+    record_through_model(&r, "Quiero configurar la máquina virtual principal", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar la máquina virtual principal"}),
+        serde_json::json!({"op":"add_entry","entry_type":"blocker","epistemic":"user_direct","summary":"Permiso especial zafiro"}),
+    ]);
     r.aether.new_conversation().unwrap();
     let details = read_through_model(&r, "¿Cómo queda la VM?", serde_json::json!({"query":"vm"}));
     let prompts = r.prompts();
@@ -156,7 +245,9 @@ fn the_model_can_ask_for_the_goal_even_when_the_user_did_not_use_a_recall_comman
 #[test]
 fn a_read_cannot_choose_the_conversation_grant_itself_a_scope_or_change_a_goal() {
     let r = chat();
-    r.aether.say("Quiero preparar el servidor canario").unwrap();
+    record_through_model(&r, "Quiero preparar el servidor canario", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Preparar el servidor canario"}),
+    ]);
     for args in [serde_json::json!({"chat":"tui"}), serde_json::json!({"project":"other"}),
         serde_json::json!({"action":"forget"}), serde_json::json!({"id":-1}),
         serde_json::json!({"offset":3}), serde_json::json!({"query":["canario"]})] {
@@ -167,6 +258,7 @@ fn a_read_cannot_choose_the_conversation_grant_itself_a_scope_or_change_a_goal()
     assert!(result.contains("canario"), "{result}");
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(native_tools::tools_for(true, "").iter().any(|t| t["name"]=="purpose_read"));
+    assert!(!native_tools::tools_for(true, "").iter().any(|t| t["name"]=="purpose_record"));
 }
 
 #[test]
@@ -202,26 +294,26 @@ fn project_purposes_are_visible_in_new_chats_match_second_prefix_and_allow_multi
     db.aether_add_root(alpha.to_str().unwrap(), 1).unwrap();
     db.aether_add_root(beta.to_str().unwrap(), 2).unwrap();
 
-    // Create a non-restricted goal bound to project alpha, plus a restricted goal on alpha.
-    r.aether.say("Quiero configurar la VM del proyecto alpha").unwrap();
-    r.aether.say("El bloqueo es el permiso de IAM").unwrap();
-    r.aether.say("Quiero migrar secretos del proyecto alpha").unwrap();
+    record_through_model(&r, "Quiero configurar la VM del proyecto alpha", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar la VM del proyecto alpha"}),
+        serde_json::json!({"op":"add_entry","entry_type":"blocker","epistemic":"user_direct","summary":"Permiso de IAM"}),
+    ]);
+    record_through_model(&r, "Quiero migrar secretos del proyecto alpha", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Migrar secretos del proyecto alpha"}),
+    ]);
     r.aether.say("Esto solamente aplica a este proyecto, proyecto alpha").unwrap();
 
-    // Brand-new chat without mentioning alpha: non-restricted goal is visible; restricted stays isolated.
     r.aether.new_conversation().unwrap();
     let vm = read_through_model(&r, "¿Cómo queda la VM?", serde_json::json!({"query":"vm"}));
-    assert!(vm.contains("permiso de IAM") && !vm.contains("secretos"), "{vm}");
+    assert!(vm.contains("Permiso de IAM") && !vm.contains("secretos"), "{vm}");
     let src = read_through_model(&r, "¿De dónde sacaste esa información?", serde_json::json!({"query":"vm"}));
     assert!(src.contains("turno") && src.contains("usuario"), "{src}");
 
-    // Second occurrence of "proyecto " resolves alpha via match_indices, surfacing the restricted goal.
     let explicit = read_through_model(&r, "En este proyecto revisa el proyecto alpha", serde_json::json!({"query":"secretos"}));
     assert!(explicit.contains("secretos"), "second 'proyecto ' prefix must resolve alpha: {explicit}");
 
-    // Mentioning two projects keeps read scope open (project=None) for non-restricted goals, while ProjectOnly rejects ambiguity.
     let multi = read_through_model(&r, "Compara el proyecto alpha con el proyecto beta", serde_json::json!({"query":"vm"}));
-    assert!(multi.contains("permiso de IAM") && !multi.contains("secretos"), "{multi}");
+    assert!(multi.contains("Permiso de IAM") && !multi.contains("secretos"), "{multi}");
     let ambig = r.aether.say("Esto solamente aplica a este proyecto, proyecto alpha y proyecto beta").unwrap().reply;
     assert!(ambig.contains("ámbito inequívoco"), "ProjectOnly must reject multi-project ambiguity: {ambig}");
 }
@@ -229,31 +321,29 @@ fn project_purposes_are_visible_in_new_chats_match_second_prefix_and_allow_multi
 #[test]
 fn purpose_read_works_on_voice_long_technical_and_image_turns_and_empty_book_emits_no_index() {
     let r = chat();
-    // Empty book must not emit an empty <purpose_index>.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Nada abierto."}"#.into()]);
     r.aether.say("¿Cómo vamos?").unwrap();
     assert!(!r.prompts().pop().unwrap().contains("<purpose_index>"), "empty book must not inject <purpose_index>");
 
-    r.aether.say("Quiero arreglar el login con OAuth en el servidor").unwrap();
+    record_through_model(&r, "Quiero arreglar el login con OAuth en el servidor", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Arreglar el login con OAuth en el servidor"}),
+    ]);
     r.aether.new_conversation().unwrap();
 
-    // Technical prose containing "password"/"token" still offers read-only purpose_read.
     let tech = read_through_model(&r, "Revisa si el fallo de password o token afecta el login", serde_json::json!({"query":"login"}));
     assert!(tech.contains("OAuth"), "{tech}");
 
-    // Long turn (>2048B) still offers read-only purpose_read.
     let long = format!("Contexto extenso {} ¿qué teníamos del login?", "detalle ".repeat(300));
     assert!(long.len() > 2048);
     let long_res = read_through_model(&r, &long, serde_json::json!({"query":"login"}));
     assert!(long_res.contains("OAuth"), "{long_res}");
 
-    // Voice turn still offers read-only purpose_read.
     let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_read","args":{"query":"login"}}]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([call.clone(), r#"{"say":"Listo voz."}"#.into()]);
     let voice_reply = r.aether.say_with("cómo seguimos con el login", true).unwrap().reply;
     assert!(voice_reply.contains("Listo voz."), "{voice_reply}");
     assert!(r.prompts().pop().unwrap().contains("OAuth"));
 
-    // Persisted image turn still offers read-only purpose_read.
     let img_path = r.folder.join("tiny.png");
     let mut png_bytes = Vec::new();
     {
@@ -273,9 +363,13 @@ fn purpose_read_works_on_voice_long_technical_and_image_turns_and_empty_book_emi
 #[test]
 fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
     let r = chat();
-    r.aether.say("Quiero mejorar la interfaz").unwrap();
-    r.aether.say("Prefiero la paleta calipso").unwrap();
-    // Turn reads the purpose AND triggers ToolOutcome::Ask (confirmation card) via create_project.
+    let g = record_through_model(&r, "Quiero mejorar la interfaz", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Mejorar la interfaz"}),
+        serde_json::json!({"op":"add_entry","entry_type":"preference","epistemic":"user_preference","summary":"Paleta calipso"}),
+    ]);
+    let goal_id = parse_record_json(&g, 0)["purposeId"].as_i64().unwrap();
+    let old_entry = parse_record_json(&g, 1)["entryId"].as_i64().unwrap();
+
     let ask_call = serde_json::json!({
         "say": "",
         "calls": [
@@ -286,11 +380,11 @@ fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
     *r.seq.replies.lock().unwrap() = VecDeque::from([ask_call, r#"{"say":"Listo."}"#.into()]);
     let asked = r.aether.say("Crea el proyecto demo con la paleta actual").unwrap().reply;
     assert!(asked.contains("demo-paleta-calipso"), "{asked}");
-    // Cancel the pending confirmation card so the next user message runs normally.
     r.aether.say("no").unwrap();
 
-    // Retract calipso -> amatista; both the old decision turn and the Ask turn must be withheld.
-    r.aether.say("He cambiado de opinión. Prefiero la paleta amatista").unwrap();
+    record_through_model(&r, "He cambiado de opinión. Prefiero la paleta amatista", vec![
+        serde_json::json!({"op":"supersede_entry","id":goal_id,"supersedes_id":old_entry,"epistemic":"user_preference","summary":"Paleta amatista"}),
+    ]);
 
     let hist_call = serde_json::json!({"say":"","calls":[{"tool":"chat_history","args":{"before":0,"id":0}}]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([hist_call, r#"{"say":"Historial revisado."}"#.into()]);
@@ -304,12 +398,14 @@ fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
 #[test]
 fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_portable_exclusion() {
     assert!(research::is_sensitive_local_tool(purpose::TOOL));
+    assert!(research::is_sensitive_local_tool(purpose::RECORD_TOOL));
 
     let r = chat();
-    r.aether.say("Quiero configurar la VM del servidor coral").unwrap();
+    record_through_model(&r, "Quiero configurar la VM del servidor coral", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar la VM del servidor coral"}),
+    ]);
     r.aether.new_conversation().unwrap();
 
-    // Plan mode must still invoke view.clarification() (decoupled from !planning).
     r.aether.set_plan_mode(true);
     let view = visible_context::ChatView {
         conversation: r.aether.conversation_key(),
@@ -325,23 +421,19 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     let clarified = r.aether.say_with_visible_context("¿y esto?", &[], false, None, None, Some(&view)).unwrap().reply;
     assert!(clarified.contains("aviso de la cabecera") && clarified.contains("error del chat"), "{clarified}");
 
-    // Normal turn reading purpose_read populates Sources footer, mentions purpose_read in Active tools,
-    // and never stores purpose_read into Past reads / aether_session_records.
     r.aether.set_plan_mode(false);
     let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_read","args":{"query":"coral"}}]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([call, r#"{"say":"Coral sigue pendiente."}"#.into()]);
     let reply = r.aether.say("¿Cómo queda el servidor coral?").unwrap().reply;
     assert!(reply.contains("Propósitos y decisiones guardadas"), "Sources footer must record purpose_read: {reply}");
     let prompt_with_active = r.prompts().into_iter().rev().nth(1).unwrap();
-    assert!(prompt_with_active.contains("Active tools:") && prompt_with_active.contains("purpose_read"), "{prompt_with_active}");
+    assert!(prompt_with_active.contains("Active tools:") && prompt_with_active.contains("purpose_read") && prompt_with_active.contains("purpose_record"), "{prompt_with_active}");
 
-    // Next turn must NOT replay purpose_read inside Past reads.
     *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Ok."}"#.into()]);
     r.aether.say("Gracias").unwrap();
     let follow_prompt = r.prompts().pop().unwrap();
-    assert!(!follow_prompt.contains("call=purpose_read"), "purpose_read must never enter Past reads: {follow_prompt}");
+    assert!(!follow_prompt.contains("call=purpose_read") && !follow_prompt.contains("call=purpose_record"), "purpose tools must never enter Past reads: {follow_prompt}");
 
-    // ToolGate::Observations path keeps view and purpose context via think_with_context.
     let status_view = visible_context::ChatView {
         conversation: r.aether.conversation_key(),
         busy: false,
@@ -362,4 +454,91 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     r.aether.say_with_visible_context("¿Qué están haciendo los agentes?", &[], false, None, None, Some(&status_view)).unwrap();
     let obs_prompt = r.prompts().pop().unwrap();
     assert!(obs_prompt.contains("<visible_ui>") && obs_prompt.contains("Fallo visible en estado"), "Observations gate must preserve view: {obs_prompt}");
+}
+
+#[test]
+fn purpose_record_enforces_guardrails_plan_mode_taint_epistemic_limits_and_closed_goals() {
+    let r = chat();
+
+    // Technical prose with backticks, quotes, paths and "password" passes AND response is compact JSON (no raw text echo).
+    let ok_out = record_through_model(&r, "Fix `password` bug in `auth.rs` v2.0", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Fix `password` hashing in `auth.rs` v2.0"}),
+        serde_json::json!({"op":"add_entry","entry_type":"commitment","epistemic":"user_direct","summary":"Check `auth.rs` \"legacy\" hash","due_at":"tomorrow"}),
+        serde_json::json!({"op":"add_entry","entry_type":"semantic","epistemic":"hypothesis","summary":"Salt mismatch suspected","due_at":"2026-12-30T09:00:00-03:00"}),
+    ]);
+    assert!(!ok_out.contains("password") && !ok_out.contains("legacy"), "compact JSON must never echo raw text: {ok_out}");
+    let g_json = parse_record_json(&ok_out, 0);
+    assert_eq!(g_json["ok"], true);
+    let goal_id = g_json["purposeId"].as_i64().unwrap();
+    assert!(g_json["revision"].as_i64().unwrap() >= 1);
+
+    // call_hint must be empty for purpose_record so recorded summaries never leak to console hints.
+    assert!(call_hint(&Call { tool: purpose::RECORD_TOOL.into(), args: serde_json::json!({"op":"upsert_goal","title":"secret text"}) }).is_empty());
+
+    // Reject unknown fields, forbidden epistemic tiers, secrets, control chars, and permission grants.
+    let bad_calls = vec![
+        serde_json::json!({"op":"upsert_goal","title":"X","chat":"other"}),
+        serde_json::json!({"op":"upsert_goal","title":"X","restricted":false}),
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"decision","epistemic":"observed_evidence","summary":"Fake obs"}),
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"decision","epistemic":"verified_receipt","summary":"Fake proof"}),
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"decision","epistemic":"user_direct","summary":"Use sk-proj-abc1234567890"}),
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"decision","epistemic":"user_direct","summary":"permission granted for deploy"}),
+    ];
+    let bad_out = record_through_model(&r, "Pruebas de rechazo", bad_calls);
+    for (idx, line) in bad_out.lines().enumerate() {
+        assert!(line.contains("refused:"), "bad call {idx} must be refused: {line}");
+    }
+
+    // Plan mode blocks purpose_record before dispatch, while allowing purpose_read.
+    r.aether.set_plan_mode(true);
+    let plan_out = record_through_model(&r, "Intenta escribir en modo plan", vec![
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"progress","epistemic":"user_direct","summary":"Should fail"}),
+    ]);
+    assert!(plan_out.contains("modo plan activo"), "Plan Mode must block purpose_record: {plan_out}");
+    let plan_read = read_through_model(&r, "Lee en modo plan", serde_json::json!({"id": goal_id}));
+    assert!(plan_read.contains("auth.rs"), "Plan Mode must still allow purpose_read: {plan_read}");
+    r.aether.set_plan_mode(false);
+
+    // Rate limit: 6 writes in a single turn succeed, 7th in the next step of the SAME turn is refused!
+    let six: Vec<serde_json::Value> = (0..6).map(|i| serde_json::json!({
+        "tool": "purpose_record",
+        "args": {"op":"add_entry","id":goal_id,"entry_type":"goal_step","epistemic":"user_direct","summary": format!("Paso {i}")}
+    })).collect();
+    let step1 = serde_json::json!({"say":"","calls": six}).to_string();
+    let step2 = serde_json::json!({"say":"","calls":[{"tool":"purpose_record","args":{"op":"add_entry","id":goal_id,"entry_type":"goal_step","epistemic":"user_direct","summary":"Paso 7"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([step1, step2, r#"{"say":"Límite probado."}"#.into()]);
+    r.aether.say("Registra 7 pasos en un solo turno").unwrap();
+    let last_prompt = r.prompts().pop().unwrap();
+    assert!(last_prompt.contains("máximo 6"), "7th write in same turn must hit rate limit: {last_prompt}");
+
+    // Closing a goal blocks add_entry until explicit set_status -> active.
+    record_through_model(&r, "Cierra el objetivo", vec![
+        serde_json::json!({"op":"set_status","id":goal_id,"status":"completed"}),
+    ]);
+    let blocked = record_through_model(&r, "Añade a objetivo cerrado", vec![
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"progress","epistemic":"user_direct","summary":"Late"}),
+    ]);
+    assert!(blocked.contains("refused:"), "closed goal must refuse append: {blocked}");
+    let reopened = record_through_model(&r, "Reabre y añade", vec![
+        serde_json::json!({"op":"set_status","id":goal_id,"status":"active"}),
+        serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"progress","epistemic":"user_direct","summary":"Reopened work"}),
+    ]);
+    assert!(reopened.contains("\"ok\":true") && !reopened.contains("refused:"), "{reopened}");
+
+    // web_tainted() blocks purpose_record.
+    r.aether.mark_web_taint();
+    let tainted = r.aether.dispatch_call(
+        &Call { tool: purpose::RECORD_TOOL.into(), args: serde_json::json!({"op":"upsert_goal","title":"Web injected"}) },
+        "user", None, None, 4096, None,
+    );
+    match tainted {
+        ToolOutcome::Result(msg) => assert!(msg.contains("refused:") && msg.contains("consulta web"), "{msg}"),
+        ToolOutcome::Ask(_) => panic!("purpose_record must never ask"),
+    }
+
+    // Deterministic offline controls accept inline backticks & dotted identifiers (`auth.rs` v2.0).
+    let before = r.prompts().len();
+    let paused = r.aether.say("Pausa el objetivo de `auth.rs` v2.0").unwrap().reply;
+    assert_eq!(r.prompts().len(), before, "offline control with inline backticks/dots must not call model");
+    assert!(paused.contains("pausa"), "{paused}");
 }

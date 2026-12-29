@@ -613,6 +613,11 @@ impl Aether {
         self.web.lock().unwrap().tainted_by_web
     }
 
+    #[cfg(test)]
+    pub(in crate::aether) fn mark_web_taint(&self) {
+        self.web.lock().unwrap().tainted_by_web = true;
+    }
+
     pub(in crate::aether) fn has_web_evidence(&self) -> bool {
         !self.web.lock().unwrap().evidence.is_empty()
     }

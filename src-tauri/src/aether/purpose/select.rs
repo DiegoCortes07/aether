@@ -92,11 +92,10 @@ pub(super) fn targets(book: &Book, kind: Intent, text: &str) -> Vec<usize> {
     let include_closed = matches!(kind, Source | Recall | ForgetGoal | ForgetDecision);
     let q = fold(text);
     let explicit = match kind {
-        ForgetGoal | Cancel | Pause | Done | Mute | Unmute | ForgetDecision | Correct => {
+        ForgetGoal | Cancel | Pause | Done | Mute | Unmute | ForgetDecision => {
             ["objetivo de ", "decision de ", "sobre ", "con ", "volvemos a ", "pausa la ", "pausa el "]
                 .iter().find_map(|cue| q.split_once(*cue).map(|(_, detail)| detail))
         }
-        Resume => Some(q.as_str()),
         _ => None,
     };
     if let Some(named) = explicit.filter(|s| !terms(s).is_empty()) {
@@ -105,10 +104,10 @@ pub(super) fn targets(book: &Book, kind: Intent, text: &str) -> Vec<usize> {
     let by_name = matches(book, text, include_closed);
     if !by_name.is_empty() { return by_name; }
     if let Some(i) = focus(book) { return vec![i]; }
-    if matches!(kind, Cancel | Done | ForgetGoal | ForgetDecision | Correct | ProjectOnly) {
+    if matches!(kind, Cancel | Done | ForgetGoal | ForgetDecision | ProjectOnly) {
         return vec![];
     }
-    if matches!(kind, Resume | Pause | Wait | Mute | Unmute) {
+    if matches!(kind, Pause | Wait | Mute | Unmute) {
         return pending(book);
     }
     book.items.iter().enumerate().filter(|(_, p)| !p.forget && !closed(p)).map(|(i, _)| i).collect()
@@ -143,12 +142,12 @@ mod tests {
             Purpose::new(&scope, 2, 2, "Configurar la VM de pruebas".into()),
             Purpose::new(&scope, 1, 1, "Configurar la máquina virtual de producción".into()),
         ], focus: Some(2), more: false };
-        assert_eq!(targets(&book, Intent::Resume, "Volvamos a la VM"), [0, 1]);
+        assert_eq!(targets(&book, Intent::Pause, "Pausa la VM"), [0, 1]);
         assert_eq!(targets(&book, Intent::ForgetGoal, "Olvida el objetivo de producción"), [1]);
         assert!(targets(&book, Intent::Cancel, "Cancela el objetivo de los diseños").is_empty());
         book.items[0].put("state", 3, 4, "done");
         assert_eq!(pending(&book), [1]);
-        assert_eq!(targets(&book, Intent::Resume, "Volvamos a la VM"), [1]);
+        assert_eq!(targets(&book, Intent::Pause, "Pausa la VM"), [1]);
         assert_eq!(matches(&book, "producción", true), [1]);
     }
 }

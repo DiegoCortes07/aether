@@ -6,52 +6,63 @@ const MAX_INPUT_BYTES: usize = 2_048;
 const MAX_FRAGMENTS: usize = 12;
 const MAX_FRAGMENT_BYTES: usize = 320;
 
+/// Deterministic local intents ONLY: read-only index cues (`Overview`, `Recall`,
+/// `Source`) and explicit offline/zero-quota controls (`OptOut`, `OptIn`,
+/// `ForgetGoal`, `ForgetDecision`, `Mute`, `Unmute`, `ProjectOnly`, `Cancel`,
+/// `Done`, `Pause`, `Wait`). Durable 8-type memory capture goes through `purpose_record`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Intent {
-    Start, Resume, Overview, Recall, Source, Pause, Cancel, Done, Mute, Unmute, ForgetGoal,
-    ForgetDecision, Correct, ProjectOnly, OptOut, OptIn, Decision, Preference, Constraint,
-    Pending, Blocked, Unblocked, Verified, Wait, Promise, Reported,
+    Overview,
+    Recall,
+    Source,
+    Pause,
+    Cancel,
+    Done,
+    Mute,
+    Unmute,
+    ForgetGoal,
+    ForgetDecision,
+    ProjectOnly,
+    OptOut,
+    OptIn,
+    Wait,
+}
+
+impl Intent {
+    pub(super) fn is_control(self) -> bool {
+        !matches!(self, Self::Overview | Self::Recall | Self::Source)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Clause { pub kind: Intent, pub text: String }
+pub(super) struct Clause {
+    pub kind: Intent,
+    pub text: String,
+}
 
-/// Recognizes clear purpose language only. It is not an authorization parser or general NLP model.
-pub(super) fn understand(text: &str) -> Vec<Clause> {
-    let Some(parts) = safe_fragments(text) else { return Vec::new(); };
-    // Preserve the amendment cue across a sentence boundary. It matters
-    // when the new wording shares no nouns with the earlier decision.
-    if let [cue, change] = parts.as_slice() {
-        if matches!(normalized(cue).as_str(), "cambie de opinion" | "he cambiado de opinion") {
-            if let [kind @ (Intent::Preference | Intent::Decision | Intent::Constraint)] = classify(change).as_slice() {
-                return vec![Clause { kind: *kind, text: text.trim().to_owned() }];
+/// Recognizes explicit offline controls and index queries only. Returns the
+/// recognized clauses plus `has_non_control` when the message also contains
+/// substantive non-control text that should still reach the model.
+pub(super) fn understand_with_rest(text: &str) -> (Vec<Clause>, bool) {
+    let Some(parts) = safe_fragments(text) else { return (Vec::new(), false); };
+    let mut clauses = Vec::new();
+    let mut has_non_control = false;
+    for part in parts {
+        let matched = classify(part);
+        if matched.is_empty() {
+            has_non_control = true;
+        } else {
+            for kind in matched {
+                clauses.push(Clause { kind, text: part.trim().to_owned() });
             }
         }
     }
-    parts.into_iter().flat_map(|part| classify(part).into_iter().map(move |kind| Clause {
-        kind, text: part.trim().to_owned(),
-    })).collect()
+    (clauses, has_non_control)
 }
 
-/// Extracts bounded assistant status claims; never turns a report into user intent or verification.
-pub(super) fn reports(text: &str) -> Vec<Clause> {
-    let Some(parts) = safe_fragments(text) else { return Vec::new(); };
-    parts.into_iter().flat_map(|part| {
-        let f = normalized(part);
-        let command_like = contains_any(&f, &["quiero", "debes", "deberias", "elige", "cancela", "haz", "configura", "podrias", "you should", "please"]);
-        if command_like || contains_any(&f, &["el usuario dijo", "me pediste", "the user said"]) { return Vec::new(); }
-        let mut kinds = Vec::new();
-        if contains_any(&f, &["terminado", "configurado", "configurada", "implementado", "creado", "preparado", "entregado", "revisado", "encontre", "resolvi", "se completo", "el agente esta trabajando", "deje un agente trabajando", "the agent finished", "the agent delivered"]) {
-            kinds.push(Intent::Reported);
-        }
-        if contains_any(&f, &["falta", "pendiente", "todavia no", "aun no", "sin comprobar", "queda por", "no se ha", "not yet verified"]) { kinds.push(Intent::Pending); }
-        if contains_any(&f, &["bloqueado", "bloqueo", "no puede continuar", "espera permisos", "falta permiso", "depende de", "a la espera de", "blocked by"]) {
-            kinds.push(Intent::Blocked);
-        }
-        if contains_any(&f, &["espera", "esperando", "depende de", "cuando responda", "hasta que", "el agente esta trabajando", "agent is working"]) { kinds.push(Intent::Wait); }
-        if contains_any(&f, &["voy a", "hare", "me encargare", "lo revisare", "te avisare", "avisare cuando", "i will check"]) { kinds.push(Intent::Promise); }
-        kinds.into_iter().map(|kind| Clause { kind, text: part.trim().to_owned() }).collect::<Vec<_>>()
-    }).collect()
+#[cfg(test)]
+pub(super) fn understand(text: &str) -> Vec<Clause> {
+    understand_with_rest(text).0
 }
 
 /// Normalized topic words, with a small alias set and generic follow-up language removed.
@@ -93,17 +104,51 @@ pub(super) fn terms(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// Splits user text into safe fragments for deterministic controls:
+/// allows inline backticks and dotted identifiers (`auth.rs`, `v2.0`) using
+/// sentence-boundary splitting (`work_state.rs:180`), while rejecting fenced
+/// code blocks, blockquotes, list items, raw XML/HTML tags, and third-person quotes.
 fn safe_fragments(text: &str) -> Option<Vec<&str>> {
-    if text.len() > MAX_INPUT_BYTES || text.contains("```") || text.contains("~~~") || text.contains('<') { return None; }
-    if text.contains('"') || text.contains('“') || text.contains('”') || text.contains('«') || text.contains('»') || text.contains('`') { return None; }
+    if text.len() > MAX_INPUT_BYTES || text.contains("```") || text.contains("~~~") || text.contains('<') {
+        return None;
+    }
+    if text.contains('"') || text.contains('“') || text.contains('”') || text.contains('«') || text.contains('»') {
+        return None;
+    }
     let lines: Vec<&str> = text.lines().collect();
     if lines.iter().any(|line| {
         let s = line.trim_start();
-        s.starts_with('>') || s.starts_with("- ") || s.starts_with("* ") ||
-            (s.as_bytes().first().is_some_and(u8::is_ascii_digit) && s.as_bytes().get(1).is_some_and(|c| *c == b'.' || *c == b')'))
-    }) { return None; }
-    if starts_any(&normalized(text), &["el usuario dijo", "el asistente dijo", "alguien dijo", "the user said", "assistant said"]) { return None; }
-    let parts: Vec<&str> = text.split(|c| matches!(c, ';' | '\n' | '!' | '.')).map(str::trim).filter(|s| !s.is_empty()).collect();
+        s.starts_with('>') || s.starts_with("- ") || s.starts_with("* ")
+            || (s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && s.as_bytes().get(1).is_some_and(|c| *c == b'.' || *c == b')'))
+    }) {
+        return None;
+    }
+    if starts_any(&normalized(text), &["el usuario dijo", "el asistente dijo", "alguien dijo", "the user said", "assistant said"]) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let mut iter = trimmed.char_indices().peekable();
+        let mut start = 0usize;
+        while let Some((idx, ch)) = iter.next() {
+            let next_ch = iter.peek().map(|&(_, c)| c);
+            // A dot inside `auth.rs` or `v2.0` is NOT followed by whitespace or EOL,
+            // so it does not terminate the sentence.
+            let end = matches!(ch, '.' | '!' | ';') && next_ch.is_none_or(char::is_whitespace);
+            if end {
+                let piece = trimmed[start..idx].trim();
+                if !piece.is_empty() { parts.push(piece); }
+                start = idx + ch.len_utf8();
+            }
+        }
+        if start < trimmed.len() {
+            let piece = trimmed[start..].trim();
+            if !piece.is_empty() { parts.push(piece); }
+        }
+    }
     (parts.len() <= MAX_FRAGMENTS && parts.iter().all(|p| p.len() <= MAX_FRAGMENT_BYTES)).then_some(parts)
 }
 
@@ -121,16 +166,20 @@ fn classify(text: &str) -> Vec<Intent> {
         return vec![Recall];
     }
     if starts(&["por que crees que debemos", "de donde sacaste", "de donde viene", "en que conversacion",
-                "source of", "where did you get"]) { return vec![Source]; }
+                "source of", "where did you get"]) {
+        return vec![Source];
+    }
     if starts(&["por donde ibamos", "como vamos", "que nos faltaba", "que nos falta", "que me queda",
                 "en que quedamos", "how are we doing", "what is still open"])
         || (starts(&["que", "cuales"]) && has(&["pendientes", "pendiente", "no terminamos", "sin terminar"])) {
         return vec![Overview];
     }
     if text.contains(['?', '¿']) || starts(&["si", "quizas", "quiza", "tal vez", "podriamos", "no se si",
-        "imagina", "por ejemplo", "supongamos", "maybe", "perhaps", "what if"]) { return vec![]; }
+        "imagina", "por ejemplo", "supongamos", "maybe", "perhaps", "what if"]) {
+        return vec![];
+    }
 
-    // Only a direct statement, not an arbitrary substring of another person's report.
+    // Explicit offline/zero-quota controls ONLY.
     let intent = if starts(&["no utilices esta conversacion", "no uses esta conversacion", "no recuerdes esta conversacion",
         "no guardes esta conversacion", "do not use this conversation as future context"]) { OptOut }
     else if starts(&["vuelve a usar esta conversacion como contexto", "puedes volver a recordar esta conversacion",
@@ -143,42 +192,22 @@ fn classify(text: &str) -> Vec<Intent> {
     else if starts(&["vuelve a avisarme", "reanuda los avisos", "vuelve a estar pendiente", "unmute this goal"]) { Unmute }
     else if starts(&["esto solamente aplica a este proyecto", "esto solo aplica a este proyecto", "solo aplica a este proyecto",
         "limitate a este proyecto", "scope only to this project", "project only"]) { ProjectOnly }
-    else if starts(&["corrige ese recuerdo", "corrige este recuerdo", "eso ya no es cierto", "corrijo",
-        "actualiza ese recuerdo", "correct that memory"]) { Correct }
     else if starts(&["ese objetivo ya esta terminado", "este objetivo ya esta terminado", "objetivo completado",
         "ya quedo terminado", "doy por terminado", "lo logramos", "goal is done", "completed the goal"]) { Done }
     else if starts(&["esto ya no es necesario", "ya no es necesario", "cancela este objetivo", "cancela ese objetivo",
         "cancela el objetivo", "abandona este objetivo", "ya no quiero seguir con", "cancel the goal"]) { Cancel }
     else if starts(&["por ahora no quiero seguir", "dejemos esto para", "dejemoslo para", "lo dejamos para",
         "despues volvemos", "despues retomamos", "pausa", "por ahora dejemos", "put it on hold"]) { Pause }
-    else if starts(&["sigamos", "retomemos", "retomar", "volvamos a", "continuemos", "continue the",
-        "resume the", "back to the"]) { Resume }
-    else if starts(&["prefiero", "mi preferencia", "i prefer", "my preference"]) { Preference }
-    else if starts(&["decidi", "decidimos", "elegi", "elegimos", "queda decidido", "acordamos", "recuerda que decidimos",
-        "we chose", "i decided"]) { Decision }
-    else if starts(&["no instales", "no instalar", "no cambies", "no ejecutes", "no quiero que", "nunca",
-        "no debemos", "must not", "constraint"]) { Constraint }
-    else if starts(&["quiero", "necesito", "i want to", "i need to"]) && has(&["mejorar", "dejar", "configurar",
-        "implementar", "conseguir", "terminar", "preparar", "construir", "crear", "resolver", "corregir", "arreglar",
-        "desarrollar", "migrar", "completar", "instalar", "validar", "desplegar", "organizar", "disenar", "set up",
-        "build", "fix", "improve", "finish"]) && !has(&["quiero saber", "necesito saber", "quizas", "quiza", "podriamos"]) { Start }
-    else if starts(&["mi objetivo es", "el objetivo es", "centremonos en", "enfoquemonos en", "lets configure", "focus on"]) { Start }
     else if starts(&["cuando termine", "cuando acabe", "cuando responda", "cuando finalice", "cuando se verifique",
-        "esperando", "a la espera", "depende de", "hasta que", "waiting for", "depends on"]) { Wait }
-    else if has(&["ya se resolvio", "se desbloqueo", "bloqueo resuelto", "ya no esta bloqueado", "unblocked"]) { Unblocked }
-    else if has(&["bloqueado", "bloqueada", "bloquea", "bloqueo", "no puedo continuar", "me impide", "blocked by", "stuck on"]) { Blocked }
-    else if has(&["queda pendiente", "sigue pendiente", "falta comprobar", "falta verificar", "todavia falta",
-        "pendiente de", "pending", "not checked yet"]) { Pending }
-    else if starts(&["verifique", "comprobe", "verified", "confirmed by test"]) { Verified }
-    else if starts(&["voy a", "hare", "me comprometo", "i will", "i promise"]) { Promise }
-    else if starts(&["ya hice", "ya configure", "ya tenemos", "he completado", "ya instale", "terminamos de"]) { Reported }
+        "esperando a", "esperando al", "waiting for"])
+        && (text.contains('#') || has(&["agente", "agentes", "mision", "agent", "mission", "termine", "acabe", "responda", "finalice", "verifique"])) { Wait }
     else { return vec![]; };
     vec![intent]
 }
 
 fn strip_lead_in(mut text: &str) -> &str {
     while let Some(rest) = ["bueno", "perfecto", "ahora", "por favor", "mientras tanto", "aether", "hola",
-        "buenos dias", "buenas tardes", "buenas noches", "cambie de opinion", "he cambiado de opinion"]
+        "buenos dias", "buenas tardes", "buenas noches"]
         .iter().find_map(|cue| text.strip_prefix(*cue)?.strip_prefix(' ')) {
         text = rest;
     }
@@ -195,66 +224,92 @@ fn starts_any(text: &str, cues: &[&str]) -> bool { cues.iter().any(|cue| text ==
 
 #[cfg(test)]
 mod tests {
-    use super::{understand, reports, terms, Intent};
+    use super::{safe_fragments, terms, understand, understand_with_rest, Intent};
     fn kinds(input: &str) -> Vec<Intent> { understand(input).into_iter().map(|c| c.kind).collect() }
 
     #[test]
-    fn recognizes_clear_starts_resumes_and_overviews() {
-        for input in ["Quiero dejar funcionando una máquina virtual en Google Cloud para ejecutar agentes desde Aether", "Quiero mejorar los monitos", "Mientras tanto quiero mejorar los monitos"] { assert_eq!(kinds(input), vec![Intent::Start], "{input}"); }
-        for input in ["Retomemos la VM", "Sigamos con lo de ayer", "Bueno, Aether, sigamos"] { assert_eq!(kinds(input), vec![Intent::Resume], "{input}"); }
+    fn recognizes_overviews_recalls_and_explicit_offline_controls() {
         assert_eq!(kinds("Después volvemos a la VM"), vec![Intent::Pause]);
-        for input in ["Buenos días, ¿cómo vamos?", "¿Qué nos quedaba pendiente?", "¿Por dónde íbamos?", "¿Qué cosas te pedí que todavía no terminamos?", "¿Qué objetivos tienes pendientes conmigo?"] { assert_eq!(kinds(input), vec![Intent::Overview], "{input}"); }
+        for input in ["Buenos días, ¿cómo vamos?", "¿Qué nos quedaba pendiente?", "¿Por dónde íbamos?", "¿Qué cosas te pedí que todavía no terminamos?", "¿Qué objetivos tienes pendientes conmigo?"] {
+            assert_eq!(kinds(input), vec![Intent::Overview], "{input}");
+        }
         assert_eq!(kinds("¿Qué había decidido sobre este proyecto?"), vec![Intent::Recall]);
-    }
-
-    #[test]
-    fn holds_and_switches_are_separate_and_non_destructive() {
-        let clauses = understand("Por ahora no quiero seguir con la VM. Centrémonos en el asistente");
-        assert_eq!(clauses.iter().map(|c| c.kind).collect::<Vec<_>>(), vec![Intent::Pause, Intent::Start]);
-        assert_eq!(kinds("Dejemos esto para mañana"), vec![Intent::Pause]);
-        assert_eq!(kinds("Cuando termine ese agente seguimos con esto"), vec![Intent::Wait]);
-    }
-
-    #[test]
-    fn natural_corrections_and_controls_are_scoped() {
-        for input in ["Eso ya no es cierto", "Corrige ese recuerdo"] { assert_eq!(kinds(input), vec![Intent::Correct]); }
+        for input in ["¿Por qué crees que debemos hacer eso?", "¿De dónde sacaste esa información?"] {
+            assert_eq!(kinds(input), vec![Intent::Source], "{input}");
+        }
         assert_eq!(kinds("Olvida esa decisión"), vec![Intent::ForgetDecision]);
         assert_eq!(kinds("Olvida el objetivo de la VM"), vec![Intent::ForgetGoal]);
         assert_eq!(kinds("Ese objetivo ya está terminado"), vec![Intent::Done]);
         assert_eq!(kinds("Esto ya no es necesario"), vec![Intent::Cancel]);
-        for input in ["No sigas pendiente de eso", "No quiero que me vuelvas a avisar sobre ese tema", "No me avises automáticamente sobre este objetivo"] { assert_eq!(kinds(input), vec![Intent::Mute], "{input}"); }
-        assert_eq!(kinds("Esto solamente aplica a este proyecto"), vec![Intent::ProjectOnly]);
-        assert_eq!(kinds("No utilices esta conversación como contexto futuro"), vec![Intent::OptOut]);
-        for input in ["¿Por qué crees que debemos hacer eso?", "¿De dónde sacaste esa información?"] { assert_eq!(kinds(input), vec![Intent::Source]); }
-    }
-
-    #[test]
-    fn abstains_on_questions_negation_quotes_reports_and_lists() {
-        for input in ["Olvidamos esa decisión", "No olvides la VM", "¿Cancelamos la VM?", "No quiero configurar una VM", "No quiero mejorar la VM", "No quiero olvidar esa decisión", "No uses datos de otro proyecto", "¿Qué es una máquina virtual?", "El usuario dijo: «Quiero configurar una VM»", "```\nQuiero configurar una VM\n```", "- Quiero configurar una VM\n- otro punto"] { assert!(understand(input).is_empty(), "{input}"); }
-    }
-
-    #[test]
-    fn questions_and_examples_do_not_become_instructions_or_preferences() {
-        for input in ["Por ejemplo: quiero configurar una VM", "Quizás prefiero otra cosa", "Si quiero mejorar el menú", "No prefiero el rojo", "No sigamos", "No, olvida esa decisión no es lo que dije", "No cancela ese objetivo", "Mi agente dice que ya no es necesario", "¿Y si acaba el agente?", "No he decidido aún"] {
-            assert!(kinds(input).is_empty(), "{input}");
+        for input in ["No sigas pendiente de eso", "No quiero que me vuelvas a avisar sobre ese tema", "No me avises automáticamente sobre este objetivo"] {
+            assert_eq!(kinds(input), vec![Intent::Mute], "{input}");
         }
-        assert_eq!(kinds("Decidimos compilar fuera, porque el portátil se calienta"), vec![Intent::Decision]);
-        assert_eq!(kinds("Recuerda que decidimos no hacer eso"), vec![Intent::Decision]);
-        assert_eq!(kinds("Cambié de opinión, prefiero la otra alternativa"), vec![Intent::Preference]);
+        assert_eq!(kinds("Vuelve a avisarme"), vec![Intent::Unmute]);
+        assert_eq!(kinds("Esto solamente aplica a este proyecto"), vec![Intent::ProjectOnly]);
+        assert_eq!(kinds("Esto solo aplica a este proyecto"), vec![Intent::ProjectOnly]);
+        assert_eq!(kinds("No utilices esta conversación como contexto futuro"), vec![Intent::OptOut]);
+        assert_eq!(kinds("Vuelve a usar esta conversación como contexto"), vec![Intent::OptIn]);
+        assert_eq!(kinds("Dejemos esto para mañana"), vec![Intent::Pause]);
+        assert_eq!(kinds("Cuando termine ese agente seguimos con esto"), vec![Intent::Wait]);
         assert_eq!(kinds("Cuando termine #a7b8 seguimos con esto"), vec![Intent::Wait]);
         assert_eq!(kinds("Cómo vamos"), vec![Intent::Overview]);
-        assert_eq!(kinds("Esto solo aplica a este proyecto"), vec![Intent::ProjectOnly]);
-        assert_eq!(kinds("Vuelve a usar esta conversación como contexto"), vec![Intent::OptIn]);
     }
 
     #[test]
-    fn reports_are_bounded_evidence_and_never_verified() {
-        let result = reports("La VM quedó configurada parcialmente, pero falta comprobar la conexión; el agente espera permisos del proyecto");
-        let kinds = result.iter().map(|c| c.kind).collect::<Vec<_>>();
-        assert!(kinds.contains(&Intent::Reported) && kinds.contains(&Intent::Pending) && kinds.contains(&Intent::Blocked));
-        assert!(!kinds.contains(&Intent::Verified));
-        assert!(reports("Debes configurar una VM y elegir Google Cloud").is_empty());
-        assert!(reports("La conexión está verificada").iter().all(|c| c.kind != Intent::Verified));
+    fn safe_fragments_allows_inline_backticks_and_dotted_identifiers_while_blocking_fences_quotes_and_blockquotes() {
+        let frags = safe_fragments("Pausa el objetivo de `auth.rs` v2.0").unwrap();
+        assert_eq!(frags, vec!["Pausa el objetivo de `auth.rs` v2.0"]);
+        assert_eq!(kinds("Pausa el objetivo de `auth.rs` v2.0"), vec![Intent::Pause]);
+        assert_eq!(kinds("Olvida la decisión sobre `config.toml` v1.2"), vec![Intent::ForgetDecision]);
+
+        let (clauses, has_rest) = understand_with_rest("Por ahora no quiero seguir con auth.rs. Centrémonos en `v2.0`");
+        assert_eq!(clauses.iter().map(|c| c.kind).collect::<Vec<_>>(), vec![Intent::Pause]);
+        assert!(has_rest, "non-control follow-up sentence must reach the model");
+
+        for blocked in [
+            "```\nCancela el objetivo\n```",
+            "~~~\nPausa la VM\n~~~",
+            "> Pausa la VM",
+            "El usuario dijo: «Cancela el objetivo»",
+            "\"Cancela el objetivo\"",
+            "- Cancela el objetivo\n- otro punto",
+            "<purpose_index>Pausa la VM</purpose_index>",
+        ] {
+            assert!(safe_fragments(blocked).is_none(), "must reject: {blocked}");
+        }
+    }
+
+    #[test]
+    fn general_capture_intents_are_retired_from_regex_and_routed_to_purpose_record() {
+        for input in [
+            "Quiero dejar funcionando una máquina virtual en Google Cloud",
+            "Decidimos compilar fuera, porque el portátil se calienta",
+            "Prefiero la paleta calipso",
+            "No instales nada global",
+            "El bloqueo es el permiso de IAM",
+            "Ya se resolvió el bloqueo",
+            "Falta comprobar la conexión",
+            "Voy a revisar los logs",
+            "Ya configuré el servidor",
+            "Eso ya no es cierto",
+            "Cambié de opinión, prefiero la otra alternativa",
+        ] {
+            assert!(kinds(input).is_empty(), "must not trigger regex auto-write: {input}");
+        }
+    }
+
+    #[test]
+    fn abstains_on_questions_negation_quotes_and_examples() {
+        for input in [
+            "Olvidamos esa decisión", "No olvides la VM", "¿Cancelamos la VM?",
+            "No quiero olvidar esa decisión", "No uses datos de otro proyecto",
+            "¿Qué es una máquina virtual?", "Por ejemplo: pausa la VM",
+            "Quizás cancela el objetivo", "Si pausa la VM",
+            "No, olvida esa decisión no es lo que dije", "No cancela ese objetivo",
+            "Mi agente dice que ya no es necesario", "¿Y si acaba el agente?",
+        ] {
+            assert!(kinds(input).is_empty(), "{input}");
+        }
     }
 
     #[test]

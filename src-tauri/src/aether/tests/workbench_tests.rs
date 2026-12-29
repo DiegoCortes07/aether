@@ -636,6 +636,7 @@ fn the_read_only_tools_are_in_the_plan_mode_list_and_the_others_are_not() {
     assert!(READ_ONLY_TOOLS.contains(&"agent_integration_status"));
     assert!(!READ_ONLY_TOOLS.contains(&"integrate_agent_projects"));
     assert!(READ_ONLY_TOOLS.contains(&"purpose_read"));
+    assert!(!READ_ONLY_TOOLS.contains(&"purpose_record"));
     assert_eq!(READ_ONLY_TOOLS.len(), 46);
 }
 

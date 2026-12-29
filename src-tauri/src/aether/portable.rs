@@ -98,6 +98,7 @@ struct Journal {
     selection: Option<Result<recall::Selection, String>>,
     purposes: Option<(crate::persistence::purposes::Scope, i64)>,
     purpose_reads: std::collections::BTreeSet<i64>,
+    purpose_writes: u8,
 }
 
 #[derive(Default)]
@@ -197,6 +198,7 @@ impl State {
         journal.scope = None;
         journal.purposes = None;
         journal.purpose_reads.clear();
+        journal.purpose_writes = 0;
         if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
             let brain = label(engine, engine.effective_engine());
             let target = scope.key(None);
@@ -331,6 +333,15 @@ impl State {
         self.0.lock().unwrap().purpose_reads.extend(ids);
     }
 
+    pub fn purpose_writes(&self) -> u8 {
+        self.0.lock().unwrap().purpose_writes
+    }
+
+    pub fn note_purpose_write(&self) {
+        let mut j = self.0.lock().unwrap();
+        j.purpose_writes = j.purpose_writes.saturating_add(1);
+    }
+
     /// Only a locally published closing message can anchor an interrupted
     /// exchange. A cancelled request or a provider ID alone is not an answer.
     pub fn preserve_progress(&self) { self.0.lock().unwrap().partial_saved = true; }
@@ -418,8 +429,8 @@ impl State {
     }
 
     pub fn read(&self, call: &Call, text: &str) {
-        // Do not copy purpose contents or searches into the reusable tool journal.
-        if call.tool == super::purpose::TOOL { return; }
+        // Do not copy purpose reads/writes or searches into the reusable tool journal.
+        if matches!(call.tool.as_str(), super::purpose::TOOL | super::purpose::RECORD_TOOL) { return; }
         let pair = Pair::read(call, text);
         if let Some(frame) = &mut self.0.lock().unwrap().pending {
             if !frame.volatile {
@@ -493,6 +504,7 @@ impl Drop for Turn<'_> {
         journal.selection = None;
         journal.purposes = None;
         journal.purpose_reads.clear();
+        journal.purpose_writes = 0;
         journal.attachment = false;
     }
 }
