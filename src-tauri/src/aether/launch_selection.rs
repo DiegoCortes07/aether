@@ -636,8 +636,10 @@ impl Aether {
     /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
     /// folder and task are retained; no local model, local launch approval, or fallback is created for this route.
     pub(crate) fn choose_cloud_launch(&self, id: &str, program: Option<&str>) -> Result<String, String> {
+        // Keep ownership of this turn until ask_op installs the cloud confirmation.
+        // The pending lock, unlike the turn, must be released before that call.
+        let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         let call = {
-            let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
             if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
             let mut slot = self.pending.lock().unwrap();
             let Some(Pending::Selection(selection)) = slot.as_ref() else { return Err(STALE.into()) };
