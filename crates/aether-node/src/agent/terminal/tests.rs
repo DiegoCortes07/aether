@@ -1,6 +1,15 @@
 use super::*;
 use crate::agent::tests::{Fixture, RUN};
 
+#[test]
+fn takeover_accepts_only_a_complete_affirmative_line_with_or_without_the_accent() {
+    assert!(confirms_takeover("sí\n".as_bytes()));
+    assert!(confirms_takeover(b"si\n"));
+    for line in ["", "\n", "si", "sí", "s", "no\n", " si\n", "si \n", "simular\n", "si\nsi\n", "si\norden"] {
+        assert!(!confirms_takeover(line.as_bytes()), "{line:?}");
+    }
+}
+
 fn admitted(name: &str, expired: bool) -> (Fixture, String, StatusRecord) {
     let mut f = Fixture::new(name);
     f.0.policy.terminal = true;

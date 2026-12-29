@@ -46,7 +46,7 @@ La terminal y el seguimiento automático corresponden a los encargos aprobados d
 
 Desde el radar, pulsa **n → Nube → Intro**. Elige el agente por máquina, identificador y carpeta y pulsa **Intro** para abrir su pestaña. No hace falta que tengas esa CLI instalada en el PC. También puedes seleccionar **agente @máquina** en la lista del proyecto y pulsar Intro si ya tiene una terminal abierta.
 
-Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista y escribe **sí**. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
+Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista, escribe **sí** o **si** y pulsa Intro de nuevo. Si el nodo anterior solo ofrece **sí**, usa la tilde hasta que se actualice. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
 
 Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Usa **Ctrl+]** para volver al radar sin cerrar la sesión. Para cambiar entre pestañas locales y remotas, pulsa **Ctrl+B** y después **n** (siguiente) o **p** (anterior). Si cerraste Aether, vuelve a **n → Nube** o pide al chat que abra la terminal. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
 

@@ -103,25 +103,29 @@ fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, Strin
             1 if fd.revents == libc::POLLIN => {}
             _ => return Ok(None),
         }
-        if !line_is("")? { continue; }
+        if !read_line_matching(|line| line == b"\n")? { continue; }
         if !eligible(&status) || programs::session(&spec.profile, &log).is_err() {
             writeln!(out, "La conversación aún no está disponible.").map_err(closed)?;
             continue;
         }
         // Do not accept queued lines as consent to interrupt an autonomous job.
         unsafe { libc::tcflush(0, libc::TCIFLUSH); }
-        writeln!(out, "¿Interrumpir el modo automático y continuar aquí? Escribe sí y pulsa Intro.").map_err(closed)?;
+        writeln!(out, "¿Interrumpir el modo automático y continuar aquí? Escribe sí o si y pulsa Intro.").map_err(closed)?;
         out.flush().map_err(closed)?;
-        if line_is("sí")? { return Ok(Some(status.visit + 1)); }
+        if read_line_matching(confirms_takeover)? { return Ok(Some(status.visit + 1)); }
         last.clear();
     }
 }
 
-fn line_is(expected: &str) -> Result<bool, String> {
+fn confirms_takeover(line: &[u8]) -> bool {
+    line == b"si\n" || line == "sí\n".as_bytes()
+}
+
+fn read_line_matching(accept: impl FnOnce(&[u8]) -> bool) -> Result<bool, String> {
     let mut buf = [0u8; 4096];
     let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
     if n <= 0 { return Err("viewer closed".into()); }
-    Ok(buf[..n as usize].strip_suffix(b"\n") == Some(expected.as_bytes()))
+    Ok(accept(&buf[..n as usize]))
 }
 
 fn start(node: &AgentNode, run: &str, digest: &str, visit: u64) -> Result<(), String> {
