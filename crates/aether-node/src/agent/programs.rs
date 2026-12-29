@@ -177,6 +177,73 @@ fn directory(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Only at the final launch fence: bwrap cannot create missing mounts under read-only HOME.
+/// Never provision an operator's custom login path or widen an existing directory's mode.
+pub(super) fn prepare_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool) -> Result<(), String> {
+    inspect_home(home, profile, program, tty)?;
+    walk_home(home, profile, program, tty, true)
+}
+
+pub(super) fn inspect_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool) -> Result<(), String> {
+    walk_home(home, profile, program, tty, false)
+}
+
+// Inspect every existing prefix before creating anything. Repeat the
+// checks during creation, including on directories another launch won.
+fn walk_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool, create: bool) -> Result<(), String> {
+    if program.home.is_some() { return Ok(()); }
+    let required: &[&str] = match profile {
+        PROFILE_GENTLE_SHELL => &[".cache", ".pi", ".gentle-shell", ".local/share/gentle-shell"],
+        PROFILE_CODEX if tty => &[".cache"],
+        _ => return Ok(()),
+    };
+    if home == Path::new("/") || !directory(home)? { return Err(UNSAFE_MOUNT.into()); }
+    let mut root = std::fs::File::open("/").map_err(|_| UNSAFE_MOUNT)?;
+    for part in home.iter().skip(1) {
+        root = open_folder(&root, part, false).map_err(|_| UNSAFE_MOUNT)?;
+    }
+    check_owner(&root)?;
+    for name in required {
+        if !WRITABLE_HOME.contains(name) { return Err(UNSAFE_MOUNT.into()); }
+        let mut parent = root.try_clone().map_err(|_| UNSAFE_MOUNT)?;
+        for part in Path::new(name).iter() {
+            parent = match open_folder(&parent, part, create) {
+                Ok(child) => child,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err(UNSAFE_MOUNT.into()),
+            };
+            check_owner(&parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_owner(dir: &std::fs::File) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata().map_err(|_| UNSAFE_MOUNT)?;
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 { return Err(UNSAFE_MOUNT.into()); }
+    Ok(())
+}
+
+/// Anchor every operation to the previously opened parent, including on EEXIST.
+fn open_folder(parent: &std::fs::File, part: &std::ffi::OsStr, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(part.as_bytes())?;
+    let fd = parent.as_raw_fd();
+    let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    // SAFETY: parent and name live across both calls. Only a newly opened
+    // descriptor is transferred to File, once, on success.
+    unsafe {
+        if create && libc::mkdirat(fd, name.as_ptr(), 0o700) != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error); }
+        }
+        let child = libc::openat(fd, name.as_ptr(), flags);
+        if child < 0 { return Err(std::io::Error::last_os_error()); }
+        Ok(std::fs::File::from_raw_fd(child))
+    }
+}
+
 /// Hide the host's processes as well as its files: a host /proc/PID/root could reopen a masked path.
 fn contained(home: &Path, state: &Path, checkout: &Path, runtime: &Path, login: Option<&Path>, sessions: Option<&Path>,
     tty: bool, exists: &dyn Fn(&Path) -> Result<bool, String>) -> Result<Vec<String>, String> {

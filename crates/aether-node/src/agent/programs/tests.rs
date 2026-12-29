@@ -140,6 +140,95 @@ fn the_containment_hides_the_node_and_opens_only_the_checkout_and_the_login() {
 }
 
 #[test]
+fn fresh_profile_folders_are_private_and_only_writable_where_allowed() {
+    let root = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "fresh");
+    let home = scratch_in(&root, "home");
+    let runtime = scratch_in(&root, "runtime");
+    let state = home.join(".local/state/aether-node-agent");
+    let checkout = state.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let cache = home.join(".cache");
+    let config = program();
+    prepare_home(&home, PROFILE_CODEX, &config, true).unwrap();
+    assert!(cache.is_dir());
+    assert!(!home.join(".pi").exists() && !home.join(".gentle-shell").exists());
+    fs::write(cache.join("keep"), b"original").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        prepare_home(&home, PROFILE_GENTLE_SHELL, &config, false).unwrap();
+    }
+    assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::read(cache.join("keep")).unwrap(), b"original");
+    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    for folder in [".pi", ".gentle-shell", ".local/share/gentle-shell"] {
+        let path = home.join(folder);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(args.windows(3).any(|a| a[0] == "--bind" && Path::new(&a[1]) == path && a[2] == a[1]));
+    }
+    assert!(!home.join(".gemini").exists() && !home.join(".claude").exists() && !home.join(".codex").exists());
+    assert!(!args.windows(2).any(|a| a[0] == "--bind" && Path::new(&a[1]) == home));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_do_not_follow_links_or_replace_custom_homes() {
+    let root = scratch("linked-home");
+    let other = scratch_in(&root, "elsewhere");
+    let home = scratch_in(&root, "home");
+    let custom = AgentProgram { home: Some(other.clone()), ..program() };
+    prepare_home(&home, PROFILE_GENTLE_SHELL, &custom, false).unwrap();
+    assert!(!home.join(".gentle-shell").exists() && !home.join(".pi").exists());
+    let local = home.join(".local");
+    fs::create_dir_all(&local).unwrap();
+    std::os::unix::fs::symlink(&other, local.join("share")).unwrap();
+    assert_eq!(prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false).unwrap_err(), UNSAFE_MOUNT);
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_reject_unsafe_parents_before_making_changes() {
+    let home = scratch("unsafe-home");
+    let local = home.join(".local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
+    let prepare = || prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false);
+    assert_eq!(prepare().unwrap_err(), UNSAFE_MOUNT);
+    assert!(!home.join(".cache").exists() && !home.join(".pi").exists());
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(local.join("share"), b"keep").unwrap();
+    assert_eq!(prepare().unwrap_err(), UNSAFE_MOUNT);
+    assert_eq!(fs::read(local.join("share")).unwrap(), b"keep");
+    assert!(!home.join(".gentle-shell").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_allow_agent_bootstrap_but_not_writes_to_parents() {
+    if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
+        .status().is_ok_and(|s| s.success()) {
+        eprintln!("bubblewrap unavailable: cannot exercise first launch");
+        return;
+    }
+    let home = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "first-launch");
+    let state = scratch_in(&home, "state");
+    let checkout = scratch_in(&state, "checkout");
+    let runtime = scratch_in(&home, "runtime");
+    prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false).unwrap();
+    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    let script = r#"set -e
+        mkdir "$1/.gentle-shell/agent" "$1/.pi/gentle-ai" "$1/.local/share/gentle-shell/data" "$1/.cache/work"
+        for p in "$1" "$1/.local" "$1/.local/share"; do
+            if mkdir "$p/unexpected" 2>/dev/null; then exit 1; fi
+        done"#;
+    let output = Command::new(BWRAP).args(args).args(["/bin/sh", "-c", script, "sh"]).arg(&home).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{output:?}");
+    assert!(home.join(".gentle-shell/agent").is_dir());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_contained_process_writes_in_the_checkout_and_reaches_nothing_of_the_node() {
     // The shared temporary folder stays writable, so the account of this test lives beside the test program instead.
     let root = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "contained");

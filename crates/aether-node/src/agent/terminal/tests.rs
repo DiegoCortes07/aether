@@ -11,7 +11,10 @@ fn takeover_accepts_only_a_complete_affirmative_line_with_or_without_the_accent(
 }
 
 fn admitted(name: &str, expired: bool) -> (Fixture, String, StatusRecord) {
-    let mut f = Fixture::new(name);
+    admit(Fixture::new(name), expired)
+}
+
+fn admit(mut f: Fixture, expired: bool) -> (Fixture, String, StatusRecord) {
     f.0.policy.terminal = true;
     let (_, request) = f.prepare();
     let Request::Start { spec, .. } = request else { panic!() };
@@ -52,6 +55,32 @@ fn terminal_outlives_proposal_but_cannot_launch_again() {
     status.exit_code = Some(1);
     write_status(&dir, &status).unwrap();
     assert_eq!(start(&f.0, RUN, &digest, 0).unwrap_err(), expired);
+}
+
+#[test]
+fn unsafe_cache_refuses_takeover_without_reserving_a_visit() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new("unsafe-cache");
+    f.0.policy.codex_home = None;
+    let (f, digest, mut status) = admit(f, false);
+    let dir = f.0.run_dir(RUN, 1);
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    let home = f.0.root.join("home");
+    let cache = home.join(".cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+    let result = reserve(&f.0, RUN, &digest, 1, &home);
+    let (after, _) = f.0.checked_terminal(RUN, &digest).unwrap();
+    assert_eq!((after.state.as_str(), after.visit), ("running", 0));
+    assert_eq!(result.unwrap_err(), "unsafe agent mount");
+    assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o775);
+    fs::remove_dir(&cache).unwrap();
+    reserve(&f.0, RUN, &digest, 1, &home).unwrap();
+    let (after, _) = f.0.checked_terminal(RUN, &digest).unwrap();
+    assert_eq!((after.state.as_str(), after.visit), ("attended", 1));
+    assert!(!cache.exists(), "reservation must not create anything in HOME");
 }
 
 #[test]

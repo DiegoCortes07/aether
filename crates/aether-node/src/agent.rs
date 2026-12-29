@@ -33,7 +33,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -714,7 +714,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
     let direct = programs::writes_directly(&spec.profile);
-    let prepared = (|| -> Result<(PathBuf, Option<fs::File>, Command), String> {
+    let prepared = (|| -> Result<(PathBuf, fs::File, AgentProgram), String> {
         let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
         let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
@@ -728,13 +728,12 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         let log_path = dir.join("agent.log");
         let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
             .open(&log_path).map_err(|_| "agent log unavailable")?;
-        let mut command = programs::command(&spec.profile, &program, &node.root, &checkout)?;
-        command.stdin(Stdio::piped()).stderr(Stdio::null());
-        let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
+        // Validate the checkout and all mount paths before running the version probe.
+        programs::command(&spec.profile, &program, &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
-        Ok((log_path, log, command))
+        Ok((log_path, log, program))
     })();
-    let (log_path, log, mut command) = match prepared {
+    let (log_path, log, program) = match prepared {
         Ok(values) => values,
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
@@ -768,6 +767,17 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     }
+    let prepared = programs::prepare_home(Path::new(&home()), &spec.profile, &program, false)
+        .and_then(|()| programs::command(&spec.profile, &program, &node.root, &checkout));
+    let mut command = match prepared {
+        Ok(command) => command,
+        Err(_) => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    };
+    command.stdin(Stdio::piped()).stderr(Stdio::null());
+    let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {

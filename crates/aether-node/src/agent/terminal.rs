@@ -138,6 +138,24 @@ fn start(node: &AgentNode, run: &str, digest: &str, visit: u64) -> Result<(), St
     run_unit(args)
 }
 
+fn reserve(node: &AgentNode, run: &str, digest: &str, visit: u64, home: &Path) -> Result<(), String> {
+    // Reserve before stopping. The old worker can no longer publish an exit, and a
+    // concurrent seal cannot snapshot a workspace being modified by the new CLI.
+    let _seal = crate::worker_lock(&node.root.join("agent-seal.lock"))?;
+    let _guard = node.guard()?;
+    let (mut status, spec) = node.checked_terminal(run, digest)?;
+    if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
+    // Reject unsafe existing parents before interrupting autonomous work.
+    // Creation must wait for the fresh policy and permit check after stop.
+    let program = node.policy.program(&spec.profile).ok_or("agent unavailable")?;
+    programs::inspect_home(home, &spec.profile, &program, true)?;
+    status.state = "attended".into();
+    status.visit = visit;
+    status.reason = None;
+    status.exit_code = None;
+    write_status(&node.run_dir(run, 1), &status)
+}
+
 pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, String> {
     let visit = number.parse::<u64>().map_err(|_| "invalid visit")?;
     if !valid_identity(run, 1, 1, digest) || !(1..=10_000).contains(&visit) { return Err("invalid terminal".into()); }
@@ -148,20 +166,9 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
     let program = node.policy.program(&spec.profile).ok_or("agent unavailable")?;
     let id = programs::session(&spec.profile, &dir.join("agent.log"))?;
     if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
-    let command = programs::interactive(&spec.profile, &program, &node.root, &dir.join("checkout"), &id)?;
-    {
-        // Reserve before stopping. The old worker can no longer publish an exit, and a
-        // concurrent seal cannot snapshot a workspace being modified by the new CLI.
-        let _seal = crate::worker_lock(&node.root.join("agent-seal.lock"))?;
-        let _guard = node.guard()?;
-        let (mut status, _) = node.checked_terminal(run, digest)?;
-        if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
-        status.state = "attended".into();
-        status.visit = visit;
-        status.reason = None;
-        status.exit_code = None;
-        write_status(&dir, &status)?;
-    }
+    // Validate the mounts before interrupting the worker. Rebuild them at the launch fence.
+    programs::interactive(&spec.profile, &program, &node.root, &dir.join("checkout"), &id)?;
+    reserve(&node, run, digest, visit, Path::new(&home()))?;
     let previous = unit_name(run, 1);
     let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &previous], 10);
     // In doubt, never start a second process or report success.
@@ -172,6 +179,8 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         if fresh.root != node.root || fresh.policy != node.policy { return Err("agent policy changed".into()); }
         let (latest, _) = fresh.checked_terminal(run, digest)?;
         if latest.state != "attended" || latest.visit != visit { return Err("visit stopped".into()); }
+        programs::prepare_home(Path::new(&home()), &spec.profile, &program, true)?;
+        let command = programs::interactive(&spec.profile, &program, &node.root, &dir.join("checkout"), &id)?;
         pty::serve_guarded(command, &socket(run, visit), fence)
     })();
     finish(&node, run, digest, visit, result.as_ref().ok().copied())?;

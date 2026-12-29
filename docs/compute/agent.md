@@ -171,6 +171,18 @@ node policy, the other runs, `~/.ssh` and the session bus are not there. It does
 **not** cut the network, so a command started by Gentle Shell can reach the internet
 and read the login of its own account. Use a dedicated account.
 
+On a first launch with the default agent home, the node prepares missing
+directories **after** it rechecks the permit and before it builds the final
+mounts. For Gentle Shell these are `~/.gentle-shell`, `~/.pi`,
+`~/.local/share/gentle-shell` and `~/.cache`; interactive Codex only needs
+`~/.cache` prepared. New directories are private (0700). The node does not
+change existing permissions, follow links or create a custom login directory.
+An interactive takeover checks the existing directories before it reserves a
+visit or stops the autonomous agent. It rejects directories owned by another
+user or writable by the group or others.
+Neither the account home nor the parents `~/.local` and `~/.local/share`
+become writable mounts. This prepares storage, not a provider login.
+
 Only Codex is judged by its exit code alone. The others can leave with zero after an
 error, so their last event must also say that the turn finished; otherwise the run is
 `agent_failed` without an exit code. Partial events are left out of their log, and a
