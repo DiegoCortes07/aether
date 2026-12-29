@@ -476,6 +476,12 @@ impl AgentNode {
             Err(_) => return failure(rid, "conflict", "cancel_fence_mismatch"),
             Ok(None) => {}
         }
+        if !super::path_present_or_unavailable(&self.run_dir(run, attempt)) {
+            return json!({"rid":rid,"ok":true,"result":{
+                "run":run,"attempt":attempt,"epoch":epoch,"spec_sha":digest,
+                "state":"not_found","exit_code":null,"quota_until_ms":null,"reason":null
+            }});
+        }
         let Ok((mut record, _)) = self.checked(run, Some(digest), false) else {
             return failure(rid, "conflict", "attempt_identity_mismatch");
         };

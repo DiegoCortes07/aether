@@ -193,6 +193,10 @@ fn exact_duplicate_and_quota_pause_are_durable_until_explicit_cancel() {
 fn early_cancel_is_a_durable_fence_even_when_start_arrives_late() {
     let f = Fixture::new("early");
     let (sha, start) = f.prepare();
+    assert_eq!(f.request("agent_status", &sha)["result"], json!({
+        "run":RUN, "attempt":1, "epoch":1, "spec_sha":sha, "state":"not_found",
+        "reason":null, "exit_code":null, "quota_until_ms":null
+    }));
     assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "cancelled");
     assert_eq!(f.0.handle(start)["result"]["reason"], "cancelled");
     assert_eq!(f.request("agent_status", &sha)["result"]["state"], "ended");
