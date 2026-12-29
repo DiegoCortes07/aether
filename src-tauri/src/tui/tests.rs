@@ -4879,6 +4879,7 @@ fn a_paste_with_the_queue_empty_after_each_line_stays_one_paste_and_sends_nothin
 #[derive(Default)]
 struct Launching {
     chosen: std::sync::Mutex<Vec<String>>,
+    cloud_available: bool,
     /// When the choice was first seen on the screen.
     shown: std::sync::OnceLock<std::time::Instant>,
 }
@@ -4887,7 +4888,7 @@ impl chat::Engine for Launching {
     fn cancel(&self) {}
     fn launch_selection(&self) -> Option<crate::aether::LaunchSelection> {
         let models = ["gpt-6.2-astra", "gpt-6.2-sol"].map(str::to_owned).to_vec();
-        Some(crate::aether::LaunchSelection { id: "launch".into(), program: "codex".into(), models, catalog_available: true, ..Default::default() })
+        Some(crate::aether::LaunchSelection { id: "launch".into(), program: "codex".into(), models, catalog_available: true, cloud_available: self.cloud_available, ..Default::default() })
     }
     fn hold_launch_selection(&self, _: &str) { self.shown.get_or_init(std::time::Instant::now); }
     fn choose_launch_for(&self, _: &str, _: Option<&str>, model: &str, _: Option<(&str, &str)>) -> Result<crate::aether::ChosenLaunch, String> {
@@ -4902,18 +4903,22 @@ impl chat::Engine for Launching {
 fn a_text_pasted_over_a_launch_choice_launches_nothing_and_the_keys_of_the_user_still_do() {
     let enter = || vec![None, Some(press(KeyCode::Enter)), None, None];
     let pasted = |lines: &[&str]| lines.iter().flat_map(|line| pasted_line(line)).collect::<Vec<_>>();
-    for (keys, chosen) in [
-        ([pasted(&["corrige el pie"]), enter()].concat(), &["gpt-6.2-astra"][..]),
-        (pasted(&["corrige el pie", "y el buscador"]), &[]),
-        ([pasted(&["corrige el pie"]), typed("y el buscador")].concat(), &[]),
+    for (cloud_available, keys, chosen) in [
+        (false, [pasted(&["corrige el pie"]), enter()].concat(), &["gpt-6.2-astra"][..]),
+        (false, pasted(&["corrige el pie", "y el buscador"]), &[]),
+        (false, [pasted(&["corrige el pie"]), typed("y el buscador")].concat(), &[]),
         // One that begins with empty lines: each has its moment with nothing behind it, as the user's own Enter.
-        (pasted(&["", "corrige el pie"]), &[]),
-        ([pasted(&["", ""]), typed("corrige el pie")].concat(), &[]),
+        (false, pasted(&["", "corrige el pie"]), &[]),
+        (false, [pasted(&["", ""]), typed("corrige el pie")].concat(), &[]),
         // What was typed while the loop was busy comes together too, and is still the keys it was.
-        ([vec![Some(press(KeyCode::Char('/'))), None], typed("sol"), enter()].concat(), &["gpt-6.2-sol"]),
-        ([typed("jj"), enter()].concat(), &["gpt-6.2-sol"]),
+        (false, [vec![Some(press(KeyCode::Char('/'))), None], typed("sol"), enter()].concat(), &["gpt-6.2-sol"]),
+        (false, [typed("jj"), enter()].concat(), &["gpt-6.2-sol"]),
+        // A paste stays inert on the location step; the next explicit Enter only chooses local, never the model.
+        (true, [pasted(&["corrige el pie"]), enter()].concat(), &[]),
+        // Two explicit Enters then exercise location followed by the unchanged local model step.
+        (true, [enter(), enter()].concat(), &["gpt-6.2-astra"]),
     ] {
-        let engine = Arc::new(Launching::default());
+        let engine = Arc::new(Launching { cloud_available, ..Launching::default() });
         let (_events, rx) = std::sync::mpsc::channel();
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let start = std::time::Instant::now();

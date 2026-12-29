@@ -1743,12 +1743,19 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
 fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_picker() {
     let mut view = tabbed_view();
     view.cloud_available = true;
+    for tab in &mut view.tabs { tab.cloud_available = true; }
     let mut local = Picker::for_launch(view.clone());
     let (rows, _, area) = drawn(100, 30, &local);
     assert_only_inside(&rows, area);
     let screen = rows.join("\n");
     assert!(screen.contains("Lugar de inicio") && screen.contains("Este PC") && screen.contains("Máquina virtual"), "{screen}");
     assert_eq!(local.launch_accepts(), None, "the location choice alone cannot authorize the task");
+
+    let mut switched_location = Picker::for_launch(view.clone());
+    assert!(switched_location.switch_tab(true));
+    let switched = drawn(100, 30, &switched_location).0.join("\n");
+    assert!(switched.contains("Lugar de inicio") && switched.contains("Este PC") && switched.contains("Máquina virtual"), "{switched}");
+
     assert_eq!(local.launch_enter().map(|launch| launch.location), None, "Este PC remains the default and proceeds to the existing model step");
     assert!(drawn(100, 30, &local).0.join("\n").contains("Modelo de inicio"));
 
@@ -1760,6 +1767,21 @@ fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_pick
     assert!(launched.model.is_empty(), "the VM supplies its prepared model instead of a local catalog choice");
     assert_eq!(launched.program.as_deref(), Some("claude"));
     assert!(!vm.launch_accepts().is_some_and(|risks| !risks.is_empty()), "a local screen choice must not replace the cloud approval");
+}
+
+#[test]
+fn local_only_launches_keep_the_model_step_and_risk_stays_local_across_tabs() {
+    let mut view = tabbed_view();
+    view.cloud_available = true;
+    for tab in &mut view.tabs { tab.cloud_available = true; }
+    view.facts.danger.push("un riesgo explicado".into());
+    let mut picker = Picker::for_launch(view);
+    let local = drawn(100, 30, &picker).0.join("\n");
+    assert!(!local.contains("Lugar de inicio") && local.contains("Modelo de inicio"), "{local}");
+    assert!(local.contains("confirmación de riesgo"), "{local}");
+    assert!(picker.switch_tab(true));
+    let switched = drawn(100, 30, &picker).0.join("\n");
+    assert!(!switched.contains("Lugar de inicio") && switched.contains("Modelo de inicio"), "{switched}");
 }
 
 #[test]

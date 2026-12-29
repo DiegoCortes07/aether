@@ -691,6 +691,7 @@ pub(super) struct Picker {
     location_step: bool,
     after_location: Option<ModelStep>,
     cloud_available: bool,
+    cloud_note: Option<String>,
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
@@ -758,7 +759,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, after_location: None, cloud_available: false, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, after_location: None, cloud_available: false, cloud_note: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -812,14 +813,12 @@ impl Picker {
         picker.facts = facts;
         if !picker.facts.queued.is_empty() || !picker.facts.danger.is_empty() {
             picker.cloud_available = false;
-            if let Some(step) = picker.models.as_mut() {
-                step.rows.truncate(1);
-                step.note = Some(if !picker.facts.queued.is_empty() {
-                    "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
-                } else {
-                    "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
-                });
-            }
+            picker.cloud_note = Some(if !picker.facts.queued.is_empty() {
+                "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
+            } else {
+                "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
+            });
+            picker.use_local_model_step();
         }
         picker
     }
@@ -828,8 +827,22 @@ impl Picker {
     #[cfg(test)]
     pub(super) fn for_local_launch(view: crate::aether::LaunchSelection) -> Self {
         let mut picker = Self::for_launch(view);
-        let _ = picker.launch_enter();
+        if picker.location_step { let _ = picker.launch_enter(); }
         picker
+    }
+
+    /// Local-only requests keep the original one-step model picker; the location step exists only when VM is eligible.
+    fn use_local_model_step(&mut self) {
+        if self.location_step {
+            self.models = self.after_location.take();
+            self.location_step = false;
+        }
+        if let (Some(step), Some(reason)) = (self.models.as_mut(), self.cloud_note.clone()) {
+            step.note = Some(match step.note.take() {
+                Some(note) if !note.is_empty() => format!("{note} · {reason}"),
+                _ => reason,
+            });
+        }
     }
 
     /// This launch choice opened by itself `now`, maybe while the user was typing in the chat: see `takes_key`.
@@ -869,9 +882,19 @@ impl Picker {
         if len < 2 || self.launch_id().is_none() { return false; }
         let tab = if forward { (self.tab + 1) % len } else { (self.tab + len - 1) % len };
         let choosing_location = self.location_step;
+        let location_was_available = self.cloud_available;
         let tabs = std::mem::take(&mut self.tabs);
         let mut next = Self::launch_choice(tabs[tab].clone());
-        if !choosing_location { let _ = next.launch_enter(); }
+        if !self.facts.queued.is_empty() || !self.facts.danger.is_empty() {
+            next.cloud_available = false;
+            next.cloud_note = Some(if !self.facts.queued.is_empty() {
+                "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
+            } else {
+                "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
+            });
+            next.use_local_model_step();
+        }
+        if !choosing_location && location_was_available && next.cloud_available { let _ = next.launch_enter(); }
         next.purpose = std::mem::take(&mut self.purpose);
         next.facts = std::mem::take(&mut self.facts);
         next.settles = self.settles;
@@ -898,7 +921,7 @@ impl Picker {
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
             let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, brief: view.brief, profile: None, model: None };
-            return Self::with_location(Self { cloud_available: view.cloud_available, flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) }, id, label, view.cloud_note);
+            return Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note.clone(), flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) }, id, label, view.cloud_note);
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
         let brand = select::brand(&view.program);
@@ -933,10 +956,15 @@ impl Picker {
         let step = ModelStep { engine, brand: Some(brand), rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, path: if effort_choice.is_some() { path(Vec::new(), &EFFORT_STEPS) } else { Vec::new() },
             why: view.brief, more: effort_choice.is_some(), filter };
-        Self::with_location(Self { cloud_available: view.cloud_available, effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }, id, label, view.cloud_note)
+        Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note.clone(), effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }, id, label, view.cloud_note)
     }
 
     fn with_location(mut picker: Self, id: String, label: &str, cloud_note: Option<String>) -> Self {
+        picker.cloud_note = cloud_note.clone();
+        if !picker.cloud_available {
+            picker.use_local_model_step();
+            return picker;
+        }
         let model_step = picker.models.take().expect("launch choices have a model step");
         picker.location_step = true;
         picker.after_location = Some(model_step);
