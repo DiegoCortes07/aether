@@ -3,7 +3,7 @@
   "repository": "DiegoCortes07/aether",
   "control": "main",
   "target": "develop",
-  "localPolicy": "git-only",
+  "localPolicy": "standard",
   "main": "manual",
   "fixer": "Dots",
   "reviewer": "Duet",
