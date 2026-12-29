@@ -43,6 +43,42 @@ pub(crate) fn trusted_installation() -> Result<(), String> {
     Ok(())
 }
 
+/// User services can see every uid except their own as the overflow uid.
+/// Never treat it as root. Ask the host user manager to stat just these fixed
+/// paths (without following links), then require the *same* objects locally.
+pub(crate) fn supervisor_installation() -> Result<(), String> {
+    const INVALID: &str = "full verification cannot confirm the installed helper";
+    let paths = [HELPER, "/usr/local/bin", "/usr/local", "/usr", "/"];
+    let mut args = vec!["--user", "--quiet", "--wait", "--pipe", "--collect",
+        "--property=RuntimeMaxSec=5s", "--property=NoNewPrivileges=yes", "--property=IPAddressDeny=any",
+        "/usr/bin/stat", "--format=%u:%f:%d:%i", "--"];
+    args.extend(paths);
+    let output = crate::control::run(Path::new("/usr/bin/systemd-run"), &args,
+        &[("PATH", "/usr/bin:/bin"), ("HOME", &crate::home_dir()), ("XDG_RUNTIME_DIR", &crate::runtime_dir())],
+        Duration::from_secs(7), 512).map_err(|_| INVALID)?;
+    if !output.status.success() { return Err(INVALID.into()); }
+    let mut files = [(0, 0, 0); 5];
+    for (entry, path) in files.iter_mut().zip(paths) {
+        let meta = fs::symlink_metadata(path).map_err(|_| INVALID)?;
+        *entry = (meta.mode(), meta.dev(), meta.ino());
+    }
+    let current = fs::metadata("/proc/self/exe").map_err(|_| INVALID)?;
+    if files[0] != (current.mode(), current.dev(), current.ino())
+        || !matches_host_installation(&files, &output.stdout) { return Err(INVALID.into()); }
+    Ok(())
+}
+
+fn matches_host_installation(files: &[(u32, u64, u64); 5], report: &[u8]) -> bool {
+    let mut expected = String::new();
+    for (i, &(mode, dev, ino)) in files.iter().enumerate() {
+        let kind = if i == 0 { libc::S_IFREG } else { libc::S_IFDIR };
+        if mode & libc::S_IFMT != kind || mode & 0o022 != 0 || mode & 0o111 == 0 { return false; }
+        // Exactly one record per object, UID 0 in the manager's namespace.
+        expected.push_str(&format!("0:{mode:x}:{dev}:{ino}\n"));
+    }
+    report == expected.as_bytes()
+}
+
 /// Paths of the host that no private unit may reach.
 ///
 /// `ProtectHome=tmpfs` already empties `/run/user`, so the runtime directory is missing by the time systemd

@@ -193,6 +193,9 @@ pub trait Backend {
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         self.validate_environment(&run.project)
     }
+    fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
+        self.validate_recipe_environment(run)
+    }
     fn validate_target_space(&self, _: &Path) -> Result<(), String> { Ok(()) }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
     fn materialize(&self, repo: &Path, commit: &str, checkout: &Path) -> Result<(), String>;
@@ -718,7 +721,7 @@ impl<B: Backend> Node<B> {
         let state = State { version: 1, state: "running".into(), desired: "run".into(), at_ms: now_ms() };
         write_json_atomic(&dir, "state.json", &state)?;
         drop(guard);
-        self.backend.validate_recipe_environment(&run_spec)?;
+        self.backend.validate_worker_environment(&run_spec)?;
         let remaining = permit.remaining_secs()?;
         // Measure only the worker's recipe. Offer, queue and later polling
         // latency are not evidence of time spent compiling.
@@ -792,6 +795,10 @@ impl Backend for SystemdBackend {
     }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         if run.recipe.name == "full" { isolation::trusted_installation()?; }
+        self.validate_environment(&run.project)
+    }
+    fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
+        if run.recipe.name == "full" { isolation::supervisor_installation()?; }
         self.validate_environment(&run.project)
     }
     fn validate_environment(&self, project: &str) -> Result<(), String> {
