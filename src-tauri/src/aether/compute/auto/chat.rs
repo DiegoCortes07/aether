@@ -14,14 +14,15 @@ use crate::{
             store::{Outcome, Phase, Record, Store},
             vm,
         },
-        dispatch::tools::{Mission, MissionRequest},
+        agents::handoff_pointer,
+        dispatch::{router::brief, tools::{task_without_closing_instruction, Mission, MissionRequest}},
         record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL,
     },
     assistant::clean,
     collector::now_ms,
     persistence::Memory,
 };
-use aether_run::{agent::profile_name, windows_release};
+use aether_run::{agent::{profile_name, validate_summary}, windows_release};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -69,6 +70,29 @@ struct Request {
 
 fn given(value: &Option<String>) -> Option<&str> { value.as_deref().map(str::trim).filter(|text| !text.is_empty()) }
 
+/// A launch chosen for a machine of the user whose task is a whole handoff.
+pub(in crate::aether) struct Errand {
+    pub folder: String,
+    pub agent: String,
+    /// What the agent is for, in the words the user knows it by: it names the job, and the branch of its result.
+    pub purpose: String,
+    pub handoff: String,
+    /// The commit the handoff says it starts from.
+    pub base: String,
+    /// What else the card says of the handoff.
+    pub notes: Vec<(&'static str, String)>,
+}
+
+/// Characters of the name of a job whose task is a whole handoff.
+const NAME_CHARS: usize = 300;
+
+/// A job with a handoff is called after what it is for. The name travels in the field of an ordinary task, whose guard is
+/// stricter than the one of the handoff.
+fn named(purpose: &str) -> String {
+    let name = clean(&brief(purpose, NAME_CHARS), NAME_CHARS);
+    if validate_summary(&name).is_ok() { name } else { "Encargo con su handoff".into() }
+}
+
 /// What a yes in the chat approves.
 #[derive(Clone)]
 pub(in crate::aether) struct Ask(Approval);
@@ -76,7 +100,8 @@ pub(in crate::aether) struct Ask(Approval);
 #[derive(Clone)]
 enum Approval {
     /// `until` is the time in this PC when the job is over at the latest.
-    Start { plan: Plan, until: String, repair: Option<super::repair::Failure> },
+    /// `notes` are the facts of a handoff that only who wrote it knows.
+    Start { plan: Plan, until: String, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)> },
     Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
 }
 
@@ -92,7 +117,8 @@ impl Ask {
             Approval::Start { plan, .. } => {
                 let (name, from) = (plan.machine(), format!("desde el commit {:.7} «{}»", plan.source.commit, plan.source.subject));
                 match &plan.job {
-                    Job::Agent { profile, .. } => format!("lanzar {} en tu máquina «{name}», {from}", agent(profile)),
+                    Job::Agent { profile, handoff: None, .. } => format!("lanzar {} en tu máquina «{name}», {from}", agent(profile)),
+                    Job::Agent { profile, .. } => format!("lanzar {} con su handoff en tu máquina «{name}», {from}", agent(profile)),
                     Job::Build { level: "release" } => format!("compilar en tu máquina «{name}», {from}"),
                     Job::Build { level: windows_release::RECIPE } => format!("compilar para Windows x64 en tu máquina «{name}», {from}"),
                     Job::Build { .. } => format!("pasar todas las pruebas en tu máquina «{name}», {from}"),
@@ -104,7 +130,7 @@ impl Ask {
 
     /// The card, apart from the sentence.
     fn facts(&self) -> Vec<(&'static str, String)> {
-        let Approval::Start { plan, until, repair } = &self.0 else { return Vec::new() };
+        let Approval::Start { plan, until, repair, notes } = &self.0 else { return Vec::new() };
         let mut facts = Vec::new();
         if let Job::Build { level } = &plan.job {
             let target = match *level {
@@ -116,6 +142,8 @@ impl Ask {
             facts.push(("Versión", format!("{} · {}", plan.source.branch.as_deref().unwrap_or("HEAD"), plan.source.commit)));
         }
         if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
+        if let Some(handoff) = plan.handoff() { facts.push(("Handoff que sale de este PC", format!("{}, entero", size(handoff.len() as u64)))); }
+        facts.extend(notes.iter().cloned());
         if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
             facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
         }
@@ -134,7 +162,7 @@ impl Ask {
     }
 
     fn task(&self) -> Option<(&'static str, &str)> {
-        match &self.0 { Approval::Start { plan: Plan { job: Job::Agent { profile, task }, .. }, .. } => Some((agent(profile), task)), _ => None }
+        match &self.0 { Approval::Start { plan: Plan { job: Job::Agent { profile, task, .. }, .. }, .. } => Some((agent(profile), task)), _ => None }
     }
 
     /// The same card for who reads it as text.
@@ -147,6 +175,9 @@ impl Ask {
         let mut parts = vec![ConfirmPart::action(self.summary())];
         parts.extend(self.task().map(|(who, task)| ConfirmPart::prompt(format!("Tarea para {who}"), task)));
         parts.extend(self.facts().into_iter().map(|(name, value)| ConfirmPart::data(name, value)));
+        if let Approval::Start { plan, .. } = &self.0 {
+            parts.extend(plan.handoff().map(|handoff| ConfirmPart::document("Handoff completo", handoff)));
+        }
         parts
     }
 
@@ -409,10 +440,53 @@ impl Aether {
         }
     }
 
+    /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
+    pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
+        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        self.cloud_errand_card(errand).unwrap_or_else(|why| self.refuse(TOOL, &why))
+    }
+
+    fn cloud_errand_card(&self, errand: Errand) -> Result<ToolOutcome, String> {
+        let Errand { folder, agent, purpose, handoff, base, notes } = errand;
+        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?;
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, Some(&folder))?;
+        let repo = Checkout::new(self.runner.as_ref(), &root);
+        // The machine works from the commit of the folder. Another one is not what the handoff describes.
+        let (commit, _) = repo.head()?;
+        if commit != base {
+            return Err(format!("el encargo parte del commit {base:.7} y la carpeta está ahora en {commit:.7}, que es el que usaría la máquina virtual. Pídelo otra vez desde ese commit o inícialo en este PC"));
+        }
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let plan = prepare(&mut db, &repo, &project, &work, None, &io)?;
+        Ok(self.cloud_card(&db, plan, None, notes))
+    }
+
+    /// The task someone wrote for an agent. One that only points to a handoff of this PC takes its text along, because no
+    /// path of this PC opens in the machine.
+    fn cloud_task(&self, agent: Option<&str>, task: &str) -> Result<Work, String> {
+        let Some((mission, said)) = handoff_pointer(task_without_closing_instruction(task)) else { return Work::agent(agent, task) };
+        // Only the handoff of a mission AETHER launched is read, as `mission_handoff` does.
+        let known = self.missions.lock().unwrap().iter().any(|m| m.request.id == mission)
+            || self.assistant.memory().is_some_and(|memory| memory.mission_briefs().iter().any(|saved| saved.id == mission));
+        if !known {
+            return Err(format!("la tarea apunta al handoff {mission}, que no está entre las misiones de AETHER, y la máquina virtual no puede abrir una ruta de este PC; escribe la tarea completa"));
+        }
+        let store = self.handoff_store.lock().unwrap().clone().ok_or("no hay una carpeta de handoffs en este PC; escribe la tarea completa")?;
+        let (purpose, handoff) = store.for_cloud(mission, said)?;
+        Work::agent(agent, &named(&purpose))?.with_handoff(handoff)
+    }
+
+    fn cloud_card(&self, db: &Store, plan: Plan, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)>) -> ToolOutcome {
+        let (danger, until) = (plan.danger(), db.clock(plan.ends_ms));
+        self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes }))), danger)
+    }
+
     fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
-            Action::Agent => Some(Work::agent(given(&req.agent), given(&req.task).unwrap_or_default())?),
+            Action::Agent => Some(self.cloud_task(given(&req.agent), given(&req.task).unwrap_or_default())?),
             _ => Some(Work::Build { level: match given(&req.level) {
                 None if cfg!(windows) => windows_release::RECIPE,
                 None | Some("release") => "release",
@@ -440,9 +514,7 @@ impl Aether {
         };
         let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
         if let Some(failure) = &repair { failure.plan(&plan)?; }
-        let danger = plan.danger();
-        let until = db.clock(plan.ends_ms);
-        Ok(self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair }))), danger))
+        Ok(self.cloud_card(&db, plan, repair, Vec::new()))
     }
 
     fn cloud_stop(&self, req: &Request) -> Result<ToolOutcome, String> {
@@ -583,7 +655,7 @@ impl Aether {
     pub(in crate::aether) fn start_cloud_machine(&self, ask: Ask, ran: &mut bool) -> String {
         let Ask(Approval::Start { plan, repair, .. }) = ask.clone() else { return "No pude hacerlo: eso no corre en segundo plano".into() };
         let summary = match &plan.job {
-            Job::Agent { profile, task } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
+            Job::Agent { profile, task, .. } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
             Job::Build { level: "release" } => format!("la compilación en «{}»", plan.machine()),
             Job::Build { level: windows_release::RECIPE } => format!("la compilación para Windows en «{}»", plan.machine()),
             Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),

@@ -2,11 +2,15 @@ use super::*;
 use crate::aether::{
     compute::auto::tests::{git, lab, Cloud, VM},
     direct::Direct,
+    dispatch::worktree,
+    edit::handoff::{Handoff, HandoffBrief, HandoffStore},
+    mission_web::Policy,
+    workspace::SystemRunner,
     worktree_tools::tests::{harness_over, Harness},
 };
-use crate::persistence::AutonomySettings;
+use crate::persistence::{AutonomySettings, MissionBrief};
 use serde_json::json;
-use std::fs;
+use std::{fs, sync::Mutex};
 
 /// The chat of a new Aether over the data of another one, with a simulated VM at the other end.
 fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness {
@@ -113,6 +117,110 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert_eq!(audited(&h), [("ok".to_owned(), true)]);
     // The conversation keeps it too, for whoever was not looking.
     assert!(h.aether.history().iter().any(|turn| turn.role == "aether" && turn.text.contains("sin unir a nada")));
+}
+
+const ERRAND: &str = "29108f";
+const HANDOFFS: &str = "agent_handoff";
+
+/// Where this PC keeps its handoffs, beside the project.
+fn handoffs(cloud: &Cloud) -> HandoffStore { HandoffStore::new(cloud.pc.parent().unwrap().join("state")) }
+
+/// A mission with its handoff proposed in the chat: its launch screen is open and nothing is chosen.
+fn proposed(h: &Harness, cloud: &Cloud, context: &str) -> crate::aether::LaunchSelection {
+    let plan = worktree::plan(&SystemRunner, &cloud.pc, "parser", ERRAND).unwrap();
+    *h.aether.handoff_store.lock().unwrap() = Some(handoffs(cloud));
+    h.aether.enable_launch_selection();
+    let brief = h.aether.ground_brief(HandoffBrief { objective: "Arregla el parser".into(), context: context.into(), ..Default::default() }, &plan);
+    let mission = MissionRequest {
+        id: ERRAND.into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "lo pediste".into(), task: "Arregla el parser".into(),
+        note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(), web_policy: Policy::No,
+    };
+    match h.aether.ask_delegation(mission, brief, Vec::new(), Some("Que alguien arregle el parser"), Vec::new()) {
+        ToolOutcome::Ask(_) => h.aether.launch_selection().expect("the launch screen"),
+        ToolOutcome::Result(why) => panic!("{why}"),
+    }
+}
+
+/// 2026-12-29: «necesito que al igual que funciona en mi pc local, se pueda enviar handoffs de lo mas normal».
+#[test]
+fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    cloud.states.set(vec![(0, "completed")]);
+    let started = Arc::new(Mutex::new(None::<String>));
+    let (far, kept) = (cloud.clone(), started.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_start" { *kept.lock().unwrap() = body["spec"].as_str().map(str::to_owned); }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+
+    let view = proposed(&h, &cloud, "Falla con «comillas»\ny con dos líneas");
+    assert!(view.cloud_available, "{:?}", view.cloud_note);
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap();
+    assert!(question.contains("lanzar Claude con su handoff en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
+    let shown = card(&h);
+    assert!(shown.contains("Tarea para Claude: Arregla el parser") && shown.contains("Handoff que sale de este PC: "), "{shown}");
+    assert!(!sent(&cloud) && h.aether.launch_selection().is_none());
+
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)"), "{said}");
+    idle(&h);
+    let wire = started.lock().unwrap().take().expect("the agent started");
+    let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
+    let handoff = spec.task();
+    for text in ["## objective\n\nArregla el parser\n", "Falla con «comillas»\ny con dos líneas", "Que alguien arregle el parser", "parte de `main` en el commit `", "sin crear ramas ni hacer commits"] {
+        assert!(handoff.contains(text), "«{text}» is missing in {handoff}");
+    }
+    assert!(shown.contains(&format!("Handoff completo: {handoff}")), "what was approved is what arrived: {shown}");
+    assert!(!handoff.contains(cloud.pc.to_str().unwrap()) && !handoff.contains(&format!("aether/parser-{ERRAND}")), "{handoff}");
+    // Nothing was prepared in this PC for a mission that is not in it.
+    assert!(h.aether.missions.lock().unwrap().is_empty() && !handoffs(&cloud).path_for(ERRAND).unwrap().exists());
+    assert_eq!(git(&cloud.pc, &["branch", "--list", "aether/*"]), "");
+}
+
+#[test]
+fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
+    let (h, cloud, _) = rig();
+    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap_err();
+    let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
+    assert!(why.contains("no recibe handoffs") && why.contains("no se envió nada") && !why.starts_with("refused"), "{why}");
+
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    let view = proposed(&h, &cloud, "Falla con tildes");
+    cloud.commit("README.md", "dos\n", "Segundo commit");
+    let why = refused(&view);
+    assert!(why.contains("parte del commit") && why.contains("en este PC"), "{why}");
+
+    let view = proposed(&h, &cloud, "Falla con tildes");
+    h.aether.set_plan_mode(true);
+    assert_eq!(refused(&view), PLAN_REFUSAL);
+    assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn a_task_that_points_to_a_handoff_of_this_pc_takes_its_text_along() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    let store = handoffs(&cloud);
+    *h.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    let handoff = Handoff::build_unrecorded(HandoffBrief { objective: "Arregla el parser".into(), context: "Falla con tildes".into(), ..Default::default() }, &cloud.pc, None).unwrap();
+    let path = store.write(&cloud.pc, ERRAND, &handoff).unwrap();
+    let task = |more: &str| json!({"action":"agent","agent":"claude","task":format!("Lee primero el handoff: {}{more}", path.display())});
+    // Only the handoffs of AETHER's own missions are read, and the machine is not asked for one it would not understand.
+    assert!(matches!(direct(&h, &cloud, task("")), Direct::Refused(why) if why.contains("no está entre las misiones de AETHER")));
+    assert!(cloud.seen.borrow().is_empty());
+
+    h.memory.mission_brief_save(&MissionBrief {
+        id: ERRAND.into(), created_ms: 1, slug: "parser".into(), branch: format!("aether/parser-{ERRAND}"), worktree: "app-worktrees/parser".into(),
+        objective: "Arregla el parser".into(), why: None,
+    }).unwrap();
+    asked(&h, &cloud, task(" y empieza por las pruebas"));
+    let shown = card(&h);
+    for text in ["Tarea para Claude: Arregla el parser", "Falla con tildes", "ahora lo recibes en otra máquina", "el usuario añadió: y empieza por las pruebas"] {
+        assert!(shown.contains(text), "«{text}» is missing in {shown}");
+    }
+    assert!(!sent(&cloud));
 }
 
 #[test]

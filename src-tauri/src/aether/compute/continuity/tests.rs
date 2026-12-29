@@ -42,6 +42,7 @@ fn fresh_handoff_binds_project_host_account_model_summary_and_never_retries_quot
         assert!(view.contains(text),"{text}: {view}");
     }
     assert_eq!(draft.phase,Phase::Proposed);
+    assert!(draft.plan.route.get("handoff").is_none(), "a typed task is stored as before");
     for bad in [start.replace("builder", "otro"), start.replace("work", "sesion2"), start.replace("sin-pago", "pago")] {
         assert!(command(&mut db,&repo,&p,&bad,||11,&none,||Ok(())).is_err());
     }
@@ -447,6 +448,7 @@ fn typed_admission_failures_do_not_reuse_an_agent_confirmation() {
     for (reason, hint) in [
         ("other_registry", "otro registro"), ("clock_doubtful", "reloj"),
         ("state_changed", "estado persistente"), ("agent_source_limits", "64 MiB"),
+        ("invalid_agent_spec", "actualízalo con el instalador"),
     ] {
         let (temp, mut db, project) = remote::tests::fixture(Role::Agent);
         let repo = Checkout::new(&Local, &temp.0);

@@ -8,7 +8,7 @@ use super::{
     store::{Observation, Outcome, Phase, Record, Store},
 };
 use crate::assistant::policy::{content_danger, Danger};
-use aether_run::{agent::{profiles, AgentSpec, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
+use aether_run::{agent::{profiles, AgentSpec, MAX_HANDOFF_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -49,6 +49,9 @@ struct Route {
     target: Target,
     workspace: String,
     summary: String,
+    /// The whole brief of the task, when it has one. A request without it is stored as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
@@ -61,6 +64,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
+        handoff: saved.handoff.clone(),
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -103,6 +107,8 @@ pub(super) struct Task<'a> {
     pub profile: &'static str,
     pub commit: &'a str,
     pub summary: &'a str,
+    /// What the agent receives instead of `summary`, which is then only its short name.
+    pub handoff: Option<&'a str>,
 }
 
 /// The exact task the machine would receive. It writes nothing.
@@ -110,8 +116,10 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
     let id = uuid::Uuid::new_v4().simple().to_string();
     let latest = now.saturating_add(remote::EXPIRY).saturating_add(4 * 60 * 60 * 1000);
     let deadline = remote::deadline(&db.conn, task.machine, now, latest, 30)?;
-    AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
-        .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control".into())
+    let spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
+        .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
+    let Some(handoff) = task.handoff else { return Ok(spec) };
+    spec.with_handoff(handoff).map_err(|_| format!("usa un handoff de hasta {} KB sin secretos ni caracteres de control", MAX_HANDOFF_BYTES / 1024))
 }
 
 pub(super) fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, now:u64) -> Result<Record,String> {
@@ -128,7 +136,7 @@ fn record(
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -154,7 +162,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.
@@ -202,7 +210,7 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
         if let (Some(code), Some(reason)) = (error["code"].as_str(),error["reason"].as_str()) {
             if super::controller::denial(reply).is_some()
                 || matches!((code,reason), ("refused","agent_worker_busy")
-                | ("denied","agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally" | "agent_source_limits"
+                | ("denied","invalid_agent_spec" | "agent_profile_changed" | "agent_unavailable" | "commit_not_available_locally" | "agent_source_limits"
                     | "project_not_allowed" | "permit_expired" | "approval_missing_mismatched_or_expired"))
             {
                 return db.observe(r,Observation::Finished(Outcome::Refused,&json!({"reason":reason})),now);
@@ -280,6 +288,8 @@ fn fixed_state(r:&Record, now:u64) -> &'static str {
             Some(Outcome::Refused) if reason == Some("agent_source_limits") =>
                 "rechazado antes de iniciar el encargo · revisa el almacén Git dedicado del agente: sin enlaces, hasta 64 MiB por archivo, 8 GiB en total y un millón de entradas",
             Some(Outcome::Refused) if reason == Some("agent_worker_busy") => "rechazado: hay otro encargo sin cerrar en el equipo",
+            Some(Outcome::Refused) if reason == Some("invalid_agent_spec") =>
+                "rechazado antes de iniciar: el programa de Aether del equipo no entiende este encargo · actualízalo con el instalador",
             Some(Outcome::Refused) => "rechazado antes de iniciar · revisa usuario, perfil, permisos y plazo",
             _ => "resultado incompleto",
         }
@@ -294,6 +304,9 @@ fn show(db:&Store,r:&Record,now:u64) -> Result<String,String> {
     let key = r.challenge();
     let mut out = format!("{} · {id} · {}\n{}\n{}\nProyecto: {} · commit: {}",
         r.agent_name(), state(r,now), target.describe(),info.describe(r.agent().ok_or(INVALID)?),r.plan.run.project,r.plan.run.source_sha);
+    if let Some(handoff) = &saved.handoff {
+        let _ = write!(out, "\nLleva su handoff completo ({}); el resumen es solo su nombre.", super::auto::size(handoff.len() as u64));
+    }
     if let Some(origin) = &saved.continuation {
         let _ = write!(out, "\nContinuación de {} · árbol revisado: {}\nSolo el resumen nuevo. No se transfiere el código ni la conversación anterior.", origin.predecessor, origin.tree);
     }

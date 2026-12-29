@@ -39,13 +39,16 @@ pub(crate) const HANDOFF_TASK: &str = "Lee primero el handoff:";
 
 /// The mission whose handoff a task points to: AETHER's own «Lee primero el handoff: …handoffs\<id>.md». Any other
 /// text names none, so a session is tied to a mission by what it was typed, never by a guess.
-pub(crate) fn handoff_mission(text: &str) -> Option<&str> {
+pub(crate) fn handoff_mission(text: &str) -> Option<&str> { handoff_pointer(text).map(|(mission, _)| mission) }
+
+/// The same with what the text says after the path.
+pub(super) fn handoff_pointer(text: &str) -> Option<(&str, &str)> {
     let path = text.trim_start().strip_prefix(HANDOFF_TASK)?;
     path.match_indices("handoffs").find_map(|(at, word)| {
         let rest = path[at + word.len()..].strip_prefix(['/', '\\'])?;
         let id = rest.get(..6)?;
         let end = rest[6..].strip_prefix(".md")?;
-        (id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && end.chars().next().is_none_or(char::is_whitespace)).then_some(id)
+        (id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && end.chars().next().is_none_or(char::is_whitespace)).then_some((id, end.trim()))
     })
 }
 

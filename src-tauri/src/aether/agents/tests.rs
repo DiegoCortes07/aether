@@ -747,6 +747,7 @@ fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
         ("arregla el build", None),
     ] {
         assert_eq!(handoff_mission(text), id, "{text}");
+        assert_eq!(handoff_pointer(text).map(|(mission, _)| mission), id, "{text}");
     }
 }
 

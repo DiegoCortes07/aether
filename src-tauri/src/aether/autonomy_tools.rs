@@ -1,5 +1,5 @@
 //! Live metadata for bounded autonomy, separate from the transcript and raw tool results.
-use super::{Aether, Op, ToolOutcome, context, dispatch::tools::MissionRequest, edit::{Reason, checkpoint::DelegationCheckpoint, handoff::{Handoff, HandoffBrief, HandoffStore}}};
+use super::{Aether, Op, ToolOutcome, compute::auto::chat::Errand, context, dispatch::tools::MissionRequest, edit::{Reason, checkpoint::DelegationCheckpoint, handoff::{Handoff, HandoffBrief, HandoffStore}}};
 use crate::persistence::autonomy_tools::{ToolMetadata, metadata_path};
 
 /// The details visible in /tools also enter later prompts. Never persist a
@@ -101,6 +101,28 @@ impl Delegation {
 
     /// What the confirmation card says of the other agents the handoff mentions, and of the ones it leaves out and why.
     pub(super) fn related_note(&self) -> Option<String> { self.handoff.related_note() }
+
+    /// Why a machine of the user cannot take this launch whole, when it cannot.
+    pub(super) fn stays_here(&self) -> Option<&'static str> {
+        if !self.mission.shared_images.is_empty() { return Some("La máquina virtual no recibe las imágenes de este chat; este encargo se inicia en Este PC."); }
+        if self.mission.plan.is_folder() { return Some("La máquina virtual necesita un proyecto de Git con al menos un commit."); }
+        if self.checkpoint.is_some() {
+            return Some("Este encargo espera tu decisión sobre un cambio de AETHER que no está en un commit, y la máquina virtual no lo tendría; inícialo en Este PC.");
+        }
+        (self.handoff.markdown().len() > aether_run::agent::MAX_HANDOFF_BYTES)
+            .then_some("El handoff es más largo de lo que recibe la máquina virtual (64 KB); acorta el encargo o inícialo en Este PC.")
+    }
+
+    /// The same launch for `agent` in a machine of the user. Its handoff travels whole, written for where it will be read;
+    /// `folder` is the one of the project, never the worktree this PC would create.
+    pub(super) fn errand(&self, folder: String, agent: &str) -> Result<Errand, String> {
+        let mut notes = Vec::new();
+        if self.with_history { notes.push(("Historial", "el handoff incluye mensajes de este chat".to_owned())); }
+        if let Some(related) = self.related_note() { notes.push(("Otros agentes que mencionará el encargo", related)); }
+        // The web tools of AETHER are only in this PC: whatever the program, the notice says that there is none.
+        let handoff = self.handoff.for_cloud(self.mission.web_policy.notice(""))?;
+        Ok(Errand { folder, agent: agent.into(), purpose: self.mission.purpose().into(), handoff, base: self.mission.plan.commit_base.clone(), notes })
+    }
 }
 use std::path::Path;
 

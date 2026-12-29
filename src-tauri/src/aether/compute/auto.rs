@@ -14,7 +14,7 @@ use super::{
     upload::{self, Contents},
 };
 use crate::assistant::{clean, policy::{launch_danger, Danger}};
-use aether_run::agent::{profile_name, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{profile_name, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
@@ -59,7 +59,8 @@ pub(super) struct Io<'a> {
 /// What was asked for, before knowing who can do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Work {
-    Agent { profile: Option<&'static str>, task: String },
+    /// `handoff` is the whole brief, what the agent receives; `task` is then only its short name.
+    Agent { profile: Option<&'static str>, task: String, handoff: Option<String> },
     Build { level: &'static str },
 }
 
@@ -76,7 +77,14 @@ impl Work {
             return Err(format!("la tarea ocupa {} bytes y caben {MAX_SUMMARY_BYTES}; escríbela más corta", task.len()));
         }
         if let Danger::Deny(why) = launch_danger(&task) { return Err(format!("esa tarea no se envía: {why}")); }
-        Ok(Self::Agent { profile, task })
+        Ok(Self::Agent { profile, task, handoff: None })
+    }
+
+    /// The same task with its whole brief, already written for a machine that cannot open a path of this PC.
+    pub fn with_handoff(self, brief: String) -> Result<Self, String> {
+        let Self::Agent { profile, task, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
+        if let Danger::Deny(why) = launch_danger(&brief) { return Err(format!("ese handoff no se envía: {why}")); }
+        Ok(Self::Agent { profile, task, handoff: Some(brief) })
     }
 
     fn role(&self) -> Role {
@@ -87,7 +95,7 @@ impl Work {
 /// The same with somebody to do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Job {
-    Agent { profile: &'static str, task: String },
+    Agent { profile: &'static str, task: String, handoff: Option<String> },
     Build { level: &'static str },
 }
 
@@ -105,6 +113,10 @@ impl Job {
         let needs = match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] };
         if !needs.iter().all(|need| caps.iter().any(|cap| cap == need)) {
             return Err(format!("«{name}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
+        }
+        // An older one would refuse the message, and its short name alone is not the task.
+        if matches!(self, Self::Agent { handoff: Some(_), .. }) && !caps.iter().any(|cap| cap == HANDOFF_CAPABILITY) {
+            return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no recibe handoffs; no se envió nada. {PREPARE} y {AGAIN}"));
         }
         Ok(())
     }
@@ -142,10 +154,19 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn danger(&self) -> Vec<String> {
-        match &self.job {
-            Job::Agent { task, .. } => match launch_danger(task) { Danger::Max(reasons) => reasons, _ => Vec::new() },
-            Job::Build { .. } => Vec::new(),
+        let Job::Agent { task, handoff, .. } = &self.job else { return Vec::new() };
+        let mut reasons = Vec::new();
+        for text in std::iter::once(task).chain(handoff) {
+            if let Danger::Max(found) = launch_danger(text) {
+                for reason in found { if !reasons.contains(&reason) { reasons.push(reason); } }
+            }
         }
+        reasons
+    }
+
+    /// The whole brief that leaves this PC, when the job has one.
+    pub fn handoff(&self) -> Option<&str> {
+        match &self.job { Job::Agent { handoff, .. } => handoff.as_deref(), Job::Build { .. } => None }
     }
 
     pub fn machine(&self) -> &str { &self.target.machine }
@@ -253,13 +274,13 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         if machine.state != "active" { continue; }
         match work {
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
-            Work::Agent { profile, task } => {
+            Work::Agent { profile, task, handoff } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
                 // An explicit choice may name a supported agent outside the automatic order.
                 let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
                 for (rank, id) in preferred.iter().copied().enumerate() {
                     if ready.contains_key(id) {
-                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone() }));
+                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone(), handoff: handoff.clone() }));
                     }
                 }
             }
@@ -361,8 +382,8 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 /// What a job would use now, when it has to be over, and whether that is before the usual.
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
-        Job::Agent { profile, task } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task };
+        Job::Agent { profile, task, handoff } => {
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref() };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -446,8 +467,8 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {
-        Job::Agent { profile, task } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task };
+        Job::Agent { profile, task, handoff } => {
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref() };
             let r = continuity::propose(db, repo, &source.project, &task, now)?;
             let target = continuity::target(&r)?;
             (r, target)

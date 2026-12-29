@@ -23,7 +23,7 @@ Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]`
 
 En el [selector de lanzamiento](launch-location.md) puedes elegir dónde trabaja el agente. Eso no decide [dónde se compila](build-location.md). Si no lo indicas, Aether ofrece **Compila en mi PC**, **Compila en la nube (VM)** o **Cancelar (no compilar)**. Una respuesta no cambia la política del proyecto ni aprueba las operaciones posteriores.
 
-La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa.
+La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa. Si lleva un [handoff](../aether-handoffs.md#en-la-máquina-virtual), muestra su tamaño y el texto entero que se envía.
 
 - **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
 - **Sin nombrar un agente** en un encargo normal se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
