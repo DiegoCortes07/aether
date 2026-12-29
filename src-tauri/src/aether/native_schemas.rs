@@ -349,8 +349,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("folder", text(REPOSITORY)),
             ("base", text("Branch to compare against; omit it for the default branch")),
         ]),
-        "worktrees_integrate_plan" => ("Plans an integration without changing anything.", &["folder"], integration()),
-        "worktrees_integrate_apply" => ("Integrates the ready branches after the user confirms.", &["folder"], integration()),
+        "worktrees_integrate_plan" => ("Plans an integration without changing anything. In a Git-only project, report the effective managed restriction and the manualAlternative when eligible: one explicit local source, merge, verify=none, no rebuild. That route is a local git merge into the planned base through project_process confirmation, never managed integration.", &["folder"], integration()),
+        "worktrees_integrate_apply" => ("Integrates ready branches after confirmation in projects that allow managed integration. In Git-only, only the narrow one-source merge with verify=none and no rebuild is routed directly to the existing project_process confirmation; never run managed integration, verification, rebuild, bulk or scheduled integration there.", &["folder"], integration()),
         "integrate_agent_projects" => ("ONE approval across repos, full verification per local main. For the user's listed worktrees use projects with their exact branches from worktrees_status. For all agent branches in named repos use folders. Never widen ambiguous scope to all_projects.", &[], vec![
             ("all_projects", flag("True only when the user explicitly asked to integrate every project; never use for an unclear current-project request.")),
             ("folders", list(text("Absolute local Git project path."), "The current or explicitly named projects in order. Omit only for an explicit all-projects request.")),
@@ -389,7 +389,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
         ]),
-        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
+        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),

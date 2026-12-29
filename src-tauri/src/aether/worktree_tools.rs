@@ -704,6 +704,17 @@ impl Aether {
             "entries": entries,
             "note": UNTRUSTED_NOTE,
         });
+        if self.cloud_git_only(&dir) {
+            value["managedRestriction"] = json!(GIT_ONLY_INTEGRATION);
+            if let Some((checkout, source, tip)) = manual_merge_target(call, &plan, &request, rebuild) {
+                value["manualAlternative"] = json!({
+                    "source": redact(source), "tip": tip, "base": redact(&plan.base.branch),
+                    "checkout": redact(checkout), "through": "project_process",
+                    "cleanup": false, "publish": false, "checks": false, "rebuild": false,
+                    "requiresWrittenConfirmation": true,
+                });
+            }
+        }
         if plan.verifies_batch() {
             value["combinedVerification"] = json!(true);
         }
@@ -733,8 +744,9 @@ impl Aether {
             Ok(dir) => dir,
             Err(why) => return self.refuse(TOOL, &why),
         };
-        if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &dir, "integrar ramas") {
-            return self.refuse(TOOL, &why);
+        let git_only = self.cloud_git_only(&dir);
+        if git_only && !manual_merge_request(call, &request, rebuild) {
+            return self.refuse(TOOL, GIT_ONLY_INTEGRATION);
         }
         if let Err(why) = validate_only_branches(&dir, &request.only) {
             return self.refuse(TOOL, &why);
@@ -743,6 +755,12 @@ impl Aether {
             Ok(p) => p,
             Err(why) => return self.refuse(TOOL, &why),
         };
+        if git_only || self.cloud_git_only(&dir) {
+            let Some((checkout, source, tip)) = manual_merge_target(call, &plan, &request, rebuild) else {
+                return self.refuse(TOOL, GIT_ONLY_INTEGRATION);
+            };
+            return self.offer_manual_merge(checkout, source, tip, &plan.base.branch);
+        }
         let (op, danger) = match prepare_integrate_op(&plan, request, rebuild) {
             Ok(prepared) => prepared,
             Err(why) => return self.refuse(TOOL, &why),
@@ -974,6 +992,30 @@ impl Aether {
             clean(&op.branch, 80),
         ))
     }
+}
+
+const GIT_ONLY_INTEGRATION: &str = "Git-only bloquea la integración automática en este PC, incluso sin pruebas. Para fusionar solo una rama local sin verificar ni recompilar, pide «git merge <rama>» en la rama de destino y confirma por escrito. Para integrar con pruebas, usa la validación externa.";
+
+// Never interpret a malformed flag as consent to drop a requested step.
+fn manual_merge_request(call: &Call, request: &integrate::Request, rebuild: bool) -> bool {
+    request.only.len() == 1 && request.verify == integrate::VerifyChoice::None
+        && !rebuild && !request.all_branches && !request.discard_ignored
+        && request.strategy != Some(config::Strategy::Rebase)
+        && call.args.get("base").is_none_or(Value::is_string)
+        && ["all_branches", "discard_ignored", "keep", "rebuild"].iter()
+            .all(|name| call.args.get(*name).is_none_or(Value::is_boolean))
+}
+
+/// Only offer a source actually marked for integration, never a skipped or cleanup entry.
+fn manual_merge_target<'a>(
+    call: &Call, plan: &'a integrate::Plan, request: &integrate::Request, rebuild: bool,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if !manual_merge_request(call, request, rebuild) || plan.strategy != config::Strategy::Merge
+        || !plan.blockers.is_empty() { return None; }
+    let [entry] = plan.entries.as_slice() else { return None; };
+    let source = entry.branch.as_deref()?;
+    if entry.action != integrate::Action::Integrate || source != request.only[0].as_str() { return None; }
+    Some((plan.base_worktree.as_deref()?.to_str()?, source, entry.head.as_deref()?))
 }
 
 /// Confirmed operation for `resolve_worktree_conflicts`.
@@ -1552,6 +1594,57 @@ pub(in crate::aether) mod tests {
                 .any(|e| e["branch"] == "feat/a" && e["action"] == "integrate"),
             "{v}"
         );
+    }
+
+    #[test]
+    fn git_only_offers_one_manual_merge_without_running_a_managed_integration() {
+        let repo = temp_repo();
+        let wt = add_worktree(&repo, "wt-manual", "aether/manual");
+        commit_file(&wt, "manual.txt", "manual merge\n");
+        let head = git_head(&repo.repo);
+        let tip = git_head(&wt);
+        let args = json!({
+            "folder": repo.repo, "only": ["aether/manual"], "base": "main",
+            "strategy": "merge", "verify": "none", "rebuild": false,
+        });
+        let apply = one_call("worktrees_integrate_apply", args.clone());
+        let h = harness(&[&apply, r#"{"say":"No se inició la fusión."}"#], &repo.root);
+        h.memory.cloud_enable_for_test(&repo.repo);
+        h.aether.bind_conversation("tui");
+        h.aether.set_edits_enabled(true).unwrap();
+        let plan = Call { tool: "worktrees_integrate_plan".into(), args: args.clone() };
+        let ToolOutcome::Result(raw) = h.aether.run_tool(&plan, 32_000) else { panic!("expected a read-only plan"); };
+        let plan: Value = serde_json::from_str(&raw).unwrap();
+        assert!(plan["blockers"].as_array().unwrap().is_empty());
+        assert!(plan["managedRestriction"].as_str().unwrap().contains("Git-only"));
+        let manual = &plan["manualAlternative"];
+        assert_eq!(manual["source"], "aether/manual");
+        assert_eq!(manual["base"], "main");
+        assert_eq!(manual["tip"], tip);
+        assert_eq!(manual["requiresWrittenConfirmation"], true);
+        for key in ["cleanup", "checks", "publish", "rebuild"] { assert_eq!(manual[key], false); }
+
+        for patch in [
+            json!({"verify":null}), json!({"verify":"quick"}), json!({"verify":"full"}),
+            json!({"strategy":"rebase"}), json!({"only":["aether/manual","other"]}),
+            json!({"only":[]}), json!({"rebuild":true}), json!({"rebuild":"false"}),
+            json!({"all_branches":true}), json!({"discard_ignored":true}),
+        ] {
+            let mut denied = args.clone();
+            denied.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let call = Call { tool: "worktrees_integrate_apply".into(), args: denied };
+            assert!(matches!(h.aether.run_tool(&call, 32_000), ToolOutcome::Result(s) if s.contains("Git-only")), "{patch}");
+        }
+        assert!(h.aether.question_expires().is_none());
+        let prompt = h.aether.say("Fusiona la rama aether/manual en main sin pruebas").unwrap().reply;
+        assert!(prompt.contains("git merge aether/manual") && prompt.contains("sin pruebas ni recompilación"), "{prompt}");
+        assert!(h.events.lock().unwrap().iter().any(|event| matches!(event,
+            AetherEvent::Confirm { title, .. } if title == "aether_project_process")));
+        assert_eq!(git_head(&repo.repo), head);
+        h.aether.say("no").unwrap();
+        assert_eq!(git_head(&repo.repo), head);
+        assert_eq!(git_head(&wt), tip);
+        assert!(h.memory.cloud_git_only(&repo.repo));
     }
 
     #[test]
