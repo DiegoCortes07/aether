@@ -2,7 +2,7 @@
 
 use super::{Step, MAX_STEPS};
 use crate::plain::plain;
-use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde_json::Value;
 
 pub(super) struct Reader<'a> {
@@ -42,6 +42,7 @@ impl<'a> Reader<'a> {
             PROFILE_CLAUDE => self.claude(event, steps),
             PROFILE_ANTIGRAVITY => self.antigravity(event, steps),
             PROFILE_GENTLE_SHELL => self.gentle_shell(event, steps),
+            PROFILE_OPENCODE => self.opencode(event, steps),
             _ => {}
         }
     }
@@ -139,6 +140,16 @@ impl<'a> Reader<'a> {
                 }
                 if message["stopReason"] == "error" { push(steps, "fails", name(&message["errorMessage"])); }
             }
+            _ => {}
+        }
+    }
+
+    fn opencode(&self, event: &Value, steps: &mut Vec<Step>) {
+        match name(&event["type"]) {
+            "text" if name(&event["part"]["type"]) == "text" => {
+                push(steps, "says", name(&event["part"]["text"]));
+            }
+            "error" => push(steps, "fails", name(&event["error"]["message"])),
             _ => {}
         }
     }

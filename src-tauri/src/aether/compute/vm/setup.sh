@@ -169,13 +169,15 @@ name_of() { case $1 in codex) echo Codex ;; claude) echo Claude ;; agy) echo Ant
 
 # Every account without administrator rights where someone already uses an agent, or one new account.
 AGENT_USERS=()
+OPENCODE_MODEL=''
+OPENCODE_USER=''
 choose_agent_accounts() {
   local home user
   for home in /home/*; do
     user=${home##*/}
     id "$user" >/dev/null 2>&1 && [ "$(home_of "$user")" = "$home" ] || continue
     [ "$user" != "$BUILD_USER" ] && [ ! -e "$(policy_of build "$user")" ] || continue
-    [ "$user" = "$AGENT_USER" ] || [ -e "$home/.config/aether-node-agent" ] || [ -d "$home/.codex" ] || [ -d "$home/.claude" ] || [ -d "$home/.gemini" ] || [ -d "$home/.gentle-shell" ] || continue
+    [ "$user" = "$AGENT_USER" ] || [ -e "$home/.config/aether-node-agent" ] || [ -d "$home/.codex" ] || [ -d "$home/.claude" ] || [ -d "$home/.gemini" ] || [ -d "$home/.gentle-shell" ] || [ -d "$home/.config/opencode" ] || continue
     if administrator "$user"; then note "La cuenta $user administra la máquina: ningún agente trabajará con ella."; continue; fi
     AGENT_USERS+=("$user")
   done
@@ -188,7 +190,7 @@ choose_agent_accounts() {
 
 # Installs what the person wants and is in no account yet, and signs in where a session is missing.
 agents() {
-  local agent user path name claude_user=''
+  local agent user path name claude_user='' model=''
   say 'Agentes'
   for agent in codex claude agy gentle-shell; do
     path=''; name=$(name_of "$agent")
@@ -212,6 +214,21 @@ agents() {
       note "$name: listo en la cuenta $user"
       [ "$agent" != claude ] || claude_user=$user
     else note "$name: instalado, pero sin sesión en la cuenta $user"; fi
+  done
+  # OpenCode is used only when the operator already installed and configured
+  # it. Its provider/model is account-specific and must never be guessed.
+  for user in "${AGENT_USERS[@]}"; do
+    path=$(program "$user" opencode)
+    [ -n "$path" ] || continue
+    ask "¿OpenCode ya está iniciado con la cuenta deseada en $user?" || continue
+    model=''
+    [ -t 0 ] || continue
+    read -r -p '  Modelo explícito de OpenCode (proveedor/modelo; vacío para omitir): ' model
+    [[ "$model" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { note 'Sin modelo provider/model: OpenCode no se añade.'; continue; }
+    OPENCODE_MODEL=$model
+    OPENCODE_USER=$user
+    note "OpenCode: listo en la cuenta $user con el modelo indicado"
+    break
   done
 }
 
@@ -301,6 +318,7 @@ else {
   for (const entry of found) {
     const [agent, program, model] = entry.split('\t');
     saved.agents[agent] = { model, sessionAlias: 'vm', ...saved.agents[agent], path: program };
+    if (agent === 'opencode') saved.agents[agent].model = model;
   }
 }
 fs.writeFileSync(`${file}.new`, JSON.stringify(saved, null, 2) + '\n', { mode: 0o600 });
@@ -414,7 +432,7 @@ verify() {
 const [role, user, reply] = process.argv.slice(2);
 let answer = {}; try { answer = JSON.parse(reply); } catch {}
 const facts = answer.result;
-const names = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', 'gentle-shell': 'Gentle Shell' };
+const names = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', opencode: 'OpenCode', 'gentle-shell': 'Gentle Shell' };
 let problem = '';
 if (!answer.ok) problem = `el programa de Aether no respondió bien (${answer.error?.reason ?? 'sin respuesta'})`;
 else if (!facts.systemd_persistent) problem = 'el sistema no pudo aislar un trabajo de prueba';
@@ -451,9 +469,13 @@ main() {
     read -r tag key <<<"${AGENT_KEYS[$index]}"
     index=$((index + 1))
     found=()
-    for agent in codex claude agy gentle-shell; do
+    for agent in codex claude agy gentle-shell opencode; do
       path=$(program "$user" "$agent")
-      [ -z "$path" ] || ! signed_in "$user" "$agent" "$path" || found+=("$agent"$'\t'"$path"$'\t'"${MODELS[$agent]}")
+      if [ "$agent" = opencode ]; then
+        [ -n "$path" ] && [ -n "$OPENCODE_MODEL" ] && [ "$user" = "$OPENCODE_USER" ] && found+=("$agent"$'\t'"$path"$'\t'"$OPENCODE_MODEL")
+      else
+        [ -z "$path" ] || ! signed_in "$user" "$agent" "$path" || found+=("$agent"$'\t'"$path"$'\t'"${MODELS[$agent]}")
+      fi
     done
     if [ ${#found[@]} = 0 ] && [ ! -e "$(policy_of agent "$user")" ]; then note "La cuenta $user no tiene ningún agente con sesión; Aether no la usará."; continue; fi
     say "Preparando la cuenta $user"

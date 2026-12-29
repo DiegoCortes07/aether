@@ -53,7 +53,7 @@ impl Failure {
 
 pub(super) fn invitation(r: &Record) -> String {
     if Failure::from_build(r).is_none() { return String::new(); }
-    format!("\nPara encargar una corrección, elige Codex, Claude, Antigravity o Gentle Shell. Dime el agente y el ID de la nube {:.8}. No he enviado ningún encargo.", r.id())
+    format!("\nPara encargar una corrección, elige Codex, Claude, Antigravity, OpenCode o Gentle Shell. Dime el agente y el ID de la nube {:.8}. No he enviado ningún encargo.", r.id())
 }
 
 // Never pass a line of tool output to another agent. Only reconstruct known diagnostic identifiers.

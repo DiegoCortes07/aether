@@ -12,7 +12,7 @@ Una VM Linux queda lista para compilar y para usar agentes con un archivo que se
    sudo bash aether-vm.sh
    ```
 
-   Pregunta qué agentes quieres usar y abre el inicio de sesión de cada uno. Las sesiones quedan en la VM; Aether no las ve ni las copia.
+   Pregunta qué agentes quieres usar y abre el inicio de sesión de los que instala. OpenCode solo se añade si ya está instalado y tú confirmas que esa cuenta tiene la sesión deseada; entonces debes indicar su modelo exacto `proveedor/modelo`. Si lo omites, esa cuenta no podrá usar OpenCode. Las sesiones quedan en la VM; Aether no las ve ni las copia.
 4. Copia la línea `aether-vm1:…:fin` que aparece al final y pégala sola en el chat de Aether, aunque ocupe varios renglones. Al enviarla autorizas la conexión y el acceso al proyecto.
 
 El mismo comando se puede repetir cuando quieras: conserva cuentas, sesiones y trabajos, y solo añade lo que falta. Repítelo cuando Aether avise de que el programa de la máquina es de otra versión, o para añadir un agente.
@@ -25,6 +25,7 @@ Antes de cambiar el sistema, el instalador comprueba las cuentas reservadas `aet
 - Node 24 y Rust estables en `/usr`, descargados de sus sitios oficiales y comprobados con su SHA-256.
 - Una cuenta para compilar, `aether-build`, sin sesiones ni red durante el trabajo.
 - Una cuenta para agentes. Si alguien ya usa uno en la VM con una cuenta sin permisos de administrador, se usa esa (hasta tres). Ninguna cuenta que administre la máquina se usa para agentes.
+- OpenCode no se instala ni inicia sesión por el instalador: configura y autentica OpenCode tú en la cuenta de agente, y vuelve a ejecutar el instalador para elegir un modelo explícito. No se supone un proveedor ni un modelo.
 - Una clave por cuenta, limitada a hablar con `aether-node` en su función: sin intérprete libre, transferencia libre de archivos ni túneles. Solo la de agentes permite abrir la terminal contenida de un encargo. Quien tenga esa clave puede tomar el control del agente; sus conversaciones se guardan en la VM. La mitad privada no sale del PC, en `compute/compute-ssh-keys/` de la carpeta de datos de Aether.
 - Una copia de Git del proyecto y las dependencias para compilar sin red. Se ponen al día cada vez que la VM arranca. Si el proyecto no se puede descargar sin contraseña, la copia empieza vacía y Aether envía el código desde el PC.
 - En una VM de Google, un temporizador que la apaga 8 horas después de cada encendido, aunque el PC esté apagado.

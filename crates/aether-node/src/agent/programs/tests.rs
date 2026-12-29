@@ -2,6 +2,8 @@ use super::*;
 use crate::agent::{AgentPolicy, ProjectPolicy};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
+const OPENCODE_ID: &str = "ses_0123456789abcdef0123456789abcdef";
+
 fn program() -> AgentProgram {
     AgentProgram { path: "/usr/local/bin/agent".into(), home: None, version: None, model: "model-1".into(), session_alias: "work".into() }
 }
@@ -74,6 +76,14 @@ fn an_agent_needs_a_safe_path_model_and_label() {
     own_folder.home = Some("/srv/login".into());
     assert!(own_folder.validate("claude").is_ok());
     assert!(own_folder.validate("agy").is_err(), "Antigravity has no option for another folder");
+    let mut opencode = program();
+    assert!(opencode.validate(PROFILE_OPENCODE).is_err(), "OpenCode needs a provider/model id");
+    opencode.model = "openai/gpt-5.1".into();
+    assert!(opencode.validate(PROFILE_OPENCODE).is_ok());
+    for model in ["gpt-5.1", "openai/", "openai/gpt/latest", "openai/$(cmd)"] {
+        opencode.model = model.into();
+        assert!(opencode.validate(PROFILE_OPENCODE).is_err(), "{model}");
+    }
 }
 
 #[test]
@@ -124,8 +134,47 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
 }
 
 #[test]
+fn opencode_uses_its_json_cli_protocol_and_never_confuses_session_alias_with_session_id() {
+    let config = program();
+    let fresh = arguments(PROFILE_OPENCODE, &config, None, "").unwrap();
+    assert_eq!(fresh, ["run", "--standalone", "--model", "model-1", "--format", "json"]);
+    let id = "ses_0123456789abcdef0123456789abcdef";
+    let resumed = arguments(PROFILE_OPENCODE, &config, Some(id), "").unwrap();
+    assert_eq!(resumed, ["--session", id]);
+    assert!(arguments(PROFILE_OPENCODE, &config, Some("vm"), "").is_err());
+}
+
+#[test]
+fn opencode_only_completes_after_a_final_stop_event() {
+    let intermediate = format!("{}\n", json!({"type":"step_finish","part":{"reason":"tool-calls"}}));
+    let final_stop = format!("{}\n", json!({"type":"step_finish","part":{"reason":"stop"}}));
+    assert_eq!(closing_event(PROFILE_OPENCODE, intermediate.as_bytes()), Closing::Other);
+    assert_eq!(closing_event(PROFILE_OPENCODE, final_stop.as_bytes()), Closing::Done);
+    assert_eq!(closing_event(PROFILE_OPENCODE, format!("{final_stop}{intermediate}").as_bytes()), Closing::Other,
+        "a later nonterminal event must not inherit an earlier success");
+}
+
+#[test]
+fn opencode_only_gets_its_scoped_writable_data_and_state_folders() {
+    let root = scratch("opencode-home");
+    let home = scratch_in(&root, "home");
+    let state = scratch_in(&root, "state");
+    let checkout = scratch_in(&state, "checkout");
+    let runtime = scratch_in(&root, "runtime");
+    prepare_home(&home, PROFILE_OPENCODE, &program(), false).unwrap();
+    let args = contained(PROFILE_OPENCODE, &home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    for folder in [".local/share/opencode", ".local/state/opencode"] {
+        let path = home.join(folder);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(args.windows(3).any(|a| a[0] == "--bind" && Path::new(&a[1]) == path && a[2] == a[1]));
+    }
+    assert!(!args.iter().any(|arg| arg.contains(".opencode")), "installed binaries stay read-only");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_containment_hides_the_node_and_opens_only_the_checkout_and_the_login() {
-    let args = contained(Path::new("/home/a"), Path::new("/home/a/.local/state/aether-node-agent"),
+    let args = contained(PROFILE_CODEX, Path::new("/home/a"), Path::new("/home/a/.local/state/aether-node-agent"),
         Path::new("/home/a/.local/state/aether-node-agent/runs/r/1/checkout"), Path::new("/run/user/7"),
         None, None, false, &|path| Ok(!path.ends_with(".codex"))).unwrap().join(" ");
     for hidden in ["/home/a/.local/state/aether-node-agent", "/home/a/.config/aether-node-agent", "/home/a/.ssh", "/run/user/7"] {
@@ -159,7 +208,7 @@ fn fresh_profile_folders_are_private_and_only_writable_where_allowed() {
     }
     assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o755);
     assert_eq!(fs::read(cache.join("keep")).unwrap(), b"original");
-    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    let args = contained(PROFILE_GENTLE_SHELL, &home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
     for folder in [".pi", ".gentle-shell", ".local/share/gentle-shell"] {
         let path = home.join(folder);
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
@@ -215,7 +264,7 @@ fn fresh_profile_folders_allow_agent_bootstrap_but_not_writes_to_parents() {
     let checkout = scratch_in(&state, "checkout");
     let runtime = scratch_in(&home, "runtime");
     prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false).unwrap();
-    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    let args = contained(PROFILE_GENTLE_SHELL, &home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
     let script = r#"set -e
         mkdir "$1/.gentle-shell/agent" "$1/.pi/gentle-ai" "$1/.local/share/gentle-shell/data" "$1/.cache/work"
         for p in "$1" "$1/.local" "$1/.local/share"; do
@@ -239,7 +288,7 @@ fn a_contained_process_writes_in_the_checkout_and_reaches_nothing_of_the_node() 
     for secret in [home.join(".config/aether-node-agent/policy.json"), home.join(".ssh/authorized_keys"), state.join("other"), runtime.join("bus")] { fs::write(secret, "secret").unwrap(); }
     let script = r#"cd "$1" && echo ok > made; echo ok > "$2/.gemini/login"; echo no > "$2/.bashrc"; echo no > /usr/bin/x
         for hidden in "$2/.config/aether-node-agent/policy.json" "$2/.ssh/authorized_keys" "$2/.local/state/aether-node-agent/other" "$3/bus"; do [ -e "$hidden" ] && echo "$hidden" >> "$1/seen"; done; true"#;
-    let output = Command::new(BWRAP).args(contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap())
+    let output = Command::new(BWRAP).args(contained(PROFILE_CODEX, &home, &state, &checkout, &runtime, None, None, false, &directory).unwrap())
         .args(["/bin/sh", "-c", script, "sh"]).args([&checkout, &home, &runtime]).output();
     match output {
         Ok(output) if output.status.success() => {
@@ -261,25 +310,30 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
     fs::create_dir(state.join("sessions")).unwrap();
     fs::set_permissions(state.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
     let id = "01940baa-b63a-724a-81a1-3ea5267d0ff0";
-    for (profile, flags) in [
-        ("codex", format!("resume {id} --sandbox workspace-write --ask-for-approval on-request")),
-        ("claude", format!("--resume {id} --permission-mode acceptEdits --strict-mcp-config --settings {CLAUDE_SETTINGS}")),
-        ("agy", format!("--conversation {id} --mode accept-edits --sandbox")),
-        ("gentle-shell", format!("--isolated -- --session-dir {}/sessions --session {id} --no-mcp", state.display())),
+    for (profile, flags, model) in [
+        ("codex", format!("resume {id} --sandbox workspace-write --ask-for-approval on-request"), "model-1"),
+        ("claude", format!("--resume {id} --permission-mode acceptEdits --strict-mcp-config --settings {CLAUDE_SETTINGS}"), "model-1"),
+        ("agy", format!("--conversation {id} --mode accept-edits --sandbox"), "model-1"),
+        (PROFILE_OPENCODE, format!("--session {OPENCODE_ID}"), "openai/gpt-test"),
+        ("gentle-shell", format!("--isolated -- --session-dir {}/sessions --session {id} --no-mcp", state.display()), "model-1"),
     ] {
-        let build = |id: &str| interactive(profile, &program(), &state, &checkout, id);
+        let config = AgentProgram { model: model.into(), ..program() };
+        let session = if profile == PROFILE_OPENCODE { OPENCODE_ID } else { id };
+        let build = |id: &str| interactive(profile, &config, &state, &checkout, id);
         assert!(build("--help").is_err());
         if !Path::new(BWRAP).is_file() {
-            assert!(build(id).is_err());
+            assert!(build(session).is_err());
             continue;
         }
-        let cmd = build(id).unwrap();
+        let cmd = build(session).unwrap();
         assert_eq!(cmd.get_program(), BWRAP);
         let args = cmd.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ");
         assert!(args.contains("--unshare-pid") && args.contains("--proc /proc") && !args.contains("--new-session"));
-        assert!(args.ends_with(&format!("-- /usr/local/bin/agent {flags} --model model-1")));
-        let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..program() };
-        assert!(interactive(profile, &unsafe_home, &state, &checkout, id).is_err());
+        let expected = if profile == PROFILE_OPENCODE { format!("-- /usr/local/bin/agent {flags}") }
+            else { format!("-- /usr/local/bin/agent {flags} --model model-1") };
+        assert!(args.ends_with(&expected), "{args}");
+        let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..config };
+        assert!(interactive(profile, &unsafe_home, &state, &checkout, session).is_err());
     }
     fs::remove_dir_all(state).unwrap();
 }
@@ -325,7 +379,7 @@ fn mounts_refuse_links_including_dangling_and_intermediate_ones() {
     let state = scratch_in(&home, "state");
     let checkout = scratch_in(&state, "checkout");
     let login = scratch_in(&home, "login");
-    let build = || contained(&home, &state, &checkout, &home.join("runtime"), Some(&login), None, true, &directory);
+    let build = || contained(PROFILE_CODEX, &home, &state, &checkout, &home.join("runtime"), Some(&login), None, true, &directory);
     let args = build().unwrap();
     let p = login.to_str().unwrap();
     assert!(args.windows(3).any(|w| w == ["--bind", p, p]));

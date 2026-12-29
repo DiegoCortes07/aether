@@ -15,14 +15,16 @@ pub const VERSION: u8 = 1;
 pub const PROFILE_CODEX: &str = "codex";
 pub const PROFILE_CLAUDE: &str = "claude";
 pub const PROFILE_ANTIGRAVITY: &str = "agy";
+pub const PROFILE_OPENCODE: &str = "opencode";
 pub const PROFILE_GENTLE_SHELL: &str = "gentle-shell";
 
 /// Every agent a node can run, with the same ids Aether uses on the PC: id, name shown to the user, recipe name and
 /// the command the approval describes. The node adds the fixed flags of each one.
-const PROFILES: [(&str, &str, &str, [&str; 2]); 4] = [
+const PROFILES: [(&str, &str, &str, [&str; 2]); 5] = [
     (PROFILE_CODEX, "Codex", "codex-agent", ["codex", "exec"]),
     (PROFILE_CLAUDE, "Claude", "claude-agent", ["claude", "--print"]),
     (PROFILE_ANTIGRAVITY, "Antigravity", "agy-agent", ["agy", "--input-format=stream-json"]),
+    (PROFILE_OPENCODE, "OpenCode", "opencode-agent", ["opencode", "run"]),
     (PROFILE_GENTLE_SHELL, "Gentle Shell", "gentle-shell-agent", ["gentle-shell", "--print"]),
 ];
 
@@ -211,7 +213,7 @@ mod tests {
 
     #[test]
     fn each_agent_has_its_own_fixed_task_and_none_passes_for_another() {
-        assert_eq!(profiles().collect::<Vec<_>>(), ["codex", "claude", "agy", "gentle-shell"]);
+        assert_eq!(profiles().collect::<Vec<_>>(), ["codex", "claude", "agy", "opencode", "gentle-shell"]);
         for profile in profiles() {
             let spec = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", profile, "Fix the parser.", 9_000_000).unwrap();
             assert_eq!(recipe_profile(&spec.run.recipe.name), Some(profile));
@@ -226,6 +228,9 @@ mod tests {
             }
         }
         assert_eq!(profile_name("agy"), Some("Antigravity"));
+        assert_eq!(profile_name(PROFILE_OPENCODE), Some("OpenCode"));
+        assert_eq!(recipe_name(PROFILE_OPENCODE), Some("opencode-agent"));
+        assert_eq!(recipe_profile("opencode-agent"), Some(PROFILE_OPENCODE));
         assert_eq!((recipe_profile("release"), recipe_name("gemini"), profile_name("")), (None, None, None));
     }
 

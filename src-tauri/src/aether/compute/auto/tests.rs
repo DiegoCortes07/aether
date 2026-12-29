@@ -17,7 +17,7 @@ type Account = (&'static str, &'static str, Role, &'static [(&'static str, &'sta
 
 /// Two accounts of one VM: every agent in the first one, builds in the second.
 pub(super) const VM: &[Account] = &[
-    ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus"), ("agy", "gemini"), ("gentle-shell", "sonnet")]),
+    ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus"), ("agy", "gemini"), ("opencode", "openai/gpt-test"), ("gentle-shell", "sonnet")]),
     ("nube-compila", HOST, Role::Build, &[]),
 ];
 
@@ -763,13 +763,22 @@ fn nobody_waits_for_ever_for_a_machine_that_is_off() {
 #[test]
 fn a_task_is_one_line_for_a_known_agent_and_never_a_forbidden_one() {
     let named = |name| Work::agent(Some(name), "Revisa");
-    for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("Gentle Shell", "gentle-shell")] {
+    for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("OpenCode", "opencode"), ("Gentle Shell", "gentle-shell")] {
         assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into() });
     }
     assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into() });
     assert!(named("gemini").unwrap_err().contains("gentle-shell"));
     assert!(Work::agent(None, " \n ").is_err());
     assert!(Work::agent(None, &"palabra ".repeat(600)).unwrap_err().contains("4096"));
+}
+
+#[test]
+fn an_explicit_opencode_request_selects_only_a_ready_opencode_profile() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("OpenCode"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_eq!(plan.job, Job::Agent { profile: "opencode", task: "Revisa".into() });
+    assert_eq!(plan.target.profile.as_ref().map(|profile| profile.model.as_str()), Some("openai/gpt-test"));
 }
 
 #[test]

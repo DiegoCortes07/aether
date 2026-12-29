@@ -29,6 +29,13 @@ fn the_last_message_of_each_agent_is_its_answer() {
         json!({"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"no"}]}}),
         json!({"type":"agent_settled","aborted":false}),
     ]), say("Done\nnow"));
+    assert_eq!(answer("opencode", &[
+        json!({"type":"text","part":{"type":"text","text":"Done "}}),
+        json!({"type":"tool_use","part":{"type":"tool","tool":"bash","state":{"status":"completed"}}}),
+        json!({"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls"}}),
+        json!({"type":"text","part":{"type":"text","text":"now"}}),
+        json!({"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}),
+    ]), say("Done now"));
     for profile in ["codex", "claude", "agy", "gentle-shell"] { assert_eq!(answer(profile, &[]), None, "{profile}"); }
 }
 
@@ -44,6 +51,12 @@ fn an_error_of_the_provider_is_not_shown_as_an_answer() {
         json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429","content":[]}}),
         json!({"type":"agent_settled","aborted":false}),
     ]), fail("429"));
+    assert_eq!(answer("opencode", &[
+        json!({"type":"text","part":{"type":"text","text":"partial"}}),
+        json!({"type":"error","error":{"type":"provider.quota","message":"Usage limit reached"}}),
+    ]), fail("Usage limit reached"));
+    assert_eq!(answer("opencode", &[json!({"type":"text","part":{"type":"text","text":"partial"}})]), None,
+        "text without the terminal stop is not a complete answer");
 }
 
 #[test]

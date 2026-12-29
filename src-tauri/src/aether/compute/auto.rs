@@ -67,7 +67,7 @@ impl Work {
     pub fn agent(name: Option<&str>, task: &str) -> Result<Self, String> {
         let profile = name.map(str::trim).filter(|name| !name.is_empty()).map(|name| {
             continuity::agent_id(&name.to_lowercase().replace([' ', '_'], "-"))
-                .ok_or("en la nube trabajan codex, claude, antigravity y gentle-shell; elige uno de ellos")
+                .ok_or("en la nube trabajan codex, claude, antigravity, opencode y gentle-shell; elige uno de ellos")
         }).transpose()?;
         // The machine takes the task in one line.
         let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -248,8 +248,10 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
             Work::Agent { profile, task } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
-                for (rank, id) in PREFERRED.into_iter().enumerate() {
-                    if ready.contains_key(id) && profile.is_none_or(|wanted| wanted == id) {
+                // An explicit choice may name a supported agent outside the automatic order.
+                let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
+                for (rank, id) in preferred.iter().copied().enumerate() {
+                    if ready.contains_key(id) {
                         found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone() }));
                     }
                 }

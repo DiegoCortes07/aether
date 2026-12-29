@@ -21,7 +21,7 @@ pub(super) mod suspension;
 mod tests;
 
 pub(super) const HELP: &str = concat!(
-    "/llevar [@\"ruta del proyecto\"] <equipo> <codex|claude|antigravity|gentle-shell> [SHA completo] -- <resumen sin secretos>\n",
+    "/llevar [@\"ruta del proyecto\"] <equipo> <codex|claude|antigravity|opencode|gentle-shell> [SHA completo] -- <resumen sin secretos>\n",
     "/llevar ver <id> · actualizar <id> · cancelar <id> <huella> · /ausencia\n",
     "/llevar comprobar <id> <huella> <usuario> <alias-sesión> sin-pago (consulta por SSH sin enviar el resumen)\n",
     "/llevar suspender <id> <huella de pausa> (solo al agotar cuota)\n",
