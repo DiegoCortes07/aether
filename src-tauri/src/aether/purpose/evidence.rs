@@ -223,8 +223,8 @@ impl<'a> Probe<'a> {
                 event.project.as_deref().is_some_and(|p| project.as_deref().is_none_or(|r| assistant::norm(p) != assistant::norm(r)))) {
                 continue;
             }
-            let link = Link::Session { source, id: row.id.clone(), project: project.clone() };
             let aliases = vec![row.agent.clone(), source.clone()];
+            let link = Link::Session { source, id: row.id.clone(), project: project.clone() };
             let mission = agents::evidence_mission_id(&own, project.as_deref(), &self.missions);
             out.push(Candidate { link, aliases, live: row.live_at(self.now), mission });
         }
