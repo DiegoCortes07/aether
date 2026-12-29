@@ -9,6 +9,8 @@ use crate::persistence::{purposes::{Purpose, Scope}, Memory};
 use serde_json::{json, Value};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
+mod live;
+
 const ENGINES: [&str; 4] = ["claude", "openai", "agy", "opencode"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

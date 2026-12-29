@@ -726,4 +726,4 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod perf;
+pub(super) mod perf;
