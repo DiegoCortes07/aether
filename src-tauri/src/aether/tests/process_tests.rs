@@ -290,7 +290,14 @@ fn git_only_still_refuses_builds_and_servers_through_project_process() {
         let (r, repo) = project_chat(command);
         r.memory.cloud_enable_for_test(&repo.repo);
         r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se inició el proceso."}"#.into());
-        r.aether.say(command).unwrap();
+        let reply = r.aether.say(command).unwrap();
+        if command == "cargo build" {
+            use crate::aether::build_location::{QUESTION, CHOICE_OPTIONS};
+            assert_eq!(reply.reply, QUESTION);
+            assert!(r.prompts().is_empty() && r.aether.process_indicator().is_none());
+            // Choosing this PC must not let project_process bypass the Git-only build recipe.
+            r.aether.say(CHOICE_OPTIONS[0]).unwrap();
+        }
         assert!(r.events().iter().any(|event| matches!(event,
             AetherEvent::Tool { tool, ok: false, summary }
                 if tool == "project_process" && summary.contains("Git-only"))), "{command}");
