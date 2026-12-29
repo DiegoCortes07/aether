@@ -94,6 +94,7 @@ struct Journal {
     index: projection::Index,
     attachment: bool,
     original: Option<String>,
+    desktop_question: Option<i64>,
     selection: Option<Result<recall::Selection, String>>,
     purposes: Option<(crate::persistence::purposes::Scope, i64)>,
     purpose_reads: std::collections::BTreeSet<i64>,
@@ -219,6 +220,7 @@ impl State {
         let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
+        journal.desktop_question = None;
         journal.partial_saved = false;
         journal.pending = None;
         journal.scope = None;
@@ -396,6 +398,11 @@ impl State {
         active.pending.as_ref().map_or_else(|| !active.attachment && !engine.is_direct_api(), |f| !f.volatile)
     }
 
+    /// The unnamed chat uses a separate row space. Its question only
+    /// bounds searches during this turn, never the next turn's history.
+    pub fn set_desktop_question(&self, id: Option<i64>) { self.0.lock().unwrap().desktop_question = id; }
+    pub fn desktop_question(&self) -> Option<i64> { self.0.lock().unwrap().desktop_question }
+
     /// The model cannot name a chat, run a search or change scope.
     pub fn offer_original(&self, original: Option<&str>) {
         let mut journal = self.0.lock().unwrap();
@@ -542,6 +549,7 @@ impl Drop for Turn<'_> {
         journal.scope = None;
         journal.index = projection::Index::default();
         journal.original = None;
+        journal.desktop_question = None;
         journal.selection = None;
         journal.purposes = None;
         journal.purpose_reads.clear();

@@ -148,7 +148,10 @@ impl Aether {
                 if let Some(query) = query {
                     // When the question has a saved id, don't use it as
                     // evidence for its own answer.
-                    let prior = self.current_turn_id.lock().unwrap().unwrap_or(i64::MAX);
+                    let prior = match key.as_ref() {
+                        Some(_) => *self.current_turn_id.lock().unwrap(),
+                        None => self.thread.portable.desktop_question(),
+                    }.unwrap_or(i64::MAX);
                     let rows = page(before.min(prior), SEARCH_TURNS + 1)?;
                     return search(&rows, query, now, notice.as_deref(), budget).ok_or_else(unavailable);
                 }

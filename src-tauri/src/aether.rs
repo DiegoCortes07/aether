@@ -1550,10 +1550,10 @@ Vuelve a preguntarme en un momento.");
 }
 
 /// Turn storage for one conversation: the desktop's own table when `conversation` is unset, a named one otherwise.
-fn record_turn(m: &crate::persistence::Memory, conversation: Option<&String>, role: &str, text: &str, ts: u64) -> Result<Option<i64>, String> {
+fn record_turn(m: &crate::persistence::Memory, conversation: Option<&String>, role: &str, text: &str, ts: u64) -> Result<i64, String> {
     let id = match conversation {
-        None => { m.aether_add_turn(role, text, ts)?; None }
-        Some(key) => Some(m.insert_chat_turn(key, role, text, ts)?),
+        None => m.insert_desktop_turn(role, text, ts)?,
+        Some(key) => m.insert_chat_turn(key, role, text, ts)?,
     };
     continuous::record(m, conversation.map(String::as_str), role, text);
     Ok(id)
@@ -3331,9 +3331,16 @@ impl Aether {
                     let id = m.insert_chat_turn_with_images(chat, stored, crate::collector::now_ms(), &engine.images()[..current_images], &attached.ordinals)
                         .map_err(|_| AssistantError::new("memory_write", "No se pudo guardar el mensaje con sus imágenes."))?;
                     continuous::record(m, Some(chat), "user", stored);
-                    Ok(Some(id))
+                    Ok(id)
                 } else { record_turn(m, key.as_ref(), "user", stored, crate::collector::now_ms()) };
-                *self.current_turn_id.lock().unwrap() = saved.as_ref().ok().copied().flatten();
+                let row = saved.as_ref().ok().copied();
+                if key.is_some() {
+                    *self.current_turn_id.lock().unwrap() = row;
+                } else {
+                    // Desktop rowids must never become named chat IDs for edits,
+                    // purposes, provider sessions or verification receipts.
+                    self.thread.portable.set_desktop_question(row);
+                }
                 if matches!(pin, continuous::PinResult::Saved | continuous::PinResult::Removed) {
                     let failed = || AssistantError::new("memory_write", "No se pudo guardar el cambio de hechos fijados.");
                     saved.map_err(|_| failed())?;

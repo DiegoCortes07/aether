@@ -841,6 +841,24 @@ fn chat_history_search_uses_the_desktop_table_without_matching_or_returning_mask
 }
 
 #[test]
+fn desktop_history_search_does_not_quote_the_question_as_its_own_evidence() {
+    let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[
+        r#"{"say":"","calls":[{"tool":"chat_history","args":{"query":"marfil"}}]}"#,
+        r#"{"say":"Quedó en el estante 4."}"#,
+    ], false);
+    r.memory.aether_add_turn("aether", "Marfil: estante 4.", 1).unwrap();
+    r.aether.say("Busca el dato Marfil. PREGUNTA_ACTUAL").unwrap();
+    let prompts = r.prompts();
+    let result = prompts.last().unwrap().rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(result.contains("estante 4") && !result.contains("PREGUNTA_ACTUAL"), "{result}");
+    assert!(r.aether.current_turn_id.lock().unwrap().is_none(), "a desktop row is not a named chat ID");
+    let later = history_page(&r.aether, serde_json::json!({"query":"marfil"}), 2_000);
+    assert_eq!(later["turns"].as_array().unwrap().len(), 2, "{later}");
+    assert!(later.to_string().contains("PREGUNTA_ACTUAL"), "the boundary applies only to that turn");
+    assert!(r.memory.conversation_list("tui").is_empty());
+}
+
+#[test]
 fn chat_history_query_honors_small_budgets_without_skipping_matches_or_changing_the_default_page() {
     let r = rig(&[]);
     let mut wanted = Vec::new();
