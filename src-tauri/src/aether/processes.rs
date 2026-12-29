@@ -17,7 +17,7 @@ mod git;
 mod launch;
 mod routing;
 pub(super) use launch::Plan;
-pub(super) use routing::{direct_tool, NUDGE};
+pub(super) use routing::{direct_tool, routine_hint, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 
 /// Use the execution grammar itself so every supported build spelling gets the same destination check.

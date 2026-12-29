@@ -5084,7 +5084,7 @@ impl Aether {
                 "recommend_agent" | "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start");
             // Even fetch:false may invoke gh to list open PRs. Proposal preparation is local.
             if launch || call.tool == "git_status" {
-                if let Some(tool) = processes::direct_tool(confirmation_input) {
+                if let Some(tool) = processes::routine_hint(confirmation_input) {
                     if launch {
                         return self.refuse_before_dispatch(&call.tool, &format!(
                             "Usa {tool} en este chat, sin iniciar otro agente. Respeta las restricciones y confirmaciones de la herramienta."
