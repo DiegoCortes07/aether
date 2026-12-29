@@ -83,3 +83,29 @@ fn compact_prompt_routes_multi_agent_status_without_duplicate_reads() {
         assert!(prefix.contains(rule), "missing status guidance: {rule}");
     }
 }
+
+#[test]
+fn saved_chat_answers_use_retrieved_purpose_data_without_external_engram_claims() {
+    let prefix = stable_prompt_prefix();
+    for rule in [
+        "Saved chat memory is independent of Engram",
+        "lead with the current decision or preference",
+        "Para consultar recuerdos de proyecto en Engram",
+    ] {
+        assert!(prefix.contains(rule), "missing saved-purpose answer guidance: {rule}");
+    }
+}
+
+#[test]
+fn saved_chat_answers_native_guidance_avoids_external_engram_claims() {
+    for engine in ["claude", "openai", "agy", "opencode"] {
+        let rules = super::native_tools::turn_rules_str(engine);
+        for rule in [
+            "Saved chat memory is independent of Engram",
+            "If purpose_read suffices",
+            "unless requested or material",
+        ] {
+            assert!(rules.contains(rule), "{engine}: missing saved-purpose answer guidance: {rule}");
+        }
+    }
+}

@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 89] = [
+pub(crate) const COMMANDS: [Command; 90] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -98,7 +98,7 @@ pub(crate) const COMMANDS: [Command; 89] = [
     Command { name: "roots", usage: "/roots [add|remove <ruta>]", about: "carpetas raíz de trabajo: lista, añade o quita (add y remove piden confirmación)", takes_args: true },
     // After `status`, `send` and `stop`: `/s`, `/se` and `/st` still complete to `/status`, `/send` and `/status`.
     Command { name: "setup", usage: "/setup", about: "diagnóstico del entorno y cómo configurar proveedor, claves y raíces", takes_args: false },
-    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa al terminar, pedir permiso o reposo; en chat: «avísame cuando termine #etiqueta»", takes_args: true },
     Command { name: "web", usage: "/web [modo|proveedor|clave-archivo|sin-clave|probar]", about: "búsqueda web: modo auto, preguntar, siempre o local; proveedor auto, exa o tavily", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.
@@ -160,9 +160,10 @@ pub(crate) const COMMANDS: [Command; 89] = [
     Command { name: "clone", usage: "/clone", about: "clona la conversación completa en una nueva", takes_args: false },
     // Last of their letters: `/a` and `/v` keep the completions they had.
     Command { name: ATTACH, usage: "/adjuntar [ruta]", about: "adjunta imágenes al mensaje: elige los archivos, o di la ruta de uno", takes_args: true },
-    Command { name: "vision", usage: "/vision [auto|texto|off|<motor> [modelo]]", about: "quién lee las imágenes cuando el modelo no las ve (se guarda)", takes_args: true },
+    Command { name: "vision", usage: "/vision [auto|texto|off|ui on|ui off|<motor> [modelo]]", about: "quién lee imágenes e inspección visual opt-in de la UI (se guarda)", takes_args: true },
     Command { name: "processes", usage: "/processes [id]", about: "procesos y salida; /procesos o «mata el servidor»", takes_args: true },
     Command { name: "kill", usage: "/kill <id>", about: "detiene el proceso y sus hijos (/processes para ver sus ids)", takes_args: true },
+    Command { name: "triage", usage: "/triage [off|auto|<motor> [modelo]]", about: "triaje auxiliar de seguimiento (solo APIs directas o local; off por defecto)", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 

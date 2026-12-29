@@ -64,7 +64,7 @@ impl Chat {
         let estimated = turns.iter().map(|(_, t)| tokens(t)).sum::<usize>() + tokens(memory);
         let token_budget = estimated * 100 / percent;
         let limit = token_budget * 3 + 2 + question.len();
-        Budget { limit, results_limit: limit, history_scale: limit, reply: 0, margin: 0, catalog: 0, persistent_chat: false }
+        Budget { limit, results_limit: limit, history_scale: limit, reply: 0, margin: 0, catalog: 0, persistent_chat: false, has_purpose_index: false }
     }
 
     fn open(&mut self, question: &str) -> i64 {
@@ -276,7 +276,7 @@ fn only_direct_text_api_engines_are_apt() {
         assert!(ProviderSynthesizer::new(engine, Some(provider), Limits::default(), &stop).is_none(), "{engine}");
     }
     assert!(ProviderSynthesizer::new("deepseek", None, Limits::default(), &stop).is_none());
-    for engine in ["deepseek", "anthropic-api", "openai-api"] {
+    for engine in ["deepseek", "anthropic-api", "openai-api", "local"] {
         let provider: Arc<dyn Provider> = Arc::new(Echo("api"));
         let synth = ProviderSynthesizer::new(engine, Some(provider), Limits::default(), &stop).expect(engine);
         assert_eq!(synth.label(), ("api".to_owned(), "m".to_owned()));

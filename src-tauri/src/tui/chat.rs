@@ -379,6 +379,8 @@ pub(super) struct Log {
     plan_open: bool,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
+    /// Strictly monotonic mutation revision for `ChatFrame` validation (never decremented, immune to ABA).
+    revision: u64,
     /// `pushed` when the running turn started; nothing at rest. Its newest calls have a row of their own (`Fold::Live`).
     live_from: Option<usize>,
     /// The terminal text filter for a `SayDelta` draft awaiting `Say`.
@@ -394,6 +396,52 @@ pub(super) struct Log {
     resend: bool,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
+    /// Only coordinates and a change marker from the last frame, never a copy of its text.
+    last_view: std::cell::Cell<Option<ChatFrame>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChatFrame {
+    revision: u64,
+    offset: usize,
+    error: Option<usize>,
+    banner: Option<u64>,
+    choices: Option<usize>,
+    confirm: Option<usize>,
+    progress: Option<(usize, usize, u64)>,
+    dispatch_refusal: Option<&'static str>,
+}
+
+impl ChatFrame {
+    fn progress_key(lines: &[ratatui::text::Line<'_>]) -> u64 {
+        let mut marker = std::collections::hash_map::DefaultHasher::new();
+        for line in lines {
+            for span in &line.spans { span.content.hash(&mut marker); }
+        }
+        marker.finish()
+    }
+
+    /// The header also holds ordinary status and command results. Recognize short local
+    /// diagnostics/refusals/blockers only. A changed note must be painted again before it can be quoted.
+    fn banner_key(text: &str) -> Option<u64> {
+        if text.len() > 640 || text.chars().any(char::is_control) { return None; }
+        let lower = text.trim_start().to_lowercase();
+        let diagnostic_prefix = [
+            "no pude ", "no se pudo ", "no se pudieron ", "no encontré ", "no encuentro ",
+            "no hay ", "sin chat ", "error:", "error al ", "falló ", "fallo ", "failed to ",
+            "warning:", "aviso:", "advertencia:", "uso:", "hay una confirmación pendiente",
+            "resuelve la pregunta pendiente", "la prueba no se ejecutó", "despacho rechazado",
+            "tu mensaje tiene ", "blocked:", "refused:", "denied:",
+        ].iter().any(|start| lower.starts_with(start));
+        let diagnostic_phrase = [
+            "bloquea la red", "requiere /", "requires a local", "no está disponible",
+            "no es válido", "no permitido", "rechazado", "denegado", "caducado",
+        ].iter().any(|needle| lower.contains(needle));
+        if !diagnostic_prefix && !diagnostic_phrase { return None; }
+        let mut marker = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut marker);
+        Some(marker.finish())
+    }
 }
 
 /// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
@@ -753,6 +801,15 @@ impl Log {
         self.pushed
     }
 
+    /// Strictly monotonic mutation revision for visible-frame validation.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// A turn starts here, or the one that ran ended.
     pub(super) fn follow_turn(&mut self, running: bool) {
         self.live_from = running.then_some(self.pushed);
@@ -772,7 +829,9 @@ impl Log {
         if card == Card::Keys {
             self.answer_card(None);
         }
-        std::mem::replace(&mut self.card, card) != card
+        let changed = std::mem::replace(&mut self.card, card) != card;
+        if changed { self.bump_revision(); }
+        changed
     }
 
     /// How the newest card is answered (S14).
@@ -785,7 +844,9 @@ impl Log {
     /// keeps that one lit. True when that changed what it draws.
     pub(super) fn answer_card(&mut self, button: Option<usize>) -> bool {
         let Some(Entry::Confirm { answered, .. }) = self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Confirm { .. })) else { return false };
-        std::mem::replace(answered, button) != button
+        let changed = std::mem::replace(answered, button) != button;
+        if changed { self.bump_revision(); }
+        changed
     }
 
     /// The title and the words of the newest card (bandeja S2), whatever its state: the caller knows whether it waits.
@@ -794,7 +855,7 @@ impl Log {
     }
 
     /// Whether a card of Radar's still waits for its answer: the newest one, asked with words or open with its keys.
-    fn card_waits(&self) -> bool {
+    pub(super) fn card_waits(&self) -> bool {
         matches!(self.card, Card::Ask | Card::Keys) && self.entries.iter().any(|e| matches!(e, Entry::Confirm { .. }))
     }
 
@@ -816,7 +877,9 @@ impl Log {
             (None, Pick::Open) => Pick::Closed,
             (None, kept) => kept,
         };
-        std::mem::replace(pick, next) != next
+        let changed = std::mem::replace(pick, next) != next;
+        if changed { self.bump_revision(); }
+        changed
     }
 
     /// The replies suggested under the newest answer that are still shown (chat-suggested-replies), if any: only the
@@ -861,12 +924,16 @@ impl Log {
         self.details.picked = None;
         self.plan_open = false;
         self.draft = None;
+        self.last_view.set(None);
+        self.bump_revision();
         true
     }
 
     /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {
+        self.last_view.set(None);
+        self.bump_revision();
         self.entries.clear();
         self.details.replies.clear();
         self.details.focus = None;
@@ -970,6 +1037,7 @@ impl Log {
             if matches!(entry, Entry::Aether { is_final: true, .. }) { self.details.replies.push_back(Default::default()); }
             self.entries.insert(self.entries.len() - 1, entry);
             self.pushed += 1;
+            self.bump_revision();
             self.trim();
         } else { self.push_clean(entry); }
     }
@@ -999,6 +1067,7 @@ impl Log {
             card.age_at_ms = card.age_at_ms.max(current.age_at_ms);
             if *current == card { return false; }
             *current = card;
+            self.bump_revision();
             return true;
         }
         if !launch { return false; }
@@ -1029,6 +1098,7 @@ impl Log {
         if matches!(entry, Entry::Aether { is_final: true, .. }) { self.details.replies.push_back(Default::default()); }
         self.entries.push_back(entry);
         self.pushed += 1;
+        self.bump_revision();
         self.trim();
     }
 
@@ -1055,6 +1125,8 @@ impl Log {
             self.entries.pop_back();
             self.pushed = self.pushed.saturating_sub(1);
         }
+        self.last_view.set(None);
+        self.bump_revision();
         true
     }
 
@@ -3101,6 +3173,10 @@ pub(super) struct CodeSpot {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// Only complete error, open selector and open confirmation blocks can ground a question about the chat view.
+    errors: Vec<Block>,
+    choices: Vec<Block>,
+    confirm: Option<Block>,
     /// The questions that missions wait on, where their cards say so.
     mission_links: Vec<Link>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
@@ -3469,6 +3545,12 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
             if answer {
                 noted.answers.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
             }
+            if matches!(entry, Entry::Error(_)) && content_rows > 0 {
+                noted.errors.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+            }
+            if matches!(entry, Entry::Options { pick: Pick::Open, .. }) && content_rows > 0 {
+                noted.choices.push(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+            }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - head - title.up;
                 noted.titles.push(title);
@@ -3479,6 +3561,9 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
                 if let Some(id) = summary.sources { noted.titles.push(details::Title { id, up, height: 1 }); }
             }
             if matches!(entry, Entry::Confirm { .. }) {
+                if Some(index) == open_card && log.card_waits() && content_rows > 0 {
+                    noted.confirm = Some(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+                }
                 noted.user_folds.extend(brief::folds(&lines).into_iter().map(|(row, x, width)| UserFold { index, up: below - 1 - row, x, width }));
             }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
@@ -3871,6 +3956,7 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+    panel.log().last_view.set(None);
     if panel.render_integrations(frame, inner) { return; }
     let (inner, spectator) = panel.live_test.areas(inner);
     if let Some(area) = spectator {
@@ -3882,8 +3968,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     universe::paint(frame.buffer_mut(), inner);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
+    let mut progress = None;
     if pinned.progress.height > 0 {
         let lines = panel.progress_lines(usize::from(pinned.progress.width), usize::from(pinned.progress.height));
+        if !lines.is_empty() {
+            progress = Some((usize::from(pinned.progress.width), usize::from(pinned.progress.height), ChatFrame::progress_key(&lines)));
+        }
         if !lines.is_empty() { frame.render_widget(Paragraph::new(lines).style(base()), pinned.progress); }
     }
     let footer = (inner.height >= 6 && inner.width >= 24).then(|| Rect::new(parts.body.x, inner.y + inner.height - 1, parts.body.width, 1));
@@ -3908,6 +3998,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The voice line (voz-windows D4): one line like the state pill, only while the voice is on.
     let voice = panel.voice_label();
     let mut head = Vec::new();
+    let mut banner = None;
     if parts.figure.is_some() {
         if let Some(pill) = pill {
             head.push(Line::from(vec![margin(), pill]));
@@ -3919,7 +4010,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             // Leave room for the heading and at least one task or overflow count when work is pending.
             let reserve = if pending.is_empty() { 0 } else { 2 };
             let room = head_height.saturating_sub(head.len() + reserve);
-            head.extend(last::wrap(text, head_width).into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
+            let wrapped = last::wrap(text, head_width);
+            if head_width >= 2 && !wrapped.is_empty() && wrapped.len() <= room {
+                banner = ChatFrame::banner_key(text);
+            }
+            head.extend(wrapped.into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
         }
         let room = head_height.saturating_sub(head.len());
         head.extend(constellation::lines(sky, head_width, room).into_iter().map(|mut line| {
@@ -3948,6 +4043,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
                 spans.push(Span::styled(" · ", quiet));
             }
             spans.push(Span::styled(text.to_owned(), note));
+            if head_height > 0 && MARGIN + spans.iter().map(|s| cells(&s.content)).sum::<usize>() <= usize::from(parts.head.width) {
+                banner = ChatFrame::banner_key(text);
+            }
         }
         if !spans.is_empty() {
             spans.insert(0, margin());
@@ -3975,7 +4073,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let in_trail = trail_open && panel.running().is_some_and(|running| running.stages.is_empty() && !running.calls.is_empty());
     // Until the next call, why the last launch was turned down stays over whom the turn waits for.
     let at_rest = activity.is_some() && panel.running().is_some_and(|running| running.is_empty());
+    let mut painted_refusal = None;
     if let Some(reason) = panel.dispatch_refusal().filter(|_| at_rest) {
+        painted_refusal = Some(reason);
         tool.insert(0, Line::from(vec![margin(), Span::styled(format!("Despacho rechazado: {reason}."), note)]));
     }
     let live = activity.as_ref().map(|activity| {
@@ -4004,7 +4104,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // a task on the desktop asks what it needs to go on; the acts that are over give way first.
     let most = height.div_ceil(2).min(height - live.len() - shell.len());
     desktop.drain(..desktop.len().saturating_sub(most.saturating_sub(tool.len()).max(1).min(most)));
-    tool.drain(..tool.len().saturating_sub(most - desktop.len()));
+    let tool_dropped = tool.len().saturating_sub(most - desktop.len());
+    if tool_dropped > 0 { painted_refusal = None; }
+    tool.drain(..tool_dropped);
     let free = height - live.len() - shell.len() - desktop.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
     queue.truncate(free - merges.len());
@@ -4034,6 +4136,27 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
+    if talk > 0 && width > 2 * MARGIN {
+        let error = visible_noted.errors.iter()
+            .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
+            .map(|block| block.index);
+        let choices = visible_noted.choices.iter()
+            .find(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
+            .map(|block| block.index);
+        let confirm = visible_noted.confirm
+            .filter(|block| seen(block.up).is_some_and(|row| row + block.rows <= shown))
+            .map(|block| block.index);
+        panel.log().last_view.set(Some(ChatFrame {
+            revision: panel.log().revision(),
+            offset: below,
+            error,
+            banner,
+            choices,
+            confirm,
+            progress,
+            dispatch_refusal: painted_refusal,
+        }));
+    }
     if let Some(row) = visible_noted.activity.iter().copied().find(|shown| shown.up >= below).and_then(|activity| seen(activity.up)) {
         focus_activity(&mut lines[row], width);
     }

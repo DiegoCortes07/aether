@@ -214,6 +214,52 @@ fn reopening_the_file_reuses_the_stored_state_without_a_rebuild() {
 }
 
 #[test]
+fn a_topic_return_before_compaction_labels_status_without_replacing_the_recent_exchange() {
+    let mut chat = Chat::new();
+    chat.exchange("Quiero configurar una VM. Usemos Debian.", "Configuré la red. Falta montar el disco.");
+    chat.exchange("Diseña un logotipo. No publiques nada.", "Falta decidir el color.");
+    let original = chat.history.clone();
+    let (_, projected) = chat.project_at(64_000, "local", "¿Qué falta de la VM?");
+    let projected = projected.expect("an explicit return needs labels even with space for the whole conversation");
+    let note = memory(&projected);
+    for expected in ["Debian", "No publiques nada", "NOT verified", "Configuré la red", "Pending:", "montar el disco"] {
+        assert!(note.contains(expected), "{expected}: {note}");
+    }
+    assert!(!note.contains("decidir el color") && !note.contains(EXCERPTS), "{note}");
+    assert_eq!(&projected[1..], original.as_slice());
+    assert!(chat.project_at(64_000, "local", "Buenos días").1.is_none());
+    assert!(chat.project_at(64_000, "local", "Retomemos la astronomía").1.is_none());
+}
+
+#[test]
+fn returning_to_a_short_named_topic_reaches_the_real_compacted_prompt_memory() {
+    let dir = scratch("resume-topic");
+    let path = dir.join("memory.sqlite");
+    let mut chat = Chat::on(Memory::open(&path).unwrap(), CHAT);
+    chat.exchange("Quiero configurar una VM para el laboratorio. Usemos Ubuntu.",
+        "Configuré la red. Falta instalar Guest Additions.");
+    chat.exchange("Diseña el menú de la cafetería.", "Falta escoger las tipografías.");
+    chat.filler(120);
+    chat.project("Hablemos del menú.");
+    chat.db.conversation_add_turn("other-chat", "user", "La VM de CONTABILIDAD usa Windows.", chat.clock).unwrap();
+    let (history, clock) = (chat.history.clone(), chat.clock);
+    drop(chat);
+
+    let mut chat = Chat::on(Memory::open(&path).unwrap(), CHAT);
+    (chat.history, chat.clock) = (history, clock);
+    let projected = chat.project("Retomemos la vm, ¿qué falta?");
+    let context = memory(&projected);
+    assert!(context.contains("Pending:") && context.contains("Guest Additions"), "{context}");
+    assert!(context.contains("NOT verified") && context.contains("Configuré la red"), "{context}");
+    assert!(context.contains("configurar una VM") && context.contains("Ubuntu"), "{context}");
+    assert!(!context.contains("CONTABILIDAD") && !context.contains("tipografías"), "{context}");
+    assert!(bytes(&projected) <= SMALL);
+    assert!(chat.state().unwrap().render(2048).contains("tipografías"), "the other topic remains saved");
+    drop(chat);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn switching_models_large_then_small_then_large_keeps_the_state_inside_each_budget() {
     let mut chat = Chat::new();
     chat.case();

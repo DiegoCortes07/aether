@@ -31,11 +31,20 @@ impl Memory {
     }
 
     pub(crate) fn conversation_memory_copy(&self, from: &str, to: &str, now: u64) -> Result<(), String> {
-        // The destination was just created by /compact. A single statement captures both fields.
-        self.conn.lock().unwrap().execute(
+        // The first message is the summary produced by /compact. A later
+        // correction must retire the derived copy as well as its source.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT INTO aether_conversation_memory (conversation, summary, pins, updated_at)
              SELECT ?2, summary, pins, ?3 FROM aether_conversation_memory WHERE conversation = ?1",
             params![from, to, now as i64],
-        ).map(|_| ()).map_err(|e| e.to_string())
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO aether_context_origins(root,turn_id)
+            SELECT DISTINCT o.root, c.id FROM aether_context_origins o
+            JOIN aether_context_turns p ON p.id=o.turn_id
+            JOIN aether_conversation_turns c ON c.conversation=?2 AND c.role='aether'
+            WHERE p.conversation=?1", params![from, to]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 }

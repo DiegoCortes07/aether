@@ -319,7 +319,7 @@ impl Selection {
             let mut before = i64::MAX;
             'pages: loop {
                 let page = db
-                    .conversation_page(key, before, 32)
+                    .context_page(key, before, 32)
                     .map_err(|_| READ_ERROR)?;
                 let Some(first) = page.first() else { break };
                 before = first.id;
@@ -422,7 +422,7 @@ impl Selection {
                 let t = self
                     .db
                     .as_ref()?
-                    .conversation_page(self.chat.as_ref()?, id.checked_add(1)?, 1)
+                    .context_page(self.chat.as_ref()?, id.checked_add(1)?, 1)
                     .ok()?
                     .pop()?;
                 if t.id != id {

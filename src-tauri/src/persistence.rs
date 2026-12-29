@@ -26,6 +26,8 @@ mod autonomy_tests;
 pub(crate) mod conversations;
 pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
+pub(crate) mod goal_watches;
+pub(crate) mod purposes;
 mod chat_sessions;
 pub(crate) use chat_sessions::ChatSessionCursor;
 pub(crate) mod chat_events;
@@ -386,6 +388,175 @@ CREATE TABLE IF NOT EXISTS hidden_agents (
   hidden_at INTEGER NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0
 );
+-- A local notification request, not an autonomous action or a transcript marker.
+CREATE TABLE IF NOT EXISTS aether_goal_watches (
+  user_turn INTEGER PRIMARY KEY,
+  conversation TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  after_ms INTEGER NOT NULL,
+  alerted INTEGER NOT NULL DEFAULT 0,
+  purpose_root INTEGER,
+  UNIQUE(conversation, tag)
+);
+CREATE TRIGGER IF NOT EXISTS aether_goal_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_goal_watches WHERE user_turn = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_goal_hide AFTER INSERT ON hidden_agents BEGIN
+  DELETE FROM aether_goal_watches WHERE session_id = NEW.session_id
+    OR substr(session_id, -length(NEW.session_id) - 1) = ':' || NEW.session_id;
+END;
+-- Separate from transcripts, model summaries and action grants. A saved
+-- first-person user turn owns the goal. Every derived part has its own source.
+CREATE TABLE IF NOT EXISTS aether_purposes (
+  root INTEGER PRIMARY KEY,
+  family TEXT NOT NULL,
+  project TEXT,
+  restricted INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  touched INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'goal',
+  status TEXT NOT NULL DEFAULT 'active',
+  epistemic TEXT NOT NULL DEFAULT 'user_direct',
+  parent_root INTEGER,
+  superseded_by INTEGER,
+  wake_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS aether_purposes_recency ON aether_purposes(family, touched DESC, root DESC);
+CREATE TABLE IF NOT EXISTS aether_purpose_parts (
+  root INTEGER NOT NULL,
+  slot TEXT NOT NULL,
+  user_turn INTEGER NOT NULL,
+  observed INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  session_id TEXT,
+  PRIMARY KEY(root, slot)
+);
+CREATE INDEX IF NOT EXISTS aether_parts_turn ON aether_purpose_parts(user_turn);
+CREATE TABLE IF NOT EXISTS aether_purpose_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root INTEGER NOT NULL,
+  entry_type TEXT NOT NULL CHECK(entry_type IN (
+    'goal_step','decision','preference','constraint','correction',
+    'commitment','semantic','procedural','blocker','progress','hypothesis'
+  )),
+  epistemic TEXT NOT NULL CHECK(epistemic IN (
+    'user_direct','user_confirmed','user_preference','hypothesis',
+    'assistant_suggestion','agent_claim','observed_evidence','verified_receipt'
+  )),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN (
+    'active','superseded','lifted','completed','abandoned','dismissed'
+  )),
+  summary TEXT NOT NULL,
+  rationale TEXT,
+  discarded_alternatives TEXT,
+  source_turn INTEGER NOT NULL,
+  changed_by_turn INTEGER,
+  supersedes_entry INTEGER,
+  due_at INTEGER,
+  session_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_root
+  ON aether_purpose_entries(root, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_turn
+  ON aether_purpose_entries(source_turn);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_due
+  ON aether_purpose_entries(due_at) WHERE due_at IS NOT NULL AND status='active';
+CREATE TABLE IF NOT EXISTS aether_purpose_deps (
+  root INTEGER NOT NULL,
+  depends_on INTEGER NOT NULL,
+  relation TEXT NOT NULL CHECK(relation IN ('blocks','requires','related')),
+  source_turn INTEGER NOT NULL,
+  PRIMARY KEY(root, depends_on),
+  CHECK(root <> depends_on)
+);
+CREATE TABLE IF NOT EXISTS aether_purpose_focus (
+  conversation TEXT PRIMARY KEY,
+  user_turn INTEGER NOT NULL,
+  root INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aether_purpose_exclusions (conversation TEXT PRIMARY KEY);
+-- Transcript and projection are different things. Keep visible history and
+-- explicit exports intact even after a user retracts a contribution.
+CREATE TABLE IF NOT EXISTS aether_context_withheld (turn_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS aether_context_origins (
+  root INTEGER NOT NULL,
+  turn_id INTEGER NOT NULL,
+  PRIMARY KEY(root, turn_id)
+);
+CREATE INDEX IF NOT EXISTS aether_context_by_turn ON aether_context_origins(turn_id);
+CREATE VIEW IF NOT EXISTS aether_context_turns AS
+  SELECT t.* FROM aether_conversation_turns t
+  WHERE NOT EXISTS (SELECT 1 FROM aether_context_withheld w WHERE w.turn_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM aether_purpose_exclusions x WHERE x.conversation=t.conversation);
+CREATE TRIGGER IF NOT EXISTS aether_context_drop AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_context_withheld WHERE turn_id=OLD.id;
+  DELETE FROM aether_context_origins WHERE turn_id=OLD.id OR root=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_drop AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_purpose_parts WHERE root=OLD.root;
+  DELETE FROM aether_purpose_focus WHERE root=OLD.root;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_drop_v2 AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_purpose_entries WHERE root=OLD.root;
+  DELETE FROM aether_purpose_deps WHERE root=OLD.root OR depends_on=OLD.root;
+END;
+CREATE TABLE IF NOT EXISTS aether_followup_claims (
+  claim_key TEXT PRIMARY KEY,
+  family TEXT NOT NULL,
+  purpose_root INTEGER,
+  watch_turn INTEGER,
+  tier TEXT NOT NULL CHECK(tier IN ('silent','informative','relevant','blocking','critical')),
+  state TEXT NOT NULL CHECK(state IN ('deferred','delivered','suppressed')),
+  event_ts INTEGER NOT NULL,
+  claimed_ms INTEGER NOT NULL,
+  chat TEXT,
+  summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_followup_family_state
+  ON aether_followup_claims(family, state, event_ts DESC);
+CREATE TRIGGER IF NOT EXISTS aether_followup_purpose_drop AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_followup_claims WHERE purpose_root = OLD.root;
+  DELETE FROM aether_goal_watches WHERE purpose_root = OLD.root;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_followup_watch_drop AFTER DELETE ON aether_goal_watches BEGIN
+  DELETE FROM aether_followup_claims WHERE watch_turn = OLD.user_turn;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_purposes WHERE root=OLD.id;
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_parts WHERE user_turn=OLD.id);
+  DELETE FROM aether_purpose_parts WHERE user_turn=OLD.id;
+  DELETE FROM aether_purpose_focus WHERE user_turn=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_forget_v2 AFTER DELETE ON aether_conversation_turns BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN (
+    SELECT root FROM aether_purpose_entries WHERE source_turn=OLD.id OR changed_by_turn=OLD.id
+    UNION
+    SELECT root FROM aether_purpose_deps WHERE source_turn=OLD.id
+  );
+  DELETE FROM aether_purpose_entries WHERE source_turn=OLD.id;
+  UPDATE aether_purpose_entries SET status='active', changed_by_turn=NULL WHERE changed_by_turn=OLD.id;
+  DELETE FROM aether_purpose_deps WHERE source_turn=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_hide AFTER INSERT ON hidden_agents BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_parts WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id);
+  DELETE FROM aether_purpose_parts WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_hide_v2 AFTER INSERT ON hidden_agents BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_entries WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id);
+  DELETE FROM aether_purpose_entries WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id;
+END;
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   source INTEGER NOT NULL,
   session_id TEXT NOT NULL,
@@ -706,6 +877,91 @@ fn add_transport_column(conn: &Connection) -> Result<(), String> {
     }
 }
 
+fn purposes_has_column(conn: &Connection, col: &str) -> Result<bool, String> {
+    let has: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('aether_purposes') WHERE name = ?1", [col], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(has > 0)
+}
+
+fn add_purposes_column(conn: &Connection, col: &str, ddl: &str) -> Result<(), String> {
+    if purposes_has_column(conn, col)? { return Ok(()); }
+    match conn.execute_batch(ddl) {
+        Ok(()) => Ok(()),
+        Err(e) => if purposes_has_column(conn, col).unwrap_or(false) { Ok(()) } else { Err(e.to_string()) },
+    }
+}
+
+/// Additive migration for v2 operational memory columns (`kind`, `status`, `epistemic`,
+/// `parent_root`, `superseded_by`, `wake_at`), index, and idempotent backfill from v1 rows.
+fn migrate_purposes_v2(conn: &Connection) -> Result<(), String> {
+    let needs_backfill = !purposes_has_column(conn, "kind")?;
+    for (col, ddl) in [
+        ("kind", "ALTER TABLE aether_purposes ADD COLUMN kind TEXT NOT NULL DEFAULT 'goal'"),
+        ("status", "ALTER TABLE aether_purposes ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+        ("epistemic", "ALTER TABLE aether_purposes ADD COLUMN epistemic TEXT NOT NULL DEFAULT 'user_direct'"),
+        ("parent_root", "ALTER TABLE aether_purposes ADD COLUMN parent_root INTEGER"),
+        ("superseded_by", "ALTER TABLE aether_purposes ADD COLUMN superseded_by INTEGER"),
+        ("wake_at", "ALTER TABLE aether_purposes ADD COLUMN wake_at INTEGER"),
+    ] {
+        add_purposes_column(conn, col, ddl)?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS aether_purposes_status_touched
+           ON aether_purposes(family, status, touched DESC, root DESC);",
+    ).map_err(|e| e.to_string())?;
+    if needs_backfill {
+        conn.execute_batch(
+            "UPDATE aether_purposes
+               SET kind = 'standalone'
+             WHERE title = '' AND kind = 'goal';
+             UPDATE aether_purposes
+               SET wake_at = (
+                 SELECT CAST(p.body AS INTEGER)
+                 FROM aether_purpose_parts p
+                 WHERE p.root = aether_purposes.root
+                   AND p.slot = 'after'
+                   AND p.body <> ''
+                   AND p.body NOT GLOB '*[^0-9]*'
+               )
+             WHERE wake_at IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM aether_purpose_parts p
+                 WHERE p.root = aether_purposes.root
+                   AND p.slot = 'after'
+                   AND p.body <> ''
+                   AND p.body NOT GLOB '*[^0-9]*'
+               );
+             UPDATE aether_purposes
+               SET status = CASE
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body = 'done') THEN 'completed'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body = 'cancelled') THEN 'abandoned'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body IN ('paused', 'tomorrow')) THEN 'paused'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts b WHERE b.root = aether_purposes.root AND b.slot = 'block') THEN 'blocked'
+                 ELSE status
+               END
+             WHERE status = 'active';",
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn goal_watches_has_purpose_root(conn: &Connection) -> Result<bool, String> {
+    let has: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('aether_goal_watches') WHERE name = 'purpose_root'", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(has > 0)
+}
+
+/// Additive migration adding `aether_goal_watches.purpose_root` for watch/purpose lifecycle unification.
+fn migrate_followup_v1(conn: &Connection) -> Result<(), String> {
+    if goal_watches_has_purpose_root(conn)? { return Ok(()); }
+    match conn.execute_batch("ALTER TABLE aether_goal_watches ADD COLUMN purpose_root INTEGER") {
+        Ok(()) => Ok(()),
+        Err(e) => if goal_watches_has_purpose_root(conn).unwrap_or(false) { Ok(()) } else { Err(e.to_string()) },
+    }
+}
+
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
@@ -737,6 +993,8 @@ impl Memory {
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         conn.execute_batch(engine_failures::SCHEMA).map_err(|e| e.to_string())?;
         migrate_audit_transport(&conn)?;
+        migrate_purposes_v2(&conn)?;
+        migrate_followup_v1(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         response_benchmarks::init(&conn)?;
@@ -992,6 +1250,30 @@ impl Memory {
             .unwrap_or_default()
     }
 
+    /// Optional lightweight direct-API/local triage helper (`/triage`); defaults to `Off`.
+    pub(crate) fn triage_model(&self) -> crate::aether::purpose::triage::TriageChoice {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'triage_model'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<crate::aether::purpose::triage::TriageChoice>(&v).ok())
+            .filter(|c| c.validate().is_ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves `/triage` choice and audits the change atomically in `action_audit_log`.
+    pub(crate) fn set_triage_model(&self, choice: &crate::aether::purpose::triage::TriageChoice, now: u64) -> Result<(), String> {
+        choice.validate()?;
+        let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'triage_model',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('triage_model', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Saves it, audited in the same step like every other setting.
     pub(crate) fn set_image_reader(&self, choice: &crate::assistant::image_reader::Choice, now: u64) -> Result<(), String> {
         let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
@@ -1002,6 +1284,28 @@ impl Memory {
             params![uuid::Uuid::new_v4().to_string(), now as i64, json],
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('image_reader', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Opt-in flag for pure-Rust TUI visual inspection (`/vision ui on|off`, default `false`).
+    pub(crate) fn ui_visual_inspect(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'ui_visual_inspect'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<bool>(&v).ok())
+            .unwrap_or(false)
+    }
+
+    /// Persists `/vision ui on|off`, audited in `action_audit_log`.
+    pub(crate) fn set_ui_visual_inspect(&self, on: bool, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(&on).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'ui_visual_inspect',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('ui_visual_inspect', ?1)", [&json]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1396,6 +1700,28 @@ impl Memory {
         })).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// Approved, successful integration audit rows in `(after, now]` for evidence verification.
+    pub(crate) fn integration_audit_rows(&self, after: u64, now: u64) -> Vec<AuditEntry> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status
+             FROM action_audit_log
+             WHERE approved_by_user = 1 AND execution_status = 'ok'
+               AND action_kind IN ('aether_merge_mission', 'aether_worktrees_integrate', 'aether_agent_integration')
+               AND timestamp > ?1 AND timestamp <= ?2
+             ORDER BY timestamp DESC, id DESC LIMIT 32",
+        ) else { return Vec::new() };
+        stmt.query_map(params![after as i64, now as i64], |r| Ok(AuditEntry {
+            id: r.get(0)?,
+            timestamp: r.get::<_, i64>(1)? as u64,
+            action_kind: r.get(2)?,
+            target_session: r.get(3)?,
+            payload: r.get(4)?,
+            approved_by_user: r.get::<_, i64>(5)? != 0,
+            execution_status: r.get(6)?,
+        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     // ---- AETHER: conversation and working roots ---------------------------------------------------
 
     pub fn aether_add_turn(&self, role: &str, text: &str, ts: u64) -> Result<(), String> {
@@ -1449,7 +1775,7 @@ impl Memory {
     /// restart) cannot post the same alert twice, and a failed write loses no alert.
     pub(crate) fn add_agent_notice(&self, conversation: Option<&str>, id: &str, kind: &str, episode: u64, text: &str, now: u64) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO aether_agent_notices (session_id, kind, episode, ts) VALUES (?1, ?2, ?3, ?4)",
             params![id, kind, episode as i64, now as i64],
@@ -1477,8 +1803,22 @@ impl Memory {
 
     /// Exact recall must distinguish an exhausted archive from a failed read.
     pub(crate) fn conversation_page(&self, conversation: &str, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        self.turn_page(conversation, before, n, false)
+    }
+
+    /// Projected turns only (excludes withheld exchanges and excluded chats), preserving read errors.
+    pub(crate) fn context_page(&self, conversation: &str, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        self.turn_page(conversation, before, n, true)
+    }
+
+    pub(crate) fn context_turns(&self, conversation: &str, before: i64, n: usize) -> Vec<AetherTurn> {
+        self.turn_page(conversation, before, n, true).unwrap_or_default()
+    }
+
+    fn turn_page(&self, conversation: &str, before: i64, n: usize, projected: bool) -> rusqlite::Result<Vec<AetherTurn>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC")?;
+        let source = if projected { "aether_context_turns" } else { "aether_conversation_turns" };
+        let mut stmt = conn.prepare(&format!("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM {source} WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC"))?;
         let rows = stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))?;
         rows.collect()
     }
@@ -1486,27 +1826,21 @@ impl Memory {
     /// Clears one conversation only. No VACUUM: it would rewrite a database other processes share, and
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        purposes::retire_turns(&tx, conversation, None)?;
+        for sql in [
             "DELETE FROM aether_chat_sessions WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_engine_failures WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_conversation_turns WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_conversation_memory WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
+            "DELETE FROM aether_compaction_state WHERE conversation = ?1",
+            "DELETE FROM aether_work_state WHERE conversation = ?1",
+            "DELETE FROM aether_memory_syntheses WHERE conversation = ?1",
+        ] {
+            tx.execute(sql, [conversation]).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         checkpoint_wal_truncate(&conn)
     }
 
@@ -1605,7 +1939,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_followup_claims; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_entries; DELETE FROM aether_purpose_deps; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
         self.digest_prune_invalidate();
         checkpoint_wal_truncate(&conn)
     }

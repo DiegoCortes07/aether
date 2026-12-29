@@ -1102,7 +1102,7 @@ impl PlanTracker {
             s.kind == StepKind::Action && s.agents.is_none() && s.was.is_none() && !is_explicit_action_clause(&s.text) && plan_steps::is_given_to(&s.text, call)
         };
         self.steps.retain(|s| !taken(s));
-        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) { self.relist(Listed::Fresh, Listed::ThisTurn); }
+        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !super::is_local_memory_write(&call.tool) { self.relist(Listed::Fresh, Listed::ThisTurn); }
         attended
     }
 
@@ -1111,6 +1111,7 @@ impl PlanTracker {
     /// action calls attend the first Action step that they can be (never silently deleting an unanswered Reply step). What
     /// the model calls beside its own list is not in it (`Listed`).
     fn attend_step(&mut self, call: &Call) -> Option<String> {
+        if super::is_local_memory_write(&call.tool) { return None; }
         let first = self.steps.first().filter(|s| s.listed != Some(Listed::Now));
         if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
             if first.is_some_and(|s| s.kind == StepKind::Read) {
@@ -1181,7 +1182,7 @@ impl PlanTracker {
         let prepares = PREPARES.contains(&asking.tool.as_str());
         if prepares { self.steps.iter_mut().for_each(|s| s.latent = false); }
         if !prepares || self.steps.iter().any(|s| s.agents.is_none()) { self.attend_call(asking); }
-        for (i, call) in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())).enumerate() {
+        for (i, call) in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str()) && !super::is_local_memory_write(&c.tool)).enumerate() {
             // One past the queue is not going to be asked: the model has to call it again.
             let queued = i < MAX_QUEUED;
             if queued || !self.steps.iter().any(|s| s.several().is_some_and(|several| several.takes(call))) { self.attend_call(call); }
@@ -1512,7 +1513,7 @@ pub(super) enum ToolGate<'a> {
 
 fn handoff_tool(name: &str) -> bool {
     matches!(name, "message_agent" | "terminal_agents" | "terminal_tail" | "agent_status" | "mission_status"
-        | "chat_history" | "conversation_recall" | "session_list" | "session_read")
+        | "chat_history" | "conversation_recall" | "purpose_read" | "ui_read" | "session_list" | "session_read")
 }
 
 fn handoff_block(call: &Call) -> Option<&'static str> {
@@ -1698,9 +1699,10 @@ impl Backlog {
         // Even an explicit model plan can repeat the handoff in different words.
         // The card already showed the whole outgoing message; do not re-draft it on approval.
         if asking.tool == "message_agent" && handoff_addenda(request) && later.iter().all(|c|
-            READ_ONLY_TOOLS.contains(&c.tool.as_str()) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
+            READ_ONLY_TOOLS.contains(&c.tool.as_str()) || super::is_local_memory_write(&c.tool) || (c.tool == asking.tool && c.text("target") == asking.text("target")))
         { return None; }
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())
+            && !super::is_local_memory_write(&call.tool)
             && !matches!(call.tool.as_str(), super::research::TOOL | super::research::FETCH | super::research::INTENT)).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();

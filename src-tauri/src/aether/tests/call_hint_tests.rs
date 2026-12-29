@@ -52,6 +52,7 @@ fn every_other_tool_keeps_its_hint() {
     assert_eq!(hint("search", json!({"query": "TODO", "folder": "C:/work"})), "C:/work");
     assert_eq!(hint("scan_projects", json!({"base": "C:/work", "pattern": "TODO"})), "C:/work");
     assert_eq!(hint("agent_status", json!({"sessionId": ID, "limit": 5})), "[redacted]");
+    assert_eq!(hint("purpose_read", json!({"view": "pending", "query": "confidencial factura", "cursor": "100:5"})), "");
     assert_eq!(hint("x", json!({"text": "secreto"})), "");
 }
 

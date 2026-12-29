@@ -277,7 +277,7 @@ impl Aether {
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));
         *self.chat_images.lock().unwrap() = None;
-        let remaining = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
+        let remaining = memory.context_turns(&bound.current, i64::MAX, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
         super::continuous::rebuild(&memory, &bound.current, &remaining);
 
         if let Some(id) = undo_audit_id.as_deref() {
@@ -301,7 +301,10 @@ impl Aether {
         }
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
-        let turns = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
+        if memory.purposes_excluded(&bound.current) {
+            return Err("Esta conversación está excluida del contexto futuro. No generé un resumen.".into());
+        }
+        let turns = memory.context_turns(&bound.current, i64::MAX, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
         if !turns.iter().any(|t| t.role == "user") { return Err(NOTHING_TO_COMPACT.to_owned()); }
         let old = self.current_conversation()?;
         let prompt = compact_prompt(&turns, engine.input_limit(None));

@@ -333,7 +333,7 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str, stamp: Option<crate::assistant::lookups::local::FileStamp>) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) { self.made.push(call.clone()); }
+        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) { self.made.push(call.clone()); }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.reads.record_plain(call, stamp, text);
@@ -522,7 +522,7 @@ impl TurnTools {
 impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
     fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
-        let mut tools = native_tools::tools_for(plan, extra);
+        let mut tools = native_tools::turn_tools_for(plan, extra);
         // build_tools adds new names at the end. Keep presentation schemas in
         // the common prefix, but retain any per-turn changes to base schemas.
         let split = native_tools::base_tools(plan).len();
@@ -569,7 +569,12 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
-        let ((text, is_error), images) = super::computer::scoped(self.window.as_ref(), true, || self.call(name, args));
+        let (((text, is_error), ui_images), mut images) = super::computer::scoped(
+            self.window.as_ref(),
+            true,
+            || super::visible_context::scoped_images(|| self.call(name, args)),
+        );
+        images.extend(ui_images);
         mcp_rpc::ToolResult { text, is_error, images: if is_error { Vec::new() } else { images } }
     }
 
@@ -592,7 +597,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                         Err(why) => (why, true),
                     };
                 }
-                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name)
+                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
                     && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
@@ -673,7 +678,7 @@ impl TurnTools {
         }
         self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.reached(self.idle.message.current());
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
-        let non_mutating = read_only || research::is_web_tool(&call.tool);
+        let non_mutating = read_only || research::is_web_tool(&call.tool) || super::is_local_memory_write(&call.tool);
         if non_mutating {
             self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         } else if self.delegation_only.is_none() {
@@ -1879,7 +1884,12 @@ impl Aether {
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let has_image_guide = !image_guide.is_empty();
-            let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL) && gate.advertises(name);
+            let has_purpose = self.thread.portable.has_purpose_access();
+            let has_ui = self.ui_bridge.is_active();
+            let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL)
+                && (has_purpose || !matches!(name, super::purpose::TOOL | super::purpose::RECORD_TOOL))
+                && (has_ui || name != super::visible_context::TOOL)
+                && gate.advertises(name);
             let active = context::active_tools(catalog.iter().map(String::as_str).filter(|name| visible(name)), &gate);
             // Only a runner that carries the schemas in its text pays for building every one of them.
             let schemas = if native.runner.inline_tool_schemas() {

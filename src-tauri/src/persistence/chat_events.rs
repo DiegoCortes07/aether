@@ -81,7 +81,7 @@ impl Memory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT e.user_turn, e.answer_turn, requested, answered, effort, reads, j.steps, j.input_tokens
-             FROM aether_conversation_turns AS t
+             FROM aether_context_turns AS t
              JOIN aether_chat_events AS e ON e.user_turn=t.id
              LEFT JOIN aether_session_records AS j ON j.user_turn=e.user_turn
              WHERE t.conversation=?1 AND e.scope=?2 ORDER BY t.id DESC LIMIT 48")?;

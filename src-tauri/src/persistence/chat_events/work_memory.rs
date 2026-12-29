@@ -58,7 +58,7 @@ impl Memory {
     {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.role, substr(t.text,1,?5), e.reads FROM aether_conversation_turns t
+            "SELECT t.id, t.role, substr(t.text,1,?5), e.reads FROM aether_context_turns t
              LEFT JOIN aether_chat_events e ON t.role='user' AND e.user_turn=t.id AND e.scope=?4
              WHERE t.conversation=?1 AND t.id>?2 AND t.id<=?3 ORDER BY t.id LIMIT ?6"
         ).ok()?;
@@ -76,7 +76,7 @@ impl Memory {
             }
         }
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM aether_conversation_turns WHERE conversation=?1 AND id<=?2",
+            "SELECT COUNT(*) FROM aether_context_turns WHERE conversation=?1 AND id<=?2",
             params![chat, through], |r| r.get(0),
         ).ok()?;
         Some((rows, SourceRevision { through, rows: count }))
@@ -95,8 +95,8 @@ impl Memory {
         self.conn.lock().unwrap().execute(
             "INSERT INTO aether_work_state(conversation,scope,schema_version,through_turn,state,updated_at)
              SELECT ?1,?2,?3,?4,?5,?7 WHERE EXISTS(
-                SELECT 1 FROM aether_conversation_turns WHERE conversation=?1 AND id=?4)
-             AND (SELECT COUNT(*) FROM aether_conversation_turns WHERE conversation=?1 AND id<=?4)=?6
+                SELECT 1 FROM aether_context_turns WHERE conversation=?1 AND id=?4)
+             AND (SELECT COUNT(*) FROM aether_context_turns WHERE conversation=?1 AND id<=?4)=?6
              ON CONFLICT(conversation,scope) DO UPDATE SET schema_version=excluded.schema_version,
                through_turn=excluded.through_turn, state=excluded.state, updated_at=excluded.updated_at",
             params![chat, scope as i64, version, revision.through, json, revision.rows, now as i64],
@@ -105,7 +105,7 @@ impl Memory {
 
     pub(crate) fn turn_text(&self, chat: &str, id: i64) -> Option<String> {
         self.conn.lock().unwrap().query_row(
-            "SELECT text FROM aether_conversation_turns WHERE conversation=?1 AND id=?2", params![chat, id], |r| r.get(0),
+            "SELECT text FROM aether_context_turns WHERE conversation=?1 AND id=?2", params![chat, id], |r| r.get(0),
         ).optional().ok()?
     }
 
@@ -113,7 +113,7 @@ impl Memory {
     pub(crate) fn recall_rows(&self, chat: &str, before: i64, limit: usize) -> Vec<MemoryRow> {
         let conn = self.conn.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, role, substr(text,1,?3) FROM aether_conversation_turns
+            "SELECT id, role, substr(text,1,?3) FROM aether_context_turns
              WHERE conversation=?1 AND id<?2 AND role IN ('user','aether') ORDER BY id DESC LIMIT ?4"
         ) else { return Vec::new() };
         let Ok(rows) = stmt.query_map(params![chat, before, RECALL_CHARS, limit as i64], |r| Ok(MemoryRow {
@@ -131,8 +131,8 @@ impl Memory {
             "INSERT INTO aether_memory_syntheses(conversation,scope,schema_version,first_turn,last_turn,kept_turn,source_rows,
                 previous,text,sources,mode,provider,model,input_tokens,output_tokens,elapsed_ms,status,created_at)
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'valid',?17 WHERE EXISTS(
-                SELECT 1 FROM aether_conversation_turns WHERE conversation=?1 AND id=?18)
-             AND (SELECT COUNT(*) FROM aether_conversation_turns WHERE conversation=?1 AND id<=?18)=?7",
+                SELECT 1 FROM aether_context_turns WHERE conversation=?1 AND id=?18)
+             AND (SELECT COUNT(*) FROM aether_context_turns WHERE conversation=?1 AND id<=?18)=?7",
             params![chat, scope as i64, version, rec.first_turn, rec.last_turn, rec.kept_turn, revision.rows,
                 rec.previous, rec.text, sources, rec.mode, rec.provider, rec.model,
                 rec.input_tokens.and_then(|n| i64::try_from(n).ok()), rec.output_tokens.and_then(|n| i64::try_from(n).ok()),
@@ -159,7 +159,7 @@ impl Memory {
         self.conn.lock().unwrap().query_row(
             "SELECT COALESCE(MAX(last_turn),0) FROM aether_memory_syntheses
              WHERE conversation=?1 AND scope=?2 AND schema_version=?3 AND status='discarded'
-               AND EXISTS(SELECT 1 FROM aether_conversation_turns t WHERE t.conversation=?1 AND t.id=last_turn)",
+               AND EXISTS(SELECT 1 FROM aether_context_turns t WHERE t.conversation=?1 AND t.id=last_turn)",
             params![chat, scope as i64, version], |r| r.get(0),
         ).unwrap_or(0)
     }

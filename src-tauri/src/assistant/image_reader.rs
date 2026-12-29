@@ -169,6 +169,15 @@ impl Assistant {
         self.memory.lock().unwrap().as_ref().map(|m| m.image_reader()).unwrap_or_default()
     }
 
+    pub(crate) fn ui_visual_inspect(&self) -> bool {
+        self.memory.lock().unwrap().as_ref().is_some_and(|m| m.ui_visual_inspect())
+    }
+
+    pub(crate) fn set_ui_visual_inspect(&self, on: bool, now: u64) -> Result<(), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        memory.set_ui_visual_inspect(on, now)
+    }
+
     /// Saves who reads (`/vision`). A model its provider says is blind is refused: it would read nothing.
     pub(crate) fn set_image_reader(&self, choice: Choice, now: u64) -> Result<(), String> {
         if let Choice::Engine { engine, model } = &choice {

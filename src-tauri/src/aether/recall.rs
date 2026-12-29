@@ -37,7 +37,7 @@ impl Request {
     /// lock after each page; never materialize a whole chat or scan a different chat.
     pub(super) fn older(&self, db: &crate::persistence::Memory, chat: &str, mut before: i64) -> Option<String> {
         loop {
-            let page = db.conversation_before(chat, before, 64);
+            let page = db.context_turns(chat, before, 64);
             before = page.first()?.id;
             let turns: Vec<_> = page.into_iter()
                 .filter(|t| matches!(t.role.as_str(), "user" | "aether"))

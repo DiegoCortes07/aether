@@ -285,7 +285,10 @@ impl ProjectState {
         })
     }
 
-    pub fn context(&self, user: &str, roots: &[String], events: &[crate::model::AgentEvent]) -> String {
+    pub(super) fn context(&self, user: &str, roots: &[String], events: &[crate::model::AgentEvent], scope: &ambient::Ambient) -> String {
+        if scope.minimal() {
+            return String::new();
+        }
         let mut permitted = roots.to_vec();
         let mut seen_projects: std::collections::HashSet<&str> = roots.iter().map(String::as_str).collect();
         for project in events.iter().filter_map(|e| e.project.as_deref()) {
@@ -299,6 +302,18 @@ impl ProjectState {
         // spelling, a saved root before an event's (odd/tasks/aether-self-sufficient.md S5).
         let mut unique: Vec<&String> = Vec::new();
         for path in matches { if !unique.iter().any(|u| crate::assistant::norm(u) == crate::assistant::norm(path)) { unique.push(path); } }
+        if unique.is_empty() {
+            if let Some(focused) = scope.focused_projects().filter(|p| p.len() == 1) {
+                let target = focused.iter().next().unwrap();
+                for path in &permitted {
+                    if crate::assistant::norm(path) == *target
+                        && !unique.iter().any(|u| crate::assistant::norm(u) == *target)
+                    {
+                        unique.push(path);
+                    }
+                }
+            }
+        }
         if unique.len() != 1 {
             return "\n## Background Git\nProyecto no identificado o ambiguo; sin datos Git seleccionados.\n".into();
         }

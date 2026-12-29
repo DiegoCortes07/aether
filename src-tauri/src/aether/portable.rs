@@ -60,11 +60,10 @@ impl Pair {
     }
 }
 
-/// Freeze policy and selection at turn start. Resolve the actual project only
-/// after the same guard used by the read tools has selected its destination.
+/// Freeze policy at turn start. Resolve the actual project only after the same
+/// guard used by the read tools has selected its destination. Radar card focus
+/// is visualization only and never alters the handoff key.
 pub(super) struct Scope {
-    pub selected: Option<String>,
-    pub project: Option<String>,
     pub roots: Vec<String>,
     pub plan: bool,
     pub permissions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
@@ -73,7 +72,7 @@ pub(super) struct Scope {
 impl Scope {
     fn key(&self, destination: Option<&std::path::Path>) -> u64 {
         let mut hash = DefaultHasher::new();
-        (&self.selected, &self.project, destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
+        (destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
         hash.finish()
     }
 }
@@ -96,6 +95,9 @@ struct Journal {
     attachment: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
+    purposes: Option<(crate::persistence::purposes::Scope, i64)>,
+    purpose_reads: std::collections::BTreeSet<i64>,
+    purpose_writes: u8,
 }
 
 #[derive(Default)]
@@ -136,6 +138,33 @@ fn measured_input_uses_recent_matching_session_samples_not_another_model_or_one_
     let rows = [sample("other/b", 2), sample("local/a", 80_000), sample("local/a", 4300), sample("local/a", 4100)];
     assert_eq!(measured_input(&rows, "local/a"), Some(4300));
     assert_eq!(measured_input(&rows, "new/c"), None);
+}
+
+#[test]
+fn scope_key_depends_only_on_destination_roots_plan_and_permissions() {
+    let base = Scope {
+        roots: vec!["/work/a".into(), "/work/b".into()],
+        plan: false,
+        permissions: (true, true, false, false, false, false, false, false, false),
+    };
+    let dest_a = std::path::Path::new("/work/a");
+    let dest_b = std::path::Path::new("/work/b");
+    assert_eq!(base.key(Some(dest_a)), base.key(Some(dest_a)));
+    assert_ne!(base.key(Some(dest_a)), base.key(Some(dest_b)));
+    assert_ne!(base.key(Some(dest_a)), base.key(None));
+
+    let plan_on = Scope { plan: true, roots: base.roots.clone(), permissions: base.permissions };
+    assert_ne!(base.key(Some(dest_a)), plan_on.key(Some(dest_a)));
+
+    let other_roots = Scope { roots: vec!["/work/a".into()], plan: false, permissions: base.permissions };
+    assert_ne!(base.key(Some(dest_a)), other_roots.key(Some(dest_a)));
+
+    let other_perms = Scope {
+        roots: base.roots.clone(),
+        plan: false,
+        permissions: (true, true, true, false, false, false, false, false, false),
+    };
+    assert_ne!(base.key(Some(dest_a)), other_perms.key(Some(dest_a)));
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +222,9 @@ impl State {
         journal.partial_saved = false;
         journal.pending = None;
         journal.scope = None;
+        journal.purposes = None;
+        journal.purpose_reads.clear();
+        journal.purpose_writes = 0;
         if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
             let brain = label(engine, engine.effective_engine());
             let target = scope.key(None);
@@ -230,6 +262,7 @@ impl State {
             (frame.chat.clone(), target, frame.event.requested.clone())
         };
         let chat = id.as_ref();
+        if chat.zip(db).is_some_and(|(chat, db)| db.purposes_excluded(chat)) { return Cow::Borrowed(history); }
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
         let compacted = if self.persistent_chat() {
             chat.zip(db).zip(current).and_then(|((chat, db), id)| {
@@ -296,6 +329,45 @@ impl State {
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
 
+    /// The human turn owns the read scope. A model can choose to read, but
+    /// cannot nominate another conversation, project, provider or user.
+    pub fn offer_purposes(&self, scope: &crate::persistence::purposes::Scope, turn: i64) {
+        let mut j = self.0.lock().unwrap();
+        if j.pending.as_ref().is_some_and(|f| !f.volatile && f.chat.as_ref() == Some(&scope.chat)) {
+            j.purposes = Some((scope.clone(), turn));
+        }
+    }
+
+    pub fn clear_purposes(&self) {
+        let mut j = self.0.lock().unwrap();
+        j.purposes = None;
+        j.purpose_reads.clear();
+    }
+
+    pub fn purpose_access(&self, chat: &str, turn: i64) -> Option<crate::persistence::purposes::Scope> {
+        let j = self.0.lock().unwrap();
+        let (scope, id) = j.purposes.as_ref()?;
+        (j.pending.is_some() && scope.chat == chat && *id == turn).then(|| scope.clone())
+    }
+
+    pub fn has_purpose_access(&self) -> bool {
+        let j = self.0.lock().unwrap();
+        j.purposes.is_some() && j.pending.is_some()
+    }
+
+    pub fn saw_purposes(&self, ids: &[i64]) {
+        self.0.lock().unwrap().purpose_reads.extend(ids);
+    }
+
+    pub fn purpose_writes(&self) -> u8 {
+        self.0.lock().unwrap().purpose_writes
+    }
+
+    pub fn note_purpose_write(&self) {
+        let mut j = self.0.lock().unwrap();
+        j.purpose_writes = j.purpose_writes.saturating_add(1);
+    }
+
     /// Only a locally published closing message can anchor an interrupted
     /// exchange. A cancelled request or a provider ID alone is not an answer.
     pub fn preserve_progress(&self) { self.0.lock().unwrap().partial_saved = true; }
@@ -311,6 +383,11 @@ impl State {
     /// Only named, saved exchanges get the shared conversation window.
     pub fn persistent_chat(&self) -> bool {
         self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.chat.is_some() && !f.volatile)
+    }
+
+    /// True while the active turn is marked volatile (e.g. private direct-API / unsaved turn).
+    pub fn is_volatile_turn(&self) -> bool {
+        self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.volatile)
     }
 
     /// Use the policy sampled under the turn lock, including for retries.
@@ -340,6 +417,12 @@ impl State {
     }
 
     pub fn has_selection(&self) -> bool { self.0.lock().unwrap().selection.is_some() }
+
+    pub fn clear_recall(&self) {
+        let mut journal = self.0.lock().unwrap();
+        journal.original = None;
+        journal.selection = None;
+    }
 
     pub fn delegation_context(&self, chat: Option<&String>) -> Result<Option<String>, String> {
         let journal = self.0.lock().unwrap();
@@ -377,6 +460,8 @@ impl State {
     }
 
     pub fn read(&self, call: &Call, text: &str) {
+        // Do not copy purpose reads/writes or volatile UI snapshots into the reusable tool journal.
+        if matches!(call.tool.as_str(), super::purpose::TOOL | super::purpose::RECORD_TOOL | super::visible_context::TOOL) { return; }
         let pair = Pair::read(call, text);
         if let Some(frame) = &mut self.0.lock().unwrap().pending {
             if !frame.volatile {
@@ -400,7 +485,25 @@ impl State {
 }
 
 impl Turn<'_> {
+    /// Idempotently persist purpose-read provenance for this turn even when the
+    /// turn pauses on a confirmation card (`ToolOutcome::Ask`).
+    pub fn flush_purpose_origins(&self, db: Option<&Memory>, turn_id: Option<i64>) {
+        let (Some(db), Some(id)) = (db, turn_id) else { return };
+        let (chat, scope, roots) = {
+            let mut j = self.state.0.lock().unwrap();
+            let Some(frame) = j.pending.as_ref().filter(|f| !f.volatile) else { return };
+            let Some(chat) = frame.chat.clone() else { return };
+            let scope = j.purposes.as_ref().filter(|(s, t)| s.chat == chat && *t == id).map(|(s, _)| s.clone());
+            let roots = if scope.is_some() { std::mem::take(&mut j.purpose_reads) } else { Default::default() };
+            (chat, scope, roots)
+        };
+        if let Some(scope) = scope.filter(|s| s.chat == chat && !roots.is_empty()) {
+            let _ = db.link_purpose_projection(&scope, id, &roots);
+        }
+    }
+
     pub fn complete(&self, db: Option<&Memory>, turn_id: Option<i64>) {
+        self.flush_purpose_origins(db, turn_id);
         let pending = self.state.0.lock().unwrap().pending.take();
         if let Some(frame) = pending {
             if !frame.volatile {
@@ -430,6 +533,9 @@ impl Drop for Turn<'_> {
         journal.index = projection::Index::default();
         journal.original = None;
         journal.selection = None;
+        journal.purposes = None;
+        journal.purpose_reads.clear();
+        journal.purpose_writes = 0;
         journal.attachment = false;
     }
 }

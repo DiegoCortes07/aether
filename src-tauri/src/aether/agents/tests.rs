@@ -38,6 +38,52 @@ fn no_store(_: &str) -> Vec<AgentDigestRow> { vec![] }
 fn query() -> Query<'static> { Query { session: None, limit: 6, budget: 12_000, missions: &[] } }
 
 #[test]
+fn agent_tree_keeps_a_live_permission_request_in_the_limited_five_project_overview() {
+    let mut events = Vec::new();
+    let mut permission = ev(Agent::Codex, "permission-wait", 550_000, Kind::PermissionRequest);
+    permission.project = Some("C:/w/project-4/repo".into());
+    events.push(permission);
+    for i in 0..19 {
+        let mut other = prompt(Agent::Codex, &format!("recent-{i:02}"), 599_000 - i, None);
+        other.project = Some(format!("C:/w/project-{}/repo", i % 5));
+        events.push(other);
+    }
+
+    let q = Query { session: None, limit: 12, budget: 12_000, missions: &[] };
+    let view = tree(&events, &no_store, NOW, &q);
+    assert_eq!(view["orchestrators"].as_array().unwrap().len(), 12, "{view}");
+    assert_eq!(view["truncated"], true, "{view}");
+    let waiting = orchestrator(&view, "permission-wait");
+    assert_eq!(waiting["state"], "waiting-permission", "{waiting}");
+
+    let exact = tree(&events, &no_store, NOW, &Query { session: Some("permission-wait"), ..q });
+    assert_eq!(exact["orchestrators"].as_array().unwrap().len(), 1, "{exact}");
+    assert_eq!(orchestrator(&exact, "permission-wait")["state"], "waiting-permission");
+
+    let byte_limited = tree(&events, &no_store, NOW, &Query {
+        budget: exact.to_string().len() + 64,
+        ..q
+    });
+    assert_eq!(byte_limited["orchestrators"].as_array().unwrap().len(), 1, "{byte_limited}");
+    assert_eq!(byte_limited["truncated"], true, "{byte_limited}");
+    assert_eq!(orchestrator(&byte_limited, "permission-wait")["state"], "waiting-permission");
+}
+
+#[test]
+fn agent_tree_permission_wait_state_clears_on_resolution_and_expires_with_observation() {
+    let request = ev(Agent::Codex, "permission-resolved", 550_000, Kind::PermissionRequest);
+    let resolved = ev(Agent::Codex, "permission-resolved", 560_000, Kind::PermissionResolved);
+    let current = tree(&[request.clone()], &no_store, NOW, &Query { session: Some("permission-resolved"), ..query() });
+    assert_eq!(orchestrator(&current, "permission-resolved")["state"], "waiting-permission", "{current}");
+    let answered = tree(&[request, resolved], &no_store, NOW, &Query { session: Some("permission-resolved"), ..query() });
+    assert_ne!(orchestrator(&answered, "permission-resolved")["state"], "waiting-permission", "{answered}");
+
+    let expired = ev(Agent::Codex, "permission-expired", 1, Kind::PermissionRequest);
+    let stale = tree(&[expired], &no_store, T0 + 3 * 60 * 60 * 1000, &Query { session: Some("permission-expired"), ..query() });
+    assert_eq!(orchestrator(&stale, "permission-expired")["state"], "observation_lost", "{stale}");
+}
+
+#[test]
 fn the_tree_reports_an_inferred_host_wait_without_advancing_the_activity_clock() {
     let events = [prompt(Agent::Codex, "chosen", 7, None), prompt(Agent::Codex, "other", 8, None)];
     let host = crate::terminal::protocol::SessionInfo {

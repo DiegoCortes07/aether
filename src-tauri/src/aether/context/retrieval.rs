@@ -13,7 +13,7 @@ const QUOTE_ROWS: usize = 3;
 const WHY_ROWS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Intent { Why, Remaining, Quote, Now, General }
+pub(crate) enum Intent { Why, Remaining, Quote, Now, Resume, General }
 
 const QUOTE: &[&str] = &[" exactamente ", " literal ", " literalmente ", " textual ", " textualmente ", " exactly ",
     " verbatim ", " que te dije ", " que dije ", " what did i say ", " what i said ", " citame ", " cita "];
@@ -21,6 +21,11 @@ const WHY: &[&str] = &[" por que ", " why ", " motivo ", " razon ", " reason "];
 const REMAINING: &[&str] = &[" que falta ", " faltan ", " what's left ", " what is left ", " whats left ", " remaining ",
     " pendiente ", " pendientes ", " que queda ", " todo "];
 const NOW: &[&str] = &[" ahora ", " actual ", " actualmente ", " now ", " currently ", " current state ", " current "];
+const RESUME: &[&str] = &[" retoma ", " retomemos ", " retomamos ", " retomar ", " retomando ", " volvamos a ", " regresemos a ",
+    " que falta de ", " que quedo pendiente de ", " que falta en ", " como vamos con ", " donde nos quedamos con ",
+    " what's left for ", " what is left for ", " what remains of ",
+    " sigamos con ", " continuemos con ", " como ibamos con ", " en que quedamos con ", " donde quedamos con ",
+    " continue with ", " pick up ", " resume the ", " resume work on ", " return to ", " back to ", " where did we leave off "];
 
 fn words(text: &str) -> String {
     let folded = fold(text);
@@ -33,6 +38,7 @@ pub(crate) fn intent(question: &str) -> Intent {
     let has = |cues: &[&str]| cues.iter().any(|cue| low.contains(cue));
     if has(QUOTE) { Intent::Quote }
     else if has(WHY) { Intent::Why }
+    else if has(RESUME) && !resume_topic(question).is_empty() { Intent::Resume }
     else if has(REMAINING) { Intent::Remaining }
     else if has(NOW) { Intent::Now }
     else { Intent::General }
@@ -42,6 +48,26 @@ pub(crate) fn intent(question: &str) -> Intent {
 fn topic(question: &str) -> HashSet<String> {
     let cues: HashSet<String> = QUOTE.iter().chain(WHY).chain(REMAINING).chain(NOW).flat_map(|cue| stems(cue)).collect();
     stems(question).into_iter().filter(|s| !cues.contains(s)).collect()
+}
+
+/// Short subjects like VM and API are often dictated or typed in lowercase. Match them as whole
+/// words only on a topic return; changing the general stemmer would change work-item transitions.
+fn resume_topic(question: &str) -> HashSet<String> {
+    // A second clause ("... ¿qué habíamos comprobado?") describes the answer, not the subject.
+    let low = question.split([',', ';', ':', '?', '¿', '!', '\n']).map(words)
+        .find(|s| RESUME.iter().any(|cue| s.contains(cue))).unwrap_or_else(|| words(question));
+    let cues: HashSet<_> = RESUME.iter().flat_map(|cue| stems(cue)).collect();
+    let mut terms = topic(&low);
+    terms.retain(|s| !cues.contains(s) && !matches!(s.as_str(), "tema" | "topic"));
+    for token in low.split_whitespace() {
+        if (2..=3).contains(&token.chars().count()) && token.chars().any(char::is_alphabetic)
+            && !matches!(token, "la" | "el" | "los" | "las" | "un" | "una" | "lo" | "del" | "al" | "de" | "en"
+                | "por" | "con" | "sin" | "que" | "se" | "es" | "si" | "no" | "me" | "te" | "mi" | "ya" | "nos"
+                | "the" | "to" | "of" | "on" | "at" | "we" | "did" | "up" | "off" | "is" | "my" | "and" | "it") {
+            terms.insert(token.to_owned());
+        }
+    }
+    terms
 }
 
 /// Rows sharing the most stems with the topic, newer first on ties. A single shared word only counts when the
@@ -151,6 +177,85 @@ pub(crate) fn prepare(question: &str, state: &WorkState, older: &[MemoryRow], ma
     finish(out)
 }
 
+/// A request-local view, never stored as the conversation's next checkpoint. The global fold is
+/// authoritative for corrections, verification and refusals, including changes on unlabelled turns.
+pub(super) struct Resume<'a> {
+    pub state: WorkState,
+    rows: Vec<&'a MemoryRow>,
+    freshness: bool,
+}
+
+pub(super) fn resume<'a>(question: &str, state: &WorkState, history: &'a [MemoryRow]) -> Resume<'a> {
+    use super::work_state::Row;
+    let low = words(question);
+    let topic = resume_topic(question);
+    let relevant = |text: &str| {
+        let mut terms = stems(text);
+        terms.extend(words(text).split_whitespace().filter(|s| s.chars().count() <= 3).map(str::to_owned));
+        terms.intersection(&topic).count() >= if topic.len() <= 2 { 1 } else { 2 }
+    };
+    let mut rows: Vec<_> = history.iter().filter(|r| matches!(r.role.as_str(), "user" | "aether")).collect();
+    rows.sort_by_key(|r| r.id);
+    let mut sources: HashSet<_> = rows.iter().filter(|r| relevant(&r.text)).map(|r| r.id).collect();
+    // The answer to "configure the VM" may say only "SSH works; the guest agent is pending".
+    // Pair just that exchange, never a whole run of later turns on a different subject.
+    for pair in rows.windows(2) {
+        if pair[0].role == "user" && pair[1].role == "aether"
+            && (sources.contains(&pair[0].id) || sources.contains(&pair[1].id)) {
+            sources.extend([pair[0].id, pair[1].id]);
+        }
+    }
+    rows.retain(|r| sources.contains(&r.id));
+    let related = |source, text: &str| sources.contains(&source) || relevant(text);
+    let mut view = state.clone();
+    if !view.objective.as_ref().is_some_and(|o| related(o.source, &o.text)) {
+        // Recover the earlier user's goal using the same rules as the full fold. Do not re-derive
+        // the status of any work from a partial transcript or replace a correction with its source.
+        let mut earlier = WorkState::new();
+        let requests: Vec<_> = rows.iter().filter(|r| r.role == "user")
+            .map(|r| Row { id: r.id, role: "user", text: &r.text }).collect();
+        earlier.update(&requests);
+        view.objective = earlier.objective;
+    }
+    let mut replaced_at = HashSet::new();
+    for decision in &view.decisions {
+        if related(decision.source, &decision.choice) || replaced_at.contains(&decision.source) {
+            replaced_at.extend(decision.changed_by);
+        }
+    }
+    view.decisions.retain(|d| related(d.source, &d.choice) || replaced_at.contains(&d.source));
+    view.work.retain(|w| w.status == Status::Rejected || related(w.source, &w.item)
+        || w.changed_by.is_some_and(|id| sources.contains(&id)));
+    view.blockers.retain(|b| related(b.source, &b.text));
+    view.files_read.retain(|f| related(f.source, &f.text));
+    view.files_modified.retain(|f| related(f.source, &f.text));
+    // Keep global user constraints even when they do not repeat the topic name.
+    if rows.is_empty() && view.objective.is_none() && view.decisions.is_empty()
+        && view.work.iter().all(|w| w.status == Status::Rejected) && view.blockers.is_empty() {
+        // A generic "let's pick up yesterday's work" must not erase the ordinary context.
+        view = state.clone();
+    }
+    Resume { state: view, rows, freshness: NOW.iter().any(|cue| low.contains(cue)) }
+}
+
+impl Resume<'_> {
+    pub fn matched(&self) -> bool { !self.rows.is_empty() }
+
+    /// Recent exchanges can identify the subject but are already in the prompt. Quote expired rows only.
+    pub fn evidence(&self, max: usize, through: i64) -> String {
+        let mut out = Out { text: String::new(), max };
+        if !out.line(HEADING.trim_end()) { return String::new(); }
+        if self.freshness { out.line(FRESHNESS); }
+        // The first request and the newest exchange anchor the historical goal and its latest result.
+        let first = self.rows.iter().find(|r| r.id <= through && r.role == "user");
+        let latest = self.rows.iter().rev().filter(|r| r.id <= through && Some(r.id) != first.map(|f| f.id)).take(2);
+        for row in first.into_iter().chain(latest) {
+            if !out.row(&labelled(row), &row.text, ROW_CHARS) { break; }
+        }
+        finish(out)
+    }
+}
+
 fn general(out: &mut Out, topic: &HashSet<String>, older: &[MemoryRow]) {
     for row in matches(topic, older, GENERAL_ROWS) {
         if !out.row(&labelled(row), &row.text, ROW_CHARS) { break; }
@@ -198,6 +303,11 @@ mod tests {
             ("Dime exactamente qué te dije sobre OAuth", Intent::Quote), ("Quote it verbatim", Intent::Quote),
             ("What did I say about tokens?", Intent::Quote), ("Dame el texto literal", Intent::Quote),
             ("¿Cuál es el estado actual del repo?", Intent::Now), ("What is the build doing now?", Intent::Now),
+            ("Retomemos la VM", Intent::Resume), ("Back to the VM", Intent::Resume),
+            ("Ahora retomemos lo de la vm, ¿qué falta?", Intent::Resume),
+            ("¿Qué falta de la VM?", Intent::Resume), ("Retoma el tema de la API.", Intent::Resume),
+            ("What's left for the VM?", Intent::Resume),
+            ("Retomemos lo pendiente", Intent::Remaining),
             ("Explica el módulo de pagos", Intent::General),
         ] { assert_eq!(intent(q), expected, "{q}"); }
     }
@@ -240,6 +350,30 @@ mod tests {
         let general = prepare("Cómo desplegamos el contenedor con kubernetes", &state, &rows, 2048);
         assert!(general.contains("[t7] user:\nEl contenedor usa kubernetes en producción."), "{general}");
         assert!(prepare("Hola", &state, &rows, 2048).is_empty());
+    }
+
+    #[test]
+    fn topic_return_pairs_the_answer_and_respects_later_corrections() {
+        let rows = vec![
+            row(1, "user", "Quiero configurar una VM para el laboratorio. Usemos Ubuntu."),
+            row(2, "aether", "Configuré el acceso SSH. Falta instalar Guest Additions."),
+            row(3, "user", "Verifiqué el acceso SSH. Descartemos Ubuntu. Usemos Debian."),
+            row(4, "aether", "Entendido."),
+            row(5, "user", "Diseña un logo para el sitio. No publiques nada."),
+            row(6, "aether", "Falta elegir el color violeta."),
+        ];
+        let state = state_of(&rows);
+        let projected = resume("Ahora retomemos la vm, ¿qué habíamos comprobado y qué falta?", &state, &rows);
+        let out = projected.state.render(2048);
+        assert!(out.contains("Pending:") && out.contains("Guest Additions"), "{out}");
+        assert!(out.contains("Verified by the user") && out.contains("SSH"), "{out}");
+        assert!(out.contains("Debian") && out.contains("Superseded decisions"), "{out}");
+        assert!(out.contains("No publiques nada") && !out.contains("violeta") && !out.contains("logo"), "{out}");
+        let saved = projected.evidence(2048, 2);
+        assert!(saved.contains("[t1] user:") && saved.contains("[t2] aether:") && saved.contains(FRESHNESS), "{saved}");
+        assert!(state.render(2048).contains("logo"), "the shared checkpoint is untouched");
+        assert!(!projected.evidence(2048, 1).contains("[t2]"), "do not repeat a recent row");
+        for max in [0, 64, 300, 2048] { assert!(projected.evidence(max, 2).len() <= max); }
     }
 
     #[test]

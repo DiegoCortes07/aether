@@ -380,7 +380,7 @@ fn bench_pre_turn_setup_5k_events() -> Value {
         let _ = aether.world_with_events(&snap, &evs, &roots_vec);
         sub_world.push(ms(t2.elapsed()));
         let t3 = Instant::now();
-        let _ = aether.project_state.context("hola", &roots_vec, &evs);
+        let _ = aether.project_state.context("hola", &roots_vec, &evs, &ambient::Ambient::Minimal);
         sub_proj.push(ms(t3.elapsed()));
         let t4 = Instant::now();
         let _ = context::evidence(&evs, &snap, None, "hola", now, &missions_vec);

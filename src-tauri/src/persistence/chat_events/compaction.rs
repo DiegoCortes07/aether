@@ -16,8 +16,8 @@ impl Memory {
     pub(crate) fn compaction_prefix(&self, chat: &str, scope: u64, current: i64, keep: usize) -> Option<Prefix> {
         let conn = self.conn.lock().unwrap();
         let through: i64 = conn.query_row(
-            "SELECT id FROM aether_conversation_turns WHERE conversation=?1 AND id<?2
-             AND (SELECT MAX(id) FROM aether_conversation_turns WHERE conversation=?1 AND role='user')=?2
+            "SELECT id FROM aether_context_turns WHERE conversation=?1 AND id<?2
+             AND (SELECT MAX(id) FROM aether_context_turns WHERE conversation=?1 AND role='user')=?2
              ORDER BY id DESC LIMIT 1 OFFSET ?3", params![chat, current, keep as i64], |r| r.get(0),
         ).ok()?;
         let (last, previous) = conn.query_row(
@@ -28,11 +28,11 @@ impl Memory {
         let mut rows = Vec::new();
         if last < through {
             let mut stmt = conn.prepare(
-                "SELECT t.role, substr(t.text,1,1200), e.reads FROM aether_conversation_turns t
+                "SELECT t.role, substr(t.text,1,1200), e.reads FROM aether_context_turns t
                  LEFT JOIN aether_chat_events e ON t.id=e.user_turn AND e.scope=?4
                  WHERE t.conversation=?1 AND t.id IN (
-                   SELECT id FROM (SELECT id FROM aether_conversation_turns WHERE conversation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT 16)
-                   UNION SELECT id FROM (SELECT id FROM aether_conversation_turns WHERE conversation=?1 AND id>?2 AND id<=?3 ORDER BY id DESC LIMIT 64)
+                   SELECT id FROM (SELECT id FROM aether_context_turns WHERE conversation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT 16)
+                   UNION SELECT id FROM (SELECT id FROM aether_context_turns WHERE conversation=?1 AND id>?2 AND id<=?3 ORDER BY id DESC LIMIT 64)
                  ) ORDER BY t.id"
             ).ok()?;
             let mut delta = stmt.query(params![chat, last, through, scope as i64]).ok()?;
@@ -57,8 +57,8 @@ impl Memory {
         self.conn.lock().unwrap().execute(
             "INSERT INTO aether_compaction_state(conversation,scope,through_turn,summary)
              SELECT ?1,?2,?3,?4 WHERE ?3<?5 AND EXISTS(
-                SELECT 1 FROM aether_conversation_turns WHERE conversation=?1 AND id=?3)
-             AND (SELECT MAX(id) FROM aether_conversation_turns WHERE conversation=?1 AND role='user')=?5
+                SELECT 1 FROM aether_context_turns WHERE conversation=?1 AND id=?3)
+             AND (SELECT MAX(id) FROM aether_context_turns WHERE conversation=?1 AND role='user')=?5
              ON CONFLICT(conversation,scope) DO UPDATE SET through_turn=excluded.through_turn,summary=excluded.summary",
             params![chat, scope as i64, through, text, current],
         ).is_ok_and(|n| n == 1)

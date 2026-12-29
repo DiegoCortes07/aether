@@ -46,7 +46,31 @@ impl Budget {
             || measured_input.is_some_and(|n| n > (cap / 4) as u64);
         // Even a large model only sees the bounded window. Carry its expired
         // prefix forward instead of waiting for it to fall off the last page.
-        if !pressure && turns.len() < window { return None; }
+        if !pressure && turns.len() < window {
+            // Skip redundant pre-compaction WorkState::Resume injection when `<purpose_index>` is already injected.
+            if self.has_purpose_index { return None; }
+            // Even a short chat can change subjects. Only an explicit, matched return needs
+            // the status labels here. Leave every recent pair and every pinned fact in place.
+            let question = db.turn_text(chat, current_turn)?;
+            if retrieval::intent(&question) != retrieval::Intent::Resume { return None; }
+            let occupied = history.iter().map(|(_, s)| s.len() + 8).sum::<usize>();
+            let room = available.saturating_sub(occupied + 8).min(8_192usize.saturating_sub(memory.len() + 1)).min(3_072);
+            if room < 256 { return None; }
+            let state = derive_work_state(db, chat, scope, current_turn)?;
+            let rows = db.recall_rows(chat, current_turn, RECALL_ROWS);
+            let resume = retrieval::resume(&question, &state, &rows);
+            if !resume.matched() { return None; }
+            let note = resume.state.render(room);
+            if note.is_empty() { return None; }
+            let mut projected = history.to_vec();
+            if let Some((_, text)) = projected.first_mut().filter(|(role, _)| role == "memory") {
+                text.push('\n');
+                text.push_str(&note);
+            } else {
+                projected.insert(0, ("memory".into(), note));
+            }
+            return Some(projected);
+        }
 
         let byte_limit = available * 3 / 5;
         let mut size = 0;
@@ -81,20 +105,27 @@ impl Budget {
         // The derived state and the evidence for this request share at most half of what the excerpts could use.
         let shared = left / 2;
         let state = derive_work_state(db, chat, scope, current_turn);
-        let rendered = state.as_ref().filter(|s| !s.is_empty())
-            .map(|s| s.render((room / 3).min(3_072).min(shared))).unwrap_or_default();
+        let state_budget = (room / 3).min(3_072).min(shared);
         // Measured input includes the whole request, not just its history.
         // Compare with the whole window (the same 3-byte token estimate) and
         // never weaken the pressure signalled by the current projection.
         let measured = measured_input.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let level = pressure::level(estimated, token_budget).max(pressure::level(measured, cap / 3));
-        let evidence = state.as_ref().map(|state| {
+        let (rendered, evidence) = state.as_ref().map(|state| {
             let question = db.turn_text(chat, current_turn).unwrap_or_default();
-            if level == pressure::Level::Critical && retrieval::intent(&question) == retrieval::Intent::General {
-                return String::new();
-            }
-            let older = db.recall_rows(chat, prior.through + 1, RECALL_ROWS);
-            retrieval::prepare(&question, state, &older, (room / 5).min(2_048).min(shared.saturating_sub(rendered.len())))
+            let intent = retrieval::intent(&question);
+            let skip = level == pressure::Level::Critical && intent == retrieval::Intent::General;
+            let rows = if skip { Vec::new() }
+                else if intent == retrieval::Intent::Resume { db.recall_rows(chat, current_turn, RECALL_ROWS + keep) }
+                else { db.recall_rows(chat, prior.through + 1, RECALL_ROWS) };
+            let resume = (intent == retrieval::Intent::Resume).then(|| retrieval::resume(&question, state, &rows));
+            let view = resume.as_ref().map_or(state, |r| &r.state);
+            let rendered = if view.is_empty() { String::new() } else { view.render(state_budget) };
+            let max = (room / 5).min(2_048).min(shared.saturating_sub(rendered.len()));
+            let evidence = if skip { String::new() }
+                else if let Some(resume) = resume { resume.evidence(max, prior.through) }
+                else { retrieval::prepare(&question, state, &rows, max) };
+            (rendered, evidence)
         }).unwrap_or_default();
         for block in [&rendered, &evidence] {
             if !block.is_empty() { text.push_str(block); if !block.ends_with('\n') { text.push('\n'); } }

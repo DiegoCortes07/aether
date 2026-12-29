@@ -43,6 +43,7 @@ struct Fake {
     /// The messages that reached the engine as voice (`say_voice`), in order; they are also in `said`.
     voiced: Mutex<Vec<String>>,
     integration: Mutex<Option<Vec<aether::agent_integration::Step>>>,
+    view_clarifications: Mutex<Vec<bool>>,
 }
 
 impl Engine for Fake {
@@ -87,6 +88,17 @@ impl Engine for Fake {
         self.said.lock().unwrap().push(text.to_owned());
         self.gate.lock().unwrap().recv().unwrap_or(Ok(()))
     }
+    fn say_about_view(&self, text: &str, session: Option<&str>, _: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.view_clarifications.lock().unwrap().push(view.clarification_needed);
+        self.say(text, session)
+    }
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, _: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        if !images.is_empty() {
+            self.images.lock().unwrap().push(images.to_vec());
+        }
+        self.view_clarifications.lock().unwrap().push(view.clarification_needed);
+        self.say(text, session)
+    }
     fn cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         if self.cancel_ends_turn {
@@ -106,6 +118,8 @@ impl Engine for Fake {
 
 #[path = "voice_tests.rs"]
 mod voice_tests;
+#[path = "visible_context_tests.rs"]
+mod visible_context_tests;
 
 fn turn(role: &str, text: &str) -> AetherTurn {
     AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }
@@ -113,7 +127,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None) });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -354,7 +368,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None) });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);

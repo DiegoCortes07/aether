@@ -23,3 +23,9 @@ El historial que ves y el contexto que cabe en una llamada no son lo mismo. AETH
 Si el modelo pierde un detalle, pide el mensaje exacto o vuelve al chat guardado. Para conservar un dato breve de forma explícita puedes escribir `Fijar: el informe va en docs/`. Fijar un texto no otorga permisos ni verifica que siga vigente.
 
 Código: [presupuesto y extractos](../src-tauri/src/aether/context/compaction.rs), [priorización](../src-tauri/src/aether/context/retrieval.rs) y [estado de trabajo](../src-tauri/src/aether/context/work_state.rs).
+
+## Retomar un tema guardado
+
+Vuelve al mismo chat guardado y escribe, por ejemplo, «retomemos la VM» o «¿qué falta de la VM?». Aether busca el tema en los turnos guardados y vincula cada petición con su respuesta aunque esta no repita el nombre. Si aún cabe la conversación, añade el estado del tema sin reemplazar los mensajes recientes. Si el historial ya se compactó, también puede recuperar extractos anteriores.
+
+La búsqueda y el espacio son limitados. Las etiquetas distinguen lo pendiente, lo reportado como hecho y lo verificado por el usuario. Son datos históricos: no prueban que el sistema siga igual, no cambian la transcripción ni autorizan acciones. No se consulta otro chat para completar los huecos.

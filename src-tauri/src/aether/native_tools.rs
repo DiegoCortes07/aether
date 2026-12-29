@@ -80,6 +80,29 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
     tools
 }
 
+/// Native chat always sends the shared rules as system text. Keep the examples in the
+/// manifest, but not a second copy of a complete policy already present there. The
+/// standalone MCP catalog has no such guarantee and keeps the full description.
+pub(super) fn turn_tools_for(plan: bool, extra: &str) -> Vec<Value> {
+    static REPEATED: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    let repeated = REPEATED.get_or_init(|| {
+        let shared = rules_with("");
+        let sent: std::collections::HashSet<_> = shared.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+        rules_bullets().iter().filter_map(|(name, policy)| {
+            policy.lines().all(|line| sent.contains(line)).then_some((name.as_str(), policy.trim_end()))
+        }).collect()
+    });
+    let mut tools = tools_for(plan, extra);
+    for tool in &mut tools {
+        let Some(&suffix) = tool["name"].as_str().and_then(|name| repeated.get(name)) else { continue };
+        let Value::String(text) = &mut tool["description"] else { continue };
+        if let Some(prefix) = text.strip_suffix(suffix).and_then(|p| p.strip_suffix('\n')) {
+            if !prefix.is_empty() { text.truncate(prefix.len()); }
+        }
+    }
+    tools
+}
+
 fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
     let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
     if !plan {
@@ -600,11 +623,13 @@ mod rule_tests {
         assert!(plan_ref.contains("3-100 chars"), "{plan_ref}");
         assert!(plan_ref.contains("- read_file(folder*:str, path*:str,"), "{plan_ref}");
         assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
+        assert!(plan_ref.contains("- purpose_read(") && plan_ref.contains("cursor:str"), "{plan_ref}");
         assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "plan mode excludes mutating tools");
 
         let normal_ref = compact_tool_reference(&tools_for(false, ""));
         assert!(normal_ref.contains("- stop_agent(target:str, targets:str[])") && normal_ref.contains("target: \"all\""), "{normal_ref}");
         assert!(normal_ref.contains("handoff:obj{objective*,"), "{normal_ref}");
+        println!("compact_tool_reference_bytes: normal={} plan={}", normal_ref.len(), plan_ref.len());
         assert!(normal_ref.len() < 12_000, "compact reference must stay small: {} bytes", normal_ref.len());
     }
 

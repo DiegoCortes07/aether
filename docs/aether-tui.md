@@ -51,6 +51,12 @@ En navegación, pulsa **!** para ver lo que requiere atención, empezando por lo
 
 Una respuesta a un permiso puede escribir en la terminal de un agente alojado. Usa solo las opciones que Aether ofrece para el diálogo reconocido. Si la pantalla cambió o el agente solo está observado, abre la terminal original y comprueba qué se pregunta. En el chat, `/alerts` lista avisos y `/watch` permite seguir una sesión.
 
+### Qué contexto recibe el chat
+
+Si preguntas por una sesión seleccionada, por su etiqueta (por ejemplo, «¿cómo va el agente #abcd1234?») o por un proyecto observado, Aether prioriza ese trabajo y sus subagentes. En preguntas sin relación con Radar evita copiar al modelo los encargos, comandos y resúmenes de otros proyectos. Las esperas de permiso, las alertas abiertas y los límites de actuación siguen presentes. Para volver al panorama general, pregunta «¿cómo van todos los agentes?» sin una sesión seleccionada.
+
+Esto cambia qué detalles se incluyen de entrada, no lo que se guarda ni lo que Aether tiene permiso para consultar. Que una sesión no aparezca en ese resumen no significa que haya terminado.
+
 ## Escribir y corregir mensajes
 
 | En el compositor | Efecto |
@@ -103,7 +109,7 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 
 ## Controles por tema
 
-- [Referencia completa de comandos](aether-tui-commands.md): los 79 comandos integrados, sus argumentos y sus efectos.
+- [Referencia completa de comandos](aether-tui-commands.md): los 90 comandos integrados, sus argumentos y sus efectos.
 - [Plantillas y comandos propios](aether-tui-commands.md#plantillas-y-comandos-propios), [límites de gasto](aether-tui-commands.md#presupuestos-y-avisos) y ejecución directa de una línea de shell con `!`.
 - [Voz](aether-voz.md), [Cambios](aether-changes.md) y [pruebas en vivo](aether-live-test.md).
 - [Terminales alojadas](terminal-host.md), [despacho de agentes](aether-dispatch.md) y [worktrees](aether-worktrees.md).
@@ -114,6 +120,18 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 2. Si estás en una entrada, pulsa **Esc** una vez para cerrar el selector, búsqueda o modo comando antes de usar teclas del radar.
 3. Si una terminal alojada está enfocada, las teclas se envían al programa salvo los comandos de control del prefijo. Usa la ayuda de [terminal-host.md](terminal-host.md) para separarlas.
 4. Si una opción no aparece, consulta su guía enlazada: algunas funciones dependen del proveedor, del host o del estado actual y no están disponibles en todas las sesiones.
+
+### Preguntar por la interfaz y errores visibles
+
+En cada turno con una superficie reciente de la TUI, AETHER incluye una cabecera mínima `<ui_hint>` (vista actual, si hay error o bloqueo y transición reciente) y permite al modelo consultar el detalle bajo demanda mediante la herramienta de solo lectura `ui_read` (disponible también en `/plan`), sin depender de palabras clave concretas.
+
+`ui_read` devuelve la última superficie pintada en esa conversación —vista (`Radar`, `mission`, `Changes`, `editor`, `integration status`, `terminal view`, `live test`, `detail sheet`, `inspector agent`, `inspector memory`, `inbox`, `modal`, `code viewer`, `handoff`), foco, estado, bloqueo, controles visibles, diagnósticos del chat (`error`, aviso de cabecera, rechazo de despacho, progreso de integración, opciones o tarjeta de confirmación abierta), antigüedad (`ageMs`) y transiciones recientes— marcada siempre como dato no confiable (`untrusted: true`, `not_authorization: true`). Si no hay datos frescos (más de 30 s), si la selección es ambigua o si pertenece a otra conversación, `ui_read` devuelve `"state": "sin datos"` sin etiquetas para que el modelo pregunte en vez de inventar.
+
+En preguntas directas o deícticas breves («¿ves el error?», «¿Y esto?», «¿por qué no puedo avanzar aquí?»), los avisos y errores visibles del chat se validan contra la revisión pintada del fotograma y se redactan secretos antes de pasar al modelo. Una sesión enfocada en Radar nunca equivale a una autorización ni selecciona un destinatario de acción. Las salidas crudas de terminales adjuntas, el código del editor y otras ventanas del escritorio nunca se incluyen en el modo semántico (`mode: "semantic"`).
+
+### Inspección visual opcional de la interfaz (`/vision ui on|off`)
+
+Desactivada por defecto (`ui_visual_inspect = false`). Si la activas con `/vision ui on`, AETHER puede renderizar su propio búfer de Ratatui en memoria a un PNG efímero (nunca escrito a disco ni a SQLite, sin capturar ventanas externas del sistema operativo) cuando el modelo llama a `ui_read` con `mode: "visual"` (y opcionalmente `compare_previous: true` para calcular celdas cambiadas). Antes de rasterizar, AETHER enmascara las regiones sensibles (terminal adjunta, entrada secreta, editor de Cambios/lector de código y chats excluidos) y redacta credenciales fila por fila, y entrega la imagen al lector configurado en `/vision` (respetando la política local) o como captura de herramienta si el modelo activo la admite. En chats privados/excluidos o con una entrada secreta activa la inspección visual se rechaza siempre. Usa `/vision ui off` para volver a desactivarla.
 
 ## Referencias de implementación
 

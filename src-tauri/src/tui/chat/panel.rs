@@ -97,6 +97,7 @@ mod pick;
 mod mcp;
 mod pipelines;
 mod prompt;
+mod visible_context;
 mod running;
 mod voice;
 #[cfg(test)]
@@ -252,6 +253,18 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn say_with_images(&self, text: &str, _images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say_with_origin(text, session, prompt_save)
     }
+    /// An explicit typed question about the chat frame, not an approval.
+    fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, _view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_origin(text, session, prompt_save)
+    }
+    /// A typed question with optional images and visible UI context.
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        if images.is_empty() {
+            self.say_about_view(text, session, prompt_save, view)
+        } else {
+            self.say_with_images(text, images, session, prompt_save)
+        }
+    }
     fn cancel(&self);
     /// A directly typed, local process-control request. `None` means ordinary chat should continue.
     fn process_control(&self, _text: &str) -> Option<String> { None }
@@ -262,6 +275,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// Explicit application shutdown; ordinary conversation changes must not stop these processes.
     fn shutdown_processes(&self) {}
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
+    fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> { None }
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
@@ -381,6 +395,7 @@ impl Engine for aether::Aether {
         self.regenerate_text(answer)
     }
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.live_memory() }
+    fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> { Some(self.ui_bridge()) }
     fn live_roots(&self) -> Vec<String> { self.roots() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
@@ -393,6 +408,12 @@ impl Engine for aether::Aether {
     }
     fn say_with_images(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         aether::Aether::say_with_images(self, text, images, false, session, prompt_save).map(drop).map_err(|e| e.message)
+    }
+    fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_visible_context(text, &[], false, session, prompt_save, Some(view)).map(drop).map_err(|e| e.message)
+    }
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_visible_context(text, images, false, session, prompt_save, Some(view)).map(drop).map_err(|e| e.message)
     }
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
@@ -632,6 +653,7 @@ fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String>
 #[derive(Debug)]
 struct Queued {
     text: String,
+    view: Option<aether::visible_context::ChatView>,
     /// The paths of the images the message carries (`Engine::say_with_images`).
     images: Vec<String>,
     session: Option<String>,
@@ -830,6 +852,7 @@ pub(in crate::tui) struct Panel {
     pending_tasks: Vec<String>,
     /// A run-local integration snapshot, refreshed on poll; `None` hides it without inventing a terminal result.
     integration_progress: Option<Vec<aether::agent_integration::Step>>,
+    recent_surface: Option<visible_context::Recent>,
     /// Local snapshot only. Never polls while drawing.
     integrations: Option<integrations::View>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
@@ -1052,6 +1075,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// AETHER's question that waits for the user's «sí», for the Bandeja (bandeja S2): only while its keys may answer
     /// it (`question_keys`: no turn runs and the engine still holds it unexpired), with the newest card's words.
+    /// A turn starts here, or the one that ran ended.
+    pub(in crate::tui) fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> {
+        self._backend.as_ref().map(|b| b.aether.ui_bridge())
+            .or_else(|| self.engine.as_ref().and_then(|e| e.ui_bridge()))
+    }
+
+    pub(in crate::tui) fn conversation_key(&self) -> Option<String> {
+        self._backend.as_ref().and_then(|b| b.aether.conversation_id())
+    }
+
+    pub(in crate::tui) fn chat_excluded(&self) -> bool {
+        self._backend.as_ref().is_some_and(|b| b.aether.is_chat_excluded())
+    }
+
     pub(in crate::tui) fn open_question(&self) -> Option<crate::tui::inbox::Asked> {
         let asked = self.question.filter(|_| self.question_keys() != Question::None)?;
         let (title, what) = self.log.last_confirm()?;
@@ -1097,7 +1134,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1256,6 +1293,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
             "voz" => self.voice_command(arg),
             "vision" => self.note = Some(self.vision_command(arg)),
+            "triage" => self.note = Some(self.triage_command(arg)),
             _ => match Conv::parse(word, arg) {
                 Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
@@ -1416,14 +1454,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         });
     }
 
-    /// `/vision [auto|texto|off|<motor> [modelo]]` (docs/aether-images.md): who reads the images for a model that does not
-    /// see them. Alone it says who does now.
+    /// `/vision [auto|texto|off|ui on|ui off|<motor> [modelo]]` (docs/aether-images.md, docs/aether-tui.md):
+    /// who reads images for a model that cannot see them, plus opt-in pure-Rust TUI visual inspection (`/vision ui on|off`).
     fn vision_command(&self, arg: &str) -> String {
         use crate::assistant::image_reader::Choice;
-        let Some(assistant) = self._backend.as_ref().map(|backend| &backend.assistant) else { return NO_MODEL_CHAT.to_owned() };
+        let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
+        let assistant = &backend.assistant;
         let arg = arg.trim().to_lowercase();
         let mut words = arg.split_whitespace();
-        let choice = match (words.next(), words.next(), words.next()) {
+        let first = words.next();
+        let second = words.next();
+        let third = words.next();
+        if first == Some("ui") {
+            let on = match (second, third) {
+                (None, None) => {
+                    let state = if backend.aether.ui_bridge().visual_enabled() { "activada" } else { "desactivada" };
+                    return format!("Inspección visual de la UI de AETHER: {state}. Usa /vision ui on o /vision ui off.");
+                }
+                (Some("on" | "sí" | "si" | "activar"), None) => true,
+                (Some("off" | "no" | "desactivar"), None) => false,
+                _ => return commands::direct::usage_note("vision"),
+            };
+            return match backend.aether.set_ui_visual_inspect(on, crate::collector::now_ms()) {
+                Ok(()) if on => "Inspección visual de la UI activada (solo la ventana de AETHER en memoria; terminal adjunta, editor y entrada secreta siempre enmascarados). /vision ui off la desactiva.".to_owned(),
+                Ok(()) => "Inspección visual de la UI desactivada. La lectura semántica (ui_read) sigue disponible.".to_owned(),
+                Err(why) => format!("No se guardó el cambio de /vision ui: {why}"),
+            };
+        }
+        let choice = match (first, second, third) {
             (None, ..) => None,
             (Some("auto"), None, _) => Some(Choice::Auto),
             (Some("texto" | "text" | "ocr"), None, _) => Some(Choice::Text),
@@ -1439,6 +1497,33 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Some((first, [])) => format!("Cuando el modelo no ve imágenes, las lee {first}."),
             Some((first, rest)) => format!("Cuando el modelo no ve imágenes, las lee {first}; si falla, {}.", rest.join(" y después ")),
         }
+    }
+
+    /// `/triage [off|auto|<motor> [modelo]]`: optional lightweight direct-API/local helper for
+    /// background event-to-goal matching (default `off`, deterministic fallback, never spawns CLIs).
+    fn triage_command(&self, arg: &str) -> String {
+        use crate::aether::purpose::triage::TriageChoice;
+        let Some(memory) = self._backend.as_ref().and_then(|b| b.assistant.memory()) else {
+            return "No hay una memoria local de AETHER para cambiar /triage.".to_owned();
+        };
+        let parsed = match TriageChoice::parse_arg(arg) {
+            Ok(choice) => choice,
+            Err(why) => return why,
+        };
+        if let Some(choice) = parsed {
+            if let Err(why) = memory.set_triage_model(&choice, crate::collector::now_ms()) {
+                return format!("No se guardó /triage: {why}");
+            }
+            return format!(
+                "Triaje auxiliar guardado: {}. Nunca lanza agentes CLI ni ejecuta acciones; cualquier fallo vuelve al enrutamiento determinista.",
+                choice.describe()
+            );
+        }
+        let current = memory.triage_model();
+        format!(
+            "Triaje auxiliar de seguimiento: {}. Cambia con /triage off|auto|<motor> [modelo] (solo APIs directas sin herramientas o `local`).",
+            current.describe()
+        )
     }
 
     /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
@@ -2372,7 +2457,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2828,6 +2913,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.submit_input_with_images(text, Vec::new(), session)
     }
 
+    /// Submit with the small semantic snapshot of the selected AETHER view. The snapshot
+    /// is captured by the caller at Enter and is carried with queued input unchanged.
+    pub(in crate::tui) fn submit_input_with_situation(&mut self, text: &str, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
+        self.told_over_the_line(&[]);
+        let origin = Arc::new(OnceLock::new());
+        let submitted = self.submit_observed(text, Vec::new(), session, Some(origin.clone()), false, situation);
+        if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
+        submitted
+    }
+
     /// Do not quote the radar, a card, or a selection spanning multiple turns.
     pub(in crate::tui) fn selected_answer(&self, selection: &mut crate::tui::selection::Selection) -> Option<String> {
         let rows = self.rendered_rows();
@@ -2845,19 +2940,27 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Check again on Enter: a question may have arrived after the selection.
     pub(in crate::tui) fn submit_quoted(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        self.submit_quoted_with_situation(text, images, session, None)
+    }
+
+    pub(in crate::tui) fn submit_quoted_with_situation(&mut self, text: &str, images: Vec<String>, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         if self.question_waits() || self.autonomy_pending.is_some() {
             self.note = Some("Hay una confirmación pendiente. Alt+C quita la cita antes de responder.".to_owned());
             return Submit::Unavailable;
         }
-        self.submit_input_with_images(text, images, session)
+        self.submit_input_with_images_and_situation(text, images, session, situation)
     }
 
     /// `submit_input` of a message with images (aether-documents-and-images S4): `images` are the paths of its `[Imagen #N]`
     /// markers, in order, sent or queued with it.
     pub(in crate::tui) fn submit_input_with_images(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        self.submit_input_with_images_and_situation(text, images, session, None)
+    }
+
+    pub(in crate::tui) fn submit_input_with_images_and_situation(&mut self, text: &str, images: Vec<String>, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         self.told_over_the_line(&images);
         let origin = Arc::new(OnceLock::new());
-        let submitted = self.submit_with_origin(text, images, session, Some(origin.clone()));
+        let submitted = self.submit_observed(text, images, session, Some(origin.clone()), false, situation);
         if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
         submitted
     }
@@ -2873,6 +2976,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// `submit_with_origin`, typed (`voice` false) or spoken (voz-windows D4).
     fn submit_as(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> Submit {
+        self.submit_observed(text, images, session, prompt_save, voice, None)
+    }
+
+    fn submit_observed(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>,
+        voice: bool, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -2922,11 +3030,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
         }
         self.long_told = None;
+        let view = if voice || self.asking { None } else { self.chat_view_with_situation(text, situation) };
+        self.recent_surface = None;
+        let message = Queued { text: text.to_owned(), view, images, session: session.map(str::to_owned), prompt_save, voice };
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save, voice });
+            self.queue.push_back(message);
             return Submit::Queued;
         }
-        if self.send_now(engine, text, images, session, prompt_save, voice) { Submit::Sent } else { Submit::Unavailable }
+        if self.send_now(engine, message) { Submit::Sent } else { Submit::Unavailable }
     }
 
     /// Words the desktop took: they stay in the conversation, and the voice is free to listen again.
@@ -2939,7 +3050,21 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
-    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> bool {
+    fn send_now(&mut self, engine: Arc<dyn Engine>, message: Queued) -> bool {
+        let Queued { text, mut view, images, session: scope, prompt_save, voice } = message;
+        if let Some(snapshot) = view.as_mut().filter(|snapshot| !snapshot.is_fresh()) {
+            // Queued UI evidence is bound to the frame at Enter, not to whatever the UI
+            // shows when the queue drains. Expire every captured detail before the engine
+            // without resetting `captured_at`, so `"La vista pudo cambiar..."` triggers.
+            snapshot.error = None;
+            snapshot.banner = None;
+            snapshot.chat = Default::default();
+            snapshot.situation = None;
+            snapshot.recent_surface = None;
+            snapshot.expired = true;
+            snapshot.clarification_needed = true;
+        }
+        let text = text.as_str();
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
         // A spoken approval never reaches the engine, sent now or from the queue: only the keyboard approves.
@@ -2958,12 +3083,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
         let length = outgoing.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
-        let (said, scope) = (outgoing.to_owned(), session.map(str::to_owned));
+        let said = outgoing.to_owned();
         // A refused image is said before the turn, read from the files' first bytes; the turn tells the model the same.
         let refused = crate::aether::images::refusals(&images);
         let attached = images.clone();
         let started = if voice {
             self.start(engine, STATE_HEARD, move |engine| engine.say_voice(&said, scope.as_deref()).map(|()| Finished::default()))
+        } else if let Some(view) = view.filter(|_| !answers && chosen.is_none()) {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_with_images_and_view(&said, &attached, scope.as_deref(), prompt_save.as_deref(), &view).map(|()| Finished::default()))
         } else if attached.is_empty() {
             self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
         } else {
@@ -3030,7 +3157,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
-        self.send_now(engine, &next.text, next.images, next.session.as_deref(), next.prompt_save, next.voice);
+        self.send_now(engine, next);
         true
     }
 

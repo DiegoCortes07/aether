@@ -118,6 +118,7 @@ impl Memory {
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
         };
+        purposes::retire_turns(&tx, id, Some(from))?;
         let deleted = tx.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id >= ?2", params![id, from]).map_err(|e| e.to_string())?;
         if deleted != removed.len() { return Err("the exchange changed while it was being removed".into()); }
         // A provider cannot unsee an exchange; never attach to a transcript that may contain it.

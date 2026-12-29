@@ -18,10 +18,19 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "roots", "setup", "watch", "web", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "compilar", "equipos", "gasto", "ausencia", "llevar", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "clear",
+            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "compilar", "equipos", "gasto", "ausencia", "llevar", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "triage", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
+}
+
+#[test]
+fn triage_command_is_discoverable_and_preserves_existing_t_and_tr_completions() {
+    let triage = find("triage").unwrap();
+    assert_eq!((triage.usage, triage.takes_args), ("/triage [off|auto|<motor> [modelo]]", true));
+    assert_eq!(matching("t").first().map(|c| c.name), Some("tail"));
+    assert_eq!(matching("tr").iter().map(|c| c.name).collect::<Vec<_>>(), ["tree", "triage"]);
+    assert_eq!(matching("tri").iter().map(|c| c.name).collect::<Vec<_>>(), ["triage"]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Comandos de AETHER en la terminal
 
-Esta página reúne los **79 comandos** que aparecen en el registro del compositor. Escríbelos en el chat como una línea independiente que empiece por `/`; durante la navegación, `:` abre el mismo modo. Una barra dentro de una frase no inicia un comando. `/help`, `/keys` y la ayuda contextual muestran la lista y los atajos.
+Esta página reúne los **90 comandos** que aparecen en el registro del compositor. Escríbelos en el chat como una línea independiente que empiece por `/`; durante la navegación, `:` abre el mismo modo. Una barra dentro de una frase no inicia un comando. `/help`, `/keys` y la ayuda contextual muestran la lista y los atajos.
 
 ## Cómo usar la lista
 
@@ -150,7 +150,7 @@ Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de C
 | `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
 | `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
 | `/roots` | `/roots` o `/roots add o remove <ruta>` | Lista raíces de trabajo; añadir o quitar solicita confirmación. Revisa la ruta: cambia dónde pueden operar tareas. |
-| `/watch` | `/watch [off] [agente]` | Lista o configura avisos al terminar, pedir permiso o quedar inactivo; `off <agente>` deja de vigilar esa sesión. |
+| `/watch` | `/watch [off] [agente]` | Lista o configura avisos al terminar, pedir permiso o quedar inactivo durante esta ejecución; `off <agente>` deja de vigilar esa sesión. Para esperar el informe en un chat guardado, escribe [«avísame cuando termine #etiqueta»](aether-dispatch.md#aviso-explícito-de-una-tarea-pendiente). |
 | `/alerts` | `/alerts` | Lista sesiones que necesitan atención por permisos o errores. |
 | `/alias` | `/alias <agente> [nombre]` | Renombra una terminal en este equipo; sin nombre, quita el alias. |
 | `/worktrees` | `/worktrees [repo]` | Lista worktrees de misiones y del repositorio opcional. |
@@ -195,12 +195,13 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/planet` | `/planet [corazón o nombre]` | Enciende/apaga el corazón o el planeta nombrado; se guarda. |
 | `/changes` | `/changes` | Abre Cambios, también con **c** desde el radar. Véase [aether-changes.md](aether-changes.md). |
 | `/adjuntar` | `/adjuntar [ruta]` | Sin ruta abre el selector de imágenes; con ruta adjunta un archivo a la composición. Solo se admiten formatos, cantidades y tamaños compatibles; véase [imágenes](aether-images.md). |
-| `/vision` | `/vision [auto o texto o off o <motor> [modelo]]` | Elige quién lee imágenes que el modelo de chat no puede ver; la preferencia se guarda. Véase [imágenes](aether-images.md). |
+| `/vision` | `/vision [auto o texto o off o ui on o ui off o <motor> [modelo]]` | Elige quién lee imágenes que el modelo de chat no puede ver y activa o desactiva la inspección visual opt-in de la TUI (`/vision ui on|off`, apagada por defecto); la preferencia se guarda. Véase [imágenes](aether-images.md) y [TUI](aether-tui.md#inspección-visual-opcional-de-la-interfaz-vision-ui-onoff). |
 | `/live` | `/live [open o close o note o history o show o terminal]` | Controla el panel de pruebas y su historial/notas/terminal observada. El panel no implica por sí solo autorización para iniciar una prueba; véase [pruebas en vivo](aether-live-test.md). |
 | `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas ni detiene agentes. `/open` y `/unhide` los devuelven al radar. |
 | `/voz` | `/voz [economico o avanzado o nube o off o silencio]` | Cambia el modo de voz, detiene/silencia o consulta estado según el argumento. La voz inicia con micrófono cerrado. Véase [voz](aether-voz.md). |
 | `/edits` | `/edits on` o `/edits off` | Habilita o deshabilita [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) en un archivo seguido por Git, hasta 20 líneas cambiadas. `on` activa también el interruptor maestro; `off` no lo apaga. |
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
+| `/triage` | `/triage [off o auto o <motor> [modelo]]` | Configura el triaje auxiliar de seguimiento en segundo plano (solo APIs directas sin herramientas o `local`; `off` por defecto, nunca lanza agentes CLI). Véase [despacho](aether-dispatch.md#seguimiento-autónomo-en-5-niveles-conflictos-compute-y-triage). |
 | `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
 | `/budget` | `/budget`, `/budget set <ámbito> <valor>` o `/budget clear <ámbito>` | Muestra el consumo de 24 horas y 7 días o cambia los [topes de gasto y de tokens](#presupuestos-y-avisos). |
 | `/benchmarks` | `/benchmarks [modelos o agentes o proveedores] [24h o 7d o 30d o todo] [filtro]` | Compara rapidez, coste, tokens y detalle de las respuestas medidas del chat y de los agentes. Véase [benchmarks](aether-benchmarks.md). |

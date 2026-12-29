@@ -227,6 +227,71 @@ impl Changes {
         self.view.as_ref().and_then(|v| v.editor.as_ref()).is_some_and(|(_, editor)| editor.dirty())
     }
 
+    /// Describe a displayed diff structurally. Never copy the full path, source,
+    /// unsaved text, terminal output, or the byte buffer of a conflict.
+    pub(super) fn surface(&self) -> Option<crate::aether::visible_context::UiSituation> {
+        use crate::aether::visible_context::{UiSituation, ViewKind};
+        let view = self.view.as_ref()?;
+        let selected = view.selected();
+        let focus = selected.map(|i| {
+            let total = view.snapshot.rows.len();
+            if let Some(row) = view.snapshot.rows.get(i) {
+                let name = row.rel.rsplit(['/', '\\']).next().unwrap_or(&row.rel);
+                let clean_name = crate::assistant::clean(name, 64);
+                let delta = match (row.added, row.removed) {
+                    (Some(a), Some(r)) => format!(" (+{a}/-{r})"),
+                    (Some(a), None) => format!(" (+{a})"),
+                    (None, Some(r)) => format!(" (-{r})"),
+                    (None, None) => String::new(),
+                };
+                if clean_name.is_empty() {
+                    format!("File {} of {total}{delta}", i + 1)
+                } else {
+                    format!("File {} of {total}: {clean_name}{delta}", i + 1)
+                }
+            } else {
+                format!("File {} of {total}", i + 1)
+            }
+        });
+        let mut facts = UiSituation {
+            view: Some(if view.editor.is_some() { ViewKind::Editor } else { ViewKind::Changes }),
+            focus,
+            ..Default::default()
+        };
+        let mut status = Vec::new();
+        if self.waiting() { status.push("loading".to_string()); }
+        if self.unsaved() { status.push("unsaved edits".to_string()); }
+        if let Some(shown) = &view.shown {
+            if let Some(DiffRow::Line { kind, old, new, .. }) = shown.rows.get(shown.at) {
+                status.push(format!("Diff cursor: {kind}, old line {old:?}, new line {new:?}"));
+            }
+            if matches!(shown.answer, Some(Err(_))) { facts.blocker = Some("Diff could not be loaded".into()); }
+        }
+        if let Some(ask) = &view.ask {
+            facts.blocker = Some(match ask {
+                Ask::Live(..) => "An agent is editing this file",
+                Ask::Conflict(_) => "The on-disk version changed after opening",
+                Ask::Discard => "Leaving would discard unsaved edits",
+            }.into());
+            facts.controls.push("Waiting for an explicit choice".into());
+        }
+        if let Some((note, wrong)) = &view.note {
+            let clean_note = crate::assistant::clean(note, 140);
+            if *wrong {
+                if facts.blocker.is_none() {
+                    facts.blocker = Some(if clean_note.is_empty() { "Changes shows a diagnostic".into() } else { clean_note });
+                } else if !clean_note.is_empty() {
+                    status.push(clean_note);
+                }
+            } else if !clean_note.is_empty() {
+                status.push(clean_note);
+            }
+        }
+        facts.status = (!status.is_empty()).then(|| status.join("; "));
+        facts.ambiguous = facts.focus.is_none() && facts.status.is_none() && facts.blocker.is_none();
+        Some(facts)
+    }
+
     /// Opens on the files of `session` when it has any, and starts reading git.
     pub(super) fn open(&mut self, feed: &Feed, roots: Roots, session: Option<&str>) {
         let now = Instant::now();

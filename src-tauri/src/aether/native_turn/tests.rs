@@ -735,7 +735,9 @@ impl NativeRunner for Fake {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
         *self.seen.lock().unwrap() = Some(Seen {
-            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, idle_timeout: req.idle.limit(),
+            label: args[2].as_str().unwrap().into(),
+            token: mcp_bridge::read_token_file(std::path::Path::new(args[4].as_str().unwrap())).unwrap(),
+            max_turns: req.max_turns, idle_timeout: req.idle.limit(),
             system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into), images: req.images.iter().map(|i| i.media_type).collect(),
         });
         let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
@@ -997,6 +999,39 @@ fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_foll
 }
 
 #[test]
+fn turn_catalog_removes_only_policy_lines_already_in_every_engine_system() {
+    let systems = ["claude", "openai", "agy", "opencode", "openai-api", "deepseek"].map(native_tools::turn_rules_str);
+    let extra = r#"{"tool":"verification_status","args":{"limit":2}}   (only this turn)"#;
+    for plan in [false, true] {
+        let full = native_tools::tools_for(plan, extra);
+        let turn = super::TurnTools::catalog(plan, extra, None, vec![]);
+        let mut saved = 0;
+        for original in &full {
+            let item = turn.iter().find(|t| t["name"] == original["name"]).unwrap();
+            let before = original["description"].as_str().unwrap();
+            let after = item["description"].as_str().unwrap();
+            assert!(!after.is_empty() && before.starts_with(after));
+            let mut expected = original.clone();
+            expected["description"] = json!(after);
+            assert_eq!(item, &expected, "tool shape and permissions must not change");
+            for removed in before[after.len()..].trim().lines() {
+                let bullet = format!("- {removed}");
+                assert!(systems.iter().all(|s| s.lines().any(|line| line == bullet)), "lost policy: {removed}");
+            }
+            if original["name"] == "verification_status" {
+                assert!(after.contains("only this turn"));
+                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"));
+            }
+            saved += before.len() - after.len();
+        }
+        assert!(saved > 0);
+        assert_eq!(turn.iter().any(|t| t["name"] == "purpose_record"), !plan);
+        assert_eq!(native_tools::tools_for(plan, extra), full, "standalone catalog must stay complete");
+        println!("repeated policy bytes removed: plan={plan} bytes={saved}");
+    }
+}
+
+#[test]
 fn cache_prefix_keeps_fixed_tool_schemas_ahead_of_turn_only_tools() {
     let r = rig(true);
     let listed = Arc::new(Mutex::new(Vec::new()));
@@ -1052,6 +1087,36 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
     }
     let asked: Vec<_> = r.events().into_iter().filter_map(|e| match e { AetherEvent::Confirm { title, .. } => Some(title), _ => None }).collect();
     assert_eq!(asked, ["aether_edits_on"]);
+}
+
+#[test]
+fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_for_fake = turn.clone();
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let idx = turn_for_fake.fetch_add(1, Ordering::SeqCst);
+        let names = mcp.names();
+        assert!(names.iter().any(|name| name == "purpose_read"));
+        if idx == 0 {
+            assert!(names.iter().any(|name| name == "purpose_record"), "normal mode must advertise purpose_record");
+            let (rec, failed) = mcp.call("purpose_record", json!({"op":"upsert_goal","title":"Configurar la VM del entorno de salvia"}));
+            assert!(!failed && rec.contains("\"ok\":true"), "{rec}");
+            answer("Objetivo registrado.")
+        } else {
+            assert!(!names.iter().any(|name| name == "purpose_record"), "plan mode must hide purpose_record");
+            let (evidence, failed) = mcp.call("purpose_read", json!({"query":"vm"}));
+            assert!(!failed && evidence.contains("entorno de salvia"), "{evidence}");
+            answer("Solicitud leída.")
+        }
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.bind_conversation("tui");
+    r.aether.say("Quiero configurar la VM del entorno de salvia").unwrap();
+    r.aether.new_conversation().unwrap();
+    r.aether.set_plan_mode(true);
+    let reply = r.aether.say("¿Cómo queda la VM?").unwrap().reply;
+    assert!(reply.contains("Solicitud leída."), "{reply}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
 }
 
 #[test]

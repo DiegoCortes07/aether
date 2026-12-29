@@ -1,5 +1,8 @@
 use super::*;
 mod call_hint_tests;
+mod ambient_tests;
+#[path = "visible_context_tests.rs"]
+mod visible_context_tests;
 mod prefetch_worktree_tests;
 mod session_finder_tests;
 mod page_brake_tests;
@@ -30,6 +33,8 @@ mod topic_change_tests;
 mod envelope_salvage_tests;
 mod worktree_read_tests;
 mod attention_tests;
+mod purpose_tests;
+mod purpose_e2e_live;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -94,6 +99,7 @@ impl Terminals for Host {
 
 pub(super) struct Rig {
     pub(super) aether: Arc<Aether>,
+    store: Arc<EventStore>,
     seq: Arc<Seq>,
     host: Arc<Host>,
     memory: Arc<Memory>,
@@ -322,7 +328,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     e.project = Some(cwd.clone());
     store.push(e);
     more(&store, &cwd);
-    let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
+    let assistant = Arc::new(Assistant::new(store.clone(), provider, None, Limits::default()));
     let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), screen_for: Mutex::new(None), screen: Mutex::new(None), extra: Mutex::new(vec![]), disconnected: AtomicBool::new(false) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -337,7 +343,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while aether.snapshot.get().host_observed.is_none() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
     assert!(aether.snapshot.get().host_observed.is_some(), "test host did not warm");
-    Rig { aether, seq, host, memory, events, folder }
+    Rig { aether, store, seq, host, memory, events, folder }
 }
 
 /// Blocks host discovery until explicitly released, without leaving a blocked thread on failure.
@@ -408,14 +414,15 @@ fn cold_stale_and_unavailable_snapshot_are_visible_and_worker_is_joined() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let release = Release(gate.clone());
     let store = Arc::new(EventStore::new(10));
     store.push(AgentEvent::new(Agent::Claude, "live-event", crate::collector::now_ms(), Kind::Prompt));
     let assistant = Arc::new(Assistant::new(store, r.seq.clone(), None, Limits::default()));
-    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate, fail: false }));
+    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate: gate.clone(), fail: false }));
     let aether = Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+    // Declare `release` AFTER `aether` so any panic releases `SlowHost` before `Aether::drop` joins it.
+    let release = Release(gate);
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    aether.say("cold").unwrap();
+    aether.say("cold live-event").unwrap();
     let prompt = r.prompts().last().unwrap().clone();
     assert!(prompt.contains("Host: warming") && prompt.contains("Session links: warming"), "{prompt}");
     assert!(prompt.contains("live-event"));
@@ -1450,6 +1457,7 @@ fn first_request_scopes_unselected_named_project_before_projecting_evidence() {
     let projection = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
     assert!(projection.contains("MISION_X"));
     assert!(!projection.contains("MISION_Y"));
+    assert!(!prompts[0].contains("MISION_Y"), "the text tree must use the same scope as JSON");
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
 }
 
@@ -1518,7 +1526,8 @@ fn first_request_keeps_actor_source_permission_and_later_end_distinct() {
     }
     assert!(find("codex", "actor-child").get("toolEvidence").is_none());
     assert!(find("claude", "actor-resumed").get("toolEvidence").is_none());
-    assert!(value["agentTree"]["orchestrators"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
+    assert!(value.get("agentTree").is_none(), "redundant agentTree must not be duplicated in evidence");
+    assert!(value["derivedHistory"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
 }
 
 #[test]
@@ -2194,7 +2203,7 @@ fn a_turn_answers_remembers_and_already_knows_the_world_without_being_told() {
     let p = r.prompts();
     assert_eq!(p.len(), 1);
     assert!(p[0].starts_with(INFERENCE_MARKER), "Radar must recognise (and skip) its own inference session");
-    assert!(p[0].contains("<world>") && p[0].contains("## Agents and sessions") && p[0].contains("- t-gs1:") && p[0].contains("## What you may do alone"));
+    assert!(p[0].contains("<world>") && p[0].contains("## Agents and sessions") && p[0].contains("hosted terminals in other projects") && p[0].contains("## What you may do alone"));
     assert!(p[0].contains("User: hola"));
     let turns = r.memory.aether_turns(10);
     assert_eq!(turns.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), vec![("user", "hola"), ("aether", "Hola, todo en calma.")]);
@@ -3673,6 +3682,19 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
     assert!(!rules.contains(r#"use it for "cómo va", "qué está haciendo" and "qué te respondió""#));
     assert!(rules.contains("for what an agent delivered, its goal or how much it has left, triangulate with Git as in the Staff Engineer diagnosis"));
     assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
+}
+
+#[test]
+fn fleet_pulse_is_distinct_from_a_delivery_diagnosis_in_both_prompts() {
+    for rules in [delivered_status_guidance(), native_tools::turn_rules()] {
+        let pulse = rules.find("Fleet pulse only").expect("bounded overview guidance");
+        let diagnosis = rules.find("Staff Engineer diagnosis, for what").unwrap();
+        let summary = &rules[pulse..diagnosis];
+        for hint in ["<world>", "pending permissions", "coverage gaps", "agent_tree", "agent_status", "not Git"] {
+            assert!(summary.contains(hint), "missing {hint}");
+        }
+        assert!(rules[diagnosis..].contains("inventory alone is not proof"));
+    }
 }
 
 /// Handoff 7c5cdf block 1: the diagnosis reads Engram's architecture memory, flags contradictions or updates, and never blocks on it.
@@ -5177,9 +5199,71 @@ fn verification_status_filters_narrow_by_session_and_project() {
     assert_eq!(sessions(&verification(&r, serde_json::json!({"sessionId":"session-b"}))), vec!["session-b"]);
     assert_eq!(sessions(&verification(&r, serde_json::json!({"project":"C:/work/app"}))), vec!["session-b", "session-a"]);
     assert_eq!(sessions(&verification(&r, serde_json::json!({"project":"C:/work/app","sessionId":"session-a"}))), vec!["session-a"], "filters only narrow");
+    assert!(sessions(&verification(&r, serde_json::json!({"project":"app"}))).is_empty(), "not a basename search");
+    assert!(sessions(&verification(&r, serde_json::json!({"sessionId":"session-a","project":"app"}))).is_empty(), "never silently widen");
     let none_found = verification(&r, serde_json::json!({"sessionId":"session-zzz"}));
     assert_eq!(none_found["state"], "verification_receipts");
     assert_eq!(none_found["rows"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn verification_status_project_filter_miss_explains_scoping_without_echo() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-project-hit", "C:/work/gcp-vm", "passed", "synthetic receipt excerpt"), 10);
+
+    let text = verification_text(&r, serde_json::json!({"project":"gcp-vm"}), 12_000);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(block(&text, "tool_results").len() <= 12_000, "miss hint fits the normal result budget");
+    assert_eq!(answer["state"], "verification_receipts");
+    assert_eq!(answer["rows"], serde_json::json!([]));
+    assert_eq!(answer["note"], VERIFICATION_NOTE, "the untrusted-data warning is unchanged");
+    assert!(answer["filterHint"].as_str().is_some_and(|hint| hint.contains("sessionId") && hint.contains("ruta completa")), "a project-filter miss explains exact scope without widening: {answer}");
+    assert!(!text.contains("gcp-vm") && !text.contains("session-project-hit"), "the filter and receipt identity are not echoed");
+
+    let mut old_envelope = answer.clone();
+    old_envelope.as_object_mut().unwrap().remove("filterHint");
+    let old_budget = block(&old_envelope.to_string(), "tool_results").len();
+    let tight_text = verification_text(&r, serde_json::json!({"project":"gcp-vm"}), old_budget);
+    assert!(block(&tight_text, "tool_results").len() <= old_budget, "optional hint cannot overrun the old envelope budget");
+    let tight: serde_json::Value = serde_json::from_str(&tight_text).unwrap();
+    assert!(tight.get("filterHint").is_none(), "omit only the hint when the old envelope is all that fits");
+    for key in ["rows", "note", "truncated"] { assert_eq!(tight[key], answer[key], "budget fallback preserves {key}"); }
+
+    let summary = r.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Tool { tool, summary, .. } if tool == "verification_status" => Some(summary.clone()), _ => None,
+    }).unwrap();
+    assert_eq!(summary, "sin recibos para esos filtros");
+
+    let unfiltered = verification(&r, serde_json::json!({}));
+    assert_eq!(unfiltered["rows"].as_array().unwrap().len(), 1);
+    assert!(unfiltered.get("filterHint").is_none(), "unfiltered behavior is unchanged");
+    assert_eq!(unfiltered["note"], VERIFICATION_NOTE);
+}
+
+#[test]
+fn verification_status_session_filter_miss_explains_scoping_without_echo() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-existing", "C:/work/gcp-vm", "passed", "synthetic receipt excerpt"), 10);
+
+    let filter = "session-miss-sentinel";
+    let text = verification_text(&r, serde_json::json!({"sessionId":filter}), 12_000);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(block(&text, "tool_results").len() <= 12_000, "miss hint fits the normal result budget");
+    assert_eq!(answer["state"], "verification_receipts");
+    assert_eq!(answer["rows"], serde_json::json!([]));
+    assert_eq!(answer["note"], VERIFICATION_NOTE, "the untrusted-data warning is unchanged");
+    assert!(answer["filterHint"].as_str().is_some_and(|hint| hint.contains("sessionId") && hint.contains("ruta completa")), "a session-filter miss explains exact scope without widening: {answer}");
+    assert!(!text.contains(filter) && !text.contains("session-existing"), "the filter and receipt identity are not echoed");
+
+    let summary = r.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Tool { tool, summary, .. } if tool == "verification_status" => Some(summary.clone()), _ => None,
+    }).unwrap();
+    assert_eq!(summary, "sin recibos para esos filtros");
+
+    let successful = verification(&r, serde_json::json!({"sessionId":"session-existing"}));
+    assert_eq!(successful["rows"].as_array().unwrap().len(), 1);
+    assert!(successful.get("filterHint").is_none(), "successful filtering is unchanged");
+    assert_eq!(successful["note"], VERIFICATION_NOTE);
 }
 
 #[test]
@@ -5339,6 +5423,26 @@ fn verification_status_injected_excerpt_stays_inside_tool_results_and_triggers_n
     assert!(seeded.aether.pending.lock().unwrap().is_none(), "no question is open");
     let audit_after: Vec<String> = seeded.memory.audit_list(50).into_iter().map(|a| a.id).collect();
     assert_eq!(audit_after, audit_before, "the audit is unchanged");
+}
+
+#[test]
+fn verification_status_teaches_exact_receipt_lookup_in_each_catalog() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-a", "C:/work/app", "passed", "ok"), 10);
+    for plan in [false, true] {
+        let tools = native_tools::tools_for(plan, "");
+        let tool = tools.iter().find(|t| t["name"] == "verification_status").unwrap();
+        let example = tool["description"].as_str().unwrap().strip_prefix("Ejemplo: ").unwrap();
+        let args = serde_json::Deserializer::from_str(example).into_iter::<serde_json::Value>().next().unwrap().unwrap();
+        assert_eq!(verification(&r, args)["rows"][0]["sessionId"], "session-a", "no placeholder filters");
+        let project = tool["inputSchema"]["properties"]["project"]["description"].as_str().unwrap();
+        let compact = native_tools::compact_tool_reference(&tools);
+        for phrase in ["exact project path", "not basename", "sessionId alone", "no match"] {
+            assert!(project.contains(phrase) && compact.contains(phrase), "missing {phrase}");
+        }
+        assert!(compact.len() < 12_000);
+    }
+    assert!(RULES.contains("no el nombre de la carpeta") && RULES.contains("sin coincidencia"));
 }
 
 #[test]
