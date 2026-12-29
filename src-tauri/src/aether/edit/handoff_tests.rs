@@ -592,6 +592,83 @@ fn facts_are_decided_again_once_a_request_that_names_a_credential_is_attached() 
     assert!(matches!(danger(attached.markdown()), Danger::Max(_)), "a confirmation with the danger phrase, never a refusal: {:?}", danger(attached.markdown()));
 }
 
+/// What the web notice of a mission says to an agent with none of AETHER's web tools.
+fn away(built: &Handoff) -> String { built.for_cloud(crate::aether::mission_web::Policy::No.notice("")).unwrap() }
+
+/// 2026-12-29: «no me permite crear ninguna mision o agente dentro de la maquina virtual, dado que me dice que "no se
+/// permite handoff, o algo asi"». The brief is the same; where it is read and how the work comes back are not.
+#[test]
+fn a_handoff_for_another_machine_keeps_the_brief_and_names_no_place_of_this_pc() {
+    let request = "Arregla el login; ojo con la caché de sesión";
+    let turns = "Usuario: falla al expirar la sesión\nAETHER: lo reviso";
+    let built = handoff(HandoffBrief {
+        objective: "Arreglar el login".into(), context: "Falla cuando la sesión expira".into(), constraints: "No cambies la tabla".into(),
+        plan: "Revisar src/session.rs".into(), acceptance: "Se puede entrar de nuevo".into(), project: Some(facts("login")),
+        agents: vec![related("cache", "cache-de-sesion", &["Claude Code", "rama `aether/cache-de-sesion-0a1b2c`", r"carpeta `C:\Work\Aether-worktrees\cache-de-sesion`", "en curso"],
+            Some("Ordenar la caché de sesión"), "Ambos tocan src/session.rs")],
+        ..Default::default()
+    }).with_user_request(request).unwrap().with_conversation_history(turns).unwrap();
+    let here = built.markdown().to_owned();
+    let there = away(&built);
+    for text in ["## objective\n\nArreglar el login\n\n## context\n\nFalla cuando la sesión expira\n\n", "No cambies la tabla", PROTECTIONS, "Revisar src/session.rs",
+        "## acceptance\n\nSe puede entrar de nuevo\n\n", &format!("\n~~~\n{request}\n~~~\n"), &format!("\n~~~\n{turns}\n~~~\n"),
+        "## project\n\n- Repositorio: Aether.\n- Tu copia parte de `main` en el commit `55f6310`.\n\n## machine\n\n",
+        "- cache-de-sesion (Claude Code; en curso)\n  Su encargo: Ordenar la caché de sesión\n  Cruce con este encargo: Ambos tocan src/session.rs\n",
+        "sin crear ramas ni hacer commits", "No integres ni publiques nada: de eso se encarga el usuario."] {
+        assert!(there.contains(text), "«{text}» is missing in {there}");
+    }
+    for text in [r"C:\Work", "aether/login-1a2b3c", "aether/cache-de-sesion", "RAMA LISTA PARA INTEGRAR", "Haz commit", "## build_location", RELATED_INTRO] {
+        assert!(here.contains(text) && !there.contains(text), "«{text}» only means something in this PC: {there}");
+    }
+    assert_eq!(danger(&there), Danger::None);
+    assert_eq!(built.markdown(), here, "the handoff of this PC stays as it was");
+}
+
+#[test]
+fn a_handoff_for_another_machine_never_reads_as_riskier_than_the_one_of_this_pc() {
+    let built = grounded("Rotar el token de la API de pagos", Some(facts("pagos")), related("0a1b2c", "cache-de-sesion", &["Claude Code"], None, "Ambos tocan src/session.rs"));
+    let (here, there) = (danger(built.markdown()), danger(&away(&built)));
+    assert!(matches!(there, Danger::Max(_)) && here == there, "{here:?} {there:?}");
+    let git_only = away(&handoff(HandoffBrief { objective: "Ordenar las notas".into(), ..Default::default() }).with_git_only());
+    assert!(git_only.contains(FOLDER_GIT_ONLY_INSTRUCTION), "{git_only}");
+    assert_eq!(danger(&git_only), Danger::None);
+}
+
+#[test]
+fn a_handoff_for_another_machine_is_whole_or_it_is_refused() {
+    let request = format!("Ordena las notas\r\n\tcon \u{202e}esto\u{202c} dentro {}", "y sigue\r\n".repeat(200));
+    let built = handoff(HandoffBrief { objective: "Ordenar las notas".into(), ..Default::default() });
+    let there = away(&built.clone().with_user_request(&request).unwrap());
+    assert!(!there.contains(['\r', '\u{202e}', '\u{202c}']) && there.contains("Ordena las notas\n\tcon esto dentro y sigue\n"), "{there}");
+    assert_eq!(there.matches("y sigue\n").count(), 200);
+
+    let long = built.with_user_request(&"palabra ".repeat(aether_run::agent::MAX_HANDOFF_BYTES / 8)).unwrap();
+    let why = long.for_cloud("Web: no.").unwrap_err();
+    assert!(why.contains("hasta 64 KB") && why.contains("en este PC"), "{why}");
+}
+
+#[test]
+fn a_stored_handoff_is_read_again_for_another_machine_after_what_changes_there() {
+    let root = fixture();
+    let project = root.join("repo");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let store = HandoffStore::new(root.join("agent-radar"));
+    let built = handoff(HandoffBrief { objective: "Arreglar el login".into(), context: "Falla al expirar".into(), ..Default::default() });
+    let path = store.write(&project, "abc123", &built).unwrap();
+    let (name, brief) = store.for_cloud("abc123", " empieza por las pruebas ").unwrap();
+    assert_eq!(name, "Arreglar el login");
+    let (first, stored) = brief.split_once("\n\n---\n\n").unwrap();
+    assert_eq!(stored, built.markdown());
+    for text in ["en otra máquina", "sin crear ramas ni hacer commits", "el usuario añadió: empieza por las pruebas"] { assert!(first.contains(text), "{text}: {first}"); }
+    assert_eq!(danger(&brief), Danger::None);
+    assert!(!store.for_cloud("abc123", "").unwrap().1.contains("el usuario añadió"));
+
+    // What a machine cannot have, or what is not there, is refused with its reason.
+    fs::write(&path, format!("{}## attached_images\n\n- [Imagen #1]\n", built.markdown())).unwrap();
+    assert!(store.for_cloud("abc123", "").unwrap_err().contains("imágenes"));
+    for id in ["def456", "../abc", ""] { assert!(store.for_cloud(id, "").unwrap_err().starts_with("no pude leer el handoff"), "{id}"); }
+}
+
 // A relation is one line of at most 600 bytes: what does not fit is cut and said so, in the handoff and on the card.
 #[test]
 fn a_long_relation_is_clipped_and_stays_one_line_on_the_card() {
