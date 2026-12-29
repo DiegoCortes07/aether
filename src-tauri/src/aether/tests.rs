@@ -5207,6 +5207,66 @@ fn verification_status_filters_narrow_by_session_and_project() {
 }
 
 #[test]
+fn verification_status_project_filter_miss_explains_scoping_without_echo() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-project-hit", "C:/work/gcp-vm", "passed", "synthetic receipt excerpt"), 10);
+
+    let text = verification_text(&r, serde_json::json!({"project":"gcp-vm"}), 12_000);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(block(&text, "tool_results").len() <= 12_000, "miss hint fits the normal result budget");
+    assert_eq!(answer["state"], "verification_receipts");
+    assert_eq!(answer["rows"], serde_json::json!([]));
+    assert_eq!(answer["note"], VERIFICATION_NOTE, "the untrusted-data warning is unchanged");
+    assert!(answer["filterHint"].as_str().is_some_and(|hint| hint.contains("sessionId") && hint.contains("ruta completa")), "a project-filter miss explains exact scope without widening: {answer}");
+    assert!(!text.contains("gcp-vm") && !text.contains("session-project-hit"), "the filter and receipt identity are not echoed");
+
+    let mut old_envelope = answer.clone();
+    old_envelope.as_object_mut().unwrap().remove("filterHint");
+    let old_budget = block(&old_envelope.to_string(), "tool_results").len();
+    let tight_text = verification_text(&r, serde_json::json!({"project":"gcp-vm"}), old_budget);
+    assert!(block(&tight_text, "tool_results").len() <= old_budget, "optional hint cannot overrun the old envelope budget");
+    let tight: serde_json::Value = serde_json::from_str(&tight_text).unwrap();
+    assert!(tight.get("filterHint").is_none(), "omit only the hint when the old envelope is all that fits");
+    for key in ["rows", "note", "truncated"] { assert_eq!(tight[key], answer[key], "budget fallback preserves {key}"); }
+
+    let summary = r.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Tool { tool, summary, .. } if tool == "verification_status" => Some(summary.clone()), _ => None,
+    }).unwrap();
+    assert_eq!(summary, "sin recibos para esos filtros");
+
+    let unfiltered = verification(&r, serde_json::json!({}));
+    assert_eq!(unfiltered["rows"].as_array().unwrap().len(), 1);
+    assert!(unfiltered.get("filterHint").is_none(), "unfiltered behavior is unchanged");
+    assert_eq!(unfiltered["note"], VERIFICATION_NOTE);
+}
+
+#[test]
+fn verification_status_session_filter_miss_explains_scoping_without_echo() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-existing", "C:/work/gcp-vm", "passed", "synthetic receipt excerpt"), 10);
+
+    let filter = "session-miss-sentinel";
+    let text = verification_text(&r, serde_json::json!({"sessionId":filter}), 12_000);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(block(&text, "tool_results").len() <= 12_000, "miss hint fits the normal result budget");
+    assert_eq!(answer["state"], "verification_receipts");
+    assert_eq!(answer["rows"], serde_json::json!([]));
+    assert_eq!(answer["note"], VERIFICATION_NOTE, "the untrusted-data warning is unchanged");
+    assert!(answer["filterHint"].as_str().is_some_and(|hint| hint.contains("sessionId") && hint.contains("ruta completa")), "a session-filter miss explains exact scope without widening: {answer}");
+    assert!(!text.contains(filter) && !text.contains("session-existing"), "the filter and receipt identity are not echoed");
+
+    let summary = r.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Tool { tool, summary, .. } if tool == "verification_status" => Some(summary.clone()), _ => None,
+    }).unwrap();
+    assert_eq!(summary, "sin recibos para esos filtros");
+
+    let successful = verification(&r, serde_json::json!({"sessionId":"session-existing"}));
+    assert_eq!(successful["rows"].as_array().unwrap().len(), 1);
+    assert!(successful.get("filterHint").is_none(), "successful filtering is unchanged");
+    assert_eq!(successful["note"], VERIFICATION_NOTE);
+}
+
+#[test]
 fn verification_status_with_no_rows_is_unknown_not_zero() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
     let answer = verification(&r, serde_json::json!({}));

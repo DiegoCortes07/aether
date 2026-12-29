@@ -5948,6 +5948,7 @@ impl Aether {
     /// `verification_status` (P2-7c): the persisted verification receipts, read-only.
     /// Reads only `Memory::verify_receipts`. One bounded JSON object comes back: {"state":"verification_receipts",
     /// "origin":"local:verify","note":<fixed sentence>,"rows":[...],"truncated":bool}, newest first.
+    /// A filtered miss can include a fixed filterHint, never the filter values or a broader lookup.
     /// A rejected argument is {"state":"refused","reason":<fixed sentence>}; no store is {"state":"unavailable"}.
     fn verification_status(&self, call: &Call, budget: usize) -> ToolOutcome {
         self.state("investigando");
@@ -5968,9 +5969,12 @@ impl Aether {
         let hidden = query.session_id.is_some_and(|s| memory.is_agent_hidden(s));
         let turn_target = self.code_target.lock().unwrap().clone();
         let linkage = turn_target.as_ref().map(|t| link_receipts(page, &t.target, &self.stop));
-        let answer = verification_answer(page, page_filled, budget, hidden, linkage.as_deref());
+        let filtered_miss = page.is_empty() && (query.session_id.is_some() || query.project.is_some());
+        let answer = verification_answer(page, page_filled, budget, hidden, linkage.as_deref(), filtered_miss);
         // The summary is a status word, never a data value: the rows stay inside <tool_results>.
-        let summary = if page.is_empty() { "sin recibos en el registro local" } else { "recibos de verificación consultados" };
+        let summary = if filtered_miss { "sin recibos para esos filtros" }
+            else if page.is_empty() { "sin recibos en el registro local" }
+            else { "recibos de verificación consultados" };
         self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: true, summary: summary.into() });
         ToolOutcome::Result(answer)
     }
@@ -8280,7 +8284,7 @@ fn link_receipts_with_snapshot(
 
 /// Shrunk to `budget` and never above it: free-text caps are halved first, then trailing rows are dropped
 /// and the page reported as truncated. The envelope with no rows is the smallest answer there is.
-fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hidden: bool, linkage: Option<&[RowLinkage]>) -> String {
+fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hidden: bool, linkage: Option<&[RowLinkage]>, filtered_miss: bool) -> String {
     let mut keep = rows.len();
     let mut caps = (COMMAND_CHARS, EXCERPT_CHARS);
     loop {
@@ -8306,6 +8310,12 @@ fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hi
             });
         }
         if hidden { answer["hidden"] = serde_json::json!(true); }
+        if filtered_miss {
+            let mut scoped = answer.clone();
+            scoped["filterHint"] = serde_json::json!("Sin coincidencias para esos filtros. Usa sessionId exacto o project con ruta completa. Si indicas ambos, deben coincidir los dos.");
+            let text = scoped.to_string();
+            if block(&text, "tool_results").len() <= budget { return text; }
+        }
         let answer = answer.to_string();
         if block(&answer, "tool_results").len() <= budget { return answer; }
         if caps != (0, 0) { caps = (caps.0 / 2, caps.1 / 2); continue; }
