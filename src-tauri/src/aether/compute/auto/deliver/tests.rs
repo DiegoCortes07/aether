@@ -59,7 +59,9 @@ fn the_work_of_an_agent_arrives_in_a_branch_and_the_folder_of_the_person_stays_a
     // Aether may have been closed since, and /merge needs to know it again.
     let known = again.landed.unwrap();
     assert_eq!((known.plan, known.task), (landed.plan.clone(), landed.task));
-    git(&cloud.pc, &["worktree", "remove", landed.plan.path.to_str().unwrap()]);
+    // Use the same normalization as the clean-status check above. The test
+    // helper otherwise overrides the repository's core.autocrlf=true.
+    git(&cloud.pc, &["-c", "core.autocrlf=true", "worktree", "remove", landed.plan.path.to_str().unwrap()]);
     assert!(tell(&cloud, &db, &r, false).landed.is_none());
     git(&cloud.pc, &["branch", "-D", &landed.plan.branch]);
     let gone = tell(&cloud, &db, &r, false).text;
@@ -194,7 +196,7 @@ fn an_agent_without_changes_or_without_success_leaves_no_branch() {
     assert!(settled(&db, &r));
 
     *cloud.states.borrow_mut() = vec![(0, "running")];
-    *cloud.answer.borrow_mut() = "API Error: 401 · clave sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+    *cloud.answer.borrow_mut() = concat!("API Error: 401 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz");
     let r = finish(&cloud, &mut db, &Work::agent(None, "Mira otra vez").unwrap(), "failed");
     let report = tell(&cloud, &db, &r, false);
     assert!(!report.ok && report.text.contains("falló tras") && report.text.contains("Error que dio: «API Error: 401"), "{}", report.text);

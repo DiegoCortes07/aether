@@ -136,6 +136,19 @@ fn a_new_installer_replaces_its_own_file_and_no_other() {
 }
 
 #[test]
+fn an_existing_incomplete_set_is_not_filled_or_replaced() {
+    let (_temp, store, _) = lab();
+    let folder = controller::keys(&store.dir).join("nube2");
+    fs::create_dir(&folder).unwrap();
+    let sentinel = folder.join("legacy.pub");
+    fs::write(&sentinel, "unchanged").unwrap();
+    assert_eq!(keys(&store.dir, "nube2").unwrap_err(),
+        "Falta una clave. Crea otro instalador con /equipos instalador nuevo.");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
+}
+
+#[test]
 fn a_key_is_made_once_and_its_label_does_not_depend_on_the_address() {
     if ssh::command("ssh-keygen").unwrap().arg("-?").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
         return; // An optional Windows feature.
@@ -143,20 +156,21 @@ fn a_key_is_made_once_and_its_label_does_not_depend_on_the_address() {
     let (_temp, store, _) = lab();
     let made = keys(&store.dir, "nube2").unwrap();
     assert_eq!(made, keys(&store.dir, "nube2").unwrap());
-    #[cfg(windows)]
     for slot in SLOTS {
         // Windows OpenSSH refuses a key readable by extra groups. Do not read
         // the key here; let the system client validate its permissions.
+        #[cfg(windows)]
         let keygen = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh-keygen.exe");
+        #[cfg(not(windows))]
+        let keygen = "ssh-keygen";
         let status = std::process::Command::new(keygen).args(["-y", "-P", "", "-f"])
             .arg(controller::keys(&store.dir).join("nube2").join(slot))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
-        assert!(status.success(), "Windows OpenSSH rejected {slot}");
+        assert!(status.success(), "OpenSSH rejected {slot}");
     }
     assert_eq!(made.len(), SLOTS.len());
     assert_eq!(made.iter().collect::<std::collections::BTreeSet<_>>().len(), SLOTS.len());
     let folder = controller::keys(&store.dir).join("nube2");
-    assert!(fs::read_to_string(folder.join(BUILD)).unwrap().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 2 * SLOTS.len(), "no temporary file is left");
     assert_eq!(sets(&store.dir), ["nube", "nube2"]);
 

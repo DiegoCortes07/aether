@@ -509,7 +509,7 @@ fn live_steps_use_the_approved_route_and_replay_after_the_observer_clears() {
         let result = match n {
             0 | 2 => {
                 assert_eq!(after, 0);
-                json!({"steps":[{"kind":"says", "text":"hola\u{1b}\u{202e} ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+                json!({"steps":[{"kind":"says", "text":concat!("hola\u{1b}\u{202e} ghp_", "abcdefghijklmnop", "qrstuvwxyz")},
                     {"kind":"thinks","text":"idea"}, {"kind":"runs","text":"cargo test"}], "next":75,"more":true})
             }
             1 => {

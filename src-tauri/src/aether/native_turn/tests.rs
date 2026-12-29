@@ -3570,7 +3570,12 @@ fn native_no_progress_does_not_treat_new_evidence_as_a_loop() {
     let fake = Fake::new(move |mcp, _, _| {
         for n in 1..=5 {
             let current = format!("Observation {n}");
-            std::fs::write(std::path::Path::new(&folder).join("notes.md"), &current).unwrap();
+            let path = std::path::Path::new(&folder).join("notes.md");
+            std::fs::write(&path, &current).unwrap();
+            // Same-length writes can share a filesystem tick on Linux. Make
+            // the new revision visible to the file-page cache on every pass.
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
             let (text, failed) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
             assert!(!failed && text.contains(&current) && !text.contains("change approach"), "{text}");
         }
