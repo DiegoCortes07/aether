@@ -16,7 +16,7 @@ fn every_tool_the_engine_offers_is_said_in_words_and_never_by_its_name() {
     let others = [
         "edit_file", "run_command", "resume_agent", "restart_agent", "dispatch_pipeline", "pipeline_create", "pipeline_resume", "pipeline_cancel",
         "workbench_start", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_return", "workbench_limits", "live_test_plan", "live_test_note", "mcp_call",
-        "computer_task", "computer_observe", "computer_act", "cloud_integration", "cloud_machine", "aether_cloud_machine", "web_search", "web_research_intent", "resolve_mission",
+        "computer_task", "computer_observe", "computer_act", "cloud_integration", "cloud_machine", "aether_cloud_machine", "aether_cloud_delivery", "web_search", "web_research_intent", "resolve_mission",
         "work_alerts", "work_worktrees", "forget_launch_folder", "term_spawn", "term_write", "term_kill", "term_key", "term_restart", "term_resume",
         "term_forget", "aether_edit", "aether_run", "aether_dispatch_mission", "aether_compare_missions", "aether_merge_mission", "aether_deliver_mission",
         "aether_worktrees_integrate", "aether_agent_integration", "aether_git_publish", "aether_memory_save", "computer_live", "computer_use",
@@ -122,6 +122,7 @@ fn a_call_names_what_it_acted_on_as_a_person_would() {
         ("aether_dispatch_mission", "", " ✓ Lancé el agente"),
         ("term_spawn", "Claude Code", " ✓ Abrí Claude Code en su terminal"),
         ("aether_run", "cargo check", " ✓ Ejecuté cargo check"),
+        ("aether_cloud_delivery", "", " ✓ Inicié la entrega en la nube"),
         ("web_search", "calendario de eclipses", " ✓ Busqué «calendario de eclipses» en la web"),
     ] {
         assert_eq!(done(tool, true, argument), said, "{tool} {argument}");

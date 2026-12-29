@@ -39,6 +39,13 @@ fn the_build_picker_labels_only_open_the_corresponding_path_for_one_turn() {
         assert_eq!(!blocks_tool(classify(label), "run_command"), index == 0);
         assert_eq!(!blocks_tool(classify(label), "cloud_machine"), index == 1);
     }
+
+    // A cloud delivery order with PC recipient + conditional repair never triggers a local build exception.
+    let delivery = "mergea las 3 ramas en main, compila en la nube para Windows y Linux, si hay un error que Claude lo arregle y deja los binarios en mi PC";
+    let _turn = requests.enter(delivery, false);
+    assert_eq!(requests.requested(Some(delivery)), None);
+    assert!(!blocks_tool(classify(delivery), "cloud_machine"));
+    assert!(blocks_tool(classify(delivery), "run_command"));
 }
 
 #[test]

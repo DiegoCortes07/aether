@@ -5734,7 +5734,8 @@ impl Aether {
             let build_action = match call.tool.as_str() {
                 "project_process" => processes::is_build_command(&call.text("command")),
                 "run_command" => call.args["command"] == "build",
-                "cloud_machine" => call.args["action"] == "build" && call.args["level"] != "full",
+                "cloud_machine" => (call.args["action"] == "build" && call.args["level"] != "full")
+                    || call.args["action"] == "deliver",
                 _ => false,
             };
             if build_action && build_location::blocks_tool(destination, &call.tool) {

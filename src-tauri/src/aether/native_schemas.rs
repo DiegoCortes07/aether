@@ -184,14 +184,23 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
-        "cloud_machine" => ("Runs agents, builds and tests in the user's own cloud machine and brings the result. agent, repair, build and cancel show a confirmation card.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair", "files"], "repair: propose a fix for a failed cloud build using its id and the user-selected agent, without task or level; terminal: open an existing cloud agent terminal for the user; agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; files: list recent chat jobs or inspect a returned worktree or download offline by id; cancel: stop a job; prepare: write the installer of a new or updated machine")),
+        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver and cancel show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: write the VM installer")),
             ("folder", text("Absolute path of the project; only status may omit it")),
             ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
             ("level", one_of(&["release", "full", "release-windows"], "With build: release-windows produces Windows x64 .exe files, release produces Linux binaries, full runs tests. Omit for this PC's default (Windows on Windows, Linux elsewhere).")),
             ("machine", text("Only when the user named one: a name that status lists")),
             ("id", text("Required for repair: failed build ID (8+ characters). With files: 8+ characters, omit to list offline. With result, terminal or cancel: job from status; omit for latest")),
+            ("branches", list(text("Local branch name"), "With deliver: 1..N local branches to merge into candidate; omit to auto-discover ready unmerged worktrees")),
+            ("target", text("With deliver: local destination branch (e.g. main); omit for repository default")),
+            ("platforms", list(one_of(&["windows", "linux"], "Target platform"), "With deliver: platforms to test and build on the same commit; defaults to both windows and linux")),
+            ("repair_agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"], "With deliver: agent for bounded auto-repair on conflict/test/build failure, or none to disable")),
+            ("max_repairs", whole("With deliver: bounded automated repair attempts, 0 to 5 (default 3 when repair is enabled, 0 if repair_agent is none)")),
+            ("deliver_binaries", flag("With deliver: download verified release binaries to this PC; true by default")),
+            ("install_binaries", flag("With deliver: safely replace local release executables on this PC; false by default")),
+            ("integrate_target", flag("With deliver: integrate the final verified commit into local target via CAS; true by default")),
+            ("cleanup_worktrees", flag("With deliver: remove clean absorbed linked worktrees and branches after integration; false by default")),
         ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),
@@ -467,6 +476,27 @@ mod tests {
             let cursor = &schema.properties["cursor"];
             assert_eq!(cursor["type"], "object", "{tool}.cursor must be an object, not a string");
             assert_eq!(cursor["additionalProperties"], true);
+        }
+    }
+
+    #[test]
+    fn cloud_machine_schema_declares_deliver_action_and_typed_parameters() {
+        let cm = declared("cloud_machine").expect("cloud_machine schema");
+        assert_eq!(cm.required, &["action"]);
+        let actions = cm.properties["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|a| a == "deliver"), "{actions:?}");
+        assert_eq!(cm.properties["branches"]["type"], "array");
+        assert_eq!(cm.properties["branches"]["items"]["type"], "string");
+        assert_eq!(cm.properties["target"]["type"], "string");
+        assert_eq!(cm.properties["platforms"]["type"], "array");
+        assert_eq!(cm.properties["platforms"]["items"]["enum"], json!(["windows", "linux"]));
+        assert_eq!(
+            cm.properties["repair_agent"]["enum"],
+            json!(["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"])
+        );
+        assert_eq!(cm.properties["max_repairs"]["type"], "integer");
+        for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees"] {
+            assert_eq!(cm.properties[flag]["type"], "boolean", "{flag}");
         }
     }
 }
