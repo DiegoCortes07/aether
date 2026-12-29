@@ -2,6 +2,25 @@ use super::*;
 use crate::aether::workbench::{Kind, Limits, Status, Workbench};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+#[test]
+fn a_finished_decision_releases_the_lock_even_if_a_child_inherited_it() {
+    use std::fs::File;
+
+    let path = std::env::temp_dir().join(format!("{}.decision.lock", uuid::Uuid::new_v4()));
+    let first = File::create_new(&path).unwrap();
+    let inherited = first.try_clone().unwrap();
+    let another = || File::options().read(true).write(true).open(&path).unwrap();
+    let decision = DecisionLock::acquire(first).unwrap();
+    assert!(matches!(another().try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(decision);
+    let next = DecisionLock::acquire(another()).unwrap();
+    drop(inherited);
+    assert!(matches!(another().try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(next);
+    std::fs::remove_file(path).unwrap();
+}
+
 fn sha(ch: char) -> String {
     ch.to_string().repeat(40)
 }
