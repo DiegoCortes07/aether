@@ -58,6 +58,7 @@ impl super::Frame {
         let mut edited = BTreeSet::new();
         let mut reply = None;
         let mut focus = select::focus(book);
+        let mut invalidation_checks: Vec<(i64, String, Option<String>, String, Option<Link>)> = Vec::new();
         for Clause { kind, text } in clauses {
             let kind = *kind;
             if !kind.is_control() || matches!(kind, OptIn | OptOut) {
@@ -93,8 +94,18 @@ impl super::Frame {
                 }
                 Cancel | Done => {
                     keep = false;
+                    let old_wait = item.get("wait").and_then(|b| serde_json::from_str::<Link>(b).ok());
                     item.put("state", turn, now, if kind == Done { "done" } else { "cancelled" });
                     for slot in ["wait", "after", "condition", "offer", "notify"] { item.parts.remove(slot); }
+                    if kind == Cancel {
+                        invalidation_checks.push((
+                            item.id,
+                            item.title.clone(),
+                            item.project.clone(),
+                            format!("Objetivo cancelado: {label}"),
+                            old_wait,
+                        ));
+                    }
                     Some(format!("Marqué «{label}» como {}. Ya no queda pendiente. No detuve ni cambié ningún agente.",
                         if kind == Done { "terminado por indicación tuya" } else { "cancelado" }))
                 }
@@ -118,6 +129,13 @@ impl super::Frame {
                     if !remove_last_decision(item, text) {
                         return Err("No identifiqué el recuerdo que quieres cambiar. ¿A qué dato te refieres?".into());
                     }
+                    invalidation_checks.push((
+                        item.id,
+                        item.title.clone(),
+                        item.project.clone(),
+                        format!("Decisión retirada: {body}"),
+                        None,
+                    ));
                     let has_active_entries = item.entries.iter().any(|e| e.status == "active");
                     if item.title.is_empty() && item.parts.is_empty() && !has_active_entries {
                         keep = false;
@@ -160,6 +178,21 @@ impl super::Frame {
         if revised {
             aether.thread.leases.invalidate();
             aether.thread.portable.clear(Some(&scope.chat));
+        }
+        for (pid, ptitle, pproj, summary, old_wait) in invalidation_checks {
+            super::conflicts::notify_decision_invalidation(
+                aether,
+                db,
+                &scope.family,
+                &scope.chat,
+                pid,
+                &ptitle,
+                pproj.as_deref(),
+                &summary,
+                now,
+                old_wait.as_ref(),
+                now,
+            );
         }
         if let Some(answer) = reply.filter(|_| !has_non_control) {
             return Ok(Frame::local(answer));

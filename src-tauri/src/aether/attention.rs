@@ -13,6 +13,7 @@ const RETRY_MS: u64 = 60_000;
 mod questions;
 pub(super) mod goals;
 pub(in crate::aether) mod proactivity;
+pub(in crate::aether) mod compute_watch;
 #[cfg(test)]
 #[path = "attention/goal_tests.rs"]
 mod goal_tests;
@@ -26,6 +27,7 @@ pub(super) struct Lookout {
     announced: Vec<super::live_wait::Signal>,
     integration_cache: super::purpose::IntegrationCache,
     purpose_check: u64,
+    triage_limiter: super::purpose::triage::TriageLimiter,
 }
 
 enum Claim<'a> {
@@ -92,7 +94,7 @@ impl Lookout {
         // so persisted purposes and post-restart catch-up work even when the event ring is cold.
         let is_first_tick = self.purpose_check == 0;
         if is_first_tick || now.saturating_sub(self.purpose_check) >= super::purpose::followup::TICK_MS {
-            if super::purpose::followup::tick(aether, now, &mut self.integration_cache, is_first_tick) {
+            if super::purpose::followup::tick(aether, now, &mut self.integration_cache, &mut self.triage_limiter, is_first_tick) {
                 self.purpose_check = now.max(1);
             }
         }

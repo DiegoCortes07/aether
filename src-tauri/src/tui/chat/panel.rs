@@ -1293,6 +1293,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
             "voz" => self.voice_command(arg),
             "vision" => self.note = Some(self.vision_command(arg)),
+            "triage" => self.note = Some(self.triage_command(arg)),
             _ => match Conv::parse(word, arg) {
                 Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
@@ -1496,6 +1497,33 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Some((first, [])) => format!("Cuando el modelo no ve imágenes, las lee {first}."),
             Some((first, rest)) => format!("Cuando el modelo no ve imágenes, las lee {first}; si falla, {}.", rest.join(" y después ")),
         }
+    }
+
+    /// `/triage [off|auto|<motor> [modelo]]`: optional lightweight direct-API/local helper for
+    /// background event-to-goal matching (default `off`, deterministic fallback, never spawns CLIs).
+    fn triage_command(&self, arg: &str) -> String {
+        use crate::aether::purpose::triage::TriageChoice;
+        let Some(memory) = self._backend.as_ref().and_then(|b| b.assistant.memory()) else {
+            return "No hay una memoria local de AETHER para cambiar /triage.".to_owned();
+        };
+        let parsed = match TriageChoice::parse_arg(arg) {
+            Ok(choice) => choice,
+            Err(why) => return why,
+        };
+        if let Some(choice) = parsed {
+            if let Err(why) = memory.set_triage_model(&choice, crate::collector::now_ms()) {
+                return format!("No se guardó /triage: {why}");
+            }
+            return format!(
+                "Triaje auxiliar guardado: {}. Nunca lanza agentes CLI ni ejecuta acciones; cualquier fallo vuelve al enrutamiento determinista.",
+                choice.describe()
+            );
+        }
+        let current = memory.triage_model();
+        format!(
+            "Triaje auxiliar de seguimiento: {}. Cambia con /triage off|auto|<motor> [modelo] (solo APIs directas sin herramientas o `local`).",
+            current.describe()
+        )
     }
 
     /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.

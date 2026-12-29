@@ -30,7 +30,7 @@ pub(crate) mod web_fetch;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod ambient;
 mod attention;
-mod purpose;
+pub(crate) mod purpose;
 mod git_tools;
 mod worktree_tools;
 pub(crate) mod agent_integration;
@@ -4027,8 +4027,16 @@ impl Aether {
         let current_turn = *self.current_turn_id.lock().unwrap();
         // The optional AI synthesis of earlier rows: only with the setting active and a direct text API as the engine.
         let chat_db = self.assistant.memory();
-        let synthesizer = chat_db.as_deref().filter(|m| m.memory_synthesis_enabled()).and_then(|_| context::synthesis::ProviderSynthesizer::new(
-            selected_engine, engine.provider_for(selected_engine), engine.limits_for(selected_engine), &self.stop));
+        let synthesizer = chat_db.as_deref().filter(|m| m.memory_synthesis_enabled()).and_then(|db| {
+            context::synthesis::ProviderSynthesizer::new(
+                selected_engine, engine.provider_for(selected_engine), engine.limits_for(selected_engine), &self.stop,
+            ).or_else(|| {
+                let triage_choice = db.triage_model();
+                context::synthesis::ProviderSynthesizer::from_triage_fallback(
+                    &self.assistant, &engine, selected_engine, &triage_choice, &self.stop,
+                )
+            })
+        });
         // Resolve only a standalone explicit local request, never a continuation or an injected option.
         // Keep the question in the ordinary model turn, including read_file for further pages.
         let local = if matches!(gate, backlog::ToolGate::Normal) && turn_target.pointed.is_empty() && !continuing

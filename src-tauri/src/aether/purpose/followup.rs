@@ -4,12 +4,16 @@
 //! so persisted purposes and watches catch up even when the live event ring is cold
 //! after a restart. Every delivered notice is written via `projection::display`
 //! (withheld from model context) and explicitly states non-action.
+use super::conflicts;
 use super::evidence::{normalized_claim_key, IntegrationCache, Link, Probe, Signal, SignalKind};
+use super::triage::{self, TriageChoice, TriageLimiter, TriageRelation};
 use super::{select, Aether};
+use crate::aether::attention::compute_watch;
 use crate::aether::attention::proactivity::{self, Budget, DeliveryAction, FocusState, Tier};
 use crate::aether::attention::{goals, root, usable_id};
 use crate::aether::read_progress;
 use crate::assistant::{self, clean, short_session};
+use crate::model::Kind;
 use crate::persistence::goal_watches::{FollowupClaim, GoalWatch};
 use crate::persistence::purposes::{Book, Purpose, Scope};
 use crate::persistence::Memory;
@@ -56,6 +60,7 @@ pub(in crate::aether) fn tick(
     aether: &Aether,
     now: u64,
     integration_cache: &mut IntegrationCache,
+    triage_limiter: &mut TriageLimiter,
     is_first_tick: bool,
 ) -> bool {
     let Some(db) = aether.assistant.memory() else { return true; };
@@ -193,6 +198,126 @@ pub(in crate::aether) fn tick(
         &mut seen_keys,
         &mut deliverables,
     );
+
+    // Read-only Compute idle-VM & spend cutoff warnings (`runs.db` only if file exists).
+    for alert in compute_watch::scan(&db, now) {
+        if !seen_keys.insert(alert.claim_key.clone()) { continue; }
+        if matches!(db.followup_claim_state(&alert.claim_key).as_deref(), Some("delivered" | "suppressed")) {
+            continue;
+        }
+        let budget = Budget {
+            notify_enabled: notify_settings.enabled,
+            per_hour: notify_settings.per_hour,
+            routine_delivered_last_hour: routine_used,
+            emergency_delivered_last_hour: emergency_used,
+        };
+        let claim = FollowupClaim {
+            claim_key: alert.claim_key,
+            family: family.clone(),
+            purpose_root: None,
+            watch_turn: None,
+            tier: alert.tier.as_str().into(),
+            state: "delivered".into(),
+            event_ts: alert.event_ts,
+            claimed_ms: now,
+            chat: Some(current_chat.clone()),
+            summary: alert.summary,
+        };
+        match proactivity::decide(alert.tier, FocusState::AlignedOrIdle, budget, false) {
+            DeliveryAction::DeliverNow => {
+                if alert.tier == Tier::Relevant { routine_used += 1; }
+                if alert.tier == Tier::Blocking { emergency_used += 1; }
+                deliverables.push(CandidateNotice {
+                    claim,
+                    tier: alert.tier,
+                    title: alert.title,
+                    what: alert.what,
+                    why: alert.why,
+                    changed: alert.changed,
+                    next_step: alert.next_step,
+                    finish_watch: None,
+                });
+            }
+            DeliveryAction::Defer => {
+                let mut c = claim;
+                c.state = "deferred".into();
+                let _ = db.followup_record_claim(&c);
+            }
+            _ => {}
+        }
+    }
+
+    // Cross-agent file collision / mission overlap and decision-invalidation warnings.
+    let mut conflict_notices = conflicts::scan_collisions(aether, &book, &current_chat, current_project.as_deref(), now);
+    conflict_notices.extend(conflicts::scan_decision_invalidations(aether, &book, &current_chat, current_project.as_deref(), now));
+    for notice in conflict_notices {
+        if !seen_keys.insert(notice.claim_key.clone()) { continue; }
+        if matches!(db.followup_claim_state(&notice.claim_key).as_deref(), Some("delivered" | "suppressed")) {
+            continue;
+        }
+        let budget = Budget {
+            notify_enabled: notify_settings.enabled,
+            per_hour: notify_settings.per_hour,
+            routine_delivered_last_hour: routine_used,
+            emergency_delivered_last_hour: emergency_used,
+        };
+        let claim = FollowupClaim {
+            claim_key: notice.claim_key,
+            family: family.clone(),
+            purpose_root: notice.purpose_root,
+            watch_turn: None,
+            tier: notice.tier.as_str().into(),
+            state: "delivered".into(),
+            event_ts: notice.event_ts,
+            claimed_ms: now,
+            chat: Some(current_chat.clone()),
+            summary: notice.summary,
+        };
+        match proactivity::decide(notice.tier, FocusState::UnrelatedFocus, budget, false) {
+            DeliveryAction::DeliverNow => {
+                if notice.tier == Tier::Blocking { emergency_used += 1; }
+                deliverables.push(CandidateNotice {
+                    claim,
+                    tier: notice.tier,
+                    title: notice.title,
+                    what: notice.what,
+                    why: notice.why,
+                    changed: notice.changed,
+                    next_step: notice.next_step,
+                    finish_watch: None,
+                });
+            }
+            DeliveryAction::Defer => {
+                let mut c = claim;
+                c.state = "deferred".into();
+                let _ = db.followup_record_claim(&c);
+            }
+            _ => {}
+        }
+    }
+
+    // Optional cheap-model `/triage` pass for unmatched recent session completions/asks (default Off).
+    let triage_choice = db.triage_model();
+    if triage_choice != TriageChoice::Off {
+        collect_triage_candidates(
+            aether,
+            &db,
+            &family,
+            &current_chat,
+            current_project.as_deref(),
+            &book,
+            &events,
+            &triage_choice,
+            triage_limiter,
+            last_user_turn.as_ref(),
+            notify_settings,
+            &mut routine_used,
+            &mut emergency_used,
+            now,
+            &mut seen_keys,
+            &mut deliverables,
+        );
+    }
 
     if deliverables.is_empty() {
         return true;
@@ -632,4 +757,131 @@ fn format_digest(items: &[CandidateNotice]) -> String {
     }
     out.push_str(NON_ACTION_LINE);
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_triage_candidates(
+    aether: &Aether,
+    db: &Memory,
+    family: &str,
+    current_chat: &str,
+    current_project: Option<&str>,
+    book: &Book,
+    events: &[crate::model::AgentEvent],
+    choice: &TriageChoice,
+    limiter: &mut TriageLimiter,
+    last_user_turn: Option<&crate::persistence::AetherTurn>,
+    notify_settings: crate::persistence::NotifySettings,
+    routine_used: &mut u32,
+    emergency_used: &mut u32,
+    now: u64,
+    seen_keys: &mut HashSet<String>,
+    deliverables: &mut Vec<CandidateNotice>,
+) {
+    let open_goals: Vec<&Purpose> = book.items.iter()
+        .filter(|p| !p.forget && !select::closed(p) && !p.title.is_empty() && p.get("mute").is_none())
+        .filter(|p| restricted_allowed(p, current_chat, current_project))
+        .collect();
+    if open_goals.is_empty() { return; }
+
+    let bound_sessions: HashSet<String> = open_goals.iter()
+        .filter_map(|p| p.get("wait").and_then(|b| serde_json::from_str::<Link>(b).ok()))
+        .filter_map(|l| match l { Link::Session { id, .. } => Some(id), Link::Mission { .. } => None })
+        .collect();
+    let hidden = aether.hidden_session_ids();
+    let foreground = aether.assistant.engine_info().effective;
+    let snapshot = aether.assistant.engine_snapshot();
+    let Some((_, provider)) = triage::resolve_provider(&aether.assistant, &snapshot, choice, foreground) else {
+        return;
+    };
+
+    // Inspect at most one new unmatched root completion/question per tick (rate limiter enforces 1/60s & 20/hr).
+    for ev in events.iter().rev() {
+        if !root(ev) || assistant::pi_metadata(ev) || !usable_id(&ev.session_id) { continue; }
+        if bound_sessions.contains(&ev.session_id)
+            || hidden.contains(read_progress::bare_session_id(&ev.session_id))
+            || ev.project.as_deref().is_some_and(|p| aether.assistant.internal_folder(p))
+        {
+            continue;
+        }
+        let noteworthy = (ev.kind == Kind::Message && (ev.declares_roster_work_done() || ev.asks))
+            || ev.kind == Kind::PermissionRequest;
+        if !noteworthy { continue; }
+        let source = goals::origin(ev).unwrap_or("agent");
+        let fp = format!("triage:{source}:{}:{}", ev.session_id, ev.ts);
+        if !limiter.can_call(&fp, now) {
+            break;
+        }
+        let claim_key = format!("triage:{}:{}:{}", source, ev.session_id, ev.ts);
+        if !seen_keys.insert(claim_key.clone())
+            || matches!(db.followup_claim_state(&claim_key).as_deref(), Some("delivered" | "suppressed"))
+        {
+            continue;
+        }
+        let proj = ev.project.as_deref().map(assistant::base_name).unwrap_or("-");
+        let tag = short_session(&ev.session_id);
+        let summary = format!(
+            "source={source} session=#{tag} project={proj} kind={:?} text={}",
+            ev.kind,
+            clean(ev.text.as_deref().unwrap_or(""), 220)
+        );
+        let Some(verdict) = triage::run_with_provider(
+            provider.as_ref(), limiter, &fp, &summary, &open_goals, &aether.stop, now,
+        ) else {
+            break;
+        };
+        let Some(goal) = open_goals.iter().copied().find(|g| g.id == verdict.goal_id) else {
+            break;
+        };
+        let title = clean(&goal.title, 100);
+        let focus = focus_state_for(goal, book, current_project, last_user_turn, now);
+        let budget = Budget {
+            notify_enabled: notify_settings.enabled,
+            per_hour: notify_settings.per_hour,
+            routine_delivered_last_hour: *routine_used,
+            emergency_delivered_last_hour: *emergency_used,
+        };
+        let relation_label = match verdict.relation {
+            TriageRelation::Unblocks => "posible desbloqueo",
+            TriageRelation::Invalidates => "posible invalidación de trabajo previo",
+            TriageRelation::Conflicts => "posible conflicto entre tareas",
+            TriageRelation::Relevant => "novedad relacionada",
+            TriageRelation::Unrelated => break,
+        };
+        let claim = FollowupClaim {
+            claim_key,
+            family: family.to_owned(),
+            purpose_root: Some(goal.id),
+            watch_turn: None,
+            tier: verdict.tier.as_str().into(),
+            state: "delivered".into(),
+            event_ts: ev.ts,
+            claimed_ms: now,
+            chat: Some(current_chat.to_owned()),
+            summary: clean(&format!("«{title}» ({relation_label}): {}", verdict.reason), 180),
+        };
+        match proactivity::decide(verdict.tier, focus, budget, false) {
+            DeliveryAction::DeliverNow => {
+                if verdict.tier == Tier::Relevant { *routine_used += 1; }
+                if verdict.tier == Tier::Blocking { *emergency_used += 1; }
+                deliverables.push(CandidateNotice {
+                    claim,
+                    tier: verdict.tier,
+                    title: title.clone(),
+                    what: format!("Triaje auxiliar ({relation_label}) sobre sesión #{tag}: {}", verdict.reason),
+                    why: format!("Podría relacionarse con «{title}» (clasificación auxiliar no verificada)."),
+                    changed: format!("Se observó actividad nueva en #{tag} sin vínculo explícito previo."),
+                    next_step: format!("Comprueba #{tag} y decide si aplica a «{title}»."),
+                    finish_watch: None,
+                });
+            }
+            DeliveryAction::Defer => {
+                let mut c = claim;
+                c.state = "deferred".into();
+                let _ = db.followup_record_claim(&c);
+            }
+            _ => {}
+        }
+        break;
+    }
 }

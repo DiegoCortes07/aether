@@ -48,6 +48,24 @@ impl<'a> ProviderSynthesizer<'a> {
         limits.timeout = limits.timeout.min(Duration::from_secs(CALL_SECONDS));
         Some(Self { provider: provider?, limits, stop })
     }
+
+    /// Optional fallback when the foreground chat runs on a CLI engine: reuses the user-configured
+    /// `/triage` direct-API/local helper model (`TriageChoice::Auto | Engine`), strictly tool-less
+    /// direct text APIs & `"local"` only, and never sending a `"local"` foreground chat to cloud.
+    pub(crate) fn from_triage_fallback(
+        assistant: &crate::assistant::Assistant,
+        snapshot: &crate::assistant::engine::EngineSnapshot,
+        foreground_engine: &str,
+        choice: &crate::aether::purpose::triage::TriageChoice,
+        stop: &'a AtomicBool,
+    ) -> Option<Self> {
+        let (helper_engine, provider) = crate::aether::purpose::triage::resolve_provider(
+            assistant, snapshot, choice, foreground_engine,
+        )?;
+        let mut limits = snapshot.limits_for(helper_engine);
+        limits.timeout = limits.timeout.min(Duration::from_secs(CALL_SECONDS));
+        Some(Self { provider, limits, stop })
+    }
 }
 
 impl Synthesizer for ProviderSynthesizer<'_> {

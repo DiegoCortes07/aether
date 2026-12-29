@@ -1250,6 +1250,30 @@ impl Memory {
             .unwrap_or_default()
     }
 
+    /// Optional lightweight direct-API/local triage helper (`/triage`); defaults to `Off`.
+    pub(crate) fn triage_model(&self) -> crate::aether::purpose::triage::TriageChoice {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'triage_model'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<crate::aether::purpose::triage::TriageChoice>(&v).ok())
+            .filter(|c| c.validate().is_ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves `/triage` choice and audits the change atomically in `action_audit_log`.
+    pub(crate) fn set_triage_model(&self, choice: &crate::aether::purpose::triage::TriageChoice, now: u64) -> Result<(), String> {
+        choice.validate()?;
+        let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'triage_model',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('triage_model', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Saves it, audited in the same step like every other setting.
     pub(crate) fn set_image_reader(&self, choice: &crate::assistant::image_reader::Choice, now: u64) -> Result<(), String> {
         let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;

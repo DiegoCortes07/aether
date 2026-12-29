@@ -294,6 +294,18 @@ impl Aether {
         let depends_on = positive_opt(ask.depends_on).map_err(str::to_owned)?;
         let due_at = parse_due_at(&db, ask.due_at.as_deref(), now).map_err(str::to_owned)?;
 
+        let invalidation_summary: Option<String> = match &ask.op {
+            Op::AddEntry if matches!(ask.entry_type, Some(EntryType::Decision | EntryType::Constraint)) => {
+                ask.summary.as_deref().map(|s| s.trim().to_owned())
+            }
+            Op::SupersedeEntry => ask.summary.as_deref().map(|s| s.trim().to_owned()),
+            Op::SetStatus if matches!(ask.status, Some(TargetStatus::Abandoned | TargetStatus::Superseded | TargetStatus::Lifted)) => {
+                ask.status.as_ref().map(|s| format!("Estado cambiado a {}", s.as_str()))
+            }
+            _ => None,
+        };
+        let pre_book = invalidation_summary.as_ref().and_then(|_| db.purpose_book(&scope).ok().flatten());
+
         let outcome = match ask.op {
             Op::UpsertGoal => {
                 let title = validate_opt_text(ask.title.as_deref(), MAX_TITLE_CHARS).map_err(str::to_owned)?;
@@ -404,6 +416,28 @@ impl Aether {
         if outcome.retired {
             self.thread.leases.invalidate();
             self.thread.portable.clear(Some(&chat));
+        }
+        if let Some(change_summary) = invalidation_summary {
+            let pre_item = pre_book.as_ref().and_then(|b| b.items.iter().find(|p| p.id == outcome.purpose_id));
+            let post_item = db.purpose_book(&scope).ok().flatten()
+                .and_then(|b| b.items.into_iter().find(|p| p.id == outcome.purpose_id));
+            let title = post_item.as_ref().or(pre_item).map(|p| p.title.clone()).unwrap_or_default();
+            let project = post_item.as_ref().or(pre_item).and_then(|p| p.project.clone()).or_else(|| scope.project.clone());
+            let prev_wait = pre_item
+                .and_then(|p| p.get("wait").and_then(|w| serde_json::from_str::<super::evidence::Link>(w).ok()));
+            super::conflicts::notify_decision_invalidation(
+                self,
+                &db,
+                &scope.family,
+                &chat,
+                outcome.purpose_id,
+                &title,
+                project.as_deref(),
+                &change_summary,
+                now,
+                prev_wait.as_ref(),
+                now,
+            );
         }
         Ok(json!({
             "ok": true,

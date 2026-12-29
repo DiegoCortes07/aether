@@ -7,6 +7,8 @@ mod update;
 mod read;
 mod record;
 pub(in crate::aether) mod followup;
+pub(in crate::aether) mod conflicts;
+pub(crate) mod triage;
 pub(super) use read::TOOL;
 pub(super) use record::RECORD_TOOL;
 pub(super) use evidence::IntegrationCache;
