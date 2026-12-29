@@ -1036,14 +1036,15 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
 }
 
 /// Órbita's little portraits: ten by eight dots fit in the five cells at the start of each
-/// of the two existing rows. A single ink leaves the eyes transparent.
-fn orbit_portrait(row: &RadarRow) -> Option<[&'static str; 2]> {
+/// of the two existing rows.
+fn orbit_portrait(row: &RadarRow) -> Option<[Vec<Span<'static>>; 2]> {
     if super::interface::current() != super::interface::Interface::Orbit { return None; }
-    super::sprite::miniature(theme::display_name(&row.agent, row.source.as_deref()))
+    let (agent, source) = (row.agent.as_str(), row.source.as_deref());
+    Some(super::sprite::miniature(theme::display_name(agent, source), theme::identity_of(agent, source).color))
 }
 
 /// The two rows of a named session in `brief`.
-fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait: Option<[&'static str; 2]>, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
+fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait: Option<[Vec<Span<'static>>; 2]>, picked: bool, width: usize) -> [Vec<Span<'static>>; 2] {
     let who = theme::identity_of(&family.row.agent, family.row.source.as_deref());
     let mut marks = Vec::new();
     if family.row.unread { marks.extend([Span::raw(" "), unread()]); }
@@ -1054,8 +1055,8 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
     let age = vec![Span::styled(family.age.clone(), quiet(picked)), blank(END)];
     // Keep the parent's silhouette stable as the child count gives way to the open
     // branch. The label and status can shorten; never overwrite the marks or age.
-    let portrait = portrait.filter(|[head, _]| {
-        let indent = wide(head) + 1;
+    let portrait = portrait.filter(|_| {
+        let indent = super::sprite::MINI_COLS + 1;
         if !family.kids.is_empty() || matches!(telling, Telling::Resting) {
             return width >= indent + 3 + (cells(&marks) + END).max(GAP + cells(&age));
         }
@@ -1066,12 +1067,13 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
         };
         width >= indent + (status + GAP + cells(&age)).max(NAME_MIN + cells(&marks) + END)
     });
-    let [head, feet] = portrait.unwrap_or([who.icon, " "]);
-    let indent = wide(head) + 1;
+    let brand = Style::new().fg(who.color);
+    let [mut first, mut second] = portrait.unwrap_or_else(|| [vec![Span::styled(who.icon, brand)], vec![blank(1)]]);
+    first.push(blank(1));
+    second.push(blank(1));
+    let indent = cells(&first);
     let room = width.saturating_sub(indent + cells(&marks) + END);
     let ink = if picked { theme::CYAN } else { theme::TEXT };
-    let brand = Style::new().fg(who.color);
-    let mut first = vec![Span::styled(head, brand), blank(1)];
     let name = Style::new().fg(ink).add_modifier(Modifier::BOLD);
     first.extend(family.compact_title(room, name, picked));
     first.extend(marks);
@@ -1081,7 +1083,6 @@ fn brief_card(family: &Family, telling: &Telling, stage: Option<Stage>, portrait
         first.push(blank(width.saturating_sub(cells(&first))));
     }
     let room = width.saturating_sub(indent + GAP + cells(&age));
-    let mut second = if portrait.is_some() { vec![Span::styled(feet, brand), blank(1)] } else { vec![blank(2)] };
     let draw_stage = |spans: &mut Vec<Span<'static>>, stage: Stage, room: usize| {
         let count = format!(" {}/{} ", stage.reached, stage.all);
         let badge = count.len() + 1;

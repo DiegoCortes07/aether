@@ -26,6 +26,22 @@ fn locks_are_process_wide_and_release_on_close() {
 
 #[cfg(unix)]
 #[test]
+fn lock_guard_releases_even_if_a_fork_temporarily_retains_the_file_description() {
+    let (_tmp, db, _) = super::super::remote::tests::fixture(super::super::machines::Role::Build);
+    let path = db.dir.join("busy-fork");
+    let guard = lock(&path).unwrap();
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(lock(&path).is_err());
+    drop(guard);
+    let next = lock(&path).expect("unlock must not wait for the inherited file description to close");
+    drop(inherited);
+    assert!(lock(&path).is_err(), "closing the old description cannot unlock the new guard");
+    drop(next);
+    assert!(lock(&path).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
 fn files_and_locks_never_follow_symlinks() {
     let (_tmp, db, _) = super::super::remote::tests::fixture(super::super::machines::Role::Build);
     let path = db.dir.join("link");

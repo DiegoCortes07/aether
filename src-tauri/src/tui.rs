@@ -2936,7 +2936,7 @@ where
                 let size = terminal.size().map_err(io::Error::other)?;
                 let at = Position::new(m.column, m.row);
                 let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
-                    (Some(preview), Screen::Panels(p)) => layout::preview_area(&p, preview.rows()),
+                    (Some(preview), Screen::Panels(p)) => layout::preview_area_with_width(&p, preview.rows(), preview.popup_width()),
                     _ => None,
                 };
                 let selecting = selection.as_ref().is_some_and(selection::Selection::held) && matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
@@ -3587,7 +3587,7 @@ where
                             && !(layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)))
                             && !(layout::is_rail(&p) && board.content().is_some_and(Content::sheet_open)
                                 && p.detail.contains(Position::new(event.column, event.row)))
-                            && !preview.as_ref().and_then(|pr| layout::preview_area(&p, pr.rows()))
+                            && !preview.as_ref().and_then(|pr| layout::preview_area_with_width(&p, pr.rows(), pr.popup_width()))
                                 .is_some_and(|a| a.contains(Position::new(event.column, event.row))) =>
                     {
                         let at = Position::new(event.column, event.row);
@@ -4472,7 +4472,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             }
             // The command preview floats immediately above the composer.
             if let Some(preview) = state.preview() {
-                if let Some(area) = layout::preview_area(&p, preview.rows()) {
+                if let Some(area) = layout::preview_area_with_width(&p, preview.rows(), preview.popup_width()) {
                     commands::render(frame, area, &preview);
                 }
             }
@@ -5397,7 +5397,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     }
     let p = l.panels();
     if let Some(preview) = state.preview() {
-        if let Some(area) = layout::preview_area(&p, preview.rows()) {
+        if let Some(area) = layout::preview_area_with_width(&p, preview.rows(), preview.popup_width()) {
             commands::render(frame, area, &preview);
         }
     }

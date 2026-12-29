@@ -134,11 +134,11 @@ pub(crate) const COMMANDS: [Command; 89] = [
     // After `budget`, so `/b` still completes to `/budget`.
     Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
     Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
-    Command { name: "compilar", usage: "/compilar [full|release|destinos|recursos|buscar|ver|comprobar|confirmar|actualizar|recoger|archivos|espacio|cancelar|cerrar|entrega|avisar …]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
+    Command { name: "compilar", usage: "/compilar [full|release|destinos|buscar|ver|comprobar|confirmar|actualizar|recoger|archivos|espacio|entrega|…]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
     Command { name: "equipos", usage: "/equipos [proyecto|preparar|instantanea|enviar|ver|permiso|perdida|baja|ayuda …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
-    Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes, créditos y simulaciones locales; el gasto real está desactivado", takes_args: true },
-    Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "revisa actividad local, compilaciones, envíos, Codex y avisos sin contactar equipos", takes_args: true },
-    Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver | comprobar | confirmar | actualizar | cancelar | suspender | continuar | actividad | archivos | resultado | parcial | recoger | parche", about: "sesión nueva en un equipo de confianza y recogida de cambios en cuarentena", takes_args: true },
+    Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes y créditos; pide confirmación para cambios locales; sin gasto real", takes_args: true },
+    Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "actividad local y avisos; pide confirmación para marcarlos; sin contactar equipos", takes_args: true },
+    Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver|comprobar|confirmar|continuar|resultado|recoger|parche|…", about: "sesión remota y cambios en cuarentena; pide confirmación para actuar", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
@@ -408,6 +408,15 @@ impl Preview {
         values.retain(|v| v.insert.to_lowercase().starts_with(&typed));
         if values.is_empty() { return None; }
         Some(Self::Arguments { command, cursor: choice.min(values.len() - 1), items: values, start })
+    }
+
+    /// Long usage hints may use more of the composer width than the compact suggestion list.
+    pub(super) fn popup_width(&self) -> u16 {
+        let usage = match self {
+            Preview::Usage(c) | Preview::Models(c, _) => c.usage,
+            _ => return 64,
+        };
+        u16::try_from(ratatui::text::Span::raw(usage).width().saturating_add(8)).unwrap_or(u16::MAX).max(64)
     }
 
     pub(crate) fn rows(&self) -> usize {

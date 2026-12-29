@@ -118,7 +118,8 @@ pub(super) fn agent_tone(key: &str) -> Color {
     brand_tone(key).unwrap_or_else(|| tones().accent)
 }
 
-/// The same agent drawn and not written: its moon, its dome, its mascot. Only by day is it another tone.
+/// The same agent drawn and not written: its moon, its dome. Only by day is it another tone. Its mascot is in dots, as
+/// thin as a letter, and takes `agent_tone`.
 pub(super) fn agent_fill(key: &str) -> Color {
     let tones = tones();
     brand_at(key).map_or(tones.fills.accent, |at| tones.agent_fills[at])
@@ -433,7 +434,7 @@ enum Part {
     Ink,
     /// It draws with it: a bar, a column.
     Fill,
-    /// It is a pixel of a picture: a mascot, the small planet, the name (`pictured`).
+    /// It is a pixel of a picture: the small planet, the name (`pictured`).
     Pixel,
     /// It is what a word stands on.
     Ground,
@@ -500,24 +501,16 @@ fn veiled(veils: &Accents, dye: impl Fn(Color) -> Option<Color>, colour: Color) 
 }
 
 /// By day, a pixel of the pictures that are drawn out of the scenes, in the colours of the night. The small planet and its
-/// orbit take the tones of the big one (`universe::by_day`); the name goes through the three of the theme, its lit edge
-/// too, which at night starts in white and goes half the way (`wordmark_ink`); and a mascot keeps its eyes and has the
-/// light and the dark part of the tone its body takes.
+/// orbit take the tones of the big one (`universe::by_day`); and the name goes through the three of the theme, its lit
+/// edge too, which at night starts in white and goes half the way (`wordmark_ink`).
 fn pictured(palette: &Palette, colour: Color) -> Option<Color> {
     use super::universe::{by_day, BRIGHT_STAR, RING};
     let tones = &palette.tones;
     let day = tones.day.as_ref()?;
     if let Some(own) = by_day(colour, tones) { return Some(own); }
     let edge = || share_between(BRIGHT_STAR, RING, colour).map(|t| t * 2.0);
-    if let Some(along) = share_between(LAVENDER, RING, colour).or_else(edge).filter(|t| (0.0..=1.0).contains(t)) {
-        return Some(super::scene::ramp(&day.logo, f64::from(along)));
-    }
-    let (r, g, b) = super::sprite::EYE;
-    if colour == Color::Rgb(r, g, b) { return Some(colour); }
-    BRANDS.iter().zip(tones.agent_fills).find_map(|(brand, fill)| {
-        let at = super::sprite::shades(*brand, false).iter().position(|shade| *shade == colour)?;
-        Some(super::sprite::shades(fill, true)[at])
-    })
+    let along = share_between(LAVENDER, RING, colour).or_else(edge).filter(|t| (0.0..=1.0).contains(t))?;
+    Some(super::scene::ramp(&day.logo, f64::from(along)))
 }
 
 /// A colour that is a mix of two colours of `SOURCE`, as the same mix of their colours in `palette` for `part`: the pair
@@ -596,10 +589,10 @@ fn derived(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
     best.map(|(_, i, j, t)| mix(dyed(palette, i, part), dyed(palette, j, part), t))
 }
 
-/// An agent's brand colour, or a tint of it over the canvas (a pill's ground, a moon's trail), as `palette` draws that
-/// agent. A palette that keeps the brands has nothing to say but for Antigravity's, which is its `FOCUS`. The tints of
-/// Antigravity's are the tints of `FOCUS`: they cannot be told apart, but nothing draws with a thinned `FOCUS`, so in a
-/// drawing they are the agent's.
+/// An agent's brand colour, a shade of it (`sprite::shades`) or a tint of it over the canvas (a pill's ground, a moon's
+/// trail), as `palette` draws that agent. A palette that keeps the brands has nothing to say but for Antigravity's, which
+/// is its `FOCUS`. The tints of Antigravity's are the tints of `FOCUS`: they cannot be told apart, but nothing draws with
+/// a thinned `FOCUS`, so in a drawing they are the agent's.
 fn dressed_brand(palette: &Palette, colour: Color, part: Part) -> Option<Color> {
     let own = if part.lively() { &palette.tones.agent_fills } else { &palette.tones.agents };
     if let Some(at) = BRANDS.iter().position(|brand| *brand == colour) {
@@ -607,6 +600,12 @@ fn dressed_brand(palette: &Palette, colour: Color, part: Part) -> Option<Color> 
         return if palette.dresses_agents { Some(own[at]) } else { (at == AGY).then_some(halo) };
     }
     if !palette.dresses_agents { return None; }
+    // The light and the dark part of a mascot follow the tone its body takes.
+    let shaded = BRANDS.iter().zip(own).find_map(|(brand, own)| {
+        let at = super::sprite::shades(*brand, false).iter().position(|shade| *shade == colour)?;
+        Some(super::sprite::shades(*own, palette.tones.light)[at])
+    });
+    if shaded.is_some() { return shaded; }
     let told_apart = |at: usize| at != AGY || (part.lively() && palette.tones.day.is_some());
     BRANDS.iter().enumerate().filter(|(at, _)| told_apart(*at)).find_map(|(at, brand)| {
         // Under a tenth everything is canvas, and any reading of it is as good.

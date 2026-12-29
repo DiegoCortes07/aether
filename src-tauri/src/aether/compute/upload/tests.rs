@@ -1,7 +1,7 @@
 use super::*;
 use crate::aether::workspace::Runner;
 use super::super::machines::Machine;
-use std::{cell::RefCell, path::Path, sync::atomic::{AtomicU8, Ordering}};
+use std::{cell::RefCell,path::Path,sync::atomic::{AtomicU8,Ordering}};
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub(super) struct Local(pub(super) AtomicU8);
@@ -22,7 +22,7 @@ impl Runner for Local {
     fn local_compute_pack(&self,_:&Path,commit:&str,_:Option<&str>)->Result<Vec<u8>,String>{
         assert_eq!(commit,HEAD);
         let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
-        bytes.resize(CHUNK+1, self.0.load(Ordering::Relaxed));
+        bytes.resize(CHUNK+1,self.0.load(Ordering::Relaxed));
         Ok(bytes)
     }
 }

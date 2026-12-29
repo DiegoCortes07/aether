@@ -1,0 +1,622 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nuevos monitos para AETHER</title>
+<!-- A prototype to look at before touching the program: one file, no network. Everything is drawn with terminal cells
+     (one character, its ink and its ground) at the sizes the program has today: 5 by 2 in the list, 12 by 4 in the card. -->
+<style>
+:root { --bar: 60px; font: 16px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text) }
+* { box-sizing: border-box }
+body, h1, h2, h3, p, ul, fieldset, pre { margin: 0; padding: 0; border: 0 }
+h1, h2, h3 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance }
+canvas { display: block }
+button, input { font: inherit; color: inherit }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+:focus-visible, input:focus-visible + span, .tile:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px }
+
+.opening { padding: 56px 40px 40px; max-width: 1480px; margin: auto }
+.opening h1 { font-size: clamp(32px, 3.4vw, 52px); font-weight: 650 }
+.opening p { margin-top: 12px; max-width: 68ch; color: var(--soft) }
+.family { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 24px; margin-top: 48px }
+.family a { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 12px; color: var(--mute); text-decoration: none; transition: color .15s, transform .15s }
+.family a:hover { color: var(--text); transform: translateY(-3px) }
+
+.bar { position: sticky; top: 0; z-index: 2; background: var(--bg); border-block: 1px solid var(--line) }
+.bar form { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; min-height: var(--bar); max-width: 1480px; margin: auto; padding: 8px 40px }
+fieldset { display: flex; flex-wrap: wrap; min-width: 0; gap: 4px }
+.bar label { cursor: pointer }
+.bar input, .tile input { position: absolute; opacity: 0; pointer-events: none }
+.bar span { display: block; padding: 6px 14px; border-radius: 8px; color: var(--mute); transition: color .15s, background-color .15s }
+.bar label:hover span { color: var(--text) }
+.bar input:checked + span { background: var(--line); color: var(--text); font-weight: 600 }
+
+.work { display: grid; grid-template-columns: minmax(0, 1fr) 620px; gap: 56px; max-width: 1480px; margin: auto; padding: 0 40px }
+.agent { padding: 36px 0 40px; border-top: 1px solid var(--line); scroll-margin-top: var(--bar) }
+.agent:first-child { border: 0 }
+.head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px 32px; align-items: start; margin-bottom: 16px }
+.head h2 { font-size: 24px; font-weight: 650 }
+.head p { margin-top: 6px; max-width: 46ch; color: var(--soft) }
+.minis { display: flex; gap: 12px }
+.sprites { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
+.tile { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: space-between; gap: 10px; padding: 16px 12px 10px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); color: var(--mute); cursor: pointer; transition: color .15s, box-shadow .15s }
+.tile:hover { color: var(--text); box-shadow: inset 0 0 0 1px var(--faint) }
+.tile:has(:checked) { color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 2px var(--accent) }
+.minis .tile { min-width: 124px }
+
+.stage { position: sticky; top: calc(var(--bar) + 24px); align-self: start; margin: 36px 0 }
+.stage canvas { width: min(100%, (100vh - 108px) * 620 / 777); border-radius: 10px; box-shadow: 0 0 0 1px var(--line); cursor: pointer }
+
+.closing { max-width: 1480px; margin: 40px auto 0; padding: 56px 40px 96px; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr 1fr; gap: 32px 72px }
+.closing h2 { font-size: 28px; font-weight: 650; margin-bottom: 14px }
+.closing ul { padding-left: 1.1em; color: var(--soft); max-width: 62ch }
+.closing li + li { margin-top: 8px }
+pre { font: 15px/1.6 "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; color: var(--soft); user-select: all }
+button { margin-top: 18px; padding: 9px 18px; border: 0; border-radius: 8px; background: var(--accent); color: var(--bg); font-weight: 600; cursor: pointer; transition: filter .15s }
+button:hover { filter: brightness(1.1) }
+
+@media (max-width: 1240px) {
+  .work { grid-template-columns: minmax(0, 1fr); gap: 0 }
+  .stage { position: static; order: -1; margin: 28px 0 0 } .stage canvas { width: min(100%, 620px) }
+}
+@media (max-width: 760px) {
+  .opening, .closing { padding-inline: 20px } .work, .bar form { padding-inline: 20px }
+  .family { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  .head, .closing { grid-template-columns: minmax(0, 1fr) }
+  .bar { position: static } .agent { scroll-margin-top: 0 }
+  .sprites { gap: 8px } .tile { padding-inline: 6px }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+
+<header class="opening">
+  <h1>Nuevos monitos para AETHER</h1>
+  <p>El de Claude marca el estilo: cuerpo macizo, ojos en hueco y un solo rasgo propio. Los demás siguen ahora esa regla, y cada sprite grande es el mismo monito de la lista con más detalle. Elegiste todos los nuevos, con puntos en todas partes: es lo que aparece marcado y lo que dibuja el programa.</p>
+  <nav class="family" id="family" aria-label="Ir a un monito"></nav>
+</header>
+
+<div class="bar"><form id="bar">
+  <fieldset id="versions"><legend class="sr">Qué se ve en la pantalla de ejemplo</legend></fieldset>
+  <fieldset id="themes"><legend class="sr">Tema</legend></fieldset>
+</form></div>
+
+<main class="work">
+  <div id="agents"></div>
+  <div class="stage"><canvas id="screen" role="img" aria-label="Los monitos en la lista de Órbita, la ficha, la Bandeja y Colonia"></canvas></div>
+</main>
+
+<footer class="closing">
+  <div>
+    <h2>Tu elección</h2>
+    <pre id="choice"></pre>
+    <button id="copy" type="button">Copiar para el chat</button>
+  </div>
+  <div>
+    <h2>Cómo están hechos</h2>
+    <ul>
+      <li>Todos ocupan lo mismo que los de antes, así que ninguna pantalla se mueve.</li>
+      <li>Los nuevos de la lista dejan libre la primera fila de puntos, como el de Claude. Así no se tocan cuando hay muchas sesiones.</li>
+      <li>«Puntos» es el estilo de la lista al doble de tamaño. «Píxel» queda aquí solo para comparar.</li>
+      <li>En Colonia el monito va delante de un paisaje pintado. Lleva detrás una sombra de su propio color para que los puntos no se pierdan delante del sol. Cuando el agente termina, cierra los ojos.</li>
+      <li>Con puntos, cada celda admite un solo color. Por eso los cuerpos son lisos y el color cambia por zonas, como en las hojas de la rosa.</li>
+      <li>Las sesiones, los tiempos y los avisos de la pantalla son de ejemplo.</li>
+    </ul>
+  </div>
+</footer>
+
+<script>
+// ---------- The drawings ----------
+// today:  what the program had before these: `mini` in braille and `sprite` in half-block pixels.
+// mini:   10 by 8 dots, one ink. `inks` (5 by 2) only when some cells have another one.
+// dots:   24 by 16 dots; `inks` has one letter for each of its 12 by 4 cells. `src-tauri/src/tui/sprite.rs` has the same.
+// pixel:  12 by 8 half-block pixels.
+// Letters: `#` body, `a` light, `m` dark, `e` eye (in dots, one left unlit), `k` a dark screen, `o` a lit eye; the rose
+// has `r p c g s`.
+const art = (text) => text.trim().split(/\s+/).map((row) => row.replaceAll('·', '.'));
+const AGENTS = {
+  claude: {
+    name: 'Claude', icon: '✻', at: 0,
+    idea: 'Tu favorito se queda igual en la lista. El sprite pasa a ser ese mismo monito, al doble de tamaño.',
+    today: { mini: ['⢰⡶⣶⢶⡆', '⢻⢷⠿⡾⡟'], sprite: art('............ ..########.. ..#e####e#.. ############ ############ ..########.. ..#.#..#.#.. ..#.#..#.#..') },
+    dots: { inks: art('############ ############ ############ ############'), rows: art(`
+      ························
+      ························
+      ·····##############·····
+      ····################····
+      ····################····
+      ····################····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ··######ee####ee######··
+      ··######ee####ee######··
+      ··####################··
+      ··####################··
+      ····################····
+      ····################····
+      ····##··##····##··##····
+      ····##··##····##··##····`) },
+    pixel: art('············ ··########·· ··########·· ··##e##e##·· ·###e##e###· ·##########· ··########·· ··#·#··#·#··'),
+  },
+  rose: {
+    name: 'Gentle Shell', icon: '❀', at: 2,
+    idea: 'La rosa de la lista conserva su forma, ahora con las hojas en verde. El sprite repite su remolino.',
+    today: { mini: ['⢰⣞⠭⢷⡆', '⠲⣌⣿⣡⠖'], sprite: art('...rrrrrr... ..rppppppr.. .rppcccpppr. .rpccpccppr. ..rppcpppr.. ...rrrrrr... .gg..ss.gg.. ..gggsggg...') },
+    mini: { word: 'Hojas verdes', inks: art('##### gg#gg'), rows: art('···####··· ·###··###· ·##·#####· ·###···##· ···####··· ##··##··## ·##·##·##· ··######··') },
+    dots: { inks: art('pppppppppppp pppppppppppp gggrrrrrrggg gggggssggggg'), rows: art(`
+      ········########········
+      ······############······
+      ····######····######····
+      ····#####······#####····
+      ····####··##########····
+      ····####··##########····
+      ····######······####····
+      ·····######····####·····
+      ······############······
+      ········########········
+      ·####······##······####·
+      ·######····##····######·
+      ···######··##··######···
+      ·····#####·##·#####·····
+      ·······##########·······
+      ···········##···········`) },
+    pixel: art('····pppp···· ··pprrrrpp·· ··prpppprp·· ··prprrppp·· ··pprppppr·· ···rrrrrr··· ·gg··ss··gg· ··gggssggg··'),
+  },
+  codex: {
+    name: 'Codex', icon: '⬡', at: 1,
+    idea: 'Un marcianito con las antenas abiertas. Sin el contorno suelto de antes, que tapaba la cara.',
+    today: { mini: ['⢀⣵⣶⣮⡀', '⠏⣧⠿⣼⠹'], sprite: art('....a..a.... ...######... .##########. .##e####e##. .####mm####. .##########. ..########.. ...##..##...') },
+    mini: { rows: art('·········· ·#······#· ··######·· ·########· ##·####·## ##·####·## ########## ··##··##··') },
+    dots: { inks: art('aaaaaaaaaaaa ############ ############ ############'), rows: art(`
+      ····##············##····
+      ·····##··········##·····
+      ······##········##······
+      ·······##······##·······
+      ·····##############·····
+      ···##################···
+      ··#####ee######ee#####··
+      ··#####ee######ee#####··
+      ·######ee######ee######·
+      ·######ee######ee######·
+      ·######################·
+      ·######################·
+      ··####################··
+      ····################····
+      ·····####······####·····
+      ·····####······####·····`) },
+    pixel: art('··a······a·· ···a····a··· ··########·· ·##e####e##· ·##e####e##· ·##########· ··########·· ···##··##···'),
+  },
+  agy: {
+    name: 'Antigravity', icon: '✦', at: 3,
+    idea: 'Flota de verdad: debajo tiene aire y su sombra en el suelo.',
+    today: { mini: ['⢀⣬⣭⣥⡀', '⠻⣼⠿⣧⠟'], sprite: art('....aaaa.... ............ ...######... ..########.. .##e####e##. .##e####e##. ..########.. ...aa..aa...') },
+    mini: { rows: art('·········· ···####··· ·########· ·##·##·##· ·##·##·##· ·########· ·········· ··######··') },
+    dots: { inks: art('############ ############ ############ mmmmmmmmmmmm'), rows: art(`
+      ·········######·········
+      ·······##########·······
+      ······############······
+      ·····##############·····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ····####ee####ee####····
+      ····################····
+      ····################····
+      ·····#####····#####·····
+      ······###······###······
+      ························
+      ························
+      ·······##########·······
+      ·········######·········`) },
+    pixel: art('····####···· ···######··· ··##e##e##·· ··##e##e##·· ··########·· ···aa··aa··· ············ ···mmmmmm···'),
+  },
+  deepseek: {
+    name: 'DeepSeek', icon: '◈', at: 5,
+    idea: 'Ahora sí se lee como ballena: cola en alto, chorro y ojo.',
+    today: { mini: ['⢀⣼⣶⣄⢠', '⠻⣷⠿⠛⠉'], sprite: art('....a....... ..#######... .##e#######. .#########a. .##########. ..########.. ...######... ..##....##..') },
+    mini: { rows: art('·········· ·······#·# ·#·#···### ··#·····#· ·######·#· ##·####### ##·####### ·########·') },
+    dots: { inks: art('aaaaaa###### ############ ############ aaaaaaaaaaaa'), rows: art(`
+      ·················##···##
+      ···##···##·······#######
+      ····##·##·········#####·
+      ······#·············##··
+      ···##########·······##··
+      ··##############····##··
+      ·##################·##··
+      ·######################·
+      #####ee################·
+      #####ee################·
+      #####ee###############··
+      #####ee###############··
+      #####################···
+      ·###################····
+      ··################······
+      ·····##########·········`) },
+    pixel: art('········#·#· ··a·a···###· ···a·····#·· ··######·#·· ·##e#######· ·##e#######· ·#########·· ··aaaaaaa···'),
+  },
+  opencode: {
+    name: 'OpenCode', icon: 'ϟ', at: 4,
+    idea: 'Una pantalla con patas. Los ojos van encendidos y el doble de altos que antes en la lista.',
+    today: { mini: ['⣾⢛⠛⡛⣷', '⠻⡖⠒⢲⠟'], sprite: art('..########.. .##########. .#ee####ee#. .#ee####ee#. .##########. .##mmmmmm##. .##########. ..##....##..') },
+    mini: { rows: art('·········· ·########· ##······## ##·#··#·## ##·#··#·## ##······## ·########· ··##··##··') },
+    dots: { inks: art('############ ####aaaa#### ############ mmmmmmmmmmmm'), rows: art(`
+      ····################····
+      ··####################··
+      ··####············####··
+      ··##················##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
+      ··##····oo····oo····##··
+      ··##················##··
+      ··####············####··
+      ··####################··
+      ····################····
+      ·······##······##·······
+      ·······##······##·······
+      ·····####······####·····
+      ·····####······####·····`) },
+    pixel: art('··########·· ·##kkkkkk##· ·##kokkok##· ·##kokkok##· ·##kkkkkk##· ··########·· ····m··m···· ···mm··mm···'),
+  },
+  other: {
+    name: 'Desconocido', icon: '◇', at: 6,
+    idea: 'Antes, un agente que AETHER no conocía llevaba el sprite de Claude en cian, y en la lista solo un ◇. Este es el suyo.',
+    today: { sprite: art('............ ..########.. ..#e####e#.. ############ ############ ..########.. ..#.#..#.#.. ..#.#..#.#..') },
+    mini: { rows: art('·········· ····##···· ··######·· ###·##·### ###·##·### ·########· ··######·· ····##····') },
+    dots: { inks: art('############ ############ ############ ############'), rows: art(`
+      ··········####··········
+      ········########········
+      ······############······
+      ····################····
+      ···####ee######ee####···
+      ··#####ee######ee#####··
+      ·######ee######ee######·
+      ·######ee######ee######·
+      ·######################·
+      ··####################··
+      ···##################···
+      ····################····
+      ······############······
+      ········########········
+      ··········####··········
+      ························`) },
+    pixel: art('·····##····· ···######··· ··########·· ·##e####e##· ·##e####e##· ··########·· ···######··· ·····##·····'),
+  },
+};
+const PETALS = { r: 0xc2185b, p: 0xff1f7a, c: 0x880e4f, g: 0x3f9d5a, s: 0x2e7d46 };
+const EYE = 0x14181e;
+</script>
+<script>
+// ---------- Colour ----------
+
+const R = (c) => (c >> 16) & 255, G = (c) => (c >> 8) & 255, B = (c) => c & 255;
+const rgb = (r, g, b) => (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, t) => { t = clamp(t); return rgb(R(a) + (R(b) - R(a)) * t, G(a) + (G(b) - G(a)) * t, B(a) + (B(b) - B(a)) * t); };
+const ramp = (stops, v) => { const x = clamp(v) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)); return mix(stops[i], stops[i + 1], x - i); };
+const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const noise = (x, y) => {
+  const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, s = u * u * (3 - 2 * u), t = v * v * (3 - 2 * v);
+  const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+  return a + (b - a) * s + (c - a) * t + (a - b - c + d) * s * t;
+};
+
+// The inks of `theme/palettes.rs`. `inks` write the agents and `fills` draw them, which only differ by day.
+const NAMES = ['sunk', 'bg', 'plate', 'user', 'line', 'faint', 'mute', 'soft', 'text', 'accent', 'accent2', 'ok', 'warn', 'err'];
+const hexes = (list) => list.split(' ').map((h) => parseInt(h, 16));
+const DARK = 'f0936a 52d0a6 ff6aa8 b79bff 7fb0ff 8b9dff';
+const THEMES = Object.fromEntries(Object.entries({
+  medianoche: { name: 'Medianoche', ink: '060b18 0a1122 131e38 1c2d56 273963 4c6596 93a6ca bfcde8 f2f6ff 8ab8ff ffd08a 78d8b4 ffc46b ff8a8a', planet: '0c1a3c 1f3f7c 3f74c4 86b6f2 eaf5ff', sky: '0a1122 12265a 2456a8 5fa0ea ffd9a0 fffaf0', inks: DARK },
+  nebulosa: { name: 'Nebulosa', ink: '0a0712 100c1a 1b162a 2c2345 382f52 5f5480 a49abf cbc3e0 f7f3ff bfa6ff ff9fcb 7fdcb0 ffc774 ff8088', planet: '1e1440 43307f 7b5fc9 b79cf5 f3e6ff', sky: '100c1a 2a1a4a 5b3390 b45fc0 ff9fcb fff0e6', inks: DARK },
+  contraste: { name: 'Alto contraste', ink: '000000 000000 0e0e12 222a60 2d2d37 6e6e7d bebec8 e1e1eb ffffff 00e6ff ffafe1 00f0a0 ffd600 ff6e6e', planet: '2a2058 5a45a0 9078d8 cdb4ff f0dcd8', sky: '000000 1a1040 4a30a0 a070f0 ffafe1 ffffff', inks: 'f48c5f 42d6a6 ff2e88 bb96ff 7aa6ff 4d6bfe' },
+  selene: { name: 'Selene', ink: 'e0e4fb edf0fd fcfcff e8d7ff c0c7eb 8d96d3 555b8d 343a6c 0e1037 373eff b700a1 007149 a34700 c60039', planet: '332492 6461da b7b6f6 eae8ff fefdff', sky: 'edf0fd d3d3ff 9eaeff 6d86ff e0befa fffdff', inks: 'bd4500 007c56 d30070 8e32fc 006dc6 4954ff', fills: 'e35604 009669 fe0788 9d61ff 0085ee 6077ff' },
+}).map(([id, p]) => {
+  const T = { id, name: p.name, day: !!p.fills, planet: hexes(p.planet), sky: hexes(p.sky) };
+  hexes(p.ink).forEach((c, i) => { T[NAMES[i]] = c; });
+  // An agent nobody knows wears the accent of the theme.
+  T.inks = [...hexes(p.inks), T.accent]; T.fills = [...hexes(p.fills ?? p.inks), T.accent];
+  return [id, T];
+}));
+
+// ---------- Cells ----------
+
+const SPACE = 32, HALF = 0x2580, BRAILLE = 0x2800;
+class Grid {
+  constructor(w, h, bg) {
+    this.w = w; this.h = h;
+    this.ch = new Uint32Array(w * h).fill(SPACE); this.fg = new Uint32Array(w * h).fill(bg);
+    this.bg = new Uint32Array(w * h).fill(bg); this.bold = new Uint8Array(w * h);
+  }
+  set(x, y, ch, fg, bold) {
+    if (x < 0 || x >= this.w || y < 0 || y >= this.h) return;
+    const i = y * this.w + x;
+    if (this.ch[i] === HALF) this.bg[i] = mix(this.fg[i], this.bg[i], 0.5);
+    this.ch[i] = typeof ch === 'number' ? ch : ch.codePointAt(0); this.fg[i] = fg; this.bold[i] = bold ? 1 : 0;
+  }
+  put(x, y, text, fg, bold, max = Infinity) {
+    let chars = [...text];
+    if (chars.length > max) chars = [...chars.slice(0, max - 1), '…'];
+    for (const c of chars) this.set(x++, y, c, fg, bold);
+    return x;
+  }
+  right(x, y, text, fg) { this.put(x - [...text].length, y, text, fg); }
+  fill(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) { this.set(i, j, SPACE, bg); this.bg[j * this.w + i] = bg; } }
+  px(x, py, colour, a = 1) {
+    const y = py >> 1;
+    if (a <= 0 || x < 0 || x >= this.w || y < 0 || y >= this.h) return;
+    const i = y * this.w + x;
+    if (this.ch[i] !== HALF) { this.ch[i] = HALF; this.fg[i] = this.bg[i]; this.bold[i] = 0; }
+    if (py & 1) this.bg[i] = mix(this.bg[i], colour, a); else this.fg[i] = mix(this.fg[i], colour, a);
+  }
+}
+
+const FONT = '"Cascadia Mono","Cascadia Code",Consolas,"DejaVu Sans Mono","Segoe UI Symbol",monospace';
+/** Draws a grid with cells of 10 by 21. The braille dots are where Cascadia puts them, a little apart from row to row. */
+const draw = (canvas, g, scale) => {
+  const dpr = Math.min(3, (window.devicePixelRatio || 1)), ctx = canvas.getContext('2d', { alpha: false });
+  canvas.width = Math.round(g.w * 10 * scale * dpr); canvas.height = Math.round(g.h * 21 * scale * dpr);
+  const w = canvas.width / g.w, h = canvas.height / g.h;
+  ctx.font = `100px ${FONT}`;
+  const size = (w * 100) / ctx.measureText('M').width;
+  ctx.textAlign = 'center';
+  for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+    const i = y * g.w + x, c = g.ch[i], x0 = Math.round(x * w), x1 = Math.round((x + 1) * w), y0 = Math.round(y * h), y1 = Math.round((y + 1) * h);
+    const box = (a, b, cw, ch) => ctx.fillRect(x0 + a, y0 + b, cw, ch), wide = x1 - x0, tall = y1 - y0, line = Math.max(1, Math.round(w / 9));
+    ctx.fillStyle = css(g.bg[i]); box(0, 0, wide, tall);
+    if (c === SPACE) continue;
+    ctx.fillStyle = css(g.fg[i]);
+    if (c >= BRAILLE && c < BRAILLE + 256) {
+      for (const [bit, col, row] of [[1, 0, 0], [2, 0, 1], [4, 0, 2], [64, 0, 3], [8, 1, 0], [16, 1, 1], [32, 1, 2], [128, 1, 3]]) {
+        if ((c - BRAILLE) & bit) { ctx.beginPath(); ctx.arc(x * w + w * (0.25 + col * 0.5), y * h + h * (0.17 + row * 0.231), w * 0.18, 0, 7); ctx.fill(); }
+      }
+    } else if (c === HALF) box(0, 0, wide, Math.round(tall / 2));
+    else if (c === 0x2501) box(0, Math.round(h / 2 - w / 8), wide, Math.max(2, Math.round(w / 4)));
+    else if (c === 0x2500) box(0, Math.round(h / 2), wide, line);
+    else if (c === 0x258c) box(0, 0, Math.round(w / 3), tall);
+    else if (c === 0x251c) { box(Math.round(w / 2), 0, line, tall); box(Math.round(w / 2), Math.round(h / 2), wide - Math.round(w / 2), line); }
+    else if (c === 0x2514) { box(Math.round(w / 2), 0, line, Math.round(h / 2) + line); box(Math.round(w / 2), Math.round(h / 2), wide - Math.round(w / 2), line); }
+    else { ctx.font = `${g.bold[i] ? 700 : 400} ${size}px ${FONT}`; ctx.fillText(String.fromCodePoint(c), (x0 + x1) / 2, y0 + tall / 2 + size * 0.34); }
+  }
+};
+
+// ---------- The monitos ----------
+
+/** The light and the dark part of a body, as `sprite::shades` makes them. */
+const inkOf = (id, tone, T) => (part) => (id === 'rose' && PETALS[part] !== undefined ? PETALS[part]
+  : part === 'a' || part === 'o' ? mix(tone, 0xffffff, T.day ? 0.2 : 0.55) : part === 'm' ? mix(tone, 0, 0.5) : part === 'e' || part === 'k' ? EYE : tone);
+
+const BITS = [[1, 8], [2, 16], [4, 32], [64, 128]];
+/** Whether the dot is lit. Asleep, an eye closes downwards to its last row: unlit in a body, lit on a screen. */
+const lit = (rows, x, y, asleep) => {
+  const dot = rows[y][x], last = rows[y + 1]?.[x] !== dot;
+  return dot === 'e' ? asleep && !last : dot === 'o' ? !asleep || last : dot !== '.';
+};
+const dotted = (g, x, y, rows, ink, asleep) => {
+  for (let cy = 0; cy < rows.length / 4; cy++) for (let cx = 0; cx < rows[0].length / 2; cx++) {
+    let bits = 0;
+    for (let j = 0; j < 4; j++) for (let i = 0; i < 2; i++) if (lit(rows, cx * 2 + i, cy * 4 + j, asleep)) bits |= BITS[j][i];
+    if (bits) g.set(x + cx, y + cy, BRAILLE + bits, ink(cx, cy));
+  }
+};
+/** The small one of the list, from the cell (x, y). Returns the cells it takes, with a blank after it. */
+const mini = (g, x, y, id, kind, T) => {
+  const agent = AGENTS[id], tone = T.inks[agent.at], own = agent.mini;
+  if (kind === 'nuevo' && own) { dotted(g, x, y, own.rows, (i, j) => (own.inks ? inkOf(id, tone, T)(own.inks[j][i]) : tone)); return 6; }
+  if (!agent.today.mini) { g.set(x, y, agent.icon, tone); return 2; }
+  agent.today.mini.forEach((row, j) => [...row].forEach((c, i) => g.set(x + i, y + j, c, tone)));
+  return 6;
+};
+const pixels = (g, x, py, rows, id, tone, T, asleep, today) => rows.forEach((row, j) => [...row].forEach((part, i) => {
+  if (part === '.') return;
+  let colour = inkOf(id, tone, T)(part);
+  // Asleep, the new eyes close downwards to a line; the ones of today only go dim.
+  if (asleep && part === 'e') colour = !today && rows[j + 1][i] === 'e' ? tone : mix(tone, 0, 0.45);
+  if (asleep && part === 'o' && rows[j + 1][i] === 'o') colour = EYE;
+  g.px(x + i, py + j, colour);
+}));
+/** The big one, 12 by 4 cells. Its dots are as thin as a letter, so they take the ink of one. */
+const sprite = (g, x, y, id, kind, T) => {
+  const agent = AGENTS[id], tone = T.fills[agent.at];
+  if (kind === 'puntos') { const ink = inkOf(id, T.inks[agent.at], T); dotted(g, x, y, agent.dots.rows, (i, j) => ink(agent.dots.inks[j][i])); }
+  else pixels(g, x, y * 2, kind === 'pixel' ? agent.pixel : agent.today.sprite, id, tone, T);
+};
+
+/** The one in dots before a landscape (`scene::mascot`): on a shade of its own colour, deeper the fuller the cell is. */
+const standing = (g, x, y, id, tone, T, asleep) => {
+  const { rows, inks } = AGENTS[id].dots, ink = inkOf(id, tone, T);
+  inks.forEach((parts, j) => [...parts].forEach((part, i) => {
+    const own = ink(part), share = rows.slice(j * 4, j * 4 + 4).reduce((n, row) => n + [...row.slice(i * 2, i * 2 + 2)].filter((dot) => dot !== '.').length, 0) / 8;
+    for (const half of [0, 1]) g.px(x + i, (y + j) * 2 + half, T.day ? mix(T.bg, own, 0.12) : mix(own, T.sunk, 0.78), 0.9 * share);
+  }));
+  dotted(g, x, y, rows, (i, j) => ink(inks[j][i]), asleep);
+};
+
+// ---------- The screen: the list of Órbita, the card, the Bandeja and Colonia ----------
+
+const PROJECTS = [
+  ['Aether', [
+    { id: 'claude', title: 'Rediseñar los monitos', share: 0.58, age: '<1m', kids: ['Explore · traza la lista', 'Explore · ejemplos'] },
+    { id: 'codex', title: 'Corregir la búsqueda', share: 0.33, age: '2m' },
+    { id: 'rose', title: 'Revisar los permisos', said: 'pensando', age: '4m' },
+  ]],
+  ['Tienda', [
+    { id: 'agy', title: 'Portada nueva', share: 0.75, age: '6m' },
+    { id: 'deepseek', title: 'Calcular los envíos', said: 'en reposo', age: '31m' },
+  ]],
+  ['Apuntes', [
+    { id: 'opencode', title: 'Ordenar las notas', said: 'terminó', age: '12m' },
+    { id: 'other', title: 'Traducir el índice', said: 'pensando', age: '1m' },
+  ]],
+];
+const EVERY = PROJECTS.flatMap(([project, list]) => list.map((s) => ({ ...s, project })));
+
+const DOME = 8;
+const metalOf = (T) => mix(T.planet[4], T.sunk, 0.42);
+const colony = (g, top, rows, T) => {
+  const level = rows * 2 - 5, W = g.w, sun = [W * 0.5, level - 11];
+  const valley = (x) => 1 - 0.8 * Math.exp(-(((x - sun[0]) / (W * 0.13)) ** 2)), haze = (c, much) => (T.day ? mix(c, T.sky[1], much) : c);
+  const soil = haze(T.planet[1], 0.22), hill = haze(mix(T.planet[1], T.sky[2], 0.5), 0.38);
+  for (let x = 0; x < W; x++) {
+    const far = level - 3 - (noise(x * 0.045 + 3, 0) * 11 + noise(x * 0.16, 0) * 3) * valley(x), near = level + 1 - noise(x * 0.07 + 60, 0) * 6 - noise(x * 0.3 + 9, 0) * 1.4;
+    for (let y = 0; y < rows * 2; y++) {
+      const from = Math.hypot(x - sun[0], y - sun[1]), glow = Math.exp(-from / 22) * 0.46 + Math.exp(-from / 9) * 0.42;
+      let c = ramp(T.sky, Math.min(0.96, 0.02 + Math.max(0, y / level) ** 2.2 * 0.42 + glow));
+      if (from < 3.6) c = mix(c, T.sky[5], clamp(3.6 - from));
+      if (y > far) c = mix(hill, ramp(T.sky, 0.45), 0.25 + clamp((far + 3 - y) / 6) * 0.4);
+      if (y > near) c = mix(soil, T.sunk, 0.25);
+      if (y >= level) c = mix(ramp(T.planet, 0.36), T.sunk, clamp(0.12 + (y - level) * 0.14 + (noise(x * 0.5, y) - 0.5) * 0.16));
+      g.px(x, top * 2 + y, c);
+    }
+  }
+  return top * 2 + level;
+};
+const dome = (g, cx, ground, tone, lit, T) => {
+  const metal = metalOf(T), radius = DOME;
+  for (let y = 0; y <= radius; y++) for (let x = -radius; x <= radius; x++) {
+    const from = Math.hypot(x, y * 1.12);
+    if (from > radius + 0.2) continue;
+    const shell = from > radius - 1.1, light = clamp(0.55 - (x + y) / (2.6 * radius)), rib = Math.abs(x) === 3 || y === 4;
+    const inner = lit ? mix(mix(tone, T.sunk, 0.35), mix(tone, 0xffffff, 0.45), light * light) : mix(T.sunk, tone, 0.16 + light * 0.12);
+    g.px(cx + x, ground - 1 - y, shell ? mix(metal, 0xffffff, lit ? light * 0.5 : 0) : rib ? mix(inner, metal, 0.45) : inner, shell && !lit ? 0.7 : 1);
+  }
+  for (let x = -radius - 1; x <= radius + 1; x++) g.px(cx + x, ground, mix(metal, T.sunk, 0.35));
+};
+
+const COLS = 62, LIST = 30, TOP = 24, STRIP = 13;
+/** Paints the screen and returns which agent each row of the list is of. */
+const screen = (T, current, pick) => {
+  const g = new Grid(COLS, TOP + STRIP, T.bg), rows = [];
+  let y = 1;
+  for (const [project, sessions] of PROJECTS) {
+    g.put(1, y++, project, T.mute);
+    for (const s of sessions) {
+      const picked = s.id === current;
+      if (picked) for (let j = 0; j < 2 + (s.kids?.length ?? 0); j++) g.set(0, y + j, '▌', T.accent);
+      const x = 1 + mini(g, 1, y, s.id, pick(s.id).mini, T);
+      g.put(x, y, s.title, picked ? T.accent : T.text, true, LIST - x);
+      if (s.share) for (let i = 0; i < 12; i++) g.set(x + i, y + 1, '━', i < Math.round(12 * s.share) ? T.fills[AGENTS[s.id].at] : T.line);
+      else g.put(x, y + 1, s.said, s.said === 'terminó' ? T.ok : T.mute);
+      g.right(LIST, y + 1, s.age, T.soft);
+      rows[y] = rows[y + 1] = s.id;
+      y += 2;
+      s.kids?.forEach((kid, i, all) => {
+        g.put(5, y, i === all.length - 1 ? '└ ' : '├ ', T.mute); g.put(7, y, kid, T.soft, false, 20); g.set(LIST - 1, y, '•', T.accent);
+        rows[y++] = s.id;
+      });
+    }
+    y++;
+  }
+  const s = EVERY.find((one) => one.id === current), agent = AGENTS[current], tone = T.inks[agent.at], x = LIST + 3, big = pick(current).sprite;
+  const title = (at, words) => { const from = g.put(x, at, words + ' ', T.mute); for (let i = from; i < COLS - 1; i++) g.set(i, at, '─', T.line); };
+  title(1, 'Ficha');
+  sprite(g, x, 3, current, big, T);
+  g.put(x + 13, 4, agent.name, tone, true); g.put(x + 13, 5, `hace ${s.age}`, T.mute);
+  g.put(x, 8, s.said ?? 'ejecutando herramienta', s.said === 'terminó' ? T.ok : T.accent); g.put(x, 9, s.project, T.soft);
+  title(12, 'Bandeja');
+  const card = mix(T.bg, T.warn, 0.14);
+  g.fill(x, 14, COLS - 1 - x, 8, card);
+  for (let j = 14; j < 22; j++) g.set(x, j, '▌', T.warn);
+  sprite(g, x + 2, 15, current, big, T);
+  g.put(x + 15, 16, agent.name, tone, true, 12); g.put(x + 15, 17, s.project, T.soft);
+  g.put(x + 2, 20, 'Espera tu respuesta', T.warn, true);
+
+  const ground = colony(g, TOP, STRIP, T), fill = T.fills[agent.at], old = big === 'hoy', rowsOf = old ? agent.today.sprite : agent.pixel;
+  [[11, false], [41, true]].forEach(([cx, done]) => {
+    dome(g, cx, ground, fill, !done, T);
+    if (done) { for (let i = 0; i < 6; i++) g.px(cx, ground - DOME - 2 - i, metalOf(T)); for (let i = 0; i < 6; i++) for (let j = 0; j < 3; j++) g.px(cx + 1 + i, ground - DOME - 7 + j, T.ok); }
+    if (big === 'puntos') standing(g, cx + DOME, (ground - 7) / 2, current, tone, T, done);
+    else pixels(g, cx + DOME, ground - 7, rowsOf, current, fill, T, done, old);
+  });
+  return [g, rows];
+};
+</script>
+<script>
+// ---------- The page ----------
+
+const $ = (id) => document.getElementById(id);
+const make = (tag, props = {}, ...kids) => { const el = Object.assign(document.createElement(tag), props); el.append(...kids); return el; };
+const IDS = Object.keys(AGENTS);
+const SPRITES = [['hoy', 'Antes'], ['puntos', 'Puntos'], ['pixel', 'Píxel']];
+const minisOf = (id) => (AGENTS[id].mini ? [['hoy', 'Antes'], ['nuevo', AGENTS[id].mini.word ?? 'Nuevo']] : [['hoy', 'Se queda igual']]);
+const state = { theme: 'medianoche', version: 'nuevo', current: 'claude' };
+// What was chosen: every new one, in dots everywhere. The small one of Claude has no new one.
+const chosen = Object.fromEntries(IDS.map((id) => [id, { mini: id === 'claude' ? 'hoy' : 'nuevo', sprite: 'puntos' }]));
+const TODAY = { mini: 'hoy', sprite: 'hoy' };
+const painted = []; // the still canvases, to paint again with another theme
+let rows = [];
+
+const picture = (w, h, scale, paint) => {
+  const canvas = make('canvas');
+  canvas.setAttribute('aria-hidden', 'true');
+  canvas.style.width = `min(100%, ${w * 10 * scale}px)`;
+  painted.push((T) => { const g = new Grid(w, h, T.bg); paint(g, T); draw(canvas, g, scale); });
+  return canvas;
+};
+const option = (name, value, word, checked, change, canvas) => {
+  const input = make('input', { type: 'radio', name, value, checked });
+  input.addEventListener('change', () => change(value));
+  return canvas ? make('label', { className: 'tile' }, input, canvas, word) : make('label', {}, input, make('span', { textContent: word }));
+};
+
+const paintScreen = () => {
+  const [g, at] = screen(THEMES[state.theme], state.current, (id) => (state.version === 'hoy' ? TODAY : chosen[id]));
+  rows = at;
+  draw($('screen'), g, 1);
+};
+const tell = () => {
+  const word = (list, value) => list.find(([v]) => v === value)[1].toLowerCase();
+  $('choice').textContent = IDS.map((id) => {
+    const { mini: small, sprite: big } = chosen[id];
+    return `${AGENTS[id].name}. Lista: ${small === 'hoy' ? 'como antes' : word(minisOf(id), small)}. Sprite: ${big === 'hoy' ? 'como antes' : word(SPRITES, big)}.`;
+  }).join('\n');
+};
+const dressPage = () => {
+  const T = THEMES[state.theme];
+  for (const k of ['bg', 'plate', 'line', 'faint', 'mute', 'soft', 'text', 'accent']) document.documentElement.style.setProperty(`--${k}`, css(T[k]));
+  document.documentElement.style.colorScheme = T.day ? 'light' : 'dark';
+  IDS.forEach((id) => { $(id).querySelector('h2').style.color = css(T.inks[AGENTS[id].at]); });
+  painted.forEach((paint) => paint(T));
+  paintScreen();
+};
+const show = (id) => { if (state.current !== id) { state.current = id; paintScreen(); } };
+
+for (const id of IDS) {
+  const agent = AGENTS[id];
+  const choose = (part) => (value) => {
+    chosen[id][part] = value; state.current = id; tell();
+    // Choosing is asking to see it.
+    state.version = 'nuevo'; $('versions').querySelector('[value=nuevo]').checked = true;
+    paintScreen();
+  };
+  $('family').append(make('a', { href: `#${id}` }, picture(12, 4, 1.4, (g, T) => sprite(g, 0, 0, id, 'puntos', T)), agent.name));
+  const minis = make('div', { className: 'minis' }, ...minisOf(id).map(([value, word]) =>
+    option(`mini-${id}`, value, word, chosen[id].mini === value, choose('mini'), picture(5, 2, 2, (g, T) => mini(g, value === 'hoy' && !agent.today.mini ? 2 : 0, 0, id, value, T)))));
+  const sprites = make('div', { className: 'sprites' }, ...SPRITES.map(([value, word]) =>
+    option(`sprite-${id}`, value, word, chosen[id].sprite === value, choose('sprite'), picture(12, 4, 1.5, (g, T) => sprite(g, 0, 0, id, value, T)))));
+  minis.setAttribute('role', 'radiogroup'); minis.setAttribute('aria-label', `${agent.name} en la lista`);
+  sprites.setAttribute('role', 'radiogroup'); sprites.setAttribute('aria-label', `Sprite de ${agent.name}`);
+  $('agents').append(make('section', { id, className: 'agent' },
+    make('div', { className: 'head' }, make('div', {}, make('h2', { textContent: agent.name }), make('p', { textContent: agent.idea })), minis), sprites));
+}
+for (const [value, word] of [['hoy', 'Antes'], ['nuevo', 'Tu elección']]) $('versions').append(option('version', value, word, state.version === value, (v) => { state.version = v; paintScreen(); }));
+for (const T of Object.values(THEMES)) $('themes').append(option('theme', T.id, T.name, state.theme === T.id, (v) => { state.theme = v; dressPage(); }));
+
+// The screen follows the monito one is reading about, and a click on its list goes to that one.
+const watch = new IntersectionObserver((list) => { for (const { target, isIntersecting } of list) if (isIntersecting) show(target.id); }, { rootMargin: '-35% 0px -60% 0px' });
+document.querySelectorAll('.agent').forEach((el) => watch.observe(el));
+$('screen').addEventListener('click', (event) => {
+  const box = event.target.getBoundingClientRect(), x = ((event.clientX - box.left) / box.width) * COLS, id = rows[Math.floor(((event.clientY - box.top) / box.height) * (TOP + STRIP))];
+  if (x < LIST && id) { show(id); $(id).scrollIntoView(); }
+});
+$('copy').addEventListener('click', async () => {
+  const button = $('copy');
+  try { await navigator.clipboard.writeText($('choice').textContent); button.textContent = 'Copiado'; }
+  catch { getSelection().selectAllChildren($('choice')); button.textContent = 'Seleccionado: pulsa Ctrl+C'; }
+  setTimeout(() => { button.textContent = 'Copiar para el chat'; }, 2000);
+});
+tell();
+dressPage();
+document.fonts?.ready.then(dressPage);
+</script>
+</html>
