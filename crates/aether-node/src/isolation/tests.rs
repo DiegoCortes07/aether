@@ -94,6 +94,9 @@ fn strict_checks_belong_only_to_the_fixed_verifiers() {
     assert!(release_profile("full", "verify_release").is_none());
     assert!(!FIXED_ENV.contains(&"AETHER_COMPUTE_CHECKS"));
     let command = full_driver(std::path::Path::new("/checkout"));
+    assert_eq!(command.get_program(), std::ffi::OsStr::new("/usr/bin/bwrap"));
+    assert_eq!(command.get_args().collect::<Vec<_>>(),
+        ["--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--", NODE, SCRIPT, "full"]);
     let marker = command.get_envs().find(|(name, _)| *name == "AETHER_COMPUTE_CHECKS");
     assert_eq!(marker.and_then(|(_, value)| value), Some(std::ffi::OsStr::new("1")));
 }

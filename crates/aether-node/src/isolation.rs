@@ -207,8 +207,11 @@ pub(crate) fn internal_full_verify(args: &[String]) -> i32 {
 }
 
 fn full_driver(cwd: &std::path::Path) -> Command {
-    let mut command = Command::new(NODE);
-    command.args([SCRIPT, "full"]).current_dir(cwd).stdin(Stdio::null()).env_clear();
+    // Like the interactive supervisor, full runs tests that open real PTYs.
+    // Keep the private network and mounts, and supply a separate devpts.
+    let mut command = Command::new("/usr/bin/bwrap");
+    command.args(["--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--", NODE, SCRIPT, "full"])
+        .current_dir(cwd).stdin(Stdio::null()).env_clear();
     command.env("AETHER_COMPUTE_CHECKS", "1");
     for name in FIXED_ENV {
         if let Some(value) = env::var_os(name) { command.env(name, value); }
