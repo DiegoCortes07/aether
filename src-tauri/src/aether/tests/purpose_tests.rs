@@ -453,6 +453,49 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
 }
 
 #[test]
+fn purpose_record_advertised_examples_work_and_keep_goal_and_entry_fields_separate() {
+    // These are the examples the native model actually sees, not hand-written valid replacements.
+    let tools = native_tools::tools_for(false, "");
+    let tool = tools.iter().find(|t| t["name"] == purpose::RECORD_TOOL).unwrap();
+    let examples: Vec<serde_json::Value> = tool["description"].as_str().unwrap().lines()
+        .filter_map(|line| line.strip_prefix("Ejemplo: "))
+        .map(|s| serde_json::Deserializer::from_str(s).into_iter().next().unwrap().unwrap())
+        .collect();
+    let r = chat();
+    let result = record_through_model(&r, "Guarda el objetivo bloqueado", vec![examples[0].clone()]);
+    let goal = parse_record_json(&result, 0);
+    assert_eq!(goal["status"], "blocked");
+    let mut entry = examples[1].clone();
+    entry["id"] = goal["purposeId"].clone();
+    let saved = record_through_model(&r, "Guarda la decisión con su motivo", vec![entry.clone()]);
+    let receipt = parse_record_json(&saved, 0);
+    assert_eq!(receipt["purposeId"], goal["purposeId"]);
+    assert!(receipt["entryId"].is_i64());
+    let mut mixed = examples[0].clone();
+    mixed["summary"] = serde_json::json!("no guardar");
+    entry["title"] = serde_json::json!("no guardar");
+    let rejected = record_through_model(&r, "Datos incompatibles", vec![mixed, entry]);
+    assert_eq!(rejected.matches("refused:").count(), 2, "{rejected}");
+    let visible = read_through_model(&r, "¿Cómo quedamos?", serde_json::json!({"id":goal["purposeId"]}));
+    assert!(visible.contains(examples[1]["summary"].as_str().unwrap()) && !visible.contains("no guardar"));
+}
+
+#[test]
+fn purpose_record_full_and_compact_schemas_distinguish_writes_without_exposing_them_in_plan() {
+    let tools = native_tools::tools_for(false, "");
+    let tool = tools.iter().find(|t| t["name"] == purpose::RECORD_TOOL).unwrap();
+    let op = tool["inputSchema"]["properties"]["op"]["description"].as_str().unwrap();
+    let compact = native_tools::compact_tool_reference(&tools);
+    for hint in ["upsert_goal: title", "no summary", "add_entry: entry_type", "id=purposeId",
+        "no title/status", "supersede_entry: supersedes_id=entryId"] {
+        assert!(op.contains(hint) && compact.contains(hint), "missing {hint}");
+    }
+    let plan = native_tools::compact_tool_reference(&native_tools::tools_for(true, ""));
+    assert!(compact.len() < 12_000 && plan.len() < 12_000);
+    assert!(!plan.contains("purpose_record") && !plan.contains("supersede_entry"));
+}
+
+#[test]
 fn purpose_record_enforces_guardrails_plan_mode_taint_epistemic_limits_and_closed_goals() {
     let r = chat();
 

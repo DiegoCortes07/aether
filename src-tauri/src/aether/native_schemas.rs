@@ -18,6 +18,9 @@ pub(super) struct Declared {
 const SOURCES: &[&str] = &["pi", "claude", "codex", "agy", "opencode", "gentle-shell"];
 const PROGRAMS: &str = "Agent program: claude, codex, opencode, agy or gentle-shell";
 const REPOSITORY: &str = "Absolute path of the repository";
+const RECORD_OPS: &str = "One op per call; no secrets or grants. upsert_goal: title, optional status (active|paused|blocked), no summary. \
+    add_entry: entry_type + summary; omit id if standalone, else use id=purposeId returned by the goal. \
+    supersede_entry: supersedes_id=entryId + new summary. Both entry ops: no title/status.";
 
 fn text(about: &str) -> Value { json!({"type": "string", "description": about}) }
 fn one_of(values: &[&str], about: &str) -> Value { json!({"type": "string", "enum": values, "description": about}) }
@@ -145,8 +148,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("id", whole("Read one visible record by id, without query, before or cursor")),
             ("offset", whole("Only with id: the nextOffset of that record, in characters")),
         ]),
-        "purpose_record" => ("Record goals, decisions, blockers, preferences, commitments or deps; no secrets or grants.", &["op"], vec![
-            ("op", one_of(&["upsert_goal", "add_entry", "supersede_entry", "set_status", "link_dep"], "Operation to perform")),
+        "purpose_record" => (RECORD_OPS, &["op"], vec![
+            ("op", one_of(&["upsert_goal", "add_entry", "supersede_entry", "set_status", "link_dep"], RECORD_OPS)),
             ("id", whole("Existing purpose id; omit to create or match goal/standalone")),
             ("title", text("Goal title for upsert_goal")),
             ("entry_type", one_of(&["goal_step", "decision", "preference", "constraint", "correction", "commitment", "semantic", "procedural", "blocker", "progress", "hypothesis"], "Kind of operational memory entry")),
