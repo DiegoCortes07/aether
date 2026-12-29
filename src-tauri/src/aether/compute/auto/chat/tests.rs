@@ -129,7 +129,7 @@ fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
     h.aether.set_plan_mode(true);
     cloud.seen.take();
     for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"}), json!({"action":"terminal"}),
-        json!({"action":"repair","agent":"claude","id":"1234abcd"})] {
+        json!({"action":"repair","agent":"claude","id":"1234abcd"}), json!({"action":"files"})] {
         assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
     }
     let status = answered(&h, &cloud, json!({"action":"status"}));
@@ -200,6 +200,23 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     h.aether.say("sí").unwrap();
     let text = notice(&h, "Los 5 programas están en");
     assert!(text.contains(data.to_str().unwrap()), "{text}");
+    idle(&h);
+    let db = Store::open(&data).unwrap();
+    let run = jobs(&db, Some(&cloud.project)).unwrap().into_iter()
+        .find(|r| r.plan.run.recipe.name == "release").unwrap();
+    let dir = crate::aether::compute::transfers::directory(&db, &run).unwrap();
+    cloud.seen.take();
+    let list = answered(&h, &cloud, json!({"action":"files"}));
+    assert!(list.contains(&run.id()[..12]) && list.contains("Linux"), "{list}");
+    let files = || answered(&h, &cloud, json!({"action":"files","id":&run.id()[..12]}));
+    let local = files();
+    assert!(local.contains(dir.to_str().unwrap()) && local.contains("5/5"), "{local}");
+    let binary = dir.join("aether-tui");
+    fs::write(&binary, b"edited").unwrap();
+    let changed = files();
+    assert!(changed.contains("aether-tui: modificado") && !changed.contains(dir.to_str().unwrap()), "{changed}");
+    assert_eq!(fs::read(&binary).unwrap(), b"edited");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
 }
 
 // A repair is a fresh, explicitly chosen agent job, not a retry of the compiler.
@@ -357,6 +374,11 @@ fn a_job_that_was_left_open_is_taken_up_again_when_someone_asks() {
     assert!(status.contains(&format!("terminó; su trabajo está en la rama {branch}")) && !status.contains("Sigo pendiente"), "{status}");
     // Asking for it again brings nothing twice, and does not need the machine.
     cloud.states.set(vec![(0, "off")]);
+    cloud.seen.take();
+    let files = answered(&h, &cloud, json!({"action":"files","id":&r.id()[..8]}));
+    let path = h.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    assert!(files.contains(&branch) && files.contains(path.to_str().unwrap()), "{files}");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
     answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
     notice(&h, "ya estaba en la rama");
     idle(&h);
@@ -517,7 +539,9 @@ fn result_cannot_adopt_manual_work() {
     let branches = git(&cloud.pc, &["branch", "--list"]);
     fs::remove_file(Origin::path(&db, run.id())).unwrap();
     cloud.seen.take();
-    for args in [json!({"action":"result","id":run.id()}), json!({"action":"result"})] {
+    let list = answered(&h, &cloud, json!({"action":"files"}));
+    assert!(!list.contains(&run.id()[..8]));
+    for args in [json!({"action":"result","id":run.id()}), json!({"action":"result"}), json!({"action":"files","id":run.id()})] {
         assert_eq!(direct(&h, &cloud, args), Direct::Refused("no encontré la autorización del chat para recoger ese trabajo. Consulta el resultado con /llevar o /compilar según corresponda".into()));
         assert!(cloud.seen.borrow().is_empty());
         assert!(h.aether.background.running().is_empty());

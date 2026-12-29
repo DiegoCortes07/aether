@@ -47,7 +47,7 @@ pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Action { Status, Agent, Build, Result, Cancel, Prepare, Terminal, Repair }
+enum Action { Status, Agent, Build, Result, Cancel, Prepare, Terminal, Repair, Files }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,7 +370,7 @@ impl Aether {
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
-            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel, terminal, repair o prepare) y solo sus parámetros");
+            return self.refuse(TOOL, "indica una acción (status, agent, build, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
         let done = match req.action {
@@ -378,6 +378,7 @@ impl Aether {
             Action::Agent | Action::Build | Action::Repair => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
+            Action::Files => self.cloud_files(&req),
             Action::Prepare => self.cloud_installer(&req),
             Action::Terminal => self.cloud_terminal(&req),
         };
@@ -487,6 +488,42 @@ impl Aether {
             }
         }
         Ok(text)
+    }
+
+    /// Unlike status/result, a question about this PC must not probe or resume a job.
+    fn cloud_files(&self, req: &Request) -> Result<String, String> {
+        if req.agent.is_some() || req.task.is_some() || req.level.is_some() || req.machine.is_some() {
+            return Err("para consultar copias locales indica solo la carpeta y, si lo sabes, el ID del trabajo".into());
+        }
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        let label = |r: &Record| {
+            let name = if r.agent().is_some() { r.agent_name() } else { "compilación Linux" };
+            format!("{:.12} · {name} · commit {:.12}", r.id(), r.plan.run.source_sha)
+        };
+        let Some(id) = given(&req.id) else {
+            let mut lines = vec!["Trabajos recientes del chat · registro de este PC, sin consultar la VM".to_owned()];
+            for r in jobs(&db, Some(&project))?.iter().filter(|r| {
+                r.phase == Phase::Ended && (r.agent().is_some() || r.plan.run.recipe.name == "release")
+                    && authorized_origin(&db, &root, r.id()).is_ok()
+            }).take(FINISHED) {
+                lines.push(format!("- {}", label(r)));
+            }
+            lines.push(if lines.len() == 1 { "No hay entregas registradas para esta carpeta." }
+                else { "Indica el ID para comprobar qué quedó en este PC." }.into());
+            return Ok(lines.join("\n"));
+        };
+        let r = db.lookup(&project, id)?;
+        authorized_origin(&db, &root, r.id())?;
+        if r.phase != Phase::Ended { return Err("el registro local aún no muestra el trabajo como terminado".into()); }
+        let details = if r.agent().is_some() {
+            deliver::local_agent(&db, &Checkout::new(self.runner.as_ref(), &root), &r)?
+        } else if r.plan.run.recipe.name == "release" {
+            crate::aether::compute::local_files::summary(&db, &project, r.id())?
+        } else {
+            return Err("esa tarea no entrega programas ni cambios de un agente".into());
+        };
+        Ok(format!("{} · sin consultar la VM\n{details}", label(&r)))
     }
 
     fn cloud_result(&self, req: &Request) -> Result<String, String> {

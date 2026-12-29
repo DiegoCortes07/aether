@@ -205,13 +205,17 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
         if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
     }
     let mut lines = vec!["Copia Linux · comparación local con la última descarga, sin ejecutar.".into()];
+    let mut matching = 0;
     for (index, (name, copy)) in transfers::FILES.into_iter().zip(copies).enumerate() {
         let state = match copy {
             SavedCopy::Complete { bytes, sha256 } => recheck_file(&dir.join(name), bytes, &sha256),
             SavedCopy::Partial | SavedCopy::Missing | SavedCopy::TooLarge | SavedCopy::NotVerified | SavedCopy::LowDisk => FileState::Missing,
         };
         let status = match state {
-            FileState::Match => "SHA-256 coincide",
+            FileState::Match => {
+                matching += 1;
+                "SHA-256 coincide"
+            }
             FileState::Missing => "sin copia completada disponible",
             FileState::Modified => "modificado",
             FileState::Unsafe => "inseguro o ilegible",
@@ -232,15 +236,22 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
         }
         lines.push(format!("  {name}: {status}"));
     }
+    let mut extra = false;
     for entry in fs::read_dir(&dir).map_err(|_| INVALID)? {
         let name = entry.map_err(|_| INVALID)?.file_name();
         let known = name.to_str().is_some_and(|s| transfers::FILES.contains(&s)
             || transfers::is_part(&dir, s)
             || (s == ".receive.lock" && private::length(&dir.join(s)).is_ok_and(|len| len == Some(0))));
         if !known {
+            extra = true;
             lines.push("  archivo adicional o bloque parcial detectado; nombre omitido".into());
             break;
         }
+    }
+    let count = transfers::FILES.len();
+    lines.push(format!("Copias que coinciden con la descarga: {matching}/{count}."));
+    if matching == count && !extra && private::safe_dir(&dir) {
+        lines.push(format!("  carpeta de copias: {}", dir.display()));
     }
     Ok(lines)
 }

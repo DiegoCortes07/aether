@@ -9,6 +9,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Ver qué quedó en este PC sin reconectar | «¿Qué trabajos de la VM tengo en este PC?» y luego «¿Dónde están los archivos de la VM 1234abcd?» |
 | Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
 | Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
 | Parar | «para lo de la nube» |
@@ -63,6 +64,12 @@ Una versión anterior del nodo permite seguir trabajando sin esta vista. Para ac
 - **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
 
 Aether no vuelve a lanzar un trabajo ni lo traslada a este PC o a otra máquina. Si se corta una transferencia, puede reanudarla con la misma autorización y el mismo destino. Solo trae resultados automáticamente de encargos aprobados desde el chat. Los manuales se recogen con `/llevar` o `/compilar`.
+
+## Encontrar una entrega con la VM apagada
+
+Desde la carpeta donde pediste el trabajo, pregunta por las copias locales de la VM. Aether muestra hasta cuatro trabajos recientes del chat. Elige el ID (al menos ocho caracteres) para ver la rama y la carpeta registrada del agente o comparar los programas con las huellas de la descarga. La lista por sí sola no demuestra que se haya descargado nada.
+
+Esta consulta (`cloud_machine` → `files`) no contacta la VM, no reanuda descargas ni ejecuta archivos. Si falta algo, pide **traer** el resultado con su ID para reanudarlo aparte.
 
 ## Elegir quién corrige un fallo
 

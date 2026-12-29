@@ -228,6 +228,26 @@ pub(in crate::aether::compute) fn branch(db: &Store, r: &Record) -> Option<Strin
     Some(delivered(&results::folder(db, r)?.0)?.branch)
 }
 
+/// Locate the latest delivered worktree without importing anything. A terminal
+/// visit supersedes the original delivery, even if it left no changes.
+pub(super) fn local_agent(db: &Store, repo: &Checkout<'_>, r: &Record) -> Result<String, String> {
+    let mark = if let Some(last) = visit::latest(db, r)? {
+        last.mark
+    } else {
+        let Some((dir, empty)) = results::folder(db, r) else {
+            return Ok("No hay una entrega local comprobable de este agente.".into());
+        };
+        if empty { None } else {
+            Some(delivered(&dir).ok_or("no se pudo comprobar la entrega en una rama local")?)
+        }
+    };
+    let Some(mark) = mark else { return Ok("El agente no dejó cambios en la última entrega.".into()) };
+    let plan = mark.plan(repo, r);
+    worktree::registered(repo.runner, &plan)?;
+    Ok(format!("Rama: {}\nCarpeta: {}\nPara revisar: /diff {}. La carpeta puede tener cambios posteriores.",
+        plan.branch, plan.path.display(), plan.slug))
+}
+
 /// Whether nothing of this job is left to bring.
 pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
     let release = r.plan.run.recipe.name == "release";

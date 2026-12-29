@@ -184,13 +184,13 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("platform", text("Optional configured platform ID")),
         ]),
         "cloud_machine" => ("Runs agents, builds and tests in the user's own cloud machine and brings the result. agent, repair, build and cancel show a confirmation card.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair"], "repair: propose a fix for a failed cloud build using its id and the user-selected agent, without task or level; terminal: open an existing cloud agent terminal for the user; agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; cancel: stop a job; prepare: write the installer of a new or updated machine")),
+            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair", "files"], "repair: propose a fix for a failed cloud build using its id and the user-selected agent, without task or level; terminal: open an existing cloud agent terminal for the user; agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; files: list recent chat jobs or inspect a returned worktree or download offline by id; cancel: stop a job; prepare: write the installer of a new or updated machine")),
             ("folder", text("Absolute path of the project; only status may omit it")),
             ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
             ("level", one_of(&["release", "full"], "With build: release compiles, full runs every test; release by default")),
             ("machine", text("Only when the user named one: a name that status lists")),
-            ("id", text("Required for repair: the failed build ID (at least 8 characters). With result, terminal or cancel: the job, as status lists it; omit it for the latest")),
+            ("id", text("Required for repair: failed build ID (8+ characters). With files: 8+ characters, omit to list offline. With result, terminal or cancel: job from status; omit for latest")),
         ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),

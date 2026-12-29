@@ -43,6 +43,7 @@ fn interrupted_collection_resumes_without_overwriting_other_finals_or_requiring_
     let partial = super::super::local_files::summary(&db, &project, r.id()).unwrap();
     assert!(partial.contains(&format!("{} de {} bytes parciales comprobados", CHUNK, content.len())), "{partial}");
     assert!(!partial.contains("archivo adicional"));
+    assert!(partial.contains("4/5") && !partial.contains("carpeta de copias:"), "{partial}");
     let again = collect_with(&db,&r,r.challenge(),13,&|_,_,body| {
         if body["file"] == FILES[0] && first.replace(false) { assert_eq!(body["offset"],CHUNK as u64); }
         Ok(reply(body,&content))
@@ -55,6 +56,12 @@ fn interrupted_collection_resumes_without_overwriting_other_finals_or_requiring_
     assert_eq!(report.matches("SHA-256 coincide").count(), 5, "{report}");
     assert!(!report.contains("extra") && !report.contains("Windows"));
     let path = directory(&db,&r).unwrap().join(FILES[0]);
+    assert!(report.contains(&format!("carpeta de copias: {}", path.parent().unwrap().display())), "{report}");
+    let extra = path.with_file_name("not-a-product");
+    fs::write(&extra, b"extra").unwrap();
+    let unexpected = local();
+    assert!(!unexpected.contains("carpeta de copias:") && !unexpected.contains("not-a-product"), "{unexpected}");
+    fs::remove_file(extra).unwrap();
     assert_eq!(fs::read(&path).unwrap(),content);
     fs::write(&path,b"edited").unwrap();
     assert!(local().contains("aether-tui: modificado"));

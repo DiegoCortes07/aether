@@ -10,4 +10,6 @@ Si se han comprobado los diez binarios de los recibos originales de una ejecuci�
 
 Una coincidencia local solo confirma que esos bytes coinciden con su recibo guardado. No certifica integración, no consulta GitHub ni el equipo Linux, no restaura un artefacto borrado y nunca ejecuta ni abre una interfaz de un binario.
 
+Para descargas de la VM, la carpeta se muestra solo si los cinco programas coinciden y no hay entradas desconocidas. También puedes [preguntar desde el chat](ask.md#encontrar-una-entrega-con-la-vm-apagada).
+
 En una descarga Linux interrumpida, el contador de bytes parciales incluye solo los bloques consecutivos que vuelven a coincidir con sus huellas y con el manifiesto del intento. Puede aparecer incluso antes de que termine el primer archivo. No cuenta como binario recuperado: aún falta comprobar la huella final. Si los fragmentos son ilegibles o contradictorios, el comando lo indica sin modificarlos.
