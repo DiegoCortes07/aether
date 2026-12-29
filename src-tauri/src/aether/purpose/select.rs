@@ -4,10 +4,14 @@ use super::{Book, Purpose, language::{self, Intent}, fold};
 use std::collections::BTreeSet;
 
 pub(super) fn closed(item: &Purpose) -> bool {
-    matches!(item.get("state"), Some("done" | "cancelled"))
+    matches!(item.status.as_str(), "completed" | "abandoned" | "superseded" | "lifted")
+        || matches!(item.get("state"), Some("done" | "cancelled"))
 }
 
 pub(super) fn paused(item: &Purpose, now: u64) -> bool {
+    if item.status == "paused" {
+        return item.wake_at.or_else(|| item.get("after").and_then(|s| s.parse::<u64>().ok())).is_none_or(|ts| ts > now);
+    }
     match item.get("state") {
         Some("paused") => true,
         Some("tomorrow") => item.get("after").and_then(|s| s.parse::<u64>().ok()).is_none_or(|ts| ts > now),
@@ -39,9 +43,12 @@ pub(super) fn terms(text: &str) -> BTreeSet<String> {
 fn score(item: &Purpose, query: &BTreeSet<String>) -> usize {
     let hits = |s: &str| terms(s).intersection(query).count();
     let title = hits(&item.title);
-    let facts = item.parts.iter().filter(|(k, _)| declaration(k) || matches!(k.as_str(), "block" | "next" | "progress" | "correction"))
+    let part_facts = item.parts.iter().filter(|(k, _)| declaration(k) || matches!(k.as_str(), "block" | "next" | "progress" | "correction"))
         .map(|(_, p)| hits(&p.body)).max().unwrap_or_default();
-    8 * title + facts.min(7)
+    let entry_facts = item.entries.iter().filter(|e| e.status == "active")
+        .map(|e| hits(&e.summary).max(e.rationale.as_deref().map_or(0, hits)))
+        .max().unwrap_or_default();
+    8 * title + part_facts.max(entry_facts).min(7)
 }
 
 fn most_relevant(items: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
@@ -109,8 +116,11 @@ pub(super) fn targets(book: &Book, kind: Intent, text: &str) -> Vec<usize> {
 
 pub(super) fn label(item: &Purpose) -> String {
     let subject = if item.title.is_empty() {
-        item.parts.iter().filter(|(k, _)| declaration(k)).max_by_key(|(_, part)| part.turn)
-            .map_or("recuerdo", |(_, part)| &part.body)
+        item.entries.iter().filter(|e| e.status == "active").max_by_key(|e| (e.updated_at, e.id))
+            .map(|e| e.summary.as_str())
+            .or_else(|| item.parts.iter().filter(|(k, _)| declaration(k)).max_by_key(|(_, part)| part.turn)
+                .map(|(_, part)| part.body.as_str()))
+            .unwrap_or("recuerdo")
     } else { &item.title };
     crate::assistant::clean(subject, 132)
 }

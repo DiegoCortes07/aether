@@ -31,6 +31,18 @@ pub(in crate::persistence) fn retire_turns(conn: &Connection, chat: &str, from_i
                 SELECT n.root AS root FROM aether_purpose_parts n
                 JOIN aether_conversation_turns t ON t.id=n.user_turn
                 WHERE t.conversation=?1 AND t.id>=?2
+                UNION
+                SELECT e.root AS root FROM aether_purpose_entries e
+                JOIN aether_conversation_turns t ON t.id=e.source_turn
+                WHERE t.conversation=?1 AND t.id>=?2
+                UNION
+                SELECT e.root AS root FROM aether_purpose_entries e
+                JOIN aether_conversation_turns t ON t.id=e.changed_by_turn
+                WHERE t.conversation=?1 AND t.id>=?2
+                UNION
+                SELECT d.root AS root FROM aether_purpose_deps d
+                JOIN aether_conversation_turns t ON t.id=d.source_turn
+                WHERE t.conversation=?1 AND t.id>=?2
             )",
         )?;
         let roots = stmt.query_map(params![chat, min_id], |row| row.get(0))?;
@@ -52,7 +64,7 @@ pub(super) fn exclude(conn: &Connection, chat: &str) -> Result<(), String> {
 /// An exchange can include a quotation, a model paraphrase, or a summary of
 /// several slots. Withdraw those exchanges as units; the other facets remain
 /// available in the current, authoritative purpose and through the read tool.
-fn retire(conn: &Connection, root: i64) -> rusqlite::Result<()> {
+pub(super) fn retire(conn: &Connection, root: i64) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("SELECT DISTINCT t.conversation FROM aether_context_origins o
         JOIN aether_conversation_turns t ON t.id=o.turn_id WHERE o.root=?1")?;
     let chats: Vec<String> = stmt.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -69,10 +81,12 @@ fn retire(conn: &Connection, root: i64) -> rusqlite::Result<()> {
 }
 
 pub(super) fn revise(conn: &Connection, item: &Purpose) -> rusqlite::Result<bool> {
-    let mut changed = item.forget || matches!(item.get("state"), Some("done" | "cancelled"));
+    let mut changed = item.forget
+        || matches!(item.get("state"), Some("done" | "cancelled"))
+        || matches!(item.status.as_str(), "completed" | "abandoned" | "superseded" | "lifted");
     if !changed {
-        changed = conn.query_row("SELECT restricted<>?2 OR project IS NOT ?3 FROM aether_purposes WHERE root=?1",
-            params![item.id, item.restricted, item.project], |r| r.get(0))?;
+        changed = conn.query_row("SELECT restricted<>?2 OR project IS NOT ?3 OR status<>?4 FROM aether_purposes WHERE root=?1",
+            params![item.id, item.restricted, item.project, item.status], |r| r.get(0))?;
     }
     if !changed {
         let mut stmt = conn.prepare("SELECT slot,body FROM aether_purpose_parts WHERE root=?1")?;

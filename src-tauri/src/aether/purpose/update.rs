@@ -102,11 +102,14 @@ impl super::Frame {
                 Pause => {
                     keep = false;
                     let tomorrow = fold(text).contains("manana");
+                    item.put("state", turn, now, if tomorrow { "tomorrow" } else { "paused" });
                     if tomorrow {
                         let after = db.purpose_tomorrow(now).ok_or(FAILURE)?;
                         item.put("after", turn, now, after.to_string());
-                    } else { item.parts.remove("after"); }
-                    item.put("state", turn, now, if tomorrow { "tomorrow" } else { "paused" });
+                    } else {
+                        item.parts.remove("after");
+                        item.wake_at = None;
+                    }
                     let until = if tomorrow { "hasta mañana" } else { "hasta que lo retomes" };
                     Some(format!("Dejo «{label}» en pausa {until}. No lo cancelé."))
                 }

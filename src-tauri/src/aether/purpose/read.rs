@@ -78,7 +78,13 @@ impl Ask {
         let keys = select::terms(q);
         let phrase = fold(q);
         let matches = |s: &str| fold(s).contains(&phrase) || !keys.is_disjoint(&select::terms(s));
-        matches(&item.title) || item.parts.iter().any(|(key, part)| describe::part_label(key).is_some() && matches(&part.body))
+        matches(&item.title)
+            || item.parts.iter().any(|(key, part)| describe::part_label(key).is_some() && matches(&part.body))
+            || item.entries.iter().any(|entry| {
+                matches(&entry.summary)
+                    || entry.rationale.as_deref().is_some_and(matches)
+                    || entry.discarded_alternatives.iter().any(|alt| matches(&alt.option) || matches(&alt.why))
+            })
     }
 }
 

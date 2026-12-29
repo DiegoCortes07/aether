@@ -415,7 +415,13 @@ CREATE TABLE IF NOT EXISTS aether_purposes (
   restricted INTEGER NOT NULL,
   title TEXT NOT NULL,
   touched INTEGER NOT NULL,
-  revision INTEGER NOT NULL
+  revision INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'goal',
+  status TEXT NOT NULL DEFAULT 'active',
+  epistemic TEXT NOT NULL DEFAULT 'user_direct',
+  parent_root INTEGER,
+  superseded_by INTEGER,
+  wake_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS aether_purposes_recency ON aether_purposes(family, touched DESC, root DESC);
 CREATE TABLE IF NOT EXISTS aether_purpose_parts (
@@ -428,6 +434,45 @@ CREATE TABLE IF NOT EXISTS aether_purpose_parts (
   PRIMARY KEY(root, slot)
 );
 CREATE INDEX IF NOT EXISTS aether_parts_turn ON aether_purpose_parts(user_turn);
+CREATE TABLE IF NOT EXISTS aether_purpose_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root INTEGER NOT NULL,
+  entry_type TEXT NOT NULL CHECK(entry_type IN (
+    'goal_step','decision','preference','constraint','correction',
+    'commitment','semantic','procedural','blocker','progress','hypothesis'
+  )),
+  epistemic TEXT NOT NULL CHECK(epistemic IN (
+    'user_direct','user_confirmed','user_preference','hypothesis',
+    'assistant_suggestion','agent_claim','observed_evidence','verified_receipt'
+  )),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN (
+    'active','superseded','lifted','completed','abandoned','dismissed'
+  )),
+  summary TEXT NOT NULL,
+  rationale TEXT,
+  discarded_alternatives TEXT,
+  source_turn INTEGER NOT NULL,
+  changed_by_turn INTEGER,
+  supersedes_entry INTEGER,
+  due_at INTEGER,
+  session_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_root
+  ON aether_purpose_entries(root, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_turn
+  ON aether_purpose_entries(source_turn);
+CREATE INDEX IF NOT EXISTS aether_purpose_entries_due
+  ON aether_purpose_entries(due_at) WHERE due_at IS NOT NULL AND status='active';
+CREATE TABLE IF NOT EXISTS aether_purpose_deps (
+  root INTEGER NOT NULL,
+  depends_on INTEGER NOT NULL,
+  relation TEXT NOT NULL CHECK(relation IN ('blocks','requires','related')),
+  source_turn INTEGER NOT NULL,
+  PRIMARY KEY(root, depends_on),
+  CHECK(root <> depends_on)
+);
 CREATE TABLE IF NOT EXISTS aether_purpose_focus (
   conversation TEXT PRIMARY KEY,
   user_turn INTEGER NOT NULL,
@@ -455,6 +500,10 @@ CREATE TRIGGER IF NOT EXISTS aether_purpose_drop AFTER DELETE ON aether_purposes
   DELETE FROM aether_purpose_parts WHERE root=OLD.root;
   DELETE FROM aether_purpose_focus WHERE root=OLD.root;
 END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_drop_v2 AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_purpose_entries WHERE root=OLD.root;
+  DELETE FROM aether_purpose_deps WHERE root=OLD.root OR depends_on=OLD.root;
+END;
 CREATE TRIGGER IF NOT EXISTS aether_purpose_forget AFTER DELETE ON aether_conversation_turns BEGIN
   DELETE FROM aether_purposes WHERE root=OLD.id;
   UPDATE aether_purposes SET revision=revision+1 WHERE root IN
@@ -462,11 +511,28 @@ CREATE TRIGGER IF NOT EXISTS aether_purpose_forget AFTER DELETE ON aether_conver
   DELETE FROM aether_purpose_parts WHERE user_turn=OLD.id;
   DELETE FROM aether_purpose_focus WHERE user_turn=OLD.id;
 END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_forget_v2 AFTER DELETE ON aether_conversation_turns BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN (
+    SELECT root FROM aether_purpose_entries WHERE source_turn=OLD.id OR changed_by_turn=OLD.id
+    UNION
+    SELECT root FROM aether_purpose_deps WHERE source_turn=OLD.id
+  );
+  DELETE FROM aether_purpose_entries WHERE source_turn=OLD.id;
+  UPDATE aether_purpose_entries SET status='active', changed_by_turn=NULL WHERE changed_by_turn=OLD.id;
+  DELETE FROM aether_purpose_deps WHERE source_turn=OLD.id;
+END;
 CREATE TRIGGER IF NOT EXISTS aether_purpose_hide AFTER INSERT ON hidden_agents BEGIN
   UPDATE aether_purposes SET revision=revision+1 WHERE root IN
     (SELECT root FROM aether_purpose_parts WHERE session_id=NEW.session_id
      OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id);
   DELETE FROM aether_purpose_parts WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_purpose_hide_v2 AFTER INSERT ON hidden_agents BEGIN
+  UPDATE aether_purposes SET revision=revision+1 WHERE root IN
+    (SELECT root FROM aether_purpose_entries WHERE session_id=NEW.session_id
+     OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id);
+  DELETE FROM aether_purpose_entries WHERE session_id=NEW.session_id
      OR substr(session_id, -length(NEW.session_id)-1)=':' || NEW.session_id;
 END;
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
@@ -789,6 +855,75 @@ fn add_transport_column(conn: &Connection) -> Result<(), String> {
     }
 }
 
+fn purposes_has_column(conn: &Connection, col: &str) -> Result<bool, String> {
+    let has: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('aether_purposes') WHERE name = ?1", [col], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(has > 0)
+}
+
+fn add_purposes_column(conn: &Connection, col: &str, ddl: &str) -> Result<(), String> {
+    if purposes_has_column(conn, col)? { return Ok(()); }
+    match conn.execute_batch(ddl) {
+        Ok(()) => Ok(()),
+        Err(e) => if purposes_has_column(conn, col).unwrap_or(false) { Ok(()) } else { Err(e.to_string()) },
+    }
+}
+
+/// Additive migration for v2 operational memory columns (`kind`, `status`, `epistemic`,
+/// `parent_root`, `superseded_by`, `wake_at`), index, and idempotent backfill from v1 rows.
+fn migrate_purposes_v2(conn: &Connection) -> Result<(), String> {
+    let needs_backfill = !purposes_has_column(conn, "kind")?;
+    for (col, ddl) in [
+        ("kind", "ALTER TABLE aether_purposes ADD COLUMN kind TEXT NOT NULL DEFAULT 'goal'"),
+        ("status", "ALTER TABLE aether_purposes ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+        ("epistemic", "ALTER TABLE aether_purposes ADD COLUMN epistemic TEXT NOT NULL DEFAULT 'user_direct'"),
+        ("parent_root", "ALTER TABLE aether_purposes ADD COLUMN parent_root INTEGER"),
+        ("superseded_by", "ALTER TABLE aether_purposes ADD COLUMN superseded_by INTEGER"),
+        ("wake_at", "ALTER TABLE aether_purposes ADD COLUMN wake_at INTEGER"),
+    ] {
+        add_purposes_column(conn, col, ddl)?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS aether_purposes_status_touched
+           ON aether_purposes(family, status, touched DESC, root DESC);",
+    ).map_err(|e| e.to_string())?;
+    if needs_backfill {
+        conn.execute_batch(
+            "UPDATE aether_purposes
+               SET kind = 'standalone'
+             WHERE title = '' AND kind = 'goal';
+             UPDATE aether_purposes
+               SET wake_at = (
+                 SELECT CAST(p.body AS INTEGER)
+                 FROM aether_purpose_parts p
+                 WHERE p.root = aether_purposes.root
+                   AND p.slot = 'after'
+                   AND p.body <> ''
+                   AND p.body NOT GLOB '*[^0-9]*'
+               )
+             WHERE wake_at IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM aether_purpose_parts p
+                 WHERE p.root = aether_purposes.root
+                   AND p.slot = 'after'
+                   AND p.body <> ''
+                   AND p.body NOT GLOB '*[^0-9]*'
+               );
+             UPDATE aether_purposes
+               SET status = CASE
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body = 'done') THEN 'completed'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body = 'cancelled') THEN 'abandoned'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root = aether_purposes.root AND s.slot = 'state' AND s.body IN ('paused', 'tomorrow')) THEN 'paused'
+                 WHEN EXISTS (SELECT 1 FROM aether_purpose_parts b WHERE b.root = aether_purposes.root AND b.slot = 'block') THEN 'blocked'
+                 ELSE status
+               END
+             WHERE status = 'active';",
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
@@ -820,6 +955,7 @@ impl Memory {
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         conn.execute_batch(engine_failures::SCHEMA).map_err(|e| e.to_string())?;
         migrate_audit_transport(&conn)?;
+        migrate_purposes_v2(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         response_benchmarks::init(&conn)?;
@@ -1696,7 +1832,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_entries; DELETE FROM aether_purpose_deps; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
         self.digest_prune_invalidate();
         checkpoint_wal_truncate(&conn)
     }
