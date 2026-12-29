@@ -147,7 +147,9 @@ impl Plan {
 
     /// The hash of a message, the time of a restart and the version of an agent that updated itself are not part of
     /// what someone approved. Everything else is.
-    fn approves(&self, mut now: Target) -> bool {
+    fn approves(&self, mut now: Target, deadline_ms: u64) -> bool {
+        // A duration can start later. A shutdown time shown on the card is an absolute ceiling.
+        if self.cut_short && deadline_ms > self.ends_ms { return false; }
         now.wire_sha.clone_from(&self.target.wire_sha);
         now.machine_revision = self.target.machine_revision;
         now.stops_ms = self.target.stops_ms;
@@ -311,10 +313,7 @@ fn nobody(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resul
 
 fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, job: Job, machine: &Machine, io: &Io<'_>) -> Result<Plan, String> {
     let name = &machine.id;
-    upload::abandon(db, &source.project, name, (io.now)())?;
-    // Asking renews the record of the machine, and anything being sent to it would stop.
-    if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
-    let checked = equipos::check(db, machine, (io.now)(), io.request)?;
+    let checked = check_available(db, machine, &source.project, io)?;
     job.check_caps(name, &checked.caps)?;
     let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
     match target.capacity(&db.conn, &source.project)? {
@@ -324,6 +323,14 @@ fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, job: Job, machin
     }
     let send = missing(db, repo, source, &checked.machine, io)?;
     Ok(Plan { source: source.clone(), job, target, ends_ms, cut_short, send, outdated: checked.outdated })
+}
+
+/// A probe changes the account revision pinned by an upload, even if nothing is sent.
+fn check_available(db: &mut Store, machine: &Machine, project: &str, io: &Io<'_>) -> Result<equipos::Checked, String> {
+    let name = &machine.id;
+    let _guard = upload::before_probe(db, name, (io.now)())?;
+    if let Some(taken) = occupied(db, name)? { return Err(busy(name, project, taken)); }
+    equipos::check(db, machine, (io.now)(), io.request)
 }
 
 /// The open run that holds an account, and its project.
@@ -403,13 +410,11 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     let Plan { source, job, send, .. } = plan;
     let name = plan.machine();
     (io.say)("comprobando la máquina");
-    upload::abandon(db, &source.project, name, (io.now)())?;
-    if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
     let machine = machines::get(&db.conn, name)?.ok_or(CHANGED)?;
-    let checked = equipos::check(db, &machine, (io.now)(), io.request).map_err(|why| explain(name, why))?;
+    let checked = check_available(db, &machine, &source.project, io).map_err(|why| explain(name, why))?;
     job.check_caps(name, &checked.caps)?;
-    let approved = bind(db, source, job, name, (io.now)())?.0;
-    if !plan.approves(approved.clone()) { return Err(CHANGED.into()); }
+    let (approved, deadline_ms, _) = bind(db, source, job, name, (io.now)())?;
+    if !plan.approves(approved.clone(), deadline_ms) { return Err(CHANGED.into()); }
     if let Some(Shipment { base, contents }) = send {
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
         upload::transfer(db, repo, &source.project, approved, &source.commit, base.as_deref(), contents, io.now, io.request,
@@ -431,7 +436,7 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
         }
     };
     // Sending the code took its time.
-    if !plan.approves(target) {
+    if !plan.approves(target, r.plan.run.permit.deadline_ms) {
         db.request_stop(&r, now)?;
         return Err(CHANGED.into());
     }

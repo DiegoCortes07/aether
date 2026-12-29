@@ -15,7 +15,7 @@ mod absence;
 
 const CHUNK: usize = 512 * 1024;
 const RECIPE: &str = "source-pack";
-pub(super) const HELP: &str = "/equipos enviar <equipo> [SHA completo] [desde <SHA que ya está allí>]\n/equipos enviar lista · ver <id> · cancelar <id> <huella>\nSe revisa el historial de Git local. No envía cambios sin confirmar ni publica ramas.";
+pub(super) const HELP: &str = "/equipos enviar <equipo> [SHA completo] [desde <SHA que ya está allí>]\n/equipos enviar lista · ver <id> · cancelar <id> <huella>\nSe revisa el historial de Git local. No envía cambios sin confirmar ni publica ramas.\nEl chat espera a que resuelvas los envíos pendientes de esa cuenta.";
 const CHANGED: &str = "el envío, el permiso o la copia del proyecto cambió o venció; no se enviaron más datos";
 const CUT: &str = "no hay un acuse válido. No se sabe qué llegó; usa el mismo id para reanudar";
 
@@ -105,17 +105,24 @@ pub(super) fn transfer(
     Err(last.err().unwrap_or_else(|| "se cortó el envío del código y no se pudo retomar; no se inició nada".into()))
 }
 
-/// Closes the uploads to a machine that an earlier session of Aether left halfway: those of this project, and those of
-/// others that can no longer be resumed. One that is being sent now is left alone.
-pub(super) fn abandon(db:&mut Store, project:&str, machine:&str, now:u64) -> Result<(),String> {
+/// Keep the proposal's pinned account valid through confirmation or resumption.
+pub(super) fn before_probe(db:&mut Store, machine:&str, now:u64) -> Result<UploadLock,String> {
+    let guard = probe_lock(db, machine)?;
     for r in db.history(None,super::store::History::Transfer)? {
-        let run = &r.plan.run;
-        if r.phase==Phase::Ended || run.recipe.name!=RECIPE || run.destination!=machine
-            || (run.project!=project && now<run.permit.deadline_ms) { continue; }
-        let Ok(_lock) = exclusive(db,&r) else { continue };
-        close(db,&r,now)?;
+        if r.phase == Phase::Ended || r.plan.run.destination != machine { continue; }
+        let _lock = exclusive(db, &r)?;
+        // A pending proposal could have been confirmed while we waited for the snapshot.
+        let current = db.lookup(&r.plan.run.project, r.id())?;
+        if current.phase == Phase::Ended { continue; }
+        let deadline = current.plan.run.permit.deadline_ms;
+        if current.phase == Phase::Proposed && now >= current.plan.expires_ms.min(deadline) { continue; }
+        if now < deadline {
+            return Err(format!("«{machine}» tiene un envío pendiente. Revisa /equipos enviar lista en el proyecto del envío."));
+        }
+        // Only an expired, already admitted upload can leave a stale occupied slot.
+        close(db, &current, now)?;
     }
-    Ok(())
+    Ok(guard)
 }
 
 fn close(db:&mut Store, r:&Record, now:u64) -> Result<Record,String> {
@@ -123,7 +130,16 @@ fn close(db:&mut Store, r:&Record, now:u64) -> Result<Record,String> {
     db.observe(r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now)
 }
 
-struct UploadLock(std::fs::File);
+pub(super) struct UploadLock(std::fs::File);
+
+/// Serialize publishing an upload target with the chat's probe, not with the full transfer.
+fn probe_lock(db:&Store, machine:&str) -> Result<UploadLock,String> {
+    let path = db.dir.join(format!(".upload-probe-{}.lock", sha256(machine.as_bytes())));
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
+    lock.try_lock().map_err(|_| "otra ventana está comprobando el equipo; inténtalo de nuevo")?;
+    Ok(UploadLock(lock))
+}
 
 impl Drop for UploadLock {
     fn drop(&mut self) {
@@ -178,6 +194,7 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u
         base:base.map(str::to_owned),sha256:pack.sha256,bytes:pack.bytes.len() as u64,
         expires_ms:run.permit.deadline_ms,
     };
+    let _guard = probe_lock(db, machine)?;
     let target = Target::bind(&db.conn,&run,role,&remote::encode(&manifest)?)?;
     let saved = Route { target, manifest, commits:pack.commits };
     db.propose(run,json!(saved),now,now.saturating_add(remote::EXPIRY))

@@ -423,6 +423,90 @@ fn whoever_cannot_help_says_why_and_what_to_do() {
 }
 
 #[test]
+fn chat_preserves_pending_manual_uploads_before_preview_and_confirmation() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("codex"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let send = |db: &mut Store, input: &str| cloud.with(|io| {
+        upload::command(db, &repo, &cloud.project, input, || cloud.now.get(), io.request)
+    });
+    send(&mut db, "nube").unwrap();
+    let card = db.history(None, History::Transfer).unwrap().remove(0);
+    let revision = machines::get(&db.conn, "nube").unwrap().unwrap().revision;
+    let check = |db: &mut Store, before: &Record| {
+        cloud.seen.take();
+        let preview = ask(&cloud, db, &work, None);
+        let confirmed = start(&cloud, db, &plan);
+        let after = db.lookup(&cloud.project, before.id()).unwrap();
+        assert_eq!((after.phase, after.revision), (before.phase, before.revision));
+        assert_eq!(machines::get(&db.conn, "nube").unwrap().unwrap().revision, revision);
+        assert_eq!(preview.unwrap_err(), "«nube» tiene un envío pendiente. Revisa /equipos enviar lista en el proyecto del envío.");
+        assert_eq!(confirmed.unwrap_err(), "«nube» tiene un envío pendiente. Revisa /equipos enviar lista en el proyecto del envío.");
+        assert!(cloud.seen.borrow().is_empty());
+    };
+    check(&mut db, &card);
+    cloud.silent.set(vec!["put"]);
+    let confirm = format!("confirmar {} {} nube historial", card.id(), card.challenge());
+    assert!(send(&mut db, &confirm).unwrap().contains("reanudar"));
+    assert_eq!(*cloud.seen.borrow(), ["put nube"]);
+    let interrupted = db.lookup(&cloud.project, card.id()).unwrap();
+    assert_eq!(interrupted.phase, Phase::Uncertain);
+    check(&mut db, &interrupted);
+    cloud.silent.take();
+    let resume = format!("reanudar {} {} nube historial", interrupted.id(), interrupted.challenge());
+    send(&mut db, &resume).unwrap();
+    assert_eq!(db.lookup(&cloud.project, card.id()).unwrap().outcome, Some(Outcome::Passed));
+}
+
+#[test]
+fn chat_never_extends_a_displayed_shutdown_deadline_after_a_reboot() {
+    let (cloud, mut db) = lab(VM);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("codex"), "Revisa").unwrap();
+    let rebooted = std::cell::Cell::new(false);
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        let mut reply = cloud.reply(machine, body)?;
+        if matches!(body["op"].as_str(), Some("hello" | "probe")) {
+            let (boot, minutes) = if rebooted.get() { ("c", 480) } else { ("b", 100) };
+            reply["result"]["boot_id"] = json!(boot.repeat(64));
+            reply["result"]["stops_ms"] = json!(cloud.now.get() + minutes * MINUTES);
+        }
+        Ok(reply)
+    };
+    let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None,
+        &Io { request: &request, ..*io })).unwrap();
+    assert!(plan.cut_short && plan.send.is_some());
+    cloud.seen.take();
+    rebooted.set(true);
+    cloud.now.set(cloud.now.get() + MINUTES);
+    let result = cloud.with(|io| launch(&mut db, &repo, &plan, &Io { request: &request, ..*io }));
+    assert_eq!(result.unwrap_err(), CHANGED);
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube"]);
+    assert!(db.list(None).unwrap().is_empty());
+    assert!(cloud.sent.borrow().is_empty());
+}
+
+#[test]
+fn a_manual_proposal_during_the_chat_probe_cannot_be_saved_with_a_stale_target() {
+    let (cloud, mut db) = lab(VM);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("codex"), "Revisa").unwrap();
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "probe" {
+            let mut other = Store::open(&cloud.temp.0.join("data")).unwrap();
+            let proposal = upload::command(&mut other, &repo, &cloud.project, "nube", || cloud.now.get(),
+                &|_, _, _| panic!("unexpected send"));
+            assert_eq!(proposal.unwrap_err(), "otra ventana está comprobando el equipo; inténtalo de nuevo");
+        }
+        cloud.reply(machine, body)
+    };
+    cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, &Io { request: &request, ..*io })).unwrap();
+    assert!(db.list(None).unwrap().is_empty());
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+}
+
+#[test]
 fn what_changed_after_the_card_starts_nothing() {
     let (cloud, mut db) = lab(VM);
     let work = Work::agent(Some("claude"), "Revisa").unwrap();

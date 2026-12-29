@@ -22,10 +22,10 @@ La tarjeta muestra el commit, cuánto código sale de este PC y el límite de ti
 - **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
 - **Sin nombrar un agente** se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
 - **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether.
-- **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada.
+- **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
 - **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
 
-Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. Solo puede cambiar la versión de un agente que se actualizó por su cuenta.
+Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. El agente puede haberse actualizado por su cuenta. Si la tarjeta muestra una hora de fin porque la máquina se apaga sola, reiniciarla no amplía esa autorización. Para trabajar hasta más tarde necesitas una tarjeta nueva.
 
 ## Mientras trabaja
 
