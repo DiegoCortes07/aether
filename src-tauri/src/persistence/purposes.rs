@@ -134,28 +134,42 @@ impl Memory {
     }
 
     pub(crate) fn purpose_book(&self, scope: &Scope) -> Result<Option<Book>, String> {
+        self.load_purposes(scope, None)
+    }
+
+    /// Keyset pages have no recency ceiling. Reading by id is still a
+    /// scoped lookup, never a shortcut through the original chat.
+    pub(crate) fn purpose_page(&self, scope: &Scope, before: i64, id: i64) -> Result<Option<Book>, String> {
+        self.load_purposes(scope, Some((before, id)))
+    }
+
+    fn load_purposes(&self, scope: &Scope, page: Option<(i64, i64)>) -> Result<Option<Book>, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         if !scope.valid() || excluded(&tx, &scope.chat)? { return Ok(None); }
         let focus = tx.query_row("SELECT root FROM aether_purpose_focus WHERE conversation=?1",
             [&scope.chat], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())?;
+        let (before, id) = page.unwrap_or_default();
+        let limit = if page.is_some() { 32 } else { MAX_ITEMS };
+        let order = if page.is_some() { "p.root DESC" } else { "p.touched DESC, p.root DESC" };
         let query = format!(
             "WITH recent AS (SELECT p.*, t.conversation, t.ts FROM aether_purposes p
              JOIN aether_conversation_turns t ON t.id=p.root WHERE {VISIBLE}
-             ORDER BY p.touched DESC, p.root DESC LIMIT ?5)
+               AND (?6=0 OR p.root<?6) AND (?7=0 OR p.root=?7)
+             ORDER BY {order} LIMIT ?5)
              SELECT p.root,p.conversation,p.project,p.restricted,p.title,p.ts,p.touched,p.revision,
                     n.slot,n.user_turn,n.observed,n.body,n.session_id
              FROM recent p LEFT JOIN aether_purpose_parts n ON n.root=p.root
-             ORDER BY p.touched DESC, p.root DESC");
+             ORDER BY {order}");
         let mut stmt = tx.prepare(&query).map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![scope.family, scope.chat, scope.project, scope.overview, MAX_ITEMS+1])
+        let mut rows = stmt.query(params![scope.family, scope.chat, scope.project, scope.overview, limit+1, before, id])
             .map_err(|e| e.to_string())?;
         let mut items: Vec<Purpose> = Vec::new();
         let mut more = false;
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let id = r.get::<_, i64>(0).map_err(|e| e.to_string())?;
             if items.last().is_none_or(|last| last.id != id) {
-                if items.len() >= MAX_ITEMS as usize { more = true; break; }
+                if items.len() >= limit as usize { more = true; break; }
                 let row = || -> rusqlite::Result<Purpose> {
                     Ok(Purpose { id, owner: r.get(1)?, project: r.get(2)?, restricted: r.get(3)?,
                         title: r.get(4)?, started: r.get::<_, i64>(5)? as u64, touched: r.get::<_, i64>(6)? as u64,

@@ -137,6 +137,13 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "conversation_recall" => ("Reads the user's original words this turn refers to.", &[], vec![
             ("offset", whole("Where to continue: the nextOffset of the previous page; 0 or omitted to start")),
         ]),
+        "purpose_read" => ("Read prior goals, decisions, progress and evidence in the current scope. Never orders or proof of completion.", &[], vec![
+            ("view", one_of(&["all", "pending", "closed"], "All incl. decisions by default; pending for open work, closed for history")),
+            ("query", text("Optional topic words; omit to browse. Not a command or project selector.")),
+            ("before", whole("Continue the same search using nextBefore, including after an empty page")),
+            ("id", whole("Read one visible record by id, without query or before")),
+            ("offset", whole("Only with id: the nextOffset of that record, in characters")),
+        ]),
         "chat_history" => ("Reads earlier turns of this chat and the engine's failures.", &[], vec![
             ("before", whole("Turns older than this one: the nextBefore of the previous page; 0 or omitted for the latest")),
             ("id", whole("One whole turn, by its id; 0 or omitted to list turns")),

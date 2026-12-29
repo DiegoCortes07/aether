@@ -96,6 +96,8 @@ struct Journal {
     attachment: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
+    purposes: Option<(crate::persistence::purposes::Scope, i64)>,
+    purpose_reads: std::collections::BTreeSet<i64>,
 }
 
 #[derive(Default)]
@@ -193,6 +195,8 @@ impl State {
         journal.partial_saved = false;
         journal.pending = None;
         journal.scope = None;
+        journal.purposes = None;
+        journal.purpose_reads.clear();
         if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
             let brain = label(engine, engine.effective_engine());
             let target = scope.key(None);
@@ -297,6 +301,25 @@ impl State {
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
 
+    /// The human turn owns the read scope. A model can choose to read, but
+    /// cannot nominate another conversation, project, provider or user.
+    pub fn offer_purposes(&self, scope: &crate::persistence::purposes::Scope, turn: i64) {
+        let mut j = self.0.lock().unwrap();
+        if !j.attachment && j.pending.as_ref().is_some_and(|f| !f.volatile && f.chat.as_ref() == Some(&scope.chat)) {
+            j.purposes = Some((scope.clone(), turn));
+        }
+    }
+
+    pub fn purpose_access(&self, chat: &str, turn: i64) -> Option<crate::persistence::purposes::Scope> {
+        let j = self.0.lock().unwrap();
+        let (scope, id) = j.purposes.as_ref()?;
+        (j.pending.is_some() && scope.chat == chat && *id == turn).then(|| scope.clone())
+    }
+
+    pub fn saw_purposes(&self, ids: &[i64]) {
+        self.0.lock().unwrap().purpose_reads.extend(ids);
+    }
+
     /// Only a locally published closing message can anchor an interrupted
     /// exchange. A cancelled request or a provider ID alone is not an answer.
     pub fn preserve_progress(&self) { self.0.lock().unwrap().partial_saved = true; }
@@ -378,6 +401,8 @@ impl State {
     }
 
     pub fn read(&self, call: &Call, text: &str) {
+        // Do not copy purpose contents or searches into the reusable tool journal.
+        if call.tool == super::purpose::TOOL { return; }
         let pair = Pair::read(call, text);
         if let Some(frame) = &mut self.0.lock().unwrap().pending {
             if !frame.volatile {
@@ -407,6 +432,13 @@ impl Turn<'_> {
             if !frame.volatile {
                 if let (Some(db), Some(chat), Some(id)) = (db, &frame.chat, turn_id) {
                     let _ = db.save_exchange(chat, id, frame.target, &frame.event);
+                    let (scope, roots) = {
+                        let mut j = self.state.0.lock().unwrap();
+                        (j.purposes.take(), std::mem::take(&mut j.purpose_reads))
+                    };
+                    if let Some((scope, turn)) = scope.filter(|(s, t)| s.chat == *chat && *t == id && !roots.is_empty()) {
+                        let _ = db.link_purpose_projection(&scope, turn, &roots);
+                    }
                 }
             }
             let mut journal = self.state.0.lock().unwrap();
@@ -431,6 +463,8 @@ impl Drop for Turn<'_> {
         journal.index = projection::Index::default();
         journal.original = None;
         journal.selection = None;
+        journal.purposes = None;
+        journal.purpose_reads.clear();
         journal.attachment = false;
     }
 }

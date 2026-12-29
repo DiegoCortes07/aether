@@ -4,6 +4,8 @@ mod evidence;
 mod select;
 mod describe;
 mod update;
+mod read;
+pub(super) use read::TOOL;
 
 use super::Aether;
 use super::context::work_state::fold;
@@ -39,7 +41,7 @@ impl Frame {
 
     fn selected(scope: &Scope, item: &Purpose, turn: i64, now: u64) -> Self {
         Self {
-            context: describe::context(&[item], now),
+            context: describe::index(&[item], false, now),
             capture: (!item.title.is_empty() && !select::closed(item) && !select::paused(item, now))
                 .then(|| (scope.clone(), item.id, turn)),
             ..Self::default()
@@ -114,6 +116,7 @@ impl Aether {
         let overview = matches!(kind, Some(Overview | Recall | Resume));
         let (Some(scope), Some(db), Some(turn)) = (self.purpose_scope(text, overview), self.assistant.memory(),
             *self.current_turn_id.lock().unwrap()) else { return unavailable() };
+        if self.plan_mode() && control { return Frame::local("No cambié la memoria: el modo plan es de solo lectura."); }
         if privacy {
             let exclude = kind == Some(OptOut);
             if db.exclude_purposes(&scope, turn, exclude).is_err() { return Frame::local(update::FAILURE); }
@@ -125,37 +128,27 @@ impl Aether {
             } else { "La continuidad vuelve a estar activa para mensajes nuevos. No recuperé datos retirados." });
         }
         let Ok(Some(mut book)) = db.purpose_book(&scope) else { return unavailable() };
+        self.thread.portable.offer_purposes(&scope, turn);
         let now = crate::collector::now_ms();
         let ids = select::matches(&book, text, matches!(kind, Some(Recall | Source)));
-        match kind {
-            Some(Overview) if !book.items.is_empty() => {
-                let mut open = select::pending(&book);
-                if !ids.is_empty() { open.retain(|i| ids.contains(i)); }
-                else if !select::terms(text).is_empty() && !fold(text).contains("pendiente") {
-                    return Frame::default();
-                }
-                return Frame::local(describe::overview(&book, &open, now));
-            }
-            Some(Recall | Source) if !book.items.is_empty() => {
-                let source = kind == Some(Source);
-                let q = fold(text);
-                let project_only = q.contains("este proyecto") || q.contains("this project");
-                let choices = if project_only && scope.project.is_some() {
-                    book.items.iter().enumerate().filter_map(|(i, p)| (p.project == scope.project).then_some(i)).collect()
-                } else if source { select::targets(&book, Source, text) }
-                else if !ids.is_empty() { ids }
-                else if project_only || select::terms(text).is_empty() {
-                    book.items.iter().enumerate().filter_map(|(i, p)| (p.owner == scope.chat).then_some(i)).collect()
-                } else { return Frame::default(); };
-                if source && choices.len() != 1 { return Frame::local(select::ask(&book, &choices)); }
-                if choices.is_empty() { return Frame::local("No tengo un recuerdo identificable en ese ámbito."); }
-                return Frame::local(choices.iter().take(3)
-                    .map(|&i| describe::one(&book.items[i], now, source)).collect::<Vec<_>>().join("\n\n"));
-            }
-            Some(Overview | Recall | Source) => return Frame::default(),
-            Some(_) if !visual => return Frame::change(self, &db, &scope, &mut book, &clauses, turn, now, selected)
-                .unwrap_or_else(Frame::local),
-            _ => {}
+        // Questions do not update the goal or turn into local canned answers.
+        // The model can also browse records beyond this small relevance pass.
+        let query = matches!(kind, Some(Overview | Recall | Source));
+        if query || ids.len() > 1 && kind.is_none() {
+            let mut relevant = if !ids.is_empty() { ids }
+                else if kind == Some(Overview) { select::pending(&book) }
+                else { select::focus(&book).into_iter().collect() };
+            relevant.sort_by_key(|&i| {
+                let p = &book.items[i];
+                (select::paused(p, now), p.get("signal").is_none(), std::cmp::Reverse(p.touched))
+            });
+            let shown = relevant.iter().take(3).map(|&i| book.items[i].id).collect::<Vec<_>>();
+            self.thread.portable.saw_purposes(&shown);
+            return Frame { context: describe::query(&book, &relevant, now), ..Frame::default() };
+        }
+        if kind.is_some() && !visual && !self.plan_mode() {
+            return Frame::change(self, &db, &scope, &mut book, &clauses, turn, now, selected)
+                .unwrap_or_else(Frame::local);
         }
         let chosen = match ids.as_slice() {
             [i] => Some(*i),
@@ -165,7 +158,8 @@ impl Aether {
         let Some(index) = chosen else { return Frame::default() };
         let item = &book.items[index];
         let mut frame = Frame::selected(&scope, item, turn, now);
-        if visual { frame.capture = None; }
+        self.thread.portable.saw_purposes(&[item.id]);
+        if visual || self.plan_mode() || text.contains(['?', '¿']) { frame.capture = None; }
         if let Some(link) = item.get("wait").and_then(|body| serde_json::from_str::<Link>(body).ok()) {
             let events = self.assistant.events_arc();
             frame.anchor = Probe::new(self, &events, now).session(&link);

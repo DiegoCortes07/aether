@@ -1,6 +1,6 @@
 //! Apply the user's own clauses as one local change. Nothing in a model
 //! response, a notification or a visible UI label can reach this path.
-use super::{describe, fold, language::{self, Clause, Intent}, select, Aether, Book, Frame, Link, Probe, Purpose, Resolution, Scope};
+use super::{fold, language::{self, Clause, Intent}, select, Aether, Book, Frame, Link, Probe, Purpose, Resolution, Scope};
 use crate::assistant;
 use crate::persistence::Memory;
 use std::collections::BTreeSet;
@@ -94,7 +94,10 @@ impl super::Frame {
                     if select::closed(item) { return Err("Ese objetivo ya está cerrado. ¿Quieres iniciar uno nuevo?".into()); }
                     item.put("state", turn, now, "active");
                     item.parts.remove("after");
-                    Some(describe::one(item, now, false))
+                    // Resuming the focus is deterministic. Answering how to
+                    // continue belongs to the model, with its ordinary tools.
+                    has_request = true;
+                    None
                 }
                 Pause => {
                     keep = false;

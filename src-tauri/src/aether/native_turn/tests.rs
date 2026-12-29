@@ -689,7 +689,9 @@ impl Mcp {
     fn open_unlisted(config: &Value) -> Self {
         let args: Vec<&str> = config["mcpServers"]["aether"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         assert_eq!(args[..2], [mcp_bridge::FLAG, "--pipe"]);
-        let client = mcp_bridge::Client::connect(args[2], args[4], Duration::from_secs(5)).expect("the bridge accepts the turn's token");
+        assert_eq!(args[3], "--token-file");
+        let token = mcp_bridge::read_token_file(std::path::Path::new(args[4])).expect("the test bridge's private handoff");
+        let client = mcp_bridge::Client::connect(args[2], &token, Duration::from_secs(5)).expect("the bridge accepts the turn's token");
         let mut mcp = Self { client, next: 0 };
         assert_eq!(mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18"})).len(), 1);
         mcp
@@ -733,7 +735,9 @@ impl NativeRunner for Fake {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
         *self.seen.lock().unwrap() = Some(Seen {
-            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, idle_timeout: req.idle.limit(),
+            label: args[2].as_str().unwrap().into(),
+            token: mcp_bridge::read_token_file(std::path::Path::new(args[4].as_str().unwrap())).unwrap(),
+            max_turns: req.max_turns, idle_timeout: req.idle.limit(),
             system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into), images: req.images.iter().map(|i| i.media_type).collect(),
         });
         let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
@@ -1050,6 +1054,24 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
     }
     let asked: Vec<_> = r.events().into_iter().filter_map(|e| match e { AetherEvent::Confirm { title, .. } => Some(title), _ => None }).collect();
     assert_eq!(asked, ["aether_edits_on"]);
+}
+
+#[test]
+fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        assert!(mcp.names().iter().any(|name| name == "purpose_read"));
+        let (evidence, failed) = mcp.call("purpose_read", json!({"query":"vm"}));
+        assert!(!failed && evidence.contains("entorno de salvia"), "{evidence}");
+        answer("Solicitud leída.")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.bind_conversation("tui");
+    r.aether.say("Quiero configurar la VM del entorno de salvia").unwrap();
+    r.aether.new_conversation().unwrap();
+    r.aether.set_plan_mode(true);
+    let reply = r.aether.say("¿Cómo queda la VM?").unwrap().reply;
+    assert!(reply.contains("Solicitud leída."), "{reply}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
 }
 
 #[test]

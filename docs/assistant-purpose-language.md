@@ -17,7 +17,18 @@ Las afirmaciones del asistente solo aportan texto de progreso, pendiente, bloque
 
 ### Cambiar de chat sin volver a explicar el objetivo
 
-En un chat guardado, inicia un trabajo con tus propias palabras. Puedes añadir «el bloqueo es…», «decidimos… porque…» o «falta comprobar…». Usa **«¿Cómo vamos?»** en otra conversación de la misma familia de chats para ver hasta cinco asuntos. **«Sigamos con…»** recupera el detalle de uno sin ejecutar el siguiente paso; si coinciden varios, especifica el tema. **«¿De dónde sacaste esa información?»** muestra origen y antigüedad.
+En un chat guardado, inicia un trabajo con tus propias palabras. Puedes añadir «el bloqueo es…», «decidimos… porque…» o «falta comprobar…». En otra conversación de la misma familia, pregunta **«¿Cómo vamos?»** o **«¿Cómo queda la VM?»**. El modelo puede consultar el estado sin que nombres el chat. **«Sigamos con…»** cambia el foco sin ejecutar el siguiente paso; si coinciden varios objetivos, especifica el tema. Para distinguir las fuentes, pregunta **«¿De dónde sacaste esa información?»**.
+
+El índice que acompaña al turno muestra como máximo tres referencias breves cuando son pertinentes. No fija un límite a lo consultable. La herramienta de solo lectura `purpose_read` funciona también en modo plan, dentro del ámbito que Aether fijó para ese turno; no admite nombres de conversaciones, rutas, permisos ni operaciones. No cambia el foco ni reconoce avisos por sí misma.
+
+| Consulta interna del modelo | Resultado |
+|---|---|
+| `{"view":"pending"}` | Objetivos abiertos, incluidos los aplazados. No incluye decisiones independientes. |
+| `{"query":"VM"}` | Datos relativos al tema, con origen y antigüedad. Sin filtro, `all` incluye también recuerdos y objetivos cerrados. |
+| `{"view":"closed","before":75}` | Página de asuntos cerrados anteriores al identificador. Se sigue `nextBefore` hasta que sea nulo, incluso tras una página sin coincidencias. |
+| `{"id":42,"offset":0}` | Detalle de un registro visible. Si no cabe, se continúa por caracteres con `nextOffset`. |
+
+El modelo decide qué páginas leer dentro del presupuesto del turno. No se garantiza que consulte todas ni que interprete bien una paráfrasis. Las respuestas requieren un modelo disponible; los controles locales no.
 
 El registro es local y no depende del proveedor. No se crea desde transcripciones copiadas, voz, adjuntos, opciones del modelo ni respuestas a confirmaciones. No está disponible para conversaciones sin nombre ni turnos privados. Las decisiones sueltas no cuentan como objetivos. «Esto solo aplica a este proyecto» restringe el alcance; si no hay un proyecto identificado, queda limitado al chat de origen.
 

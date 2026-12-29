@@ -83,6 +83,24 @@ pub(super) fn display(conn: &Connection, chat: &str, text: &str, now: u64) -> Re
 }
 
 impl Memory {
+    /// Only the enclosing chat commit records provenance. A tool call itself
+    /// is read-only: it cannot change focus, acknowledge a signal or edit facts.
+    pub(crate) fn link_purpose_projection(&self, scope: &Scope, turn: i64,
+        roots: &std::collections::BTreeSet<i64>) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if !scope.valid() || excluded(&tx, &scope.chat)? { return Err(CHANGED.into()); }
+        user_turn(&tx, &scope.chat, turn)?;
+        let sql = format!("INSERT OR IGNORE INTO aether_context_origins(root,turn_id)
+            SELECT p.root,?6 FROM aether_purposes p JOIN aether_conversation_turns t ON t.id=p.root
+            WHERE {VISIBLE} AND p.root=?5");
+        for root in roots {
+            tx.execute(&sql, params![scope.family,scope.chat,scope.project,scope.overview,root,turn])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub(crate) fn purpose_reply(&self, chat: &str, text: &str, now: u64) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;

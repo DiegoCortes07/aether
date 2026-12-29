@@ -635,7 +635,8 @@ fn the_read_only_tools_are_in_the_plan_mode_list_and_the_others_are_not() {
     for acting in ["workbench_start", "workbench_limits", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_return"] { assert!(!READ_ONLY_TOOLS.contains(&acting), "{acting}"); }
     assert!(READ_ONLY_TOOLS.contains(&"agent_integration_status"));
     assert!(!READ_ONLY_TOOLS.contains(&"integrate_agent_projects"));
-    assert_eq!(READ_ONLY_TOOLS.len(), 45);
+    assert!(READ_ONLY_TOOLS.contains(&"purpose_read"));
+    assert_eq!(READ_ONLY_TOOLS.len(), 46);
 }
 
 #[test]
