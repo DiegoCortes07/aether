@@ -99,8 +99,8 @@ fn chat_live() {
     let events: Option<Vec<crate::model::AgentEvent>> = env("AETHER_CHAT_EVENTS").map(|file| {
         serde_json::from_slice(&std::fs::read(file).expect("AETHER_CHAT_EVENTS")).expect("a JSON array of AgentEvents")
     }).or_else(|| (engine != "opencode").then(Vec::new));
+    let use_real_transcript_roots = events.is_none();
     // The observer and session_read use different sources. A fixture must isolate both.
-    crate::aether::REAL_NATIVE_ROOTS.store(events.is_none(), std::sync::atomic::Ordering::SeqCst);
     let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
         addr: "127.0.0.1:0".into(),
         roots: Roots {
@@ -152,6 +152,7 @@ fn chat_live() {
     let tx = Mutex::new(tx);
     let aether = Aether::with(assistant, Arc::new(crate::monitor::Monitor::new(Arc::new(|_| {}))),
         Arc::new(move |e: &AetherEvent| { let _ = tx.lock().unwrap().send(e.clone()); }), Arc::new(crate::aether::workspace::SystemRunner), Duration::from_secs(60));
+    if use_real_transcript_roots { aether.set_transcript_roots_for_test(None); }
     aether.attach();
     aether.set_quota_source(Arc::new(|| "Claude: 5 h 42 % usado, semana 9 % usado. Codex: semana 0 % usado. OpenCode Go: 5 h 0 % usado, semana 0 % usado, mes 22 % usado.".into()));
     aether.set_native_runner_for(Arc::new(move |id: &str| (id == engine).then(|| runner.clone())));

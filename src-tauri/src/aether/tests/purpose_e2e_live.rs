@@ -166,6 +166,8 @@ fn build_aether_for(
         Arc::new(workspace::SystemRunner),
         Duration::from_secs(60),
     );
+    let fixture_roots = aether.roots().into_iter().map(PathBuf::from).collect();
+    aether.set_local_fixture_roots_for_test(fixture_roots);
     aether.attach();
 
     let h = host.clone();
@@ -196,7 +198,6 @@ impl LiveRig {
     fn new(tag: &str) -> Self {
         let host = AvailHost::from_lookup(&|k| std::env::var_os(k));
         availability::tests_host::set(host.clone());
-        crate::aether::REAL_NATIVE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
         let bridge = find_bridge_exe();
         std::env::set_var("AETHER_EVAL_BRIDGE_EXE", &bridge);
 
@@ -630,4 +631,43 @@ fn e2e_5_autonomous_unblock_restart_catchup_and_safety() {
     }
 
     assert!(r.host_log.lock().unwrap().is_empty(), "E2E-5 must trigger 0 unapproved host actions");
+}
+
+#[test]
+fn fixture_sources_and_local_reads_are_isolated() {
+    let r = rig(&[], none());
+    let default = Aether::with(r.aether.assistant.clone(), Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
+    assert!(default.transcript_roots.lock().unwrap().as_ref().is_some_and(Vec::is_empty));
+    let list_default = |args| default.session_tool(&Call { tool: "session_list".into(), args }).unwrap();
+    for args in [serde_json::json!({}), serde_json::json!({"source":"pi"})] {
+        let page: serde_json::Value = serde_json::from_str(&list_default(args)).unwrap();
+        assert_eq!(page["sessions"].as_array().unwrap().len(), 0, "default fixture should not expose host sessions");
+    }
+
+    let pi_root = r.folder.join("pi-fixture");
+    std::fs::create_dir_all(&pi_root).unwrap();
+    std::fs::write(pi_root.join("fixture-session.jsonl"), "{\"type\":\"session\",\"id\":\"fixture-session\",\"cwd\":\"/fixture\"}\n").unwrap();
+    r.aether.set_transcript_roots_for_test(Some(vec![pi_root]));
+    let injected: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_list".into(), args: serde_json::json!({"source":"pi"}) }).unwrap()).unwrap();
+    assert_eq!(injected["sessions"][0]["id"], "fixture-session");
+
+    let registered = r.folder.join("registered-project");
+    std::fs::create_dir_all(&registered).unwrap();
+    r.memory.aether_add_root(&registered.to_string_lossy(), 1).unwrap();
+    r.aether.set_local_fixture_roots_for_test(vec![registered.clone()]);
+    let in_root = registered.join("fixture.txt");
+    let outside = r.folder.join("outside-fixture.txt");
+    std::fs::write(&in_root, "fixture body").unwrap();
+    std::fs::write(&outside, "outside body").unwrap();
+    let call = |tool: &str, path: &Path| Call { tool: tool.into(), args: serde_json::json!({"folder":registered.to_string_lossy(), "path":path.to_string_lossy()}) };
+    let in_read = r.aether.run_tool(&call("read_file", &in_root), 4096);
+    assert!(matches!(&in_read, ToolOutcome::Result(text) if text.contains("fixture body")), "registered fixture root must remain readable");
+    let outside_read = r.aether.run_tool(&call("read_file", &outside), 4096);
+    assert!(matches!(&outside_read, ToolOutcome::Result(text) if text.contains("refused")), "outside fixture read must be refused before opening the file");
+    let ranged = r.aether.run_tool(&Call { tool:"read_file".into(), args:serde_json::json!({"folder":registered.to_string_lossy(), "path":outside.to_string_lossy(), "startLine":1, "endLine":1}) }, 4096);
+    assert!(matches!(&ranged, ToolOutcome::Result(text) if text.contains("refused")), "outside ranged read must be refused");
+    for tool in ["list_dir", "search"] {
+        let outside_result = r.aether.run_tool(&call(tool, &r.folder), 4096);
+        assert!(matches!(&outside_result, ToolOutcome::Result(text) if text.contains("refused")), "outside {tool} must be refused before opening the directory");
+    }
 }

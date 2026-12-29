@@ -92,9 +92,6 @@ pub mod images;
 pub(crate) mod shared_images;
 /// The same images in words, for a model that cannot see them.
 mod image_reading;
-/// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
-#[cfg(test)]
-pub(crate) static REAL_NATIVE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod push_safety;
 pub mod quota;
 pub mod workspace;
@@ -843,6 +840,8 @@ pub struct Aether {
     memory_status: Mutex<Arc<Mutex<memory::status::Status>>>,
     #[cfg(test)]
     transcript_roots: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    #[cfg(test)]
+    local_fixture_roots: Mutex<Option<Vec<PathBuf>>>,
     #[cfg(test)]
     retained_get: Mutex<Option<RetainedGetter>>,
     /// The seam of the engine's native runner in tests: unset, no engine has one (a test never finds a real CLI).
@@ -2526,12 +2525,14 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        let roots = Arc::new(Mutex::new(None));
+        // Test instances are hermetic unless a test explicitly injects roots. Initialize before
+        // Snapshot starts so its first pass cannot discover Pi's profile before a fixture resets it.
+        let roots = Arc::new(Mutex::new(if cfg!(test) { Some(Vec::new()) } else { None }));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
         let ui_bridge = Arc::new(visible_context::UiBridge::default());
         ui_bridge.set_visual_enabled(assistant.ui_visual_inspect());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -5223,6 +5224,32 @@ impl Aether {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_transcript_roots_for_test(&self, roots: Option<Vec<PathBuf>>) {
+        *self.transcript_roots.lock().unwrap() = roots;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_fixture_roots_for_test(&self, roots: Vec<PathBuf>) {
+        *self.local_fixture_roots.lock().unwrap() = Some(roots.into_iter().filter_map(|root| workspace::real_path(&root).ok()).collect());
+    }
+
+    #[cfg(test)]
+    fn local_fixture_path_allowed(&self, call: &Call) -> bool {
+        let roots = self.local_fixture_roots.lock().unwrap().clone();
+        let Some(roots) = roots else { return true };
+        let raw_path = call.text("path");
+        let raw_folder = call.text("folder");
+        let relative = Path::new(&raw_path);
+        let folder = Path::new(&raw_folder);
+        if relative.components().chain(folder.components()).any(|part| matches!(part, std::path::Component::ParentDir)) { return false; }
+        let candidate = if relative.is_absolute() { relative.to_path_buf() } else { folder.join(relative) };
+        let Some(root) = roots.iter().find(|root| candidate.starts_with(root)) else { return false; };
+        let Ok(candidate) = workspace::real_path(&candidate) else { return false };
+        let Ok(root) = workspace::real_path(root) else { return false };
+        candidate.starts_with(root)
+    }
+
+    #[cfg(test)]
     fn session_tool(&self, call: &Call) -> Result<String, String> { self.session_tool_budget(call, 12_000) }
 
     /// The source a session tool asked for; `gentle-shell` is the label World shows for Gentle Shell sessions, which live in the Pi store.
@@ -5427,9 +5454,11 @@ impl Aether {
     fn native_source_store(&self) -> crate::native_transcript::NativeTranscriptStore {
         #[cfg(test)] {
             use crate::native_transcript::NativeSource;
-            // The live evaluation reads the real stores, as the app does (`eval_live`).
-            if REAL_NATIVE_ROOTS.load(Ordering::SeqCst) { return crate::native_transcript::NativeTranscriptStore::default_roots(); }
-            let roots=self.transcript_roots.lock().unwrap().clone().unwrap_or_default().into_iter().flat_map(|p| [
+            // `Some(roots)` is fixture-scoped; only the explicit `None` opt-in reads real stores.
+            let Some(roots) = self.transcript_roots.lock().unwrap().clone() else {
+                return crate::native_transcript::NativeTranscriptStore::default_roots();
+            };
+            let roots=roots.into_iter().flat_map(|p| [
                 (NativeSource::Claude,p.join("native-claude")),(NativeSource::Codex,p.join("native-codex")),(NativeSource::Agy,p.join("native-agy"))]).collect();
             crate::native_transcript::NativeTranscriptStore::new(roots)
         }
@@ -5580,6 +5609,10 @@ impl Aether {
     /// A local read, its result cut to the `budget` bytes this step has for it: a page that names how to get the next.
     fn local_lookup(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
         self.state("investigando");
+        #[cfg(test)]
+        if !self.local_fixture_path_allowed(call) {
+            return self.refuse_before_dispatch(&call.tool, "ruta fuera de los proyectos aislados de la prueba");
+        }
         let in_turn = sources.is_some();
         // The same path, credential and outside-project checks apply irrespective of the conversation's focus.
         let number=|key|crate::assistant::lookups::number(call.args.get(key));

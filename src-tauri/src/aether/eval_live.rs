@@ -731,7 +731,6 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     // The real machine, on this thread: the CLI, the user's profile and its Claude projects folder.
     let host = Host::from_lookup(&|k| std::env::var_os(k));
     tests_host::set(host.clone());
-    crate::aether::REAL_NATIVE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
     let scratch = std::env::temp_dir().join(format!("aether-eval-live-{}", uuid::Uuid::new_v4()));
     let dir = |name: &str| { let p = scratch.join(name); std::fs::create_dir_all(&p).unwrap(); p };
     let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
@@ -836,6 +835,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         if let AetherEvent::Engine { engine, fell_back_from, .. } = e { hop_sink.lock().unwrap().push((*engine, *fell_back_from)); }
         sink.lock().unwrap().push((born.elapsed().as_millis(), serde_json::to_value(e).unwrap_or_default()));
     }), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
+    // This ignored live evaluation opts this instance into the real Pi/native stores; ordinary test instances stay empty.
+    aether.set_transcript_roots_for_test(None);
     // As in the app: the reads the question names run before the first model step.
     aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
 
