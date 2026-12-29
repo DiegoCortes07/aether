@@ -57,7 +57,7 @@ impl Aether {
         let now = crate::collector::now_ms();
         let ago = |ts: u64| now.saturating_sub(ts) / 1000;
         let page = |before: i64, n: usize| -> Result<Vec<AetherTurn>, String> {
-            if let Some(chat) = &key { return memory.conversation_page(chat, before, n).map_err(|_| unavailable()); }
+            if let Some(chat) = &key { return memory.context_page(chat, before, n).map_err(|_| unavailable()); }
             let mut turns: Vec<_> = recent_turns(&memory, None, LEGACY_TURNS).into_iter().filter(|t| t.id < before).collect();
             turns.drain(..turns.len().saturating_sub(n));
             Ok(turns)

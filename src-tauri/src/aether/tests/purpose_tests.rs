@@ -190,3 +190,113 @@ fn an_index_is_not_a_cap_on_the_number_or_age_of_accessible_purposes() {
     assert!(list.contains("Objetivo-210") && list.contains("nextBefore"), "{list}");
     assert!(!r.prompts()[0].contains("iris-0."));
 }
+
+#[test]
+fn project_purposes_are_visible_in_new_chats_match_second_prefix_and_allow_multi_project_reads() {
+    let r = chat();
+    let alpha = r.folder.join("alpha");
+    let beta = r.folder.join("beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    let db = r.aether.assistant.memory().unwrap();
+    db.aether_add_root(alpha.to_str().unwrap(), 1).unwrap();
+    db.aether_add_root(beta.to_str().unwrap(), 2).unwrap();
+
+    // Create a non-restricted goal bound to project alpha, plus a restricted goal on alpha.
+    r.aether.say("Quiero configurar la VM del proyecto alpha").unwrap();
+    r.aether.say("El bloqueo es el permiso de IAM").unwrap();
+    r.aether.say("Quiero migrar secretos del proyecto alpha").unwrap();
+    r.aether.say("Esto solamente aplica a este proyecto, proyecto alpha").unwrap();
+
+    // Brand-new chat without mentioning alpha: non-restricted goal is visible; restricted stays isolated.
+    r.aether.new_conversation().unwrap();
+    let vm = read_through_model(&r, "¿Cómo queda la VM?", serde_json::json!({"query":"vm"}));
+    assert!(vm.contains("permiso de IAM") && !vm.contains("secretos"), "{vm}");
+    let src = read_through_model(&r, "¿De dónde sacaste esa información?", serde_json::json!({"query":"vm"}));
+    assert!(src.contains("turno") && src.contains("usuario"), "{src}");
+
+    // Second occurrence of "proyecto " resolves alpha via match_indices, surfacing the restricted goal.
+    let explicit = read_through_model(&r, "En este proyecto revisa el proyecto alpha", serde_json::json!({"query":"secretos"}));
+    assert!(explicit.contains("secretos"), "second 'proyecto ' prefix must resolve alpha: {explicit}");
+
+    // Mentioning two projects keeps read scope open (project=None) for non-restricted goals, while ProjectOnly rejects ambiguity.
+    let multi = read_through_model(&r, "Compara el proyecto alpha con el proyecto beta", serde_json::json!({"query":"vm"}));
+    assert!(multi.contains("permiso de IAM") && !multi.contains("secretos"), "{multi}");
+    let ambig = r.aether.say("Esto solamente aplica a este proyecto, proyecto alpha y proyecto beta").unwrap().reply;
+    assert!(ambig.contains("ámbito inequívoco"), "ProjectOnly must reject multi-project ambiguity: {ambig}");
+}
+
+#[test]
+fn purpose_read_works_on_voice_long_technical_and_image_turns_and_empty_book_emits_no_index() {
+    let r = chat();
+    // Empty book must not emit an empty <purpose_index>.
+    r.aether.say("¿Cómo vamos?").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("<purpose_index>"), "empty book must not inject <purpose_index>");
+
+    r.aether.say("Quiero arreglar el login con OAuth en el servidor").unwrap();
+    r.aether.new_conversation().unwrap();
+
+    // Technical prose containing "password"/"token" still offers read-only purpose_read.
+    let tech = read_through_model(&r, "Revisa si el fallo de password o token afecta el login", serde_json::json!({"query":"login"}));
+    assert!(tech.contains("OAuth"), "{tech}");
+
+    // Long turn (>2048B) still offers read-only purpose_read.
+    let long = format!("Contexto extenso {} ¿qué teníamos del login?", "detalle ".repeat(300));
+    assert!(long.len() > 2048);
+    let long_res = read_through_model(&r, &long, serde_json::json!({"query":"login"}));
+    assert!(long_res.contains("OAuth"), "{long_res}");
+
+    // Voice turn still offers read-only purpose_read.
+    let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_read","args":{"query":"login"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call.clone(), r#"{"say":"Listo voz."}"#.into()]);
+    let voice_reply = r.aether.say_with("cómo seguimos con el login", true).unwrap().reply;
+    assert!(voice_reply.contains("Listo voz."), "{voice_reply}");
+    assert!(r.prompts().pop().unwrap().contains("OAuth"));
+
+    // Persisted image turn still offers read-only purpose_read.
+    let img_path = r.folder.join("tiny.png");
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0]).unwrap();
+    }
+    std::fs::write(&img_path, &png_bytes).unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call, r#"{"say":"Listo imagen."}"#.into()]);
+    let img_reply = r.aether.say_with_images("mira esta captura del login", &[img_path.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(img_reply.contains("Listo imagen."), "{img_reply}");
+    assert!(r.prompts().pop().unwrap().contains("OAuth"));
+}
+
+#[test]
+fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
+    let r = chat();
+    r.aether.say("Quiero mejorar la interfaz").unwrap();
+    r.aether.say("Prefiero la paleta calipso").unwrap();
+    // Turn reads the purpose AND triggers ToolOutcome::Ask (confirmation card) via create_project.
+    let ask_call = serde_json::json!({
+        "say": "",
+        "calls": [
+            {"tool": "purpose_read", "args": {"view": "pending"}},
+            {"tool": "create_project", "args": {"name": "demo-paleta-calipso"}}
+        ]
+    }).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([ask_call, r#"{"say":"Listo."}"#.into()]);
+    let asked = r.aether.say("Crea el proyecto demo con la paleta actual").unwrap().reply;
+    assert!(asked.contains("demo-paleta-calipso"), "{asked}");
+    // Cancel the pending confirmation card so the next user message runs normally.
+    r.aether.say("no").unwrap();
+
+    // Retract calipso -> amatista; both the old decision turn and the Ask turn must be withheld.
+    r.aether.say("He cambiado de opinión. Prefiero la paleta amatista").unwrap();
+
+    let hist_call = serde_json::json!({"say":"","calls":[{"tool":"chat_history","args":{"before":0,"id":0}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([hist_call, r#"{"say":"Historial revisado."}"#.into()]);
+    r.aether.say("Revisa el historial").unwrap();
+    let tool_out = r.prompts().pop().unwrap();
+    let results = tool_out.rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(!results.contains("calipso"), "chat_history must not leak withheld turns or Ask turns: {results}");
+    assert!(results.contains("amatista"), "{results}");
+}

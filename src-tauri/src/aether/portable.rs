@@ -305,9 +305,15 @@ impl State {
     /// cannot nominate another conversation, project, provider or user.
     pub fn offer_purposes(&self, scope: &crate::persistence::purposes::Scope, turn: i64) {
         let mut j = self.0.lock().unwrap();
-        if !j.attachment && j.pending.as_ref().is_some_and(|f| !f.volatile && f.chat.as_ref() == Some(&scope.chat)) {
+        if j.pending.as_ref().is_some_and(|f| !f.volatile && f.chat.as_ref() == Some(&scope.chat)) {
             j.purposes = Some((scope.clone(), turn));
         }
+    }
+
+    pub fn clear_purposes(&self) {
+        let mut j = self.0.lock().unwrap();
+        j.purposes = None;
+        j.purpose_reads.clear();
     }
 
     pub fn purpose_access(&self, chat: &str, turn: i64) -> Option<crate::persistence::purposes::Scope> {
@@ -364,6 +370,12 @@ impl State {
     }
 
     pub fn has_selection(&self) -> bool { self.0.lock().unwrap().selection.is_some() }
+
+    pub fn clear_recall(&self) {
+        let mut journal = self.0.lock().unwrap();
+        journal.original = None;
+        journal.selection = None;
+    }
 
     pub fn delegation_context(&self, chat: Option<&String>) -> Result<Option<String>, String> {
         let journal = self.0.lock().unwrap();
@@ -426,19 +438,30 @@ impl State {
 }
 
 impl Turn<'_> {
+    /// Idempotently persist purpose-read provenance for this turn even when the
+    /// turn pauses on a confirmation card (`ToolOutcome::Ask`).
+    pub fn flush_purpose_origins(&self, db: Option<&Memory>, turn_id: Option<i64>) {
+        let (Some(db), Some(id)) = (db, turn_id) else { return };
+        let (chat, scope, roots) = {
+            let mut j = self.state.0.lock().unwrap();
+            let Some(frame) = j.pending.as_ref().filter(|f| !f.volatile) else { return };
+            let Some(chat) = frame.chat.clone() else { return };
+            let scope = j.purposes.as_ref().filter(|(s, t)| s.chat == chat && *t == id).map(|(s, _)| s.clone());
+            let roots = if scope.is_some() { std::mem::take(&mut j.purpose_reads) } else { Default::default() };
+            (chat, scope, roots)
+        };
+        if let Some(scope) = scope.filter(|s| s.chat == chat && !roots.is_empty()) {
+            let _ = db.link_purpose_projection(&scope, id, &roots);
+        }
+    }
+
     pub fn complete(&self, db: Option<&Memory>, turn_id: Option<i64>) {
+        self.flush_purpose_origins(db, turn_id);
         let pending = self.state.0.lock().unwrap().pending.take();
         if let Some(frame) = pending {
             if !frame.volatile {
                 if let (Some(db), Some(chat), Some(id)) = (db, &frame.chat, turn_id) {
                     let _ = db.save_exchange(chat, id, frame.target, &frame.event);
-                    let (scope, roots) = {
-                        let mut j = self.state.0.lock().unwrap();
-                        (j.purposes.take(), std::mem::take(&mut j.purpose_reads))
-                    };
-                    if let Some((scope, turn)) = scope.filter(|(s, t)| s.chat == *chat && *t == id && !roots.is_empty()) {
-                        let _ = db.link_purpose_projection(&scope, turn, &roots);
-                    }
                 }
             }
             let mut journal = self.state.0.lock().unwrap();

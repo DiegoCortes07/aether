@@ -8,6 +8,23 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 mod tests;
 mod projection;
+pub(super) use projection::retire_turns;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum View {
+    #[default]
+    All,
+    Pending,
+    Closed,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PageQuery {
+    pub view: View,
+    pub before_id: i64,
+    pub cursor: Option<(u64, i64)>,
+    pub id: i64,
+}
 
 const CHANGED: &str = "The saved purpose changed or is not available";
 const MAX_ITEMS: i64 = 192;
@@ -113,7 +130,7 @@ impl Memory {
     pub(crate) fn exclude_purposes(&self, scope: &Scope, turn: i64, exclude: bool) -> Result<(), String> {
         if !scope.valid() { return Err(CHANGED.into()); }
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         user_turn(&tx, &scope.chat, turn)?;
         if exclude == excluded(&tx, &scope.chat)? { return Ok(()); }
         projection::exclude(&tx, &scope.chat)?;
@@ -139,30 +156,45 @@ impl Memory {
 
     /// Keyset pages have no recency ceiling. Reading by id is still a
     /// scoped lookup, never a shortcut through the original chat.
-    pub(crate) fn purpose_page(&self, scope: &Scope, before: i64, id: i64) -> Result<Option<Book>, String> {
-        self.load_purposes(scope, Some((before, id)))
+    pub(crate) fn purpose_page(&self, scope: &Scope, query: PageQuery) -> Result<Option<Book>, String> {
+        self.load_purposes(scope, Some(query))
     }
 
-    fn load_purposes(&self, scope: &Scope, page: Option<(i64, i64)>) -> Result<Option<Book>, String> {
+    fn load_purposes(&self, scope: &Scope, page: Option<PageQuery>) -> Result<Option<Book>, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         if !scope.valid() || excluded(&tx, &scope.chat)? { return Ok(None); }
         let focus = tx.query_row("SELECT root FROM aether_purpose_focus WHERE conversation=?1",
             [&scope.chat], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())?;
-        let (before, id) = page.unwrap_or_default();
-        let limit = if page.is_some() { 32 } else { MAX_ITEMS };
-        let order = if page.is_some() { "p.root DESC" } else { "p.touched DESC, p.root DESC" };
+        let (limit, view_sql, filter_sql, order, p1, p2) = match page {
+            None => (MAX_ITEMS, "", "AND (?6=0 AND ?7=0)", "p.touched DESC, p.root DESC", 0i64, 0i64),
+            Some(q) if q.id != 0 => (32, "", "AND p.root=?6 AND ?7=0", "p.root DESC", q.id, 0i64),
+            Some(q) => {
+                let view_sql = match q.view {
+                    View::All => "",
+                    View::Pending => "AND p.title<>'' AND NOT EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root=p.root AND s.slot='state' AND s.body IN ('done','cancelled'))",
+                    View::Closed => "AND EXISTS (SELECT 1 FROM aether_purpose_parts s WHERE s.root=p.root AND s.slot='state' AND s.body IN ('done','cancelled'))",
+                };
+                if q.before_id != 0 {
+                    (32, view_sql, "AND p.root<?6 AND ?7=0", "p.root DESC", q.before_id, 0i64)
+                } else if let Some((touched, root)) = q.cursor {
+                    (32, view_sql, "AND (p.touched<?6 OR (p.touched=?6 AND p.root<?7))", "p.touched DESC, p.root DESC", touched as i64, root)
+                } else {
+                    (32, view_sql, "AND (?6=0 AND ?7=0)", "p.touched DESC, p.root DESC", 0i64, 0i64)
+                }
+            }
+        };
         let query = format!(
             "WITH recent AS (SELECT p.*, t.conversation, t.ts FROM aether_purposes p
              JOIN aether_conversation_turns t ON t.id=p.root WHERE {VISIBLE}
-               AND (?6=0 OR p.root<?6) AND (?7=0 OR p.root=?7)
+               {view_sql} {filter_sql}
              ORDER BY {order} LIMIT ?5)
              SELECT p.root,p.conversation,p.project,p.restricted,p.title,p.ts,p.touched,p.revision,
                     n.slot,n.user_turn,n.observed,n.body,n.session_id
              FROM recent p LEFT JOIN aether_purpose_parts n ON n.root=p.root
              ORDER BY {order}");
         let mut stmt = tx.prepare(&query).map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![scope.family, scope.chat, scope.project, scope.overview, limit+1, before, id])
+        let mut rows = stmt.query(params![scope.family, scope.chat, scope.project, scope.overview, limit+1, p1, p2])
             .map_err(|e| e.to_string())?;
         let mut items: Vec<Purpose> = Vec::new();
         let mut more = false;
@@ -200,7 +232,7 @@ impl Memory {
     fn store_purposes(&self, scope: &Scope, turn: Option<i64>, items: &[&Purpose], focus: Option<i64>,
         notice: Option<(&str, u64)>) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         if !scope.valid() || excluded(&tx, &scope.chat)? { return Err(CHANGED.into()); }
         if let Some(turn) = turn { user_turn(&tx, &scope.chat, turn)?; }
         let mut revised = false;

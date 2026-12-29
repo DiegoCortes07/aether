@@ -72,7 +72,7 @@ fn safe_text(text: &str) -> bool {
 impl Aether {
     /// Only explicit project language or an already-bound destination can
     /// establish scope. An ambient Radar cursor or sole worktree cannot.
-    fn purpose_scope(&self, text: &str, overview: bool) -> Option<Scope> {
+    fn purpose_scope(&self, text: &str, reject_ambiguous: bool) -> Option<Scope> {
         let bound = self.conversation.lock().unwrap().clone()?;
         let key = Some(&bound.current);
         if !self.thread.turns(key).is_empty() || !self.thread.volatile_memory(key).is_empty() { return None; }
@@ -84,8 +84,10 @@ impl Aether {
             let names = |folder: &str| {
                 let base = fold(assistant::base_name(folder));
                 !base.is_empty() && (["proyecto ", "repo "].iter().any(|prefix| {
-                    q.split_once(prefix).is_some_and(|(_, name)| name.strip_prefix(&base)
-                        .is_some_and(|tail| !tail.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))))
+                    q.match_indices(prefix).any(|(at, _)| {
+                        q[at + prefix.len()..].strip_prefix(&base)
+                            .is_some_and(|tail| !tail.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
+                    })
                 }) || q.split_whitespace().any(|part| part.trim_matches(['.', ',', '?', ';']) == fold(&assistant::norm(folder))))
             };
             let roots = self.roots();
@@ -94,10 +96,29 @@ impl Aether {
                 .chain(events.iter().filter_map(|e| e.project.as_deref()))
                 .filter(|folder| names(folder) && !self.assistant.internal_folder(folder))
                 .map(assistant::norm).collect();
-            if hits.len() > 1 { return None; }
-            if let Some(found) = hits.into_iter().next() { project = Some(found); }
+            if hits.len() > 1 {
+                if reject_ambiguous { return None; }
+                project = None;
+            } else if let Some(found) = hits.into_iter().next() {
+                project = Some(found);
+            }
         }
+        let overview = project.is_none();
         Some(Scope { family: bound.family, chat: bound.current, project, overview })
+    }
+
+    /// Expose read-only `purpose_read` access on every saved, non-private,
+    /// non-excluded turn (including voice, saved images, long prompts, option
+    /// replies, and technical prose mentioning words like "password"/"token").
+    pub(super) fn offer_purpose_read_scope(&self, text: &str, saved: bool) {
+        if !saved { return; }
+        let (Some(scope), Some(db), Some(turn)) = (
+            self.purpose_scope(text, false),
+            self.assistant.memory(),
+            *self.current_turn_id.lock().unwrap(),
+        ) else { return };
+        if db.purposes_excluded(&scope.chat) { return; }
+        self.thread.portable.offer_purposes(&scope, turn);
     }
 
     /// Only called for a complete, independent, typed human turn. Never for a
@@ -113,8 +134,7 @@ impl Aether {
             Frame::local("No cambié la memoria. Este control necesita una conversación guardada, no privada y con un ámbito inequívoco.")
         } else { Frame::default() };
         if !saved { return unavailable(); }
-        let overview = matches!(kind, Some(Overview | Recall | Resume));
-        let (Some(scope), Some(db), Some(turn)) = (self.purpose_scope(text, overview), self.assistant.memory(),
+        let (Some(scope), Some(db), Some(turn)) = (self.purpose_scope(text, kind == Some(ProjectOnly)), self.assistant.memory(),
             *self.current_turn_id.lock().unwrap()) else { return unavailable() };
         if self.plan_mode() && control { return Frame::local("No cambié la memoria: el modo plan es de solo lectura."); }
         if privacy {
@@ -122,6 +142,7 @@ impl Aether {
             if db.exclude_purposes(&scope, turn, exclude).is_err() { return Frame::local(update::FAILURE); }
             self.thread.leases.invalidate();
             self.thread.portable.clear(Some(&scope.chat));
+            self.thread.portable.clear_purposes();
             *self.chat_images.lock().unwrap() = None;
             return Frame::local(if exclude {
                 "Excluí esta conversación de la continuidad futura y retiré sus objetivos y avisos. No borré el historial."

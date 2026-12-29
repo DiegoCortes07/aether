@@ -35,10 +35,12 @@ impl Memory {
         // Stream source text through SQLite instead of holding an unbounded
         // transcript or every image in memory. Only row IDs need a map.
         let mut mapped = HashMap::new();
+        let mut pin_mapped = HashMap::new();
         let mut last = None;
         {
             let mut select = tx.prepare(
-                "SELECT id, role FROM aether_conversation_turns
+                "SELECT id, role, EXISTS(SELECT 1 FROM aether_context_withheld WHERE turn_id=id)
+                 FROM aether_conversation_turns
                  WHERE conversation=?1 AND id<=?2 ORDER BY id"
             ).map_err(|e| e.to_string())?;
             let mut insert = tx.prepare(
@@ -48,6 +50,7 @@ impl Memory {
             let mut rows = select.query(params![source, cutoff.unwrap_or(i64::MAX)]).map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 let old: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let withheld: bool = row.get(2).map_err(|e| e.to_string())?;
                 insert.execute(params![child, old]).map_err(|e| e.to_string())?;
                 let new_id = tx.last_insert_rowid();
                 tx.execute("INSERT INTO aether_context_withheld SELECT ?2 FROM aether_context_withheld WHERE turn_id=?1",
@@ -58,6 +61,7 @@ impl Memory {
                     super::super::chat_media::copy_turn(&tx, old, new_id).map_err(|e| e.to_string())?;
                 }
                 mapped.insert(old, new_id);
+                if !withheld { pin_mapped.insert(old, new_id); }
                 last = Some(old);
             }
         }
@@ -98,7 +102,7 @@ impl Memory {
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional().map_err(|e| e.to_string())?;
         if let Some((summary, pins)) = memory {
-            let pins = crate::aether::branch_pins(&pins, &mapped);
+            let pins = crate::aether::branch_pins(&pins, &pin_mapped);
             // A whole-chat clone can keep the summary, but a historical
             // cutoff cannot prove which parts of it predate the fork.
             tx.execute("INSERT INTO aether_conversation_memory(conversation,summary,pins,updated_at) VALUES (?1,?2,?3,?4)",

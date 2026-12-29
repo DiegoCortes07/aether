@@ -45,7 +45,7 @@ impl Memory {
     /// racing this tick cannot consume a newer request. A failed transcript insert rolls back.
     pub(crate) fn post_goal_notice(&self, chat: &str, watch: &GoalWatch, finished: bool, text: &str, now: u64) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let sql = if finished {
             "DELETE FROM aether_goal_watches WHERE conversation=?1 AND user_turn=?2 AND session_id=?3 AND source=?4"
         } else {

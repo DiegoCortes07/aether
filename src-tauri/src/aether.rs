@@ -3175,6 +3175,7 @@ impl Aether {
         // A stored image belongs to its original user message. Load at most
         // one bounded suffix, after reserving all of this turn's selections.
         let mut replay = std::mem::take(&mut attached.images);
+        let current_only_images = replay.clone();
         let mut historical = Vec::new();
         let window = adaptive_history_window(engine.input_limit(None)).0;
         let eligible = &recent[recent.len().saturating_sub(window)..];
@@ -3340,19 +3341,29 @@ impl Aether {
                 // came from the model and must never register or remove a subscription.
                 let goal_input = independent_input && !option_reply && !planning;
                 let watch = goal_input.then(|| self.goal_chat(text, session_id, save_transcript)).flatten();
+                self.offer_purpose_read_scope(text, save_transcript && !private_api);
                 let purpose = if independent_input && !option_reply && watch.is_none() && !web_action && !web_direct_prefix {
                     self.purpose_turn(text, session_id, save_transcript && !private_api, view.is_some())
                 } else { purpose::Frame::default() };
                 // The turn began before the correction was applied. A cloned,
                 // cached history would still contain the retracted exchange.
-                let fresh_history = purpose.revised.then(|| {
-                    let Some((db, chat)) = memory.as_ref().zip(key.as_ref()) else { return Vec::new() };
-                    let Some(id) = *self.current_turn_id.lock().unwrap() else { return Vec::new() };
-                    let rows = db.context_turns(chat, id, MAX_HISTORY_TURNS);
-                    self.thread.portable.index(&rows, Vec::new());
-                    portable::Context::assemble(rows.into_iter().map(|t| (t.ts, t.role, t.text)).collect(),
-                        None, continuous::prompt_text(db, Some(chat))).history()
-                });
+                let (engine, fresh_history) = if purpose.revised {
+                    if current_images == 0 {
+                        *self.chat_images.lock().unwrap() = None;
+                    }
+                    self.thread.portable.clear_recall();
+                    let engine = self.with_turn_images(engine, current_only_images, current_images, &user_words);
+                    let fresh = memory.as_ref().zip(key.as_ref()).and_then(|(db, chat)| {
+                        let id = (*self.current_turn_id.lock().unwrap())?;
+                        let rows = db.context_turns(chat, id, MAX_HISTORY_TURNS);
+                        self.thread.portable.index(&rows, Vec::new());
+                        Some(portable::Context::assemble(rows.into_iter().map(|t| (t.ts, t.role, t.text)).collect(),
+                            None, continuous::prompt_text(db, Some(chat))).history())
+                    }).unwrap_or_default();
+                    (engine, Some(fresh))
+                } else {
+                    (engine, None)
+                };
                 let history = fresh_history.as_ref().unwrap_or(&history);
                 if let Some(reply) = watch.as_ref() {
                     if !standalone { self.clear_offered_options(); }
@@ -3435,8 +3446,11 @@ impl Aether {
                 reply.push_str(&offer);
             }
         }
+        let turn_id = *self.current_turn_id.lock().unwrap();
+        if !self.stop.load(Ordering::SeqCst) {
+            portable.flush_purpose_origins(memory.as_deref(), turn_id);
+        }
         if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && self.question_expires().is_none() {
-            let turn_id = *self.current_turn_id.lock().unwrap();
             portable.complete(memory.as_deref(), turn_id);
         }
         self.state("reposo");

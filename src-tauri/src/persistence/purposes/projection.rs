@@ -16,14 +16,34 @@ fn invalidate(conn: &Connection, chat: &str, all: bool) -> rusqlite::Result<()> 
     Ok(())
 }
 
-pub(super) fn exclude(conn: &Connection, chat: &str) -> Result<(), String> {
+/// Before deleting turns from `chat` (`/undo` from `Some(id)` or `/clear` for `None`),
+/// retire every purpose root created or contributed to by those turns so other chats
+/// stop replaying withdrawn facts in their history, summaries, or provider cursors.
+pub(in crate::persistence) fn retire_turns(conn: &Connection, chat: &str, from_id: Option<i64>) -> Result<(), String> {
+    let min_id = from_id.unwrap_or(i64::MIN);
     let rows = (|| -> rusqlite::Result<Vec<i64>> {
-        let mut stmt = conn.prepare("SELECT DISTINCT o.root FROM aether_context_origins o
-            JOIN aether_conversation_turns t ON t.id=o.turn_id WHERE t.conversation=?1")?;
-        let roots = stmt.query_map([chat], |row| row.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT root FROM (
+                SELECT p.root AS root FROM aether_purposes p
+                JOIN aether_conversation_turns t ON t.id=p.root
+                WHERE t.conversation=?1 AND t.id>=?2
+                UNION
+                SELECT n.root AS root FROM aether_purpose_parts n
+                JOIN aether_conversation_turns t ON t.id=n.user_turn
+                WHERE t.conversation=?1 AND t.id>=?2
+            )",
+        )?;
+        let roots = stmt.query_map(params![chat, min_id], |row| row.get(0))?;
         roots.collect()
     })().map_err(|e| e.to_string())?;
     for root in rows { retire(conn, root).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+pub(super) fn exclude(conn: &Connection, chat: &str) -> Result<(), String> {
+    retire_turns(conn, chat, None)?;
+    conn.execute("DELETE FROM aether_context_origins WHERE turn_id IN
+        (SELECT id FROM aether_conversation_turns WHERE conversation=?1)", [chat]).map_err(|e| e.to_string())?;
     conn.execute("INSERT OR IGNORE INTO aether_context_withheld SELECT id FROM aether_conversation_turns
         WHERE conversation=?1", [chat]).map_err(|e| e.to_string())?;
     invalidate(conn, chat, true).map_err(|e| e.to_string())
@@ -88,7 +108,7 @@ impl Memory {
     pub(crate) fn link_purpose_projection(&self, scope: &Scope, turn: i64,
         roots: &std::collections::BTreeSet<i64>) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         if !scope.valid() || excluded(&tx, &scope.chat)? { return Err(CHANGED.into()); }
         user_turn(&tx, &scope.chat, turn)?;
         let sql = format!("INSERT OR IGNORE INTO aether_context_origins(root,turn_id)
@@ -103,7 +123,7 @@ impl Memory {
 
     pub(crate) fn purpose_reply(&self, chat: &str, text: &str, now: u64) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         display(&tx, chat, text, now)?;
         tx.commit().map_err(|e| e.to_string())
     }

@@ -1532,7 +1532,7 @@ impl Memory {
     /// restart) cannot post the same alert twice, and a failed write loses no alert.
     pub(crate) fn add_agent_notice(&self, conversation: Option<&str>, id: &str, kind: &str, episode: u64, text: &str, now: u64) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO aether_agent_notices (session_id, kind, episode, ts) VALUES (?1, ?2, ?3, ?4)",
             params![id, kind, episode as i64, now as i64],
@@ -1563,6 +1563,11 @@ impl Memory {
         self.turn_page(conversation, before, n, false)
     }
 
+    /// Projected turns only (excludes withheld exchanges and excluded chats), preserving read errors.
+    pub(crate) fn context_page(&self, conversation: &str, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        self.turn_page(conversation, before, n, true)
+    }
+
     pub(crate) fn context_turns(&self, conversation: &str, before: i64, n: usize) -> Vec<AetherTurn> {
         self.turn_page(conversation, before, n, true).unwrap_or_default()
     }
@@ -1578,27 +1583,21 @@ impl Memory {
     /// Clears one conversation only. No VACUUM: it would rewrite a database other processes share, and
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        purposes::retire_turns(&tx, conversation, None)?;
+        for sql in [
             "DELETE FROM aether_chat_sessions WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_engine_failures WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_conversation_turns WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
             "DELETE FROM aether_conversation_memory WHERE conversation = ?1",
-            [conversation],
-        )
-        .map_err(|e| e.to_string())?;
+            "DELETE FROM aether_compaction_state WHERE conversation = ?1",
+            "DELETE FROM aether_work_state WHERE conversation = ?1",
+            "DELETE FROM aether_memory_syntheses WHERE conversation = ?1",
+        ] {
+            tx.execute(sql, [conversation]).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         checkpoint_wal_truncate(&conn)
     }
 
@@ -1697,7 +1696,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
         self.digest_prune_invalidate();
         checkpoint_wal_truncate(&conn)
     }

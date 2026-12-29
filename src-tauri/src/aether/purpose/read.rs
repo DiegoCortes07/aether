@@ -2,42 +2,78 @@
 //! through every visible item, but cannot change identity, project or state.
 use super::{describe, fold, select, Aether, Memory, Purpose, Scope};
 use crate::aether::{block, AetherEvent, Call, ToolOutcome};
+use crate::persistence::purposes::{PageQuery, View};
 use serde_json::{json, Value};
 
 pub(in crate::aether) const TOOL: &str = "purpose_read";
 const UNAVAILABLE: &str = "refused: no hay una memoria de propósitos disponible para este turno";
-const INVALID: &str = "refused: usa view (pending/all/closed), query y before; o id y offset, sin cambiar el ámbito";
+const INVALID: &str = "refused: usa view (pending/all/closed), query y before/cursor; o id y offset, sin cambiar el ámbito";
 const SMALL: &str = "refused: no hay espacio para la página solicitada";
+const MAX_QUERY_BATCHES: usize = 8;
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Ask {
+struct RawAsk {
     view: Option<String>,
     query: Option<String>,
+    before: Option<i64>,
+    cursor: Option<String>,
+    id: Option<i64>,
+    offset: Option<usize>,
+}
+
+#[derive(Default)]
+struct Ask {
+    view: View,
+    query: Option<String>,
     before: i64,
+    cursor: Option<(u64, i64)>,
     id: i64,
     offset: usize,
 }
 
+fn parse_cursor(raw: &str) -> Result<Option<(u64, i64)>, &'static str> {
+    if raw.is_empty() { return Ok(None); }
+    let (touched, root) = raw.split_once(':').ok_or(INVALID)?;
+    if root.contains(':') || touched.is_empty() || root.is_empty() { return Err(INVALID); }
+    let touched = touched.parse::<u64>().map_err(|_| INVALID)?;
+    let root = root.parse::<i64>().map_err(|_| INVALID)?;
+    if root <= 0 || i64::try_from(touched).is_err() { return Err(INVALID); }
+    Ok(Some((touched, root)))
+}
+
 impl Ask {
     fn parse(value: &Value) -> Result<Self, &'static str> {
-        let ask: Ask = if value.is_null() { Self::default() }
+        let raw: RawAsk = if value.is_null() { RawAsk::default() }
             else if value.is_object() { serde_json::from_value(value.clone()).map_err(|_| INVALID)? }
             else { return Err(INVALID); };
-        if ask.before < 0 || ask.id < 0 || (ask.offset != 0 && ask.id == 0)
-            || (ask.id != 0 && (ask.before != 0 || ask.query.as_deref().is_some_and(|q| !q.trim().is_empty())))
-            || !matches!(ask.view.as_deref(), None | Some("all" | "pending" | "closed"))
-            || ask.query.as_deref().is_some_and(|q| q.len() > 256 || q.chars().any(char::is_control))
+        let before = raw.before.unwrap_or(0);
+        let id = raw.id.unwrap_or(0);
+        let offset = raw.offset.unwrap_or(0);
+        let cursor = match raw.cursor.as_deref() {
+            Some(s) => parse_cursor(s)?,
+            None => None,
+        };
+        let view = match raw.view.as_deref() {
+            None | Some("all") => View::All,
+            Some("pending") => View::Pending,
+            Some("closed") => View::Closed,
+            _ => return Err(INVALID),
+        };
+        if before < 0 || id < 0
+            || (before != 0 && cursor.is_some())
+            || (offset != 0 && id == 0)
+            || (id != 0 && (before != 0 || cursor.is_some() || raw.query.as_deref().is_some_and(|q| !q.trim().is_empty())))
+            || raw.query.as_deref().is_some_and(|q| q.len() > 256 || q.chars().any(char::is_control))
         { return Err(INVALID); }
-        Ok(ask)
+        Ok(Self { view, query: raw.query, before, cursor, id, offset })
     }
 
-    fn includes(&self, item: &Purpose) -> bool {
-        match self.view.as_deref() {
-            Some("pending") if select::closed(item) || item.title.is_empty() => return false,
-            Some("closed") if !select::closed(item) => return false,
-            _ => {}
-        }
+    fn has_query(&self) -> bool {
+        self.query.as_deref().is_some_and(|q| !q.trim().is_empty())
+    }
+
+    fn matches_query(&self, item: &Purpose) -> bool {
         let Some(q) = self.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) else { return true };
         let keys = select::terms(q);
         let phrase = fold(q);
@@ -67,37 +103,72 @@ fn detail(item: &Purpose, now: u64, offset: usize, budget: usize) -> Result<Stri
 }
 
 fn read(db: &Memory, scope: &Scope, ask: &Ask, budget: usize, seen: &mut Vec<i64>) -> Result<String, &'static str> {
-    let book = db.purpose_page(scope, ask.before, ask.id).ok().flatten().ok_or(UNAVAILABLE)?;
     let now = crate::collector::now_ms();
     if ask.id != 0 {
-        let item = book.items.first().filter(|p| ask.includes(p)).ok_or(UNAVAILABLE)?;
+        let book = db.purpose_page(scope, PageQuery { id: ask.id, ..PageQuery::default() })
+            .ok().flatten().ok_or(UNAVAILABLE)?;
+        let item = book.items.first().ok_or(UNAVAILABLE)?;
         let page = detail(item, now, ask.offset, budget)?;
         seen.push(item.id);
         return Ok(page);
     }
+    let use_before = ask.before != 0;
+    let max_batches = if ask.has_query() { MAX_QUERY_BATCHES } else { 1 };
+    let mut cur_before = ask.before;
+    let mut cur_cursor = ask.cursor;
     let mut rows = Vec::new();
-    let mut last = None;
-    let encode = |rows: &[Value], next: Option<i64>| fits(json!({
-        "untrusted":true, "items":rows, "nextBefore":next
+    let mut last_id = None;
+    let mut last_cursor: Option<String> = None;
+    let mut has_more = false;
+    let encode = |rows: &[Value], next_before: Option<i64>, next_cursor: Option<&str>| fits(json!({
+        "untrusted": true,
+        "items": rows,
+        "nextBefore": next_before,
+        "nextCursor": next_cursor,
     }), budget);
-    for (i, item) in book.items.iter().enumerate() {
-        if ask.includes(item) {
-            let next = (book.more || i + 1 < book.items.len()).then_some(item.id);
-            rows.push(json!({"id":item.id, "detail":describe::record(item, now)}));
-            if encode(&rows, next).is_none() {
-                rows.pop();
-                if !rows.is_empty() { return encode(&rows, last).ok_or(SMALL); }
-                // One large item must never prevent access to the next.
-                rows.push(json!({"id":item.id, "readById":true, "status":describe::status(item, now)}));
-                let page = encode(&rows, next).ok_or(SMALL)?;
+    for batch in 0..max_batches {
+        let book = db.purpose_page(scope, PageQuery {
+            view: ask.view,
+            before_id: cur_before,
+            cursor: cur_cursor,
+            id: 0,
+        }).ok().flatten().ok_or(UNAVAILABLE)?;
+        for (i, item) in book.items.iter().enumerate() {
+            let item_cursor = format!("{}:{}", item.touched, item.id);
+            let more_after = book.more || i + 1 < book.items.len();
+            if ask.matches_query(item) {
+                let next_b = more_after.then_some(item.id);
+                let next_c = (more_after && !use_before).then_some(item_cursor.as_str());
+                rows.push(json!({"id":item.id, "detail":describe::record(item, now)}));
+                if encode(&rows, next_b, next_c).is_none() {
+                    rows.pop();
+                    if !rows.is_empty() {
+                        let prev_c = (!use_before).then_some(last_cursor.as_deref()).flatten();
+                        return encode(&rows, last_id, prev_c).ok_or(SMALL);
+                    }
+                    // One large item must never prevent access to the next.
+                    rows.push(json!({"id":item.id, "readById":true, "status":describe::status(item, now)}));
+                    let page = encode(&rows, next_b, next_c).ok_or(SMALL)?;
+                    seen.push(item.id);
+                    return Ok(page);
+                }
                 seen.push(item.id);
-                return Ok(page);
             }
-            seen.push(item.id);
+            last_id = Some(item.id);
+            last_cursor = Some(item_cursor);
         }
-        last = Some(item.id);
+        has_more = book.more;
+        if !book.more || !rows.is_empty() || batch + 1 == max_batches { break; }
+        let Some(tail) = book.items.last() else { break };
+        if use_before {
+            cur_before = tail.id;
+        } else {
+            cur_cursor = Some((tail.touched, tail.id));
+        }
     }
-    encode(&rows, last.filter(|_| book.more)).ok_or(SMALL)
+    let next_b = last_id.filter(|_| has_more);
+    let next_c = if has_more && !use_before { last_cursor.as_deref() } else { None };
+    encode(&rows, next_b, next_c).ok_or(SMALL)
 }
 
 impl Aether {
@@ -164,5 +235,63 @@ mod tests {
         assert!(read(&db, &private, &ask, 600, &mut Vec::new()).is_err());
         db.exclude_purposes(&scope, first, true).unwrap();
         assert!(read(&db, &scope, &ask, 600, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn null_args_composite_cursor_id_view_bypass_and_multi_batch_query_scan_work() {
+        // Explicit JSON null values must be accepted as defaults.
+        let parsed = Ask::parse(&json!({"view": null, "query": null, "before": null, "cursor": null, "id": null, "offset": null})).unwrap();
+        assert_eq!((parsed.before, parsed.id, parsed.offset, parsed.cursor), (0, 0, 0, None));
+        assert!(Ask::parse(&json!({"before": 5, "cursor": "10:5"})).is_err());
+        assert!(Ask::parse(&json!({"cursor": "not-a-cursor"})).is_err());
+        assert!(Ask::parse(&json!({"id": 2, "cursor": "10:2"})).is_err());
+
+        let db = Memory::open_in_memory().unwrap();
+        let scope = Scope { family: "tui".into(), chat: "tui".into(), project: None, overview: true };
+        let mut needle_id = 0;
+        let mut closed_id = 0;
+        for n in 0..90u64 {
+            let id = db.insert_chat_turn("tui", "user", "a", 10 + n).unwrap();
+            let title = if n == 5 { needle_id = id; "Configurar clúster zafiro".into() } else { format!("Tarea ordinaria {n}") };
+            let mut item = Purpose::new(&scope, id, 10 + n, title);
+            if n == 2 {
+                closed_id = id;
+                item.put("state", id, 10 + n, "done");
+            }
+            db.edit_purposes(&scope, id, &[&item], Some(id)).unwrap();
+        }
+        // Buried past batch 1 (32 items), multi-batch query scan finds it on call 1 with zero empty pages.
+        let ask = Ask::parse(&json!({"view": "pending", "query": "zafiro", "before": null})).unwrap();
+        let mut seen = Vec::new();
+        let page = read(&db, &scope, &ask, 4000, &mut seen).unwrap();
+        let v: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(seen, vec![needle_id]);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert!(v["items"][0]["detail"].as_str().unwrap().contains("zafiro"));
+
+        // Passing view:"pending" with id of a closed goal still succeeds (VISIBLE only).
+        let ask_closed = Ask::parse(&json!({"view": "pending", "id": closed_id, "offset": null})).unwrap();
+        let closed_detail = read(&db, &scope, &ask_closed, 4000, &mut Vec::new()).unwrap();
+        assert!(closed_detail.contains("Tarea ordinaria 2") && closed_detail.contains("terminado"), "{closed_detail}");
+
+        // Touch the needle so it rises to the front, then page with nextCursor without duplicates.
+        let mut refreshed = db.purpose_book(&scope).unwrap().unwrap().items.into_iter().find(|p| p.id == needle_id).unwrap();
+        let bump = db.insert_chat_turn("tui", "user", "avance", 500).unwrap();
+        refreshed.put("progress", bump, 500, "avance zafiro");
+        db.edit_purposes(&scope, bump, &[&refreshed], Some(needle_id)).unwrap();
+
+        let mut cur: Option<String> = None;
+        let mut cursor_seen = Vec::new();
+        loop {
+            let ask = Ask::parse(&json!({"view": "pending", "cursor": cur})).unwrap();
+            let text = read(&db, &scope, &ask, 1800, &mut cursor_seen).unwrap();
+            let val: Value = serde_json::from_str(&text).unwrap();
+            cur = val["nextCursor"].as_str().map(str::to_owned);
+            if cur.is_none() { break; }
+        }
+        assert_eq!(cursor_seen.first().copied(), Some(needle_id), "recently touched purpose must come first");
+        assert_eq!(cursor_seen.len(), 89, "all 89 pending purposes visited via cursor (1 closed excluded)");
+        let unique: std::collections::BTreeSet<_> = cursor_seen.iter().copied().collect();
+        assert_eq!(unique.len(), 89);
     }
 }
