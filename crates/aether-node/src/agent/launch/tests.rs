@@ -25,7 +25,7 @@ impl Fixture {
             AgentPolicy {
                 version: 1, machine: "codex-lab".into(), session_alias: "operator-session".into(),
                 codex_version: "codex 1.2.3".into(), codex_path: PathBuf::from("/usr/local/bin/codex"),
-                codex_home: None, model: "approved-model".into(), agents: BTreeMap::new(), network: true, spending: false,
+                codex_home: None, model: "approved-model".into(), agents: BTreeMap::new(), terminal: false, network: true, spending: false,
                 projects: BTreeMap::from([(project.clone(), ProjectPolicy {
                     source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false,
                 })]),

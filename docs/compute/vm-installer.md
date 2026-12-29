@@ -23,7 +23,7 @@ El mismo comando se puede repetir cuando quieras: conserva cuentas, sesiones y t
 - Node 24 y Rust estables en `/usr`, descargados de sus sitios oficiales y comprobados con su SHA-256.
 - Una cuenta para compilar, `aether-build`, sin sesiones ni red durante el trabajo.
 - Una cuenta para agentes. Si alguien ya usa uno en la VM con una cuenta sin permisos de administrador, se usa esa (hasta tres). Ninguna cuenta que administre la máquina se usa para agentes.
-- Una clave por cuenta, limitada a hablar con `aether-node` en su función: sin terminal, archivos ni túneles. La mitad privada no sale del PC, en `compute/compute-ssh-keys/` de la carpeta de datos de Aether.
+- Una clave por cuenta, limitada a hablar con `aether-node` en su función: sin intérprete libre, transferencia libre de archivos ni túneles. Solo la de agentes permite abrir la terminal contenida de un encargo. Quien tenga esa clave puede tomar el control del agente; sus conversaciones se guardan en la VM. La mitad privada no sale del PC, en `compute/compute-ssh-keys/` de la carpeta de datos de Aether.
 - Una copia de Git del proyecto y las dependencias para compilar sin red. Se ponen al día cada vez que la VM arranca. Si el proyecto no se puede descargar sin contraseña, la copia empieza vacía y Aether envía el código desde el PC.
 - En una VM de Google, un temporizador que la apaga 8 horas después de cada encendido, aunque el PC esté apagado.
 

@@ -287,6 +287,7 @@ if (role === 'build') Object.assign(saved.projects[project], { full: true, relea
 else {
   saved.network = true;
   saved.spending = false;
+  saved.terminal = true;
   saved.agents ??= {};
   // The first format fixed one version of Codex; now each start names the installed one.
   if (saved.codexPath) saved.agents.codex = { path: saved.codexPath, model: saved.model, sessionAlias: saved.sessionAlias, ...(saved.codexHome ? { home: saved.codexHome } : {}) };
@@ -302,12 +303,28 @@ console.log(saved.machine);
 NODE
 }
 
-# This key can only talk to the node, in this role: no terminal, no files, no tunnels.
+# PTY allocation does not remove the forced command or enable any forwarding.
 allow_key() {
-  local role=$1 user=$2 tag=$3 key=$4
-  as "$user" "$(home_of "$user")" bash -c 'umask 077; mkdir -p .ssh; chmod 700 .ssh; touch .ssh/authorized_keys; chmod 600 .ssh/authorized_keys
-    grep -qF -- "--client $1 " .ssh/authorized_keys || printf "%s\n" "$2" >> .ssh/authorized_keys' - "$tag" \
-    "restrict,command=\"$NODE_BIN gate --client $tag --role $role\" $key"
+  local role=$1 user=$2 tag=$3 key=$4 options=restrict
+  if [ "$role" = agent ]; then options=restrict,pty; fi
+  as "$user" "$(home_of "$user")" /usr/bin/node - "$tag" "$options,command=\"$NODE_BIN gate --client $tag --role $role\" $key" <<'NODE'
+const fs = require('fs');
+const [tag, replacement] = process.argv.slice(2);
+const file = '.ssh/authorized_keys';
+fs.mkdirSync('.ssh', { recursive: true, mode: 0o700 });
+if (!fs.lstatSync('.ssh').isDirectory()) throw Error('unsafe key directory');
+fs.chmodSync('.ssh', 0o700);
+const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+if (stat && !stat.isFile()) throw Error('unsafe key file');
+const prior = stat ? fs.readFileSync(file, 'utf8').split('\n') : [];
+// Replace every old managed entry for this controller without changing unrelated keys.
+const kept = prior.filter(line => !line.startsWith('restrict,') ||
+  !line.includes('command="/usr/local/bin/aether-node gate --client ' + tag + ' --role '));
+if (kept.at(-1) === '') kept.pop();
+const temp = file + '.' + process.pid;
+fs.writeFileSync(temp, [...kept, replacement, ''].join('\n'), { flag: 'wx', mode: 0o600 });
+fs.renameSync(temp, file);
+NODE
 }
 
 ssh_port() { local port; port=$(/usr/sbin/sshd -T 2>/dev/null | awk '$1 == "port" && !seen++ {print $2}' || true); echo "${port:-22}"; }

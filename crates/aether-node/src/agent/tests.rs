@@ -11,6 +11,7 @@ fn policy() -> AgentPolicy {
         codex_home: Some(PathBuf::from("/home/agent/.codex")),
         model: "gpt-6-sol".into(),
         agents: BTreeMap::new(),
+        terminal: false,
         network: true,
         spending: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false })]),
@@ -108,7 +109,7 @@ fn explicit_cancel_ends_quota_wait_without_reporting_success() {
         attempt: 1,
         epoch: 2,
         spec_sha: "a".repeat(64),
-        state: "waiting".into(),
+        visit: 0, state: "waiting".into(),
         reason: Some("quota".into()),
         quota_until_ms: None,
         exit_code: Some(1),
@@ -446,4 +447,37 @@ fn a_changed_policy_stops_new_work_but_never_loses_a_run_that_was_already_there(
     // Without the project, or as another machine, it is not this node's run any more.
     f.0.policy.machine = "other".into();
     assert_eq!(f.request("agent_status", &sha)["ok"], false);
+}
+
+#[test]
+fn terminal_is_opt_in_and_visits_keep_the_old_status_shape() {
+    let mut f = Fixture::new("visit");
+    let mut legacy = json!(f.0.policy);
+    legacy.as_object_mut().unwrap().remove("terminal");
+    assert!(!serde_json::from_value::<AgentPolicy>(legacy).unwrap().terminal);
+    let hello = || Request::Hello { v: 1, rid: 1 };
+    let supports = |reply: Value| reply["result"]["caps"].as_array().unwrap().iter().any(|v| v == "attach");
+    assert!(!supports(f.0.handle(hello())));
+    f.0.policy.terminal = true;
+    assert!(supports(f.0.handle(hello())));
+    let (digest, start) = f.prepare();
+    let Request::Start { spec, approval, .. } = start else { panic!() };
+    let spec_obj = AgentSpec::parse(spec.as_bytes()).unwrap();
+    let mut saved = f.0.publish(&spec_obj, &spec, &approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    saved.state = "running".into();
+    write_status(&dir, &saved).unwrap();
+    saved.state = "attended".into();
+    saved.visit = 1;
+    write_status(&dir, &saved).unwrap();
+    assert!(!f.0.unresolved_exists());
+    let wire = status_response(3, saved.clone());
+    assert_eq!(wire["result"], json!({"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest,
+        "state":"running","reason":null,"exit_code":null,"quota_until_ms":null}));
+    assert_eq!(f.request("agent_visit", &"e".repeat(64))["ok"], false);
+    assert_eq!(f.request("agent_visit", &digest)["result"], json!({"visit":1,"state":"running"}));
+    saved.state = "stopping".into();
+    write_status(&dir, &saved).unwrap();
+    terminal::finish(&f.0, RUN, &digest, 1, Some(0)).unwrap();
+    assert_eq!(f.0.checked(RUN, Some(&digest), false).unwrap().0.state, "stopping");
 }

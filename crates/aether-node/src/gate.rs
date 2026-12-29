@@ -88,7 +88,7 @@ pub(super) fn local_only() -> bool {
 fn new_work(op: &str) -> bool {
     !matches!(op, "status" | "cancel" | "recv" | "agent_status" | "agent_cancel" |
         "agent_result" | "agent_recv" | "agent_events" | "agent_suspend" |
-        "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "log")
+        "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "log")
 }
 
 fn capture_build_origin(role: Role, op: &str, sent_ms: u64) -> Result<Option<Origin>, String> {
@@ -157,7 +157,25 @@ fn write_failure<W: Write>(output: &mut W, rid: u64, code: &str, reason: &str) -
     if serde_json::to_writer(&mut *output, &response).is_ok() && output.write_all(b"\n").is_ok() && output.flush().is_ok() { 0 } else { 2 }
 }
 
+/// No shell grammar, quoting, alternate whitespace or trailing options.
+fn attach<'a>(key: &Command, original: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    if key.role != Role::Agent || original.len() > 320 { return None; }
+    let words: Vec<_> = original.split(' ').collect();
+    let ["/usr/local/bin/aether-node", "attach", "--client", client, "--state", state,
+        "--run", run, "--spec", spec] = words.as_slice() else { return None };
+    (*client == key.registry && lower_hex(state, 64) && lower_hex(run, 32) && lower_hex(spec, 64))
+        .then_some((*state, *run, *spec))
+}
+
 pub(super) fn cli(args: &[String], original_command: Option<&str>, input: impl Read, output: impl Write) -> i32 {
+    use std::io::IsTerminal;
+    let (stdin, stdout) = (io::stdin().is_terminal(), io::stdout().is_terminal());
+    if stdin || stdout {
+        let Some(key) = parse_command(args) else { return 2 };
+        if !stdin || !stdout { return 2; }
+        let Some((state, run, spec)) = original_command.and_then(|line| attach(&key, line)) else { return 2 };
+        return super::agent::attach(state, run, spec);
+    }
     cli_with(args, original_command, input, output, |role, envelope, op, body, output| match role {
         Role::Build => {
             if serde_json::from_slice::<super::Request>(body).is_err() { return 2; }

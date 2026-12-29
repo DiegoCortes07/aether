@@ -17,7 +17,7 @@ fn status(state: &str, reason: Option<&str>, exit_code: Option<i32>) -> StatusRe
         attempt: 1,
         epoch: 1,
         spec_sha: "a".repeat(64),
-        state: state.into(),
+        visit: 0, state: state.into(),
         reason: reason.map(str::to_owned),
         quota_until_ms: None,
         exit_code,

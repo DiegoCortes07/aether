@@ -10,12 +10,12 @@ fn policy(agents: &[&str]) -> AgentPolicy {
     AgentPolicy {
         version: 1, machine: "lab".into(), session_alias: String::new(), codex_version: String::new(), codex_path: PathBuf::new(),
         codex_home: None, model: String::new(), agents: agents.iter().map(|name| ((*name).to_owned(), program())).collect(),
-        network: true, spending: false,
+        network: true, spending: false, terminal: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: "/srv/project.git".into(), allow_import: false })]),
     }
 }
 
-fn scratch(name: &str) -> PathBuf { scratch_in(&std::env::temp_dir(), name) }
+pub(super) fn scratch(name: &str) -> PathBuf { scratch_in(&std::env::temp_dir(), name) }
 
 fn scratch_in(parent: &Path, name: &str) -> PathBuf {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -25,7 +25,7 @@ fn scratch_in(parent: &Path, name: &str) -> PathBuf {
     path
 }
 
-fn log(folder: &Path, events: &[Value]) -> PathBuf {
+pub(super) fn log(folder: &Path, events: &[Value]) -> PathBuf {
     let path = folder.join("agent.log");
     let text: String = events.iter().map(|event| format!("{event}\n")).collect();
     fs::write(&path, text).unwrap();
@@ -78,9 +78,10 @@ fn an_agent_needs_a_safe_path_model_and_label() {
 
 #[test]
 fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summary() {
-    let folder = scratch("flags");
+    let state = scratch("flags");
+    let folder = scratch_in(&state, "checkout");
     let line = |profile: &str| {
-        let command = command(profile, &program(), Path::new("/state"), &folder).unwrap();
+        let command = command(profile, &program(), &state, &folder).unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         (command.get_program().to_string_lossy().into_owned(), args)
     };
@@ -89,6 +90,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
 
     let (claude, args) = line("claude");
     assert_eq!(claude, "/usr/local/bin/agent");
+    assert!(!args.iter().any(|a| a == "--no-session-persistence"));
     let settings: Value = serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
     assert_eq!(settings["sandbox"], json!({"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}));
 
@@ -96,11 +98,20 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         for profile in ["agy", "gentle-shell"] {
             let (outer, args) = line(profile);
             assert_eq!(outer, BWRAP, "{profile}");
+            assert!(args.iter().any(|a| a == "--new-session"));
+            if profile == "gentle-shell" {
+                let sessions = state.join("sessions");
+                assert!(sessions.is_dir());
+                let dir = sessions.to_str().unwrap();
+                assert!(args.windows(3).any(|w| w == ["--bind", dir, dir]));
+                assert!(args.windows(2).any(|w| w == ["--session-dir", dir]));
+                assert!(!args.iter().any(|a| a == "--no-session"));
+            }
             assert!(args.iter().any(|arg| arg == "/usr/local/bin/agent"), "{profile}");
         }
     }
     for profile in aether_run::agent::profiles() {
-        let args = arguments(profile, &program()).unwrap();
+        let args = arguments(profile, &program(), None, "/sessions").unwrap();
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
         let sent = String::from_utf8(input(profile, "Fix \"it\"")).unwrap();
@@ -109,14 +120,14 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
             assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":"Fix \"it\""}}));
         } else { assert_eq!(sent, "Fix \"it\""); }
     }
-    fs::remove_dir_all(folder).unwrap();
+    fs::remove_dir_all(state).unwrap();
 }
 
 #[test]
 fn the_containment_hides_the_node_and_opens_only_the_checkout_and_the_login() {
     let args = contained(Path::new("/home/a"), Path::new("/home/a/.local/state/aether-node-agent"),
         Path::new("/home/a/.local/state/aether-node-agent/runs/r/1/checkout"), Path::new("/run/user/7"),
-        &|path| !path.ends_with(".codex")).join(" ");
+        None, None, false, &|path| Ok(!path.ends_with(".codex"))).unwrap().join(" ");
     for hidden in ["/home/a/.local/state/aether-node-agent", "/home/a/.config/aether-node-agent", "/home/a/.ssh", "/run/user/7"] {
         assert!(args.contains(&format!("--tmpfs {hidden}")), "{hidden}");
     }
@@ -139,7 +150,7 @@ fn a_contained_process_writes_in_the_checkout_and_reaches_nothing_of_the_node() 
     for secret in [home.join(".config/aether-node-agent/policy.json"), home.join(".ssh/authorized_keys"), state.join("other"), runtime.join("bus")] { fs::write(secret, "secret").unwrap(); }
     let script = r#"cd "$1" && echo ok > made; echo ok > "$2/.gemini/login"; echo no > "$2/.bashrc"; echo no > /usr/bin/x
         for hidden in "$2/.config/aether-node-agent/policy.json" "$2/.ssh/authorized_keys" "$2/.local/state/aether-node-agent/other" "$3/bus"; do [ -e "$hidden" ] && echo "$hidden" >> "$1/seen"; done; true"#;
-    let output = Command::new(BWRAP).args(contained(&home, &state, &checkout, &runtime, &|path| path.is_dir()))
+    let output = Command::new(BWRAP).args(contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap())
         .args(["/bin/sh", "-c", script, "sh"]).args([&checkout, &home, &runtime]).output();
     match output {
         Ok(output) if output.status.success() => {
@@ -151,6 +162,58 @@ fn a_contained_process_writes_in_the_checkout_and_reaches_nothing_of_the_node() 
         other => eprintln!("containment not tried here: {other:?}"),
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
+    let state = scratch("tty");
+    let checkout = scratch_in(&state, "checkout");
+    let sessions = scratch_in(&state, "login");
+    fs::create_dir(state.join("sessions")).unwrap();
+    fs::set_permissions(state.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "01940baa-b63a-724a-81a1-3ea5267d0ff0";
+    for (profile, flags) in [
+        ("codex", format!("resume {id} --sandbox workspace-write --ask-for-approval on-request")),
+        ("claude", format!("--resume {id} --permission-mode acceptEdits --strict-mcp-config --settings {CLAUDE_SETTINGS}")),
+        ("agy", format!("--conversation {id} --mode accept-edits --sandbox")),
+        ("gentle-shell", format!("--isolated -- --session-dir {}/sessions --session {id} --no-mcp", state.display())),
+    ] {
+        let build = |id: &str| interactive(profile, &program(), &state, &checkout, id);
+        assert!(build("--help").is_err());
+        if !Path::new(BWRAP).is_file() {
+            assert!(build(id).is_err());
+            continue;
+        }
+        let cmd = build(id).unwrap();
+        assert_eq!(cmd.get_program(), BWRAP);
+        let args = cmd.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ");
+        assert!(args.contains("--unshare-pid") && args.contains("--proc /proc") && !args.contains("--new-session"));
+        assert!(args.ends_with(&format!("-- /usr/local/bin/agent {flags} --model model-1")));
+        let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..program() };
+        assert!(interactive(profile, &unsafe_home, &state, &checkout, id).is_err());
+    }
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn mounts_refuse_links_including_dangling_and_intermediate_ones() {
+    let home = scratch("mounts");
+    let state = scratch_in(&home, "state");
+    let checkout = scratch_in(&state, "checkout");
+    let login = scratch_in(&home, "login");
+    let build = || contained(&home, &state, &checkout, &home.join("runtime"), Some(&login), None, true, &directory);
+    let args = build().unwrap();
+    let p = login.to_str().unwrap();
+    assert!(args.windows(3).any(|w| w == ["--bind", p, p]));
+    for name in [".ssh", ".config", ".local", ".cache"] {
+        let path = home.join(name);
+        std::os::unix::fs::symlink(&state, &path).unwrap();
+        assert!(build().is_err());
+        fs::remove_file(&path).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("missing"), home.join(".ssh")).unwrap();
+    assert!(build().is_err());
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

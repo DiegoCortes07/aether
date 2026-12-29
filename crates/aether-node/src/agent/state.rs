@@ -34,6 +34,8 @@ pub(super) struct StatusRecord {
     pub attempt: u32,
     pub epoch: u64,
     pub spec_sha: String,
+    #[serde(default)]
+    pub visit: u64,
     pub state: String,
     pub reason: Option<String>,
     pub quota_until_ms: Option<u64>,
@@ -44,6 +46,7 @@ impl StatusRecord {
     fn matches(&self, run: &str, digest: &str) -> bool {
         self.version == VERSION && self.run == run && self.attempt == 1
             && self.epoch == 1 && self.spec_sha == digest
+            && self.visit <= 10_000 && (self.state != "attended" || self.visit > 0)
             && aether_run::agent::activity::valid_state(&self.state, self.reason.as_deref(), self.exit_code)
     }
 }
@@ -122,7 +125,7 @@ impl AgentNode {
         };
         let status = StatusRecord {
             version: VERSION, run: run.id.clone(), attempt: 1, epoch: 1, spec_sha: digest,
-            state: "accepted".into(), reason: None, quota_until_ms: None, exit_code: None,
+            visit: 0, state: "accepted".into(), reason: None, quota_until_ms: None, exit_code: None,
         };
         write_json_atomic(&dir, "owner.json", &identity)?;
         write_bytes_atomic(&dir, "spec.json", wire.as_bytes())?;
@@ -204,7 +207,7 @@ impl AgentNode {
         }
         let cancelled = StatusRecord {
             version: VERSION, run: run.into(), attempt: 1, epoch: 1, spec_sha: digest.into(),
-            state: "ended".into(), reason: Some("cancelled".into()), quota_until_ms: None, exit_code: None,
+            visit: 0, state: "ended".into(), reason: Some("cancelled".into()), quota_until_ms: None, exit_code: None,
         };
         write_json_atomic(&dir, run, &cancelled)?;
         Ok(Some(cancelled))
@@ -219,10 +222,10 @@ impl AgentNode {
             if !valid_run(id) || !private_dir(&entry.path()) { return true; }
             let path = self.run_dir(id, 1);
             if !private_dir(&path) { return true; }
-            // Ended and explicitly suspended attempts no longer own the worker.
+            // Attended, ended and explicitly suspended attempts no longer own the worker.
             // Neither needs to retain a current project grant forever.
             read_json::<StatusRecord>(&path.join("status.json")).map_or(true, |s| {
-                !matches!(s.state.as_str(), "ended" | "suspended")
+                !matches!(s.state.as_str(), "ended" | "suspended" | "attended")
                     || !lower_hex(&s.spec_sha, 64) || !s.matches(id, &s.spec_sha)
             })
         })

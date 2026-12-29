@@ -15,7 +15,7 @@ pub struct Event {
 
 pub fn valid_state(state: &str, reason: Option<&str>, code: Option<i32>) -> bool {
     matches!((state, reason, code),
-        ("accepted" | "running" | "stopping", None, None)
+        ("accepted" | "running" | "attended" | "stopping", None, None)
         | ("waiting", Some("quota"), Some(1..=255))
         | ("suspended", Some("quota_checkpoint"), Some(1..=255))
         | ("ended", Some("completed"), Some(0))
@@ -29,7 +29,9 @@ fn follows(previous: &Event, current: &Event, complete: bool) -> bool {
     match (previous.state.as_str(), current.state.as_str(), current.reason.as_deref()) {
         ("accepted", "running", _) | ("accepted", "ended", Some("cancelled")) => true,
         ("accepted", "ended", Some("agent_failed")) if current.exit_code.is_none() => true,
-        ("running", "waiting" | "stopping", _) => true,
+        ("running", "waiting" | "stopping" | "attended", _) => true,
+        ("ended", "attended", _) => previous.reason.as_deref() == Some("completed"),
+        ("attended", "stopping", _) | ("attended", "ended", Some("completed" | "agent_failed")) => true,
         ("running", "ended", Some("agent_failed" | "completed")) => true,
         ("waiting", "ended", Some("quota_stopped_by_user"))
         | ("waiting", "suspended", Some("quota_checkpoint")) => previous.exit_code == current.exit_code,
@@ -123,5 +125,22 @@ mod tests {
         }
         assert!(!valid_history(&[], true));
         assert!(valid_history(&[], false));
+    }
+}
+
+#[test]
+fn attended_visits_require_a_running_or_successful_predecessor() {
+    let event = |seq, state: &str, reason: Option<&str>, exit_code| Event {
+        seq, at_ms: seq, state: state.into(), reason: reason.map(String::from), exit_code,
+    };
+    let accepted = event(1, "accepted", None, None);
+    let running = event(2, "running", None, None);
+    let visit = event(3, "attended", None, None);
+    let done = event(4, "ended", Some("completed"), Some(0));
+    assert!(valid_history(&[accepted.clone(),running.clone(),visit.clone(),done,
+        event(5,"attended",None,None),event(6,"stopping",None,None),event(7,"ended",Some("cancelled"),None)], true));
+    for reason in ["cancelled", "agent_failed"] {
+        assert!(!valid_history(&[accepted.clone(),running.clone(),event(3,"ended",Some(reason),None),
+            event(4,"attended",None,None)], false));
     }
 }

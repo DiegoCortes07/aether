@@ -11,7 +11,7 @@ El comando forzado debe ser exactamente uno de estos:
 /usr/local/bin/aether-node gate --client <64 hex minúsculas> --role agent
 ```
 
-`SSH_ORIGINAL_COMMAND` debe coincidir byte por byte con `/usr/local/bin/aether-node serve`, sin argumentos. La puerta lee una solicitud JSON externa, con un límite de 1 MiB que incluye el sobre y la solicitud interior:
+En canales sin terminal, `SSH_ORIGINAL_COMMAND` debe coincidir byte por byte con `/usr/local/bin/aether-node serve`, sin argumentos. La puerta lee una solicitud JSON externa, con un límite de 1 MiB que incluye el sobre y la solicitud interior:
 
 ```json
 {"gate":2,"registry":"<64 hex minúsculas>","rid":1,"request":"<JSON v1 como string>","sent_ms":1798405194000,"state_id":"<64 hex minúsculas>"}
@@ -22,6 +22,18 @@ El comando forzado debe ser exactamente uno de estos:
 La diferencia absoluta entre el reloj del nodo y `sent_ms` no puede superar 120 000 ms para `hello`, `probe`, `put`, las consultas `preflight`, `agent_preflight` y `storage`, o los arranques. Una diferencia mayor —o reloj no disponible— devuelve `denied/clock_doubtful` antes de trabajo nuevo. Estado, cancelación y recuperación de resultados pueden seguir consultándose solo si el `state_id` coincide. Un reinicio del sistema no basta por sí solo para declarar perdido un trabajo.
 
 El sobre no admite campos desconocidos ni duplicados; la cabecera interior también rechaza claves duplicadas, incluida `op`. El registro distinto se responde primero con el error v1 `denied/other_registry` y no carga ni ejecuta el servicio. Tras validar, se conservan los bytes originales de la solicitud interior para el despachador v1. Una forma incorrecta no habilita el protocolo anterior.
+
+## Terminal del agente
+
+Solo la clave restringida de un agente con `pty` y `terminal: true` admite una segunda orden exacta, con terminal tanto en la entrada como en la salida:
+
+```text
+/usr/local/bin/aether-node attach --client <registro> --state <estado> --run <encargo> --spec <huella>
+```
+
+Todos los campos son hexadecimales en minúscula, de 64 caracteres salvo el encargo (32). No se aceptan comillas, espacios extra, rutas, reenvíos ni un intérprete. Se comprueban registro, estado, encargo, autorización, política, arranque de Linux y plazo. No se elige una conversación desde SSH: se recupera del registro del intento.
+
+La capacidad opcional `attach` permite mirar y, tras confirmación escrita en la terminal, tomar el control de un encargo en marcha o terminado correctamente. La unidad independiente conserva hasta 256 KiB de salida en memoria si se corta la conexión, sin ampliar el plazo aprobado. El estado interno `attended` se comunica como `running` por `agent_status`. La consulta `agent_visit` lleva la identidad de `agent_status` y devuelve `visit` y `state` (running, completed o unavailable). El número de visita en `agent_result` y `agent_recv` es opcional: si se indica, debe coincidir con la visita que produjo ese resultado. Cada visita se sella por separado.
 
 ## Límites
 

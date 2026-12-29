@@ -1430,6 +1430,7 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
         [command] if command == "agent-serve" => {
             if !gate::local_only() { 2 } else { agent::cli(args, input, output) }
         }
+        [command, ..] if command == "agent-terminal" && gate::local_only() => agent::cli(args, input, output),
         [command, ..] if command == "agent-exec" => {
             agent::cli(args, input, output)
         }

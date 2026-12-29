@@ -13,7 +13,7 @@ fn policy() -> AgentPolicy {
     AgentPolicy {
         version: VERSION, machine: "codex-lab".into(), session_alias: "operator-session".into(),
         codex_version: "codex 0.1.2".into(), codex_path: PathBuf::from("/usr/local/bin/codex"), codex_home: Some(PathBuf::from("/home/agent/.codex")),
-        model: "gpt-6-sol".into(), agents: BTreeMap::new(), network: true, spending: false,
+        model: "gpt-6-sol".into(), agents: BTreeMap::new(), terminal: false, network: true, spending: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/tmp/not-used.git"), allow_import: false })]),
     }
 }

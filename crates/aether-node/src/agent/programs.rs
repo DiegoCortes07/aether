@@ -1,8 +1,11 @@
 //! The four agents a policy can allow: how each one is described, started without a screen, contained and judged.
 //! Every flag is fixed here. Nothing in this file comes from the client except the summary sent through standard input.
 
+mod session;
 #[cfg(test)]
 mod tests;
+
+pub(super) use session::session;
 
 use super::{quota, AgentPolicy};
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
@@ -23,7 +26,7 @@ const MAX_LINE: u64 = 4 * 1024 * 1024;
 /// Claude must confine its own commands or refuse to start: writes stay in the checkout and commands have no network.
 const CLAUDE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
 
-/// Folders of the account that Antigravity and Gentle Shell keep using; the rest of the home is read-only to them.
+/// Login and cache folders retained inside containment; the rest of the account stays read-only.
 const WRITABLE_HOME: [&str; 7] = [".gemini", ".gentle-shell", ".pi", ".claude", ".codex", ".cache", ".local/share/gentle-shell"];
 
 /// One agent of the policy.
@@ -118,21 +121,29 @@ fn search_path(profile: &str) -> String {
     if profile == PROFILE_GENTLE_SHELL { format!("/usr/bin:/bin:{}/.local/bin", super::home()) } else { "/usr/bin:/bin".into() }
 }
 
-fn arguments(profile: &str, program: &AgentProgram) -> Result<Vec<String>, String> {
+fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessions: &str) -> Result<Vec<String>, String> {
     let model = program.model.as_str();
-    let args: Vec<&str> = match profile {
-        PROFILE_CODEX => vec!["exec", "--json", "--sandbox", "workspace-write", "--model", model, "-"],
-        PROFILE_CLAUDE => vec!["--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
+    let args: Vec<&str> = match (profile, resume) {
+        (PROFILE_CODEX, Some(id)) => vec!["resume", id, "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--model", model],
+        (PROFILE_CLAUDE, Some(id)) => vec!["--resume", id, "--permission-mode", "acceptEdits", "--strict-mcp-config",
+            "--settings", CLAUDE_SETTINGS, "--model", model],
+        (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "accept-edits", "--sandbox", "--model", model],
+        (PROFILE_CODEX, None) => vec!["exec", "--json", "--sandbox", "workspace-write", "--model", model, "-"],
+        (PROFILE_CLAUDE, None) => vec!["--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
             "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--strict-mcp-config",
-            "--no-session-persistence", "--settings", CLAUDE_SETTINGS, "--model", model],
-        PROFILE_ANTIGRAVITY => vec!["--input-format", "stream-json", "--output-format", "stream-json",
+            "--settings", CLAUDE_SETTINGS, "--model", model],
+        (PROFILE_ANTIGRAVITY, None) => vec!["--input-format", "stream-json", "--output-format", "stream-json",
             "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model],
-        PROFILE_GENTLE_SHELL => {
+        (PROFILE_GENTLE_SHELL, _) => {
             let mut args = match &program.home {
                 Some(home) => vec!["--home", home.to_str().ok_or("agent home is not text")?],
                 None => vec!["--isolated"],
             };
-            args.extend(["--", "--print", "--mode", "json", "--no-session", "--no-mcp", "--model", model]);
+            args.push("--");
+            if resume.is_none() { args.extend(["--print", "--mode", "json"]); }
+            args.extend(["--session-dir", sessions]);
+            if let Some(id) = resume { args.extend(["--session", id]); }
+            args.extend(["--no-mcp", "--model", model]);
             args
         }
         _ => return Err("unknown agent".into()),
@@ -148,35 +159,101 @@ pub(super) fn input(profile: &str, summary: &str) -> Vec<u8> {
     line
 }
 
-/// Gentle Shell has no confinement of its own and the one of Antigravity is not documented, so the node adds one: the
-/// system and the account are read-only, and its policy, the other runs, the SSH access and the session bus (which could
-/// start processes outside this unit) are not there.
-fn contained(home: &Path, state: &Path, checkout: &Path, runtime: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<String> {
+const UNSAFE_MOUNT: &str = "unsafe agent mount";
+
+/// Missing optional folders are fine; a link (including a dangling one) is never a missing folder.
+fn directory(path: &Path) -> Result<bool, String> {
+    if !path.is_absolute() || path.to_str().is_none() { return Err(UNSAFE_MOUNT.into()); }
+    let mut current = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        let std::path::Component::Normal(part) = component else { return Err(UNSAFE_MOUNT.into()) };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            _ => return Err(UNSAFE_MOUNT.into()),
+        }
+    }
+    Ok(true)
+}
+
+/// Hide the host's processes as well as its files: a host /proc/PID/root could reopen a masked path.
+fn contained(home: &Path, state: &Path, checkout: &Path, runtime: &Path, login: Option<&Path>, sessions: Option<&Path>,
+    tty: bool, exists: &dyn Fn(&Path) -> Result<bool, String>) -> Result<Vec<String>, String> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
-    let mut args: Vec<String> = ["--die-with-parent", "--new-session", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp"]
-        .map(str::to_owned).to_vec();
-    for folder in WRITABLE_HOME.iter().map(|name| home.join(name)).filter(|folder| exists(folder)) {
+    if home == Path::new("/") || !exists(home)? || !exists(state)? || !exists(checkout)? || !checkout.starts_with(state) {
+        return Err(UNSAFE_MOUNT.into());
+    }
+    let hidden = [state.to_path_buf(), home.join(".config/aether-node-agent"), home.join(".ssh"), runtime.to_path_buf()];
+    let mut args: Vec<String> = ["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc",
+        "--dev", "/dev", "--bind", "/tmp", "/tmp"].map(str::to_owned).to_vec();
+    if !tty { args.push("--new-session".into()); }
+    let mut folders = WRITABLE_HOME.map(|name| home.join(name)).to_vec();
+    if let Some(login) = login {
+        use std::os::unix::fs::MetadataExt;
+        // A custom login must not reintroduce the host procfs or grant writes to a shared tree.
+        if !exists(login)? || home.starts_with(login) || ["/proc", "/dev", "/sys"].iter().any(|p| login.starts_with(p)) {
+            return Err(UNSAFE_MOUNT.into());
+        }
+        let meta = std::fs::symlink_metadata(login).map_err(|_| UNSAFE_MOUNT)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(UNSAFE_MOUNT.into());
+        }
+        if !folders.iter().any(|p| login.starts_with(p)) { folders.push(login.into()); }
+    }
+    for folder in folders {
+        if !exists(&folder)? { continue; }
+        if hidden.iter().any(|p| folder.starts_with(p) || p.starts_with(&folder)) { return Err(UNSAFE_MOUNT.into()); }
         args.extend(["--bind".into(), text(&folder), text(&folder)]);
     }
-    for hidden in [state.to_path_buf(), home.join(".config/aether-node-agent"), home.join(".ssh"), runtime.to_path_buf()] {
-        if exists(&hidden) { args.extend(["--tmpfs".into(), text(&hidden)]); }
+    for path in hidden {
+        if exists(&path)? { args.extend(["--tmpfs".into(), text(&path)]); }
     }
-    args.extend(["--bind".into(), text(checkout), text(checkout), "--chdir".into(), text(checkout), "--".into()]);
-    args
+    for path in sessions.into_iter().chain([checkout]) {
+        if !exists(path)? { return Err(UNSAFE_MOUNT.into()); }
+        args.extend(["--bind".into(), text(path), text(path)]);
+    }
+    args.extend(["--chdir".into(), text(checkout), "--".into()]);
+    Ok(args)
 }
 
 /// The process of one attempt, still without input or output. No shell, resumed session, key or variable of the client.
 pub(super) fn command(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path) -> Result<Command, String> {
+    build(profile, program, state, checkout, None)
+}
+
+pub(super) fn interactive(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, id: &str) -> Result<Command, String> {
+    if !session::valid(id) { return Err("invalid agent session".into()); }
+    build(profile, program, state, checkout, Some(id))
+}
+
+fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, resume: Option<&str>) -> Result<Command, String> {
+    program.validate(profile)?;
     let home = super::home();
-    let mut command = if matches!(profile, PROFILE_ANTIGRAVITY | PROFILE_GENTLE_SHELL) {
-        if !Path::new(BWRAP).is_file() { return Err("bubblewrap is required to contain this agent".into()); }
+    let tty = resume.is_some();
+    let mut sessions = None;
+    let mut command = if tty || matches!(profile, PROFILE_ANTIGRAVITY | PROFILE_GENTLE_SHELL) {
+        if !std::fs::symlink_metadata(BWRAP).is_ok_and(|meta| meta.is_file()) {
+            return Err("bubblewrap is required to contain this agent".into());
+        }
+        if !directory(checkout)? || !checkout.starts_with(state) || checkout == state || !directory(Path::new("/tmp"))? {
+            return Err(UNSAFE_MOUNT.into());
+        }
+        if profile == PROFILE_GENTLE_SHELL {
+            let path = checkout.with_file_name("sessions");
+            if !tty { super::ensure_private_dir(&path)?; }
+            if !crate::private_state::safe_directory_chain(&path, &path) { return Err(UNSAFE_MOUNT.into()); }
+            sessions = Some(path);
+        }
         let mut command = Command::new(BWRAP);
-        command.args(contained(Path::new(&home), state, checkout, Path::new(&super::runtime_dir()), &|path| path.is_dir()))
-            .arg(&program.path);
+        command.args(contained(Path::new(&home), state, checkout, Path::new(&super::runtime_dir()),
+            program.home.as_deref(), sessions.as_deref(), tty, &directory)?).arg(&program.path);
         command
     } else { Command::new(&program.path) };
-    command.args(arguments(profile, program)?).current_dir(checkout).env_clear()
+    let dir = sessions.as_deref().unwrap_or(Path::new("")).to_str().ok_or(UNSAFE_MOUNT)?;
+    command.args(arguments(profile, program, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
+    if tty { command.env("TERM", "xterm-256color"); }
     match (profile, &program.home) {
         (PROFILE_CODEX, Some(folder)) => { command.env("CODEX_HOME", folder); }
         (PROFILE_CLAUDE, Some(folder)) => { command.env("CLAUDE_CONFIG_DIR", folder); }

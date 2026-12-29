@@ -45,7 +45,9 @@ home. No browser login, cloud resource, or account is created by Aether.
    `version` is optional there: these programs update themselves, so the node reports
    the installed version and each start must name the one installed at that moment.
    `home` selects another login folder for Claude and Gentle Shell. Antigravity and
-   Gentle Shell need `/usr/bin/bwrap`.
+   Gentle Shell need `/usr/bin/bwrap`. So does every agent when resumed interactively.
+   The optional `terminal` policy flag defaults to `false`; enable it only for a
+   trusted operator allowed to interact with the account's agents.
 4. Provision a dedicated SSH key whose forced command is
    `/usr/local/bin/aether-node gate --client <registry> --role agent` as shown by
    `/equipos preparar <alias> agent`. Disable forwarding and
@@ -57,7 +59,7 @@ home. No browser login, cloud resource, or account is created by Aether.
 
 ## Protocol and execution
 
-Each forced command accepts one bounded JSON v1 request and EOF. A probe reports role `agent`,
+Each `serve` command accepts one bounded JSON v1 request and EOF. A probe reports role `agent`,
 allowlisted projects, `aether-node`, `codex`, and `git`, exact Codex version,
 operator session alias, explicit model/network policy, and `spending: false`.
 The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
@@ -156,10 +158,11 @@ Aether does not rewrite the operator's mirror or relax the service limit.
 | Codex | `exec --json --sandbox workspace-write` | its own: writes in the checkout, commands without network |
 | Claude | `--print --output-format stream-json --permission-mode acceptEdits` | its own sandbox, required: it refuses to start without it and cannot leave it |
 | Antigravity | `--input-format stream-json --mode accept-edits --sandbox` | its own terminal sandbox inside the one of the node |
-| Gentle Shell | `-- --print --mode json --no-session` | only the one of the node |
+| Gentle Shell | `-- --print --mode json --session-dir <attempt>/sessions --no-mcp` | only the one of the node |
 
 The confinement of the node uses `bwrap`: the system and the account are read-only
-except the checkout, the temporary folder and the login folders of the agents. The
+except the checkout, the temporary folder, the login folders of the agents and
+Gentle Shell's private session directory for this attempt. The
 node policy, the other runs, `~/.ssh` and the session bus are not there. It does
 **not** cut the network, so a command started by Gentle Shell can reach the internet
 and read the login of its own account. Use a dedicated account.
@@ -172,10 +175,30 @@ very long session loses ordinary events instead of stopping at the size limit.
 A changed policy starts nothing that was approved under the previous one. Runs that
 were already there can still be followed, cancelled and collected.
 
+## Resuming an agent
+
+Each start still creates a fresh conversation. Conversations persist on the VM,
+including Claude's normal session history. Gentle Shell stores its history beside
+rather than inside the checkout. Neither a session path nor a resume ID is a
+client option. The node takes the first valid UUID from this attempt's private
+`agent.log` (up to 64 MiB): Codex `thread.started.thread_id`, Claude `session_id`,
+Antigravity `conversation_id` or Gentle Shell `session.id`. Without it the node
+cannot resume; it does not start another conversation instead.
+
+All interactive profiles keep the policy model and run under bubblewrap with a
+private PID namespace and fresh `/proc`, retaining the controlling terminal.
+The node refuses linked mount paths or a missing bubblewrap binary.
+
+| Agent | Interactive arguments (plus `--model <model>`) |
+|---|---|
+| Codex | `resume <id> --sandbox workspace-write --ask-for-approval on-request` |
+| Claude | `--resume <id> --permission-mode acceptEdits --strict-mcp-config --settings <required sandbox>` |
+| Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
+| Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
+
 ## Limits
 
-- These are one-shot profiles, not a general CLI runner or session
-  migration mechanism.
+- These profiles are not a general CLI runner or session migration mechanism.
 - Claude, Antigravity and Gentle Shell were tried without a screen on a PC. Their
   confinement on a node with a real login is still to be observed.
 - No real Codex session, SSH connection, or remote account was accessed during
