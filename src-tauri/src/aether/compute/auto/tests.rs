@@ -448,6 +448,42 @@ fn what_changed_after_the_card_starts_nothing() {
 }
 
 #[test]
+fn a_grant_replaced_between_check_and_packing_receives_no_frame() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("claude"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    let other = Store::open(&cloud.temp.0.join("data")).unwrap();
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    cloud.seen.take();
+    let say = |text: &str| {
+        if text.starts_with("enviando el código") {
+            let grant = machines::get_grant(&other.conn, "nube", &cloud.project).unwrap().revision;
+            let off = machines::set_grant(&other.conn, "nube", &cloud.project, Role::Agent, false, grant, 7).unwrap();
+            machines::set_grant(&other.conn, "nube", &cloud.project, Role::Agent, true, off, 8).unwrap();
+        }
+    };
+    let why = cloud.with(|io| launch(&mut db, &repo, &plan, &Io { say: &say, ..*io })).unwrap_err();
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube"]);
+    assert_eq!(why, "el envío, el permiso o la copia del proyecto cambió o venció; no se enviaron más datos");
+    assert!(cloud.sent.borrow().is_empty());
+    let fresh = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_eq!(start(&cloud, &mut db, &fresh).unwrap().phase, Phase::Active);
+}
+
+#[test]
+fn a_node_without_sources_cannot_receive_a_chat_upload_even_after_approval() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("codex"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    cloud.caps.borrow_mut().retain(|cap| *cap != "sources");
+    cloud.seen.take();
+    assert!(ask(&cloud, &mut db, &work, None).unwrap_err().contains("anterior a este"));
+    assert_eq!(start(&cloud, &mut db, &plan).unwrap_err(), format!("«nube» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "hello nube", "probe nube"]);
+    assert!(cloud.sent.borrow().is_empty());
+}
+
+#[test]
 fn the_code_continues_after_a_cut_and_nothing_runs_without_it() {
     let (cloud, mut db) = lab(VM);
     let work = Work::agent(Some("codex"), "Revisa").unwrap();

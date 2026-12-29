@@ -66,13 +66,22 @@ pub(super) struct Contents { pub sha256:String, pub bytes:u64, pub commits:usize
 /// finished, it is closed here so it does not hold the machine: nothing runs from an upload.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transfer(
-    db:&mut Store, repo:&Checkout<'_>, project:&str, machine:&str, commit:&str, base:Option<&str>, shown:&Contents,
+    db:&mut Store, repo:&Checkout<'_>, project:&str, mut approved:Target, commit:&str, base:Option<&str>, shown:&Contents,
     now:&dyn Fn()->u64, request:&Transport<'_>, retry:&dyn Fn()->bool,
 ) -> Result<(),String> {
-    let mut words = vec![machine,commit];
+    let mut words = vec![approved.machine.as_str(),commit];
     if let Some(base) = base { words.extend(["desde",base]); }
     let mut r = propose(db,repo,project,&words,now())?;
     let saved = route(&r)?;
+    // A pack has its own manifest and names the account's default agent, not
+    // necessarily the requested one. Pin everything else, including the exact
+    // machine revision checked at launch. reserve checks it again at claim.
+    approved.wire_sha.clone_from(&saved.target.wire_sha);
+    approved.profile.clone_from(&saved.target.profile);
+    if saved.target != approved {
+        db.request_stop(&r,now())?;
+        return Err(CHANGED.into());
+    }
     if (&saved.manifest.sha256,saved.manifest.bytes,saved.commits) != (&shown.sha256,shown.bytes,shown.commits) {
         db.request_stop(&r,now())?;
         return Err("lo que habría que enviar ya no es lo que mostraba la tarjeta; pídelo otra vez".into());

@@ -96,8 +96,12 @@ impl Job {
     }
 
     /// What the program of the machine has to know, besides the job itself.
-    fn needs(&self) -> [&'static str; 2] {
-        match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] }
+    fn check_caps(&self, name: &str, caps: &[String]) -> Result<(), String> {
+        let needs = match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] };
+        if !needs.iter().all(|need| caps.iter().any(|cap| cap == need)) {
+            return Err(format!("«{name}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
+        }
+        Ok(())
     }
 }
 
@@ -311,9 +315,7 @@ fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, job: Job, machin
     // Asking renews the record of the machine, and anything being sent to it would stop.
     if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
     let checked = equipos::check(db, machine, (io.now)(), io.request)?;
-    if !job.needs().iter().all(|need| checked.caps.iter().any(|cap| cap == need)) {
-        return Err(format!("«{name}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
-    }
+    job.check_caps(name, &checked.caps)?;
     let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
     match target.capacity(&db.conn, &source.project)? {
         Capacity::Clear => {}
@@ -405,10 +407,12 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
     let machine = machines::get(&db.conn, name)?.ok_or(CHANGED)?;
     let checked = equipos::check(db, &machine, (io.now)(), io.request).map_err(|why| explain(name, why))?;
-    if !plan.approves(bind(db, source, job, name, (io.now)())?.0) { return Err(CHANGED.into()); }
+    job.check_caps(name, &checked.caps)?;
+    let approved = bind(db, source, job, name, (io.now)())?.0;
+    if !plan.approves(approved.clone()) { return Err(CHANGED.into()); }
     if let Some(Shipment { base, contents }) = send {
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
-        upload::transfer(db, repo, &source.project, name, &source.commit, base.as_deref(), contents, io.now, io.request,
+        upload::transfer(db, repo, &source.project, approved, &source.commit, base.as_deref(), contents, io.now, io.request,
             &|| (io.wait)(Duration::from_secs(10))).map_err(|why| explain(name, why))?;
     }
     (io.say)("arrancando el trabajo");
