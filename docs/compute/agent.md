@@ -137,7 +137,11 @@ prove termination. Input writes and child supervision are deadline-aware; a
 clock failure or expiry stops the child and exits the wrapper so systemd kills
 the remaining unit cgroup. The worker cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
-JSON log, at 64 MiB. It is not a total disk quota.
+JSON log, at 64 MiB. It is not a total disk quota. For interactive Codex,
+the node starts the configured program with `SIGXFSZ` ignored. A direct
+executable that keeps this setting can handle `EFBIG` instead of being killed
+by a write past the limit. The write still fails. Launchers such as Node.js
+can reset signal handling in their children. Automatic jobs are unchanged.
 
 The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a

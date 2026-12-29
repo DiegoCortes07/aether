@@ -254,6 +254,23 @@ fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, r
     command.args(arguments(profile, program, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
     if tty { command.env("TERM", "xterm-256color"); }
+    if tty && profile == PROFILE_CODEX {
+        // Let Codex handle EFBIG on a full log instead of losing the entire
+        // terminal to SIGXFSZ. The unit's hard and soft file limits still apply.
+        use std::os::unix::process::CommandExt;
+        // SAFETY: change only the child, using async-signal-safe operations before exec.
+        unsafe {
+            command.pre_exec(|| {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_IGN;
+                if libc::sigemptyset(&mut action.sa_mask) != 0
+                    || libc::sigaction(libc::SIGXFSZ, &action, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     match (profile, &program.home) {
         (PROFILE_CODEX, Some(folder)) => { command.env("CODEX_HOME", folder); }
         (PROFILE_CLAUDE, Some(folder)) => { command.env("CLAUDE_CONFIG_DIR", folder); }

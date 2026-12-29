@@ -196,6 +196,41 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
 }
 
 #[test]
+fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
+    use std::os::unix::process::CommandExt;
+
+    // As for containment itself, execution requires a host permitting user namespaces.
+    if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
+        .status().is_ok_and(|s| s.success()) {
+        eprintln!("bubblewrap unavailable: cannot exercise interactive Codex");
+        return;
+    }
+    let state = scratch("fsize");
+    let checkout = scratch_in(&state, "checkout");
+    let path = checkout.join("codex");
+    fs::write(&path, b"#!/bin/sh\nif printf x 2>/dev/null >> full; then exit 2; fi\nprintf continued\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let full = checkout.join("full");
+    fs::write(&full, b"1234").unwrap();
+    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, &state, &checkout,
+        "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 4, rlim_max: 4 };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    let after = fs::read(full).unwrap();
+    fs::remove_dir_all(state).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"continued");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(after, b"1234");
+}
+
+#[test]
 fn mounts_refuse_links_including_dangling_and_intermediate_ones() {
     let home = scratch("mounts");
     let state = scratch_in(&home, "state");
