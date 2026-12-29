@@ -10,7 +10,7 @@ fn opencode_picker_prefers_a_requested_or_recommended_model_and_allows_no_model(
         (vec![model.into()], Some(model.into()), model),
         (Vec::new(), None, ""),
     ] {
-        let mut picker = Picker::for_launch(crate::aether::LaunchSelection {
+        let mut picker = Picker::for_local_launch(crate::aether::LaunchSelection {
             program: "opencode".into(), id: "launch".into(),
             catalog_available: !models.is_empty(),
             recommended: (!models.is_empty()).then(|| model.into()),

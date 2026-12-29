@@ -4349,13 +4349,17 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let Some(id) = picker.launch_id().map(str::to_owned) else { return };
     let id = id.as_str();
     match action {
-        // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
-        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
-        // whole confirmation of what the picker said: the agent starts, with those risks authorized by it.
+        // Enter chooses on the last step: the local model at once, or for Gentle Shell after its profile and model;
+        // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
-                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
+                match chosen.location {
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref()),
+                    provider::Location::Local => {
+                        let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
+                        panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
+                    }
+                }
             }
         }
         Action::ModalClose => {

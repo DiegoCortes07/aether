@@ -208,7 +208,11 @@ pub(super) struct Launch {
     /// The agent of the open tab, for a choice with agent tabs: it is what launches, whichever agent the request named.
     /// `None` without tabs: the request's own agent.
     pub(super) program: Option<String>,
+    pub(super) location: Location,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Location { #[default] Local, VirtualMachine }
 
 /// The keys of a launch choice's step that another step, or a question in the chat, follows, in its bottom border (as wide
 /// as the last step's).
@@ -217,6 +221,7 @@ const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 const LAUNCH_HINT: &str = "Enter lanza · Esc cancela";
 /// The same for a task with a risk (`Head::Risk`), which that Enter authorizes too.
 const LAUNCH_RISK_HINT: &str = "Enter autoriza y lanza · Esc cancela";
+const VM_LAUNCH_HINT: &str = "Enter pide aprobación de nube · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente";
 /// What heads the lines that say what the agent of a launch choice is for, and the most lines of them (a longer one
@@ -681,6 +686,11 @@ pub(super) struct Picker {
     /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
     /// followed by the effort of the model chosen.
     effort_choice: Option<EffortChoice>,
+    /// Before the local model picker: the explicit choice between this PC and the prepared VM. The VM uses its own
+    /// configured model, so choosing it must not offer local models first.
+    location_step: bool,
+    after_location: Option<ModelStep>,
+    cloud_available: bool,
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
@@ -748,7 +758,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, after_location: None, cloud_available: false, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -800,6 +810,25 @@ impl Picker {
         picker.tab = tab;
         picker.purpose = purpose;
         picker.facts = facts;
+        if !picker.facts.queued.is_empty() || !picker.facts.danger.is_empty() {
+            picker.cloud_available = false;
+            if let Some(step) = picker.models.as_mut() {
+                step.rows.truncate(1);
+                step.note = Some(if !picker.facts.queued.is_empty() {
+                    "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
+                } else {
+                    "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
+                });
+            }
+        }
+        picker
+    }
+
+    /// Existing picker tests concerned with local model selection answer the new, default-local location first.
+    #[cfg(test)]
+    pub(super) fn for_local_launch(view: crate::aether::LaunchSelection) -> Self {
+        let mut picker = Self::for_launch(view);
+        let _ = picker.launch_enter();
         picker
     }
 
@@ -822,7 +851,7 @@ impl Picker {
     /// launching settles: what else starts or goes with the agent was not said, so the choice is only a choice and the chat
     /// asks for the rest.
     pub(super) fn launch_accepts(&self) -> Option<&[String]> {
-        self.told.get().then_some(self.facts.danger.as_slice())
+        (!self.location_step && self.told.get()).then_some(self.facts.danger.as_slice())
     }
 
     /// Draws this picker on a screen of its own, as the loop does before it waits for a key: what Enter settles is what the
@@ -839,8 +868,10 @@ impl Picker {
         let len = self.tabs.len();
         if len < 2 || self.launch_id().is_none() { return false; }
         let tab = if forward { (self.tab + 1) % len } else { (self.tab + len - 1) % len };
+        let choosing_location = self.location_step;
         let tabs = std::mem::take(&mut self.tabs);
         let mut next = Self::launch_choice(tabs[tab].clone());
+        if !choosing_location { let _ = next.launch_enter(); }
         next.purpose = std::mem::take(&mut self.purpose);
         next.facts = std::mem::take(&mut self.facts);
         next.settles = self.settles;
@@ -857,6 +888,7 @@ impl Picker {
 
     /// The choice of one agent, without tabs.
     fn launch_choice(mut view: crate::aether::LaunchSelection) -> Self {
+        let id = view.id.clone();
         if let Some(catalog) = view.catalog_note.take() {
             view.note = Some(match view.note {
                 Some(note) => format!("{note} · {catalog}"),
@@ -866,7 +898,7 @@ impl Picker {
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
             let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, brief: view.brief, profile: None, model: None };
-            return Self { flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) };
+            return Self::with_location(Self { cloud_available: view.cloud_available, flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) }, id, label, view.cloud_note);
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
         let brand = select::brand(&view.program);
@@ -901,7 +933,23 @@ impl Picker {
         let step = ModelStep { engine, brand: Some(brand), rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, path: if effort_choice.is_some() { path(Vec::new(), &EFFORT_STEPS) } else { Vec::new() },
             why: view.brief, more: effort_choice.is_some(), filter };
-        Self { effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }
+        Self::with_location(Self { cloud_available: view.cloud_available, effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }, id, label, view.cloud_note)
+    }
+
+    fn with_location(mut picker: Self, id: String, label: &str, cloud_note: Option<String>) -> Self {
+        let model_step = picker.models.take().expect("launch choices have a model step");
+        picker.location_step = true;
+        picker.after_location = Some(model_step);
+        let mut rows = vec![ModelRow::plain("local", "Este PC")];
+        if picker.cloud_available { rows.push(ModelRow::plain("vm", "Máquina virtual")); }
+        picker.models = Some(ModelStep {
+            engine: "gentle-shell", brand: None,
+            rows,
+            saved: Some("local".into()), cursor: 0, top: Cell::new(0), query: None,
+            list: None, launch: Some((id, format!("Lugar de inicio · {label}"))), note: (!picker.cloud_available).then(|| cloud_note.unwrap_or_else(|| "La máquina virtual no se ofrece para esta solicitud.".into())),
+            path: Vec::new(), why: String::new(), more: false, filter: None,
+        });
+        picker
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
@@ -927,21 +975,28 @@ impl Picker {
         let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
         let name = step.current()?.name.to_string();
+        if self.location_step {
+            if name == "vm" { return Some(Launch { model: String::new(), rest: None, program, location: Location::VirtualMachine }); }
+            self.location_step = false;
+            self.models = self.after_location.take();
+            self.notice = None;
+            return None;
+        }
         if let Some(choice) = self.effort_choice.as_mut() {
             // The effort step: the model chosen with this level (empty: the model's default) and no profile.
-            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program }) }
+            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program, location: Location::Local }) }
             // A model without levels launches as before; any other opens its effort step.
-            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program }) }
+            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program, location: Location::Local }) }
             self.models = Some(choice.step(&name));
             choice.model = Some(name);
             self.notice = None;
             return None;
         }
-        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
+        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program, location: Location::Local }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
             (Some(_), None) => flow.model = Some(name),
-            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program }),
+            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program, location: Location::Local }),
         }
         self.models = Some(flow.step());
         self.notice = None;
@@ -1395,6 +1450,9 @@ impl Picker {
 
     /// What Enter does on the open step, with its Esc.
     fn hint(&self, step: &ModelStep) -> &'static str {
+        if self.location_step {
+            return if step.current().is_some_and(|row| row.name == "vm") { VM_LAUNCH_HINT } else { LAUNCH_NEXT_HINT };
+        }
         match (&step.launch, &step.list) {
             (Some(_), _) if step.rows.is_empty() => "Esc cancela",
             // A choice that starts nothing yet goes on in the chat: one with a decision of its own (`LaunchFacts::asks`) or

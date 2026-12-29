@@ -114,7 +114,7 @@ fn launch_picker_renders_the_request_without_a_provider_save_action() {
     for (w, h) in [(80, 24), (180, 50)] {
         for (catalog_available, models) in [(false, vec![]), (true, vec![]), (true, vec!["a/first".into(), "b/second".into(), format!("b/{}", "long".repeat(23))])] {
             let empty = models.is_empty();
-            let mut p = Picker::for_launch(crate::aether::LaunchSelection {
+            let mut p = Picker::for_local_launch(crate::aether::LaunchSelection {
                 id: "fixture".into(), program: "gentle-shell".into(), models,
                 preferred: (!empty).then(|| "b/second".into()), catalog_available, ..Default::default()
             });
@@ -265,7 +265,7 @@ fn accents(p: &Picker) -> [ratatui::style::Color; 3] {
 
 #[test]
 fn a_launch_choice_wears_the_colour_of_the_agent_of_its_open_tab_on_every_step() {
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     for agent in ["claude", "gentle-shell", "codex"] {
         assert_eq!(accents(&p), [own(agent); 3], "{agent}");
         // The strip says each agent in its own colour, whichever tab is open.
@@ -282,7 +282,7 @@ fn a_launch_choice_wears_the_colour_of_the_agent_of_its_open_tab_on_every_step()
     }
     // A program without a catalogue of its own wears its colour too, not Gentle Shell's.
     let opencode = crate::aether::LaunchSelection { id: "fixture".into(), program: "opencode".into(), models: vec!["deepseek/deepseek-v4-pro".into()], catalog_available: true, ..Default::default() };
-    assert_eq!(accents(&Picker::for_launch(opencode)), [own("opencode"); 3]);
+    assert_eq!(accents(&Picker::for_local_launch(opencode)), [own("opencode"); 3]);
 }
 
 #[test]
@@ -299,10 +299,10 @@ fn every_model_wears_the_icon_of_its_agent_and_keeps_its_name_in_the_bright_ink(
     assert_eq!(icon_of(&models_step("claude", None), "Claude Sonnet 5.5 "), said("claude"));
     assert_eq!(icon_of(&models_step("openai", None), "GPT-6.2-Sol "), said("codex"));
     assert_eq!(accents(&models_step("claude", None)), [own("claude"); 3]);
-    let launch = Picker::for_launch(catalog_view("claude", None, None));
+    let launch = Picker::for_local_launch(catalog_view("claude", None, None));
     assert_eq!(icon_of(&launch, "Claude Sonnet 5.5 "), said("claude"));
     // Gentle Shell runs the models of other providers: each wears the one it belongs to.
-    let mut gentle = Picker::for_launch(tabbed_view());
+    let mut gentle = Picker::for_local_launch(tabbed_view());
     assert!(gentle.switch_tab(true));
     gentle.launch_enter();
     assert_eq!(cell_of(&gentle, 140, 40, "deepseek/deepseek-v4-pro", "◈").fg, own("deepseek"));
@@ -311,7 +311,7 @@ fn every_model_wears_the_icon_of_its_agent_and_keeps_its_name_in_the_bright_ink(
 
 #[test]
 fn the_families_of_an_agent_are_buttons_in_its_colour() {
-    let mut p = Picker::for_launch(catalog_view("claude", None, None));
+    let mut p = Picker::for_local_launch(catalog_view("claude", None, None));
     let line = "Familia   todas ";
     let family = p.models.as_ref().unwrap().filter.as_ref().unwrap().groups[0].label.clone();
     assert_eq!(cell_of(&p, 140, 40, line, &format!(" {family} ")).fg, own("claude"));
@@ -907,7 +907,7 @@ fn row_of(rows: &[String], needle: &str) -> usize {
 }
 
 fn chosen(model: &str, effort: &str, profile: &str) -> Option<Launch> {
-    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), program: None })
+    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), program: None, location: Location::Local })
 }
 
 /// The rows `p` drew on the screen `rows`, in plain words and from the top: the lines a click takes for a row, each one
@@ -968,7 +968,7 @@ fn on_buttons(p: &Picker, line: &str, needle: &str) -> (ratatui::layout::Positio
 fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recommended_and_the_requested() {
     // The report of 2026-11-23: the request named a model and nothing else.
     for (w, h) in [(80, 24), (180, 50)] {
-        let mut p = Picker::for_launch(gentle_view(asked(Some("antigravity/gemini-4-neon"), None, None), None));
+        let mut p = Picker::for_local_launch(gentle_view(asked(Some("antigravity/gemini-4-neon"), None, None), None));
         assert_eq!(p.launch_id(), Some("fixture"));
         // Step 1, the profile: every saved profile once and «sin perfil», no provider chosen first; the request asked
         // for none, so the recommended one is preselected.
@@ -1019,7 +1019,7 @@ fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recom
 #[test]
 fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_default_effort_are_choices_too() {
     // Nothing asked: the recommended profile is preselected; the user takes the other one.
-    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    let mut p = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     p.step(Dir::Up);
     assert_eq!(under_cursor(&p), "deepseek-only · deepseek/deepseek-v4-pro · high");
     assert_eq!(p.launch_enter(), None);
@@ -1033,7 +1033,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
     assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "high", "deepseek-only"));
 
     // «sin perfil»: the recommended model and effort are preselected; «por defecto» leaves the effort to the model.
-    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    let mut p = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     p.step(Dir::Down);
     assert_eq!(launch_rows(&p)[2], format!("{CURSOR}sin perfil"));
     assert_eq!(p.launch_enter(), None);
@@ -1046,7 +1046,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
     assert_eq!(p.launch_enter(), chosen("claude-bridge/claude-opus-5-5", "", ""));
 
     // Everything asked: each step starts on what the request asked for, marked as such, whatever is recommended.
-    let mut p = Picker::for_launch(gentle_view(asked(Some("deepseek/deepseek-v4-pro"), Some("max"), Some("deepseek-only")), None));
+    let mut p = Picker::for_local_launch(gentle_view(asked(Some("deepseek/deepseek-v4-pro"), Some("max"), Some("deepseek-only")), None));
     assert_eq!(launch_rows(&p)[0], format!("{CURSOR}deepseek-only · deepseek/deepseek-v4-pro · high (solicitado)"));
     assert_eq!(launch_rows(&p)[1], "  opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para código");
     assert_eq!(p.launch_enter(), None);
@@ -1056,7 +1056,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
     assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "max", "deepseek-only"));
 
     // The recommended value that is also the one asked for carries both marks.
-    let p = Picker::for_launch(gentle_view(asked(None, None, Some("opus-sonnet-deepseek")), None));
+    let p = Picker::for_local_launch(gentle_view(asked(None, None, Some("opus-sonnet-deepseek")), None));
     assert_eq!(launch_rows(&p)[1], format!("{CURSOR}opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (solicitado)  ★ para código"));
 }
 
@@ -1073,7 +1073,7 @@ fn profiles_view(profiles: &[(&str, &[&str])], recommended: Option<&str>) -> cra
 
 #[test]
 fn without_choosing_a_provider_every_profile_is_listed_and_enter_through_three_steps_launches() {
-    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    let mut p = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     assert_eq!(launch_rows(&p), [
         "  deepseek-only · deepseek/deepseek-v4-pro · high".to_owned(),
         format!("{CURSOR}opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para código"),
@@ -1092,7 +1092,7 @@ fn a_provider_button_leaves_only_the_profiles_that_use_it_and_todos_brings_them_
         ("astra-terra", &["codex"]), ("claude-codex", &["claude", "codex"]), ("gemini-mix", &["agy", "claude"]),
         ("local", &["ollama"]), ("mystery-claude", &[]), ("opus-fleet", &["claude", "deepseek"]),
     ], Some("gemini-mix"));
-    let mut p = Picker::for_launch(view);
+    let mut p = Picker::for_local_launch(view);
     // No provider is on: every profile once, in its own order, the cursor on the recommended one.
     let all = ["astra-terra", "claude-codex", "gemini-mix  ★ para código", "local", "mystery-claude", "opus-fleet", "sin perfil"];
     assert_eq!(rows_left(&p), all);
@@ -1147,7 +1147,7 @@ fn a_provider_button_leaves_only_the_profiles_that_use_it_and_todos_brings_them_
 
 #[test]
 fn each_provider_button_wears_its_own_colour_and_the_one_that_is_on_is_lit() {
-    let mut p = Picker::for_launch(profiles_view(&[("a", &["claude"]), ("b", &["deepseek"]), ("c", &[])], None));
+    let mut p = Picker::for_local_launch(profiles_view(&[("a", &["claude"]), ("b", &["deepseek"]), ("c", &[])], None));
     let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
     let line = "Proveedor   todos ";
     assert_eq!(cell_of(&p, 120, 30, line, "Proveedor").fg, theme::MUTED, "the word before the buttons is said in the muted ink");
@@ -1168,7 +1168,7 @@ fn each_provider_button_wears_its_own_colour_and_the_one_that_is_on_is_lit() {
 
 #[test]
 fn without_saved_profiles_there_is_no_provider_to_filter_by_and_the_steps_are_three() {
-    let mut p = Picker::for_launch(profiles_view(&[], None));
+    let mut p = Picker::for_local_launch(profiles_view(&[], None));
     assert_eq!(launch_rows(&p), [format!("{CURSOR}sin perfil")]);
     let text = drawn(100, 30, &p).0.join("\n");
     assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)") && !text.contains("Proveedor") && !text.contains("Tab filtra"), "{text}");
@@ -1204,28 +1204,28 @@ fn family_of(program: &str, model: &str) -> Option<&'static str> {
 fn without_choosing_a_family_every_model_is_listed_and_enter_launches_the_one_under_the_cursor() {
     for (program, recommended) in [("claude", "claude-opus-5-5"), ("codex", "gpt-6-astra"), ("agy", "gemini-4-neon-high")] {
         let view = catalog_view(program, None, Some(recommended));
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         // One step: the whole catalogue, in its own order, the cursor on the recommended model.
         assert_eq!(row_names(&p), view.models, "{program}");
         assert_eq!(p.group_on(), Some(0), "{program}: «todas» is on, no family was chosen");
         assert_eq!(p.launch_model(), Some(recommended), "{program}");
-        assert_eq!(p.launch_enter(), Some(Launch { model: recommended.into(), rest: None, program: None }), "{program}: one Enter launches");
+        assert_eq!(p.launch_enter(), Some(Launch { model: recommended.into(), rest: None, program: None, location: Location::Local }), "{program}: one Enter launches");
         // And any other model is one move away, whatever its family.
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         for (row, model) in view.models.iter().enumerate() {
             p.pick(row);
-            assert_eq!(p.launch_enter(), Some(Launch { model: model.clone(), rest: None, program: None }), "{program} {model}");
+            assert_eq!(p.launch_enter(), Some(Launch { model: model.clone(), rest: None, program: None, location: Location::Local }), "{program} {model}");
         }
     }
 }
 
 #[test]
 fn claude_codex_and_antigravity_list_their_catalogue_under_the_buttons_of_its_families() {
-    let claude = Picker::for_launch(catalog_view("claude", None, None));
+    let claude = Picker::for_local_launch(catalog_view("claude", None, None));
     assert_eq!(buttons(&claude), ["sonnet", "opus", "fable", "haiku"], "in the catalogue's order");
-    assert_eq!(buttons(&Picker::for_launch(catalog_view("codex", None, None))), ["sol", "astra", "terra", "luna"]);
+    assert_eq!(buttons(&Picker::for_local_launch(catalog_view("codex", None, None))), ["sol", "astra", "terra", "luna"]);
     // Antigravity: each model once, its levels inside; the Gemini 4 line is three of them.
-    let agy = buttons(&Picker::for_launch(catalog_view("agy", None, None)));
+    let agy = buttons(&Picker::for_local_launch(catalog_view("agy", None, None)));
     assert_eq!(agy, ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5"]);
     for (w, h) in [(80, 24), (180, 50)] {
         let (rows, body, area) = drawn(w, h, &claude);
@@ -1251,7 +1251,7 @@ fn claude_codex_and_antigravity_list_their_catalogue_under_the_buttons_of_its_fa
 fn a_family_button_leaves_only_its_models_and_every_model_of_the_catalogue_is_under_exactly_one() {
     for program in ["claude", "codex", "agy"] {
         let view = catalog_view(program, None, None);
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         let families = buttons(&p);
         let mut seen: Vec<String> = Vec::new();
         for (i, family) in families.iter().enumerate() {
@@ -1285,10 +1285,10 @@ fn a_family_button_leaves_only_its_models_and_every_model_of_the_catalogue_is_un
 #[test]
 fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_filter_that_hides_its_row_moves_it_there() {
     // Nothing asked: the recommended model, marked, and its family's button wears the star. One Enter launches it.
-    let mut p = Picker::for_launch(catalog_view("claude", None, Some("claude-opus-5-5")));
+    let mut p = Picker::for_local_launch(catalog_view("claude", None, Some("claude-opus-5-5")));
     assert_eq!(under_cursor(&p), "claude-opus-5-5  ★ recomendado");
     assert!(drawn(120, 40, &p).0.join("\n").contains("Familia   todas   sonnet   ★ opus   fable   haiku"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None, location: Location::Local }));
     // A filter that leaves the cursor's row does not move it; ↓ then walks only what the filter left.
     p.step(Dir::Down);
     assert_eq!(under_cursor(&p), "claude-fable-5-2");
@@ -1297,7 +1297,7 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
     p.step(Dir::Down);
     assert_eq!(under_cursor(&p), "claude-fable-5-1", "Haiku, between the two, is not of this family");
     // What the request asked for wins the cursor; the recommendation stays marked.
-    let mut p = Picker::for_launch(catalog_view("codex", Some("gpt-6.1-terra"), Some("gpt-6-astra")));
+    let mut p = Picker::for_local_launch(catalog_view("codex", Some("gpt-6.1-terra"), Some("gpt-6-astra")));
     assert_eq!(under_cursor(&p), "gpt-6.1-terra (solicitado)");
     assert!(launch_rows(&p).contains(&"  gpt-6-astra  ★ recomendado".to_owned()), "{:?}", launch_rows(&p));
     // A family that holds neither: its first model.
@@ -1310,7 +1310,7 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
     // The family of the model asked for: that model.
     assert!(p.toggle_group(3));
     assert_eq!(under_cursor(&p), "gpt-6.1-terra (solicitado)");
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.1-terra".into(), rest: None, program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.1-terra".into(), rest: None, program: None, location: Location::Local }));
     // The same button again turns the filter off: every model is back and the cursor stays.
     assert!(p.toggle_group(3));
     assert_eq!((p.group_on(), rows_left(&p).len()), (Some(0), p.len()));
@@ -1321,20 +1321,20 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
 fn a_model_that_names_no_family_is_under_the_last_button_and_none_is_made_up() {
     let mut view = catalog_view("claude", None, None);
     view.models = vec!["claude-opus-5-5".into(), "claude-next-preview".into(), "claude-haiku-5-5".into()];
-    let mut p = Picker::for_launch(view);
+    let mut p = Picker::for_local_launch(view);
     assert_eq!(buttons(&p), ["opus", "haiku", "sin familia"]);
     assert_eq!(rows_left(&p), ["claude-opus-5-5", "claude-next-preview", "claude-haiku-5-5"], "listed where the catalogue lists it");
     assert!(p.toggle_group(3));
     assert_eq!(rows_left(&p), ["claude-next-preview"]);
     assert!(lit(&p, "sin familia"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-next-preview".into(), rest: None, program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-next-preview".into(), rest: None, program: None, location: Location::Local }));
 }
 
 #[test]
 fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choice() {
     const NOTE: &str = "El modelo «nope» no existe para Claude Code.";
     // One step (Claude Code): the model the request asked for under the cursor, the note above the buttons and the rows.
-    let mut p = Picker::for_launch(crate::aether::LaunchSelection {
+    let mut p = Picker::for_local_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into()],
         preferred: Some("claude-opus-5-5".into()), catalog_available: true, note: Some(NOTE.into()), ..Default::default()
     });
@@ -1345,18 +1345,18 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
     assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "Familia   todas "), "{}", rows.join("\n"));
     assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
     assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None }), "the model alone is chosen");
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None, location: Location::Local }), "the model alone is chosen");
     // It is a launch choice: Esc cancels it and it never saves a provider.
     assert!(!p.back() && p.cursor_model().is_none() && !p.in_models());
     // Without a note only the buttons are above the first row, a free line at each side of them.
-    let plain = Picker::for_launch(crate::aether::LaunchSelection {
+    let plain = Picker::for_local_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into()], catalog_available: true, ..Default::default()
     });
     let (rows, _, area) = drawn(100, 30, &plain);
     assert!(rows[usize::from(area.y) + 2].contains("Familia   todas   sonnet"), "{}", rows.join("\n"));
     assert_eq!(row_of(&rows, "claude-sonnet-5-5"), usize::from(area.y) + 4, "{}", rows.join("\n"));
     // Gentle Shell: the note stays above every step.
-    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), Some("el perfil «nope» no existe en Gentle Shell")));
+    let mut p = Picker::for_local_launch(gentle_view(asked(None, None, None), Some("el perfil «nope» no existe en Gentle Shell")));
     for first in ["deepseek-only", "antigravity/gemini-4-neon", "low"] {
         let (rows, _, area) = drawn(100, 30, &p);
         assert_only_inside(&rows, area);
@@ -1372,7 +1372,7 @@ fn a_launch_choice_marks_the_other_best_answers_with_their_place() {
         catalog_available: true, brief: "1.º para interfaz".into(), recommended: Some("claude-opus-5-5".into()),
         places: vec![("claude-opus-5-5".into(), 1), ("claude-fable-5-2".into(), 3)], ..Default::default()
     };
-    let p = Picker::for_launch(view);
+    let p = Picker::for_local_launch(view);
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-opus-5-5  ★ 1.º para interfaz"), "  claude-fable-5-2 (3.º)".to_owned(), "  claude-sonnet-5-5".to_owned()]);
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
@@ -1389,7 +1389,7 @@ fn a_launch_choice_explains_and_marks_the_recommended_model() {
     };
     // Nothing asked: the cursor starts on the recommended model, which says what it is recommended for; its family's
     // button wears the star and nothing else is said above the rows.
-    let p = Picker::for_launch(view(None));
+    let p = Picker::for_local_launch(view(None));
     assert_eq!(launch_rows(&p), ["  claude-sonnet-5-5".to_owned(), format!("{CURSOR}claude-opus-5-5  ★ para interfaz")]);
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
@@ -1400,7 +1400,7 @@ fn a_launch_choice_explains_and_marks_the_recommended_model() {
     assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "opus").fg, own("claude"));
     assert_eq!(cell_of(&p, 100, 30, "claude-opus-5-5", "★ para interfaz").fg, theme::EMERALD);
     // What the request asked for still wins the cursor; the recommendation stays marked.
-    let p = Picker::for_launch(view(Some("claude-sonnet-5-5")));
+    let p = Picker::for_local_launch(view(Some("claude-sonnet-5-5")));
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5 (solicitado)"), "  claude-opus-5-5  ★ para interfaz".to_owned()]);
 }
 
@@ -1421,7 +1421,7 @@ fn tabbed_view() -> crate::aether::LaunchSelection {
 
 #[test]
 fn a_launch_choice_shows_a_tab_per_recommended_agent_and_its_filter_under_them() {
-    let p = Picker::for_launch(tabbed_view());
+    let p = Picker::for_local_launch(tabbed_view());
     for (w, h) in [(80, 24), (180, 50)] {
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
@@ -1445,7 +1445,7 @@ fn a_launch_choice_shows_a_tab_per_recommended_agent_and_its_filter_under_them()
 #[test]
 fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
     let purpose = "Arreglar cómo responde AETHER cuando le pides crear dos agentes a la vez y que cada uno reciba su tarea";
-    let mut p = Picker::for_launch(crate::aether::LaunchSelection { task: purpose.into(), ..tabbed_view() });
+    let mut p = Picker::for_local_launch(crate::aether::LaunchSelection { task: purpose.into(), ..tabbed_view() });
     for _ in 0..3 {
         for (w, h) in [(80, 24), (180, 50)] {
             let (rows, _, area) = drawn(w, h, &p);
@@ -1463,7 +1463,7 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
         assert!(p.switch_tab(true));
     }
     // With nothing to say, nothing is drawn for it.
-    let (rows, _, _) = drawn(100, 30, &Picker::for_launch(tabbed_view()));
+    let (rows, _, _) = drawn(100, 30, &Picker::for_local_launch(tabbed_view()));
     assert!(!rows.join("\n").contains("Para qué"));
 }
 
@@ -1473,7 +1473,7 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
 #[test]
 fn a_long_purpose_is_drawn_whole_when_it_fits_and_ends_in_an_ellipsis_when_it_is_cut() {
     let purpose = (1..=80).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
-    let p = Picker::for_launch(crate::aether::LaunchSelection { task: purpose.clone(), ..tabbed_view() });
+    let p = Picker::for_local_launch(crate::aether::LaunchSelection { task: purpose.clone(), ..tabbed_view() });
     let purpose_rows = |rows: &[String], area: Rect| {
         let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
         rows[usize::from(area.y) + 1..strip].iter().map(|r| r.replace('│', " ").trim().to_owned()).filter(|r| !r.is_empty()).collect::<Vec<_>>()
@@ -1486,7 +1486,7 @@ fn a_long_purpose_is_drawn_whole_when_it_fits_and_ends_in_an_ellipsis_when_it_is
     }
     // Cut by a short screen, or by more lines than a choice gives it.
     let longer = (1..=160).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
-    let q = Picker::for_launch(crate::aether::LaunchSelection { task: longer, ..tabbed_view() });
+    let q = Picker::for_local_launch(crate::aether::LaunchSelection { task: longer, ..tabbed_view() });
     for (w, h, p, last) in [(80, 13, &p, "paso80"), (180, 50, &q, "paso160"), (80, 24, &q, "paso160")] {
         let (rows, _, area) = drawn(w, h, p);
         assert_only_inside(&rows, area);
@@ -1532,7 +1532,7 @@ fn words(rows: &[String]) -> String {
 #[test]
 fn a_launch_choice_says_above_its_tabs_everything_its_enter_settles() {
     for (w, h) in [(100, 30), (180, 50)] {
-        let mut p = Picker::for_launch(settled_view(&[]));
+        let mut p = Picker::for_local_launch(settled_view(&[]));
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
@@ -1554,7 +1554,7 @@ fn a_launch_choice_says_above_its_tabs_everything_its_enter_settles() {
     }
     // Without tabs it is said for the only agent there is.
     for (program, starts) in [("claude", true), ("opencode", false)] {
-        let p = Picker::for_launch(crate::aether::LaunchSelection { program: program.into(), tabs: Vec::new(), ..settled_view(&[]) });
+        let p = Picker::for_local_launch(crate::aether::LaunchSelection { program: program.into(), tabs: Vec::new(), ..settled_view(&[]) });
         let text = drawn(100, 30, &p).0.join("\n");
         assert!(text.contains("«buscador»") && text.contains("«iconos»") == starts, "{program}\n{text}");
     }
@@ -1563,7 +1563,7 @@ fn a_launch_choice_says_above_its_tabs_everything_its_enter_settles() {
 #[test]
 fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_it_authorizes_them() {
     for (w, h) in [(80, 24), (180, 50)] {
-        let mut p = Picker::for_launch(settled_view(&RISKS));
+        let mut p = Picker::for_local_launch(settled_view(&RISKS));
         assert_eq!(p.launch_accepts(), None, "nothing is authorized before it was on the screen");
         for _ in 0..3 {
             loop {
@@ -1588,7 +1588,7 @@ fn the_risks_of_a_task_are_said_whole_on_every_step_and_tab_and_enter_says_that_
 
 #[test]
 fn a_short_screen_gives_up_everything_else_before_a_risk_and_authorizes_none_unless_it_says_it_all() {
-    let p = Picker::for_launch(settled_view(&RISKS));
+    let p = Picker::for_local_launch(settled_view(&RISKS));
     for h in [13, 11, 9] {
         let (rows, _, area) = drawn(80, h, &p);
         assert_only_inside(&rows, area);
@@ -1601,7 +1601,7 @@ fn a_short_screen_gives_up_everything_else_before_a_risk_and_authorizes_none_unl
     }
     // More risks than the screen has lines: what could not be read is not authorized either.
     let many: Vec<String> = (1..=12).map(|n| format!("hace algo peligroso número {n}")).collect();
-    let p = Picker::for_launch(settled_view(&many.iter().map(String::as_str).collect::<Vec<_>>()));
+    let p = Picker::for_local_launch(settled_view(&many.iter().map(String::as_str).collect::<Vec<_>>()));
     let (rows, _, area) = drawn(80, 9, &p);
     assert_only_inside(&rows, area);
     let text = rows.join("\n");
@@ -1625,7 +1625,7 @@ fn enter_launches_only_what_the_screen_had_room_to_say() {
         },
         ..tabbed_view()
     };
-    let p = Picker::for_launch(view);
+    let p = Picker::for_local_launch(view);
     let mut launched = Vec::new();
     for h in 8..=40 {
         let (rows, _, area) = drawn(80, h, &p);
@@ -1646,7 +1646,7 @@ fn enter_launches_only_what_the_screen_had_room_to_say() {
 fn everything_that_goes_with_the_agent_is_said_whole_on_a_narrow_screen() {
     let also = ["comparte con el agente 12 imágenes de este chat", "recuerdo esta carpeta para no volver a preguntar por ella", "el encargo incluye el historial de este chat"];
     let facts = crate::aether::LaunchFacts { also: also.map(str::to_owned).to_vec(), ..Default::default() };
-    let p = Picker::for_launch(crate::aether::LaunchSelection { facts, ..tabbed_view() });
+    let p = Picker::for_local_launch(crate::aether::LaunchSelection { facts, ..tabbed_view() });
     let (rows, _, area) = drawn(80, 30, &p);
     assert_only_inside(&rows, area);
     assert!(words(&rows).contains(&format!("Además: {}", also.join(" · "))), "{}", rows.join("\n"));
@@ -1663,7 +1663,7 @@ fn enter_says_that_it_launches_only_where_it_does() {
     };
     for (risks, last) in [(Vec::new(), "Enter lanza"), (RISKS.to_vec(), "Enter autoriza y lanza")] {
         let view = crate::aether::LaunchSelection { facts: settled_view(&risks).facts, ..view.clone() };
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         assert!(p.pick(1));
         assert_eq!(hint(&p), [last]);
         assert!(p.clone().launch_enter().is_some());
@@ -1673,7 +1673,7 @@ fn enter_says_that_it_launches_only_where_it_does() {
         assert_eq!(hint(&p), [last], "the effort is the last step");
         // One that leaves a decision for the chat never says that it launches.
         let asks = crate::aether::LaunchFacts { asks: true, ..view.facts.clone() };
-        let mut p = Picker::for_launch(crate::aether::LaunchSelection { facts: asks, ..view });
+        let mut p = Picker::for_local_launch(crate::aether::LaunchSelection { facts: asks, ..view });
         assert!(p.pick(1));
         assert_eq!(hint(&p), ["Enter sigue"]);
     }
@@ -1685,7 +1685,7 @@ fn enter_says_that_it_launches_only_where_it_does() {
 fn a_launch_choice_that_opens_while_the_user_types_takes_no_key_until_they_stop() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     assert!(p.takes_key(true, start) && p.takes_key(false, start), "one that did not open by itself takes every key");
     p.settle(start);
     // In the middle of a message: each letter counts the time again, and the Enter that sends it launches nothing.
@@ -1694,14 +1694,14 @@ fn a_launch_choice_that_opens_while_the_user_types_takes_no_key_until_they_stop(
     // They stopped: from then on every key is the choice's, letters included.
     assert!(p.takes_key(false, at(1800)) && p.takes_key(true, at(1801)) && p.takes_key(false, at(1802)));
     // Nobody was typing: half a second after it opened. Another tab is still the same choice.
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     p.settle(start);
     assert!(!p.takes_key(false, at(499)) && p.switch_tab(true) && !p.takes_key(false, at(499)) && p.takes_key(false, at(500)));
 }
 
 #[test]
 fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choice() {
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     assert_eq!(p.launch_program(), Some("claude"));
     // → Gentle Shell: its own three steps, from the profile, with its path and its providers above them.
     assert!(p.switch_tab(true));
@@ -1724,7 +1724,7 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
     assert_eq!(chosen.program.as_deref(), Some("gentle-shell"));
     assert_eq!(chosen.model, "claude-bridge/claude-opus-5-5");
     // ← twice from Gentle Shell wraps to Codex; what was filtered or picked on a tab left is not kept.
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     p.switch_tab(true);
     assert!(p.cycle_group(true));
     p.launch_enter();
@@ -1734,14 +1734,37 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
     assert_eq!(p.group_on(), Some(0));
     let (rows, _, _) = drawn(100, 30, &p);
     assert!(rows.join("\n").contains("Modelo de inicio · Codex") && rows.join("\n").contains("Familia   todas   astra"), "{}", rows.join("\n"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, program: Some("codex".into()) }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, program: Some("codex".into()), location: Location::Local }));
     assert!(p.switch_tab(true));
     assert_eq!(p.launch_program(), Some("claude"), "→ from the last tab wraps to the first");
 }
 
 #[test]
+fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_picker() {
+    let mut view = tabbed_view();
+    view.cloud_available = true;
+    let mut local = Picker::for_launch(view.clone());
+    let (rows, _, area) = drawn(100, 30, &local);
+    assert_only_inside(&rows, area);
+    let screen = rows.join("\n");
+    assert!(screen.contains("Lugar de inicio") && screen.contains("Este PC") && screen.contains("Máquina virtual"), "{screen}");
+    assert_eq!(local.launch_accepts(), None, "the location choice alone cannot authorize the task");
+    assert_eq!(local.launch_enter().map(|launch| launch.location), None, "Este PC remains the default and proceeds to the existing model step");
+    assert!(drawn(100, 30, &local).0.join("\n").contains("Modelo de inicio"));
+
+    let mut vm = Picker::for_launch(view);
+    vm.step(Dir::Down);
+    assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter pide aprobación de nube · Esc cancela"));
+    let launched = vm.launch_enter().expect("Máquina virtual should launch through its typed cloud approval path");
+    assert_eq!(launched.location, Location::VirtualMachine);
+    assert!(launched.model.is_empty(), "the VM supplies its prepared model instead of a local catalog choice");
+    assert_eq!(launched.program.as_deref(), Some("claude"));
+    assert!(!vm.launch_accepts().is_some_and(|risks| !risks.is_empty()), "a local screen choice must not replace the cloud approval");
+}
+
+#[test]
 fn a_choice_without_tabs_and_every_other_picker_ignore_left_and_right() {
-    let mut plain = Picker::for_launch(crate::aether::LaunchSelection { tabs: Vec::new(), ..tabbed_view() });
+    let mut plain = Picker::for_local_launch(crate::aether::LaunchSelection { tabs: Vec::new(), ..tabbed_view() });
     let before = plain.clone();
     assert!(!plain.switch_tab(true) && !plain.switch_tab(false));
     assert_eq!(plain, before);
@@ -1782,7 +1805,7 @@ fn searchable_view() -> crate::aether::LaunchSelection {
 
 #[test]
 fn a_click_on_a_button_turns_its_filter_on_and_a_click_on_the_one_that_is_on_turns_it_off() {
-    let mut p = Picker::for_launch(searchable_view());
+    let mut p = Picker::for_local_launch(searchable_view());
     // Each button maps to itself, «todas» being the first; the word before them and the gap between two are no button.
     for (needle, chip) in [(" todas ", Some(0)), ("sonnet", Some(1)), ("★ opus", Some(2)), ("haiku", Some(3)), ("Familia", None)] {
         let (at, area) = on_buttons(&p, "Familia   todas ", needle);
@@ -1807,7 +1830,7 @@ fn a_click_on_a_button_turns_its_filter_on_and_a_click_on_the_one_that_is_on_tur
 
 #[test]
 fn buttons_that_do_not_fit_in_one_line_wrap_and_a_click_lands_on_the_button_drawn_there() {
-    let p = Picker::for_launch(catalog_view("agy", None, None));
+    let p = Picker::for_local_launch(catalog_view("agy", None, None));
     let (rows, _, area) = drawn(100, 60, &p);
     assert_only_inside(&rows, area);
     let mut lines = std::collections::BTreeSet::new();
@@ -1826,7 +1849,7 @@ fn buttons_that_do_not_fit_in_one_line_wrap_and_a_click_lands_on_the_button_draw
 
 #[test]
 fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_what_is_left() {
-    let mut p = Picker::for_launch(searchable_view());
+    let mut p = Picker::for_local_launch(searchable_view());
     assert!(p.set_filter(Some("")), "a model list can be searched");
     let (rows, _, area) = drawn(100, 30, &p);
     assert!(rows.join("\n").contains("Buscar: ▏"), "the search line shows while it is typed\n{}", rows.join("\n"));
@@ -1852,9 +1875,9 @@ fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_w
     assert_eq!(model_rows(&p, &rows, area), [format!("{CURSOR}claude-sonnet-5-5")]);
     assert!(rows.join("\n").contains("Buscar: SONNET▏") && rows.join("\n").contains("1 de 3"), "{}", rows.join("\n"));
     // Enter launches the model that was left.
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, program: None, location: Location::Local }));
     // Accents in the query match rows without them (and the other way round): «Sín perfil» finds «sin perfil».
-    let mut g = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    let mut g = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     assert!(g.set_filter(Some("Sín perfil")));
     let (rows, _, _) = drawn(100, 30, &g);
     assert!(rows.join("\n").contains("sin perfil") && !rows.join("\n").contains("opus-sonnet-deepseek"), "{}", rows.join("\n"));
@@ -1864,7 +1887,7 @@ fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_w
 
 #[test]
 fn the_search_and_the_filter_narrow_together() {
-    let mut p = Picker::for_launch(catalog_view("claude", None, None));
+    let mut p = Picker::for_local_launch(catalog_view("claude", None, None));
     assert!(p.set_filter(Some("5-5")));
     assert_eq!(rows_left(&p), ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]);
     // «opus» on: of those three, the one Opus.
@@ -1880,12 +1903,12 @@ fn the_search_and_the_filter_narrow_together() {
     // The filter off: the search alone narrows again.
     assert!(p.toggle_group(2));
     assert_eq!(rows_left(&p), ["claude-haiku-5-5"]);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-haiku-5-5".into(), rest: None, program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-haiku-5-5".into(), rest: None, program: None, location: Location::Local }));
 }
 
 #[test]
 fn moving_and_clicking_only_reach_the_rows_the_search_or_the_filter_left() {
-    let mut p = Picker::for_launch(searchable_view());
+    let mut p = Picker::for_local_launch(searchable_view());
     assert!(p.set_filter(Some("o")));  // sonnet and opus, not haiku
     assert_eq!(under_cursor(&p), "claude-opus-5-5  ★ para interfaz", "the recommended row stays under the cursor: it matches");
     p.step(Dir::Down);
@@ -1897,7 +1920,7 @@ fn moving_and_clicking_only_reach_the_rows_the_search_or_the_filter_left() {
     let y = row_of(&rows, "claude-opus-5-5") as u16;
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x + 3, y)), Some(1), "a click maps to the row drawn there");
     // The same with a filter: Haiku alone is left, on the first line of rows.
-    let mut p = Picker::for_launch(searchable_view());
+    let mut p = Picker::for_local_launch(searchable_view());
     assert!(p.toggle_group(3));
     assert_eq!(under_cursor(&p), "claude-haiku-5-5");
     p.step(Dir::Up);
@@ -1925,7 +1948,7 @@ fn the_provider_list_has_no_search_and_every_model_list_has_one() {
 
 #[test]
 fn a_launch_choice_of_several_steps_says_them_in_one_line_and_its_reason_on_the_recommended_row() {
-    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    let mut p = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
     // `above`: the lines over the rows. The profile step: its steps and its buttons; the model step: its steps. A free line
     // before and after each.
@@ -1951,7 +1974,7 @@ fn a_launch_choice_of_several_steps_says_them_in_one_line_and_its_reason_on_the_
         p.launch_enter();
     }
     // A choice of one step has no line of steps: its title says what it chooses, and the buttons are its first line.
-    let one = Picker::for_launch(searchable_view());
+    let one = Picker::for_local_launch(searchable_view());
     let (rows, _, area) = drawn(100, 30, &one);
     assert!(rows[usize::from(area.y) + 2].contains("Familia   todas ") && !rows.join("\n").contains('○'), "{}", rows.join("\n"));
 }
@@ -1960,7 +1983,7 @@ fn a_launch_choice_of_several_steps_says_them_in_one_line_and_its_reason_on_the_
 fn a_recommended_row_without_a_reason_only_says_that_it_is_recommended() {
     let mut view = searchable_view();
     view.brief = String::new();
-    let p = Picker::for_launch(view);
+    let p = Picker::for_local_launch(view);
     assert_eq!(under_cursor(&p), "claude-opus-5-5  ★ recomendado");
     assert_eq!(cell_of(&p, 100, 30, "claude-opus-5-5", "recomendado").fg, theme::EMERALD);
 }
@@ -1969,10 +1992,10 @@ fn a_recommended_row_without_a_reason_only_says_that_it_is_recommended() {
 fn a_reason_too_long_for_its_row_is_drawn_under_it_and_a_click_there_lands_on_that_row() {
     let mut view = searchable_view();
     view.brief = "para revisión de un diff · cuota baja en Claude, OpenAI".into();
-    let p = Picker::for_launch(view.clone());
+    let p = Picker::for_local_launch(view.clone());
     // One that fits: it stays on its row and the list keeps one line per row.
     view.brief = "para revisión de un diff · cuota baja".into();
-    let fits = Picker::for_launch(view);
+    let fits = Picker::for_local_launch(view);
     let (rows, _, area) = drawn(180, 50, &fits);
     assert_only_inside(&rows, area);
     assert!(rows[row_of(&rows, "claude-opus-5-5")].contains("★ para revisión de un diff · cuota baja"), "{}", rows.join("\n"));
@@ -2009,7 +2032,7 @@ fn in_a_list_that_scrolls_the_reason_stays_on_its_row_cut_at_the_edge() {
     let mut view = catalog_view("claude", None, Some("claude-opus-5-5"));
     view.brief = "para revisión de un diff con dos jueces de familias distintas · cuota baja en Claude, OpenAI".into();
     view.models.sort();
-    let mut p = Picker::for_launch(crate::aether::LaunchSelection { program: "gentle-shell".into(), ..view });
+    let mut p = Picker::for_local_launch(crate::aether::LaunchSelection { program: "gentle-shell".into(), ..view });
     let (rows, _, area) = drawn(80, 12, &p);
     assert_only_inside(&rows, area);
     let listed = model_rows(&p, &rows, area);
@@ -2024,7 +2047,7 @@ fn in_a_list_that_scrolls_the_reason_stays_on_its_row_cut_at_the_edge() {
 fn a_short_launch_picker_keeps_the_selected_row_on_screen() {
     let mut view = searchable_view();
     view.note = Some("El modelo «nope» no existe para Claude Code.".into());
-    let mut p = Picker::for_launch(view);
+    let mut p = Picker::for_local_launch(view);
     for query in [None, Some("opus")] {
         p.set_filter(query);
         let (rows, _, area) = drawn(80, 9, &p); // body 6, interior 4
@@ -2053,7 +2076,7 @@ fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
         let row = view.models.iter().position(|m| m == model).expect("the model is listed");
         let levels = view.efforts[row].clone();
         assert!(levels.iter().any(|l| l == level), "{program}: {levels:?}");
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         assert!(drawn(100, 30, &p).0.join("\n").contains(&format!("Modelo de inicio · {label} (1/2)")), "{program}");
         assert!(p.pick(row));
         // Enter keeps the model and opens its effort: nothing is chosen yet.
@@ -2064,9 +2087,9 @@ fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
         expected.push("por defecto".into());
         assert_eq!(row_names(&p), expected, "{program}: the catalogue's levels, then the model's default");
         // The cursor starts on the default row: Enter launches the model with no effort of its own.
-        assert_eq!(p.clone().launch_enter(), Some(Launch { model: model.into(), rest: Some((String::new(), String::new())), program: None }), "{program}");
+        assert_eq!(p.clone().launch_enter(), Some(Launch { model: model.into(), rest: Some((String::new(), String::new())), program: None, location: Location::Local }), "{program}");
         assert!(p.pick(levels.iter().position(|l| l == level).unwrap()));
-        assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), program: None }), "{program}");
+        assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), program: None, location: Location::Local }), "{program}");
     }
 }
 
@@ -2074,7 +2097,7 @@ fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
 fn a_claude_launch_choice_offers_ultracode_under_the_levels_only_where_the_model_takes_it() {
     let view = effort_view("claude", None);
     let step = |model: &str| {
-        let mut p = Picker::for_launch(view.clone());
+        let mut p = Picker::for_local_launch(view.clone());
         assert!(p.pick(view.models.iter().position(|m| m == model).expect("the model is listed")));
         assert_eq!(p.launch_enter(), None);
         p
@@ -2087,32 +2110,32 @@ fn a_claude_launch_choice_offers_ultracode_under_the_levels_only_where_the_model
     let five = Picker::for_efforts("claude", "Esfuerzo".to_owned(), &CLAUDE, None, None).unwrap();
     assert_eq!(meters(&p), meters(&five));
     assert!(p.pick(5));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None, location: Location::Local }));
     assert!(!row_names(&step("claude-opus-4-6")).iter().any(|row| row == "ultracode"), "Opus 4.6 has no xhigh");
     // Asked for in the chat, it is where the cursor starts.
-    let mut p = Picker::for_launch(effort_view("claude", Some("ultracode")));
+    let mut p = Picker::for_local_launch(effort_view("claude", Some("ultracode")));
     assert!(p.pick(view.models.iter().position(|m| m == "claude-opus-5-6").unwrap()));
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None, location: Location::Local }));
 }
 
 #[test]
 fn the_effort_the_request_asked_for_is_preselected_and_a_program_without_levels_still_chooses_the_model_alone() {
-    let mut p = Picker::for_launch(effort_view("codex", Some("low")));
+    let mut p = Picker::for_local_launch(effort_view("codex", Some("low")));
     let row = row_names(&p).iter().position(|m| m == "gpt-6.2-astra").unwrap();
     assert!(p.pick(row));
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: Some(("low".into(), String::new())), program: None }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: Some(("low".into(), String::new())), program: None, location: Location::Local }));
     // Antigravity carries its effort in the model id: the engine offers no levels apart, and one Enter launches as before.
     let view = catalog_view("agy", None, None);
     assert!(!view.chooses_effort());
-    let mut p = Picker::for_launch(view.clone());
-    assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, program: None }));
+    let mut p = Picker::for_local_launch(view.clone());
+    assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, program: None, location: Location::Local }));
 }
 
 #[test]
 fn the_open_tab_is_in_sight_however_narrow_the_screen_is() {
-    let mut p = Picker::for_launch(tabbed_view());
+    let mut p = Picker::for_local_launch(tabbed_view());
     for _ in 0..3 {
         let label = crate::assistant::actions::launch::label(p.launch_program().unwrap()).to_owned();
         for w in [30u16, 40, 60, 120] {
