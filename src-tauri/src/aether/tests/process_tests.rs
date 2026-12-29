@@ -38,12 +38,23 @@ struct FilterFixture(std::path::PathBuf);
 
 impl FilterFixture {
     fn read(&self, args: &[String], cwd: &std::path::Path, global: bool) -> Result<(i32, String), String> {
-        if !matches!(args.first().map(String::as_str),
-            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote" | "show-ref" | "merge-tree")) {
+        let lfs_preview = args.iter().map(String::as_str).take(9).eq([
+            "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=",
+            "-c", "filter.lfs.required=true", "merge-tree",
+        ]);
+        if !lfs_preview && !matches!(args.first().map(String::as_str),
+            Some("config" | "rev-parse" | "symbolic-ref" | "check-ref-format" | "status" | "remote" | "show-ref"
+                | "merge-tree" | "merge-base" | "diff-tree" | "check-attr")) {
             return Err("not a local fixture read".into());
         }
         let mut cmd = fixture_command(cwd);
-        if global { cmd.env("GIT_CONFIG_GLOBAL", &self.0); }
+        if global {
+            cmd.env("GIT_CONFIG_GLOBAL", &self.0);
+            let system = self.0.with_extension("system");
+            if system.is_file() {
+                cmd.env_remove("GIT_CONFIG_NOSYSTEM").env("GIT_CONFIG_SYSTEM", system);
+            }
+        }
         let result = cmd.env("GIT_ALLOW_PROTOCOL", "").args(args).output().unwrap();
         Ok((result.status.code().unwrap_or(-1), String::from_utf8(result.stdout).unwrap()))
     }
@@ -186,6 +197,58 @@ fn git_only_merges_two_local_branches_into_main_with_fresh_written_approvals() {
     assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD^2"]), second);
     assert!(fixture_git(&repo.repo, &["status", "--porcelain"]).is_empty());
     assert!(r.memory.cloud_git_only(&repo.repo));
+}
+
+#[test]
+fn manual_fast_forward_with_unused_external_lfs_still_requires_written_approval() {
+    let (r, repo) = isolated_git_chat("git merge aether/topic");
+    r.memory.cloud_enable_for_test(&repo.repo);
+    std::fs::write(repo.repo.join(".gitattributes"), "* -text\n").unwrap();
+    fixture_git(&repo.repo, &["add", "--", ".gitattributes"]);
+    fixture_git(&repo.repo, &["commit", "-m", "stable attributes"]);
+    let tip = topic(&repo, "aether/topic", "two words.txt");
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.root.join("fixture.system"),
+        "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+    let ask = r.aether.say("Fusiona la rama aether/topic en main").unwrap().reply;
+    assert!(ask.contains("git merge aether/topic") && ask.contains("main"), "{ask}");
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { parts, .. }
+        if parts.iter().any(|part| part.text.contains("Solo avance rápido")))));
+    r.aether.say_with("sí", true).unwrap();
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("PID"), "{started}");
+    wait_for_git(&r);
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "refs/heads/aether/topic"]), tip);
+    assert!(r.memory.cloud_git_only(&repo.repo));
+}
+
+#[test]
+fn manual_merge_rejects_an_lfs_path_on_the_incoming_branch_and_repository_filters() {
+    for local in [false, true] {
+        let (r, repo) = isolated_git_chat("git merge topic");
+        if local {
+            topic(&repo, "topic", "plain.txt");
+            fixture_git(&repo.repo, &["config", "filter.lfs.smudge", "false"]);
+        } else {
+            // Only the incoming tree uses LFS. Configure the filter after making the fixture.
+            fixture_git(&repo.repo, &["switch", "-c", "topic"]);
+            std::fs::write(repo.repo.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+            std::fs::write(repo.repo.join("data.bin"), "content").unwrap();
+            fixture_git(&repo.repo, &["add", "--", ".gitattributes", "data.bin"]);
+            fixture_git(&repo.repo, &["commit", "-m", "incoming"]);
+            fixture_git(&repo.repo, &["switch", "main"]);
+            std::fs::write(repo.root.join("fixture.gitconfig"), "[filter \"lfs\"]\nsmudge = false\nrequired = true\n").unwrap();
+        }
+        let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+        r.seq.replies.lock().unwrap().push_back(r#"{"say":"No se inició la fusión."}"#.into());
+        r.aether.say("Fusiona la rama topic en main").unwrap();
+        assert!(r.aether.question_expires().is_none());
+        assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
+            if tool == "project_process" && summary.contains("filtros"))));
+        assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    }
 }
 
 #[test]
