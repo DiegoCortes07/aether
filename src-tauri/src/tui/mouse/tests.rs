@@ -903,7 +903,7 @@ fn standing_on_a_session_of_the_rail_shows_its_essentials_under_the_rows_and_typ
     let rows = frame(&b, 140, 44, false);
     let (_, y) = find(&rows, "Enter terminal o detalle");
     let (_, rule) = find(&rows, "──────");
-    assert!(rule < y && rows[usize::from(rule) + 1..usize::from(y)].iter().any(|row| row.contains('▀') || row.contains('▄')), "the mascot under the rule: {}", rail(&rows));
+    assert!(rule < y && rows[usize::from(rule) + 1..usize::from(y)].iter().any(|row| row.contains(|c: char| ('\u{2801}'..='\u{28ff}').contains(&c))), "the mascot under the rule: {}", rail(&rows));
     let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
     let mut state = State::default();
     state.focus = crate::tui::keys::Focus::Input;

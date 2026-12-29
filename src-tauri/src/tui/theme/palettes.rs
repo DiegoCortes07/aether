@@ -9,7 +9,7 @@
 //! Selene, Alba, Nácar and Duna are light and each is made from its planet (`daylight`): the sky behind it is the
 //! background, its lit side the cards, its ring the user's messages and its shadow the accent. On a ground that pale an
 //! accent dark enough to be read is too dark to draw with, and thinned it is a dirty tint, so they have two tones more
-//! of each: `Tones::fills` for bars, domes and mascots, and `Day::veils` for the ground of what is said in it.
+//! of each: `Tones::fills` for bars, domes and moons, and `Day::veils` for the ground of what is said in it.
 use super::*;
 
 /// One theme: its name, as `/theme` takes it, what each entry of `SOURCE` becomes and what the scenes are painted with.
@@ -49,7 +49,7 @@ pub(in crate::tui) struct Tones {
     pub(in crate::tui) sky: [Color; 6],
     /// One for each entry of `BRANDS`.
     pub(in crate::tui) agents: [Color; 6],
-    /// The accents and the agents where the screen draws with them instead of writing: a bar, a dome, a mascot. The
+    /// The accents and the agents where the screen draws with them instead of writing: a bar, a dome, a moon. The
     /// inks themselves, but in the palettes with a `day`.
     pub(in crate::tui) fills: Accents,
     pub(in crate::tui) agent_fills: [Color; 6],

@@ -2479,23 +2479,25 @@ mod visual {
         assert_fg(&cells(&buf, area, "●"), theme::EMERALD, "the state glyph");
         assert_fg(&cells(&buf, area, "trabajando"), theme::EMERALD, "what it does, in the state's colour");
         // No card and no mascot: nothing of a frame or of a sprite inside the panel.
-        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "╭" | "╰" | "│" | "▀" | "▄" | "█"))));
+        let drawing = |symbol: &str| symbol.contains(|c: char| matches!(c, '╭' | '╰' | '│' | '▀' | '▄' | '█' | '\u{2800}'..='\u{28ff}'));
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !drawing(buf[(x, y)].symbol()))));
         // The bottom border counts what is on the radar; the list fits, so nothing says there is more.
         assert!(bottom_border(&buf, area).starts_with("╰ 1 proyecto · 1 sesión ─"), "{:?}", bottom_border(&buf, area));
         assert!(!bottom_border(&buf, area).contains("más"));
     }
 
     #[test]
-    fn the_detail_header_draws_the_mascot_of_the_selected_session_and_nothing_else_is_pixel_art() {
+    fn the_detail_header_draws_the_mascot_of_the_selected_session_and_nothing_else_is_a_drawing() {
         // tui-constelacion S5: the mascot the cards drew is back, at the left of the detail header.
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert!(row_text(&buf, area, 0).starts_with("  ▄▄▄▄▄▄▄▄    ✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 0).starts_with("  ⣠⣤⣤⣤⣤⣤⣤⣄    ✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
         let i = inner(area);
         assert_eq!(buf[(i.x + 2, i.y)].fg, theme::identity("claude").color, "the sprite wears the brand colour");
         let sprite = Rect::new(i.x, i.y, 12, 4);
-        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| sprite.contains(ratatui::layout::Position::new(x, y)) || !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
+        let drawing = |symbol: &str| symbol.contains(|c: char| matches!(c, '▀' | '▄' | '\u{2800}'..='\u{28ff}'));
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| sprite.contains(ratatui::layout::Position::new(x, y)) || !drawing(buf[(x, y)].symbol()))));
     }
 
     #[test]
@@ -2678,7 +2680,7 @@ mod visual {
     fn the_detail_text_is_the_models_text() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let c = board.content().unwrap();
-        assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
+        assert!(c.detail.iter().all(|l| !l.contains(|c: char| matches!(c, '▀' | '▄' | '\u{2800}'..='\u{28ff}'))), "the model text carries no sprite");
         let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 20);
         assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "the detail rows are the model's text");
     }
