@@ -72,6 +72,10 @@ La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada con
 
 Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.
 
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
+
 ## finish
 
 Antes de dar la tarea por terminada, comprueba que el resultado cumple lo que pide el encargo (objetivo, `acceptance` y alcance) y deja la rama lista para integrar:
@@ -122,6 +126,10 @@ Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no ven
 1. Añadir la columna `archived` a pedidos.
 2. Marcar como archivados los pedidos de 2023.
 3. Actualizar el informe mensual.
+
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
 
 ## finish
 
@@ -185,6 +193,10 @@ Este encargo no amplía permisos: las protecciones y autorizaciones vigentes sig
 Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor. Los pasos que pida `user_request` de forma explícita sí obligan.
 
 Poner el botón junto a los filtros y generar el CSV en el cliente.
+
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
 
 ## finish
 

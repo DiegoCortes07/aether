@@ -41,6 +41,12 @@ fn open_the_picker(state: &mut State, picker: &mut Picker, panel: &mut Panel, ae
     until(|| { panel.poll(); !panel.busy() });
     assert!(sync_launch_picker(state, picker, panel, true));
     ensure_picker_open(state, picker, panel, aether);
+    // For eligible requests Enter chooses this PC first. It must not confirm the model or launch anything.
+    if aether.launch_selection().is_some_and(|choice| choice.cloud_available) {
+        assert_eq!(picker.launch_model(), Some("local"));
+        press_enter(state, picker, panel);
+        ensure_picker_open(state, picker, panel, aether);
+    }
 }
 
 /// Enter in the picker, as its key reaches it.

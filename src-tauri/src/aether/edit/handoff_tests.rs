@@ -198,7 +198,7 @@ fn autonomy_slice_store_preserves_every_long_brief_section() {
         assert!(section == expected, "unexpected saved content in {name}");
         sections = &text[section.len() + 2..];
     }
-    assert!(sections.starts_with("## finish\n\n"));
+    assert!(sections.starts_with(&format!("## build_location\n\n{}\n\n## finish\n\n", crate::aether::build_location::HANDOFF)));
 }
 
 #[test]
@@ -369,8 +369,9 @@ fn explicit_steps_in_the_request_make_the_plan_the_users() {
 ## constraints\n\n{PROTECTIONS}\n\n\
 ## plan\n\n{PLAN_USER}\n\n1. Medir el arranque actual\n2. Quitar la carga duplicada del catálogo\n3. Volver a medir\n\n\
 ## acceptance\n\nEl arranque medido baja\n\n\
+## build_location\n\n{}\n\n\
 ## finish\n\n{FINISH}\n\n\
-## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n", crate::aether::build_location::HANDOFF));
     // A request that names no steps, and a handoff with no request attached: the same plan is an idea of AETHER's.
     let open = handoff(brief()).with_user_request("Encarga a un agente que el TUI arranque más rápido").unwrap().markdown().to_owned();
     assert!(open.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}\n\n1. Medir el arranque actual\n")), "{open}");
@@ -526,8 +527,9 @@ fn a_brief_with_aethers_facts_and_a_related_agent_passes_the_launch_gate() {
 ## related_agents\n\n{RELATED_INTRO}\n\n- cache-de-sesion (Claude Code; rama `aether/cache-de-sesion-0a1b2c`; carpeta `C:\\Work\\Aether-worktrees\\cache-de-sesion`; en curso)\n  Su encargo: Ordenar la caché de sesión\n  Cruce con este encargo: Ambos tocan src/session.rs\n\n\
 ## constraints\n\n{PROTECTIONS}\n\n\
 ## plan\n\n{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}\n\nRevisar src/session.rs antes de cambiar el login\n\n\
+## build_location\n\n{}\n\n\
 ## finish\n\n{FINISH}\n\n\
-## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n", crate::aether::build_location::HANDOFF));
     assert_eq!(danger(built.markdown()), Danger::None);
     assert_eq!(built.related_note().as_deref(), Some("cache-de-sesion: Ambos tocan src/session.rs\nNo mencionaré a «fantasma»: no lo identifico entre los agentes que conozco"));
 }

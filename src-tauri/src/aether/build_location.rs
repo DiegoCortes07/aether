@@ -4,7 +4,7 @@
 pub(super) enum Destination { Local, Cloud, Ask, NotBuild }
 pub(super) const QUESTION: &str = "¿Llevo la compilación a la nube? También puedes compilar en este PC solo esta vez o cancelar.";
 pub(super) const CHOICE_OPTIONS: [&str; 3] = ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"];
-pub(super) const HANDOFF: &str = "If this task needs a build and the user did not explicitly choose a destination, stop before building and ask the user to return to Aether to choose: build locally on this PC once, build on the cloud VM, or cancel. A question, quote, hypothetical or hedge is not authorization. Never choose a destination, start either build, or bypass project policy and the normal confirmation flow yourself. Honor an explicit local or cloud destination only within project policy; report the exact build result and returned artifact location. If you cannot ask interactively, ask the user to return to Aether for the destination choice and do not build.";
+pub(super) const HANDOFF: &str = "If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.";
 
 pub(super) fn classify(text: &str) -> Destination {
     let folded = super::investigation_intent::fold(text);
