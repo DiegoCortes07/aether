@@ -42,6 +42,8 @@ Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho re
 
 ## Entrar en la terminal
 
+La terminal y el seguimiento automático corresponden a los encargos aprobados desde el chat. Si usaste [`/llevar`](continuity.md), consulta `/llevar actividad <id> actualizar`. No necesitas reinstalar el nodo para consultar un encargo manual.
+
 En la lista del proyecto, selecciona **agente @máquina** y pulsa Intro. Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista y escribe **sí**. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
 
 Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Si cerraste Aether, pide que abra la terminal de la nube de nuevo. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.

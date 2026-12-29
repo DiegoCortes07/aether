@@ -285,6 +285,22 @@ fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
 }
 
 #[test]
+fn a_run_without_chat_origin_is_not_a_reason_to_upgrade_the_node() {
+    let (h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    cloud.states.set(vec![(0, "completed")]);
+    let run = cloud.run(&mut db, &Work::agent(Some("claude"), "Revisa").unwrap());
+    // A manual run has a receipt, but no chat approval for automatic import.
+    fs::remove_file(Origin::path(&db, run.id())).unwrap();
+    cloud.seen.take();
+    let reply = direct(&h, &cloud, json!({"action":"terminal","id":run.id()}));
+    assert_eq!(reply, Direct::Refused("no encontré la autorización del chat para abrir esa terminal. Para encargos manuales usa /llevar actividad <id> actualizar".into()));
+    assert!(cloud.seen.borrow().is_empty());
+    assert!(h.aether.background.running().is_empty());
+    assert!(h.aether.missions.lock().unwrap().is_empty());
+}
+
+#[test]
 fn only_a_positive_finished_visit_has_something_new_to_deliver() {
     for bad in [json!({"state":"completed","visit":10001}), json!({"state":"completed","visit":"1"}),
         json!({"state":"completed","visit":2,"run":"other"}), json!({"state":"ended","visit":1})] {

@@ -67,7 +67,10 @@ impl Aether {
     }
 
     pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<(), String> {
-        if !can_open(r) || !enabled(db, r) || !Origin::of(db, r.id()).is_some_and(|o| o.root == root) {
+        if !Origin::of(db, r.id()).is_some_and(|o| o.root == root) {
+            return Err("no encontré la autorización del chat para abrir esa terminal. Para encargos manuales usa /llevar actividad <id> actualizar".into());
+        }
+        if !can_open(r) || !enabled(db, r) {
             return Err("ese encargo no tiene terminal. Actualiza el nodo con el instalador antes del siguiente encargo".into());
         }
         let target = continuity::bound_target(r)?;

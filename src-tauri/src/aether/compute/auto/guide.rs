@@ -8,7 +8,7 @@ pub(super) const GUIDE: &str = r#"
 The user's own cloud machine (Aether Compute: a Google Cloud VM or another Linux they connected). When something has to happen "en la nube", "en la VM" or "en Google", use `cloud_machine`: never a local agent, process or build, and never `cloud_integration`, which is GitHub.
 - An agent there → `agent`. `task` carries the whole request in the user's words and what this conversation adds to it: that agent sees only the task and the committed code. Pass `agent` only if the user named one.
 - Compile → `build`. Run the tests → `build` with `level` full.
-- Open or reopen an agent's cloud terminal → `terminal` with folder and optionally the job id. Only the user can type there. Never use a local shell instead.
+- Open or reopen the cloud terminal of a chat-approved agent → `terminal` with folder and optionally the job id. Only the user can type there. Manual `/llevar` jobs use `/llevar actividad <id> actualizar` instead. Never use a local shell instead.
 - How it goes → `status`. Bring or explain a finished job, or follow one again → `result`. Stop it → `cancel`.
 - Set up, reconnect or update a machine → `prepare`; give its steps exactly as they come.
 Call it at once, without asking first: `agent`, `build` and `cancel` show a card with every fact and wait for the yes. Only commits travel: if the user counts on uncommitted changes, say they must be committed first. The result arrives by itself in this chat, an agent's in a branch of its own; until then never say that it ended, and do not poll. When it is refused, say why and what the user can do; do not run it here instead.
