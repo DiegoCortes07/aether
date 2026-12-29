@@ -942,7 +942,8 @@ impl Backend for SystemdBackend {
                 .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
                 .arg(format!("--unit={child_unit}"))
                 .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
-                    "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs", "--property=PrivateTmp=yes",
+                    "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs",
+                    "--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=0700 /var/tmp:rw,nosuid,nodev,mode=0700",
                     "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any"])
                 .args([isolation::STEP_UMASK, family_property])
                 .args(["--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=TimeoutStopSec=300s"])

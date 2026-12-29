@@ -178,11 +178,37 @@ export function usesComputeSocketTemp(computeChecks, level, platform = process.p
   return computeChecks && platform === 'linux' && (level === 'full' || level === 'release');
 }
 
+// A systemd user unit can mount its own 0700 tmpfs instead of using the
+// system's sticky /tmp. Match the open directory's mount, not a hidden
+// mount with the same name or a folder on a larger tmpfs.
+function privateComputeMount(stat) {
+  if (stat.uid !== process.getuid?.() || stat.uid === 65534 || (stat.mode & 0o7777) !== 0o700) return false;
+  let fd;
+  try {
+    fd = fs.openSync(COMPUTE_TEMP_ROOT, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    const current = fs.fstatSync(fd);
+    if (current.dev !== stat.dev || current.ino !== stat.ino) return false;
+    const info = fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8');
+    const id = /^mnt_id:\s+(\d+)$/m.exec(info)?.[1];
+    if (!id) return false;
+    return fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').some(line => {
+      const fields = line.split(' ');
+      return fields[0] === id && fields[3] === '/' && fields[4] === COMPUTE_TEMP_ROOT
+        && line.includes(' - tmpfs ');
+    });
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 function assertProtectedComputeTempRoot() {
   const stat = fs.lstatSync(COMPUTE_TEMP_ROOT);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== 0
-      || (stat.mode & 0o700) !== 0o700 || (stat.mode & 0o1000) === 0 || (stat.mode & 0o002) === 0
-      || fs.realpathSync(COMPUTE_TEMP_ROOT) !== COMPUTE_TEMP_ROOT) {
+  const shared = stat.uid === 0 && (stat.mode & 0o700) === 0o700
+    && (stat.mode & 0o1000) !== 0 && (stat.mode & 0o002) !== 0;
+  if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(COMPUTE_TEMP_ROOT) !== COMPUTE_TEMP_ROOT
+      || (!shared && !privateComputeMount(stat))) {
     throw new Error('La raíz /tmp no es un directorio canónico con propietario y permisos seguros.');
   }
 }
