@@ -70,7 +70,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("f", RADAR, "filtrar el radar por agente, proyecto, título o estado"),
     row("Esc", RADAR, "quitar el filtro del radar"),
     row("> / <", RADAR, "la terminal alojada siguiente o anterior"),
-    row("n", RADAR, "nueva terminal: programa, carpeta (o escribe una) y Enter corre /new; AETHER pide «sí» antes de iniciarla"),
+    row("n", RADAR, "nueva terminal: programa y carpeta para /new, o Nube para abrir una sesión; «sí» para tomar el control"),
     row("x", RADAR, "cerrar la terminal alojada seleccionada con /stop (AETHER pide «sí»)"),
     row("R", RADAR, "reiniciar la terminal alojada seleccionada en su carpeta, reanudando su sesión si puede (/restart; AETHER pide «sí»)"),
     row("d", RADAR, "quitar del radar la fila seleccionada: oculta una sesión que Radar solo observa (/hide; /unhide la devuelve, no borra nada), olvida una terminal alojada que ya terminó (/forget; AETHER pide «sí») y cierra una viva (/stop; AETHER pide «sí»)"),

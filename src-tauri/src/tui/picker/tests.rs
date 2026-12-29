@@ -28,6 +28,67 @@ fn drawn(manage: &Manage) -> String {
     (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n").collect()
 }
 
+fn remote(agent: &str, run: &str) -> CloudTab {
+    CloudTab {
+        agent: agent.into(), machine: "nube-2".into(),
+        root: std::path::PathBuf::from("proyecto"), run: run.repeat(32),
+    }
+}
+
+#[test]
+fn the_cloud_row_opens_the_exact_session_and_never_runs_new() {
+    let choices = vec![remote("Codex", "a"), remote("Claude", "b")];
+    let mut picker = Manage::New(Launcher::new(programs(), folders()).with_cloud(choices.clone()));
+    let screen = drawn(&picker);
+    assert!(screen.contains("Nube"), "{screen}");
+    picker.key(key(K::Down));
+    picker.key(key(K::Down));
+    assert_eq!(picker.key(key(K::Enter)), Outcome::Redraw);
+    let cloud = drawn(&picker);
+    for text in ["Codex", "Claude", "nube-2", "bbbbbbbb", "proyecto"] {
+        assert!(cloud.contains(text), "{cloud}");
+    }
+    assert_eq!(picker.paste("no enviar"), Outcome::None);
+    assert_eq!(picker.key(key(K::Down)), Outcome::Redraw);
+    assert_eq!(picker.key(key(K::Enter)), Outcome::Cloud(choices[1].clone()));
+    assert_eq!(picker.key(key(K::Esc)), Outcome::Redraw);
+    assert_eq!(picker.key(key(K::Esc)), Outcome::Close);
+    let mut remote_only = Launcher::new(vec![], vec![]).with_cloud(choices.clone());
+    remote_only.key(key(K::Enter));
+    assert_eq!(remote_only.key(key(K::Enter)), Outcome::Cloud(choices[0].clone()));
+}
+
+#[test]
+fn remote_tabs_ignore_input_while_waiting_and_discard_late_replies_on_escape() {
+    let mut launcher = Launcher::new(vec![], vec![]).with_cloud(vec![]);
+    assert_eq!(launcher.key(key(K::Enter)), Outcome::BrowseCloud);
+    let (tx, rx) = std::sync::mpsc::channel();
+    launcher.wait_for(rx);
+    let mut picker = Manage::New(launcher);
+    assert!(drawn(&picker).contains("Buscando sesiones"));
+    assert_eq!(picker.key(key(K::Enter)), Outcome::None);
+    assert_eq!(picker.paste("texto"), Outcome::None);
+    assert_eq!(picker.key(key(K::Esc)), Outcome::Close);
+    drop(picker);
+    assert!(tx.send(Ok(CloudReply::Tabs(vec![]))).is_err());
+}
+
+#[test]
+fn remote_tabs_scroll_and_fit_a_narrow_picker_without_losing_the_exact_id() {
+    let mut choices = vec![remote("Codex", "a"); 1000];
+    choices[999] = remote("Claude", "b");
+    choices[999].root = std::path::PathBuf::from("proyecto-muy-largo".repeat(40));
+    let mut picker = Manage::New(Launcher::new(vec![], vec![]).with_cloud(choices.clone()));
+    picker.key(key(K::Enter));
+    for _ in 0..999 { picker.key(key(K::Down)); }
+    let mut t = Terminal::new(TestBackend::new(48, 8)).unwrap();
+    t.draw(|f| render(f, f.area(), &picker)).unwrap();
+    let buffer = t.backend().buffer();
+    let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+    assert!(content.contains("Claude"), "{content}");
+    assert_eq!(picker.key(key(K::Enter)), Outcome::Cloud(choices[999].clone()));
+}
+
 #[test]
 fn enter_on_a_program_then_on_the_default_folder_runs_new_with_that_folder() {
     let mut l = launcher();

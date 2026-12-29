@@ -44,9 +44,11 @@ Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho re
 
 La terminal y el seguimiento automático corresponden a los encargos aprobados desde el chat. Si usaste [`/llevar`](continuity.md), consulta `/llevar actividad <id> actualizar`. No necesitas reinstalar el nodo para consultar un encargo manual.
 
-En la lista del proyecto, selecciona **agente @máquina** y pulsa Intro. Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista y escribe **sí**. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
+Desde el radar, pulsa **n → Nube → Intro**. Elige el agente por máquina, identificador y carpeta y pulsa **Intro** para abrir su pestaña. No hace falta que tengas esa CLI instalada en el PC. También puedes seleccionar **agente @máquina** en la lista del proyecto y pulsar Intro si ya tiene una terminal abierta.
 
-Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Si cerraste Aether, pide que abra la terminal de la nube de nuevo. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
+Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista y escribe **sí**. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
+
+Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Usa **Ctrl+]** para volver al radar sin cerrar la sesión. Para cambiar entre pestañas locales y remotas, pulsa **Ctrl+B** y después **n** (siguiente) o **p** (anterior). Si cerraste Aether, vuelve a **n → Nube** o pide al chat que abra la terminal. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
 
 Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
 

@@ -262,6 +262,33 @@ fn cycling_preserves_background_output_modes_and_queued_keys_and_pastes_in_order
 }
 
 #[test]
+fn remote_tabs_route_input_to_the_focused_host_and_detach_without_stopping_it() {
+    let remote = |id: &str, key: &str| {
+        let mut s = session(id, "cloud", true);
+        s.linked_session_id = Some(format!("cloud-{}", key.repeat(32)));
+        s
+    };
+    let sessions = vec![session("local", "test-shell", true), remote("codex", "a"), remote("claude", "b")];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "claude", &sessions);
+    let area = Rect::new(0, 0, 60, 12);
+    for (i, word) in [(2, "uno"), (0, "dos"), (1, "tres"), (2, "cuatro")] {
+        view.jump(&sessions[i], area);
+        assert_eq!(view.focus, Focus::Terminal);
+        assert_eq!(view.current().id, sessions[i].id);
+        assert_eq!(view.key(key_of('z'), &sessions), Outcome::None);
+        assert_eq!(view.paste(word), Outcome::Redraw);
+        // The fixture echoes on the exact connection and id written to.
+        assert!(host.wait(|_| view.current().term().parser.screen().contents().contains(&format!("z{word}"))));
+    }
+    assert_eq!(view.key(press(KeyCode::Char(']'), KeyModifiers::CONTROL), &sessions), Outcome::Detach(DETACHED.into()));
+    for worker in view.close() { worker.join().unwrap(); }
+    assert_eq!((host.count("attach"), host.count("detach")), (3, 3));
+    assert_eq!(host.writes().concat(), b"zunozdosztreszcuatro");
+    assert!(host.only_views());
+}
+
+#[test]
 fn numbered_jumps_bound_the_idle_set_and_close_drains_accepted_input() {
     let sessions: Vec<_> = (0..6).map(|n| session(&format!("s{n}"), "test-shell", true)).collect();
     let host = FakeHost::start(sessions.clone(), &[]);
