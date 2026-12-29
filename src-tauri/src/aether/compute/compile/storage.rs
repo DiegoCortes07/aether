@@ -95,7 +95,7 @@ fn validate(reply: &Value, rid: u64, record: &Record, target: &Target) -> Result
         return Err(UNKNOWN.into());
     }
     let files = &result["release_files"];
-    if record.plan.run.recipe.name == "release" || record.plan.run.recipe.name == aether_run::windows_release::RECIPE {
+    if let Some(names) = crate::aether::compute::auto::delivery::expected_role_files(record) {
         if files["state"] == "unknown" && files.as_object().is_some_and(|object| object.len() == 1) {
             return Ok(result.clone());
         }
@@ -103,7 +103,6 @@ fn validate(reply: &Value, rid: u64, record: &Record, target: &Target) -> Result
             return Err(UNKNOWN.into());
         }
         let entries = files.get("files").and_then(Value::as_object).ok_or(UNKNOWN)?;
-        let names = if record.plan.run.recipe.name == aether_run::windows_release::RECIPE { &transfers::WINDOWS_FILES } else { &transfers::FILES };
         if entries.len() != names.len() { return Err(UNKNOWN.into()); }
         for &name in names {
             let item = entries.get(name).and_then(Value::as_object).ok_or(UNKNOWN)?;
@@ -137,8 +136,14 @@ fn render(result: &Value) -> Result<String, String> {
     let mut output = format!("Almacenamiento en {host} · {floor} (40 GiB)\nCopia de trabajo: {checkout}. Registro de salida: {log}.\nEsta consulta no verifica el contenido ni autoriza borrar archivos.");
     if let Some(files) = result["release_files"]["files"].as_object() {
         output.push_str("\nArtefactos release (tamaños registrados; copia no revalidada):");
-        let names = if files.contains_key(transfers::WINDOWS_FILES[0]) { transfers::WINDOWS_FILES } else { transfers::FILES };
-        for name in names {
+        let names: &[&str] = if files.len() == crate::aether::compute::auto::delivery::ALL_FILES.len() {
+            &crate::aether::compute::auto::delivery::ALL_FILES
+        } else if files.contains_key(transfers::WINDOWS_FILES[0]) {
+            &transfers::WINDOWS_FILES
+        } else {
+            &transfers::FILES
+        };
+        for &name in names {
             let item = files.get(name).ok_or(UNKNOWN)?;
             let bytes = item["bytes"].as_u64().ok_or(UNKNOWN)?;
             let state = match item["copy"].as_str() {

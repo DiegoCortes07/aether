@@ -32,7 +32,7 @@ fn marker(db: &Connection, r: &Record) -> Result<Option<u64>, String> {
 /// must not turn a lost run into an automatic retry.
 pub(super) fn allow_offer(db: &Connection, run: &Run) -> Result<(), String> {
     let agent = match run.recipe.name.as_str() {
-        "full" | "release" | aether_run::windows_release::RECIPE => false,
+        "full" | "release" | aether_run::windows_release::RECIPE | super::auto::delivery::RECIPE => false,
         name if recipe_profile(name).is_some() => true,
         _ => return Ok(()),
     };
@@ -41,7 +41,7 @@ pub(super) fn allow_offer(db: &Connection, run: &Run) -> Result<(), String> {
          WHERE r.project_id=?1 AND r.state IN ('offered','active','uncertain')
            AND e.kind=?2 AND e.revision<=r.revision
            AND ((?3 AND {AGENT_FILTER}) OR
-                (NOT ?3 AND r.recipe IN ('full','release','release-windows') AND r.commit_sha=?4)))"),
+                (NOT ?3 AND r.recipe IN ('full','release','release-windows','deliver') AND r.commit_sha=?4)))"),
         params![run.project, DECLARED, agent, run.source_sha], |row| row.get(0),
     ).map_err(|_| UNKNOWN)?;
     if held {
@@ -69,7 +69,7 @@ pub(super) fn history(db: &Connection, r: &Record) -> Result<String, String> {
 
 fn original(r: &Record) -> Result<Target, String> {
     match r.plan.run.recipe.name.as_str() {
-        "full" | "release" | aether_run::windows_release::RECIPE => node::bound_target(r),
+        "full" | "release" | aether_run::windows_release::RECIPE | super::auto::delivery::RECIPE => node::bound_target(r),
         _ if r.agent().is_some() => continuity::bound_target(r),
         _ => Err(INVALID.into()),
     }

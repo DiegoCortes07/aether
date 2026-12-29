@@ -1,6 +1,7 @@
 //! Coordinator for a previously paired build account. The local plan includes
 //! the route; the wire contains only the fixed Run, never the SSH identity.
 use super::{
+    auto::delivery,
     machines::{self, Machine, Role},
     remote::{self, Action, Target},
     store::{Observation, Outcome, Phase, Record, Store},
@@ -27,8 +28,8 @@ pub(super) fn propose(
 pub(super) fn plan(
     db: &rusqlite::Connection, project: &str, commit: &str, level: &str, machine: &str, now: u64,
 ) -> Result<Run, String> {
-    if !matches!(level, "full" | "release" | windows_release::RECIPE) || matches!(machine, "aqui" | "aquí") {
-        return Err("elige full, release o release-windows y un equipo Linux registrado; no se usará este PC".into());
+    if !matches!(level, "full" | "release" | windows_release::RECIPE | delivery::RECIPE) || matches!(machine, "aqui" | "aquí") {
+        return Err("elige full, release, release-windows o deliver y un equipo Linux registrado; no se usará este PC".into());
     }
     let expires = now.saturating_add(remote::EXPIRY);
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -43,7 +44,7 @@ pub(super) fn plan(
         kind:RecipeKind::Task, source:Some(RecipeSource::Project),
         steps:vec![Step {
             run:vec!["node".into(),"scripts/verify.mjs".into(),level.into()],
-            cwd:".".into(), name:None, tests:level == "full",
+            cwd:".".into(), name:None, tests:matches!(level, "full" | delivery::RECIPE),
         }],
         limits, retry:RetryBudget::default(), effects:Effects::None, recheck:None, outputs:vec![],
     };
@@ -54,7 +55,7 @@ pub(super) fn target(r: &Record) -> Result<Target,String> {
     let run = &r.plan.run;
     let target: Target = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     if target.role != Role::Build || target.machine != run.destination
-        || !matches!(run.recipe.name.as_str(), "full" | "release" | windows_release::RECIPE)
+        || !matches!(run.recipe.name.as_str(), "full" | "release" | windows_release::RECIPE | delivery::RECIPE)
         || target.wire_sha != aether_run::sha256(remote::encode(run)?.as_bytes()) {
         return Err(INVALID.into());
     }
@@ -171,6 +172,17 @@ fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Va
         "full" => matches!(step, "full_loopback_probe" | "npm_install" | "verify_full") || cargo_step,
         "release" => cargo_step || step == "verify_release",
         windows_release::RECIPE => cargo_step || step == "verify_release_windows",
+        delivery::RECIPE => {
+            matches!(
+                step,
+                "full_loopback_probe"
+                    | "npm_install"
+                    | "verify_full"
+                    | "clean_debug"
+                    | "verify_release"
+                    | "verify_release_windows"
+            ) || cargo_step
+        }
         _ => false,
     };
     let max_bytes = u64::from(record.plan.run.permit.limits.log_mb.min(record.plan.run.recipe.limits.log_mb)) * 1024 * 1024;
@@ -187,7 +199,7 @@ fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Va
 /// No older-node, malformed, or non-build record is rendered as activity detail.
 fn progress(record: &Record) -> Option<&Value> {
     if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
-        || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release" | windows_release::RECIPE) { return None; }
+        || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release" | windows_release::RECIPE | delivery::RECIPE) { return None; }
     let receipt = record.receipt.as_ref()?;
     let state = receipt.get("state")?.as_str()?;
     if !matches!(state,"running" | "stopping") { return None; }
@@ -206,6 +218,7 @@ pub(super) fn step_label(record: &Record) -> Option<&'static str> {
         "cargo_fetch_3" => "Preparación de Cargo (4/5)",
         "cargo_fetch_4" => "Preparación de Cargo (5/5)",
         "verify_full" => "Verificación completa",
+        "clean_debug" => "Limpieza de compilación debug",
         "verify_release" => "Verificación de release",
         "verify_release_windows" => "Compilación para Windows x64",
         _ => return None,

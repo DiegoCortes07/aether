@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
 
 pub(in crate::aether) mod chat;
+pub(in crate::aether) mod delivery;
 mod deliver;
 mod repair;
 pub(super) mod live;
@@ -109,6 +110,10 @@ impl Job {
         if matches!(self, Self::Build { level: aether_run::windows_release::RECIPE })
             && !caps.iter().any(|cap| cap == aether_run::windows_release::CAPABILITY) {
             return Err(format!("«{name}» no anuncia compilación para Windows x64. {PREPARE} y {AGAIN}"));
+        }
+        if matches!(self, Self::Build { level: delivery::RECIPE })
+            && !caps.iter().any(|cap| cap == delivery::CAPABILITY) {
+            return Err(format!("«{name}» no anuncia entrega dual Linux + Windows x64. {PREPARE} y {AGAIN}"));
         }
         let needs = match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] };
         if !needs.iter().all(|need| caps.iter().any(|cap| cap == need)) {

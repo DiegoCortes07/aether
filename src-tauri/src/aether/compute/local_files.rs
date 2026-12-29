@@ -6,10 +6,11 @@ use std::{
 };
 
 use super::{
+    auto::delivery,
     evidence::{CheckStatus, Platform},
     github::{self, Report},
     node, private,
-    transfers::{self, Copy as SavedCopy, MAX_FILE},
+    transfers::{self, ArtifactPlatform, Copy as SavedCopy, MAX_FILE},
     store::{Record, Store},
 };
 
@@ -181,18 +182,33 @@ fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expect
 }
 
 fn transported_build(db: &Store, record: &Record) -> Result<Vec<String>, String> {
-    let is_windows = record.plan.run.recipe.name == aether_run::windows_release::RECIPE;
+    if record.plan.run.recipe.name == delivery::RECIPE {
+        let mut lines = transported_platform(db, record, ArtifactPlatform::Linux)?;
+        lines.extend(transported_platform(db, record, ArtifactPlatform::Windows)?);
+        return Ok(lines);
+    }
+    let platform = if record.plan.run.recipe.name == aether_run::windows_release::RECIPE {
+        ArtifactPlatform::Windows
+    } else {
+        ArtifactPlatform::Linux
+    };
+    transported_platform(db, record, platform)
+}
+
+fn transported_platform(db: &Store, record: &Record, artifact_platform: ArtifactPlatform) -> Result<Vec<String>, String> {
+    let is_windows = artifact_platform.is_windows();
     let platform = if is_windows { "Windows" } else { "Linux" };
-    let names = if is_windows { &transfers::WINDOWS_FILES } else { &transfers::FILES };
-    let saved = transfers::saved_copies(db, record)?;
+    let names = artifact_platform.files();
+    let saved = transfers::saved_platform_copies(db, record, artifact_platform)?;
     let unrecorded = saved.is_none();
-    let recipe = if is_windows { aether_run::windows_release::RECIPE } else { "release" };
-    if unrecorded && (record.plan.run.recipe.name != recipe || record.outcome != Some(super::store::Outcome::Passed)) {
+    let allowed_recipe = record.plan.run.recipe.name == delivery::RECIPE
+        || record.plan.run.recipe.name == if is_windows { aether_run::windows_release::RECIPE } else { "release" };
+    if unrecorded && (!allowed_recipe || record.outcome != Some(super::store::Outcome::Passed)) {
         return Ok(vec![format!("{platform}: sin registro local de descarga.")]);
     }
     // The first cut may precede even the first per-file database checkpoint.
     let copies = saved.unwrap_or_else(|| std::array::from_fn(|_| SavedCopy::Partial));
-    let dir = transfers::directory(db, record)?;
+    let dir = transfers::directory_for(db, record, artifact_platform)?;
     let mut cursor = db.dir.clone();
     if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
     for component in dir.strip_prefix(&db.dir).map_err(|_| INVALID)?.components() {
@@ -230,7 +246,7 @@ fn transported_build(db: &Store, record: &Record) -> Result<Vec<String>, String>
             FileState::Extra => "archivo extra detectado",
         };
         if state == FileState::Missing {
-            match transfers::partial_bytes(&dir, record, index) {
+            match transfers::partial_bytes_for(&dir, record, index, is_windows) {
                 Ok(Some((n, total))) => {
                     lines.push(format!("  {name}: {n} de {total} bytes parciales comprobados · falta comprobar el archivo final"));
                     continue;
