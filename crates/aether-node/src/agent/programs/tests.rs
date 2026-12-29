@@ -139,7 +139,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
 fn opencode_uses_its_json_cli_protocol_and_never_confuses_session_alias_with_session_id() {
     let config = program();
     let fresh = arguments(PROFILE_OPENCODE, &config, None, "").unwrap();
-    assert_eq!(fresh, ["run", "--standalone", "--model", "model-1", "--format", "json"]);
+    assert_eq!(fresh, ["run", "--model", "model-1", "--format", "json"]);
     let id = "ses_0123456789abcdef0123456789abcdef";
     let resumed = arguments(PROFILE_OPENCODE, &config, Some(id), "").unwrap();
     assert_eq!(resumed, ["--session", id]);

@@ -9,7 +9,7 @@ use std::path::Path;
 
 const UNAVAILABLE: &str = "agent session unavailable";
 
-/// All four providers use UUIDs. In particular, Pi also accepts paths and prefixes: never pass those.
+/// Only OpenCode uses ses_ IDs. For the UUID providers, never pass paths or prefixes accepted by Pi.
 pub(super) fn valid(profile: &str, id: &str) -> bool {
     if profile == PROFILE_OPENCODE {
         return id.starts_with("ses_") && (8..=128).contains(&id.len())

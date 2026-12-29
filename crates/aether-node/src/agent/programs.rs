@@ -1,4 +1,4 @@
-//! The four agents a policy can allow: how each one is described, started without a screen, contained and judged.
+//! The agents a policy can allow: how each one is described, started without a screen, contained and judged.
 //! Every flag is fixed here. Nothing in this file comes from the client except the summary sent through standard input.
 
 mod session;
@@ -144,7 +144,8 @@ fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessio
             "--settings", CLAUDE_SETTINGS, "--model", model],
         (PROFILE_ANTIGRAVITY, None) => vec!["--input-format", "stream-json", "--output-format", "stream-json",
             "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model],
-        (PROFILE_OPENCODE, None) => vec!["run", "--standalone", "--model", model, "--format", "json"],
+        // The Linux OpenCode CLI accepts stdin directly. The v2 assistant's --standalone is not a run flag here.
+        (PROFILE_OPENCODE, None) => vec!["run", "--model", model, "--format", "json"],
         (PROFILE_GENTLE_SHELL, _) => {
             let mut args = match &program.home {
                 Some(home) => vec!["--home", home.to_str().ok_or("agent home is not text")?],

@@ -1,7 +1,7 @@
 # Trusted agent node
 
 The agent role is a separate, opt-in Linux account for fresh tasks of Codex, Claude,
-Antigravity or Gentle Shell. It is
+Antigravity, OpenCode or Gentle Shell. It is
 not the build-node role: policy and durable state use separate paths, and the
 agent account refuses to start if it finds the build policy or state under its
 home. No browser login, cloud resource, or account is created by Aether.
@@ -38,6 +38,7 @@ home. No browser login, cloud resource, or account is created by Aether.
    "agents": {
      "claude": {"path": "/home/<user>/.local/bin/claude", "model": "opus", "sessionAlias": "work"},
      "agy": {"path": "/home/<user>/.local/bin/agy", "model": "gemini-4-neon-high", "sessionAlias": "work"},
+     "opencode": {"path": "/home/<user>/.opencode/bin/opencode", "model": "provider/model", "sessionAlias": "work"},
      "gentle-shell": {"path": "/home/<user>/.local/bin/gentle-shell", "model": "claude-bridge/claude-sonnet-5-5", "sessionAlias": "work"}
    }
    ```
@@ -162,6 +163,7 @@ Aether does not rewrite the operator's mirror or relax the service limit.
 | Codex | `exec --json --sandbox workspace-write` | its own: writes in the checkout, commands without network |
 | Claude | `--print --output-format stream-json --permission-mode acceptEdits` | its own sandbox, required: it refuses to start without it and cannot leave it |
 | Antigravity | `--input-format stream-json --mode accept-edits --sandbox` | its own terminal sandbox inside the one of the node |
+| OpenCode | `run --model <provider/model> --format json` (stdin) | the node's sandbox; configure the provider in the VM account first |
 | Gentle Shell | `-- --print --mode json --session-dir <attempt>/sessions --no-mcp` | only the one of the node |
 
 The confinement of the node uses `bwrap`: the system and the account are read-only
@@ -202,9 +204,9 @@ relanzar el encargo o retomar uno fallido.
 Each start still creates a fresh conversation. Conversations persist on the VM,
 including Claude's normal session history. Gentle Shell stores its history beside
 rather than inside the checkout. Neither a session path nor a resume ID is a
-client option. The node takes the first valid UUID from this attempt's private
+client option. The node takes the first valid session identifier from this attempt's private
 `agent.log` (up to 64 MiB): Codex `thread.started.thread_id`, Claude `session_id`,
-Antigravity `conversation_id` or Gentle Shell `session.id`. Without it the node
+Antigravity `conversation_id`, OpenCode `sessionID` (a `ses_` ID rather than a UUID) or Gentle Shell `session.id`. Without it the node
 cannot resume; it does not start another conversation instead.
 
 The terminal supervisor keeps systemd's private devices and uses bubblewrap to
@@ -218,6 +220,7 @@ The node refuses linked mount paths or a missing bubblewrap binary.
 | Codex | `resume <id> --sandbox workspace-write --ask-for-approval on-request` |
 | Claude | `--resume <id> --permission-mode acceptEdits --strict-mcp-config --settings <required sandbox>` |
 | Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
+| OpenCode | `--session <id>` |
 | Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
 
 ## Limits

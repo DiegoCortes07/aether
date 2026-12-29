@@ -79,8 +79,8 @@ fn diagnostic(log: &str) -> String {
 pub(super) fn request(
     db: &Store, repo: &Checkout<'_>, project: &str, id: &str, agent: &str, io: &Io<'_>,
 ) -> Result<(Work, Failure), String> {
-    if !matches!(agent, "codex" | "claude" | "antigravity" | "gentle-shell") {
-        return Err("elige codex, claude, antigravity o gentle-shell para este fallo".into());
+    if !matches!(agent, "codex" | "claude" | "antigravity" | "opencode" | "gentle-shell") {
+        return Err("elige codex, claude, antigravity, opencode o gentle-shell para este fallo".into());
     }
     let r = db.lookup(project, id)?;
     let failure = Failure::from_build(&r).ok_or(NOT_FAILED)?;
