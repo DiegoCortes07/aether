@@ -863,8 +863,15 @@ fn unit_args(unit: &str, seconds: u64, exe: &Path, verb: &str, tail: &[&str]) ->
         "--property=NoNewPrivileges=yes".into(), "--property=UMask=0077".into(),
         "--property=ProtectSystem=full".into(), "--property=PrivateTmp=yes".into(),
         "--property=PrivateDevices=yes".into(), format!("--property=LimitFSIZE={MAX_LOG_BYTES}"),
-        format!("--property=RuntimeMaxSec={seconds}s"), exe.into(), verb.into(),
+        format!("--property=RuntimeMaxSec={seconds}s"),
     ];
+    if verb == "agent-terminal" {
+        // In user units PrivateDevices can leave /dev/ptmx detached from
+        // devpts. Keep the unit's restrictions and mount a fresh private
+        // devpts for the supervisor. The CLI still has its own sandbox.
+        args.extend([programs::BWRAP, "--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--"].map(str::to_owned));
+    }
+    args.extend([exe.to_owned(), verb.to_owned()]);
     args.extend(tail.iter().map(|s| (*s).to_owned()));
     Ok(args)
 }

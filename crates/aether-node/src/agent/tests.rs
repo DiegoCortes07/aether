@@ -433,6 +433,23 @@ fn mismatched_unit_names_and_epochs_are_rejected_before_any_external_operation()
 }
 
 #[test]
+fn only_the_terminal_worker_gets_a_fresh_devpts_inside_private_devices() {
+    let bin = Path::new("/usr/local/bin/aether-node");
+    let run = "a".repeat(32);
+    let digest = "a".repeat(64);
+    let terminal = unit_args(&terminal::unit(&run), 120, bin, "agent-terminal", &[&run, &digest, "1"]).unwrap();
+    let automatic = unit_launch_args(&unit_name(&run, 1), 120, bin, &run, 1, 1).unwrap();
+    for args in [&terminal, &automatic] {
+        assert!(args.iter().any(|a| a == "--property=PrivateDevices=yes"));
+        assert!(args.iter().any(|a| a == "--property=NoNewPrivileges=yes"));
+    }
+    let expected = ["/usr/bin/bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--",
+        "/usr/local/bin/aether-node", "agent-terminal", &run, &digest, "1"];
+    assert_eq!(&terminal[terminal.len() - expected.len()..], expected);
+    assert!(!automatic.iter().any(|a| a == "/usr/bin/bwrap"));
+}
+
+#[test]
 fn a_changed_policy_stops_new_work_but_never_loses_a_run_that_was_already_there() {
     let mut f = Fixture::new("policy-change");
     let (sha, start) = f.prepare();

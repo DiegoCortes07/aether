@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-const BWRAP: &str = "/usr/bin/bwrap";
+pub(super) const BWRAP: &str = "/usr/bin/bwrap";
 /// Room kept in the log for the closing events once ordinary ones no longer fit.
 const RESERVED_LOG: u64 = 8 * 1024 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;

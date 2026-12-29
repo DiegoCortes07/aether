@@ -185,6 +185,8 @@ client option. The node takes the first valid UUID from this attempt's private
 Antigravity `conversation_id` or Gentle Shell `session.id`. Without it the node
 cannot resume; it does not start another conversation instead.
 
+The terminal supervisor keeps systemd's private devices and uses bubblewrap to
+mount a fresh devpts instance, not the host's terminal devices.
 All interactive profiles keep the policy model and run under bubblewrap with a
 private PID namespace and fresh `/proc`, retaining the controlling terminal.
 The node refuses linked mount paths or a missing bubblewrap binary.
