@@ -569,7 +569,12 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
-        let ((text, is_error), images) = super::computer::scoped(self.window.as_ref(), true, || self.call(name, args));
+        let (((text, is_error), ui_images), mut images) = super::computer::scoped(
+            self.window.as_ref(),
+            true,
+            || super::visible_context::scoped_images(|| self.call(name, args)),
+        );
+        images.extend(ui_images);
         mcp_rpc::ToolResult { text, is_error, images: if is_error { Vec::new() } else { images } }
     }
 

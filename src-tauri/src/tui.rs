@@ -63,6 +63,7 @@ mod shell;
 mod search;
 mod roster;
 mod scene;
+pub(crate) mod visual_capture;
 mod sprite;
 mod theme;
 mod terminal_view;
@@ -2815,7 +2816,24 @@ where
                     changes::render(frame, &board.changes, state.quit_hint());
                     theme::repaint(frame.buffer_mut(), Rect::default());
                     if let Some(bridge) = panel.and_then(Panel::ui_bridge) {
-                        bridge.publish(build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_reader.borrow().is_some()));
+                        let snap = build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_reader.borrow().is_some());
+                        let now = std::time::Instant::now();
+                        let capture = bridge.should_capture_frame(&snap, now);
+                        let conv = snap.conversation.clone();
+                        let secret_active = snap.secret_active;
+                        bridge.publish_at(snap, now);
+                        if capture {
+                            let mut masks = Vec::new();
+                            if board.changes.takes_text() || board.changes.is_open() {
+                                masks.push(crate::aether::visible_context::MaskRect {
+                                    x: frame_area.x, y: frame_area.y, width: frame_area.width, height: frame_area.height,
+                                    label: "[Editor oculto]",
+                                });
+                            }
+                            bridge.push_frame(visual_capture::snapshot_buffer(
+                                frame.buffer_mut(), frame_area, conv, secret_active, masks,
+                            ));
+                        }
                     }
                     return;
                 }
@@ -2861,7 +2879,50 @@ where
                 let raw = body.and_then(|zoom| layout::attached(frame.area(), input_rows(state, frame.area(), Some(zoom)), zoom)).map_or(Rect::default(), |l| l.pane);
                 theme::repaint(frame.buffer_mut(), raw);
                 if let Some(bridge) = panel.and_then(Panel::ui_bridge) {
-                    bridge.publish(build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_reader.borrow().is_some()));
+                    let code_open = code_reader.borrow().is_some();
+                    let snap = build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_open);
+                    let now = std::time::Instant::now();
+                    let capture = bridge.should_capture_frame(&snap, now);
+                    let conv = snap.conversation.clone();
+                    let secret_active = snap.secret_active;
+                    bridge.publish_at(snap, now);
+                    if capture {
+                        let mut masks = Vec::new();
+                        if raw.width > 0 && raw.height > 0 {
+                            masks.push(crate::aether::visible_context::MaskRect {
+                                x: raw.x, y: raw.y, width: raw.width, height: raw.height,
+                                label: "[Terminal oculta]",
+                            });
+                        }
+                        if state.secret.is_some() {
+                            if let Screen::Panels(p) = screen_of(frame_area, state, body) {
+                                let box_area = layout::input_box(p.input);
+                                masks.push(crate::aether::visible_context::MaskRect {
+                                    x: box_area.x, y: box_area.y, width: box_area.width, height: box_area.height,
+                                    label: "[Entrada secreta oculta]",
+                                });
+                            }
+                        }
+                        if code_open {
+                            let sheet = layout::sheet(frame_area);
+                            masks.push(crate::aether::visible_context::MaskRect {
+                                x: sheet.x, y: sheet.y, width: sheet.width, height: sheet.height,
+                                label: "[Editor oculto]",
+                            });
+                        }
+                        if panel.is_some_and(Panel::chat_excluded) {
+                            if let Screen::Panels(p) = screen_of(frame_area, state, body) {
+                                let chat_area = chat_pane(&p);
+                                masks.push(crate::aether::visible_context::MaskRect {
+                                    x: chat_area.x, y: chat_area.y, width: chat_area.width, height: chat_area.height,
+                                    label: "[Chat excluido oculto]",
+                                });
+                            }
+                        }
+                        bridge.push_frame(visual_capture::snapshot_buffer(
+                            frame.buffer_mut(), frame_area, conv, secret_active, masks,
+                        ));
+                    }
                 }
             })
             .map_err(io::Error::other)?;

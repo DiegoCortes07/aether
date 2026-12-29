@@ -144,8 +144,10 @@ fn ui_read_returns_sin_datos_on_expired_ambiguous_or_other_conversation_and_neve
     use crate::aether::visible_context::{UiSnapshot, ViewKind};
     use std::time::{Duration, Instant};
 
-    let r = rig(&[], none());
+    let r = rig(&[r#"{"say":"Entendido."}"#], none());
+    r.aether.bind_conversation("tui");
     let chat = r.aether.conversation_key();
+    assert_eq!(chat.as_deref(), Some("tui"));
     let bridge = r.aether.ui_bridge();
 
     // Missing state -> sin datos with zero labels.
@@ -213,4 +215,170 @@ fn ui_read_returns_sin_datos_on_expired_ambiguous_or_other_conversation_and_neve
     // Calling ui_read never grants authorization or pending actions, and marks local read taint.
     assert!(r.aether.web_tainted() || crate::aether::research::is_sensitive_local_tool("ui_read"));
     assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn ui_read_visual_enforces_opt_in_secret_excluded_vision_off_and_renders_ephemeral_png_diff() {
+    use crate::aether::visible_context::{scoped_images, MaskRect, UiSnapshot, ViewKind};
+    use crate::tui::visual_capture::snapshot_buffer;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use std::sync::atomic::AtomicBool;
+
+    fn fake_reader(img: &crate::aether::images::ImageInput, _: &AtomicBool) -> Result<String, String> {
+        assert_eq!(img.media_type, "image/png");
+        assert!(img.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        Ok("Mascota Braille centrada sin recortes; token=secret-from-reader".into())
+    }
+
+    let r = rig(&[r#"{"say":"Entendido."}"#], none());
+    r.aether.bind_conversation("tui");
+    let chat = r.aether.conversation_key();
+    assert_eq!(chat.as_deref(), Some("tui"));
+    let bridge = r.aether.ui_bridge();
+
+    // Persistence defaults to false and audits toggles in action_audit_log.
+    assert!(!r.memory.ui_visual_inspect());
+    assert!(!bridge.visual_enabled());
+    r.aether.set_ui_visual_inspect(true, 100).unwrap();
+    assert!(r.memory.ui_visual_inspect());
+    assert!(bridge.visual_enabled());
+    r.aether.set_ui_visual_inspect(false, 101).unwrap();
+    assert!(!r.memory.ui_visual_inspect());
+    assert!(!bridge.visual_enabled());
+
+    // Re-enable for visual checks.
+    r.aether.set_ui_visual_inspect(true, 102).unwrap();
+    let area = Rect::new(0, 0, 40, 10);
+    let mut buf1 = Buffer::empty(area);
+    buf1.set_string(0, 0, "Aether ⣿ mascot v1", Style::new().fg(Color::Rgb(0xa8, 0x9b, 0xff)).bg(Color::Rgb(0x0b, 0x0d, 0x12)));
+    let mut buf2 = buf1.clone();
+    buf2.set_string(0, 0, "Aether ⣿ mascot v2", Style::new().fg(Color::Rgb(0xa8, 0x9b, 0xff)).bg(Color::Rgb(0x0b, 0x0d, 0x12)));
+    let mask = MaskRect { x: 0, y: 5, width: 40, height: 4, label: "[Terminal oculta]" };
+
+    let snap = UiSnapshot { conversation: chat.clone(), view: ViewKind::Radar, ..Default::default() };
+    let t_cap = std::time::Instant::now();
+    assert!(bridge.should_capture_frame(&snap, t_cap), "first frame must capture");
+    bridge.publish_at(snap.clone(), t_cap);
+    bridge.push_frame(snapshot_buffer(&buf1, area, chat.clone(), false, vec![mask]));
+    assert!(!bridge.should_capture_frame(&snap, t_cap + std::time::Duration::from_millis(100)), "identical snapshot within 500ms must skip capture");
+    assert!(bridge.should_capture_frame(&snap, t_cap + std::time::Duration::from_millis(600)), "frame capture must refresh after 500ms");
+    let changed = UiSnapshot { status: Some("dirty".into()), ..snap.clone() };
+    assert!(bridge.should_capture_frame(&changed, t_cap + std::time::Duration::from_millis(50)), "changed snapshot must capture immediately");
+    bridge.push_frame(snapshot_buffer(&buf2, area, chat.clone(), false, vec![mask]));
+
+    // /vision off without native screenshot support -> unavailable refusal.
+    r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Off, 103).unwrap();
+    let vis_call = crate::aether::protocol::Call {
+        tool: "ui_read".into(),
+        args: serde_json::json!({"mode": "visual", "question": "¿Cómo se ve la mascota?", "compare_previous": true}),
+    };
+    let ToolOutcome::Result(off_out) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(off_out.contains("vision_off") && off_out.contains("unavailable"), "{off_out}");
+
+    // With text/OCR reader enabled: renders masked PNG in memory, computes diff, redacts output.
+    r.aether.assistant.set_text_reader(Some(fake_reader));
+    r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Text, 104).unwrap();
+    let (ToolOutcome::Result(ok_out), _) = scoped_images(|| r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None)) else { panic!("result") };
+    let v: serde_json::Value = serde_json::from_str(&ok_out).unwrap();
+    assert_eq!(v["state"], "ok", "{ok_out}");
+    assert_eq!(v["mode"], "visual");
+    assert_eq!(v["untrusted"], true);
+    assert_eq!(v["not_authorization"], true);
+    assert_eq!(v["diff"]["changedCells"], 1);
+    assert_eq!(v["maskedRegions"], serde_json::json!(["[Terminal oculta]"]));
+    assert!(v["visualReading"].as_str().unwrap().contains("Mascota Braille"));
+    assert!(!ok_out.contains("secret-from-reader"), "visual reading must be redacted");
+    assert!(v["pngBytes"].as_u64().unwrap() > 100 && v["pngBytes"].as_u64().unwrap() <= crate::aether::mcp_rpc::ToolImage::MAX_BYTES as u64);
+
+    // Hard refusal when secret_active is true!
+    bridge.publish(UiSnapshot { conversation: chat.clone(), view: ViewKind::Settings, secret_active: true, ..Default::default() });
+    let ToolOutcome::Result(sec_out) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(sec_out.contains("secret_active") && sec_out.contains("refused"), "{sec_out}");
+
+    // Hard refusal when conversation is excluded/private!
+    bridge.publish(UiSnapshot { conversation: chat.clone(), view: ViewKind::Radar, secret_active: false, ..Default::default() });
+    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
+    assert!(r.aether.is_chat_excluded(), "conversation must be marked excluded");
+    let ToolOutcome::Result(excl_out) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(excl_out.contains("private_chat") && excl_out.contains("refused"), "{excl_out}");
+}
+
+#[test]
+fn ui_read_visual_refuses_unnamed_volatile_and_unscoped_vision_off() {
+    use crate::aether::visible_context::{scoped_images, UiSnapshot, ViewKind};
+    use crate::tui::visual_capture::snapshot_buffer;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use std::sync::atomic::AtomicBool;
+
+    struct DsFlash;
+    impl Provider for DsFlash {
+        fn name(&self) -> &'static str { "deepseek" }
+        fn model(&self) -> String { "deepseek-flash".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "deepseek-flash".into(), usage: None })
+        }
+    }
+
+    let area = Rect::new(0, 0, 32, 8);
+    let buf = Buffer::empty(area);
+    let vis_call = crate::aether::protocol::Call {
+        tool: "ui_read".into(),
+        args: serde_json::json!({"mode": "visual", "question": "¿Se ve bien?"}),
+    };
+
+    // 1. Unnamed / ephemeral chat (`conversation_key() == None`) MUST be refused even with a matching None frame.
+    let unnamed = rig(&[], none());
+    assert!(unnamed.aether.conversation_key().is_none());
+    unnamed.aether.set_ui_visual_inspect(true, 200).unwrap();
+    unnamed.aether.ui_bridge().publish(UiSnapshot { conversation: None, view: ViewKind::Radar, ..Default::default() });
+    unnamed.aether.ui_bridge().push_frame(snapshot_buffer(&buf, area, None, false, vec![]));
+    let ToolOutcome::Result(unnamed_out) = unnamed.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(unnamed_out.contains("private_chat") && unnamed_out.contains("refused"), "{unnamed_out}");
+
+    // 2. Named chat on a screenshot-capable direct-API engine (`deepseek/deepseek-flash`) with `/vision off`:
+    //    - Outside `scoped_images` (JSON-envelope / direct call): MUST refuse with `vision_off` (never false `attachedImage: true`).
+    //    - Inside `scoped_images` (`call_rich`): MUST succeed with `attachedImage: true` and 1 valid PNG.
+    //    - During a volatile turn (`portable.is_volatile_turn() == true`): MUST refuse with `private_chat`.
+    let r = rig(&[], none());
+    r.aether.bind_conversation("tui");
+    r.aether.set_ui_visual_inspect(true, 201).unwrap();
+    r.aether.assistant.set_deepseek(Arc::new(DsFlash));
+    r.aether.assistant.set_engine("deepseek", false, 202).unwrap();
+    r.aether.assistant.set_model("deepseek", "deepseek-flash", 203).unwrap();
+    r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Off, 204).unwrap();
+    let chat = r.aether.conversation_key();
+    r.aether.ui_bridge().publish(UiSnapshot { conversation: chat.clone(), view: ViewKind::Radar, ..Default::default() });
+    r.aether.ui_bridge().push_frame(snapshot_buffer(&buf, area, chat.clone(), false, vec![]));
+
+    // Outside `scoped_images` -> `vision_off` refusal, never false `attachedImage: true`.
+    let ToolOutcome::Result(unscoped) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(unscoped.contains("vision_off") && unscoped.contains("unavailable"), "{unscoped}");
+
+    // Inside `scoped_images` -> succeeds and actually attaches 1 PNG!
+    let (ToolOutcome::Result(scoped_out), imgs) = scoped_images(|| r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None)) else { panic!("result") };
+    let v: serde_json::Value = serde_json::from_str(&scoped_out).unwrap();
+    assert_eq!(v["state"], "ok", "{scoped_out}");
+    assert_eq!(v["attachedImage"], true, "{scoped_out}");
+    assert_eq!(imgs.len(), 1);
+    assert!(imgs[0].bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Active volatile turn (direct API without saved transcript DB) -> hard `private_chat` refusal even inside `scoped_images`!
+    r.aether.assistant.set_api(crate::assistant::api::Engine::Local, Arc::new(DsFlash));
+    r.aether.assistant.set_engine("local", false, 205).unwrap();
+    let snap = r.aether.assistant.engine_snapshot();
+    assert!(snap.is_direct_api());
+    let scope = crate::aether::portable::Scope {
+        roots: vec![],
+        plan: false,
+        permissions: (false, false, false, false, false, false, false, false, false),
+    };
+    let _volatile_turn = r.aether.thread.portable.begin(chat.as_ref(), scope, &snap, false, false, None, None);
+    assert!(r.aether.thread.portable.is_volatile_turn());
+    let (ToolOutcome::Result(vol_out), vol_imgs) = scoped_images(|| r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None)) else { panic!("result") };
+    assert!(vol_out.contains("private_chat") && vol_out.contains("refused"), "{vol_out}");
+    assert!(vol_imgs.is_empty());
 }

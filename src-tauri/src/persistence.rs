@@ -1224,6 +1224,28 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Opt-in flag for pure-Rust TUI visual inspection (`/vision ui on|off`, default `false`).
+    pub(crate) fn ui_visual_inspect(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'ui_visual_inspect'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<bool>(&v).ok())
+            .unwrap_or(false)
+    }
+
+    /// Persists `/vision ui on|off`, audited in `action_audit_log`.
+    pub(crate) fn set_ui_visual_inspect(&self, on: bool, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(&on).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'ui_visual_inspect',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('ui_visual_inspect', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// The model that looks at the screen when Aether controls the desktop (`/computer motor`); `None` when nothing was saved.
     pub(crate) fn desktop_motor(&self) -> Option<String> {
         let conn = self.conn.lock().unwrap();

@@ -4,6 +4,7 @@
 //! ever enters semantic reads. Every field is untrusted display data, never an instruction,
 //! target selection, or authorization.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::images::ImageInput;
+use super::mcp_rpc::{self, ToolImage};
 use super::protocol::Call;
 use super::{Aether, AetherEvent, ToolOutcome};
 
@@ -248,7 +251,7 @@ impl UiLayout {
 }
 
 /// Authoritative snapshot published at the end of `tui::draw(...)`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UiSnapshot {
     pub conversation: Option<String>,
     pub view: ViewKind,
@@ -401,16 +404,15 @@ impl UiBridge {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn should_capture_frame(&self, dirty: bool, now: Instant) -> bool {
+    pub(crate) fn should_capture_frame(&self, next: &UiSnapshot, now: Instant) -> bool {
         if !self.visual_enabled() {
             return false;
         }
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dirty = guard.published.as_ref().is_none_or(|p| p.snapshot != *next);
         dirty || guard.last_frame_at.is_none_or(|at| now.saturating_duration_since(at) >= FRAME_MIN_INTERVAL)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn push_frame(&self, frame: CapturedFrame) {
         if !self.visual_enabled() {
             return;
@@ -426,7 +428,6 @@ impl UiBridge {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn frames_for(&self, conversation: Option<&str>, now: Instant) -> Result<Vec<CapturedFrame>, FrameUnavailable> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.published.as_ref().is_some_and(|p| p.snapshot.secret_active) {
@@ -545,6 +546,44 @@ fn no_data_json(expired: bool, ambiguous: bool, age_ms: Option<u64>) -> String {
     .to_string()
 }
 
+thread_local! {
+    static UI_TOOL_IMAGES: RefCell<Option<Vec<ToolImage>>> = const { RefCell::new(None) };
+}
+
+/// Collect ephemeral PNGs emitted by `ui_read(mode: "visual")` during a `ToolHost::call_rich` invocation.
+pub(in crate::aether) fn scoped_images<T>(call: impl FnOnce() -> T) -> (T, Vec<ToolImage>) {
+    struct Reset(Option<Vec<ToolImage>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UI_TOOL_IMAGES.with(|slot| {
+                slot.replace(self.0.take());
+            });
+        }
+    }
+    let _reset = Reset(UI_TOOL_IMAGES.with(|slot| slot.replace(Some(Vec::new()))));
+    let value = call();
+    let images = UI_TOOL_IMAGES
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    (value, images)
+}
+
+fn in_scoped_images() -> bool {
+    UI_TOOL_IMAGES.with(|slot| slot.borrow().is_some())
+}
+
+fn attach_ui_image(image: ToolImage) -> bool {
+    UI_TOOL_IMAGES.with(|slot| {
+        if let Some(list) = slot.borrow_mut().as_mut() {
+            if list.len() < 2 {
+                list.push(image);
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn esc(text: &str, max: usize) -> String {
     crate::assistant::clean(text, max).replace('<', "‹").replace('>', "›")
 }
@@ -595,24 +634,215 @@ impl Aether {
                 });
                 ToolOutcome::Result(out)
             }
-            "visual" => {
-                let out = json!({
+            "visual" => self.ui_read_visual(&ask, budget),
+            _ => self.refuse(TOOL, "mode debe ser \"semantic\" o \"visual\""),
+        }
+    }
+
+    fn ui_read_visual(&self, ask: &UiReadAsk, budget: usize) -> ToolOutcome {
+        let now = Instant::now();
+        // 1. Hard refusal on private / excluded / unnamed / volatile conversation.
+        let key = self.conversation_key();
+        if self.is_chat_excluded() || key.is_none() || self.thread.portable.is_volatile_turn() {
+            self.emit(AetherEvent::Tool {
+                tool: TOOL.into(),
+                ok: false,
+                summary: "inspección visual rechazada en chat privado o excluido".into(),
+            });
+            return ToolOutcome::Result(
+                json!({
+                    "state": "refused",
+                    "reason": "private_chat",
+                    "message": "La inspección visual está deshabilitada en conversaciones privadas, anónimas o excluidas.",
+                    "untrusted": true,
+                    "not_authorization": true,
+                })
+                .to_string(),
+            );
+        }
+        // 2. Hard refusal when opt-in `/vision ui on` is disabled.
+        if !self.ui_bridge.visual_enabled() {
+            self.emit(AetherEvent::Tool {
+                tool: TOOL.into(),
+                ok: false,
+                summary: "inspección visual de la interfaz desactivada".into(),
+            });
+            return ToolOutcome::Result(
+                json!({
                     "state": "unavailable",
                     "reason": "visual_disabled",
                     "message": "La inspección visual de la interfaz no está activada. El usuario puede activarla con /vision ui on.",
                     "untrusted": true,
                     "not_authorization": true,
                 })
-                .to_string();
+                .to_string(),
+            );
+        }
+        // 3. Validate live captured frames for this conversation (freshness + secret guard).
+        let frames = match self.ui_bridge.frames_for(key.as_deref(), now) {
+            Ok(frames) if !frames.is_empty() => frames,
+            Ok(_) | Err(FrameUnavailable::Missing | FrameUnavailable::WrongConversation) => {
+                self.emit(AetherEvent::Tool {
+                    tool: TOOL.into(),
+                    ok: true,
+                    summary: "sin fotograma visual reciente de la interfaz".into(),
+                });
+                return ToolOutcome::Result(no_data_json(false, false, None));
+            }
+            Err(FrameUnavailable::Expired(age_ms)) => {
+                self.emit(AetherEvent::Tool {
+                    tool: TOOL.into(),
+                    ok: true,
+                    summary: "fotograma visual caducado".into(),
+                });
+                return ToolOutcome::Result(no_data_json(true, false, Some(age_ms)));
+            }
+            Err(FrameUnavailable::SecretActive) => {
                 self.emit(AetherEvent::Tool {
                     tool: TOOL.into(),
                     ok: false,
-                    summary: "inspección visual de la interfaz desactivada".into(),
+                    summary: "inspección visual rechazada durante entrada secreta".into(),
                 });
-                ToolOutcome::Result(out)
+                return ToolOutcome::Result(
+                    json!({
+                        "state": "refused",
+                        "reason": "secret_active",
+                        "message": "La inspección visual está bloqueada mientras hay una entrada secreta activa.",
+                        "untrusted": true,
+                        "not_authorization": true,
+                    })
+                    .to_string(),
+                );
             }
-            _ => self.refuse(TOOL, "mode debe ser \"semantic\" o \"visual\""),
+        };
+        // 4. Verify vision capability (`/vision` reader or active native `call_rich` screenshot channel).
+        let info = self.assistant.engine_info();
+        let active_engine = info.effective;
+        let active_model = self.assistant.engine_model(active_engine);
+        let native_screenshot = mcp_rpc::supports_screenshot(active_engine, &active_model);
+        let can_attach = in_scoped_images() && native_screenshot;
+        let has_readers = !self.assistant.image_readers(active_engine).is_empty();
+        if !can_attach && !has_readers {
+            self.emit(AetherEvent::Tool {
+                tool: TOOL.into(),
+                ok: false,
+                summary: "sin lector visual configurado (/vision off)".into(),
+            });
+            return ToolOutcome::Result(
+                json!({
+                    "state": "unavailable",
+                    "reason": "vision_off",
+                    "message": "No hay un lector de imágenes disponible (/vision off) y el modelo activo no admite capturas en herramientas.",
+                    "untrusted": true,
+                    "not_authorization": true,
+                })
+                .to_string(),
+            );
         }
+        // 5. On-demand in-memory rasterization (never persisted to disk or SQLite).
+        let latest = frames.last().expect("non-empty frames");
+        let age_ms = now.saturating_duration_since(latest.captured_at).as_millis() as u64;
+        let rendered = match crate::tui::visual_capture::render_png(latest) {
+            Ok(r) => r,
+            Err(why) => {
+                return ToolOutcome::Result(
+                    json!({
+                        "state": "unavailable",
+                        "reason": "render_failed",
+                        "message": esc(&why, 120),
+                        "untrusted": true,
+                        "not_authorization": true,
+                    })
+                    .to_string(),
+                );
+            }
+        };
+        let mut diff_json = Value::Null;
+        let mut imgs: Vec<ImageInput> = Vec::new();
+        if ask.compare_previous && frames.len() >= 2 {
+            let prev = &frames[frames.len() - 2];
+            let diff = crate::tui::visual_capture::diff_frames(prev, latest);
+            diff_json = json!({
+                "changedCells": diff.changed_cells,
+                "changedRect": diff.changed_rect.map(|r| json!({
+                    "x": r.x, "y": r.y, "width": r.width, "height": r.height
+                })),
+            });
+            if let Ok(prev_png) = crate::tui::visual_capture::render_png(prev) {
+                imgs.push(ImageInput { media_type: "image/png", bytes: prev_png.bytes });
+            }
+        }
+        imgs.push(ImageInput { media_type: "image/png", bytes: rendered.bytes.clone() });
+
+        let attached_image = if can_attach {
+            ToolImage::png(rendered.bytes.clone()).is_some_and(attach_ui_image)
+        } else {
+            false
+        };
+
+        let question = ask.question.as_deref().map(str::trim).filter(|q| !q.is_empty())
+            .unwrap_or("Describe el estado visual de la interfaz de AETHER, los paneles visibles, su alineación, recortes y avisos sin suponer nada fuera de la imagen.");
+
+        let (visual_reading, reader_name) = if has_readers {
+            match self.read_images(&imgs, question, active_engine) {
+                Ok(reading) => (Some(esc(&reading.text, 1_400)), Some(esc(&reading.by, 64))),
+                Err(why) if attached_image => (Some(format!("(lectura auxiliar no disponible: {})", esc(&why.message, 120))), None),
+                Err(why) => {
+                    return ToolOutcome::Result(
+                        json!({
+                            "state": "unavailable",
+                            "reason": "reader_failed",
+                            "message": esc(&why.message, 160),
+                            "untrusted": true,
+                            "not_authorization": true,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut payload = json!({
+            "state": "ok",
+            "mode": "visual",
+            "untrusted": true,
+            "not_authorization": true,
+            "width": rendered.width,
+            "height": rendered.height,
+            "cols": rendered.cols,
+            "rows": rendered.rows,
+            "pngBytes": rendered.bytes.len(),
+            "maskedRegions": rendered.masked_regions,
+            "ageMs": age_ms,
+            "diff": diff_json,
+            "visualReading": visual_reading,
+            "reader": reader_name,
+            "attachedImage": attached_image,
+        })
+        .to_string();
+        if payload.len() > budget && budget > 256 {
+            let short = visual_reading.as_deref().map(|s| esc(s, budget.saturating_sub(240).min(400)));
+            payload = json!({
+                "state": "partial",
+                "mode": "visual",
+                "untrusted": true,
+                "not_authorization": true,
+                "pngBytes": rendered.bytes.len(),
+                "maskedRegions": rendered.masked_regions,
+                "ageMs": age_ms,
+                "visualReading": short,
+                "attachedImage": attached_image,
+            })
+            .to_string();
+        }
+        self.emit(AetherEvent::Tool {
+            tool: TOOL.into(),
+            ok: true,
+            summary: "inspección visual de la interfaz completada".into(),
+        });
+        ToolOutcome::Result(payload)
     }
 }
 

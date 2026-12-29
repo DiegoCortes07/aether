@@ -112,7 +112,7 @@ fn queued_ui_question_does_not_pick_up_an_error_that_appears_after_enter() {
 
 #[test]
 fn deictic_questions_are_captured_only_with_fresh_grounding_or_request_clarification() {
-    let (_, _, mut panel) = fixture(vec![], false);
+    let (_, _, panel) = fixture(vec![], false);
     let _ = drawn(120, 60, &panel);
     for question in ["¿Y esto?", "¿por qué aparece en rojo?"] {
         let view = panel.chat_view(question).expect("short deictic questions can refer to the selected AETHER view");

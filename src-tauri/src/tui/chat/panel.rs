@@ -1085,6 +1085,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self._backend.as_ref().and_then(|b| b.aether.conversation_id())
     }
 
+    pub(in crate::tui) fn chat_excluded(&self) -> bool {
+        self._backend.as_ref().is_some_and(|b| b.aether.is_chat_excluded())
+    }
+
     pub(in crate::tui) fn open_question(&self) -> Option<crate::tui::inbox::Asked> {
         let asked = self.question.filter(|_| self.question_keys() != Question::None)?;
         let (title, what) = self.log.last_confirm()?;
@@ -1449,14 +1453,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         });
     }
 
-    /// `/vision [auto|texto|off|<motor> [modelo]]` (docs/aether-images.md): who reads the images for a model that does not
-    /// see them. Alone it says who does now.
+    /// `/vision [auto|texto|off|ui on|ui off|<motor> [modelo]]` (docs/aether-images.md, docs/aether-tui.md):
+    /// who reads images for a model that cannot see them, plus opt-in pure-Rust TUI visual inspection (`/vision ui on|off`).
     fn vision_command(&self, arg: &str) -> String {
         use crate::assistant::image_reader::Choice;
-        let Some(assistant) = self._backend.as_ref().map(|backend| &backend.assistant) else { return NO_MODEL_CHAT.to_owned() };
+        let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
+        let assistant = &backend.assistant;
         let arg = arg.trim().to_lowercase();
         let mut words = arg.split_whitespace();
-        let choice = match (words.next(), words.next(), words.next()) {
+        let first = words.next();
+        let second = words.next();
+        let third = words.next();
+        if first == Some("ui") {
+            let on = match (second, third) {
+                (None, None) => {
+                    let state = if backend.aether.ui_bridge().visual_enabled() { "activada" } else { "desactivada" };
+                    return format!("Inspección visual de la UI de AETHER: {state}. Usa /vision ui on o /vision ui off.");
+                }
+                (Some("on" | "sí" | "si" | "activar"), None) => true,
+                (Some("off" | "no" | "desactivar"), None) => false,
+                _ => return commands::direct::usage_note("vision"),
+            };
+            return match backend.aether.set_ui_visual_inspect(on, crate::collector::now_ms()) {
+                Ok(()) if on => "Inspección visual de la UI activada (solo la ventana de AETHER en memoria; terminal adjunta, editor y entrada secreta siempre enmascarados). /vision ui off la desactiva.".to_owned(),
+                Ok(()) => "Inspección visual de la UI desactivada. La lectura semántica (ui_read) sigue disponible.".to_owned(),
+                Err(why) => format!("No se guardó el cambio de /vision ui: {why}"),
+            };
+        }
+        let choice = match (first, second, third) {
             (None, ..) => None,
             (Some("auto"), None, _) => Some(Choice::Auto),
             (Some("texto" | "text" | "ocr"), None, _) => Some(Choice::Text),

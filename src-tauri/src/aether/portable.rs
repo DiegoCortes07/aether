@@ -385,6 +385,11 @@ impl State {
         self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.chat.is_some() && !f.volatile)
     }
 
+    /// True while the active turn is marked volatile (e.g. private direct-API / unsaved turn).
+    pub fn is_volatile_turn(&self) -> bool {
+        self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.volatile)
+    }
+
     /// Use the policy sampled under the turn lock, including for retries.
     pub fn saves_transcript(&self, engine: &EngineSnapshot) -> bool {
         let active = self.0.lock().unwrap();

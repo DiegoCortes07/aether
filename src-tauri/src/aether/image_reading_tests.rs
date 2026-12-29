@@ -18,3 +18,13 @@ fn readings_are_remembered_up_to_a_bound_and_the_newest_wins() {
     assert_eq!(state.find(|r| r.images.contains(&[1; 32])).unwrap().text, format!("n{}", REMEMBERED + 2));
     assert!(state.find(|r| r.images.contains(&[2; 32])).is_none());
 }
+
+#[test]
+fn ui_visual_inspect_setting_defaults_false_and_persists_with_audit() {
+    let db = crate::persistence::Memory::open_in_memory().unwrap();
+    assert!(!db.ui_visual_inspect(), "visual UI inspect must be opt-in (default false)");
+    db.set_ui_visual_inspect(true, 10).unwrap();
+    assert!(db.ui_visual_inspect());
+    db.set_ui_visual_inspect(false, 20).unwrap();
+    assert!(!db.ui_visual_inspect());
+}

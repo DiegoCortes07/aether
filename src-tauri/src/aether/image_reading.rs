@@ -33,7 +33,13 @@ fn digest(image: &ImageInput) -> Digest {
 }
 
 /// One reading: of which images, for which question, by whom.
-struct Reading { images: Vec<Digest>, question: String, by: String, only_text: bool, text: String }
+pub(super) struct Reading {
+    pub(super) images: Vec<Digest>,
+    pub(super) question: String,
+    pub(super) by: String,
+    pub(super) only_text: bool,
+    pub(super) text: String,
+}
 
 /// The images of the turn that runs: first the message's own, then the ones earlier messages of the chat still carry.
 struct Turn {
@@ -100,7 +106,7 @@ impl Aether {
     }
 
     /// The first reader that can, asked about `images`. The chat says who read them, or why nobody did.
-    fn read_images(&self, images: &[ImageInput], question: &str, asking: &str) -> Result<Arc<Reading>, AssistantError> {
+    pub(super) fn read_images(&self, images: &[ImageInput], question: &str, asking: &str) -> Result<Arc<Reading>, AssistantError> {
         let hashes: Vec<Digest> = images.iter().map(digest).collect();
         // What only Windows read is read again: a model may be there now.
         if let Some(known) = self.image_reading.find(|r| r.images == hashes && r.question == question && !r.only_text) { return Ok(known); }

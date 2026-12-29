@@ -129,6 +129,10 @@ En cada turno con una superficie reciente de la TUI, AETHER incluye una cabecera
 
 En preguntas directas o deícticas breves («¿ves el error?», «¿Y esto?», «¿por qué no puedo avanzar aquí?»), los avisos y errores visibles del chat se validan contra la revisión pintada del fotograma y se redactan secretos antes de pasar al modelo. Una sesión enfocada en Radar nunca equivale a una autorización ni selecciona un destinatario de acción. Las salidas crudas de terminales adjuntas, el código del editor y otras ventanas del escritorio nunca se incluyen en el modo semántico (`mode: "semantic"`).
 
+### Inspección visual opcional de la interfaz (`/vision ui on|off`)
+
+Desactivada por defecto (`ui_visual_inspect = false`). Si la activas con `/vision ui on`, AETHER puede renderizar su propio búfer de Ratatui en memoria a un PNG efímero (nunca escrito a disco ni a SQLite, sin capturar ventanas externas del sistema operativo) cuando el modelo llama a `ui_read` con `mode: "visual"` (y opcionalmente `compare_previous: true` para calcular celdas cambiadas). Antes de rasterizar, AETHER enmascara las regiones sensibles (terminal adjunta, entrada secreta, editor de Cambios/lector de código y chats excluidos) y redacta credenciales fila por fila, y entrega la imagen al lector configurado en `/vision` (respetando la política local) o como captura de herramienta si el modelo activo la admite. En chats privados/excluidos o con una entrada secreta activa la inspección visual se rechaza siempre. Usa `/vision ui off` para volver a desactivarla.
+
 ## Referencias de implementación
 
 - [Teclas de la TUI](../src-tauri/src/tui/keys.rs), [registro de comandos](../src-tauri/src/tui/commands.rs) y [renderizado del chat](../src-tauri/src/tui/chat.rs).
