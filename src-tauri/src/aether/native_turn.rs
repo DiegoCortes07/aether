@@ -522,7 +522,7 @@ impl TurnTools {
 impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
     fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
-        let mut tools = native_tools::tools_for(plan, extra);
+        let mut tools = native_tools::turn_tools_for(plan, extra);
         // build_tools adds new names at the end. Keep presentation schemas in
         // the common prefix, but retain any per-turn changes to base schemas.
         let split = native_tools::base_tools(plan).len();

@@ -999,6 +999,39 @@ fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_foll
 }
 
 #[test]
+fn turn_catalog_removes_only_policy_lines_already_in_every_engine_system() {
+    let systems = ["claude", "openai", "agy", "opencode", "openai-api", "deepseek"].map(native_tools::turn_rules_str);
+    let extra = r#"{"tool":"verification_status","args":{"limit":2}}   (only this turn)"#;
+    for plan in [false, true] {
+        let full = native_tools::tools_for(plan, extra);
+        let turn = super::TurnTools::catalog(plan, extra, None, vec![]);
+        let mut saved = 0;
+        for original in &full {
+            let item = turn.iter().find(|t| t["name"] == original["name"]).unwrap();
+            let before = original["description"].as_str().unwrap();
+            let after = item["description"].as_str().unwrap();
+            assert!(!after.is_empty() && before.starts_with(after));
+            let mut expected = original.clone();
+            expected["description"] = json!(after);
+            assert_eq!(item, &expected, "tool shape and permissions must not change");
+            for removed in before[after.len()..].trim().lines() {
+                let bullet = format!("- {removed}");
+                assert!(systems.iter().all(|s| s.lines().any(|line| line == bullet)), "lost policy: {removed}");
+            }
+            if original["name"] == "verification_status" {
+                assert!(after.contains("only this turn"));
+                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"));
+            }
+            saved += before.len() - after.len();
+        }
+        assert!(saved > 0);
+        assert_eq!(turn.iter().any(|t| t["name"] == "purpose_record"), !plan);
+        assert_eq!(native_tools::tools_for(plan, extra), full, "standalone catalog must stay complete");
+        println!("repeated policy bytes removed: plan={plan} bytes={saved}");
+    }
+}
+
+#[test]
 fn cache_prefix_keeps_fixed_tool_schemas_ahead_of_turn_only_tools() {
     let r = rig(true);
     let listed = Arc::new(Mutex::new(Vec::new()));

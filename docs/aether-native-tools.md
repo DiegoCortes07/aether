@@ -29,6 +29,8 @@ Para saber qué se verificó, consulta los recibos con `verification_status` y e
 
 ## Catálogo base
 
+En el chat nativo, Aether envía las reglas comunes en el mensaje de sistema y evita repetirlas palabra por palabra al final de la descripción MCP. Conserva los ejemplos y los esquemas de argumentos. El catálogo independiente mantiene las descripciones completas.
+
 | Tarea | Nombres exactos |
 |---|---|
 | Evidencia de sesiones y agentes | `session_list`, `session_read`, `source_coverage`, `agent_status`, `last_failure`, `agent_tree`, `terminal_agents`, `start_agent`, `resume_agent` (condicional), `recommend_agent`, `message_agent`, `stop_agent`, `hide_agent`, `unhide_agent`, `hidden_agents`, `delete_agent`, `batch_actions` |
