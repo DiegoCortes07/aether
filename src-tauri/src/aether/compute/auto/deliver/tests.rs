@@ -66,6 +66,98 @@ fn the_work_of_an_agent_arrives_in_a_branch_and_the_folder_of_the_person_stays_a
     assert!(gone.contains("ya no existe") && gone.contains("changes.patch"), "{gone}");
 }
 
+fn revisit(cloud: &Cloud, db: &Store, r: &Record, generation: u64, revert: bool) -> Report {
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    cloud.with(|io| {
+        let wrapped = Io {
+            events: None, say: io.say, now: io.now, wait: io.wait,
+            request: &|dir, machine, body| {
+                assert_eq!(dir, db.dir);
+                assert_eq!(body["visit"], generation);
+                let mut reply = (io.request)(dir, machine, body)?;
+                if revert {
+                    assert_eq!(body["op"], "agent_result");
+                    let offer = &mut reply["result"];
+                    offer["commit"] = offer["base"].clone();
+                    offer["files"] = json!(0);
+                    offer["bytes"] = json!(0);
+                    offer["sha256"] = json!(aether_run::sha256(&[]));
+                }
+                Ok(reply)
+            },
+        };
+        visit(db, &repo, r, Some("main"), generation, &wrapped).unwrap()
+    })
+}
+
+#[test]
+fn visits_are_cumulative_idempotent_and_can_undo_the_entire_result() {
+    let (cloud, mut db) = lab(AGENT);
+    cloud.leaves(&[("README.md", "dos\n")]);
+    let r = finish(&cloud, &mut db, &Work::agent(None, "Cambia").unwrap(), "completed");
+    let plan = tell(&cloud, &db, &r, false).landed.unwrap().plan;
+    let head = || git(&plan.path, &["rev-parse", "HEAD"]);
+    let first = head();
+    assert_eq!(visited(&db, &r), 0);
+    assert_eq!(revisit(&cloud, &db, &r, 1, false).landed.unwrap().plan, plan);
+    assert_eq!(head(), first);
+    assert_eq!(revisit(&cloud, &db, &r, 2, true).landed.unwrap().plan, plan);
+    assert_eq!(git(&plan.path, &["rev-parse", "HEAD^"]), first);
+    assert_eq!(git(&plan.path, &["show", "HEAD:README.md"]), "uno");
+    let restored = head();
+    assert_eq!(revisit(&cloud, &db, &r, 3, false).landed.unwrap().plan, plan);
+    assert_eq!(git(&plan.path, &["rev-parse", "HEAD^"]), restored);
+    assert_eq!(git(&plan.path, &["show", "HEAD:README.md"]), "dos");
+    let tip = head();
+    let requests = cloud.seen.borrow().len();
+    for n in [3, 1] { assert!(revisit(&cloud, &db, &r, n, false).ok); }
+    assert_eq!(cloud.seen.borrow().len(), requests);
+    assert_eq!(visited(&db, &r), 3);
+    assert_eq!(head(), tip);
+    assert_eq!(git(&cloud.pc, &["rev-parse", "HEAD"]), plan.commit_base);
+}
+
+#[test]
+fn an_empty_first_visit_needs_no_branch_and_a_failed_transfer_cannot_settle_the_next_one() {
+    let (cloud, mut db) = lab(AGENT);
+    let r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "completed");
+    let branches = git(&cloud.pc, &["branch", "--list"]);
+    assert!(revisit(&cloud, &db, &r, 1, false).landed.is_none());
+    cloud.leaves(&[("README.md", "nuevo\n")]);
+    cloud.silent.borrow_mut().push("agent_recv");
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    assert!(cloud.with(|io| visit(&db, &repo, &r, Some("main"), 2, io)).is_err());
+    assert_eq!(visited(&db, &r), 1);
+    assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
+    cloud.silent.take();
+    let plan = revisit(&cloud, &db, &r, 2, false).landed.unwrap().plan;
+    assert_eq!(git(&plan.path, &["rev-parse", "HEAD^"]), plan.commit_base);
+    assert_eq!(git(&plan.path, &["show", "HEAD:README.md"]), "nuevo");
+    assert_eq!(tell(&cloud, &db, &r, false).landed.unwrap().plan, plan);
+}
+
+#[test]
+fn visits_never_move_a_dirty_or_advanced_branch_even_on_full_reversion() {
+    for dirty in [true, false] {
+        let (cloud, mut db) = lab(AGENT);
+        cloud.leaves(&[("README.md", "dos\n")]);
+        let r = finish(&cloud, &mut db, &Work::agent(None, "Cambia").unwrap(), "completed");
+        let old = tell(&cloud, &db, &r, false).landed.unwrap().plan;
+        fs::write(old.path.join("personal"), "mío").unwrap();
+        if !dirty {
+            git(&old.path, &["add", "personal"]);
+            git(&old.path, &["commit", "-m", "personal"]);
+        }
+        let tip = git(&old.path, &["rev-parse", "HEAD"]);
+        let new = revisit(&cloud, &db, &r, 2, true).landed.unwrap().plan;
+        assert_ne!(new.branch, old.branch);
+        assert_eq!(git(&new.path, &["rev-parse", "HEAD"]), old.commit_base);
+        assert_eq!(git(&old.path, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(fs::read_to_string(old.path.join("personal")).unwrap(), "mío");
+        assert_eq!(branch(&db, &r), Some(new.branch));
+    }
+}
+
 #[test]
 fn the_name_of_the_person_signs_the_commit_when_git_knows_it() {
     let (cloud, mut db) = lab(AGENT);

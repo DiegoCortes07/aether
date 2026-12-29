@@ -15,13 +15,33 @@ use std::{io::Write, path::{Path, PathBuf}, time::Duration};
 
 #[cfg(test)]
 mod tests;
+mod visit;
+pub(in crate::aether::compute) use visit::{visit, visited};
 
 /// Left next to the received result once it is in a branch.
 const MARK: &str = "delivered.json";
 const RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
-struct Mark { branch: String, path: PathBuf, slug: String, source: Option<String> }
+struct Mark {
+    branch: String, path: PathBuf, slug: String, source: Option<String>,
+    // Old deliveries without a pinned commit can be recalled but never advanced.
+    tip: Option<String>,
+}
+
+impl Mark {
+    fn new(plan: &worktree::Plan, tip: String) -> Self {
+        Self { branch: plan.branch.clone(), path: plan.path.clone(), slug: plan.slug.clone(),
+            source: plan.source_branch.clone(), tip: Some(tip) }
+    }
+
+    fn plan(&self, repo: &Checkout<'_>, r: &Record) -> worktree::Plan {
+        worktree::Plan {
+            repo: repo.root.into(), path: self.path.clone(), branch: self.branch.clone(), slug: self.slug.clone(),
+            commit_base: r.plan.run.source_sha.clone(), source_branch: self.source.clone(), folder_reason: None,
+        }
+    }
+}
 
 pub(in crate::aether::compute) struct Report {
     pub ok: bool,
@@ -57,6 +77,8 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     if r.outcome != Some(Outcome::Passed) && !partial {
         return Ok(Report::new(false, format!("{who} no terminó en la nube: {}.{}", failure(r, lost), said(db, r, io))));
     }
+    let _lock = visit::lock(db, r)?;
+    if let Some(last) = visit::latest(db, r)? { return last.report(repo, r); }
     (io.say)("trayendo el resultado");
     let brought = again(io, || results::bring(db, repo, r, io.now, io.request))?;
     let how = if partial { format!("{who} agotó su cuota en la nube tras {}. Esto es lo que dejó a medias", took(r)) }
@@ -201,6 +223,7 @@ fn delivered(dir: &Path) -> Option<Mark> {
 
 /// The branch where the work of an agent already is.
 pub(in crate::aether::compute) fn branch(db: &Store, r: &Record) -> Option<String> {
+    if let Some(last) = visit::latest(db, r).ok()? { return last.mark.map(|mark| mark.branch); }
     Some(delivered(&results::folder(db, r)?.0)?.branch)
 }
 
@@ -212,7 +235,7 @@ pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
             .is_some_and(|copies| copies.iter().all(|copy| matches!(copy, Copy::Complete { .. })));
     }
     if r.agent().is_none() || r.outcome != Some(Outcome::Passed) && suspension::target(db, r).is_err() { return true; }
-    results::folder(db, r).is_some_and(|(dir, empty)| empty || delivered(&dir).is_some())
+    visited(db, r) > 0 || results::folder(db, r).is_some_and(|(dir, empty)| empty || delivered(&dir).is_some())
 }
 
 /// A new branch from the approved commit with the checked patch as its only commit. The folder and the branch where
@@ -229,17 +252,15 @@ fn land(
     if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
     worktree::create(repo.runner, &plan)?;
     let done = commit(repo.runner, &plan, r, task, &brought.patch)
-        .and_then(|tip| quarantine::reviewed_tree(db, repo, &brought.bundle, &brought.pack, &tip));
-    if let Err(why) = done {
+        .and_then(|tip| quarantine::reviewed_tree(db, repo, &brought.bundle, &brought.pack, &tip).map(|_| tip));
+    let tip = done.map_err(|why| {
         // Nobody has worked in this folder yet: it was made some lines above.
         let _ = git(repo.runner, &plan.path, &["reset", "--hard", "--quiet", &plan.commit_base]);
         let _ = worktree::remove(repo.runner, &plan);
-        return Err(why);
-    }
-    let mark = json!(Mark {
-        branch: plan.branch.clone(), path: plan.path.clone(), slug: plan.slug.clone(), source: plan.source_branch.clone(),
-    }).to_string();
-    let _ = private::publish(&brought.dir.join(MARK), |file| file.write_all(mark.as_bytes()).map_err(|_| private::UNSAFE.into()));
+        why
+    })?;
+    let mark = json!(Mark::new(&plan, tip)).to_string();
+    private::publish(&brought.dir.join(MARK), |file| file.write_all(mark.as_bytes()).map_err(|_| private::UNSAFE.into()))?;
     Ok(plan)
 }
 

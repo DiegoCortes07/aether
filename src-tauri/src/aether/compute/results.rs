@@ -206,11 +206,17 @@ pub(super) fn bring(
 
 /// Where the result of a run is kept, and whether its offer says that nothing changed. `None` before its first request.
 pub(super) fn folder(db: &Store, r: &Record) -> Option<(PathBuf, bool)> {
+    let (dir, bundle) = retained_offer(db, r)?;
+    Some((dir, bundle.files == 0))
+}
+
+/// Also retain the exact base for a terminal visit that undoes every change.
+pub(super) fn retained_offer(db: &Store, r: &Record) -> Option<(PathBuf, Bundle)> {
     let kind = Kind::for_record(r);
     let target = kind.target(db, r).ok()?;
     let dir = inventory::result_dir(db, r.id(), kind).ok()??;
     let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into())).ok()?;
-    Some((dir, bundle.files == 0))
+    Some((dir, bundle))
 }
 
 fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, String> {
