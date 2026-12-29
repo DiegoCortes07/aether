@@ -1,6 +1,6 @@
 //! What a finished job leaves in this PC: the work of an agent in a branch of its own, the files of a build, or the
 //! reason why there is nothing. Whatever an agent or a tool wrote is quoted; it is never told as a fact.
-use super::{suspension, Io};
+use super::{delivery, suspension, Io};
 use crate::{
     aether::{background::elapsed, dispatch::worktree, workspace::Runner},
     assistant::clean,
@@ -113,9 +113,10 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
 }
 
 fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {
+    let dual = r.plan.run.recipe.name == delivery::RECIPE;
     let windows = r.plan.run.recipe.name == windows_release::RECIPE;
-    let release = windows || r.plan.run.recipe.name == "release";
-    let what = if windows { "La compilación para Windows x64" } else if release { "La compilación" } else { "La verificación con pruebas" };
+    let release = dual || windows || r.plan.run.recipe.name == "release";
+    let what = if dual { "La entrega dual Linux + Windows x64" } else if windows { "La compilación para Windows x64" } else if release { "La compilación" } else { "La verificación con pruebas" };
     let of = format!("del commit {:.7}", r.plan.run.source_sha);
     if r.outcome != Some(Outcome::Passed) {
         // Only a build that ran has something to show.
@@ -129,16 +130,37 @@ fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, Stri
     let free = |dir: &Path| aether_worktrees::resources::sample(dir).disk_free_mb;
     let whole = again(io, || {
         transfers::collect_with(db, r, r.challenge(), (io.now)(), io.request, free)?;
-        let whole = if windows {
-            transfers::verified_windows_count(db, r)?
+        if dual {
+            let linux_n = transfers::verified_platform_count(db, r, transfers::ArtifactPlatform::Linux)?;
+            let win_n = transfers::verified_platform_count(db, r, transfers::ArtifactPlatform::Windows)?;
+            if linux_n == transfers::FILES.len() && win_n == transfers::WINDOWS_FILES.len() {
+                Ok(())
+            } else {
+                Err(format!("traje {linux_n}/5 Linux y {win_n}/5 Windows"))
+            }
         } else {
-            let copies = transfers::saved_copies(db, r)?;
-            copies.iter().flatten().filter(|copy| matches!(copy, Copy::Complete { .. })).count()
-        };
-        if whole == transfers::FILES.len() { Ok(()) } else {
-            Err(format!("traje {whole} de {} programas", transfers::FILES.len()))
+            let whole = if windows {
+                transfers::verified_windows_count(db, r)?
+            } else {
+                let copies = transfers::saved_copies(db, r)?;
+                copies.iter().flatten().filter(|copy| matches!(copy, Copy::Complete { .. })).count()
+            };
+            if whole == transfers::FILES.len() { Ok(()) } else {
+                Err(format!("traje {whole} de {} programas", transfers::FILES.len()))
+            }
         }
     });
+    if dual {
+        let linux_dir = transfers::directory_for(db, r, transfers::ArtifactPlatform::Linux)?;
+        let win_dir = transfers::directory_for(db, r, transfers::ArtifactPlatform::Windows)?;
+        return Ok(match whole {
+            Ok(()) => Report::new(true, format!(
+                "{done} Recibí los 10 ejecutables verificados (5 Linux en {} · 5 Windows en {}). Sin firmar ni probar en Windows.",
+                linux_dir.display(), win_dir.display()
+            )),
+            Err(why) => Report::new(false, format!("{done} Pero {why}. Pide el resultado otra vez para traer lo que falta.")),
+        });
+    }
     let folder = transfers::directory(db, r)?;
     Ok(match whole {
         Ok(()) if windows => Report::new(true, format!(
@@ -259,6 +281,17 @@ pub(super) fn local_agent(db: &Store, repo: &Checkout<'_>, r: &Record) -> Result
 
 /// Whether nothing of this job is left to bring.
 pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
+    if r.outcome == Some(Outcome::Passed) && r.plan.run.recipe.name == delivery::RECIPE {
+        let linux_ok = transfers::saved_platform_copies(db, r, transfers::ArtifactPlatform::Linux)
+            .ok()
+            .flatten()
+            .is_some_and(|copies| copies.iter().all(|copy| matches!(copy, Copy::Complete { .. })));
+        let win_ok = transfers::saved_platform_copies(db, r, transfers::ArtifactPlatform::Windows)
+            .ok()
+            .flatten()
+            .is_some_and(|copies| copies.iter().all(|copy| matches!(copy, Copy::Complete { .. })));
+        return linux_ok && win_ok;
+    }
     let release = matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE);
     if r.outcome == Some(Outcome::Passed) && release {
         return transfers::saved_copies(db, r).ok().flatten()

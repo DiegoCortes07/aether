@@ -46,10 +46,11 @@ struct Retained {
     binding: Option<(u64, String)>,
 }
 
-fn base_header(r: &Record, index: usize, spec: &str) -> ResumeHeader {
+fn base_header(r: &Record, index: usize, spec: &str, is_windows: bool) -> ResumeHeader {
+    let names = if is_windows { &WINDOWS_FILES } else { &FILES };
     ResumeHeader {
         version: 1, run: r.id().into(), attempt: 1, epoch: r.plan.run.epoch,
-        spec_sha: spec.into(), index, file: files(r)[index].into(), total: 0, digest: String::new(),
+        spec_sha: spec.into(), index, file: names[index].into(), total: 0, digest: String::new(),
     }
 }
 
@@ -143,19 +144,19 @@ fn load(dir: &Path, mut expected: ResumeHeader) -> Result<Retained, String> {
     Ok(retained)
 }
 
-pub(in crate::aether::compute) fn partial_bytes(dir: &Path, r: &Record, index: usize) -> Result<Option<(u64,u64)>, String> {
+pub(in crate::aether::compute) fn partial_bytes_for(dir: &Path, r: &Record, index: usize, is_windows: bool) -> Result<Option<(u64,u64)>, String> {
     let target = release_target(r)?;
-    let retained = load(dir, base_header(r, index, &target.wire_sha))?;
+    let retained = load(dir, base_header(r, index, &target.wire_sha, is_windows))?;
     Ok(retained.binding.map(|(total, _)| (retained.offset, total)))
 }
 
 // Called under .receive.lock only after the terminal file and its durable
 // checkpoint agree. A failed or partial validation must never delete bytes.
-pub(super) fn discard_staging(dir: &Path, r: &Record, index: usize, spec: &str, complete: &Copy) {
+pub(super) fn discard_staging_for(dir: &Path, r: &Record, index: usize, spec: &str, is_windows: bool, complete: &Copy) {
     let Copy::Complete { bytes, sha256 } = complete else { return };
     let file = header_path(dir, index);
     if !matches!(length(&file), Ok(Some(_))) { return; }
-    let Ok(checked) = load(dir, base_header(r, index, spec)) else { return };
+    let Ok(checked) = load(dir, base_header(r, index, spec, is_windows)) else { return };
     let Some((total, digest)) = checked.binding else { return };
     if total != *bytes || digest != *sha256 { return; }
     // Remove the end first. A cut between these two removals is identical
@@ -172,13 +173,14 @@ pub(super) fn discard_staging(dir: &Path, r: &Record, index: usize, spec: &str, 
     let _ = fs::remove_file(file);
 }
 
-pub(super) fn receive(
-    dir: &Path, r: &Record, index: usize, spec: &str,
+pub(super) fn receive_for(
+    dir: &Path, r: &Record, index: usize, spec: &str, is_windows: bool,
     fetch: impl Fn(u64) -> Result<Result<Chunk,Copy>,String>,
     free: impl Fn() -> Option<u64>,
 ) -> Result<Copy,String> {
-    let name = files(r)[index];
-    let base = base_header(r, index, spec);
+    let names = if is_windows { &WINDOWS_FILES } else { &FILES };
+    let name = names[index];
+    let base = base_header(r, index, spec, is_windows);
     let Ok(Retained { mut parts, mut offset, binding: bound }) = load(dir, base.clone()) else {
         return Ok(Copy::Partial);
     };
@@ -188,7 +190,7 @@ pub(super) fn receive(
         let Ok(last) = fetch(length)? else { return Ok(Copy::NotVerified) };
         return Ok(if last.total == length && bound.as_ref().is_none_or(|(n, digest)| *n == length && *digest == last.digest)
             && hash_file(&final_path,length)? == last.digest
-            && valid_artifact(&final_path,length,r.plan.run.recipe.name == aether_run::windows_release::RECIPE)? {
+            && valid_artifact(&final_path,length,is_windows)? {
             Copy::Complete { bytes:length, sha256:last.digest }
         } else { Copy::NotVerified });
     }
@@ -236,17 +238,17 @@ pub(super) fn receive(
     }
     let assembled = publish(&final_path,|out| {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut windows_bytes = Vec::with_capacity(if r.plan.run.recipe.name == aether_run::windows_release::RECIPE { current.total as usize } else { 0 });
+        let mut windows_bytes = Vec::with_capacity(if is_windows { current.total as usize } else { 0 });
         for (part,n) in &parts {
             let mut data = Vec::new();
             open_read_private(part)?.take(n+1).read_to_end(&mut data).map_err(|_| UNSAFE)?;
             if data.len() as u64 != *n { return Err(UNSAFE.into()); }
             hash.update(&data);
-            if r.plan.run.recipe.name == aether_run::windows_release::RECIPE { windows_bytes.extend_from_slice(&data); }
+            if is_windows { windows_bytes.extend_from_slice(&data); }
             else { out.write_all(&data).map_err(|_| UNSAFE)?; }
         }
         if hex(hash.finish().as_ref()) != current.digest { return Err("digest".into()); }
-        if r.plan.run.recipe.name == aether_run::windows_release::RECIPE {
+        if is_windows {
             if !aether_run::windows_release::valid_exe(&windows_bytes) { return Err("format".into()); }
             out.write_all(&windows_bytes).map_err(|_| UNSAFE)?;
         }
