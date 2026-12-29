@@ -3684,6 +3684,19 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
     assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
 }
 
+#[test]
+fn fleet_pulse_is_distinct_from_a_delivery_diagnosis_in_both_prompts() {
+    for rules in [delivered_status_guidance(), native_tools::turn_rules()] {
+        let pulse = rules.find("Fleet pulse only").expect("bounded overview guidance");
+        let diagnosis = rules.find("Staff Engineer diagnosis, for what").unwrap();
+        let summary = &rules[pulse..diagnosis];
+        for hint in ["<world>", "pending permissions", "coverage gaps", "agent_tree", "agent_status", "not Git"] {
+            assert!(summary.contains(hint), "missing {hint}");
+        }
+        assert!(rules[diagnosis..].contains("inventory alone is not proof"));
+    }
+}
+
 /// Handoff 7c5cdf block 1: the diagnosis reads Engram's architecture memory, flags contradictions or updates, and never blocks on it.
 #[test]
 fn staff_engineer_diagnosis_reads_engram_architecture_memory_without_depending_on_it() {

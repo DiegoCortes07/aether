@@ -160,7 +160,7 @@ pub(super) fn evidence_with_rows(
     snapshot: &snapshot::Data,
     _selected: Option<&str>,
     user: &str,
-    _now: u64,
+    now: u64,
     missions: &[crate::persistence::MissionBrief],
     scope: &ambient::Ambient,
 ) -> String {
@@ -184,18 +184,28 @@ pub(super) fn evidence_with_rows(
     }
     let mut seen_live = HashSet::<(&str, &'static str, Option<&str>)>::new();
     let mut ids = Vec::<(&str, Option<Source>, Option<&str>)>::new();
-    let mut omitted_live: usize = 0;
+    // On the fleet desk retain current permission waits through both row and byte trimming.
+    // The session projection owns liveness; the request identifies the source and actor.
+    let mut waiting = HashSet::new();
+    if scope.overview() {
+        waiting.extend(rows.iter().filter(|r| r.state == "waiting-permission" && r.live_at(now)).map(|r| r.id.as_str()));
+    }
+    let mut pinned = 0;
     for e in events.iter().rev().filter(|e| relevant(&e.session_id)) {
         let src = event_source(e);
-        let dedup_key = (e.session_id.as_str(), source_name(src), e.actor_id.as_deref());
-        if seen_live.insert(dedup_key) {
-            if ids.len() < LIVE_PROJECTION_LIMIT {
-                ids.push((e.session_id.as_str(), src, e.actor_id.as_deref()));
-            } else {
-                omitted_live += 1;
-            }
+        let id = (e.session_id.as_str(), src, e.actor_id.as_deref());
+        let first = seen_live.insert((id.0, source_name(src), id.2));
+        if e.kind == Kind::PermissionRequest && pinned < LIVE_PROJECTION_LIMIT && waiting.remove(id.0) {
+            // Later transcript text can already have placed this actor in the ordinary slice.
+            if !first { ids.retain(|v| *v != id); }
+            ids.insert(pinned, id);
+            ids.truncate(LIVE_PROJECTION_LIMIT);
+            pinned += 1;
+        } else if first && ids.len() < LIVE_PROJECTION_LIMIT {
+            ids.push(id);
         }
     }
+    let mut omitted_live = seen_live.len() - ids.len();
     // Group events for the up-to-12 live session ids in one pass instead of rescanning `events` per id.
     let live_sids: HashSet<&str> = ids.iter().map(|(id, ..)| *id).collect();
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
@@ -238,9 +248,9 @@ pub(super) fn evidence_with_rows(
             _ if instruction.is_none() => "encargo registrado; contenido no capturado",
             _ => "capturado",
         };
-        let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
+        let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
             && (actor.is_some() || !matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)));
-        let current = current.map(|e| json!({"kind": match e.kind { Kind::PermissionRequest => "PermissionRequest", Kind::ToolStart => "ToolStart", Kind::ToolEnd => "ToolEnd", Kind::TurnEnd => "TurnEnd", Kind::SessionEnd => "SessionEnd", Kind::SubagentStart => "SubagentStart", Kind::SubagentEnd => "SubagentEnd", _ => "Prompt" }, "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": agents::tool_detail(e).map(|s| clean(s, 300))}));
+        let current = current.map(|e| json!({"kind": format!("{:?}", e.kind), "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": agents::tool_detail(e).map(|s| clean(s, 300))}));
         let recent: Vec<Value> = own.iter().rev().filter(|e| matches!(e.kind, Kind::Error | Kind::Message | Kind::TurnEnd | Kind::ToolStart | Kind::ToolEnd)).take(5).map(|e| json!({
             "kind": format!("{:?}", e.kind), "at": e.ts, "tool": e.tool.as_deref().map(|s| clean(s, 80)),
             "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
@@ -252,7 +262,7 @@ pub(super) fn evidence_with_rows(
         // Check this source and actor's full window, not just the five recent entries.
         // A request for permission is not an observed tool invocation.
         if show_gaps && !own.iter().any(|e| matches!(e.kind, Kind::ToolStart | Kind::ToolEnd)) {
-            row["toolEvidence"] = json!("No tool events captured for this actor. The objective is a request, not a result. A matching diff does not establish authorship.");
+            row["toolEvidence"] = json!("No tool events captured for this actor.");
         }
         if let Some(id) = handoff {
             row["mission"] = json!(id);
@@ -287,6 +297,8 @@ pub(super) fn evidence_with_rows(
     const MID_OMITTED_HISTORY: &str = r#"","omittedHistoryCount":"#;
     const MID_OMITTED_LIVE: &str = r#","omittedLiveCount":"#;
     const MID_TRUNC: &str = r#","truncated":"#;
+    const GAP_NOTE: &str = " The objective is a request, not a result. A matching diff does not establish authorship.";
+    let first_gap = live.iter().position(|r| r.get("toolEvidence").is_some());
     let mut live_json: Vec<String> = live.iter().map(Value::to_string).collect();
     let mut row_json: Vec<String> = history_rows.iter().map(Value::to_string).collect();
     let inner_len = |items: &[String]| -> usize {
@@ -307,7 +319,8 @@ pub(super) fn evidence_with_rows(
         let truncated = byte_trimmed || omitted_live > 0 || omitted_history > 0;
         let oh_str = omitted_history.to_string();
         let ol_str = omitted_live.to_string();
-        let total_len = base_len + rows_len + live_len + oh_str.len() + ol_str.len() + if truncated { 4 } else { 5 };
+        let caveat = if first_gap.is_some_and(|i| i < live_json.len()) { GAP_NOTE } else { "" };
+        let total_len = base_len + caveat.len() + rows_len + live_len + oh_str.len() + ol_str.len() + if truncated { 4 } else { 5 };
         if total_len <= EVIDENCE_MAX_BYTES || (row_json.is_empty() && live_json.len() <= 1) {
             let mut encoded = String::with_capacity(total_len);
             encoded.push_str(STATIC_PREFIX);
@@ -322,6 +335,7 @@ pub(super) fn evidence_with_rows(
             }
             encoded.push_str(MID_NOTE_PREFIX);
             encoded.push_str(EVIDENCE_NOTE);
+            encoded.push_str(caveat);
             encoded.push_str(MID_OMITTED_HISTORY);
             encoded.push_str(&oh_str);
             encoded.push_str(MID_OMITTED_LIVE);
@@ -462,6 +476,56 @@ mod tests {
     }
 
     #[test]
+    fn fleet_keeps_an_older_live_permission_ahead_of_recent_prompts_without_reviving_old_requests() {
+        let now = crate::assistant::LIVE_WINDOW_MS + 10_000;
+        let mut events = vec![
+            AgentEvent::new(Agent::Claude, "pending", now - 500, Kind::PermissionRequest),
+            AgentEvent::new(Agent::Claude, "stale", 1, Kind::PermissionRequest),
+            AgentEvent::new(Agent::Claude, "resolved", now - 300, Kind::PermissionRequest),
+            AgentEvent::new(Agent::Claude, "resolved", now - 299, Kind::PermissionResolved),
+        ];
+        let project = |events: &[AgentEvent]| {
+            let raw = evidence(events, &snapshot::Data::default(), None, "¿cómo van todos los agentes?", now, &[]);
+            let body = raw.trim().strip_prefix("## First-turn observed agent evidence\n").unwrap();
+            assert!(body.len() <= EVIDENCE_MAX_BYTES);
+            serde_json::from_str::<Value>(body).unwrap()
+        };
+        for i in 0..17u64 {
+            events.push(AgentEvent::new(Agent::Claude, format!("other-{i}"), now - 100 + i, Kind::Prompt));
+        }
+        let fleet = project(&events);
+        let live = fleet["live"].as_array().unwrap();
+        assert_eq!(live.len(), 12);
+        assert_eq!(fleet["omittedLiveCount"], 8);
+        assert_eq!(fleet["truncated"], true);
+        assert_eq!(live[0]["sessionId"], "pending");
+        assert_eq!(live[0]["latestStateEvidence"]["kind"], "PermissionRequest");
+        assert_eq!(live[1]["sessionId"], "other-16");
+        assert!(!live.iter().any(|r| r["sessionId"] == "stale" || r["sessionId"] == "resolved"));
+        events.push(AgentEvent::new(Agent::Claude, "pending", now - 1, Kind::Message));
+        let chatter = project(&events);
+        let actors = chatter["live"].as_array().unwrap();
+        assert_eq!(actors.iter().filter(|r| r["sessionId"] == "pending").count(), 1);
+        assert_eq!(chatter["omittedLiveCount"], 8);
+        // Force the byte limit as well as the row limit.
+        for e in events.iter_mut().filter(|e| e.kind == Kind::Prompt) { e.text = Some("x".repeat(1_200)); }
+        let trimmed = project(&events);
+        assert_eq!(trimmed["live"][0]["sessionId"], "pending");
+        assert!(trimmed["omittedLiveCount"].as_u64().unwrap() > 8);
+    }
+
+    #[test]
+    fn evidence_does_not_present_a_resolved_permission_as_still_pending() {
+        let events = [
+            AgentEvent::new(Agent::Claude, "done", 100, Kind::PermissionRequest),
+            AgentEvent::new(Agent::Claude, "done", 200, Kind::PermissionResolved),
+        ];
+        let raw = evidence(&events, &snapshot::Data::default(), None, "¿cómo van todos los agentes?", 250, &[]);
+        let data: Value = serde_json::from_str(raw.trim().strip_prefix("## First-turn observed agent evidence\n").unwrap()).unwrap();
+        assert_eq!(data["live"][0]["latestStateEvidence"]["kind"], "PermissionResolved");
+    }
+
+    #[test]
     fn twenty_agent_evidence_reports_omitted_live_and_history_counts_honestly() {
         let now = 80_000;
         let mut events = Vec::new();
@@ -492,6 +556,9 @@ mod tests {
         let kept_hist = v["derivedHistory"].as_array().unwrap().len();
         let omitted_live = v["omittedLiveCount"].as_u64().unwrap() as usize;
         let omitted_hist = v["omittedHistoryCount"].as_u64().unwrap() as usize;
+        assert_eq!(raw.matches("No tool events captured for this actor.").count(), kept_live);
+        assert_eq!(raw.matches("A matching diff does not establish authorship.").count(), 1);
+        assert!(v["note"].as_str().unwrap().contains("The objective is a request, not a result."));
         assert!(kept_live <= 12 && omitted_live >= 8, "live={kept_live}, omitted={omitted_live}");
         assert!(kept_hist <= 12 && omitted_hist >= 8, "hist={kept_hist}, omitted={omitted_hist}");
         assert_eq!(kept_live + omitted_live, 20);

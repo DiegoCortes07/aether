@@ -27,6 +27,10 @@ La continuidad operativa combina dos piezas complementarias:
 - **Plan Mode y contaminación web:** `purpose_record` nunca entra en `READ_ONLY_TOOLS`; queda bloqueada en modo plan, tras una consulta web (`web_tainted`), en compuertas de solo lectura y en `--mcp-serve`.
 - **Revocación automática:** al reemplazar una entrada (`supersede_entry`) o cerrar un propósito/entrada (`completed`, `abandoned`, `superseded`, `lifted`), Aether retira las proyecciones derivadas en otros chats, invalida los cursores activos y limpia la caché portátil.
 
+### Estado general de los agentes
+
+Para «¿cómo van todos los agentes?», Aether distingue el estado visible de una revisión de entregas. Prioriza permisos pendientes de sesiones activas antes de recortar la evidencia a 12 filas y 8.000 bytes. Indica si hay filas omitidas. Un permiso resuelto es una observación, no autorización para otra acción. Cada agente sin actividad de herramientas observada conserva su marca; el aviso de que una petición no prueba un resultado ni un diff prueba autoría se comparte una sola vez.
+
 ### Cambiar de chat sin volver a explicar el objetivo
 
 En un chat guardado, inicia un trabajo o toma decisiones con tus propias palabras (incluidos Markdown, código, voz o imágenes guardadas). En otra conversación de la misma familia o con otro proveedor, pregunta **«¿Cómo vamos?»** o **«¿Cómo queda la VM?»**. El modelo consulta `purpose_read` con el ámbito actual sin que nombres el chat original. Para distinguir el origen, pregunta **«¿De dónde sacaste esa información?»**.
