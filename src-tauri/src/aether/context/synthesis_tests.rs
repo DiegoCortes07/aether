@@ -276,7 +276,7 @@ fn only_direct_text_api_engines_are_apt() {
         assert!(ProviderSynthesizer::new(engine, Some(provider), Limits::default(), &stop).is_none(), "{engine}");
     }
     assert!(ProviderSynthesizer::new("deepseek", None, Limits::default(), &stop).is_none());
-    for engine in ["deepseek", "anthropic-api", "openai-api"] {
+    for engine in ["deepseek", "anthropic-api", "openai-api", "local"] {
         let provider: Arc<dyn Provider> = Arc::new(Echo("api"));
         let synth = ProviderSynthesizer::new(engine, Some(provider), Limits::default(), &stop).expect(engine);
         assert_eq!(synth.label(), ("api".to_owned(), "m".to_owned()));

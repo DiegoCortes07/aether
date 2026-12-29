@@ -542,3 +542,124 @@ fn purpose_record_enforces_guardrails_plan_mode_taint_epistemic_limits_and_close
     assert_eq!(r.prompts().len(), before, "offline control with inline backticks/dots must not call model");
     assert!(paused.contains("pausa"), "{paused}");
 }
+
+struct NamedSeq {
+    engine: &'static str,
+    model_id: &'static str,
+    inner: Arc<Seq>,
+}
+
+impl Provider for NamedSeq {
+    fn name(&self) -> &'static str { self.engine }
+    fn model(&self) -> String { self.model_id.into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        let mut reply = self.inner.run(prompt, stop, limits)?;
+        reply.model = self.model_id.into();
+        Ok(reply)
+    }
+}
+
+#[test]
+fn portable_handoff_key_survives_radar_card_selection_changes() {
+    let r = chat();
+    let alpha = r.folder.join("alpha");
+    let beta = r.folder.join("beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    let db = r.aether.assistant.memory().unwrap();
+    db.aether_add_root(alpha.to_str().unwrap(), 1).unwrap();
+    db.aether_add_root(beta.to_str().unwrap(), 2).unwrap();
+
+    // Two distinct Radar sessions in different folders so clicking between them changes session_id & console project.
+    let ts = crate::collector::now_ms();
+    let mut ev_a = AgentEvent::new(Agent::Claude, "sess-alpha", ts, Kind::Prompt);
+    ev_a.project = Some(alpha.to_string_lossy().into_owned());
+    r.store.push(ev_a);
+    let mut ev_b = AgentEvent::new(Agent::Codex, "sess-beta", ts + 1, Kind::Prompt);
+    ev_b.project = Some(beta.to_string_lossy().into_owned());
+    r.store.push(ev_b);
+
+    r.aether.assistant.set_claude(Arc::new(NamedSeq { engine: "claude", model_id: "claude-opus-4-6", inner: r.seq.clone() }));
+    r.aether.assistant.set_openai(Arc::new(NamedSeq { engine: "openai", model_id: "gpt-5.4", inner: r.seq.clone() }));
+    r.aether.assistant.set_engine("claude", false, 10).unwrap();
+
+    // Turn 1 on Claude with Radar card on sess-alpha performs a read_receipt-producing list_dir.
+    let list_call = serde_json::json!({
+        "say": "",
+        "calls": [{"tool": "list_dir", "args": {"folder": alpha.to_string_lossy()}}]
+    }).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([list_call, r#"{"say":"Revisé alpha."}"#.into()]);
+    r.aether.say_with_images("Lista la carpeta", &[], false, Some("sess-alpha"), None).unwrap();
+
+    // Switch provider to Codex (openai) AND switch Radar card to sess-beta!
+    r.aether.assistant.set_engine("openai", false, 20).unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Seguimos con Codex."}"#.into()]);
+    r.aether.say_with_images("¿Qué vimos recién?", &[], false, Some("sess-beta"), None).unwrap();
+
+    let handoff_prompt = r.prompts().pop().unwrap();
+    assert!(
+        handoff_prompt.contains("Model handoff: claude/claude-opus-4-6 -> openai/gpt-5.4"),
+        "portable handoff must survive Radar card change:\n{handoff_prompt}"
+    );
+    assert!(
+        handoff_prompt.contains("call=list_dir"),
+        "Past reads under the same portable Scope::key must survive Radar card change:\n{handoff_prompt}"
+    );
+}
+
+#[test]
+fn cross_provider_switches_across_claude_codex_agy_opencode_preserve_operational_memory_and_revoke_superseded() {
+    let r = chat();
+    r.aether.assistant.set_claude(Arc::new(NamedSeq { engine: "claude", model_id: "claude-opus-4-6", inner: r.seq.clone() }));
+    r.aether.assistant.set_openai(Arc::new(NamedSeq { engine: "openai", model_id: "gpt-5.4", inner: r.seq.clone() }));
+    r.aether.assistant.set_opencode(Arc::new(NamedSeq { engine: "opencode", model_id: "kimi-k2.5", inner: r.seq.clone() }));
+
+    // 1. Claude CLI records goal + decision with rationale/discarded + blocker on Chat 1.
+    r.aether.assistant.set_engine("claude", false, 100).unwrap();
+    let rec = record_through_model(
+        &r,
+        "Quiero dejar configurada la VM en GCP para `cargo test`; descartamos la portátil local porque se sobrecalienta; el bloqueo son los permisos IAM.",
+        vec![
+            serde_json::json!({"op":"upsert_goal","title":"Configurar VM en GCP para `cargo test`"}),
+            serde_json::json!({
+                "op":"add_entry",
+                "entry_type":"decision",
+                "epistemic":"user_confirmed",
+                "summary":"Ejecutar `cargo test` en VM GCP",
+                "rationale":"Evitar sobrecalentamiento local",
+                "discarded":[{"option":"portátil local","why":"se sobrecalienta"}]
+            }),
+            serde_json::json!({"op":"add_entry","entry_type":"blocker","epistemic":"user_direct","summary":"Faltan permisos IAM"}),
+        ],
+    );
+    let goal_id = parse_record_json(&rec, 0)["purposeId"].as_i64().unwrap();
+    let blocker_id = parse_record_json(&rec, 2)["entryId"].as_i64().unwrap();
+
+    // 2. Switch to Codex (openai) AND open a brand-new conversation: natural indirect query retrieves full state.
+    r.aether.assistant.set_engine("openai", false, 200).unwrap();
+    r.aether.new_conversation().unwrap();
+    let codex_read = read_through_model(&r, "Oye, ¿cómo queda lo del servidor en la nube?", serde_json::json!({"view":"pending"}));
+    assert!(codex_read.contains("VM en GCP") && codex_read.contains("sobrecalienta") && codex_read.contains("permisos IAM"), "{codex_read}");
+
+    // 3. Switch to AGY: supersede the IAM blocker with updated status (retiring old projections).
+    r.aether.assistant.set_engine("agy", false, 300).unwrap();
+    record_through_model(&r, "Ya resolvimos IAM, ahora el bloqueo es la cuota de CPU", vec![
+        serde_json::json!({
+            "op":"supersede_entry",
+            "id":goal_id,
+            "supersedes_id":blocker_id,
+            "entry_type":"blocker",
+            "epistemic":"user_direct",
+            "summary":"Cuota de CPU en us-central1",
+            "rationale":"IAM ya resuelto"
+        }),
+    ]);
+
+    // 4. Switch to OpenCode: reads the updated record with superseded history marked [reemplazado].
+    r.aether.assistant.set_engine("opencode", false, 400).unwrap();
+    let oc_read = read_through_model(&r, "¿Qué nos bloquea ahora en la VM?", serde_json::json!({"id": goal_id}));
+    assert!(oc_read.contains("Cuota de CPU en us-central1"), "{oc_read}");
+    assert!(oc_read.contains("reemplazado") && oc_read.contains("Faltan permisos IAM"), "{oc_read}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "cross-provider continuity must never trigger host mutations");
+}

@@ -3156,13 +3156,13 @@ impl Aether {
         let project = session_id.and_then(|id| self.console_project_folder(id, &self.snapshot.get().terminals));
         let policy = memory.as_ref().map(|m| m.settings().effective()).unwrap_or_default();
         let evidence_scope = portable::Scope {
-            selected: session_id.map(str::to_owned), project, roots: self.roots(), plan: self.plan_mode(),
+            roots: self.roots(), plan: self.plan_mode(),
             permissions: (policy.enabled, policy.investigate, policy.proactive, policy.auto_message, policy.auto_spawn,
                 policy.auto_kill, policy.auto_create, policy.edits, policy.auto_verify),
         };
         let effort = self.assistant.engine_effort(engine.effective_engine())
             .or_else(|| engine.provider_for(engine.effective_engine()).and_then(|p| p.effort()));
-        self.latency.asked(engine.effective_engine(), effort.clone(), evidence_scope.project.clone());
+        self.latency.asked(engine.effective_engine(), effort.clone(), project);
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
             !paths.is_empty(), current_images > 0, memory.as_deref(), effort);
         let save_transcript = self.thread.portable.saves_transcript(&engine);

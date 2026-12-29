@@ -198,4 +198,97 @@ mod tests {
             "recall and volatile safety facts survive an empty delta");
     }
 
+    #[test]
+    fn cross_provider_switches_keep_separate_cursors_and_catch_up_via_exact_delta() {
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::monitor::Monitor;
+        use crate::persistence::Memory;
+        use crate::store::EventStore;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "claude" }
+            fn model(&self) -> String { "claude-opus-4-6".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        let aether = Aether::with(
+            assistant,
+            Arc::new(Monitor::new(Arc::new(|_| {}))),
+            Arc::new(|_: &AetherEvent| {}),
+            Arc::new(SystemRunner),
+            Duration::from_secs(1),
+        );
+        aether.bind_conversation("tui");
+
+        let claude_id = uuid::Uuid::new_v4().to_string();
+        let codex_id = uuid::Uuid::new_v4().to_string();
+        let agy_id = "agy-session-42".to_owned();
+        let opencode_id = "ses_opencode_99".to_owned();
+
+        // Turn 1 on Claude: obtain binding, dispatch, observe session id, save reply, complete.
+        let t1 = memory.insert_chat_turn("tui", "user", "Objetivo VM en GCP", 10).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t1);
+        let mut b_claude = aether.chat_binding("claude", "claude-opus-4-6", None).unwrap();
+        let shared_scope = b_claude.scope;
+        assert!(b_claude.session.resume.is_none());
+        b_claude.dispatch();
+        b_claude.session.observe(&claude_id);
+        memory.insert_chat_turn("tui", "aether", "Claude anotó la VM.", 11).unwrap();
+        b_claude.completed();
+        drop(b_claude);
+
+        // Turn 2 on Codex (openai): distinct slot, same scope, does NOT erase Claude's parked cursor.
+        let t2 = memory.insert_chat_turn("tui", "user", "Switch a Codex", 20).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t2);
+        let mut b_codex = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert_eq!(b_codex.scope, shared_scope);
+        assert!(b_codex.session.resume.is_none());
+        b_codex.dispatch();
+        b_codex.session.observe(&codex_id);
+        memory.insert_chat_turn("tui", "aether", "Codex respondió.", 21).unwrap();
+        b_codex.completed();
+        drop(b_codex);
+
+        // Turn 3 on AGY and Turn 4 on OpenCode: each keeps its own cursor under the same scope.
+        let t3 = memory.insert_chat_turn("tui", "user", "Switch a AGY", 30).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t3);
+        let mut b_agy = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        assert_eq!(b_agy.scope, shared_scope);
+        b_agy.dispatch();
+        b_agy.session.observe(&agy_id);
+        memory.insert_chat_turn("tui", "aether", "AGY respondió.", 31).unwrap();
+        b_agy.completed();
+        drop(b_agy);
+
+        let t4 = memory.insert_chat_turn("tui", "user", "Switch a OpenCode", 40).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t4);
+        let mut b_oc = aether.chat_binding("opencode", "kimi-k2.5", None).unwrap();
+        assert_eq!(b_oc.scope, shared_scope);
+        b_oc.dispatch();
+        b_oc.session.observe(&opencode_id);
+        memory.insert_chat_turn("tui", "aether", "OpenCode respondió.", 41).unwrap();
+        b_oc.completed();
+        drop(b_oc);
+
+        // Turn 5 back on Claude: resumes Claude's original cursor AND receives the exact 6-row delta from Codex/AGY/OpenCode!
+        let t5 = memory.insert_chat_turn("tui", "user", "De vuelta a Claude", 50).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t5);
+        let b_back = aether.chat_binding("claude", "claude-opus-4-6", None).unwrap();
+        assert_eq!(b_back.scope, shared_scope);
+        assert_eq!(b_back.session.resume.as_deref(), Some(claude_id.as_str()));
+        assert_eq!(b_back.delta().len(), 6, "Claude must receive all 3 intervening provider exchanges as ordered delta");
+        assert_eq!(b_back.delta()[0], ("user".into(), "Switch a Codex".into()));
+        assert_eq!(b_back.delta()[5], ("aether".into(), "OpenCode respondió.".into()));
+        drop(b_back);
+    }
+
 }

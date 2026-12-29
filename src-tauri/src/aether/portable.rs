@@ -60,11 +60,10 @@ impl Pair {
     }
 }
 
-/// Freeze policy and selection at turn start. Resolve the actual project only
-/// after the same guard used by the read tools has selected its destination.
+/// Freeze policy at turn start. Resolve the actual project only after the same
+/// guard used by the read tools has selected its destination. Radar card focus
+/// is visualization only and never alters the handoff key.
 pub(super) struct Scope {
-    pub selected: Option<String>,
-    pub project: Option<String>,
     pub roots: Vec<String>,
     pub plan: bool,
     pub permissions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
@@ -73,7 +72,7 @@ pub(super) struct Scope {
 impl Scope {
     fn key(&self, destination: Option<&std::path::Path>) -> u64 {
         let mut hash = DefaultHasher::new();
-        (&self.selected, &self.project, destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
+        (destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
         hash.finish()
     }
 }
@@ -139,6 +138,33 @@ fn measured_input_uses_recent_matching_session_samples_not_another_model_or_one_
     let rows = [sample("other/b", 2), sample("local/a", 80_000), sample("local/a", 4300), sample("local/a", 4100)];
     assert_eq!(measured_input(&rows, "local/a"), Some(4300));
     assert_eq!(measured_input(&rows, "new/c"), None);
+}
+
+#[test]
+fn scope_key_depends_only_on_destination_roots_plan_and_permissions() {
+    let base = Scope {
+        roots: vec!["/work/a".into(), "/work/b".into()],
+        plan: false,
+        permissions: (true, true, false, false, false, false, false, false, false),
+    };
+    let dest_a = std::path::Path::new("/work/a");
+    let dest_b = std::path::Path::new("/work/b");
+    assert_eq!(base.key(Some(dest_a)), base.key(Some(dest_a)));
+    assert_ne!(base.key(Some(dest_a)), base.key(Some(dest_b)));
+    assert_ne!(base.key(Some(dest_a)), base.key(None));
+
+    let plan_on = Scope { plan: true, roots: base.roots.clone(), permissions: base.permissions };
+    assert_ne!(base.key(Some(dest_a)), plan_on.key(Some(dest_a)));
+
+    let other_roots = Scope { roots: vec!["/work/a".into()], plan: false, permissions: base.permissions };
+    assert_ne!(base.key(Some(dest_a)), other_roots.key(Some(dest_a)));
+
+    let other_perms = Scope {
+        roots: base.roots.clone(),
+        plan: false,
+        permissions: (true, true, true, false, false, false, false, false, false),
+    };
+    assert_ne!(base.key(Some(dest_a)), other_perms.key(Some(dest_a)));
 }
 
 #[derive(Clone, Copy)]
