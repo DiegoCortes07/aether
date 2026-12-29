@@ -187,6 +187,21 @@ impl Ambient {
         snapshot: &snapshot::Data,
         now: u64,
     ) -> Self {
+        Self::for_turn_with_roots(user, anchor, named_folder, held_folder, goal_project, rows, &[], snapshot, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn for_turn_with_roots(
+        user: &str,
+        anchor: Option<&str>,
+        named_folder: Option<&Path>,
+        held_folder: Option<&Path>,
+        goal_project: Option<&str>,
+        rows: &[SessionRow],
+        roots: &[String],
+        snapshot: &snapshot::Data,
+        now: u64,
+    ) -> Self {
         let lower = user.to_lowercase();
         let folded = work_state::fold(user);
         let words: HashSet<&str> = lower
@@ -228,6 +243,11 @@ impl Ambient {
             let Some(path) = &row.project else { continue };
             if matches_project_basename(&padded_tokens, &words_folded, path) {
                 explicit_projects.insert(assistant::norm(path));
+            }
+        }
+        for root in roots {
+            if matches_project_basename(&padded_tokens, &words_folded, root) {
+                explicit_projects.insert(assistant::norm(root));
             }
         }
 

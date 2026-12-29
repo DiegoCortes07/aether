@@ -109,7 +109,7 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 
 ## Controles por tema
 
-- [Referencia completa de comandos](aether-tui-commands.md): los 79 comandos integrados, sus argumentos y sus efectos.
+- [Referencia completa de comandos](aether-tui-commands.md): los 90 comandos integrados, sus argumentos y sus efectos.
 - [Plantillas y comandos propios](aether-tui-commands.md#plantillas-y-comandos-propios), [límites de gasto](aether-tui-commands.md#presupuestos-y-avisos) y ejecución directa de una línea de shell con `!`.
 - [Voz](aether-voz.md), [Cambios](aether-changes.md) y [pruebas en vivo](aether-live-test.md).
 - [Terminales alojadas](terminal-host.md), [despacho de agentes](aether-dispatch.md) y [worktrees](aether-worktrees.md).

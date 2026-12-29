@@ -200,7 +200,8 @@ fn classify(text: &str) -> Vec<Intent> {
         "despues volvemos", "despues retomamos", "pausa", "por ahora dejemos", "put it on hold"]) { Pause }
     else if starts(&["cuando termine", "cuando acabe", "cuando responda", "cuando finalice", "cuando se verifique",
         "esperando a", "esperando al", "waiting for"])
-        && (text.contains('#') || has(&["agente", "agentes", "mision", "agent", "mission", "termine", "acabe", "responda", "finalice", "verifique"])) { Wait }
+        && !has(&["integra", "integrala", "integralo", "integralas", "integrarlos", "recompila", "merge", "fusiona", "publica", "push", "lanza", "ejecuta", "preautorizada"])
+        && (text.contains('#') || has(&["agente", "agentes", "mision", "agent", "mission", "este", "ese", "esta", "esa", "seleccionado", "seleccionada", "seguimos", "continuamos", "retomamos", "continue", "resume"])) { Wait }
     else { return vec![]; };
     vec![intent]
 }

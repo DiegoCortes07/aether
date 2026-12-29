@@ -4103,7 +4103,7 @@ impl Aether {
                 _ => None,
             };
             let goal_project = purpose.and_then(|p| p.project.as_deref());
-            let scope = ambient::Ambient::for_turn(user, anchor, named_folder, held_folder, goal_project, &shared_rows, &snapshot, now);
+            let scope = ambient::Ambient::for_turn_with_roots(user, anchor, named_folder, held_folder, goal_project, &shared_rows, &roots, &snapshot, now);
             format!("{}{selected_block}{correction_world}{status_world}{focus}{}{}{continuation}{web_status}{}",
                 self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots, &scope),
                 self.project_state.context(user, &roots, &events, &scope),

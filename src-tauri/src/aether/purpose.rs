@@ -75,7 +75,14 @@ impl Aether {
         let held = self.thread.destination(key).map(|d| assistant::norm(&d.worktree.to_string_lossy()));
         let q = fold(text).replace('\\', "/");
         let pointed = q.contains("proyecto ") || q.contains("repo ") || q.contains('/');
-        let mut project = held;
+        // An explicit un-pointed overview ("¿cómo vamos?", "¿qué novedades?") widens read scope
+        // across non-restricted goals even when the chat previously touched one project (`held`),
+        // while keeping `restricted=1` purposes strictly isolated and honoring explicit `proyecto X`.
+        let broad_overview = !pointed && !reject_ambiguous && (
+            super::ambient::asks_fleet_overview(&q)
+            || language::understand_with_rest(text).0.first().is_some_and(|c| c.kind == Intent::Overview)
+        );
+        let mut project = if broad_overview { None } else { held };
         if pointed {
             let names = |folder: &str| {
                 let base = fold(assistant::base_name(folder));

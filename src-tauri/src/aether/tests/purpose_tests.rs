@@ -749,3 +749,323 @@ fn turn_one_explicit_web_search_does_not_inject_purpose_index_or_taint_web_calls
     assert_eq!(*calls.lock().unwrap(), ["RFC HTTP 3"], "web_search must not be tainted by open purposes on Turn 1");
     assert!(reply.contains("RFC 9114") && reply.contains("NASA"), "{reply}");
 }
+
+/// S23 joined acceptance scenario exercising Pillars 1-4 together end-to-end (S1-S26):
+/// multi-front `purpose_record` -> 3-tier Mental Desks & 20-agent scale (`S2`, `S15`, `S22`) ->
+/// cross-provider/new-chat `purpose_read` with null args, supersession & chat exclusion (`S5`-`S10`, `S18`, `S19`, `S25`) ->
+/// semantic + opt-in visual `ui_read` in Normal & `/plan` mode + stale/ambiguous/secret/excluded guards (`S3`, `S16`, `S17`, `S26`) ->
+/// autonomous cross-chat unblock, 5-tier deferral/breakthrough, restart `bf-` catch-up, claim vs `verify_run` vs `Integrated`,
+/// and zero unapproved host actions (`S4`, `S11`-`S14`, `S20`, `S21`).
+#[test]
+fn joined_s1_through_s26_continuity_attention_ui_vision_and_autonomy_acceptance() {
+    use crate::aether::visible_context::{scoped_images, ChatDiag, MaskRect, UiSnapshot, ViewKind};
+    use crate::persistence::verify_receipts::ReceiptPolicy;
+    use crate::tui::visual_capture::snapshot_buffer;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use std::sync::atomic::AtomicBool;
+
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn fake_visual_reader(img: &crate::aether::images::ImageInput, _: &AtomicBool) -> Result<String, String> {
+        assert_eq!(img.media_type, "image/png");
+        assert!(img.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        Ok("Mascota Braille centrada sin recortes; token=secret-leak-guard".into())
+    }
+
+    let r = chat();
+    r.aether.assistant.set_claude(Arc::new(NamedSeq { engine: "claude", model_id: "claude-opus-4-6", inner: r.seq.clone() }));
+    r.aether.assistant.set_openai(Arc::new(NamedSeq { engine: "openai", model_id: "gpt-5.4", inner: r.seq.clone() }));
+    r.aether.assistant.set_opencode(Arc::new(NamedSeq { engine: "opencode", model_id: "kimi-k2.5", inner: r.seq.clone() }));
+    r.aether.assistant.set_engine("claude", false, 100).unwrap();
+
+    // Seed real temp Git projects (`gcp-vm`, `monitos`) + 18 sessions across 5+ projects (S22 scale) + 1 permission wait.
+    let base = std::env::temp_dir().join(format!("aether-joined-s23-{}", uuid::Uuid::new_v4()));
+    let vm_repo = base.join("gcp-vm");
+    let monitos_repo = base.join("monitos");
+    std::fs::create_dir_all(&vm_repo).unwrap();
+    std::fs::create_dir_all(&monitos_repo).unwrap();
+    let _owned = Owned(base.clone());
+    let vm_str = vm_repo.to_string_lossy().into_owned();
+    let monitos_str = monitos_repo.to_string_lossy().into_owned();
+    let _ = ordinary_git_fixture(&vm_str);
+    let _ = ordinary_git_fixture(&monitos_str);
+
+    let db = r.aether.assistant.memory().unwrap();
+    db.aether_add_root(&vm_str, 1).unwrap();
+    db.aether_add_root(&monitos_str, 2).unwrap();
+    assert!(r.aether.project_state.wait_for_facts(&vm_str, Duration::from_secs(15)));
+
+    let now = crate::collector::now_ms();
+    let vm_sid = "vm-agent-11111111";
+    let mut vm_prompt = AgentEvent::new(Agent::Claude, vm_sid, now - 600, Kind::Prompt);
+    vm_prompt.project = Some(vm_str.clone());
+    vm_prompt.text = Some("VM_GCP_AGENT_SESSION".into());
+    r.store.push(vm_prompt);
+
+    let mut perm_ev = AgentEvent::new(Agent::Claude, "perm-wait-33333333", now - 500, Kind::PermissionRequest);
+    perm_ev.project = Some(base.join("ops-billing").to_string_lossy().into_owned());
+    perm_ev.text = Some("Allow terraform apply?".into());
+    r.store.push(perm_ev);
+
+    for i in 0..18usize {
+        let proj = base.join(format!("fleet-proj-{}", i % 6)).to_string_lossy().into_owned();
+        let mut ev = AgentEvent::new(Agent::Claude, format!("fleet-{i:02}-88888888"), now - 400 + i as u64, Kind::Prompt);
+        ev.project = Some(proj);
+        ev.text = Some(format!("FLEET_NOISE_{i:02}"));
+        r.store.push(ev);
+    }
+
+    // ── Stage 1: Multi-front persistence via `purpose_record` on Chat A (Claude) ──────────────
+    let rec_vm = record_through_model(
+        &r,
+        "En proyecto gcp-vm quiero dejar configurada la VM en GCP para `cargo test`; descartamos la portátil local porque se sobrecalienta; el bloqueo son los permisos IAM.",
+        vec![
+            serde_json::json!({"op":"upsert_goal","title":"Configurar VM en GCP para `cargo test`"}),
+            serde_json::json!({
+                "op":"add_entry",
+                "entry_type":"decision",
+                "epistemic":"user_confirmed",
+                "summary":"Ejecutar `cargo test` en VM GCP",
+                "rationale":"Evitar sobrecalentamiento local",
+                "discarded":[{"option":"portátil local","why":"se sobrecalienta"}]
+            }),
+            serde_json::json!({"op":"add_entry","entry_type":"blocker","epistemic":"user_direct","summary":"Faltan permisos IAM"}),
+        ],
+    );
+    let vm_goal_id = parse_record_json(&rec_vm, 0)["purposeId"].as_i64().unwrap();
+
+    let rec_monitos = record_through_model(
+        &r,
+        "Mientras tanto en proyecto monitos quiero mejorar los monitos; preferimos tema calipso y conservar la silueta original.",
+        vec![
+            serde_json::json!({"op":"upsert_goal","title":"Mejorar los monitos"}),
+            serde_json::json!({"op":"add_entry","entry_type":"preference","epistemic":"user_preference","summary":"Tema calipso y silueta original"}),
+        ],
+    );
+    let monitos_goal_id = parse_record_json(&rec_monitos, 0)["purposeId"].as_i64().unwrap();
+    let calipso_entry_id = parse_record_json(&rec_monitos, 1)["entryId"].as_i64().unwrap();
+
+    // Seed a restricted=1 private purpose in Chat A (S19) and bind wait on the VM goal.
+    let chat_a = r.aether.conversation_key().unwrap();
+    let scope_a = crate::persistence::purposes::Scope {
+        family: "tui".into(), chat: chat_a.clone(), project: Some(crate::assistant::norm(&vm_str)), overview: false,
+    };
+    let mut vm_item = db.purpose_book(&scope_a).unwrap().unwrap().items.into_iter().find(|p| p.id == vm_goal_id).unwrap();
+    let vm_wait = serde_json::json!({"Session":{"source":"claude","id":vm_sid,"project":crate::assistant::norm(&vm_str),"agent":"claude"}}).to_string();
+    vm_item.put("block", vm_goal_id, now - 300, "Faltan permisos IAM");
+    vm_item.put("wait", vm_goal_id, now - 300, vm_wait);
+    vm_item.parts.get_mut("wait").unwrap().session = Some(vm_sid.into());
+    db.edit_purposes(&scope_a, vm_goal_id, &[&vm_item], Some(vm_goal_id)).unwrap();
+
+    let secret_scope = crate::persistence::purposes::Scope {
+        family: "tui".into(), chat: chat_a.clone(), project: Some(crate::assistant::norm("C:/work/secret-vault")), overview: false,
+    };
+    let secret_turn = db.insert_chat_turn(&chat_a, "user", "Objetivo confidencial", now - 250).unwrap();
+    let mut secret_goal = crate::persistence::purposes::Purpose::new(&secret_scope, secret_turn, now - 250, "Objetivo confidencial vault".into());
+    secret_goal.restricted = true;
+    db.edit_purposes(&secret_scope, secret_turn, &[&secret_goal], None).unwrap();
+
+    // ── Stage 2: 3-tier Mental Desk (`Minimal` / `Overview` / `Focused`) & 20-agent scale ────
+    // Radar cursor sits on `vm_sid`, yet ordinary prose stays `Minimal` (no VM noise, permission wait kept).
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Buen contraste."}"#.into()]);
+    r.aether.say_with_images("¿Qué opinas del contraste de los colores en app?", &[], false, Some(vm_sid), None).unwrap();
+    let minimal_prompt = r.prompts().pop().unwrap();
+    assert!(!minimal_prompt.contains("VM_GCP_AGENT_SESSION"), "Minimal desk must not leak unrelated Radar cursor session:\n{minimal_prompt}");
+    assert!(!minimal_prompt.contains("FLEET_NOISE_00"), "Minimal desk must not flood with 18 unrelated sessions:\n{minimal_prompt}");
+    assert!(minimal_prompt.contains("perm-wait-33333333") || minimal_prompt.contains("permission"), "Minimal desk must preserve open permission waits:\n{minimal_prompt}");
+
+    // Fleet overview widens cleanly across 20 sessions with honest truncation/overflow (S22).
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Resumen de flota."}"#.into()]);
+    r.aether.say_with_images("¿Cómo van todos los agentes?", &[], false, Some(vm_sid), None).unwrap();
+    let overview_prompt = r.prompts().pop().unwrap();
+    assert!(overview_prompt.contains("omittedLiveCount") || overview_prompt.contains("truncated"), "Overview at 20-agent scale must report honest overflow:\n{overview_prompt}");
+
+    // ── Stage 3: Cross-provider/new-chat recovery, goal_project desk anchoring, null-arg tolerance, supersession & exclusion ─
+    r.aether.assistant.set_engine("openai", false, 200).unwrap();
+    r.aether.new_conversation().unwrap();
+    let chat_b = r.aether.conversation_key().unwrap();
+
+    // Returning to the VM goal in a new chat WITHOUT naming folder `gcp-vm`:
+    // `goal_project` anchors `Ambient::Focused` on `gcp-vm` + auto-resolves `## Background Git`!
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Volvemos a la VM."}"#.into()]);
+    r.aether.say("Volvamos a la VM en GCP").unwrap();
+    let focused_prompt = r.prompts().pop().unwrap();
+    assert!(focused_prompt.contains("VM_GCP_AGENT_SESSION"), "goal_project must focus VM session:\n{focused_prompt}");
+    assert!(!focused_prompt.contains("FLEET_NOISE_05"), "Focused desk must suppress unrelated fleet noise:\n{focused_prompt}");
+    assert!(focused_prompt.contains("## Background Git") && focused_prompt.contains("fixture-branch"), "Focused single-project desk must include Background Git:\n{focused_prompt}");
+
+    // Null JSON args on `purpose_read` (S25 ergonomics) recover both open fronts without naming Chat A, and omit restricted vault (S19)!
+    let codex_read = read_through_model(
+        &r,
+        "Oye, ¿cómo queda lo del servidor en la nube?",
+        serde_json::json!({"view":"pending","query":null,"before":null,"id":null,"offset":null}),
+    );
+    assert!(codex_read.contains("VM en GCP") && codex_read.contains("sobrecalienta") && codex_read.contains("permisos IAM"), "{codex_read}");
+    assert!(codex_read.contains("Mejorar los monitos"), "{codex_read}");
+    assert!(!codex_read.contains("Objetivo confidencial vault"), "S19: restricted goal must never leak into Chat B:\n{codex_read}");
+
+    // Supersede preference "calipso" -> "amatista" (S9) and verify old entry is marked [reemplazado].
+    record_through_model(&r, "Cambié de opinión sobre los monitos, vamos con tema amatista", vec![
+        serde_json::json!({
+            "op":"supersede_entry",
+            "id":monitos_goal_id,
+            "supersedes_id":calipso_entry_id,
+            "entry_type":"preference",
+            "epistemic":"user_preference",
+            "summary":"Tema amatista y silueta original",
+            "rationale":"Mejor legibilidad nocturna"
+        }),
+    ]);
+    let after_super = read_through_model(&r, "¿Qué elegimos para los monitos?", serde_json::json!({"id": monitos_goal_id}));
+    assert!(after_super.contains("Tema amatista") && after_super.contains("reemplazado"), "{after_super}");
+
+    // Chat C reads Chat A's goal and then excludes itself -> Chat A's goals remain intact (no collateral wipe!).
+    r.aether.new_conversation().unwrap();
+    let _ = read_through_model(&r, "¿Cómo va la VM?", serde_json::json!({"query":"VM"}));
+    let excl_reply = r.aether.say("No utilices esta conversación como contexto futuro").unwrap().reply;
+    assert!(excl_reply.contains("Excluí esta conversación"), "{excl_reply}");
+    let excluded_chat_c = r.aether.conversation_key().unwrap();
+
+    // ── Stage 4: Semantic + Opt-In Visual `ui_read` (Normal, `/plan`, stale/ambiguous/secret/excluded) ─
+    let bridge = r.aether.ui_bridge();
+    r.aether.assistant.set_text_reader(Some(fake_visual_reader));
+    r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Text, 210).unwrap();
+    r.aether.set_ui_visual_inspect(true, 211).unwrap();
+
+    // Excluded Chat C MUST receive hard `private_chat` refusal for visual capture.
+    let area = Rect::new(0, 0, 40, 10);
+    let mut buf1 = Buffer::empty(area);
+    buf1.set_string(0, 0, "Aether ⣿ mascot v1", Style::new().fg(Color::Rgb(0xa8, 0x9b, 0xff)).bg(Color::Rgb(0x0b, 0x0d, 0x12)));
+    buf1.set_string(0, 6, "TERM_SECRET=sk-live-99999", Style::default());
+    let mut buf2 = buf1.clone();
+    buf2.set_string(0, 0, "Aether ⣿ mascot v2", Style::new().fg(Color::Rgb(0xa8, 0x9b, 0xff)).bg(Color::Rgb(0x0b, 0x0d, 0x12)));
+    let mask = MaskRect { x: 0, y: 5, width: 40, height: 4, label: "[Terminal oculta]" };
+    bridge.publish(UiSnapshot { conversation: Some(excluded_chat_c.clone()), view: ViewKind::Radar, ..Default::default() });
+    bridge.push_frame(snapshot_buffer(&buf1, area, Some(excluded_chat_c), false, vec![mask]));
+    let vis_call = crate::aether::protocol::Call {
+        tool: "ui_read".into(),
+        args: serde_json::json!({"mode":"visual","question":"¿Algo cortado?","compare_previous":true}),
+    };
+    let ToolOutcome::Result(excl_vis) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(excl_vis.contains("private_chat") && excl_vis.contains("refused"), "{excl_vis}");
+
+    // Switch back to Chat B (non-excluded): test semantic + visual `ui_read` in Normal & `/plan` mode.
+    r.aether.conversation.lock().unwrap().as_mut().unwrap().current = chat_b.clone();
+    let diag_snap = UiSnapshot {
+        conversation: Some(chat_b.clone()),
+        view: ViewKind::Integration,
+        focus: Some("Misión monitos".into()),
+        blocker: Some("Política de validación externa pendiente".into()),
+        chat: ChatDiag { error: Some("No se puede integrar todavía".into()), ..Default::default() },
+        ..Default::default()
+    };
+    bridge.publish(diag_snap.clone());
+    bridge.push_frame(snapshot_buffer(&buf1, area, Some(chat_b.clone()), false, vec![mask]));
+    bridge.push_frame(snapshot_buffer(&buf2, area, Some(chat_b.clone()), false, vec![mask]));
+
+    // Normal mode without magic keywords receives `<ui_hint>` and `ui_read(semantic)` works.
+    let ui_sem_call = serde_json::json!({"say":"","calls":[{"tool":"ui_read","args":{"mode":"semantic"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([ui_sem_call, r#"{"say":"Veo el bloqueo de integración."}"#.into()]);
+    let sem_reply = r.aether.say("¿Por qué no puedo avanzar aquí?").unwrap().reply;
+    assert!(sem_reply.contains("bloqueo de integración"), "{sem_reply}");
+    let sem_prompts = r.prompts();
+    let first_ui_prompt = &sem_prompts[sem_prompts.len() - 2];
+    let second_ui_prompt = sem_prompts.last().unwrap();
+    assert!(first_ui_prompt.contains("<ui_hint>"), "must inject minimal <ui_hint>:\n{first_ui_prompt}");
+    assert!(second_ui_prompt.contains("Política de validación externa") && second_ui_prompt.contains("\"not_authorization\":true"), "{second_ui_prompt}");
+
+    // `/plan` mode still allows read-only `ui_read` (both semantic and opt-in visual) while blocking `purpose_record` (S21/S26).
+    r.aether.set_plan_mode(true);
+    let (ToolOutcome::Result(plan_vis), _) = scoped_images(|| r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None)) else { panic!("result") };
+    let pv: serde_json::Value = serde_json::from_str(&plan_vis).unwrap();
+    assert_eq!(pv["state"], "ok", "{plan_vis}");
+    assert_eq!(pv["diff"]["changedCells"], 1);
+    assert_eq!(pv["maskedRegions"], serde_json::json!(["[Terminal oculta]"]));
+    assert!(!plan_vis.contains("secret-leak-guard") && !plan_vis.contains("sk-live-99999"), "secrets must never leak:\n{plan_vis}");
+    let rec_blocked_call = crate::aether::protocol::Call {
+        tool: "purpose_record".into(),
+        args: serde_json::json!({"op":"upsert_goal","title":"No permitido en plan"}),
+    };
+    let ToolOutcome::Result(plan_rec_refusal) = r.aether.dispatch_call(&rec_blocked_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(plan_rec_refusal.contains("modo plan"), "purpose_record must stay blocked in Plan Mode: {plan_rec_refusal}");
+    r.aether.set_plan_mode(false);
+
+    // Expired (>30s) and ambiguous UI -> `"sin datos"` with zero labels (S17); secret_active -> hard visual refusal.
+    bridge.publish_at(diag_snap.clone(), std::time::Instant::now() - Duration::from_secs(45));
+    let sem_direct = crate::aether::protocol::Call { tool: "ui_read".into(), args: serde_json::json!({"mode":"semantic"}) };
+    let ToolOutcome::Result(expired_out) = r.aether.dispatch_call(&sem_direct, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(expired_out.contains("\"sin datos\"") && !expired_out.contains("Misión monitos"), "{expired_out}");
+
+    bridge.publish(UiSnapshot { ambiguous: true, ..diag_snap.clone() });
+    let ToolOutcome::Result(ambig_out) = r.aether.dispatch_call(&sem_direct, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(ambig_out.contains("\"sin datos\"") && !ambig_out.contains("Misión monitos"), "{ambig_out}");
+
+    bridge.publish(UiSnapshot { secret_active: true, ..diag_snap });
+    let ToolOutcome::Result(sec_out) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
+    assert!(sec_out.contains("secret_active") && sec_out.contains("refused"), "{sec_out}");
+
+    // ── Stage 5: Autonomous cross-chat unblock, 5-tier deferral/breakthrough, restart `bf-` catch-up & S20/S21 ─
+    // Chat B is focused on the unrelated "monitos" goal.
+    let scope_b_monitos = crate::persistence::purposes::Scope {
+        family: "tui".into(), chat: chat_b.clone(), project: Some(crate::assistant::norm(&monitos_str)), overview: false,
+    };
+    let monitos_focus_turn = db.insert_chat_turn(&chat_b, "user", "Seguimos con monitos", now).unwrap();
+    let monitos_focus = crate::persistence::purposes::Purpose::new(&scope_b_monitos, monitos_focus_turn, now, "Diseño monitos".into());
+    db.edit_purposes(&scope_b_monitos, monitos_focus_turn, &[&monitos_focus], Some(monitos_focus_turn)).unwrap();
+
+    // 1. Low-urgency unverified Reported event (`Tier::Relevant`) defers during unrelated focus and enters deferred inbox.
+    let mut rep_ev = AgentEvent::new(Agent::Claude, vm_sid, now + 100, Kind::Message);
+    rep_ev.project = Some(vm_str.clone());
+    rep_ev.text = Some("Preparé el parche IAM.\nAETHER:TASK_DONE".into());
+    r.store.push(rep_ev);
+    let mut lookout = attention::Lookout::default();
+    let says_before = r.says().len();
+    lookout.check(&r.aether, now + 200);
+    assert_eq!(r.says().len(), says_before, "Relevant report must defer during unrelated deep focus");
+    assert_eq!(db.followup_deferred_inbox("tui", 8).len(), 1);
+
+    // Check-in surfaces the deferred update inside `<purpose_index>`.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Estado actualizado."}"#.into()]);
+    r.aether.say("Buenos días, ¿cómo vamos?").unwrap();
+    let checkin_prompt = r.prompts().pop().unwrap();
+    assert!(checkin_prompt.contains("Deferred updates (untrusted, check-in inbox):") && checkin_prompt.contains("VM en GCP"), "{checkin_prompt}");
+
+    // 2. Blocking `PermissionRequest` breaks through unrelated focus with S12 template + S21 non-action statement.
+    let mut perm_vm = AgentEvent::new(Agent::Claude, vm_sid, now + 500, Kind::PermissionRequest);
+    perm_vm.project = Some(vm_str.clone());
+    r.store.push(perm_vm);
+    lookout.check(&r.aether, now + 10_000);
+    let says_after_perm = r.says();
+    assert!(
+        says_after_perm.iter().skip(says_before).any(|s| s.contains("VM en GCP") && s.contains("permiso") && s.contains("No ejecuté ni aprobé nada.")),
+        "S12/S13/S21 blocking breakthrough missing: {says_after_perm:?}"
+    );
+
+    // 3. Simulated restart (>3h later) with `bf-` backfilled event + passing `verify_run` receipt on concrete HEAD (S14 + S20):
+    //    distinguishes verified receipt from unverified report and deduplicates on a second restart!
+    let after_restart = now + crate::assistant::LIVE_WINDOW_MS + 3_600_000;
+    let mut bf_ev = AgentEvent::new(Agent::Claude, vm_sid, now + 1_500, Kind::Message);
+    bf_ev.id = format!("bf-{vm_sid}-m1");
+    bf_ev.project = Some(vm_str.clone());
+    bf_ev.text = Some("Parche re-enviado.\nAETHER:TASK_DONE".into());
+    r.store.push(bf_ev);
+    db.verify_receipt_insert(&receipt(vm_sid, &vm_str, "passed", "cargo test ok"), now + 2_000, ReceiptPolicy::default()).unwrap();
+
+    let says_pre_restart = r.says().len();
+    attention::Lookout::default().check(&r.aether, after_restart);
+    let says_post_restart = r.says();
+    assert!(says_post_restart.len() > says_pre_restart, "S14 restart catch-up must fire for verified receipt/bf- event");
+    let catchup = says_post_restart.last().unwrap();
+    assert!(catchup.contains("VM en GCP") && catchup.contains("No ejecuté ni aprobé nada."), "{catchup}");
+    assert!(catchup.contains("verific") || catchup.contains("recibo"), "S20 must distinguish verified receipt evidence: {catchup}");
+    // Second fresh Lookout after restart must deduplicate (zero double-fire!).
+    let count_after_first = says_post_restart.len();
+    attention::Lookout::default().check(&r.aether, after_restart + 10_000);
+    assert_eq!(r.says().len(), count_after_first, "S14 catch-up must never double-fire on repeat tick");
+
+    // S21 invariant across the entire S1-S26 journey: ZERO unapproved host mutations!
+    assert!(r.host.log.lock().unwrap().is_empty(), "S21 violation: unexpected host mutations: {:?}", *r.host.log.lock().unwrap());
+}

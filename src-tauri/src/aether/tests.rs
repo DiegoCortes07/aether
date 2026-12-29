@@ -34,6 +34,7 @@ mod envelope_salvage_tests;
 mod worktree_read_tests;
 mod attention_tests;
 mod purpose_tests;
+mod purpose_e2e_live;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -413,14 +414,15 @@ fn cold_stale_and_unavailable_snapshot_are_visible_and_worker_is_joined() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let release = Release(gate.clone());
     let store = Arc::new(EventStore::new(10));
     store.push(AgentEvent::new(Agent::Claude, "live-event", crate::collector::now_ms(), Kind::Prompt));
     let assistant = Arc::new(Assistant::new(store, r.seq.clone(), None, Limits::default()));
-    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate, fail: false }));
+    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate: gate.clone(), fail: false }));
     let aether = Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+    // Declare `release` AFTER `aether` so any panic releases `SlowHost` before `Aether::drop` joins it.
+    let release = Release(gate);
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    aether.say("cold").unwrap();
+    aether.say("cold live-event").unwrap();
     let prompt = r.prompts().last().unwrap().clone();
     assert!(prompt.contains("Host: warming") && prompt.contains("Session links: warming"), "{prompt}");
     assert!(prompt.contains("live-event"));
