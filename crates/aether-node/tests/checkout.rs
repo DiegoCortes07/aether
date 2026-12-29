@@ -111,6 +111,41 @@ fn offline_cache_accepts_a_credentials_module_only_inside_an_unpacked_crate() {
 }
 
 #[test]
+fn offline_cache_only_accepts_the_winnow_token_source_module() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = root();
+    let project = "a".repeat(64);
+    let base = root.join(&project);
+    let index = base.join("cargo/registry/src/index.crates.io-1949cf8c6b5b557f");
+    let module = index.join("winnow-1.0.5/src/token");
+    for path in [&module, &base.join("cargo/git"), &base.join("npm")] { fs::create_dir_all(path).unwrap(); }
+    let check = || offline_cache(&root, &project);
+    let blocked = || assert_eq!(check().unwrap_err(), "offline cache contains credential-named data");
+    blocked();
+    fs::write(module.join("mod.rs"), b"// module").unwrap();
+    check().unwrap();
+    for bad in [index.join("unrelated-1.0.5/src/token"), index.join("winnow-1.0.5/other/token"),
+        base.join("npm/winnow-1.0.5/src/token")] {
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("mod.rs"), b"// module").unwrap();
+        blocked();
+        fs::remove_dir_all(bad).unwrap();
+    }
+    fs::write(module.join("token.json"), b"{}").unwrap();
+    blocked();
+    fs::remove_file(module.join("token.json")).unwrap();
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(check().is_err());
+    fs::remove_dir_all(&module).unwrap();
+    fs::write(&module, b"not a module").unwrap();
+    blocked();
+    fs::remove_file(&module).unwrap();
+    symlink(&base, &module).unwrap();
+    blocked();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn release_output_copy_is_fixed_allowlist_only_and_independent() {
     let root = root();
     let checkout = root.join("checkout");

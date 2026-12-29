@@ -75,6 +75,14 @@ fn unpacked_crate_source(registry: &Path, path: &Path) -> bool {
         && path.strip_prefix(registry).is_ok_and(|inner| inner.starts_with("src") && inner.components().count() > 3)
 }
 
+// This locked dependency ships a parser module, not a token store. Match
+// the exact Cargo layout and still inspect every child below it.
+fn winnow_module(registry: &Path, path: &Path) -> bool {
+    registry.ends_with("cargo/registry")
+        && path.strip_prefix(registry) == Ok(Path::new("src/index.crates.io-1949cf8c6b5b557f/winnow-1.0.5/src/token"))
+        && fs::symlink_metadata(path.join("mod.rs")).is_ok_and(|m| m.is_file())
+}
+
 fn validate_cache_contents(root: &Path, path: &Path, entries: &mut usize, bytes: &mut u64, depth: usize) -> Result<(), String> {
     if depth > MAX_TREE_DEPTH { return Err("offline cache tree is too deep".into()); }
     for entry in fs::read_dir(path).map_err(|_| "offline dependency cache unavailable")? {
@@ -86,7 +94,8 @@ fn validate_cache_contents(root: &Path, path: &Path, entries: &mut usize, bytes:
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if [".npmrc", ".netrc", ".ssh", "credentials", "credentials.json", "credentials.toml", "token", "token.json", "auth.json", "id_rsa", "id_ed25519"]
             .iter().any(|blocked| name == *blocked)
-            && !(name == "credentials" && child_meta.is_dir() && unpacked_crate_source(root, &child))
+            && !(child_meta.is_dir() && ((name == "credentials" && unpacked_crate_source(root, &child))
+                || (name == "token" && winnow_module(root, &child))))
         {
             return Err("offline cache contains credential-named data".into());
         }
