@@ -5728,7 +5728,7 @@ impl Aether {
         if let Some(original) = original {
             let destination = build_location::classify(original);
             let build_action = match call.tool.as_str() {
-                "project_process" => build_location::is_local_build_command(&call.text("command")),
+                "project_process" => processes::is_build_command(&call.text("command")),
                 "run_command" => call.args["command"] == "build",
                 "cloud_machine" => call.args["action"] == "build" && call.args["level"] != "full",
                 _ => false,

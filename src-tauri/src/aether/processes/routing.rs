@@ -8,8 +8,6 @@ pub(in crate::aether) const NUDGE: &str = "[AETHER: Do not offer or start an age
 /// Narrow on purpose: leave explicit delegation and mixed development tasks on the normal route.
 pub(in crate::aether) fn direct_tool(request: &str) -> Option<&'static str> {
     if request.len() > 640 || request.contains(['\r', '\n']) { return None; }
-    // Build requests need an explicit destination choice; never silently route one to this PC.
-    if crate::aether::build_location::classify(request) != crate::aether::build_location::Destination::NotBuild { return None; }
     // Compiling in a machine of the user is not a process of this PC.
     if crate::aether::compute::auto::guide::named(request) { return None; }
     let text = investigation_intent::fold(request);
@@ -42,12 +40,13 @@ pub(in crate::aether) fn direct_tool(request: &str) -> Option<&'static str> {
         ["cambia" | "cambiar" | "cambiate" | "switch", ..] if has(&["rama", "branch"]) => super::TOOL,
         ["levanta" | "levantar" | "levantes" | "arranca" | "inicia" | "iniciar" | "start" | "run", ..]
             if has(&["servidor", "server", "dev", "serve", "preview"]) => super::TOOL,
-        ["compila" | "compilar" | "compiles" | "recompila" | "build" | "compile", ..] => super::TOOL,
+        // Never route an unspecified build to this PC or mistake a branch named "build" for one.
+        ["compila" | "compilar" | "compiles" | "recompila" | "build" | "compile", ..] => return None,
         ["lee" | "leer" | "leeme" | "read" | "muestrame" | "abre", ..]
             if has(&["archivo", "fichero", "file", "readme", "repo", "repositorio", "repository"])
                 || matches!(investigation_intent::request(request), Some(investigation_intent::Request::File { .. })) => "read_file o search",
         ["git", "status" | "log" | "diff" | "show", ..] => "git_status o git",
-        _ if Recipe::parse(request.trim()).is_ok() => super::TOOL,
+        _ if Recipe::parse(request.trim()).is_ok_and(|recipe| recipe.kind != super::Kind::Build) => super::TOOL,
         _ => return None,
     };
     Some(tool)

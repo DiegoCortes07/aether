@@ -20,6 +20,11 @@ pub(super) use launch::Plan;
 pub(super) use routing::{direct_tool, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 
+/// Use the execution grammar itself so every supported build spelling gets the same destination check.
+pub(super) fn is_build_command(line: &str) -> bool {
+    command::Recipe::parse(line).is_ok_and(|recipe| recipe.kind == Kind::Build)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind { Server, Build, Git }
 

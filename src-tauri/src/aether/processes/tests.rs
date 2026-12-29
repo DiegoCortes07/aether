@@ -28,6 +28,8 @@ fn build_destination_questions_stay_out_of_automatic_local_routing() {
         assert_eq!(super::routing::direct_tool(input), None, "{input}");
     }
     assert_eq!(super::routing::direct_tool("git status"), Some("git_status o git"));
+    assert_eq!(super::routing::direct_tool("git switch build"), Some(TOOL));
+    assert_eq!(super::routing::direct_tool("pnpm build"), None);
 }
 
 #[test]

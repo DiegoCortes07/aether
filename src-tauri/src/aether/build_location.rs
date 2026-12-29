@@ -12,7 +12,7 @@ pub(super) fn classify(text: &str) -> Destination {
     let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
     if has(&["cancelar", "cancela", "cancel", "nope"]) { return Destination::NotBuild; }
     let explicit_local = super::cloud_policy::intent(text) == Some(super::cloud_policy::Intent::Build);
-    if !build_verb(&words) && !explicit_local {
+    if !words.iter().copied().any(build_word) && !explicit_local {
         return Destination::NotBuild;
     }
     // Asking, quoting, or hedging about a build cannot authorize either machine.
@@ -53,7 +53,18 @@ pub(super) fn is_cancel_choice(text: &str, options: &[String]) -> bool {
 pub(super) fn needs_choice(text: &str) -> bool {
     let folded = super::investigation_intent::fold(text);
     let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    build_verb(&words) && !non_action(text, &words) && classify(text) == Destination::Ask
+    if non_action(text, &words) || classify(text) != Destination::Ask { return false; }
+    // Only intercept direct requests. A branch, file or agent task can also contain "build".
+    if super::processes::is_build_command(text) { return true; }
+    let mut request = words.as_slice();
+    loop {
+        request = match request {
+            ["por", "favor", rest @ ..] | ["quiero" | "necesito", "que", rest @ ..] => rest,
+            ["quiero" | "necesito" | "please" | "to" | "haz" | "ejecuta" | "un" | "una" | "el" | "la", rest @ ..] => rest,
+            _ => break,
+        };
+    }
+    request.first().copied().is_some_and(build_word)
 }
 
 fn non_action(text: &str, words: &[&str]) -> bool {
@@ -64,19 +75,12 @@ fn non_action(text: &str, words: &[&str]) -> bool {
             "corrige" | "arregla" | "error" | "fallo" | "failed" | "log" | "logs"))
 }
 
-fn build_verb(words: &[&str]) -> bool {
-    words.iter().any(|word| matches!(*word,
+fn build_word(word: &str) -> bool {
+    matches!(word,
+        "compilacion" | "recompilacion" |
         "compila" | "compilar" | "compilo" | "compiles" | "compilarlo" | "compilalo" | "compilame" |
         "recompila" | "recompilar" | "recompilo" | "recompiles" | "recompilarlo" | "recompilalo" |
-        "compile" | "recompile" | "build" | "rebuild"))
-}
-
-pub(super) fn is_local_build_command(command: &str) -> bool {
-    let words: Vec<_> = command.split_whitespace().collect();
-    matches!(words.as_slice(),
-        ["cargo", "build", ..] | ["go", "build", ..] | ["dotnet", "build", ..] |
-        ["npm", "run", "build", ..] | ["pnpm", "run", "build", ..] | ["yarn", "build", ..] |
-        ["cmake", "--build", ..] | ["make"] | ["make", "all" | "build" | "release", ..])
+        "compile" | "recompile" | "build" | "rebuild")
 }
 
 #[cfg(test)]

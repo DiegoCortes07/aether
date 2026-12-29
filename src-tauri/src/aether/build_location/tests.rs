@@ -25,13 +25,16 @@ fn tool_destination_gate_never_converts_a_question_into_a_build() {
 
 #[test]
 fn an_unspecified_build_gets_a_choice_but_explanations_and_quotes_do_not() {
-    for prompt in ["compila el proyecto", "build this project", "compilarlo", "compilo"] {
+    for prompt in ["compila el proyecto", "build this project", "compilarlo", "compilo", "quiero que compiles", "haz una compilación", "pnpm build"] {
         assert!(needs_choice(prompt), "{prompt}");
     }
     for prompt in ["no compiles", "compila localmente", "llévalo a compilar a la máquina virtual", "explícame cómo compilar", "'compila el proyecto'", "¿puedes compilarlo?", "¿compila en la nube?", "corrige la compilación de la nube", "build log: failed", "Cancelar (no compilar)"] {
         assert!(!needs_choice(prompt), "{prompt}");
     }
     assert_eq!(classify("Compila en mi PC"), Destination::Local);
+    for other in ["git switch build", "lee el archivo build.rs", "lanza un agente para revisar el build", "muestra el build anterior"] {
+        assert!(!needs_choice(other), "{other}");
+    }
     assert_eq!(classify("Cancelar (no compilar)"), Destination::NotBuild);
     assert_eq!(CHOICE_OPTIONS, ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"]);
     let offered = CHOICE_OPTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -43,10 +46,10 @@ fn an_unspecified_build_gets_a_choice_but_explanations_and_quotes_do_not() {
 
 #[test]
 fn only_actual_local_build_recipes_are_gated_as_build_actions() {
-    for command in ["cargo build", "npm run build", "go build ./...", "dotnet build"] {
-        assert!(is_local_build_command(command), "{command}");
+    for command in ["cargo build", "npm run build", "go build ./...", "dotnet build", "bun build", "pnpm build", "yarn run build"] {
+        assert!(super::super::processes::is_build_command(command), "{command}");
     }
     for command in ["cargo test", "npm run lint", "git status", "cargo build-info", "make test"] {
-        assert!(!is_local_build_command(command), "{command}");
+        assert!(!super::super::processes::is_build_command(command), "{command}");
     }
 }
