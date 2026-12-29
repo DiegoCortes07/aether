@@ -21,7 +21,7 @@ use crate::{
     collector::now_ms,
     persistence::Memory,
 };
-use aether_run::agent::profile_name;
+use aether_run::{agent::profile_name, windows_release};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -94,6 +94,7 @@ impl Ask {
                 match &plan.job {
                     Job::Agent { profile, .. } => format!("lanzar {} en tu máquina «{name}», {from}", agent(profile)),
                     Job::Build { level: "release" } => format!("compilar en tu máquina «{name}», {from}"),
+                    Job::Build { level: windows_release::RECIPE } => format!("compilar para Windows x64 en tu máquina «{name}», {from}"),
                     Job::Build { .. } => format!("pasar todas las pruebas en tu máquina «{name}», {from}"),
                 }
             }
@@ -105,6 +106,15 @@ impl Ask {
     fn facts(&self) -> Vec<(&'static str, String)> {
         let Approval::Start { plan, until, repair } = &self.0 else { return Vec::new() };
         let mut facts = Vec::new();
+        if let Job::Build { level } = &plan.job {
+            let target = match *level {
+                windows_release::RECIPE => "5 ejecutables de Windows x64 (.exe), sin firmar ni instalar",
+                "release" => "5 programas de Linux x64, no ejecutables de Windows",
+                _ => "pruebas en Linux; no se descargan programas",
+            };
+            facts.push(("Resultado", target.into()));
+            facts.push(("Versión", format!("{} · {}", plan.source.branch.as_deref().unwrap_or("HEAD"), plan.source.commit)));
+        }
         if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
         if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
             facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
@@ -149,7 +159,7 @@ impl Ask {
                 "Si continúas en la terminal, sus cambios también vuelven al salir del agente.",
                 "Gasta la suscripción iniciada en esa máquina. No puedo comprobar si cobra algo más; si se queda sin cuota, traigo lo que lleve.",
             ],
-            Approval::Start { plan: Plan { job: Job::Build { level: "release" }, .. }, .. } =>
+            Approval::Start { plan: Plan { job: Job::Build { level: "release" | windows_release::RECIPE }, .. }, .. } =>
                 vec![FOLLOWS, "Los programas compilados llegan a la carpeta de datos de Aether; aquí no se ejecuta nada."],
             Approval::Start { .. } => vec![FOLLOWS],
             Approval::Stop { .. } => vec!["Se pierde lo que lleve hecho."],
@@ -173,6 +183,7 @@ fn what(r: &Record) -> String {
             format!("{} en «{place}»{task}", agent(profile))
         }
         (None, "release") => format!("la compilación del commit {commit:.7} en «{place}»"),
+        (None, windows_release::RECIPE) => format!("la compilación para Windows del commit {commit:.7} en «{place}»"),
         _ => format!("las pruebas del commit {commit:.7} en «{place}»"),
     }
 }
@@ -199,10 +210,17 @@ fn attend(
             r.plan.run.destination, what(&r)) })),
     };
     authorized_origin(db, repo.root, id)?;
-    if let Some(visit) = visits::delivery(db, &r, io)? {
-        return deliver::visit(db, repo, &r, branch, visit, io).map(Some);
+    let mut report = if let Some(visit) = visits::delivery(db, &r, io)? {
+        deliver::visit(db, repo, &r, branch, visit, io)?
+    } else {
+        deliver::report(db, repo, &r, branch, lost, io)?
+    };
+    if report.landed.is_some() || (r.outcome == Some(Outcome::Passed)
+        && matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE))
+    {
+        report.text.push_str(&format!("\nPara localizar la entrega en este PC: «archivos de la VM {:.12}».", r.id()));
     }
-    deliver::report(db, repo, &r, branch, lost, io).map(Some)
+    Ok(Some(report))
 }
 
 /// What the state of a project shows, after asking the machines about the jobs that nobody follows.
@@ -396,9 +414,11 @@ impl Aether {
             Action::Repair => None, // Requires a verified receipt from this project.
             Action::Agent => Some(Work::agent(given(&req.agent), given(&req.task).unwrap_or_default())?),
             _ => Some(Work::Build { level: match given(&req.level) {
+                None if cfg!(windows) => windows_release::RECIPE,
                 None | Some("release") => "release",
+                Some(windows_release::RECIPE) => windows_release::RECIPE,
                 Some("full") => "full",
-                Some(_) => return Err("el nivel es release (compilar) o full (pasar todas las pruebas)".into()),
+                Some(_) => return Err("elige release-windows (.exe), release (Linux) o full (pruebas)".into()),
             } }),
         };
         let mut db = self.cloud_store()?;
@@ -413,7 +433,7 @@ impl Aether {
                     return Err("la reparación usa el fallo registrado; no indiques otra tarea ni otro nivel".into());
                 }
                 let id = given(&req.id).ok_or("indica el ID de la compilación fallida que muestra el estado de la nube")?;
-                let agent = given(&req.agent).ok_or("elige Codex, Claude, Antigravity o Gentle Shell para este fallo")?;
+                let agent = given(&req.agent).ok_or("elige Codex, Claude, Antigravity, OpenCode o Gentle Shell para este fallo")?;
                 let (work, failure) = super::repair::request(&db, &repo, &project, id, agent, &io)?;
                 (work, Some(failure))
             }
@@ -498,13 +518,17 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let label = |r: &Record| {
-            let name = if r.agent().is_some() { r.agent_name() } else { "compilación Linux" };
+            let name = match r.plan.run.recipe.name.as_str() {
+                windows_release::RECIPE => "compilación para Windows",
+                "release" => "compilación Linux",
+                _ => r.agent_name(),
+            };
             format!("{:.12} · {name} · commit {:.12}", r.id(), r.plan.run.source_sha)
         };
         let Some(id) = given(&req.id) else {
             let mut lines = vec!["Trabajos recientes del chat · registro de este PC, sin consultar la VM".to_owned()];
             for r in jobs(&db, Some(&project))?.iter().filter(|r| {
-                r.phase == Phase::Ended && (r.agent().is_some() || r.plan.run.recipe.name == "release")
+                r.phase == Phase::Ended && (r.agent().is_some() || matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE))
                     && authorized_origin(&db, &root, r.id()).is_ok()
             }).take(FINISHED) {
                 lines.push(format!("- {}", label(r)));
@@ -518,7 +542,7 @@ impl Aether {
         if r.phase != Phase::Ended { return Err("el registro local aún no muestra el trabajo como terminado".into()); }
         let details = if r.agent().is_some() {
             deliver::local_agent(&db, &Checkout::new(self.runner.as_ref(), &root), &r)?
-        } else if r.plan.run.recipe.name == "release" {
+        } else if matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE) {
             crate::aether::compute::local_files::summary(&db, &project, r.id())?
         } else {
             return Err("esa tarea no entrega programas ni cambios de un agente".into());
@@ -561,17 +585,18 @@ impl Aether {
         let summary = match &plan.job {
             Job::Agent { profile, task } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
             Job::Build { level: "release" } => format!("la compilación en «{}»", plan.machine()),
+            Job::Build { level: windows_release::RECIPE } => format!("la compilación para Windows en «{}»", plan.machine()),
             Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),
         };
         let (machine, root) = (plan.machine().to_owned(), plan.source.root.clone());
         let started = self.cloud_thread(&machine, &root, &summary,
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
-                if let Some(failure) = &repair {
+                if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
                     let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
                     let (root, project) = engine.cloud_project_of(db, repo.root.to_str())?;
                     if root != repo.root || project != plan.source.project { return Err(FOLDER.into()); }
-                    failure.recheck(db, repo, &project)?;
+                    if let Some(failure) = &repair { failure.recheck(db, repo, &project)?; }
                 }
                 let r = launch(db, repo, &plan, io)?;
                 if let Some(engine) = line.engine.upgrade() {

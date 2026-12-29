@@ -190,12 +190,13 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     h.aether.say("sí").unwrap();
     let text = notice(&h, "no terminó bien en la nube");
     assert!(text.contains("cannot find value") && text.contains("FALLÓ rust"), "{text}");
-    assert!(text.contains("Codex, Claude, Antigravity o Gentle Shell") && text.contains("elige"), "{text}");
+    assert!(text.contains("Codex, Claude, Antigravity, OpenCode o Gentle Shell") && text.contains("elige"), "{text}");
     idle(&h);
     assert_eq!(audited(&h), [("failed".to_owned(), true)]);
 
     cloud.states.set(vec![(0, "completed")]);
-    assert!(asked(&h, &cloud, json!({"action":"build"})).contains("compilar en tu máquina"));
+    assert!(asked(&h, &cloud, json!({"action":"build","level":"release"})).contains("compilar en tu máquina"));
+    assert!(card(&h).contains("Linux"));
     assert!(card(&h).contains("Código que sale de este PC: nada: la máquina ya tiene ese commit"));
     h.aether.say("sí").unwrap();
     let text = notice(&h, "Los 5 programas están en");
@@ -219,6 +220,81 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
 }
 
+#[test]
+fn windows_build_needs_a_capable_vm_and_the_same_clean_version_at_confirmation() {
+    let (h, cloud, _) = rig();
+    let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    let build = json!({"action":"build","level":"release-windows"});
+    assert!(matches!(direct(&h, &cloud, build.clone()), Direct::Refused(why) if why.contains("Windows")));
+    assert!(!sent(&cloud));
+    cloud.caps.borrow_mut().push("release_windows");
+    cloud.seen.take();
+    fs::write(cloud.pc.join("notes.txt"), "uncommitted").unwrap();
+    assert!(matches!(direct(&h, &cloud, build.clone()), Direct::Refused(why) if why.contains("commit")));
+    assert!(cloud.seen.borrow().is_empty());
+    fs::remove_file(cloud.pc.join("notes.txt")).unwrap();
+    let question = asked(&h, &cloud, build);
+    assert!(question.contains("Windows") && card(&h).contains(&commit), "{question}");
+    cloud.commit("notes.txt", "new\n", "Otra revisión");
+    cloud.seen.take();
+    h.aether.say("sí").unwrap();
+    notice(&h, "cambió la versión");
+    idle(&h);
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn windows_build_returns_only_the_selected_commit_as_five_local_exes() {
+    use aether_run::windows_release;
+    let (h, cloud, data) = rig();
+    let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    cloud.caps.borrow_mut().push(windows_release::CAPABILITY);
+    cloud.states.set(vec![(0, "completed")]);
+    // A minimal AMD64 PE fixture, never executed.
+    let mut exe = vec![0u8; 1024];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[60] = 64;
+    exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    for (i, byte) in [(70,1), (84,240), (86,2), (88,11), (89,2), (105,16),
+        (341,16), (345,2), (349,2), (367,32)] { exe[i] = byte; }
+    let mut encoded = machines::b64_encode(&exe);
+    while encoded.len() % 4 != 0 { encoded.push('='); }
+    let digest = aether_run::sha256(&exe);
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_, machine, body| {
+        far.now.set(now_ms());
+        let mut reply = far.reply(machine, body)?;
+        if body["op"] == "recv" {
+            assert!(windows_release::FILES.contains(&body["file"].as_str().unwrap()));
+            let chunk = &mut reply["result"];
+            chunk["data_b64"] = json!(encoded);
+            chunk["chunk_bytes"] = json!(1024);
+            chunk["total_bytes"] = json!(1024);
+            chunk["sha256"] = json!(digest);
+            chunk["chunk_sha256"] = json!(digest);
+        }
+        Ok(reply)
+    }));
+    let args = if cfg!(windows) { json!({"action":"build"}) } else { json!({"action":"build","level":"release-windows"}) };
+    asked(&h, &cloud, args);
+    assert!(!sent(&cloud));
+    h.aether.say("sí").unwrap();
+    let done = notice(&h, "aether-tui.exe");
+    idle(&h);
+    let db = Store::open(&data).unwrap();
+    let records = jobs(&db, Some(&cloud.project)).unwrap();
+    let [r] = records.as_slice() else { panic!("one build") };
+    assert_eq!(r.plan.run.recipe.name, windows_release::RECIPE);
+    assert_eq!(r.plan.run.source_sha, commit);
+    assert!(done.contains(&r.id()[..12]) && done.contains("Windows"), "{done}");
+    let dir = crate::aether::compute::transfers::directory(&db, r).unwrap();
+    for file in windows_release::FILES { assert_eq!(fs::read(dir.join(file)).unwrap(), exe); }
+    cloud.seen.take();
+    let local = answered(&h, &cloud, json!({"action":"files","id":r.id()}));
+    assert!(local.contains("Windows") && local.contains("5/5") && local.contains(dir.to_str().unwrap()), "{local}");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
+}
+
 // A repair is a fresh, explicitly chosen agent job, not a retry of the compiler.
 fn failed_release() -> (Harness, Arc<Cloud>, PathBuf, String, String) {
     let (h, cloud, data) = rig();
@@ -238,9 +314,12 @@ fn failed_release() -> (Harness, Arc<Cloud>, PathBuf, String, String) {
 }
 
 #[test]
-fn a_failed_build_offers_all_four_profiles_but_never_assigns_one() {
+fn a_failed_build_offers_all_profiles_but_never_assigns_one() {
     let (h, cloud, _, id, commit) = failed_release();
-    for (profile, name) in [("codex", "Codex"), ("claude", "Claude"), ("antigravity", "Antigravity"), ("gentle-shell", "Gentle Shell")] {
+    for (profile, name) in [
+        ("codex", "Codex"), ("claude", "Claude"), ("antigravity", "Antigravity"),
+        ("opencode", "OpenCode"), ("gentle-shell", "Gentle Shell"),
+    ] {
         let q = asked(&h, &cloud, json!({"action":"repair","id":id,"agent":profile}));
         let preview = card(&h);
         assert!(q.contains(name) && preview.contains(&format!("Tarea para {name}:")), "{preview}");

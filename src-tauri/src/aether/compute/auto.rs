@@ -98,6 +98,10 @@ impl Job {
 
     /// What the program of the machine has to know, besides the job itself.
     fn check_caps(&self, name: &str, caps: &[String]) -> Result<(), String> {
+        if matches!(self, Self::Build { level: aether_run::windows_release::RECIPE })
+            && !caps.iter().any(|cap| cap == aether_run::windows_release::CAPABILITY) {
+            return Err(format!("«{name}» no anuncia compilación para Windows x64. {PREPARE} y {AGAIN}"));
+        }
         let needs = match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] };
         if !needs.iter().all(|need| caps.iter().any(|cap| cap == need)) {
             return Err(format!("«{name}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
@@ -215,6 +219,9 @@ pub(super) fn prepare(
         }
     }
     let (commit, dirty) = repo.head()?;
+    if dirty && matches!(work, Work::Build { level: aether_run::windows_release::RECIPE }) {
+        return Err("Hay cambios sin guardar en Git. Para traer los ejecutables de la última versión, haz commit de los cambios que quieras incluir y deja la carpeta limpia.".into());
+    }
     if work.role() == Role::Build && !repo.holds(&commit, SCRIPT) {
         return Err(format!("la nube solo sabe compilar proyectos que traen {SCRIPT}, como Aether, y este no lo tiene"));
     }
@@ -411,6 +418,17 @@ fn explain(machine: &str, why: String) -> String {
 /// Everything between the yes and a machine at work.
 pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'_>) -> Result<Record, String> {
     let Plan { source, job, send, .. } = plan;
+    // Never retarget an approval to a newer commit, or ship a stale build as the latest one.
+    let require_current = || -> Result<(), String> {
+        if matches!(job, Job::Build { level: aether_run::windows_release::RECIPE }) {
+            let (commit, dirty) = repo.head()?;
+            if dirty || commit != source.commit || repo.branch() != source.branch {
+                return Err("Desde que te pregunté cambió la versión o la rama. Vuelve a pedir la compilación con la carpeta limpia.".into());
+            }
+        }
+        Ok(())
+    };
+    require_current()?;
     let name = plan.machine();
     (io.say)("comprobando la máquina");
     let machine = machines::get(&db.conn, name)?.ok_or(CHANGED)?;
@@ -419,10 +437,12 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     let (approved, deadline_ms, _) = bind(db, source, job, name, (io.now)())?;
     if !plan.approves(approved.clone(), deadline_ms) { return Err(CHANGED.into()); }
     if let Some(Shipment { base, contents }) = send {
+        require_current()?;
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
         upload::transfer(db, repo, &source.project, approved, &source.commit, base.as_deref(), contents, io.now, io.request,
             &|| (io.wait)(Duration::from_secs(10))).map_err(|why| explain(name, why))?;
     }
+    require_current()?;
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {

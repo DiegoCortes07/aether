@@ -9,6 +9,7 @@ use crate::aether::compute::{
     compile::storage, continuity::{self, Query}, controller, loss, node, private, quarantine,
     results::{self, Brought}, source::Checkout, store::{Outcome, Record, Store}, transfers::{self, Copy},
 };
+use aether_run::windows_release;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{io::Write, path::{Path, PathBuf}, time::Duration};
@@ -112,8 +113,9 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
 }
 
 fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {
-    let release = r.plan.run.recipe.name == "release";
-    let what = if release { "La compilación" } else { "La verificación con pruebas" };
+    let windows = r.plan.run.recipe.name == windows_release::RECIPE;
+    let release = windows || r.plan.run.recipe.name == "release";
+    let what = if windows { "La compilación para Windows x64" } else if release { "La compilación" } else { "La verificación con pruebas" };
     let of = format!("del commit {:.7}", r.plan.run.source_sha);
     if r.outcome != Some(Outcome::Passed) {
         // Only a build that ran has something to show.
@@ -127,14 +129,21 @@ fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, Stri
     let free = |dir: &Path| aether_worktrees::resources::sample(dir).disk_free_mb;
     let whole = again(io, || {
         transfers::collect_with(db, r, r.challenge(), (io.now)(), io.request, free)?;
-        let copies = transfers::saved_copies(db, r)?;
-        let whole = copies.iter().flatten().filter(|copy| matches!(copy, Copy::Complete { .. })).count();
+        let whole = if windows {
+            transfers::verified_windows_count(db, r)?
+        } else {
+            let copies = transfers::saved_copies(db, r)?;
+            copies.iter().flatten().filter(|copy| matches!(copy, Copy::Complete { .. })).count()
+        };
         if whole == transfers::FILES.len() { Ok(()) } else {
             Err(format!("traje {whole} de {} programas", transfers::FILES.len()))
         }
     });
     let folder = transfers::directory(db, r)?;
     Ok(match whole {
+        Ok(()) if windows => Report::new(true, format!(
+            "{done} Recibí los 5 ejecutables en {}. Programa principal: aether-tui.exe. Comprobé el formato y las huellas; no están firmados, instalados ni probados en Windows.",
+            folder.display())),
         Ok(()) => Report::new(true, format!("{done} Los {} programas están en {}. Son para Linux y no van firmados.",
             transfers::FILES.len(), folder.display())),
         Err(why) => Report::new(false, format!("{done} Pero {why}. Pide el resultado otra vez para traer lo que falta.")),
@@ -250,7 +259,7 @@ pub(super) fn local_agent(db: &Store, repo: &Checkout<'_>, r: &Record) -> Result
 
 /// Whether nothing of this job is left to bring.
 pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
-    let release = r.plan.run.recipe.name == "release";
+    let release = matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE);
     if r.outcome == Some(Outcome::Passed) && release {
         return transfers::saved_copies(db, r).ok().flatten()
             .is_some_and(|copies| copies.iter().all(|copy| matches!(copy, Copy::Complete { .. })));

@@ -8,6 +8,7 @@ fn a_machine_of_the_user_is_recognized_as_people_type_it() {
         "como va lo de la nube?", "quiero correr las pruebas en google cloud", "compila el proyecto en google", "usa mi máquina virtual",
         "usa mi maquina virtual para compilar", "un agente en mi maquina remota", "prepara el aether compute", "quiero usar el aether computer",
         "run an agent in the cloud", "build it on my VM", "trae el resultado de gcp",
+        "todos esto, llevalo a compilar a la maquina virtual",
     ] {
         assert!(named(said), "{said}");
     }
@@ -23,7 +24,7 @@ fn a_machine_of_the_user_is_recognized_as_people_type_it() {
 fn compiling_in_the_cloud_is_not_a_process_of_this_pc() {
     assert_eq!(processes::direct_tool("compila en la nube"), None);
     assert_eq!(processes::direct_tool("por favor compila el proyecto en la vm"), None);
-    assert!(processes::direct_tool("compila el proyecto").is_some());
+    assert_eq!(processes::direct_tool("compila el proyecto"), None);
 }
 
 #[test]
@@ -35,6 +36,10 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     assert_eq!(tool["inputSchema"]["properties"]["action"]["enum"],
         serde_json::json!(["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair", "files"]));
     assert!(GUIDE.contains("`files`") && GUIDE.contains("offline"));
+    assert!(GUIDE.contains("release-windows") && GUIDE.contains("Windows"));
+    assert!(tool["inputSchema"]["properties"]["agent"]["enum"].as_array().unwrap().iter().any(|id| id == "opencode"));
+    assert_eq!(tool["inputSchema"]["properties"]["level"]["enum"],
+        serde_json::json!(["release", "full", "release-windows"]));
     assert!(GUIDE.contains("`repair`") && GUIDE.contains("never choose a profile"));
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
     // A plan only reads: there it does not exist at all.
