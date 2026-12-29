@@ -1524,7 +1524,8 @@ fn first_request_keeps_actor_source_permission_and_later_end_distinct() {
     }
     assert!(find("codex", "actor-child").get("toolEvidence").is_none());
     assert!(find("claude", "actor-resumed").get("toolEvidence").is_none());
-    assert!(value["agentTree"]["orchestrators"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
+    assert!(value.get("agentTree").is_none(), "redundant agentTree must not be duplicated in evidence");
+    assert!(value["derivedHistory"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
 }
 
 #[test]

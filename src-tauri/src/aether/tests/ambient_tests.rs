@@ -316,3 +316,108 @@ fn overview_after_a_focused_turn_restores_the_roster_without_mutating_the_event_
     }
     assert!(r.host.log.lock().unwrap().is_empty());
 }
+
+#[test]
+fn twenty_agents_across_many_projects_scale_honestly_under_overview_focused_and_minimal_desks() {
+    let now = crate::collector::now_ms();
+    let seq = Arc::new(Seq {
+        replies: Mutex::new(vec![r#"{"say":"Entendido."}"#.to_owned(); 4].into()),
+        prompts: Mutex::default(),
+    });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        for i in 0..20u64 {
+            let sid = format!("fleet-agent-{i:02}");
+            let folder = format!("C:/work/proj-{:02}", i % 8);
+            let mut p = AgentEvent::new(Agent::Claude, &sid, now - 5_000 + i * 10, Kind::Prompt);
+            p.project = Some(folder.clone());
+            p.text = Some(format!("TASK_MARKER_{i:02}"));
+            store.push(p);
+            if i == 19 {
+                let mut wait = AgentEvent::new(Agent::Claude, &sid, now - 100, Kind::PermissionRequest);
+                wait.project = Some(folder);
+                wait.tool = Some("Bash".into());
+                store.push(wait);
+            }
+        }
+    });
+
+    // Populate 8 remembered projects in SQLite via real Memory::observe flush.
+    for p_idx in 0..8u64 {
+        let folder = format!("C:/work/proj-{p_idx:02}");
+        let sid = format!("mem-sess-{p_idx:02}");
+        let mut p = AgentEvent::new(Agent::Claude, &sid, now - 10_000 + p_idx * 100, Kind::Prompt);
+        p.project = Some(folder.clone());
+        let mut end = AgentEvent::new(Agent::Claude, &sid, now - 9_900 + p_idx * 100, Kind::TurnEnd);
+        end.project = Some(folder);
+        r.memory.observe(&p);
+        r.memory.observe(&end);
+    }
+    assert_eq!(r.memory.top_projects(20).len(), 8);
+
+    // Seed 10 open alerts in the monitor.
+    for a_idx in 0..10u64 {
+        let asked = now - crate::monitor::BLOCK_MS - 100 - a_idx;
+        let ev = AgentEvent::new(Agent::Claude, &format!("fleet-agent-{a_idx:02}"), asked, Kind::PermissionRequest);
+        r.aether.monitor.observe_at(&ev, asked);
+    }
+    r.aether.monitor.tick_at(now);
+
+    // Seed 14 extra hosted terminals (+1 default t-gs1 = 15 total).
+    r.host.extra.lock().unwrap().extend((0..14).map(|i| SessionInfo {
+        id: format!("ht{i:02}"),
+        program: "claude".into(),
+        title: format!("h{i}"),
+        cwd: format!("C:/work/proj-{:02}", i % 8),
+        linked_session_id: None,
+        started_ms: 1,
+        alive: true,
+        exit_code: None,
+        idle_ms: None,
+        agents: vec![],
+    }));
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while r.aether.snapshot.get().terminals.len() < 15 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1) Overview: bounded, honest overflow counts, priority sections above Agents, no duplicate agentTree, evidence <= 8 KiB.
+    r.aether.say("¿Cómo van todos los agentes?").unwrap();
+    // 2) Focused on proj-03: only proj-03 sessions & terminals, zero unrelated tasks, honest other-terminals count.
+    r.aether.say("Retomemos proj-03").unwrap();
+    // 3) Minimal: no unrelated agents/evidence/memories/git, while keeping open alerts & permission waits.
+    r.aether.say("¿Cómo elijo el espaciado entre botones?").unwrap();
+
+    let prompts = r.prompts();
+    let overview = section(&prompts[0], "world");
+    let pos_alerts = overview.find("## Open alerts").expect("alerts section");
+    let pos_mem = overview.find("## Remembered about projects").expect("remembered section");
+    let pos_agents = overview.find("## Agents and sessions").expect("agents section");
+    assert!(pos_alerts < pos_agents && pos_mem < pos_agents, "alerts & project memory must sit above Agents:\n{overview}");
+    assert!(overview.contains("(+2 more open alerts not shown)"), "{overview}");
+    assert!(overview.contains("(+3 more remembered projects not shown)"), "{overview}");
+    assert!(overview.contains("(+3 more hosted terminals not shown)"), "{overview}");
+    let ev_raw = overview.split("## First-turn observed agent evidence\n").nth(1).unwrap().lines().next().unwrap();
+    assert!(ev_raw.len() <= 8_000, "evidence exceeded 8 KiB: {}", ev_raw.len());
+    let ev_json: serde_json::Value = serde_json::from_str(ev_raw).unwrap();
+    assert!(ev_json.get("agentTree").is_none(), "agentTree must be removed:\n{ev_json}");
+    let kept_live = ev_json["live"].as_array().unwrap().len();
+    let omitted_live = ev_json["omittedLiveCount"].as_u64().unwrap() as usize;
+    // 20 fleet agents + 1 default `radar-1` session seeded by `rig_events`.
+    assert_eq!(kept_live + omitted_live, 21, "all 21 observed agents must be accounted for:\n{ev_json}");
+    assert!(omitted_live >= 9 && ev_json["truncated"] == serde_json::json!(true), "{ev_json}");
+
+    let focused = section(&prompts[1], "world");
+    assert!(focused.contains("TASK_MARKER_03") && focused.contains("TASK_MARKER_11") && focused.contains("TASK_MARKER_19"), "{focused}");
+    assert!(!focused.contains("TASK_MARKER_00") && !focused.contains("TASK_MARKER_01"), "unrelated project leaked:\n{focused}");
+    assert!(focused.contains("hosted terminals in other projects)"), "{focused}");
+    let foc_raw = focused.split("## First-turn observed agent evidence\n").nth(1).unwrap().lines().next().unwrap();
+    let foc_json: serde_json::Value = serde_json::from_str(foc_raw).unwrap();
+    assert_eq!(foc_json["omittedLiveCount"], serde_json::json!(0));
+    assert_eq!(foc_json["truncated"], serde_json::json!(false));
+
+    let minimal = section(&prompts[2], "world");
+    assert!(!minimal.contains("TASK_MARKER_03") && !minimal.contains("## First-turn observed agent evidence"), "{minimal}");
+    assert!(!minimal.contains("## Remembered about projects") && !minimal.contains("## Background Git"), "{minimal}");
+    assert!(minimal.contains("## Open alerts") && minimal.contains("Waiting at their own permission prompt"), "{minimal}");
+}

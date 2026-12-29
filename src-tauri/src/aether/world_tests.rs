@@ -401,3 +401,82 @@ fn world_open_alerts_carry_the_stalled_caveat_of_a_harness_without_permission_si
     let open = &text[text.find("## Open alerts").unwrap()..];
     assert_eq!(open.matches("no se puede descartar una aprobación pendiente").count(), 1, "{open}");
 }
+
+#[test]
+fn world_places_alerts_and_project_memory_above_agents_and_reports_overflows_and_truncation_honestly() {
+    use crate::monitor::{Alert, AlertKind, AlertState};
+    use crate::persistence::ProjectMemory;
+    use crate::terminal::protocol::SessionInfo;
+
+    let alerts: Vec<Alert> = (0..10)
+        .map(|i| Alert {
+            id: format!("alert-{i}"),
+            kind: AlertKind::UnattendedBlock,
+            state: AlertState::Open,
+            ts: NOW - i as u64 * 1000,
+            agent: "claude".into(),
+            sessions: vec![format!("sess-{i:02}")],
+            project: None,
+            subject: format!("cmd-{i}"),
+            count: None,
+        })
+        .collect();
+    let memories: Vec<ProjectMemory> = (0..7)
+        .map(|i| ProjectMemory {
+            project_key: format!("C:/work/project-{i:02}"),
+            summary: format!("Summary for project-{i:02}"),
+            learnings: vec![],
+            difficulties: vec![],
+            updated_at: NOW - i as u64,
+        })
+        .collect();
+    let terminals: Vec<SessionInfo> = (0..15)
+        .map(|i| SessionInfo {
+            id: format!("term{i:02}"),
+            program: "claude".into(),
+            title: format!("t{i}"),
+            cwd: format!("C:/work/project-{:02}", i % 7),
+            linked_session_id: None,
+            started_ms: T0 + i as u64,
+            alive: true,
+            exit_code: None,
+            idle_ms: None,
+            agents: vec![],
+        })
+        .collect();
+    let events: Vec<AgentEvent> = (0..20u64)
+        .map(|i| {
+            let mut e = prompt(&format!("agent-{i:02}"), 590_000 + i, &format!("work item {i}"));
+            e.project = Some(format!("C:/work/project-{:02}", i % 7));
+            e
+        })
+        .collect();
+
+    let mut w = input(&events);
+    w.alerts = &alerts;
+    w.memory = &memories;
+    w.terminals = &terminals;
+    let rendered = world_text(&w);
+    let pos_alerts = rendered.find("## Open alerts").expect("open alerts section");
+    let pos_mem = rendered.find("## Remembered about projects").expect("remembered projects section");
+    let pos_agents = rendered.find("## Agents and sessions").expect("agents section");
+    assert!(pos_alerts < pos_agents, "Open alerts must appear above Agents and sessions:\n{rendered}");
+    assert!(pos_mem < pos_agents, "Remembered about projects must appear above Agents and sessions:\n{rendered}");
+    assert!(rendered.contains("(+2 more open alerts not shown)"), "{rendered}");
+    assert!(rendered.contains("project-04") && !rendered.contains("project-05: Summary"), "5 projects shown:\n{rendered}");
+    assert!(rendered.contains("(+2 more remembered projects not shown)"), "{rendered}");
+    assert!(rendered.contains("(+3 more hosted terminals not shown)"), "{rendered}");
+    assert!(rendered.chars().count() <= WORLD_CHARS);
+    assert!(!rendered.contains("[World truncated:"), "normal 20-agent world should fit without top-level truncation:\n{rendered}");
+
+    // Oversized world (long roots + huge quota + 20 agents) hits WORLD_CHARS and replaces silent `…`
+    // with an explicit truncation notice while preserving top alerts & remembered projects.
+    let big_roots: Vec<String> = (0..40).map(|i| format!("C:/workspace/very-long-root-folder-name-number-{i:02}/nested/subproject")).collect();
+    let big_quota = format!("## Quota\n{}\n", "quota-detail ".repeat(350));
+    w.roots = &big_roots;
+    w.quota = &big_quota;
+    let truncated = world_text(&w);
+    assert!(truncated.chars().count() <= WORLD_CHARS, "len={}", truncated.chars().count());
+    assert!(truncated.contains("[World truncated: limit reached;"), "explicit truncation notice required:\n{truncated}");
+    assert!(truncated.contains("## Open alerts") && truncated.contains("## Remembered about projects"), "priority sections survive truncation:\n{truncated}");
+}

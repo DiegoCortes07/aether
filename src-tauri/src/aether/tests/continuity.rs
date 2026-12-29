@@ -197,7 +197,8 @@ fn a_literal_model_question_remains_a_model_question() {
     assert!(prompts[0].contains(user));
     let evidence = world(&prompts[0]).split_once("## First-turn observed agent evidence\n").unwrap().1.lines().next().unwrap();
     let evidence: serde_json::Value = serde_json::from_str(evidence).unwrap();
-    let researcher = evidence["agentTree"]["orchestrators"].as_array().unwrap().iter()
+    assert!(evidence.get("agentTree").is_none());
+    let researcher = evidence["live"].as_array().unwrap().iter()
         .find(|row| row["sessionId"] == RESEARCHER).unwrap();
     assert_eq!(researcher["model"], "fixture-research-model");
     assert!(rules(&prompts[0]).contains("For literal model questions, give the observed model, not advice"));

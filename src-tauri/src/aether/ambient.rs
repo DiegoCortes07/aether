@@ -8,6 +8,8 @@ use std::path::Path;
 
 const MAX_LIVE_RELATIVES: usize = 24;
 const MAX_ENDED_RELATIVES: usize = 8;
+pub(super) const MAX_PROJECT_MEMORIES: usize = 5;
+const PROJECT_MEMORY_FETCH_LIMIT: usize = 64;
 
 /// Generic folder basenames that appear constantly in ordinary prose and must never
 /// pull a project into `Focused` unless preceded by an explicit folder cue or resolved
@@ -374,8 +376,12 @@ impl Ambient {
     }
     pub(super) fn memories(&self, db: &Memory) -> Vec<ProjectMemory> {
         match self {
-            Self::Overview => db.top_projects(3),
-            Self::Focused { projects, .. } => projects.iter().take(3).filter_map(|key| db.project(key)).collect(),
+            Self::Overview => db.top_projects(PROJECT_MEMORY_FETCH_LIMIT),
+            Self::Focused { projects, .. } => projects
+                .iter()
+                .take(PROJECT_MEMORY_FETCH_LIMIT)
+                .filter_map(|key| db.project(key))
+                .collect(),
             Self::Minimal => Vec::new(),
         }
     }

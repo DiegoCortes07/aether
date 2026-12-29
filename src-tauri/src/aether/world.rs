@@ -14,6 +14,10 @@ use crate::persistence::{AuditEntry, AutonomySettings, ProjectMemory};
 use crate::terminal::protocol::{ProgramInfo, SessionInfo};
 
 const WORLD_CHARS: usize = 9_000;
+const MAX_TERMINALS: usize = 12;
+const MAX_ALERTS: usize = 8;
+const MAX_PROJECTS: usize = super::ambient::MAX_PROJECT_MEMORIES;
+const WORLD_TRUNCATED_NOTICE: &str = "\n[World truncated: limit reached; use session_list, agent_status, or list_projects for omitted details]";
 
 /// Discovery polls host, links and digests independently of this event ring.
 /// A recently answered poll can still carry a backlog or only old activity.
@@ -55,6 +59,19 @@ pub struct WorldInput<'a> {
 
 fn cap(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
+}
+
+fn cap_world(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let notice_chars = WORLD_TRUNCATED_NOTICE.chars().count();
+    if max <= notice_chars {
+        return WORLD_TRUNCATED_NOTICE.chars().take(max).collect();
+    }
+    let keep = max - notice_chars;
+    let head: String = s.chars().take(keep).collect();
+    format!("{head}{WORLD_TRUNCATED_NOTICE}")
 }
 
 /// A session id as the model must copy it back into `session_read`: whole, not run through `line` (which would mask a UUID as
@@ -479,6 +496,28 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
     out.push_str(&coverage_section_from_rows(has_gentle, rows));
     out.push_str(w.quota);
     out.push('\n');
+    out.push_str("## Open alerts\n");
+    if w.alerts.is_empty() { out.push_str("(none)\n"); }
+    for a in w.alerts.iter().take(MAX_ALERTS) {
+        let sessions: Vec<String> = a.sessions.iter().map(|s| assistant::short_session(s)).collect();
+        out.push_str(&format!("- {:?} on {} (agent {})", a.kind, sessions.join(" + "), line(&a.agent, 20)));
+        if let Some(d) = a.detail() { out.push_str(&format!(": {d}")); }
+        out.push('\n');
+    }
+    if w.alerts.len() > MAX_ALERTS {
+        let _ = writeln!(out, "(+{} more open alerts not shown)", w.alerts.len() - MAX_ALERTS);
+    }
+    out.push('\n');
+    if !w.memory.is_empty() {
+        out.push_str("## Remembered about projects\n");
+        for m in w.memory.iter().take(MAX_PROJECTS) {
+            out.push_str(&format!("- {}: {}\n", line(&m.project_key, 80), line(&m.summary, 200)));
+        }
+        if w.memory.len() > MAX_PROJECTS {
+            let _ = writeln!(out, "(+{} more remembered projects not shown)", w.memory.len() - MAX_PROJECTS);
+        }
+        out.push('\n');
+    }
     out.push_str("## Agents and sessions\n");
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
@@ -508,7 +547,7 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
     if t.is_empty() {
         out.push_str("sin datos de terminales alojadas en esta instantánea; no informa de terminales externas.\n");
     } else if scope.overview() {
-        for term in t.iter().take(12) {
+        for term in t.iter().take(MAX_TERMINALS) {
             let status = match wait(&term.hosted_id) {
                 Some(need) => format!("{}; possible dialog, never type into it", need.inferred()),
                 None if term.owner.is_some() => "can receive text and be stopped".into(),
@@ -516,37 +555,34 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
             };
             out.push_str(&format!("- {}: {} · {} ({status})\n", term.reference, line(&term.agent, 30), line(&term.cwd, 80)));
         }
+        if t.len() > MAX_TERMINALS {
+            let _ = writeln!(out, "(+{} more hosted terminals not shown)", t.len() - MAX_TERMINALS);
+        }
     } else {
         let mut other_projects = 0usize;
-        let mut shown = 0usize;
+        let mut matching_total = 0usize;
         for term in &t {
             let waiting = wait(&term.hosted_id);
             if scope.includes_project(&term.cwd) || waiting.is_some() {
-                if shown < 12 {
+                if matching_total < MAX_TERMINALS {
                     let status = match waiting {
                         Some(need) => format!("{}; possible dialog, never type into it", need.inferred()),
                         None if term.owner.is_some() => "can receive text and be stopped".into(),
                         None => "can only be stopped".into(),
                     };
                     out.push_str(&format!("- {}: {} · {} ({status})\n", term.reference, line(&term.agent, 30), line(&term.cwd, 80)));
-                    shown += 1;
                 }
+                matching_total += 1;
             } else {
                 other_projects += 1;
             }
         }
+        if matching_total > MAX_TERMINALS {
+            let _ = writeln!(out, "(+{} more hosted terminals not shown)", matching_total - MAX_TERMINALS);
+        }
         if other_projects > 0 {
             let _ = writeln!(out, "(+{other_projects} hosted terminals in other projects)");
         }
-    }
-    out.push('\n');
-    out.push_str("## Open alerts\n");
-    if w.alerts.is_empty() { out.push_str("(none)\n"); }
-    for a in w.alerts.iter().take(8) {
-        let sessions: Vec<String> = a.sessions.iter().map(|s| assistant::short_session(s)).collect();
-        out.push_str(&format!("- {:?} on {} (agent {})", a.kind, sessions.join(" + "), line(&a.agent, 20)));
-        if let Some(d) = a.detail() { out.push_str(&format!(": {d}")); }
-        out.push('\n');
     }
     out.push('\n');
     if scope.overview() {
@@ -557,14 +593,7 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
         }
         out.push('\n');
     }
-    if !w.memory.is_empty() {
-        out.push_str("## Remembered about projects\n");
-        for m in w.memory.iter().take(3) {
-            out.push_str(&format!("- {}: {}\n", line(&m.project_key, 80), line(&m.summary, 200)));
-        }
-        out.push('\n');
-    }
-    cap(&out, WORLD_CHARS)
+    cap_world(&out, WORLD_CHARS)
 }
 
 /// Programs and terminals as the host reports them right now (empty when it is not running).
