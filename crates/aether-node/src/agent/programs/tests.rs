@@ -125,10 +125,12 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
         let sent = String::from_utf8(input(profile, "Fix \"it\"")).unwrap();
+        let expected = format!("Fix \"it\"\n\n{BUILD_GUIDANCE}");
+        assert!(expected.contains("¿Llevo la compilación a la nube?"));
         if profile == "agy" {
             assert_eq!(sent.matches('\n').count(), 1);
-            assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":"Fix \"it\""}}));
-        } else { assert_eq!(sent, "Fix \"it\""); }
+            assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":expected}}));
+        } else { assert_eq!(sent, expected); }
     }
     fs::remove_dir_all(state).unwrap();
 }

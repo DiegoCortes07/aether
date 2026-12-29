@@ -241,9 +241,20 @@ fn an_open_request_gets_the_frame_and_only_the_sections_that_say_something() {
 ## objective\n\nMejorar el arranque del TUI\n\n\
 ## project\n\n- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/arranque-tui-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\arranque-tui`.\n\n\
 ## constraints\n\n{PROTECTIONS}\n\n\
+## build_location\n\n{}\n\n\
 ## finish\n\n{FINISH}\n\n\
-## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n", crate::aether::build_location::HANDOFF));
     assert_eq!(danger(&md), Danger::None);
+}
+
+#[test]
+fn every_agent_handoff_requires_a_destination_choice_if_a_build_becomes_needed() {
+    let build = handoff(brief("Compile the application"))
+        .with_user_request("compila el proyecto").unwrap().markdown().to_owned();
+    assert!(build.contains("## build_location") && build.contains("return to Aether") && build.contains("do not build"));
+    let ordinary = handoff(brief("Read the README"))
+        .with_user_request("lee el README").unwrap().markdown().to_owned();
+    assert!(ordinary.contains("## build_location") && ordinary.contains("return to Aether") && ordinary.contains("do not build"));
 }
 
 // S5: the frame's last words sit right before the objective, and the launch gate reads «tokens» by the three words

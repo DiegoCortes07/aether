@@ -8,6 +8,8 @@ pub(in crate::aether) const NUDGE: &str = "[AETHER: Do not offer or start an age
 /// Narrow on purpose: leave explicit delegation and mixed development tasks on the normal route.
 pub(in crate::aether) fn direct_tool(request: &str) -> Option<&'static str> {
     if request.len() > 640 || request.contains(['\r', '\n']) { return None; }
+    // Build requests need an explicit destination choice; never silently route one to this PC.
+    if crate::aether::build_location::classify(request) != crate::aether::build_location::Destination::NotBuild { return None; }
     // Compiling in a machine of the user is not a process of this PC.
     if crate::aether::compute::auto::guide::named(request) { return None; }
     let text = investigation_intent::fold(request);

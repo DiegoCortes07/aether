@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tests/build_location.rs"]
+mod build_location_tests;
 mod call_hint_tests;
 mod ambient_tests;
 #[path = "visible_context_tests.rs"]

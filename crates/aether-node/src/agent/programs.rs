@@ -162,9 +162,12 @@ fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessio
     Ok(args.into_iter().map(str::to_owned).collect())
 }
 
-/// What the agent reads from its standard input: the approved summary, in the shape each program expects.
+const BUILD_GUIDANCE: &str = "Aether: elegir un agente en la VM no autoriza una compilación. Si hace falta compilar sin destino explícito, pregunta en tu respuesta «¿Llevo la compilación a la nube?» y ofrece también el PC o cancelar. Espera la decisión del usuario en Aether. Respeta los permisos del proyecto y no inicies otro trabajo por tu cuenta.";
+
+/// Keep the approved task intact and include the same fixed build policy for each CLI.
 pub(super) fn input(profile: &str, summary: &str) -> Vec<u8> {
-    if profile != PROFILE_ANTIGRAVITY { return summary.as_bytes().to_vec(); }
+    let summary = format!("{summary}\n\n{BUILD_GUIDANCE}");
+    if profile != PROFILE_ANTIGRAVITY { return summary.into_bytes(); }
     let mut line = json!({"event":"user","message":{"role":"user","content":summary}}).to_string().into_bytes();
     line.push(b'\n');
     line

@@ -121,6 +121,7 @@ mod missing_sessions;
 mod page_brake;
 mod folder_names;
 mod investigation_intent;
+mod build_location;
 mod direct_investigation;
 mod grounded_followup;
 mod status_brief;
@@ -193,11 +194,10 @@ pub enum AetherEvent {
     IntegratorResult { text: String },
     /// Live incremental text chunk from a streaming provider while AETHER is generating `Say`.
     SayDelta { text: String },
-    /// The alternatives the final `Say` just before it leaves to the user (chat-decision-selector S1b): one to three
-    /// short labels, the model's recommendation first, already cleaned (`protocol::Reply::choices`). A screen may draw
-    /// them as buttons; choosing one sends its label as the user's next message, nothing else. Sent only after a final
-    /// answer of the model that carried `options`, never with a question Radar itself asks (`Confirm`). The desktop
-    /// ignores it.
+    /// The alternatives that belong to the final `Say` just before it leaves to the user (chat-decision-selector S1b):
+    /// one to three short labels, already cleaned (`protocol::Reply::choices`). A screen may draw them as buttons;
+    /// choosing one sends its label as the user's next message, nothing else. Sent only after a final answer and never
+    /// with an action `Confirm`. The desktop ignores it.
     Options { options: Vec<String> },
     /// What the user could write next after the final `Say` just before it (and its `Options`): one to three short
     /// messages, the most useful first, already cleaned (`protocol::suggested`). A screen may show them under the answer
@@ -3356,6 +3356,17 @@ impl Aether {
             self.thread.begin_turn(key.as_ref());
             self.state("escuchando");
         }
+        if picked.is_none() && !voice && paths.is_empty() && attached.is_empty() && total <= limit
+            && saved_options.as_ref().is_none_or(Vec::is_empty)
+            && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
+            && !self.thread.continuation_is_fresh(key.as_ref()) && build_location::needs_choice(&effective_user)
+        {
+            let options = build_location::CHOICE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>();
+            self.record_offered_options(&options);
+            let reply = self.finish_turn(build_location::QUESTION, save_transcript);
+            self.emit(AetherEvent::Options { options });
+            return Ok(TurnOutcome { reply });
+        }
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
         // Never use a voice transcript, truncated input, attachments (even failed ones),
@@ -3370,6 +3381,12 @@ impl Aether {
         let web_direct_prefix = text.trim().starts_with("Buscar en internet: ");
         let option_reply = saved_options.as_deref()
             .is_some_and(|opts| !opts.is_empty() && protocol::resolve_option_choice(text, opts).is_some());
+        if self.pending.lock().unwrap().is_none()
+            && saved_options.as_deref().is_some_and(|opts| build_location::is_cancel_choice(text, opts))
+        {
+            self.clear_offered_options();
+            return Ok(TurnOutcome { reply: self.finish_turn("Listo. No compilaré ahora.", save_transcript) });
+        }
         let web_reason = if voice || !paths.is_empty() || !attached.is_empty() {
             Some("Voz o adjuntos: no se enviaron datos a internet.")
         } else if total > limit {
@@ -5708,6 +5725,18 @@ impl Aether {
     }
 
     fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
+        if let Some(original) = original {
+            let destination = build_location::classify(original);
+            let build_action = match call.tool.as_str() {
+                "project_process" => build_location::is_local_build_command(&call.text("command")),
+                "run_command" => call.args["command"] == "build",
+                "cloud_machine" => call.args["action"] == "build" && call.args["level"] != "full",
+                _ => false,
+            };
+            if build_action && build_location::blocks_tool(destination, &call.tool) {
+                return self.refuse(&call.tool, "Primero hay que elegir el destino del build en Aether; una pregunta o una petición ambigua no autoriza ejecución local ni en la nube.");
+            }
+        }
         let selected = self.thread.portable.has_selection();
         if matches!(call.tool.as_str(), "start_agent" | resume::TOOL | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
             && (selected || original.and_then(recall::Range::parse).is_some()) {

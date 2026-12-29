@@ -30,6 +30,18 @@ fn only_an_explicit_current_machine_request_offers_the_corresponding_action() {
 }
 
 #[test]
+fn the_build_picker_labels_only_open_the_corresponding_path_for_one_turn() {
+    use super::build_location::{classify, blocks_tool, CHOICE_OPTIONS};
+    let requests = cloud_policy::Requests::default();
+    for (index, label) in CHOICE_OPTIONS.into_iter().enumerate() {
+        let _turn = requests.enter(label, false);
+        assert_eq!(requests.requested(Some(label)), (index == 0).then_some(cloud_policy::Intent::Build));
+        assert_eq!(!blocks_tool(classify(label), "run_command"), index == 0);
+        assert_eq!(!blocks_tool(classify(label), "cloud_machine"), index == 1);
+    }
+}
+
+#[test]
 fn a_model_cannot_invent_replay_or_carry_a_local_request_over_to_another_turn() {
     use cloud_policy::{Requests, Intent::Build};
     let requests = Requests::default();
