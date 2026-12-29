@@ -1493,6 +1493,22 @@ fn the_encargo_cards_read_as_words_never_as_their_kind() {
     assert_eq!(card_title("aether_workbench_limits"), "Cambiar los límites de un encargo");
     assert_eq!(card_title("aether_workbench_resume"), "Reanudar un encargo");
     assert_eq!(card_title("aether_pipeline"), "Iniciar un pipeline", "the pipeline titles are unchanged");
+    assert_eq!(card_title("aether_cloud_machine"), "Máquina en la nube");
+    assert_eq!(card_title("aether_cloud_delivery"), "Entrega verificada en la nube");
+
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm {
+        title: "aether_cloud_delivery".into(),
+        what: "Entregar 3 ramas en main".into(),
+        danger: vec![],
+        parts: vec![crate::aether::ConfirmPart::action("Integrar [a, b, c] en main y compilar Windows + Linux en la VM")],
+        question: String::new(),
+        expires_at: 1,
+    });
+    let text = plain(&rows(&log, 100, 20)).join("\n");
+    assert!(text.contains("Entrega verificada en la nube"), "{text}");
+    assert!(text.contains("«sí» para aprobar el plan completo · «no» para cancelar"), "{text}");
+    assert!(!text.contains("aether_cloud_delivery"), "{text}");
 }
 
 #[test]

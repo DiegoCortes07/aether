@@ -57,3 +57,38 @@ fn native_catalog_adds_the_typed_cloud_schema_only_for_relevant_turns() {
     assert!(actions.iter().any(|value| value == "main_pr"));
     assert_eq!(cloud["inputSchema"]["properties"]["branches"]["items"]["type"], Value::String("string".into()));
 }
+
+#[test]
+fn vm_cloud_delivery_prompts_do_not_inject_conflicting_github_cloud_integration_guide() {
+    for vm_prompt in [
+        "Mergea las 3 ramas de los agentes en main y mándalas a la nube para compilar en Windows y Linux",
+        "Mergea las ramas en main, compila en la VM y si hay un error que Claude lo arregle y déjame los binarios en mi PC",
+        "Send the 3 agent branches to the cloud VM, merge into main, build Windows and Linux, and have Claude fix any error",
+        "Sube las ramas a la máquina virtual para que compilen en Windows y Linux y queden en main",
+        "Compila en Google Cloud las ramas de los agentes y deja el commit verificado en main",
+        "Mergea las ramas en develop y compila en la VM para Windows y Linux",
+    ] {
+        assert!(
+            cloud_guide::prompt_for(vm_prompt).is_empty(),
+            "VM delivery prompt must not trigger GitHub cloud_integration guide: {vm_prompt}"
+        );
+        assert!(
+            super::compute::auto::guide::named(vm_prompt),
+            "VM delivery prompt must still route to cloud_machine: {vm_prompt}"
+        );
+    }
+
+    // Explicit GitHub Cloud Integration requests still receive the GitHub guide.
+    for github_prompt in [
+        "Activa cloud integration en este proyecto",
+        "enable cloud for this project",
+        "Crea .aether/cloud.json",
+        "Usa GitHub Actions en la nube para validar el lote",
+        "Abre un PR de DEVELOP a main en la nube",
+    ] {
+        assert!(
+            !cloud_guide::prompt_for(github_prompt).is_empty(),
+            "explicit GitHub cloud prompt must still trigger cloud_guide: {github_prompt}"
+        );
+    }
+}

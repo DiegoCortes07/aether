@@ -7,6 +7,8 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Que un agente trabaje allí | «lanza a Claude en la nube para que arregle el parser» |
 | Compilar | «compila en la nube» |
 | Traer los ejecutables de Windows | «compila esta rama en la VM para Windows y tráeme los .exe» |
+| Entregar 1 o varias ramas verificadas (Windows + Linux) | «mergea las 3 ramas en main, compila Windows y Linux en la nube; si hay un error que Claude lo arregle y déjame los binarios y el commit en main» |
+| Entregar una sola rama con reparación automática | «integra mi rama en main desde la VM, prueba y compila Windows y Linux con hasta 2 reparaciones de Codex» |
 | Elegir dónde compilar | «compila el proyecto» |
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
@@ -81,6 +83,16 @@ Esta consulta (`cloud_machine` → `files`) no contacta la VM, no reanuda descar
 Si una compilación o verificación en la VM Linux pedida desde el chat termina con un error, el aviso muestra su ID. Desde tu PC puedes elegir **Codex, Claude, Antigravity, OpenCode o Gentle Shell**. Si no indicas cuál o no está disponible, Aether no elige otro. Usa el ID del aviso o de `/nube` (al menos ocho caracteres) y la misma carpeta, rama y commit. El recibo debe indicar un fallo con código de salida distinto de cero. No se aceptan trabajos manuales, cancelados, vencidos ni interrumpidos sin código de salida.
 
 Revisa la nueva tarjeta antes de confirmar por escrito. El ID del trabajo y el commit se muestran en la tarjeta, no en las instrucciones del agente. La tarea indica la receta y el código de salida. Si reconoce un código de error de Rust o una línea de `scripts/verify.mjs`, añade esa pista, no el registro completo. La cuenta del agente puede necesitar otra transferencia del código y consumir cuota. Los cambios vuelven en una rama aparte: no se integran ni se repite la compilación automáticamente.
+
+## Entrega verificada en la nube (`deliver`)
+
+Para integrar **1 o varias ramas/worktrees** sobre una rama destino elegida (por ejemplo `main`), validar y compilar en la VM para **Windows x64 y Linux x64** sobre el mismo commit, reparar fallos automáticamente hasta un tope acotado (de `0` a `5`, `3` por defecto) con el agente que elijas y traer ambos resultados a este PC con **una sola confirmación escrita**, pídelo directamente en el chat (`cloud_machine` → `deliver`):
+
+- **Varias ramas con auto-reparación:** «Mergea las 3 ramas de los agentes en main, compila Windows y Linux en la nube, si hay conflictos o falla algo que Claude lo arregle (máximo 3 intentos) y déjame los binarios y el commit verificado en main».
+- **Una sola rama:** «Integra feat/login en main pasando pruebas y compilación Windows y Linux en la VM, sin limpiar el worktree».
+- **Descubrimiento automático:** si no nombras ramas, Aether detecta los worktrees listos y muestra en la tarjeta exactamente qué ramas y commits entran (y cuáles se omiten por estar sucios o en curso).
+
+La tarjeta fija el commit actual de la rama destino, cada rama incluida, las plataformas (`windows`, `linux`), el agente y límite de reparaciones, y si se descargan binarios (`deliver_binaries`), se reemplazan ejecutables locales (`install_binaries`), se integra el commit verificado en `target` (`integrate_target`) y se limpian los worktrees absorbidos (`cleanup_worktrees`). Nunca hace `git push` ni descarta trabajo sin commitear. Si la rama destino cambió localmente mientras corría la VM, el commit verificado se conserva en una rama aparte sin sobrescribir nada.
 
 ## Límites
 
