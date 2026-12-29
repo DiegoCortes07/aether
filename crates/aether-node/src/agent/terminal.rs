@@ -5,6 +5,8 @@ use crate::UnitState;
 use std::io::{self, IsTerminal};
 
 mod pty;
+#[cfg(test)]
+mod tests;
 
 pub(super) fn unit(run: &str) -> String { format!("aether-agent-{run}-1-terminal.service") }
 
@@ -33,7 +35,7 @@ fn entry(state: &str, run: &str, digest: &str) -> Result<(), String> {
     let node = current()?;
     let now = crate::clock_ms().ok_or("clock unavailable")?;
     crate::gate::authorize_state(&node.root, "attach", now, Some(state), Some(now))?;
-    let (status, _) = node.checked(run, Some(digest), true)?;
+    let (status, _) = node.checked_terminal(run, digest)?;
     unsafe { libc::tcflush(0, libc::TCIFLUSH); }
     let visit = if status.state == "attended" { status.visit } else {
         let Some(visit) = watch(&node, run, digest)? else { return Ok(()) };
@@ -74,7 +76,7 @@ fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, Strin
     let mut out = io::stdout();
     let closed = |_| "viewer closed";
     loop {
-        let (status, spec) = node.checked(run, Some(digest), true)?;
+        let (status, spec) = node.checked_terminal(run, digest)?;
         if status.state != "accepted" && !eligible(&status) { return Ok(None); }
         let mut changed = false;
         if let Ok(page) = view::read(node, run, 1, 1, digest, cursor) {
@@ -123,7 +125,7 @@ fn line_is(expected: &str) -> Result<bool, String> {
 }
 
 fn start(node: &AgentNode, run: &str, digest: &str, visit: u64) -> Result<(), String> {
-    let (status, spec) = node.checked(run, Some(digest), true)?;
+    let (status, spec) = node.checked_terminal(run, digest)?;
     if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
     let budget = Budget::load(&node.run_dir(run, 1), &spec.run, 1, digest, &(node.read_boot)()?)?;
     let exe = std::env::current_exe().map_err(|_| "worker unavailable")?;
@@ -137,7 +139,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
     if !valid_identity(run, 1, 1, digest) || !(1..=10_000).contains(&visit) { return Err("invalid terminal".into()); }
     let node = current()?;
     let dir = node.run_dir(run, 1);
-    let (status, spec) = node.checked(run, Some(digest), true)?;
+    let (status, spec) = node.checked_terminal(run, digest)?;
     if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
     let program = node.policy.program(&spec.profile).ok_or("agent unavailable")?;
     let id = programs::session(&spec.profile, &dir.join("agent.log"))?;
@@ -148,7 +150,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         // concurrent seal cannot snapshot a workspace being modified by the new CLI.
         let _seal = crate::worker_lock(&node.root.join("agent-seal.lock"))?;
         let _guard = node.guard()?;
-        let (mut status, _) = node.checked(run, Some(digest), true)?;
+        let (mut status, _) = node.checked_terminal(run, digest)?;
         if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
         status.state = "attended".into();
         status.visit = visit;
@@ -164,7 +166,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         let fence = node.guard()?;
         let fresh = current()?;
         if fresh.root != node.root || fresh.policy != node.policy { return Err("agent policy changed".into()); }
-        let (latest, _) = fresh.checked(run, Some(digest), true)?;
+        let (latest, _) = fresh.checked_terminal(run, digest)?;
         if latest.state != "attended" || latest.visit != visit { return Err("visit stopped".into()); }
         pty::serve_guarded(command, &socket(run, visit), fence)
     })();

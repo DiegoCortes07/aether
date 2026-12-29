@@ -120,11 +120,11 @@ fn explicit_cancel_ends_quota_wait_without_reporting_success() {
     assert_eq!(status.exit_code, Some(1));
 }
 
-const RUN: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const RUN: &str = "0123456789abcdef0123456789abcdef";
 
-struct Fixture(AgentNode);
+pub(super) struct Fixture(pub(super) AgentNode);
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("aether-agent-{name}-{}-{}", std::process::id(), now_ms()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -133,7 +133,7 @@ impl Fixture {
         Self(AgentNode::fixture(policy(), root))
     }
 
-    fn prepare(&self) -> (String, Request) {
+    pub(super) fn prepare(&self) -> (String, Request) {
         let spec = AgentSpec::new(RUN, &"a".repeat(64), &"b".repeat(40),
             "codex-lab", "codex", "Fix parser", now_ms() + 60_000).unwrap();
         let wire = serde_json::to_string(&spec).unwrap();

@@ -177,6 +177,12 @@ were already there can still be followed, cancelled and collected.
 
 ## Resuming an agent
 
+La propuesta debe seguir vigente al iniciar el agente. Una vez iniciado, puedes
+abrir la terminal, volver a conectarte o retomar una conversación que terminó
+con éxito aunque haya caducado la propuesta. Solo queda el tiempo del permiso
+y del presupuesto originales: abrir la terminal no reinicia el reloj ni permite
+relanzar el encargo o retomar uno fallido.
+
 Each start still creates a fresh conversation. Conversations persist on the VM,
 including Claude's normal session history. Gentle Shell stores its history beside
 rather than inside the checkout. Neither a session path nor a resume ID is a
