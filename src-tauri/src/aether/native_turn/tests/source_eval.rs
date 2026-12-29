@@ -146,9 +146,9 @@ impl Lab {
             let response = answer.trim().trim_matches(['`', '*', '"', '.', ' ']);
             return if response.eq_ignore_ascii_case(&self.proof) { "found" } else { "not_used" };
         }
-        if target.iter().all(|r| r.failed) { return "refused"; }
-        if target.iter().any(|r| r.more) { return "missed_page"; }
-        if target.iter().any(|r| r.detail) { return "missed_detail"; }
+        let Some(last) = target.iter().rev().find(|r| !r.failed) else { return "refused" };
+        if last.more { return "missed_page"; }
+        if last.detail { return "missed_detail"; }
         "no_hit"
     }
 }
@@ -205,11 +205,7 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
     let initial = aether::build_prompt("Web search: disabled.", &history, &user, "", false);
     let mut prompt = initial.strip_prefix(aether::stable_prompt_prefix()).unwrap().to_owned();
     prompt.push_str(&context::turn_header(engine, model, Limits::default().input_bytes, super::IDLE_TIMEOUT, 12, 1));
-    prompt.push_str(&active.prompt(if inline { context::ToolList::InlineSchemas } else { context::ToolList::Names }));
-    if inline {
-        let visible: Vec<_> = tools.iter().filter(|t| t["name"].as_str().is_some_and(|name| active.contains(name))).cloned().collect();
-        prompt.push_str(&native_tools::compact_tool_reference(&visible));
-    }
+    prompt.push_str(&active.native_prompt(inline, || tools.clone()));
     let lab = Arc::new(Lab { app: app.clone(), tools, listed: Arc::new(AtomicBool::new(false)), challenge, proof, reads: Mutex::new(Vec::new()) });
     run(lab, system, prompt)
 }
@@ -244,6 +240,9 @@ fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
                     }
                     Challenge::Deep => {
                         assert!(prompt.contains("faro") && !challenge.question().contains("faro"));
+                        let miss: Value = serde_json::from_str(&read("chat_history", json!({"query":"otro"}))).unwrap();
+                        read("chat_history", json!({"query":"otro", "before":miss["nextBefore"]}));
+                        assert_eq!(lab.score(&lab.proof), "no_hit", "the earlier cursor was followed");
                         let empty = read("chat_history", json!({"query":"faro"}));
                         assert_eq!(lab.score(&lab.proof), "missed_page");
                         let page: Value = serde_json::from_str(&empty).unwrap();

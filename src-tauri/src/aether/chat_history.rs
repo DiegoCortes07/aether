@@ -76,7 +76,10 @@ fn search(rows: &[AetherTurn], query: &str, now: u64, notice: Option<&str>, budg
                 "text": text, "matchOffset": at, "cut": start > 0 || chars.next().is_some()})
         }).collect();
         let next = (scanned < rows.len()).then(|| rows[rows.len() - scanned].id);
-        let mut page = json!({"state": if next.is_some() { "partial" } else { "ok" }, "untrusted": true,
+        // Ending the scan does not make an excerpt a complete message, or
+        // restore private in-memory turns. Only nextBefore indicates more rows.
+        let partial = next.is_some() || notice.is_some() || turns.iter().any(|row| row["cut"] == true);
+        let mut page = json!({"state": if partial { "partial" } else { "ok" }, "untrusted": true,
             "turns": turns, "scanned": scanned, "nextBefore": next});
         if let Some(text) = notice { page["notSaved"] = json!(text); }
         if let Some(text) = fits(&page, budget) { return Some(text); }

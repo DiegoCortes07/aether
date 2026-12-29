@@ -33,5 +33,6 @@ If a source is unavailable, don't switch to a broader scope to bypass it. Ask fo
 **Example:** if a summary mentions a valve but omits the agreed setting, try `chat_history({"query":"válvula"})`. The search treats punctuation literally, ignores case and folds Spanish vowel accents. It examines up to 120 visible saved messages per page and returns at most six matching messages, with one excerpt per message. It searches the full saved text, not just the 600-character preview. It does not search unsaved API messages, other chats or the engine failure log.
 
 - The search starts before the saved question itself, in named and desktop chats. That question can be found by future turns.
+- Search results may be `partial` because a message was clipped (`cut`) or some turns were not saved (`notSaved`). Only a non-null `nextBefore` means there are older rows to search.
 - If `nextBefore` is present, keep the same query and pass that value as `before` to look further back, even when `turns` is empty.
 - To inspect a hit, drop the query. Use `{"id":42}` for the original from the start, or `{"id":42,"offset":815}` if the result actually returned `id=42` and `matchOffset=815`. Offsets count characters, not bytes. Continue with `nextOffset` as needed.

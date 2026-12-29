@@ -815,6 +815,7 @@ fn chat_history_query_finds_a_buried_match_after_an_empty_window_and_opens_the_o
     assert_eq!(hit["id"], id);
     assert_eq!(hit["role"], "aether");
     assert_eq!(hit["matchOffset"], prefix.chars().count());
+    assert_eq!(page["state"], "partial", "the scan is finished but the message is clipped");
     assert!(hit["cut"] == true && hit["text"].as_str().unwrap().ends_with(tail), "{page}");
     let original = history_page(&r.aether, serde_json::json!({"id":id, "offset":hit["matchOffset"]}), 2_000);
     assert_eq!(original["text"], tail);
@@ -833,6 +834,7 @@ fn chat_history_search_uses_the_desktop_table_without_matching_or_returning_mask
     assert_eq!(secret["turns"], serde_json::json!([]));
     let page = history_page(&r.aether, serde_json::json!({"query":"Marfil"}), 2_000);
     assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(page["state"], "ok");
     let hit = &page["turns"][0];
     assert_eq!(hit["text"], visible);
     let from_hit = history_page(&r.aether, serde_json::json!({"id":hit["id"], "offset":hit["matchOffset"]}), 2_000);

@@ -52,7 +52,18 @@ impl Aether {
 }
 
 impl ActiveTools<'_> {
-    pub(in crate::aether) fn contains(&self, name: &str) -> bool { self.names.contains(&name) }
+    fn contains(&self, name: &str) -> bool { self.names.contains(&name) }
+
+    /// Native turns and the comparison fixture use one reference. Only a
+    /// client with lazy schema loading pays to build the entire JSON catalog.
+    pub(in crate::aether) fn native_prompt(&self, inline: bool, catalog: impl FnOnce() -> Vec<serde_json::Value>) -> String {
+        if !inline || self.names.is_empty() { return self.prompt(ToolList::Names); }
+        let mut text = self.prompt(ToolList::InlineSchemas);
+        let mut tools = catalog();
+        tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.contains(name)));
+        text.push_str(&crate::aether::native_tools::compact_tool_reference(&tools));
+        text
+    }
 
     pub(in crate::aether) fn prompt(&self, list: ToolList) -> String {
         if self.names.is_empty() { return "\nActive tools: none (answer only)\n".into(); }

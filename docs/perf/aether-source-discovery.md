@@ -45,7 +45,7 @@ These tests script the reads for each layout and check that an initial guess, an
 | `found` | Relevant evidence and the exact short answer | Number of reads and latency |
 | `no_read` / `wrong_source` | No call / no call to the requested source | Catalog delivery and routing hints |
 | `refused` | All calls to the target were rejected or unavailable | Argument shape, scope and transport |
-| `missed_page` | A continuation was available, but no result supplied the evidence | Cursor handling, especially empty pages |
+| `missed_page` | The last successful read from the target still offered a continuation, and no result supplied the evidence | Cursor handling, especially empty pages |
 | `missed_detail` | Only a clipped message or a project search result | Opening by ID or following the pointer |
 | `no_hit` | The source was queried but the required evidence was not seen | Search terms and exclusions |
 | `not_used` | Evidence reached the tool result, not the exact answer | Answer grounding or formatting |
