@@ -65,15 +65,20 @@ fn with_bridge(run: impl FnOnce(Arc<Probe>, Value)) {
         listed: Arc::new(AtomicBool::new(false)),
         called: Mutex::new(None),
     });
+    with_test_host(&exe, host.clone(), |config| run(host, config));
+}
+
+/// The same private relay and teardown for every isolated live probe.
+pub(in crate::aether) fn with_test_host<T>(exe: &Path, host: Arc<dyn ToolHost + Send + Sync>, run: impl FnOnce(Value) -> T) -> T {
     let (label, token) = (new_label(), new_token());
     let secret = SecretFile::create(&token).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let server = serve(&label, &token, host.clone(), stop.clone()).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(host, mcp_config(&exe, &label, secret.path()))));
+    let server = serve(&label, &token, host, stop.clone()).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(mcp_config(exe, &label, secret.path()))));
     stop.store(true, Ordering::SeqCst);
     wake(&label);
     server.join().unwrap();
-    if let Err(e) = result { std::panic::resume_unwind(e); }
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 #[test]

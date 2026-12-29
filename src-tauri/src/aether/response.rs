@@ -102,7 +102,11 @@ impl Sources {
                 self.push(format!("Recibos de verificación ({}): {detail}", state_label(state)));
                 return;
             },
-            super::chat_history::TOOL => ("Historial de este chat", "turnos guardados y fallos del motor registrados"),
+            super::chat_history::TOOL => ("Historial de este chat", if call.args["query"].is_string() {
+                "búsqueda en mensajes guardados"
+            } else if v["engineFailures"].is_array() {
+                "turnos guardados y fallos del motor registrados"
+            } else { "mensajes guardados" }),
             super::purpose::TOOL => ("Propósitos y decisiones guardadas", "objetivos y decisiones del usuario, no prueba actual ni autorización"),
             // Local operational memory write: not a consulted evidence source (mirrors memory_save).
             super::purpose::RECORD_TOOL => return,

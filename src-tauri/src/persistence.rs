@@ -1725,10 +1725,15 @@ impl Memory {
     // ---- AETHER: conversation and working roots ---------------------------------------------------
 
     pub fn aether_add_turn(&self, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        self.insert_desktop_turn(role, text, ts).map(|_| ())
+    }
+
+    /// Capture this insert under the same lock, not the newest row in a later read.
+    pub(crate) fn insert_desktop_turn(&self, role: &str, text: &str, ts: u64) -> Result<i64, String> {
         Self::insert_legacy_turn(&self.conn.lock().unwrap(), role, text, ts)
     }
 
-    fn insert_legacy_turn(conn: &Connection, role: &str, text: &str, ts: u64) -> Result<(), String> {
+    fn insert_legacy_turn(conn: &Connection, role: &str, text: &str, ts: u64) -> Result<i64, String> {
         conn.execute("INSERT INTO aether_turns (ts, role, text) VALUES (?1, ?2, ?3)", params![ts as i64, role, text]).map_err(|e| e.to_string())?;
         // Only the latest lines are kept; while rowid <= 500, no row can be pruned.
         let last_id = conn.last_insert_rowid();
@@ -1737,7 +1742,7 @@ impl Memory {
                 .map(|_| ())
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(last_id)
     }
 
     /// The last `n` lines of the conversation, oldest first.
@@ -1746,6 +1751,23 @@ impl Memory {
         let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_turns ORDER BY id DESC LIMIT ?1) ORDER BY id ASC") else { return vec![] };
         stmt.query_map([n as i64], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
             .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Strict, bounded page for model reads of the unnamed desktop chat.
+    /// The UI's best-effort aether_turns() cannot distinguish errors from
+    /// exhaustion. Mask after dropping the database lock, before matching.
+    pub(crate) fn legacy_context_page(&self, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        let mut turns = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id, ts, role, text FROM aether_turns WHERE id < ?1 ORDER BY id DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![before, i64::try_from(n).unwrap_or(i64::MAX)], |row| Ok(AetherTurn {
+                id: row.get(0)?, ts: row.get::<_, i64>(1)? as u64, role: row.get(2)?, text: row.get(3)?,
+            }))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        turns.reverse();
+        for turn in &mut turns { turn.text = crate::assistant::redact(&turn.text); }
+        Ok(turns)
     }
 
     pub fn aether_clear_turns(&self) -> Result<(), String> {
@@ -1783,7 +1805,7 @@ impl Memory {
         if inserted == 0 { return Ok(false); }
         match conversation {
             Some(key) => { Self::insert_named_turn(&tx, key, "aether", text, now)?; }
-            None => Self::insert_legacy_turn(&tx, "aether", text, now)?,
+            None => { Self::insert_legacy_turn(&tx, "aether", text, now)?; }
         }
         let expire = now.saturating_sub(2 * crate::assistant::LIVE_WINDOW_MS);
         tx.execute("DELETE FROM aether_agent_notices WHERE ts < ?1", [expire as i64]).map_err(|e| e.to_string())?;

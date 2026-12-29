@@ -551,8 +551,17 @@ pub(crate) fn inject_snapshot(source: Source, snapshot: Snapshot) -> impl Drop {
 /// What this computer's own catalogue says of who sees images, read now (the tests marked as live).
 #[cfg(test)]
 pub(crate) fn live(source: Source) -> Snapshot {
-    let Ok(report) = fetch_real(Request::new(source)) else { panic!("{source:?} did not answer") };
-    Snapshot { list: Some(report.models.into()), vision: report.vision.into(), ..Snapshot::default() }
+    try_live(source).unwrap_or_else(|_| panic!("{source:?} did not answer"))
+}
+
+/// A comparison must distinguish failed discovery from a valid empty catalog
+/// and continue to report the other engines. Never substitute a seed.
+#[cfg(test)]
+pub(crate) fn try_live(source: Source) -> Result<Snapshot, Issue> {
+    let report = fetch_real(Request::new(source))?;
+    let mut snapshot = Snapshot { list: Some(report.models.into()), vision: report.vision.into(), ..Snapshot::default() };
+    snapshot.dates.source_updated_at = report.source_updated_at;
+    Ok(snapshot)
 }
 
 /// What `source` lists now, or `None` when it has never been read (the caller keeps its static seed).

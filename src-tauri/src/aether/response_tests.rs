@@ -229,3 +229,15 @@ fn purpose_read_and_pagination_cursors_record_provenance_and_partial_state() {
     hist.record(&call("chat_history"), r#"{"state":"ok","turns":[],"nextBefore":42}"#);
     assert!(hist.finish("R", false, false).contains("Historial de este chat (parcial):"));
 }
+
+#[test]
+fn history_search_receipts_describe_only_the_source_read_and_do_not_echo_the_query() {
+    let query = Call { tool: "chat_history".into(), args: serde_json::json!({"query":"private-needle"}) };
+    let mut sources = Sources::default();
+    sources.record(&query, r#"{"state":"partial","scanned":120,"turns":[],"nextBefore":17}"#);
+    let text = sources.finish("R", false, false);
+    assert!(text.contains("Historial de este chat (parcial): búsqueda en mensajes guardados"), "{text}");
+    assert!(!text.contains("private-needle") && !text.contains("fallos del motor"), "{text}");
+    sources.record(&call("chat_history"), r#"{"state":"ok","turns":[],"engineFailures":[]}"#);
+    assert!(sources.finish("R", false, false).contains("turnos guardados y fallos del motor registrados"));
+}

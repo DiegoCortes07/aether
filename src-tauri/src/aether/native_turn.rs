@@ -534,7 +534,7 @@ impl TurnTools {
         tools
     }
 
-    /// Names of the active catalog without materializing every JSON schema (used for `context::active_tools`).
+    /// Names of the active catalog without materializing every JSON schema.
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
         let mut names = native_tools::names_for(plan, extra);
         let split = native_tools::base_tools(plan).len().min(names.len());
@@ -1830,7 +1830,6 @@ impl Aether {
     /// would have without it: the envelope loop, with the inputs it was given.
     pub(super) fn native_branch(&self, t: NativeTurn<'_>) -> Option<Result<String, AssistantError>> {
         let native = self.native_engine(t.engine)?;
-        let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
@@ -1880,27 +1879,13 @@ impl Aether {
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
-            let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
+            let plan = if self.plan.load(Ordering::SeqCst) { super::PLAN_RULES } else { "" };
+            let read_only = gate.is_read_only_only() || !plan.is_empty();
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
-            let has_image_guide = !image_guide.is_empty();
-            let has_purpose = self.thread.portable.has_purpose_access();
-            let has_ui = self.ui_bridge.is_active();
-            let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL)
-                && (has_purpose || !matches!(name, super::purpose::TOOL | super::purpose::RECORD_TOOL))
-                && (has_ui || name != super::visible_context::TOOL)
-                && gate.advertises(name);
-            let active = context::active_tools(catalog.iter().map(String::as_str).filter(|name| visible(name)), &gate);
-            // Only a runner that carries the schemas in its text pays for building every one of them.
-            let schemas = if native.runner.inline_tool_schemas() {
-                let visible_catalog: Vec<Value> = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot)
-                    .into_iter()
-                    .filter(|tool| tool["name"].as_str().is_some_and(visible))
-                    .collect();
-                native_tools::compact_tool_reference(&visible_catalog)
-            } else {
-                String::new()
-            };
+            let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
+            let active = available.native_prompt(native.runner.inline_tool_schemas(), ||
+                TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot));
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY }
                 else if !continuing { retry_note.unwrap_or("") } else { "" };
@@ -1913,7 +1898,7 @@ impl Aether {
             } else {
                 super::brief_note(t.user)
             };
-            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}{schemas}", t.cut);
+            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);

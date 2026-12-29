@@ -448,6 +448,9 @@ fn requires_explicit_web_call_and_one_shot_web_nudge_enforce_search_on_explicit_
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 3, "step 1 memory reply + step 2 web nudge + step 3 synthesis: {}", prompts.len());
     assert!(prompts[1].contains("Call web_search now"), "expected WEB_NUDGE on step 2");
+    assert!(prompts[1].lines().any(|l| l.starts_with("Sources: ") && l.contains("chat_history")));
+    assert!(!prompts[2].lines().any(|l| l.starts_with("Sources: ") && l.contains("chat_history")),
+        "web synthesis must not invite another local read");
     assert!(prompts[2].contains("Web evidence synthesis") && !prompts[2].contains("1–2 sentences, no extras"), "expected WEB_SYNTHESIS_NOTE on step 3");
 
     // One-shot bound: if the model still refuses to call web_search after WEB_NUDGE, stop cleanly.

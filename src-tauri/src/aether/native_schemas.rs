@@ -79,7 +79,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
-        "web_search" => ("Search public internet evidence in any language (required whenever the user explicitly asks to search/investigate on the internet/web, even for static RFCs, standards, or historical facts); prefers provider-native search with automatic fallback. After evidence arrives, write a substantive answer with direct opening, supporting dates/figures/context, and source names in prose (no raw URLs). Never send secrets or local context.", &["query"], vec![
+        "web_search" => ("Search public facts per the Web search policy. Never send secrets or local context.", &["query"], vec![
             ("query", text("Clean, self-contained plain-text public keywords (at most 400 bytes). Never include /, \\, =, %, backticks, or URLs (e.g. write HTTP 3 instead of HTTP/3). Fix typos and resolve conversation references; never include secrets, local files or private paths")),
         ]),
         "web_fetch" => ("Read a public HTTPS page from the user message or from a web_search result in this turn, subject to web policy.", &["url"], vec![
@@ -172,10 +172,11 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("question", text("Optional concrete visual question when mode is visual")),
             ("compare_previous", flag("With visual mode, compare against the previous captured frame")),
         ]),
-        "chat_history" => ("Reads earlier turns of this chat and the engine's failures.", &[], vec![
-            ("before", whole("Turns older than this one: the nextBefore of the previous page; 0 or omitted for the latest")),
-            ("id", whole("One whole turn, by its id; 0 or omitted to list turns")),
-            ("offset", whole("With id: the character to continue the turn from")),
+        "chat_history" => ("This chat only. Browse with failures or search saved messages. Follow nextBefore even without hits.", &[], vec![
+            ("query", text("Optional literal fragment (1–120 characters). Keep it when paging. Omit for id reads and ordinary history.")),
+            ("before", whole("Older messages: nextBefore of the last page, even if empty. Omit for latest.")),
+            ("id", whole("Open one message by id instead of searching or listing")),
+            ("offset", whole("With id: character offset (0 from start, matchOffset for a hit or nextOffset to continue)")),
         ]),
         "cloud_integration" => ("Local status/brief snapshots do not require approval; every other Cloud action, including remote reads, requires typed user confirmation. Status alone may omit folder.", &["action"], vec![
             ("action", one_of(&["status", "brief", "draft", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud operation; all except status require folder")),

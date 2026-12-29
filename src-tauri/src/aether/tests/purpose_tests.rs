@@ -211,7 +211,10 @@ fn excluding_a_chat_stops_automatic_replay_even_after_reenabling() {
     r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
     *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Es rojo."}"#.into()]);
     r.aether.say("Explícame el color cereza").unwrap();
-    assert!(!r.prompts().pop().unwrap().contains("servidor arce"));
+    let private = r.prompts().pop().unwrap();
+    assert!(!private.contains("servidor arce"));
+    let routes = private.lines().find(|l| l.starts_with("Sources: ")).unwrap();
+    assert!(!routes.contains("chat_history") && !routes.contains("purpose_read"), "{routes}");
     assert!(r.aether.compact_conversation().is_err());
     assert!(r.aether.clone_conversation().is_err());
     r.aether.say("Vuelve a usar esta conversación como contexto").unwrap();
@@ -219,6 +222,7 @@ fn excluding_a_chat_stops_automatic_replay_even_after_reenabling() {
     r.aether.say("Explícame el color rubí").unwrap();
     let prompt = r.prompts().pop().unwrap();
     assert!(!prompt.contains("servidor arce") && !prompt.contains("color cereza"), "{prompt}");
+    assert!(prompt.lines().any(|l| l.starts_with("Sources: ") && l.contains("chat_history")));
     assert!(r.aether.history().iter().any(|row| row.text.contains("servidor arce")));
 }
 
@@ -393,6 +397,13 @@ fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
     let results = tool_out.rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
     assert!(!results.contains("calipso"), "chat_history must not leak withheld turns or Ask turns: {results}");
     assert!(results.contains("amatista"), "{results}");
+
+    let query = serde_json::json!({"say":"","calls":[{"tool":"chat_history","args":{"query":"paleta"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([query, r#"{"say":"Amatista."}"#.into()]);
+    r.aether.say("Revisa el historial sobre la paleta. PREGUNTA_ACTUAL").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    let results = prompt.rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(results.contains("amatista") && !results.contains("calipso") && !results.contains("PREGUNTA_ACTUAL"), "{results}");
 }
 
 #[test]
@@ -427,6 +438,10 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     assert!(reply.contains("Propósitos y decisiones guardadas"), "Sources footer must record purpose_read: {reply}");
     let prompt_with_active = r.prompts().into_iter().rev().nth(1).unwrap();
     assert!(prompt_with_active.contains("Active tools:") && prompt_with_active.contains("purpose_read") && prompt_with_active.contains("purpose_record"), "{prompt_with_active}");
+    let routes = prompt_with_active.lines().find(|l| l.starts_with("Sources: ")).unwrap();
+    assert!(routes.contains("purpose_read") && routes.contains("nextCursor"), "{routes}");
+    assert!(!routes.contains("memory_search"), "saved chat decisions do not need an Engram client: {routes}");
+    assert!(prompt_with_active.lines().any(|l| l.starts_with("Inactive this turn: ") && l.contains("memory_search")));
 
     *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Ok."}"#.into()]);
     r.aether.say("Gracias").unwrap();
