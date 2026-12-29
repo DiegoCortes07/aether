@@ -227,7 +227,7 @@ fn ambiguity_requires_clarification_not_a_cursor_guess() {
     let prompts = f.turn("¿Qué modelo usó ese agente?", None, "Respuesta de prueba.", Some(VISUAL));
     let prompt = &prompts[0];
     assert!(history(prompt).contains("Uno investigó modelos y el otro propuso diseños."));
-    assert!(world(prompt).contains(RESEARCHER) && world(prompt).contains(VISUAL));
+    assert!(world(prompt).contains(VISUAL) && world(prompt).contains("2 sessions observed"));
     assert!(world(prompt).contains("## Selected session"));
     assert!(rules(prompt).contains("If ambiguous, ask one clarifying question"));
     assert!(rules(prompt).contains("Use Selected and its known descendants only when the user refers to the selection"));
@@ -259,7 +259,7 @@ fn an_ordinary_followup_keeps_the_verified_session_not_the_cursor() {
     let prompts = f.turn("¿Y qué entregó?", Some(VISUAL), "Respuesta de prueba.", Some(VISUAL));
     let focus = world(&prompts[0]).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap();
     assert!(focus.contains(RESEARCHER) && !focus.contains(VISUAL), "{focus}");
-    assert!(world(&prompts[0]).contains("## Selected session"));
+    assert!(!world(&prompts[0]).contains("## Selected session"), "incidental Radar cursor must not leak into an ordinary follow-up");
     let results = super::section(&prompts[1], "tool_results");
     assert!(results.contains("notThreadFocus") && results.contains(RESEARCHER), "{results}");
     let next = f.turn("¿Y qué probó?", None, "Respuesta de prueba.", None);

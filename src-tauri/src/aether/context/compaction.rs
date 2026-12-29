@@ -47,6 +47,8 @@ impl Budget {
         // Even a large model only sees the bounded window. Carry its expired
         // prefix forward instead of waiting for it to fall off the last page.
         if !pressure && turns.len() < window {
+            // Skip redundant pre-compaction WorkState::Resume injection when `<purpose_index>` is already injected.
+            if self.has_purpose_index { return None; }
             // Even a short chat can change subjects. Only an explicit, matched return needs
             // the status labels here. Leave every recent pair and every pinned fact in place.
             let question = db.turn_text(chat, current_turn)?;

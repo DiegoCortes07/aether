@@ -663,3 +663,74 @@ fn cross_provider_switches_across_claude_codex_agy_opencode_preserve_operational
     assert!(oc_read.contains("reemplazado") && oc_read.contains("Faltan permisos IAM"), "{oc_read}");
     assert!(r.host.log.lock().unwrap().is_empty(), "cross-provider continuity must never trigger host mutations");
 }
+
+#[test]
+fn new_conversation_turn_one_and_overview_emit_compact_purpose_index_and_goal_project_anchors_ambient() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let r = chat();
+    let base = std::env::temp_dir().join(format!("aether-goal-desk-{}", uuid::Uuid::new_v4()));
+    let alpha = base.join("alpha-goal");
+    let beta = base.join("beta-noise");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    let _owned = Owned(base);
+    let alpha_str = alpha.to_string_lossy().into_owned();
+    let beta_str = beta.to_string_lossy().into_owned();
+    let _ = ordinary_git_fixture(&alpha_str);
+    let db = r.aether.assistant.memory().unwrap();
+    db.aether_add_root(&alpha_str, 1).unwrap();
+    db.aether_add_root(&beta_str, 2).unwrap();
+    assert!(r.aether.project_state.wait_for_facts(&alpha_str, Duration::from_secs(15)));
+
+    let now = crate::collector::now_ms();
+    let mut ev_a = AgentEvent::new(Agent::Claude, "goal-a-1111", now, Kind::Prompt);
+    ev_a.project = Some(alpha_str.clone());
+    ev_a.text = Some("GOAL_ALPHA_SESSION".into());
+    r.store.push(ev_a);
+    let mut ev_b = AgentEvent::new(Agent::Claude, "noise-b-2222", now, Kind::Prompt);
+    ev_b.project = Some(beta_str.clone());
+    ev_b.text = Some("UNRELATED_BETA_SESSION".into());
+    r.store.push(ev_b);
+
+    // Record 4 open purposes (one bound to alpha-goal via explicit `proyecto alpha-goal`).
+    record_through_model(&r, "Quiero configurar el servidor satelital del proyecto alpha-goal", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar servidor satelital"}),
+    ]);
+    for n in 1..=3 {
+        record_through_model(&r, &format!("Quiero terminar la tarea paralela {n}"), vec![
+            serde_json::json!({"op":"upsert_goal","title": format!("Tarea paralela {n}")}),
+        ]);
+    }
+
+    // Start a brand-new conversation: Turn 1 misses all keywords, yet still gets a compact <= 3-line <purpose_index>.
+    r.aether.new_conversation().unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Hola."}"#.into()]);
+    r.aether.say("Oye, buenos días por aquí").unwrap();
+    let turn1_prompt = r.prompts().pop().unwrap();
+    let index = turn1_prompt.split_once("<purpose_index>\n").expect("Turn 1 must emit <purpose_index>").1
+        .split_once("</purpose_index>").unwrap().0;
+    let entry_lines = index.lines().filter(|l| l.contains(" · ")).count();
+    assert!(entry_lines <= 3 && entry_lines >= 1, "expected 1..=3 purpose lines:\n{index}");
+    assert!(index.contains("More: page with cursor."), "4 open purposes must show More hint:\n{index}");
+
+    // Turn 2 with unrelated prose does NOT emit <purpose_index>.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Azul."}"#.into()]);
+    r.aether.say("¿Qué opinas del color azul para el banner?").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("<purpose_index>"));
+
+    // Turn 3 with fleet overview phrasing ("¿Qué novedades?") that misses old Intent::Overview keywords still emits <purpose_index>.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Tenemos 4 pendientes."}"#.into()]);
+    r.aether.say("¿Qué novedades?").unwrap();
+    assert!(r.prompts().pop().unwrap().contains("<purpose_index>"));
+
+    // Turn 4 returns to the satelital goal WITHOUT naming folder `alpha-goal`:
+    // goal_project anchors Ambient::Focused on alpha-goal + auto-resolves Background Git!
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Seguimos con el satelital."}"#.into()]);
+    r.aether.say("Volvamos al servidor satelital").unwrap();
+    let return_prompt = r.prompts().pop().unwrap();
+    assert!(return_prompt.contains("<purpose_index>") && return_prompt.contains("satelital"), "{return_prompt}");
+    assert!(return_prompt.contains("GOAL_ALPHA_SESSION"), "goal_project must focus alpha session:\n{return_prompt}");
+    assert!(!return_prompt.contains("UNRELATED_BETA_SESSION"), "goal_project must omit unrelated project:\n{return_prompt}");
+    assert!(return_prompt.contains("## Background Git") && return_prompt.contains("fixture-branch"), "goal_project must resolve Git:\n{return_prompt}");
+}

@@ -49,17 +49,32 @@ pub(crate) struct Budget {
     pub margin: usize,
     pub catalog: usize,
     pub persistent_chat: bool,
+    pub has_purpose_index: bool,
 }
 
 impl From<usize> for Budget {
     fn from(limit: usize) -> Self {
-        Self { limit, results_limit: limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0, persistent_chat: false }
+        Self {
+            limit,
+            results_limit: limit,
+            history_scale: limit,
+            reply: limit / 32,
+            margin: limit / 32,
+            catalog: 0,
+            persistent_chat: false,
+            has_purpose_index: false,
+        }
     }
 }
 
 impl Budget {
     pub(super) fn with_persistent_chat(mut self, enabled: bool) -> Self {
         self.persistent_chat = enabled;
+        self
+    }
+
+    pub(super) fn with_purpose_index(mut self, enabled: bool) -> Self {
+        self.has_purpose_index = enabled;
         self
     }
 
@@ -140,7 +155,7 @@ fn remove_unverified_file_effects(value: &mut Value) {
 /// «Lee primero el handoff: …» is shown with what it was asked and why instead of the pointer.
 pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64, missions: &[crate::persistence::MissionBrief]) -> String {
     let rows = crate::assistant::session_rows(events);
-    let scope = ambient::Ambient::for_turn(user, selected, None, &rows, snapshot);
+    let scope = ambient::Ambient::for_turn(user, selected, None, None, None, &rows, snapshot, now);
     evidence_with_rows(events, &rows, snapshot, selected, user, now, missions, &scope)
 }
 

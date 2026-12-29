@@ -2200,7 +2200,7 @@ fn a_turn_answers_remembers_and_already_knows_the_world_without_being_told() {
     let p = r.prompts();
     assert_eq!(p.len(), 1);
     assert!(p[0].starts_with(INFERENCE_MARKER), "Radar must recognise (and skip) its own inference session");
-    assert!(p[0].contains("<world>") && p[0].contains("## Agents and sessions") && p[0].contains("- t-gs1:") && p[0].contains("## What you may do alone"));
+    assert!(p[0].contains("<world>") && p[0].contains("## Agents and sessions") && p[0].contains("hosted terminals in other projects") && p[0].contains("## What you may do alone"));
     assert!(p[0].contains("User: hola"));
     let turns = r.memory.aether_turns(10);
     assert_eq!(turns.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), vec![("user", "hola"), ("aether", "Hola, todo en calma.")]);

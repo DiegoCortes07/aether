@@ -49,7 +49,28 @@ fn automatic_compaction_keeps_memory_scoped_and_rejects_undone_anchors() {
     assert!(db.compaction_prefix("chat", 0, anchor, 0).is_none());
     db.conversation_add_turn("chat", "user", "replacement", 3).unwrap();
     let current = db.conversation_turns("chat", 1)[0].id;
-    assert!(db.compaction_prefix("chat", 0, current, 0).unwrap().previous.is_empty());
+    assert_eq!(db.compaction_prefix("chat", 0, current, 0).unwrap().previous.is_empty(), true);
+}
+
+#[test]
+fn pre_compaction_resume_is_skipped_when_purpose_index_is_already_injected() {
+    let db = crate::persistence::Memory::open_in_memory().unwrap();
+    let history: Vec<(String, String)> = vec![
+        ("user".into(), "Quiero configurar la VM en GCP para compilar.".into()),
+        ("aether".into(), "Entendido; falta revisar IAM de la VM.".into()),
+        ("user".into(), "Mientras tanto revisemos la tipografía.".into()),
+        ("aether".into(), "Probemos una fuente monoespaciada.".into()),
+    ];
+    for (i, (role, text)) in history.iter().enumerate() {
+        db.conversation_add_turn("chat-resume", role, text, i as u64 + 1).unwrap();
+    }
+    db.conversation_add_turn("chat-resume", "user", "Volvamos a la VM", 10).unwrap();
+    let current_turn = db.conversation_turns("chat-resume", 1)[0].id;
+    let base = Budget::for_model(100_000, "openai", "gpt-5.4", 0);
+    let injected = base.compact_session(&db, "chat-resume", 1, current_turn, 16, &history, None);
+    assert!(injected.is_some(), "without <purpose_index>, pre-compaction WorkState::Resume still injects");
+    let skipped = base.with_purpose_index(true).compact_session(&db, "chat-resume", 1, current_turn, 16, &history, None);
+    assert!(skipped.is_none(), "with <purpose_index> already injected, skip redundant pre-compaction WorkState::Resume");
 }
 
 #[path = "tests/continuity.rs"]

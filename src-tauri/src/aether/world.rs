@@ -505,17 +505,38 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
     let mut t = targets(w.terminals);
     let wait = |id: &str| waits.iter().find(|s| s.source.hosted == id).map(|s| s.prompt.need);
     t.sort_by_key(|t| (wait(&t.hosted_id).is_none(), !scope.includes_project(&t.cwd)));
-    if t.is_empty() { out.push_str("sin datos de terminales alojadas en esta instantánea; no informa de terminales externas.\n"); }
-    for t in t.iter().take(12) {
-        let status = match wait(&t.hosted_id) {
-            Some(need) => format!("{}; possible dialog, never type into it", need.inferred()),
-            None if t.owner.is_some() => "can receive text and be stopped".into(),
-            None => "can only be stopped".into(),
-        };
-        if scope.includes_project(&t.cwd) || wait(&t.hosted_id).is_some() {
-            out.push_str(&format!("- {}: {} · {} ({status})\n", t.reference, line(&t.agent, 30), line(&t.cwd, 80)));
-        } else {
-            let _ = writeln!(out, "- {}: {} ({status})", t.reference, line(&t.agent, 30));
+    if t.is_empty() {
+        out.push_str("sin datos de terminales alojadas en esta instantánea; no informa de terminales externas.\n");
+    } else if scope.overview() {
+        for term in t.iter().take(12) {
+            let status = match wait(&term.hosted_id) {
+                Some(need) => format!("{}; possible dialog, never type into it", need.inferred()),
+                None if term.owner.is_some() => "can receive text and be stopped".into(),
+                None => "can only be stopped".into(),
+            };
+            out.push_str(&format!("- {}: {} · {} ({status})\n", term.reference, line(&term.agent, 30), line(&term.cwd, 80)));
+        }
+    } else {
+        let mut other_projects = 0usize;
+        let mut shown = 0usize;
+        for term in &t {
+            let waiting = wait(&term.hosted_id);
+            if scope.includes_project(&term.cwd) || waiting.is_some() {
+                if shown < 12 {
+                    let status = match waiting {
+                        Some(need) => format!("{}; possible dialog, never type into it", need.inferred()),
+                        None if term.owner.is_some() => "can receive text and be stopped".into(),
+                        None => "can only be stopped".into(),
+                    };
+                    out.push_str(&format!("- {}: {} · {} ({status})\n", term.reference, line(&term.agent, 30), line(&term.cwd, 80)));
+                    shown += 1;
+                }
+            } else {
+                other_projects += 1;
+            }
+        }
+        if other_projects > 0 {
+            let _ = writeln!(out, "(+{other_projects} hosted terminals in other projects)");
         }
     }
     out.push('\n');

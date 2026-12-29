@@ -1803,6 +1803,21 @@ pub(crate) fn fit_prompt(
             };
             room = left;
         }
+        if fit_window && (older || hist_skip > 0) {
+            let cuts_need = context::Cuts {
+                older: true,
+                tails: clipped[hist_skip..].contains(&true),
+                memory: memory_cut,
+                recall: recall_cut,
+                results: *omitted,
+                shortened: *shortened,
+                ..Default::default()
+            }.note().len();
+            while hist_skip < history_lines.len() && room < cuts_need {
+                room += history_bytes(&history_lines[hist_skip]);
+                hist_skip += 1;
+            }
+        }
         // Spend only spare bytes, newest first. Never displace another turn
         // or reinsert a reply already included by explicit original recall.
         if budget.persistent_chat {
@@ -3979,7 +3994,8 @@ impl Aether {
         };
         let selected_engine = engine.effective_engine();
         let selected_model = engine.provider_for(selected_engine).map(|p| p.model()).unwrap_or_default();
-        let session_budget = context::Budget::for_model(engine.input_limit(None), selected_engine, &selected_model, 0);
+        let session_budget = context::Budget::for_model(engine.input_limit(None), selected_engine, &selected_model, 0)
+            .with_purpose_index(purpose.is_some_and(|p| p.context.contains("<purpose_index>")));
         let current_turn = *self.current_turn_id.lock().unwrap();
         // The optional AI synthesis of earlier rows: only with the setting active and a direct text API as the engine.
         let chat_db = self.assistant.memory();
@@ -4017,11 +4033,14 @@ impl Aether {
         let continuation = self.continuation_block(&turn_target);
         let web_status = self.web_status_line(engine);
         let mut world = observations.map(str::to_owned).unwrap_or_else(|| {
+            let now = crate::collector::now_ms();
             let shared_rows = if events.is_empty() { Vec::new() } else { crate::assistant::session_rows(&events) };
             // An incidental Radar cursor must not drag another project into
-            // a focused design turn. Neither reference can authorize a tool.
-            let selected = session_id.filter(|_| purpose.is_none_or(|p| p.context.is_empty())
-                || prefetch::asks_about_an_agent(user) || view.is_some());
+            // an ordinary turn. Neither reference can authorize a tool.
+            let explicit_cursor_ref = view.is_some()
+                || ambient::references_selected_session(user)
+                || (prefetch::asks_about_an_agent(user) && !ambient::asks_fleet_overview(&context::work_state::fold(user)));
+            let selected = session_id.filter(|_| explicit_cursor_ref);
             let anchor = view.and_then(visible_context::ChatView::focused_session)
                 .or_else(|| purpose.and_then(|p| p.anchor.as_deref())).or(selected)
                 .or_else(|| correction.as_ref().or(status.as_ref()).map(|f| f.session_id.as_str()));
@@ -4030,13 +4049,18 @@ impl Aether {
                 CodeTarget::Resolved { target, via: Via::User, .. } => Some(target.as_path()),
                 _ => None,
             };
-            let scope = ambient::Ambient::for_turn(user, anchor, named_folder, &shared_rows, &snapshot);
+            let held_folder = match &turn_target.target {
+                CodeTarget::Resolved { target, via: Via::Thread, .. } => Some(target.as_path()),
+                _ => None,
+            };
+            let goal_project = purpose.and_then(|p| p.project.as_deref());
+            let scope = ambient::Ambient::for_turn(user, anchor, named_folder, held_folder, goal_project, &shared_rows, &snapshot, now);
             format!("{}{}{correction_world}{status_world}{focus}{}{}{continuation}{web_status}{}",
                 self.world_with_events_and_rows(&snapshot, &events, Some(&shared_rows), &roots, &scope),
                 self.selected_session_with(selected, &snapshot, &events),
-                self.project_state.context(user, &roots, &events),
+                self.project_state.context(user, &roots, &events, &scope),
                 turn_target.block(self.thread.destination(self.conversation_key().as_ref()).as_ref()),
-                context::evidence_with_rows(&events, &shared_rows, &snapshot, selected, user, crate::collector::now_ms(), &missions, &scope))
+                context::evidence_with_rows(&events, &shared_rows, &snapshot, selected, user, now, &missions, &scope))
         });
         if let Some(purpose) = purpose.filter(|p| !p.context.is_empty()) {
             self.mark_local_read_taint();

@@ -34,6 +34,7 @@ pub(super) struct Frame {
     pub(super) reply: Option<String>,
     pub(super) context: String,
     pub(super) anchor: Option<String>,
+    pub(super) project: Option<String>,
     pub(super) revised: bool,
 }
 
@@ -43,6 +44,7 @@ impl Frame {
     fn selected(item: &Purpose, now: u64) -> Self {
         Self {
             context: describe::index(&[item], false, now),
+            project: item.project.clone(),
             ..Self::default()
         }
     }
@@ -141,6 +143,7 @@ impl Aether {
         self.thread.portable.offer_purposes(&scope, turn);
         let now = crate::collector::now_ms();
         let ids = select::matches(&book, text, matches!(kind, Some(Recall | Source)));
+        let fleet_overview = super::ambient::asks_fleet_overview(&fold(text));
         // Questions do not update the goal or turn into local canned answers.
         // The model can also browse records beyond this small relevance pass.
         let query = matches!(kind, Some(Overview | Recall | Source));
@@ -148,13 +151,25 @@ impl Aether {
             let mut relevant = if !ids.is_empty() { ids }
                 else if kind == Some(Overview) { select::pending(&book) }
                 else { select::focus(&book).into_iter().collect() };
+            if kind == Some(Overview) && relevant.is_empty() {
+                return Frame::default();
+            }
             relevant.sort_by_key(|&i| {
                 let p = &book.items[i];
                 (select::paused(p, now), p.get("signal").is_none(), std::cmp::Reverse(p.touched))
             });
             let shown = relevant.iter().take(3).map(|&i| book.items[i].id).collect::<Vec<_>>();
             self.thread.portable.saw_purposes(&shown);
-            return Frame { context: describe::query(&book, &relevant, now), ..Frame::default() };
+            let project = if kind == Some(Overview) {
+                scope.project.clone()
+            } else {
+                scope.project.clone().or_else(|| {
+                    let mut projs = relevant.iter().filter_map(|&i| book.items[i].project.as_deref());
+                    let first = projs.next()?;
+                    projs.all(|p| p == first).then(|| first.to_owned())
+                })
+            };
+            return Frame { context: describe::query(&book, &relevant, now), project, ..Frame::default() };
         }
         if control && !visual && !self.plan_mode() {
             return Frame::change(self, &db, &scope, &mut book, &clauses, has_non_control, turn, now, selected)
@@ -165,14 +180,37 @@ impl Aether {
             [] if select::followup(text) => select::focus(&book),
             _ => None,
         };
-        let Some(index) = chosen else { return Frame::default() };
-        let item = &book.items[index];
-        let mut frame = Frame::selected(item, now);
-        self.thread.portable.saw_purposes(&[item.id]);
-        if let Some(link) = item.get("wait").and_then(|body| serde_json::from_str::<Link>(body).ok()) {
-            let events = self.assistant.events_arc();
-            frame.anchor = Probe::new(self, &events, now).session(&link);
+        if let Some(index) = chosen {
+            let item = &book.items[index];
+            let mut frame = Frame::selected(item, now);
+            self.thread.portable.saw_purposes(&[item.id]);
+            if let Some(link) = item.get("wait").and_then(|body| serde_json::from_str::<Link>(body).ok()) {
+                let events = self.assistant.events_arc();
+                frame.anchor = Probe::new(self, &events, now).session(&link);
+            }
+            return frame;
         }
-        frame
+        // On fleet Overview or Turn 1 of a new saved conversation with >= 1 open purpose,
+        // emit a compact <= 3-line `<purpose_index>` even when phrasing misses keywords.
+        let is_first_turn = db.conversation_turns(&scope.chat, 2).len() <= 1;
+        if fleet_overview || is_first_turn {
+            let mut pending = select::pending(&book);
+            if !pending.is_empty() {
+                pending.sort_by_key(|&i| {
+                    let p = &book.items[i];
+                    (select::paused(p, now), p.get("signal").is_none(), std::cmp::Reverse(p.touched))
+                });
+                let shown = pending.iter().take(3).map(|&i| book.items[i].id).collect::<Vec<_>>();
+                self.thread.portable.saw_purposes(&shown);
+                let items: Vec<&Purpose> = pending.iter().filter_map(|&i| book.items.get(i)).collect();
+                let more = book.more || pending.len() > 3;
+                return Frame {
+                    context: describe::index(&items, more, now),
+                    project: scope.project.clone(),
+                    ..Frame::default()
+                };
+            }
+        }
+        Frame::default()
     }
 }
