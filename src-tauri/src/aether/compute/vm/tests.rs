@@ -137,6 +137,19 @@ fn a_new_installer_replaces_its_own_file_and_no_other() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn windows_build_setup_is_opt_in_and_matches_the_installed_compiler() {
+    let setup = unix(SETUP);
+    assert!(setup.contains("if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64"));
+    assert!(setup.contains("[sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows"));
+    assert!(setup.contains("if (found[0] === 'release-windows') saved.projects[project].releaseWindows = true;"));
+    let target = &setup[setup.find("install_windows_target() {").unwrap()..setup.find("install_aether_node() {").unwrap()];
+    assert!(target.contains("/usr/bin/rustc --version"));
+    assert!(target.contains("rust-std-$version-x86_64-pc-windows-gnu"));
+    assert!(target.contains("gcc-mingw-w64-x86-64"));
+    assert!(target.find("sha256sum --check").unwrap() < target.find("tar -xJf").unwrap());
+}
+
+#[test]
 fn reserved_administrators_stop_setup_before_mutation() {
     let setup = unix(SETUP);
     let functions = &setup[setup.find("administrator() {").unwrap()..setup.find("create_account() {").unwrap()];

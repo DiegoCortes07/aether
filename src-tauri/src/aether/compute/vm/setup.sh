@@ -87,6 +87,26 @@ install_rust() {
   "$WORK/$name/install.sh" --prefix=/usr --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig >/dev/null
 }
 
+install_windows_target() {
+  local from=https://static.rust-lang.org/dist version name lib
+  say 'Preparando el compilador de Windows x64 para esta máquina Linux'
+  apt-get -o DPkg::Lock::Timeout=600 update -qq
+  apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends \
+    gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev >/dev/null
+  [ -x /usr/bin/x86_64-w64-mingw32-gcc ] || stop 'no se encontró el enlazador de Windows.'
+  lib=$(/usr/bin/rustc --print target-libdir --target x86_64-pc-windows-gnu)
+  compgen -G "$lib/libstd-*.rlib" >/dev/null && return 0
+  version=$(/usr/bin/rustc --version | awk '{ print $2 }')
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop 'instala el target x86_64-pc-windows-gnu para tu versión de Rust.'
+  name="rust-std-$version-x86_64-pc-windows-gnu"
+  curl -fsSL "$from/$name.tar.xz" -o "$WORK/$name.tar.xz"
+  curl -fsSL "$from/$name.tar.xz.sha256" -o "$WORK/$name.tar.xz.sha256"
+  (cd "$WORK" && sha256sum --check --quiet "$name.tar.xz.sha256")
+  tar -xJf "$WORK/$name.tar.xz" -C "$WORK"
+  "$WORK/$name/install.sh" --prefix=/usr --disable-ldconfig >/dev/null
+  compgen -G "$lib/libstd-*.rlib" >/dev/null || stop 'no se encontró la biblioteca de Rust para Windows.'
+}
+
 install_aether_node() {
   if [ -x "$NODE_BIN" ] && [ "$(cat "$LIB/source" 2>/dev/null)" = "$SOURCE" ]; then return 0; fi
   say 'Preparando el programa que recibe los trabajos (tarda un par de minutos)'
@@ -306,8 +326,10 @@ const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : 
 saved.projects ??= {};
 const before = saved.projects[project] ?? {};
 saved.projects[project] = { ...before, sourceBare: before.sourceBare ?? sourceBare, allowImport: true };
-if (role === 'build') Object.assign(saved.projects[project], { full: true, release: true });
-else {
+if (role === 'build') {
+  Object.assign(saved.projects[project], { full: true, release: true });
+  if (found[0] === 'release-windows') saved.projects[project].releaseWindows = true;
+} else {
   saved.network = true;
   saved.spending = false;
   saved.terminal = true;
@@ -491,9 +513,15 @@ main() {
     create_account "$BUILD_USER"
     mirror "$BUILD_USER" "$PROJECT" "$PROJECT_URL"
     if has_recipe "$BUILD_USER" "$PROJECT"; then
+      local windows='' answer=''
+      if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64 (instala MinGW y el target de Rust)? [s/N] ' answer; then
+        case $answer in
+          [sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows ;;
+        esac
+      fi
       cache "$BUILD_USER" "$PROJECT"
       read -r tag key <<<"$BUILD_KEY"
-      machine=$(policy build "$BUILD_USER" "$SET-compila")
+      machine=$(policy build "$BUILD_USER" "$SET-compila" "$windows")
       allow_key build "$BUILD_USER" "$tag" "$key"
       ready+=("build $BUILD_USER build ${tag:0:12} $machine")
       builds=true
