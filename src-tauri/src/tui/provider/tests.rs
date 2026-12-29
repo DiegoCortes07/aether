@@ -1781,7 +1781,10 @@ fn local_only_launches_keep_the_model_step_and_risk_stays_local_across_tabs() {
     assert!(local.contains("confirmación de riesgo"), "{local}");
     assert!(picker.switch_tab(true));
     let switched = drawn(100, 30, &picker).0.join("\n");
-    assert!(!switched.contains("Lugar de inicio") && switched.contains("Modelo de inicio"), "{switched}");
+    assert!(!switched.contains("Lugar de inicio") && switched.contains("Perfil de inicio · Gentle Shell"), "{switched}");
+    assert!(picker.switch_tab(true));
+    let codex = drawn(100, 30, &picker).0.join("\n");
+    assert!(!codex.contains("Lugar de inicio") && codex.contains("Modelo de inicio · Codex"), "{codex}");
 }
 
 #[test]
