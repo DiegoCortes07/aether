@@ -36,6 +36,8 @@ pub(super) struct Snapshot {
     pub(super) target_oid: Option<String>,
     pub(super) origin: Option<String>,
     files: Option<files::Fingerprint>,
+    // Bind the narrower, filter-disabled fast-forward mode to this approval.
+    external_lfs: bool,
 }
 
 fn git(runner: &dyn Runner, root: &Path, args: &[&str]) -> Result<String, String> {
@@ -81,14 +83,29 @@ fn check_config(result: Result<(i32, String), String>, reason: &str) -> Result<(
 /// Approval for a Git operation is not approval to run filter programs. The read-only runner
 /// hides global/system settings, whereas checkout uses them. Inspect both views before even
 /// asking Git for status, on initial preparation and again when the user approves.
-fn guard_filters(runner: &dyn Runner, root: &Path) -> Result<(), String> {
+fn guard_filters(runner: &dyn Runner, root: &Path, action: &Action) -> Result<bool, String> {
     // GIT_CONFIG can replace the config command's source without changing switch/pull.
     if std::env::var_os("GIT_CONFIG").is_some() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return Err("No puedo verificar la configuración de Git con parámetros externos activos.".into());
     }
+    if matches!(action, Action::Merge(_)) {
+        // Never allow a repository-defined filter. Subsection names are case sensitive;
+        // only the exact external keys pinned off by the merge command are eligible.
+        let args = ["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge|required)$"]
+            .map(str::to_owned);
+        check_config(runner.run_readonly_git(&args, root), FILTERS)?;
+        return match runner.run("git", &args, root) {
+            Ok((1, out)) if out.is_empty() => Ok(false),
+            Ok((0, out)) if out.ends_with('\0') && out.split_terminator('\0').all(|key| matches!(key,
+                "filter.lfs.clean" | "filter.lfs.smudge" | "filter.lfs.process" | "filter.lfs.required"
+            )) => Ok(true),
+            _ => Err(FILTERS.into()),
+        };
+    }
     let args = ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge)$"].map(str::to_owned);
     check_config(runner.run_readonly_git(&args, root), FILTERS)?;
-    check_config(runner.run("git", &args, root), FILTERS)
+    check_config(runner.run("git", &args, root), FILTERS)?;
+    Ok(false)
 }
 
 /// Local-only preflight. `origin_url` reads configuration; it never contacts GitHub.
@@ -105,7 +122,7 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
     branch_name(runner, root, &branch)?;
     let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
-    guard_filters(runner, root)?;
+    let external_lfs = guard_filters(runner, root, action)?;
     if matches!(action, Action::Files(_) | Action::Merge(_)) {
         if let Some(operation) = crate::aether::dispatch::integrate::in_progress(runner, root)? {
             return Err(format!("Hay {operation} en curso. Resuelve esa operación antes de continuar."));
@@ -124,7 +141,11 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
     let (target_oid, origin, files) = match action {
         Action::Files(selection) => (None, None, Some(selection.inspect(root, &status)?)),
         _ if !status.is_empty() => return Err(DIRTY.into()),
-        Action::Merge(source) => (Some(merge::inspect(runner, root, &branch, source)?), None, None),
+        Action::Merge(source) => {
+            let tip = merge::inspect(runner, root, &branch, source)?;
+            if external_lfs { merge::check_lfs_fast_forward(runner, root, &head, &tip)?; }
+            (Some(tip), None, None)
+        }
         Action::Switch(target) => {
             branch_name(runner, root, target)?;
             let local = format!("refs/heads/{target}^{{commit}}");
@@ -151,13 +172,13 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
             (None, Some(push), None)
         }
     };
-    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files })
+    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files, external_lfs })
 }
 
 impl Snapshot {
     /// Only after typed approval and admission: merge-tree can write Git objects.
     pub(super) fn check_merge(&self, runner: &dyn Runner, root: &Path) -> Result<(), String> {
-        merge::preflight(runner, root, &self.head, self.target_oid.as_deref().ok_or(INVALID)?)
+        merge::preflight(runner, root, &self.head, self.target_oid.as_deref().ok_or(INVALID)?, self.external_lfs)
     }
 
     pub(super) fn details(&self, root: &Path) -> Vec<(String, String)> {
@@ -172,6 +193,9 @@ impl Snapshot {
         if let (Action::Merge(source), Some(tip)) = (&self.action, &self.target_oid) {
             rows.push(("Fusionar desde".into(), format!("{source} · {tip:.12}")));
             rows.push(("En la rama local".into(), self.branch.clone()));
+            if self.external_lfs {
+                rows.push(("Modo".into(), "Solo avance rápido, sin ejecutar filtros de Git LFS".into()));
+            }
         }
         if let Some(origin) = &self.origin {
             rows.push(("Origen aprobado".into(), origin.clone()));
@@ -190,7 +214,7 @@ impl Snapshot {
         match &self.action {
             Action::Files(selection) => selection.configure(&mut command),
             Action::Merge(source) => {
-                merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?);
+                merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?, self.external_lfs);
             }
             Action::Switch(branch) => {
                 command.env("GIT_ALLOW_PROTOCOL", "");
