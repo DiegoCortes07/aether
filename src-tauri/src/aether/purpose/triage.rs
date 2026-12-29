@@ -190,16 +190,23 @@ pub(in crate::aether) struct TriageLimiter {
 }
 
 impl TriageLimiter {
-    /// Checks whether `fingerprint` is brand new AND within both the 1/60s and 20/hr limits.
-    pub(crate) fn can_call(&mut self, fingerprint: &str, now: u64) -> bool {
-        if self.seen_fingerprints.contains(fingerprint) {
-            return false;
-        }
+    /// Whether `fingerprint` was already triaged previously.
+    pub(crate) fn has_seen(&self, fingerprint: &str) -> bool {
+        self.seen_fingerprints.contains(fingerprint)
+    }
+
+    /// Whether a new triage call is allowed right now under the 1/60s and 20/hr limits.
+    pub(crate) fn within_rate_limit(&mut self, now: u64) -> bool {
         if self.last_call_ms != 0 && now.saturating_sub(self.last_call_ms) < MIN_CALL_INTERVAL_MS {
             return false;
         }
         self.prune(now);
         self.calls_last_hour.len() < MAX_CALLS_PER_HOUR
+    }
+
+    /// Checks whether `fingerprint` is brand new AND within both the 1/60s and 20/hr limits.
+    pub(crate) fn can_call(&mut self, fingerprint: &str, now: u64) -> bool {
+        !self.has_seen(fingerprint) && self.within_rate_limit(now)
     }
 
     /// Records a call attempt against the rate limit and remembers the fingerprint.

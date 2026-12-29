@@ -213,16 +213,11 @@ pub(super) fn find_decision_invalidations(
         let session_text = text_by_session.get(row.id.as_str()).map(String::as_str).unwrap_or("");
         let session_terms = select::terms(session_text);
         let topic_overlap = !query_terms.is_empty() && !query_terms.is_disjoint(&session_terms);
-        let project_overlap = match (norm_proj.as_deref(), row.project.as_deref()) {
+        let project_ok = match (norm_proj.as_deref(), row.project.as_deref()) {
             (Some(pp), Some(sp)) => assistant::norm(sp) == pp,
-            _ => false,
+            _ => true,
         };
-        if !matches_canceled_wait && !topic_overlap && !(project_overlap && !session_terms.is_empty()) {
-            continue;
-        }
-        // If only project overlapped without topic overlap and without canceled wait, require at least one term
-        // or explicit canceled wait so unrelated agents in a monorepo aren't falsely flagged.
-        if !matches_canceled_wait && !topic_overlap {
+        if !matches_canceled_wait && !(topic_overlap && project_ok) {
             continue;
         }
         if !flagged_sessions.insert(row.id.clone()) {
@@ -440,6 +435,12 @@ mod tests {
             unrelated.project = Some("C:/work/other".into());
             unrelated.text = Some("Configura base de datos Postgres".into());
             store.push(unrelated);
+
+            // Active session in a DIFFERENT repo with matching topic words -> MUST NOT warn unless canceled wait.
+            let mut other_repo = AgentEvent::new(Agent::Codex, "otherrepo-44444444", 25_000, Kind::Prompt);
+            other_repo.project = Some("C:/work/other-repo".into());
+            other_repo.text = Some("Implementa tema calipso para el panel".into());
+            store.push(other_repo);
         });
 
         let warnings = find_decision_invalidations(

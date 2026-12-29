@@ -399,7 +399,16 @@ fn collect_family_watch_candidates(
         {
             continue;
         }
-        let linked_purpose = watch.purpose_root.and_then(|root| book.items.iter().find(|p| p.id == root));
+        let linked_purpose = match watch.purpose_root {
+            Some(root) => match book.items.iter().find(|p| p.id == root) {
+                Some(p) => Some(p),
+                // Linked purpose is absent from `book.items` (for example a `restricted=1`
+                // purpose confined to another chat/project, or already retired/forgotten).
+                // Never leak or consume a watch whose linked purpose is not visible here.
+                None => continue,
+            },
+            None => None,
+        };
         if let Some(p) = linked_purpose {
             if p.forget || select::closed(p) || p.get("mute").is_some() {
                 let _ = db.finish_goal_watch(&watch_chat, &watch, true);
@@ -809,7 +818,10 @@ fn collect_triage_candidates(
         if !noteworthy { continue; }
         let source = goals::origin(ev).unwrap_or("agent");
         let fp = format!("triage:{source}:{}:{}", ev.session_id, ev.ts);
-        if !limiter.can_call(&fp, now) {
+        if limiter.has_seen(&fp) {
+            continue;
+        }
+        if !limiter.within_rate_limit(now) {
             break;
         }
         let claim_key = format!("triage:{}:{}:{}", source, ev.session_id, ev.ts);

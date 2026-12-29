@@ -738,3 +738,125 @@ fn watch_and_purpose_lifecycle_unification_and_interrupted_session_cleanup() {
     assert!(r.memory.goal_watches("tui").unwrap().is_empty(), "interrupted watch must clean up instead of leaking");
     assert!(r.says().iter().any(|s| s.contains("#87654321") && s.contains("interrumpió") && s.contains("No ejecuté ni aprobé nada.")), "{:?}", r.says());
 }
+
+#[test]
+fn restricted_linked_goal_watch_never_leaks_or_consumes_in_unrelated_chat() {
+    let now = crate::collector::now_ms();
+    let sid = "secret-watch-99999999";
+    let r = with_events(|store, _| emit(store, now - 500, sid, "C:/work/secret-proj", Kind::Prompt, None));
+    r.aether.bind_conversation("tui");
+
+    // Seed a `restricted=1` purpose owned by Chat A ("tui") on `C:/work/secret-proj` (no `"wait"` slot,
+    // so delivery is driven exclusively by the linked `goal_chat` watch).
+    let scope_a = crate::persistence::purposes::Scope {
+        family: "tui".into(), chat: "tui".into(), project: Some(assistant::norm("C:/work/secret-proj")), overview: false,
+    };
+    let root_id = r.memory.insert_chat_turn("tui", "user", "Objetivo privado secreto", now - 400).unwrap();
+    let mut p = crate::persistence::purposes::Purpose::new(&scope_a, root_id, now - 400, "Objetivo privado secreto".into());
+    p.restricted = true;
+    r.memory.edit_purposes(&scope_a, root_id, &[&p], Some(root_id)).unwrap();
+
+    // Arm a watch in Chat A: auto-links `purpose_root = Some(root_id)`.
+    let ack = r.aether.say("Avísame cuando termine #99999999").unwrap().reply;
+    assert!(ack.contains("Aviso registrado"), "{ack}");
+    let watches = r.memory.goal_watches("tui").unwrap();
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0].purpose_root, Some(root_id));
+    let armed_ts = watches[0].after;
+
+    // Switch to unrelated Chat B; complete the watched session on `secret-proj`.
+    let before = r.says().len();
+    r.aether.new_conversation().unwrap();
+    emit(&r.store, armed_ts + 50, sid, "C:/work/secret-proj", Kind::Message, Some("Listo.\nAETHER:TASK_DONE"));
+    let mut lookout = attention::Lookout::default();
+    lookout.check(&r.aether, armed_ts + 100);
+    assert_eq!(r.says().len(), before, "S19: linked restricted watch must NEVER leak into unrelated Chat B: {:?}", r.says());
+    assert!(r.memory.followup_deferred_inbox("tui", 8).is_empty(), "restricted watch must not leak to deferred inbox");
+    assert_eq!(r.memory.goal_watches("tui").unwrap().len(), 1, "restricted watch must NOT be consumed while Chat B is active");
+
+    // Switch back to owner Chat A: watch now delivers cleanly and is consumed.
+    r.aether.conversation.lock().unwrap().as_mut().unwrap().current = "tui".into();
+    lookout.check(&r.aether, armed_ts + 10_000);
+    let says = r.says();
+    assert_eq!(says.len(), before + 1, "{says:?}");
+    let last = says.last().unwrap();
+    assert!(last.contains("#99999999") && last.contains("entregó su informe"), "{last}");
+    assert!(r.memory.goal_watches("tui").unwrap().is_empty(), "watch should be consumed after owner-chat delivery");
+}
+
+#[test]
+fn triage_cooldown_does_not_starve_older_untriaged_event_behind_seen_newer_event() {
+    use crate::aether::purpose::triage::TriageChoice;
+    use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+    use std::sync::atomic::AtomicBool;
+
+    struct ScriptedTriageProvider {
+        target_goal_id: i64,
+        older_tag: &'static str,
+        calls: Mutex<Vec<String>>,
+    }
+    impl Provider for ScriptedTriageProvider {
+        fn name(&self) -> &'static str { "deepseek" }
+        fn model(&self) -> String { "deepseek-flash".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, prompt: &str, _stop: &AtomicBool, _limits: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.calls.lock().unwrap().push(prompt.to_owned());
+            let response = if prompt.contains(self.older_tag) {
+                format!(
+                    r#"{{"goal_id":{},"relation":"unblocks","tier":"blocking","reason":"Migración lista para desplegar pagos"}}"#,
+                    self.target_goal_id
+                )
+            } else {
+                r#"{"goal_id":null,"relation":"unrelated","tier":"silent","reason":"No aplica"}"#.to_owned()
+            };
+            Ok(ProviderReply { response, model: self.model(), usage: None })
+        }
+    }
+
+    let now = crate::collector::now_ms();
+    let older_sid = "older-pay-11111111";
+    let newer_sid = "newer-log-22222222";
+    let r = with_events(|store, cwd| {
+        emit(store, now - 500, older_sid, cwd, Kind::Prompt, None);
+        emit(store, now - 400, newer_sid, cwd, Kind::Prompt, None);
+        emit(store, now - 200, older_sid, cwd, Kind::Message, Some("Migración de pagos lista.\nAETHER:TASK_DONE"));
+        emit(store, now - 100, newer_sid, cwd, Kind::Message, Some("Limpieza de logs lista.\nAETHER:TASK_DONE"));
+    });
+    r.aether.bind_conversation("tui");
+
+    let scope = crate::persistence::purposes::Scope {
+        family: "tui".into(), chat: "tui".into(), project: Some(assistant::norm(&r.host.cwd)), overview: false,
+    };
+    let goal_id = r.memory.insert_chat_turn("tui", "user", "Desplegar servicio pagos", now - 600).unwrap();
+    let goal = crate::persistence::purposes::Purpose::new(&scope, goal_id, now - 600, "Desplegar servicio pagos".into());
+    r.memory.edit_purposes(&scope, goal_id, &[&goal], Some(goal_id)).unwrap();
+    r.memory.set_triage_model(&TriageChoice::Auto, now - 50).unwrap();
+
+    let provider = Arc::new(ScriptedTriageProvider {
+        target_goal_id: goal_id,
+        older_tag: "#11111111",
+        calls: Mutex::default(),
+    });
+    r.aether.assistant.set_deepseek(provider.clone());
+
+    // Tick 1: evaluates newest event (`newer_sid` -> unrelated), records its fingerprint & starts 60s cooldown.
+    let mut lookout = attention::Lookout::default();
+    lookout.check(&r.aether, now);
+    assert_eq!(provider.calls.lock().unwrap().len(), 1, "tick 1 must call triage once on newest event");
+    assert!(provider.calls.lock().unwrap()[0].contains("#22222222"));
+    assert!(r.says().is_empty());
+
+    // Tick 2 (+10s, inside 60s cooldown): `newer_sid` is skipped as seen, `older_sid` waits for cooldown.
+    lookout.check(&r.aether, now + 10_000);
+    assert_eq!(provider.calls.lock().unwrap().len(), 1, "cooldown must prevent second call within 60s");
+    assert!(r.says().is_empty());
+
+    // Tick 3 (+70s, after 60s cooldown): `newer_sid` hits `has_seen -> continue`, loop DOES NOT starve
+    // and triages `older_sid` behind it, delivering the Blocking unblock notice!
+    lookout.check(&r.aether, now + 70_000);
+    assert_eq!(provider.calls.lock().unwrap().len(), 2, "older event behind seen newer event must be triaged after cooldown");
+    assert!(provider.calls.lock().unwrap()[1].contains("#11111111"));
+    let says = r.says();
+    assert_eq!(says.len(), 1, "{says:?}");
+    assert!(says[0].contains("Desplegar servicio pagos") && says[0].contains("No ejecuté ni aprobé nada."), "{says:?}");
+}
