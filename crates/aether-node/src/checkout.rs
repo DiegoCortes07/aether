@@ -321,6 +321,7 @@ fn reject_checkout_entries(root: &Path) -> Result<(), String> {
 }
 
 pub const RELEASE_OUTPUTS: [&str; 5] = ["aether-tui", "aether-observer", "agent-radar-history", "aether-agy-statusline", "aether-worktrees"];
+pub const WINDOWS_RELEASE_OUTPUTS: [&str; 5] = aether_run::windows_release::FILES;
 
 pub(crate) const MAX_OUTPUT: u64 = 128 * 1024 * 1024;
 
@@ -331,13 +332,30 @@ pub(crate) struct OutputStamp {
     pub sha256: Option<String>,
 }
 
-fn release_relative(name: &str) -> PathBuf {
+pub(crate) fn release_outputs(recipe: &str) -> Option<&'static [&'static str]> {
+    match recipe {
+        "release" => Some(&RELEASE_OUTPUTS),
+        aether_run::windows_release::RECIPE => Some(&WINDOWS_RELEASE_OUTPUTS),
+        _ => None,
+    }
+}
+
+pub(crate) fn release_relative(name: &str, recipe: &str) -> PathBuf {
+    if recipe == aether_run::windows_release::RECIPE {
+        let base = if name == "aether-worktrees.exe" { "crates/aether-worktrees" } else { "src-tauri" };
+        return Path::new(base).join("target/x86_64-pc-windows-gnu/release").join(name);
+    }
     let base = if name == "aether-worktrees" { "crates/aether-worktrees" } else { "src-tauri" };
     Path::new(base).join("target/release").join(name)
 }
 
 pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
+    collect_recipe_outputs(checkout, evidence, "release")
+}
+
+pub(crate) fn collect_recipe_outputs(checkout: &Path, evidence: &Path, recipe: &str) -> Result<(), String> {
     use crate::private_state::{private_regular, same_file_state};
+    let files = release_outputs(recipe).ok_or("unsupported release recipe")?;
     let checkout_meta = fs::symlink_metadata(checkout).map_err(|_| "checkout unavailable")?;
     if !checkout_meta.is_dir() || checkout_meta.uid() != unsafe { libc::geteuid() } {
         return Err("checkout directory is unsafe".into());
@@ -347,13 +365,16 @@ pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), S
     if !evidence_meta.is_dir() || evidence_meta.file_type().is_symlink() || evidence_meta.uid() != unsafe { libc::geteuid() }
         || evidence_meta.mode() & 0o077 != 0 { return Err("evidence directory is unsafe".into()); }
     let mut stamps = BTreeMap::new();
-    for name in RELEASE_OUTPUTS {
-        let source = root.join(release_relative(name));
+    for &name in files {
+        let source = root.join(release_relative(name, recipe));
         let (input, before) = open_release_source(&root, &source)?;
         if before.len() > MAX_OUTPUT {
+            if recipe == aether_run::windows_release::RECIPE {
+                return Err("Windows release output exceeds the validated transfer limit".into());
+            }
             verify_release_source(&root, &source, &input, &before)?;
             verify_evidence_directory(evidence, &evidence_meta)?;
-            stamps.insert(name, OutputStamp { bytes: before.len(), sha256: None });
+            stamps.insert(name.to_owned(), OutputStamp { bytes: before.len(), sha256: None });
             continue;
         }
         verify_evidence_directory(evidence, &evidence_meta)?;
@@ -365,6 +386,9 @@ pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), S
         (&input).read_exact(&mut bytes).map_err(|_| "release output copy failed")?;
         verify_release_source(&root, &source, &input, &before)?;
         let digest = aether_run::sha256(&bytes);
+        if recipe == aether_run::windows_release::RECIPE && !aether_run::windows_release::valid_exe(&bytes) {
+            return Err("Windows release output is not a valid x64 PE executable".into());
+        }
         let mut output = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
             .open(&destination).map_err(|_| "release evidence destination already exists")?;
         output.write_all(&bytes).map_err(|_| "release output copy failed")?;
@@ -384,7 +408,7 @@ pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), S
             return Err("release output changed during copy".into());
         }
         verify_release_source(&root, &source, &input, &before)?;
-        stamps.insert(name, OutputStamp { bytes: before.len(), sha256: Some(digest) });
+        stamps.insert(name.to_owned(), OutputStamp { bytes: before.len(), sha256: Some(digest) });
     }
     // Pin the bytes once, before the terminal receipt. A later chunk must
     // not establish a new digest for files modified after the sandbox exited.

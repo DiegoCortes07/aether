@@ -181,7 +181,9 @@ pub(crate) fn internal_loopback_probe(args: &[String]) -> i32 {
 }
 
 pub(crate) fn release_profile(recipe: &str, step: &str) -> Option<&'static str> {
-    (recipe == "release" && step == "verify_release").then_some("AETHER_COMPUTE_CHECKS=1")
+    ((recipe == "release" && step == "verify_release")
+        || (recipe == aether_run::windows_release::RECIPE && step == "verify_release_windows"))
+        .then_some("AETHER_COMPUTE_CHECKS=1")
 }
 
 pub(crate) fn internal_full_verify(args: &[String]) -> i32 {

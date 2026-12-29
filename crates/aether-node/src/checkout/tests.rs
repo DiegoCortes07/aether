@@ -70,6 +70,19 @@ fn shared_git_runner_is_fixed_and_rejects_output_over_its_bound() {
     assert!(git_output(&root.0, &["--version"], 1).is_err());
 }
 
+#[test]
+fn windows_release_collection_rejects_a_non_pe_artifact_before_sealing_outputs() {
+    let root = Temp::new();
+    let evidence = root.0.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = root.0.join("src-tauri/target/x86_64-pc-windows-gnu/release/aether-tui.exe");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"MZ this is not a PE executable").unwrap();
+    assert!(collect_recipe_outputs(&root.0, &evidence, aether_run::windows_release::RECIPE).is_err());
+    assert!(!evidence.join("outputs.json").exists());
+}
+
 struct Temp(PathBuf);
 
 impl Temp {

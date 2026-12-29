@@ -1,6 +1,6 @@
 //! Per-user Linux node protocol and durable attempt coordinator.
 //!
-//! The build role runs only fixed `node scripts/verify.mjs full|release` recipes.
+//! The build role runs only fixed `node scripts/verify.mjs` recipes.
 //! A separate account and policy supervise single-turn Codex tasks.
 
 pub mod agent;
@@ -58,6 +58,8 @@ pub struct ProjectPolicy {
     pub allow_import: bool,
     pub full: bool,
     pub release: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub release_windows: bool,
 }
 
 fn disabled(flag: &bool) -> bool { !*flag }
@@ -76,7 +78,7 @@ impl Config {
         for (id, project) in &self.projects {
             if !lower_hex(id, 64) { return Err("project ids must be 64 lowercase hexadecimal characters".into()); }
             if !project.source_bare.is_absolute() { return Err("sourceBare must be an absolute path".into()); }
-            if !project.full && !project.release { return Err("each allowed project must permit at least one fixed recipe".into()); }
+            if !project.full && !project.release && !project.release_windows { return Err("each allowed project must permit at least one fixed recipe".into()); }
         }
         Ok(())
     }
@@ -134,7 +136,7 @@ impl Response {
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","log","sources","put"]}}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","log","sources","put",aether_run::windows_release::CAPABILITY]}}),
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms, stops_ms } => {
                 let mut reply = json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}});
                 add_machine_facts(&mut reply["result"], *stops_ms);
@@ -169,7 +171,7 @@ fn memory_mib() -> u64 {
 fn available_tools() -> Vec<String> {
     let mut tools = Vec::new();
     if std::env::current_exe().is_ok() { tools.push("aether-node".to_owned()); }
-    for name in ["node", "npm", "git", "cargo", "rustc", "env", "timeout", "loginctl", "systemctl", "systemd-run", "true"] {
+    for name in ["node", "npm", "git", "cargo", "rustc", "x86_64-w64-mingw32-gcc", "env", "timeout", "loginctl", "systemctl", "systemd-run", "true"] {
         if executable(Path::new("/usr/bin").join(name).as_path()) { tools.push(name.to_owned()); }
     }
     tools
@@ -795,10 +797,18 @@ impl Backend for SystemdBackend {
     }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         if run.recipe.name == "full" { isolation::trusted_installation()?; }
+        if run.recipe.name == aether_run::windows_release::RECIPE
+            && !executable(Path::new("/usr/bin/x86_64-w64-mingw32-gcc")) {
+            return Err("missing fixed tool: x86_64-w64-mingw32-gcc".into());
+        }
         self.validate_environment(&run.project)
     }
     fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
         if run.recipe.name == "full" { isolation::supervisor_installation()?; }
+        if run.recipe.name == aether_run::windows_release::RECIPE
+            && !executable(Path::new("/usr/bin/x86_64-w64-mingw32-gcc")) {
+            return Err("missing fixed tool: x86_64-w64-mingw32-gcc".into());
+        }
         self.validate_environment(&run.project)
     }
     fn validate_environment(&self, project: &str) -> Result<(), String> {
@@ -893,7 +903,7 @@ impl Backend for SystemdBackend {
 
     fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, output: File) -> Result<RecipeOutcome, String> {
         use std::time::{Duration, Instant};
-        if !matches!(run.recipe.name.as_str(), "full" | "release") || !idle_limit_allowed(&run.recipe, &run.permit) {
+        if !matches!(run.recipe.name.as_str(), "full" | "release" | aether_run::windows_release::RECIPE) || !idle_limit_allowed(&run.recipe, &run.permit) {
             return Err("unsupported fixed recipe or idle limit".into());
         }
         let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
@@ -972,6 +982,10 @@ impl Backend for SystemdBackend {
                 .arg(format!("NPM_CONFIG_LOGS_DIR={}", home.join("npm-logs").display()))
                 .arg("NPM_CONFIG_OFFLINE=true").arg("NPM_CONFIG_AUDIT=false").arg("NPM_CONFIG_FUND=false")
                 .args(isolation::release_profile(&run.recipe.name, step))
+                .args((run.recipe.name == aether_run::windows_release::RECIPE).then_some([
+                    "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=/usr/bin/x86_64-w64-mingw32-gcc",
+                    "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-static",
+                ]).into_iter().flatten())
                 .arg(program).args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home_dir()).env("XDG_RUNTIME_DIR", runtime_dir())
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
                 .spawn().map_err(|_| "systemd build service unavailable")?;
@@ -1058,12 +1072,13 @@ impl Backend for SystemdBackend {
             if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
         }
         if source_snapshot.validate(checkout).is_err()
-            || (run.recipe.name == "release" && checkout::source_guard::release_outputs_absent(checkout).is_err())
+            || (run.recipe.name == "release" && checkout::source_guard::release_outputs_absent(checkout, "release").is_err())
+            || (run.recipe.name == aether_run::windows_release::RECIPE && checkout::source_guard::release_outputs_absent(checkout, aether_run::windows_release::RECIPE).is_err())
         {
             return Ok(RecipeOutcome::invalid_evidence());
         }
         let terminal_unit = job_unit(&wrapper)?;
-        let verify_step = if full_verify { "verify_full" } else { "verify_release" };
+        let verify_step = if full_verify { "verify_full" } else if run.recipe.name == aether_run::windows_release::RECIPE { "verify_release_windows" } else { "verify_release" };
         let outcome = if full_verify {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
             run_step(verify_step, &terminal_unit, isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?
@@ -1074,8 +1089,8 @@ impl Backend for SystemdBackend {
         if status.success() && source_snapshot.validate(checkout).is_err() {
             return Ok(RecipeOutcome::invalid_evidence());
         }
-        if status.success() && run.recipe.name == "release" {
-            if checkout::collect_release_outputs(checkout, &evidence).is_err()
+        if status.success() && matches!(run.recipe.name.as_str(), "release" | aether_run::windows_release::RECIPE) {
+            if checkout::collect_recipe_outputs(checkout, &evidence, &run.recipe.name).is_err()
                 || source_snapshot.validate(checkout).is_err()
             {
                 return Ok(RecipeOutcome::invalid_evidence());
@@ -1103,6 +1118,7 @@ fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, Stri
     let enabled = match run.recipe.name.as_str() {
         "full" => project.full,
         "release" => project.release,
+        aether_run::windows_release::RECIPE => project.release_windows,
         _ => false,
     };
     if !enabled { return Err("recipe_not_allowed".into()); }
@@ -1110,7 +1126,7 @@ fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, Stri
 }
 
 fn fixed_recipe_shape(run: &Run) -> Result<&'static str, String> {
-    let name = match run.recipe.name.as_str() { "full" => "full", "release" => "release", _ => return Err("recipe_not_allowed".into()) };
+    let name = match run.recipe.name.as_str() { "full" => "full", "release" => "release", aether_run::windows_release::RECIPE => aether_run::windows_release::RECIPE, _ => return Err("recipe_not_allowed".into()) };
     if run.recipe.source != Some(RecipeSource::Project) || !run.recipe.outputs.is_empty() || run.recipe.steps.len() != 1 || run.recipe.steps[0].cwd != "."
         || !run.recipe.steps[0].run.iter().map(String::as_str).eq(["node", "scripts/verify.mjs", name]) {
         return Err("recipe_argv_not_allowed".into());
@@ -1514,5 +1530,30 @@ mod build_unit_tests {
             assert_eq!(name, wrapper);
             Ok(Active)
         }), Ok(Active));
+    }
+
+    #[test]
+    fn windows_release_policy_is_opt_in_and_advertises_its_capability() {
+        let old: ProjectPolicy = serde_json::from_value(json!({"sourceBare":"/srv/repo.git","full":true,"release":false})).unwrap();
+        assert!(!old.release_windows);
+        let enabled: ProjectPolicy = serde_json::from_value(json!({"sourceBare":"/srv/repo.git","full":false,"release":false,"releaseWindows":true})).unwrap();
+        assert!(enabled.release_windows);
+        let hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1 }.to_value();
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::windows_release::CAPABILITY));
+    }
+
+    #[test]
+    fn windows_release_requires_the_project_specific_opt_in() {
+        let id = "a".repeat(32);
+        let limits = aether_run::Limits { time_secs: 60, idle_secs: None, log_mb: 1, recheck_secs: None };
+        let recipe = aether_run::Recipe { recipe: 1, name: aether_run::windows_release::RECIPE.into(), title: "Windows release".into(),
+            kind: aether_run::RecipeKind::Task, source: Some(aether_run::RecipeSource::Project),
+            steps: vec![aether_run::Step { run: vec!["node".into(), "scripts/verify.mjs".into(), aether_run::windows_release::RECIPE.into()], cwd: ".".into(), name: None, tests: false }],
+            limits: limits.clone(), retry: Default::default(), effects: aether_run::Effects::None, recheck: None, outputs: vec![] };
+        let permit = aether_run::Permit { version: 1, run: id.clone(), limits: limits.clone(), retries: Default::default(), effects: aether_run::Effects::None, deadline_ms: u64::MAX };
+        let run = aether_run::Run::new(id, "b".repeat(64), "c".repeat(40), "machine", "owner", recipe, permit).unwrap();
+        let project = |release_windows| ProjectPolicy { source_bare: PathBuf::from("/srv/repo.git"), allow_import: false, full: false, release: false, release_windows };
+        assert_eq!(fixed_recipe(&run, &project(false)), Err("recipe_not_allowed".into()));
+        assert_eq!(fixed_recipe(&run, &project(true)), Ok(aether_run::windows_release::RECIPE));
     }
 }

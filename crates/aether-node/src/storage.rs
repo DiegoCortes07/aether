@@ -1,7 +1,7 @@
 //! Read-only inventory for one sealed Linux build attempt.
 
 use super::{
-    checkout::{OutputStamp, MAX_OUTPUT, RELEASE_OUTPUTS},
+    checkout::{OutputStamp, MAX_OUTPUT, release_outputs},
     private_state::{private_regular, read_tail, safe_directory_chain},
     receipt_matches, owner_matches_policy, read_json, lock, Backend, Identity, Node, Receipt,
 };
@@ -86,8 +86,8 @@ pub(super) fn inspect<B: Backend>(
         "log_bytes":log_bytes,
         "release_files":Value::Null
     });
-    if owner.recipe == "release" {
-        result["release_files"] = release_inventory(&node.state_dir, &dir);
+    if release_outputs(&owner.recipe).is_some() {
+        result["release_files"] = release_inventory(&node.state_dir, &dir, &owner.recipe);
     }
     json!({"rid":rid,"ok":true,"result":result})
 }
@@ -108,18 +108,19 @@ fn private_size(root: &Path, path: &Path) -> Option<u64> {
     private_regular(&meta).then_some(meta.len())
 }
 
-fn release_inventory(root: &Path, dir: &Path) -> Value {
+fn release_inventory(root: &Path, dir: &Path, recipe: &str) -> Value {
+    let Some(files_expected) = release_outputs(recipe) else { return json!({"state":"unknown"}); };
     let evidence = dir.join("evidence");
     if !safe_directory_chain(root, &evidence) { return json!({"state":"unknown"}); }
     let stamps: BTreeMap<String, OutputStamp> = match read_json(&evidence.join("outputs.json")) {
         Ok(value) => value,
         Err(_) => return json!({"state":"unknown"}),
     };
-    if stamps.len() != RELEASE_OUTPUTS.len() || stamps.keys().any(|name| !RELEASE_OUTPUTS.contains(&name.as_str())) {
+    if stamps.len() != files_expected.len() || stamps.keys().any(|name| !files_expected.contains(&name.as_str())) {
         return json!({"state":"unknown"});
     }
     let mut files = serde_json::Map::new();
-    for name in RELEASE_OUTPUTS {
+    for &name in files_expected {
         let Some(stamp) = stamps.get(name) else { return json!({"state":"unknown"}); };
         let valid = match &stamp.sha256 {
             Some(digest) => (1..=MAX_OUTPUT).contains(&stamp.bytes) && super::lower_hex(digest, 64),
@@ -143,6 +144,7 @@ fn release_inventory(root: &Path, dir: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::RELEASE_OUTPUTS;
 
     #[test]
     fn build_log_keeps_plain_lines_and_bounds_expanded_tabs() {
@@ -173,7 +175,7 @@ mod tests {
         }
         write_json_atomic(&evidence, "outputs.json", &stamps).unwrap();
         write_bytes_atomic(&evidence, first, b"x").unwrap();
-        let result = release_inventory(&root, &root);
+        let result = release_inventory(&root, &root, "release");
         assert_eq!(result["state"], "observed");
         assert_eq!(result["files"][first]["copy"], "retained_unverified");
         assert_eq!(result["files"][large]["bytes"], MAX_OUTPUT + 1);

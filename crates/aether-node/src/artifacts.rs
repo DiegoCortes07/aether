@@ -13,12 +13,16 @@ struct ChunkReply<'a> { run: &'a str, attempt: u32, epoch: u64, spec_sha: &'a st
 
 pub(super) fn receive<B: Backend>(node: &Node<B>, rid: u64, run: &str, attempt: u32, epoch: u64, spec_sha: &str, file: &str, offset: u64) -> Value {
     let fail = |reason: &str| json!({"rid":rid,"ok":false,"error":{"code":"denied","reason":reason}});
-    if !valid_run_id(run) || attempt == 0 || epoch == 0 || !lower_hex(spec_sha, 64) || !FILES.contains(&file) { return fail("invalid_artifact_identity"); }
+    if !valid_run_id(run) || attempt == 0 || epoch == 0 || !lower_hex(spec_sha, 64)
+        || !(FILES.contains(&file) || aether_run::windows_release::FILES.contains(&file)) {
+        return fail("invalid_artifact_identity");
+    }
     let _guard = match lock(&node.state_dir.join("serve.lock")) { Ok(guard) => guard, Err(_) => return fail("state_busy") };
     let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
     if !safe_directory_chain(&node.state_dir, &dir) { return fail("attempt_unavailable"); }
     let owner: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return fail("attempt_unavailable") };
-    if owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha || owner.recipe != "release" || !owner_matches_policy(&dir, &owner, &node.config) { return fail("attempt_identity_mismatch"); }
+    let Some(files) = super::checkout::release_outputs(&owner.recipe) else { return fail("attempt_identity_mismatch"); };
+    if !files.contains(&file) || owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha || !owner_matches_policy(&dir, &owner, &node.config) { return fail("attempt_identity_mismatch"); }
     let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(v) => v, Err(_) => return fail("release_not_finished") };
     if !receipt_matches(&receipt, &owner) || receipt.outcome != "ok" || receipt.exit_code != Some(0) { return fail("release_not_approved"); }
     let root = dir.join("evidence");

@@ -115,9 +115,21 @@ fn changed_git_head_or_config_invalidates_the_snapshot() {
 fn release_output_shadow_before_verification_is_rejected() {
     let temp = Temp::new();
     let _snapshot = SourceSnapshot::capture(&temp.0, COMMIT).unwrap();
-    assert!(release_outputs_absent(&temp.0).is_ok());
+    assert!(release_outputs_absent(&temp.0, "release").is_ok());
     let output = temp.0.join("src-tauri/target/release/aether-tui");
     fs::create_dir_all(output.parent().unwrap()).unwrap();
     fs::write(&output, b"old or shadowed binary").unwrap();
-    assert!(release_outputs_absent(&temp.0).is_err());
+    assert!(release_outputs_absent(&temp.0, "release").is_err());
+}
+
+#[test]
+fn windows_release_rejects_preexisting_exe_and_uses_the_cross_target_tree() {
+    let temp = Temp::new();
+    assert!(release_outputs_absent(&temp.0, aether_run::windows_release::RECIPE).is_ok());
+    let output = temp.0.join("src-tauri/target/x86_64-pc-windows-gnu/release/aether-tui.exe");
+    fs::create_dir_all(output.parent().unwrap()).unwrap();
+    fs::write(&output, b"stale executable").unwrap();
+    assert!(release_outputs_absent(&temp.0, aether_run::windows_release::RECIPE).is_err());
+    assert_eq!(super::super::release_relative("aether-worktrees.exe", aether_run::windows_release::RECIPE),
+        std::path::PathBuf::from("crates/aether-worktrees/target/x86_64-pc-windows-gnu/release/aether-worktrees.exe"));
 }

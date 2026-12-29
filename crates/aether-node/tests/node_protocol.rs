@@ -68,7 +68,7 @@ fn setup() -> (Node<FakeBackend>, PathBuf, Run) {
         limits: limits.clone(), retry: RetryBudget::default(), effects: Effects::None, recheck: None, outputs: vec![] };
     let permit = Permit { version: 1, run: run_id.clone(), limits: limits.clone(), retries: RetryBudget::default(), effects: Effects::None, deadline_ms: u64::MAX };
     let run = Run::new(run_id, project.clone(), "b".repeat(40), "machine-1", "owner-1", recipe, permit).unwrap();
-    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true, release_windows: false };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         (project, policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let state_dir = root.join("state");
@@ -92,7 +92,7 @@ fn preflight_busy(node: &Node<FakeBackend>, run: &Run) -> bool {
 
 fn node_with_projects(root: &Path, state_dir: &Path, projects: &[&str]) -> Node<FakeBackend> {
     let source = root.join("bare.git");
-    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true, release_windows: false };
     let config = Config {
         version: 1,
         machine: "machine-1".into(),
@@ -830,7 +830,7 @@ fn restart_with_unresolved_launch_marker_never_starts_the_attempt_twice() {
     drop(node);
     let source = root.join("bare.git");
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
-        (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true })].into_iter().collect() };
+        (run.project.clone(), aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true, release_windows: false })].into_iter().collect() };
     let state_dir = root.join("state");
     let restarted = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();
     assert!(matches!(restarted.handle(request), Response::Status { state, .. } if state == "uncertain"));
@@ -925,7 +925,7 @@ fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
         source_sha: second.source_sha.clone(), destination: second.destination.clone(), recipe_sha, limits: second.permit.limits.clone() }, u64::MAX).unwrap();
     let source = root.join("bare.git");
     let state_dir = root.join("state");
-    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true };
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true, release_windows: false };
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         ("a".repeat(64), policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();

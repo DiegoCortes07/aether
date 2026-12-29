@@ -87,6 +87,7 @@ fn supervisor_requires_host_root_and_the_same_installed_files() {
 #[test]
 fn strict_checks_belong_only_to_the_fixed_verifiers() {
     assert_eq!(release_profile("release", "verify_release"), Some("AETHER_COMPUTE_CHECKS=1"));
+    assert_eq!(release_profile(aether_run::windows_release::RECIPE, "verify_release_windows"), Some("AETHER_COMPUTE_CHECKS=1"));
     for step in ["verify_full", "cargo_fetch_0", "npm_install", "full_loopback_probe"] {
         assert!(release_profile("release", step).is_none());
         assert!(release_profile("full", step).is_none());

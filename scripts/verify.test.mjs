@@ -11,6 +11,7 @@ import { computeFailureReport } from './compute-failure-report.mjs';
 test('short socket scratch is limited to unfiltered Compute full/release on Linux', () => {
   assert.equal(usesComputeSocketTemp(true, 'full', 'linux'), true);
   assert.equal(usesComputeSocketTemp(true, 'release', 'linux'), true);
+  assert.equal(usesComputeSocketTemp(true, 'release-windows', 'linux'), false);
   for (const input of [
     [false, 'full', 'linux'], [true, 'quick', 'linux'], [true, 'build', 'linux'],
     [true, 'full', 'win32'], [true, 'release', 'darwin'],
@@ -147,6 +148,11 @@ test('Compute full and release profiles lock every Cargo command and make full t
     ['build', '--release', '--locked', ...['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline'].flatMap(bin => ['--bin', bin])],
     ['build', '--release', '--locked', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
   ]);
+  const windows = steps('release-windows', [], true);
+  assert.deepEqual(windows.map(([, args]) => args), [
+    ['build', '--release', '--target', 'x86_64-pc-windows-gnu', '--locked', ...['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline'].flatMap(bin => ['--bin', bin])],
+    ['build', '--release', '--target', 'x86_64-pc-windows-gnu', '--locked', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
+  ]);
   assert.deepEqual(steps('full').map(([, args]) => args), [
     ['test'],
     ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'],
@@ -164,6 +170,17 @@ test('release builds the five optimised binaries, and it is what this repository
   ]);
   const project = JSON.parse(fs.readFileSync(new URL('../.aether/project.json', import.meta.url), 'utf8'));
   assert.deepEqual(project.build.steps, [{ run: 'node scripts/verify.mjs release' }]);
+});
+
+test('Windows release is a fixed cross-target build while the Linux release stays unchanged', () => {
+  assert.deepEqual(steps('release-windows'), [
+    ['cargo', ['build', '--release', '--target', 'x86_64-pc-windows-gnu', '--bin', 'aether-tui', '--bin', 'aether-observer', '--bin', 'agent-radar-history', '--bin', 'aether-agy-statusline'], 'src-tauri'],
+    ['cargo', ['build', '--release', '--target', 'x86_64-pc-windows-gnu', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+  ]);
+  assert.deepEqual(steps('release'), [
+    ['cargo', ['build', '--release', '--bin', 'aether-tui', '--bin', 'aether-observer', '--bin', 'agent-radar-history', '--bin', 'aether-agy-statusline'], 'src-tauri'],
+    ['cargo', ['build', '--release', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+  ]);
 });
 
 test('a running .exe is set aside so a release build can replace it, and a working copy stays in its place', { skip: process.platform !== 'win32' }, async (t) => {
@@ -778,7 +795,7 @@ test('verify usage exits without acquiring a slot or running the plan', () => {
     });
     assert.equal(result.status, 2);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'uso: node scripts/verify.mjs quick|full|build|release [-- <argumentos de cargo test>]\n');
+    assert.equal(result.stderr, 'uso: node scripts/verify.mjs quick|full|build|release|release-windows [-- <argumentos de cargo test>]\n');
     assert.deepEqual(fs.readdirSync(dir), []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

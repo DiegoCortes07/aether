@@ -235,10 +235,11 @@ fn stamp_file(root: &Path, path: &Path, total_bytes: &mut u64) -> Result<EntrySt
     })
 }
 
-pub(crate) fn release_outputs_absent(root: &Path) -> Result<(), String> {
+pub(crate) fn release_outputs_absent(root: &Path, recipe: &str) -> Result<(), String> {
     private_root(root)?;
-    for name in super::RELEASE_OUTPUTS {
-        let relative = super::release_relative(name);
+    let files = super::release_outputs(recipe).ok_or("unsupported release recipe")?;
+    for name in files {
+        let relative = super::release_relative(name, recipe);
         let mut current = root.to_path_buf();
         let components: Vec<_> = relative.components().collect();
         for (index, component) in components.iter().enumerate() {

@@ -82,6 +82,13 @@ export function steps(level, extra = [], computeChecks = false) {
       ['cargo', ['build', '--release', ...(computeChecks ? ['--locked'] : []), '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
     ];
   }
+  if (level === 'release-windows') {
+    const target = 'x86_64-pc-windows-gnu';
+    return [
+      ['cargo', ['build', '--release', '--target', target, ...(computeChecks ? ['--locked'] : []), ...RELEASE_BINS.flatMap((bin) => ['--bin', bin])], 'src-tauri'],
+      ['cargo', ['build', '--release', '--target', target, ...(computeChecks ? ['--locked'] : []), '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+    ];
+  }
   return null;
 }
 
@@ -673,7 +680,7 @@ async function main() {
   const computeChecks = process.env.AETHER_COMPUTE_CHECKS === '1' && extra.length === 0;
   const plan = steps(level, extra, computeChecks);
   if (!plan) {
-    console.error('uso: node scripts/verify.mjs quick|full|build|release [-- <argumentos de cargo test>]');
+    console.error('uso: node scripts/verify.mjs quick|full|build|release|release-windows [-- <argumentos de cargo test>]');
     return 2;
   }
 
