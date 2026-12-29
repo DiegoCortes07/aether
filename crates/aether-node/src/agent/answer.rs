@@ -54,7 +54,8 @@ fn said(value: &Value, failed: bool) -> Option<(String, bool)> {
 }
 
 fn plain(text: &str) -> (String, bool) {
-    let mut kept = text.trim().chars().filter(|c| *c == '\n' || !c.is_control());
+    let text = crate::plain::plain(text);
+    let mut kept = text.trim().chars();
     let start: String = kept.by_ref().take(MAX_CHARS).collect();
     let cut = kept.next().is_some();
     (start, cut)

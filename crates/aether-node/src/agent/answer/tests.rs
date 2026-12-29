@@ -48,7 +48,7 @@ fn an_error_of_the_provider_is_not_shown_as_an_answer() {
 
 #[test]
 fn the_text_is_cut_and_loses_its_control_characters() {
-    assert_eq!(plain("  one\u{1b}[31m\r\ntwo\u{0}  "), ("one[31m\ntwo".into(), false));
+    assert_eq!(plain("  one\u{1b}[31m\r\ntwo\u{0}  "), ("one\ntwo".into(), false));
     let (text, cut) = plain(&"ñ".repeat(MAX_CHARS + 1));
     assert_eq!((text.chars().count(), cut), (MAX_CHARS, true));
     assert!(!plain(&"ñ".repeat(MAX_CHARS)).1);

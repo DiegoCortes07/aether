@@ -17,6 +17,7 @@ mod power;
 mod preflight;
 mod progress;
 mod storage;
+mod plain;
 mod private_state;
 pub use progress::Snapshot as BuildProgress;
 

@@ -338,7 +338,7 @@ fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
     let f = Fixture::new("answer");
     let (digest, start) = f.prepare();
     let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
-    for op in ["agent_answer", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    for op in ["agent_answer", "agent_steps", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
     let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
     let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
     let dir = f.0.run_dir(RUN, 1);
@@ -348,6 +348,18 @@ fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
     status.state = "running".into();
     write_status(&dir, &status).unwrap();
     assert_eq!(f.request("agent_answer", &digest)["error"]["reason"], "agent_answer_unavailable");
+    let steps = |sha: &str, after: u64| f.0.handle(serde_json::from_value(json!({
+        "op":"agent_steps","v":1,"rid":5,"run":RUN,"attempt":1,"epoch":1,"spec_sha":sha,"after":after
+    })).unwrap());
+    let end = log.metadata().unwrap().len();
+    assert_eq!(steps(&digest, 0), json!({"rid":5,"ok":true,"result":{
+        "steps":[{"kind":"says","text":"Ready"}],"next":end,"more":false}}));
+    assert_eq!(steps(&digest, end)["result"], json!({"steps":[],"next":end,"more":false}));
+    assert_eq!(steps(&"0".repeat(64), 0)["error"]["reason"], "agent_steps_unavailable");
+    assert_eq!(steps(&digest, end + 1)["ok"], false);
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(steps(&digest, 0)["ok"], false);
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
     status.state = "ended".into();
     status.reason = Some("completed".into());
     status.exit_code = Some(0);

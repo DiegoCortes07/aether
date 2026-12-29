@@ -4,6 +4,7 @@
 //! policy, reads a Codex session file, or resumes an existing conversation.
 
 mod answer;
+mod view;
 mod result;
 mod checkpoint;
 mod events;
@@ -123,6 +124,8 @@ enum Request {
     CheckpointChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_cancel")]
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_steps")]
+    Steps { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, after: u64 },
     #[serde(rename = "agent_answer")]
     Answer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "sources")]
@@ -133,11 +136,11 @@ impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
-        | Self::Preflight { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
+        | Self::Preflight { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
-        | Self::Preflight { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
+        | Self::Preflight { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -187,7 +190,7 @@ impl AgentNode {
                     "result": {
                         "use": 1, "min": 1, "max": 1, "machine": self.policy.machine,
                         "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms,
-                        "caps": ["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel", "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "agent_answer", "sources", "put"]
+                        "caps": ["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel", "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "agent_answer", "agent_steps", "sources", "put"]
                     }
                 }),
                 Err(_) => failure(rid, "denied", "state_changed"),
@@ -299,6 +302,12 @@ impl AgentNode {
             }
             Request::Cancel { run, attempt, epoch, spec_sha, .. } => {
                 self.cancel(rid, &run, attempt, epoch, &spec_sha)
+            }
+            Request::Steps { run, attempt, epoch, spec_sha, after, .. } => {
+                match view::read(self, &run, attempt, epoch, &spec_sha, after) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "denied", "agent_steps_unavailable"),
+                }
             }
             Request::Answer { run, attempt, epoch, spec_sha, .. } => {
                 match answer::read(self, &run, attempt, epoch, &spec_sha) {
