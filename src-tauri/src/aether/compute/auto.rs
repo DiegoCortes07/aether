@@ -21,6 +21,7 @@ use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Dura
 
 pub(in crate::aether) mod chat;
 mod deliver;
+mod repair;
 pub(super) mod live;
 pub(in crate::aether) mod guide;
 #[cfg(test)]

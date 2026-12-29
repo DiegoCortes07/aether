@@ -118,7 +118,8 @@ fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, Stri
     if r.outcome != Some(Outcome::Passed) {
         // Only a build that ran has something to show.
         let log = if r.outcome == Some(Outcome::Failed) { storage::log(db, r, (io.now)(), io.request).unwrap_or_default() } else { String::new() };
-        return Ok(Report::new(false, format!("{what} {of} no terminó bien en la nube: {}.{}", failure(r, lost), wrong(&log))));
+        let invite = if lost { String::new() } else { super::repair::invitation(r) };
+        return Ok(Report::new(false, format!("{what} {of} no terminó bien en la nube: {}.{}{invite}", failure(r, lost), wrong(&log))));
     }
     let done = format!("{what} {of} terminó bien en la nube en {}.", took(r));
     if !release { return Ok(Report::new(true, done)); }

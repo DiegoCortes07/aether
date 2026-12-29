@@ -9,6 +9,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
 | Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
 | Parar | «para lo de la nube» |
 | Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
@@ -20,7 +21,7 @@ Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]`
 La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa.
 
 - **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
-- **Sin nombrar un agente** se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
+- **Sin nombrar un agente** en un encargo normal se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
 - **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether.
 - **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
 - **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
@@ -62,6 +63,12 @@ Una versión anterior del nodo permite seguir trabajando sin esta vista. Para ac
 - **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
 
 Aether no vuelve a lanzar un trabajo ni lo traslada a este PC o a otra máquina. Si se corta una transferencia, puede reanudarla con la misma autorización y el mismo destino. Solo trae resultados automáticamente de encargos aprobados desde el chat. Los manuales se recogen con `/llevar` o `/compilar`.
+
+## Elegir quién corrige un fallo
+
+Si una compilación o verificación de Linux pedida desde el chat termina con un error, el aviso muestra su ID. Desde tu PC puedes elegir **Codex, Claude, Antigravity o Gentle Shell**. Si no indicas cuál o no está disponible, Aether no elige otro. Usa el ID del aviso o de `/nube` (al menos ocho caracteres) y la misma carpeta, rama y commit. El recibo debe indicar un fallo con código de salida distinto de cero. No se aceptan trabajos manuales, cancelados, vencidos ni interrumpidos sin código de salida.
+
+Revisa la nueva tarjeta antes de confirmar por escrito. El ID del trabajo y el commit se muestran en la tarjeta, no en las instrucciones del agente. La tarea indica la receta y el código de salida. Si reconoce un código de error de Rust o una línea de `scripts/verify.mjs`, añade esa pista, no el registro completo. La cuenta del agente puede necesitar otra transferencia del código y consumir cuota. Los cambios vuelven en una rama aparte: no se integran ni se repite la compilación automáticamente.
 
 ## Límites
 

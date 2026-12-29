@@ -246,6 +246,7 @@ impl Cloud {
             "status" => match state {
                 "completed" => build("ended", json!("ok"), json!(0)),
                 "failed" => build("ended", json!("failed"), json!(1)),
+                "timed_out" => build("ended", json!("timed_out"), Value::Null),
                 "lost" => Ok(json!({"state":"not_found","outcome":null,"exit_code":null,"epoch":null,"spec_sha":null})),
                 "mismatch" => Err(("conflict", "attempt_identity_mismatch")),
                 "uncertain" => build("uncertain", Value::Null, Value::Null),

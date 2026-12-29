@@ -47,7 +47,7 @@ pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Action { Status, Agent, Build, Result, Cancel, Prepare, Terminal }
+enum Action { Status, Agent, Build, Result, Cancel, Prepare, Terminal, Repair }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +76,7 @@ pub(in crate::aether) struct Ask(Approval);
 #[derive(Clone)]
 enum Approval {
     /// `until` is the time in this PC when the job is over at the latest.
-    Start { plan: Plan, until: String },
+    Start { plan: Plan, until: String, repair: Option<super::repair::Failure> },
     Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
 }
 
@@ -103,8 +103,9 @@ impl Ask {
 
     /// The card, apart from the sentence.
     fn facts(&self) -> Vec<(&'static str, String)> {
-        let Approval::Start { plan, until } = &self.0 else { return Vec::new() };
+        let Approval::Start { plan, until, repair } = &self.0 else { return Vec::new() };
         let mut facts = Vec::new();
+        if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
         if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
             facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
         }
@@ -178,7 +179,7 @@ fn what(r: &Record) -> String {
 
 const MANUAL_RESULT: &str = "no encontré la autorización del chat para recoger ese trabajo. Consulta el resultado con /llevar o /compilar según corresponda";
 
-fn authorized_origin(db: &Store, root: &Path, id: &str) -> Result<Origin, String> {
+pub(super) fn authorized_origin(db: &Store, root: &Path, id: &str) -> Result<Origin, String> {
     Origin::of(db, id).filter(|origin| origin.root == root).ok_or_else(|| MANUAL_RESULT.into())
 }
 
@@ -369,12 +370,12 @@ impl Aether {
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
-            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel, terminal o prepare) y solo sus parámetros");
+            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
-            Action::Agent | Action::Build => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
             Action::Prepare => self.cloud_installer(&req),
@@ -391,22 +392,36 @@ impl Aether {
 
     fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
         let work = match req.action {
-            Action::Agent => Work::agent(given(&req.agent), given(&req.task).unwrap_or_default())?,
-            _ => Work::Build { level: match given(&req.level) {
+            Action::Repair => None, // Requires a verified receipt from this project.
+            Action::Agent => Some(Work::agent(given(&req.agent), given(&req.task).unwrap_or_default())?),
+            _ => Some(Work::Build { level: match given(&req.level) {
                 None | Some("release") => "release",
                 Some("full") => "full",
                 Some(_) => return Err("el nivel es release (compilar) o full (pasar todas las pruebas)".into()),
-            } },
+            } }),
         };
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let (work, repair) = match work {
+            Some(work) => (work, None),
+            None => {
+                if req.task.is_some() || req.level.is_some() {
+                    return Err("la reparación usa el fallo registrado; no indiques otra tarea ni otro nivel".into());
+                }
+                let id = given(&req.id).ok_or("indica el ID de la compilación fallida que muestra el estado de la nube")?;
+                let agent = given(&req.agent).ok_or("elige Codex, Claude, Antigravity o Gentle Shell para este fallo")?;
+                let (work, failure) = super::repair::request(&db, &repo, &project, id, agent, &io)?;
+                (work, Some(failure))
+            }
+        };
         let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
+        if let Some(failure) = &repair { failure.plan(&plan)?; }
         let danger = plan.danger();
         let until = db.clock(plan.ends_ms);
-        Ok(self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until }))), danger))
+        Ok(self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair }))), danger))
     }
 
     fn cloud_stop(&self, req: &Request) -> Result<ToolOutcome, String> {
@@ -505,7 +520,7 @@ impl Aether {
 
     /// The approved start: everything it does comes after its audit row.
     pub(in crate::aether) fn start_cloud_machine(&self, ask: Ask, ran: &mut bool) -> String {
-        let Ask(Approval::Start { plan, .. }) = ask.clone() else { return "No pude hacerlo: eso no corre en segundo plano".into() };
+        let Ask(Approval::Start { plan, repair, .. }) = ask.clone() else { return "No pude hacerlo: eso no corre en segundo plano".into() };
         let summary = match &plan.job {
             Job::Agent { profile, task } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
             Job::Build { level: "release" } => format!("la compilación en «{}»", plan.machine()),
@@ -515,6 +530,12 @@ impl Aether {
         let started = self.cloud_thread(&machine, &root, &summary,
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
+                if let Some(failure) = &repair {
+                    let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
+                    let (root, project) = engine.cloud_project_of(db, repo.root.to_str())?;
+                    if root != repo.root || project != plan.source.project { return Err(FOLDER.into()); }
+                    failure.recheck(db, repo, &project)?;
+                }
                 let r = launch(db, repo, &plan, io)?;
                 if let Some(engine) = line.engine.upgrade() {
                     // The terminal is optional; an older host or node cannot invalidate the approved job.
