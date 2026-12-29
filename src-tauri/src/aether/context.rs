@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 mod compaction;
 mod disclosure;
-pub(super) use disclosure::{active_tools, turn_header, Cuts, HEADER_BYTES, RECOVERY};
+pub(super) use disclosure::{turn_header, Cuts, ToolList, HEADER_BYTES, RECOVERY};
 mod pressure;
 mod retrieval;
 pub(crate) mod synthesis;

@@ -534,7 +534,7 @@ impl TurnTools {
         tools
     }
 
-    /// Names of the active catalog without materializing every JSON schema (used for `context::active_tools`).
+    /// Names of the active catalog without materializing every JSON schema.
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
         let mut names = native_tools::names_for(plan, extra);
         let split = native_tools::base_tools(plan).len().min(names.len());
@@ -1883,19 +1883,14 @@ impl Aether {
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
-            let has_image_guide = !image_guide.is_empty();
-            let has_purpose = self.thread.portable.has_purpose_access();
-            let has_ui = self.ui_bridge.is_active();
-            let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL)
-                && (has_purpose || !matches!(name, super::purpose::TOOL | super::purpose::RECORD_TOOL))
-                && (has_ui || name != super::visible_context::TOOL)
-                && gate.advertises(name);
-            let active = context::active_tools(catalog.iter().map(String::as_str).filter(|name| visible(name)), &gate);
+            let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
+            let inline = native.runner.inline_tool_schemas();
+            let active = available.prompt(if inline { context::ToolList::InlineSchemas } else { context::ToolList::Names });
             // Only a runner that carries the schemas in its text pays for building every one of them.
-            let schemas = if native.runner.inline_tool_schemas() {
+            let schemas = if inline {
                 let visible_catalog: Vec<Value> = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot)
                     .into_iter()
-                    .filter(|tool| tool["name"].as_str().is_some_and(visible))
+                    .filter(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)))
                     .collect();
                 native_tools::compact_tool_reference(&visible_catalog)
             } else {

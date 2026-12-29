@@ -499,6 +499,8 @@ fn universal_history_tool_pages_only_the_requested_original_in_plan_mode() {
     r.aether.set_plan_mode(true);
     r.aether.say("Recupera el mensaje original con «Folio coral»").unwrap();
     let prompts = r.prompts();
+    let routes = prompts[0].lines().find(|l| l.starts_with("Sources: ")).unwrap();
+    assert!(routes.contains("conversation_recall") && routes.contains("nextOffset"), "{routes}");
     assert!(prompts.last().unwrap().contains("historical_excerpt"));
     assert!(super::super::native_tools::tools_for(true, "").iter().any(|t| t["name"] == "conversation_recall"));
     let call = Call { tool: "conversation_recall".into(), args: serde_json::json!({"conversation":"another"}) };

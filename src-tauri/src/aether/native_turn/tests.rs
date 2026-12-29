@@ -923,6 +923,8 @@ fn explicit_source_pages_keep_the_same_scope_in_the_native_catalog_and_dispatch(
     let reply = r.aether.say("¿Qué contiene el archivo notes.md después de la línea 220?").unwrap().reply;
     assert!(reply.starts_with("Leí el acuerdo.") && reply.contains("Lectura de archivos"), "{reply}");
     assert!(!reader.seen().prompt.contains("EARLY_PAGE"));
+    let prompt = reader.seen().prompt;
+    assert!(prompt.lines().any(|l| l == "Sources: read_file."), "a narrow continuation must not suggest unrelated tools");
     assert_eq!(cards(&r), 0);
 }
 
@@ -2588,6 +2590,10 @@ fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
         let names = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("active catalog");
         assert!(names.contains("read_file") && names.contains("chat_history"), "{names}");
         assert_eq!(names.contains("create_project"), index < 2, "{names}");
+        let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes on resume too");
+        assert!(routes.contains("chat_history") && routes.contains("nextBefore") && routes.contains("nextOffset"), "{routes}");
+        assert!(routes.contains("session_read") && routes.contains("memory_observation"), "{routes}");
+        assert!(!routes.contains("ui_read") && !routes.contains("conversation_recall"), "{routes}");
     }
 }
 
@@ -2618,6 +2624,9 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let normal = fake.seen();
     assert_eq!(normal.system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for("agy")));
     assert!(normal.prompt.contains("Active tools: "), "keeps disclosure header");
+    assert!(normal.prompt.contains("Sources: ") && normal.prompt.contains("chat_history"), "routes survive lazy schema loading");
+    assert!(!normal.prompt.lines().find(|l| l.starts_with("Active tools: ")).unwrap().contains("stop_agent"),
+        "the inline schema already lists each tool");
     assert!(normal.prompt.contains("Tool schemas (required params marked *"), "appends inline schemas");
     assert!(normal.prompt.contains("- search(folder*:str, pattern*:str") && normal.prompt.contains("- stop_agent(target:str, targets:str[])"), "{}", normal.prompt);
 
@@ -2625,6 +2634,7 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     r.aether.say("describe el plan").unwrap();
     let plan = fake.seen();
     assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "plan mode removes mutating schemas");
+    assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
 }
 
 #[test]

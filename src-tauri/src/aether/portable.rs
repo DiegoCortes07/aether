@@ -418,6 +418,16 @@ impl State {
 
     pub fn has_selection(&self) -> bool { self.0.lock().unwrap().selection.is_some() }
 
+    /// Mirror the precedence in page() without reading any message text.
+    pub fn has_recall_page(&self) -> bool {
+        let journal = self.0.lock().unwrap();
+        match &journal.selection {
+            Some(Ok(selection)) => !selection.is_empty(),
+            Some(Err(_)) => false,
+            None => journal.original.as_ref().is_some_and(|text| !text.is_empty()),
+        }
+    }
+
     pub fn clear_recall(&self) {
         let mut journal = self.0.lock().unwrap();
         journal.original = None;

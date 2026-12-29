@@ -613,6 +613,22 @@ impl Aether {
         self.web.lock().unwrap().tainted_by_web
     }
 
+    /// Disclosure only. Snapshot the existing turn decision; never probe a
+    /// provider or reload settings to build a list. Dispatch rechecks policy.
+    pub(in crate::aether) fn web_tool_filter(&self) -> impl Fn(&str) -> bool {
+        let state = self.web.lock().unwrap();
+        let local = !state.tainted_by_web;
+        let web = state.turn.is_some() && state.block_reason.is_none()
+            && !state.local_read_tainted && state.ask_prompt.is_none();
+        let search = web && state.searches_used < MAX_WEB_SEARCHES_PER_TURN;
+        let fetch = web && state.fetches_used < MAX_WEB_FETCHES_PER_TURN;
+        move |name| match name {
+            TOOL => search,
+            FETCH => fetch,
+            _ => local,
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::aether) fn mark_web_taint(&self) {
         self.web.lock().unwrap().tainted_by_web = true;

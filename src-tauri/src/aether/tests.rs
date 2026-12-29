@@ -7452,6 +7452,9 @@ fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine(
     assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
     let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
     assert!(tools.contains("read_file") && tools.contains("chat_history"), "{tools}");
+    let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes in the envelope");
+    assert!(routes.contains("chat_history") && routes.contains("memory_projects") && routes.contains("session_list"), "{routes}");
+    assert!(!routes.contains("ui_read") && !routes.contains("conversation_recall"), "{routes}");
 }
 
 #[test]
