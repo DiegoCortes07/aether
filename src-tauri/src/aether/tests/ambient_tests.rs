@@ -421,3 +421,37 @@ fn twenty_agents_across_many_projects_scale_honestly_under_overview_focused_and_
     assert!(!minimal.contains("## Remembered about projects") && !minimal.contains("## Background Git"), "{minimal}");
     assert!(minimal.contains("## Open alerts") && minimal.contains("Waiting at their own permission prompt"), "{minimal}");
 }
+
+#[test]
+fn named_harness_status_query_focuses_that_harness_without_catching_ordinary_prose_or_web_queries() {
+    let now = crate::collector::now_ms();
+    let seq = Arc::new(Seq {
+        replies: Mutex::new(vec![r#"{"say":"Entendido."}"#.to_owned(); 4].into()),
+        prompts: Mutex::default(),
+    });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let mut claude = AgentEvent::new(Agent::Claude, "claude-1111", now, Kind::Prompt);
+        claude.project = Some("C:/work/compiler".into());
+        claude.text = Some("Revisar el compilador".into());
+        store.push(claude);
+        let mut codex = AgentEvent::new(Agent::Codex, "codex-2222", now, Kind::Prompt);
+        codex.project = Some("C:/work/frontend".into());
+        codex.text = Some("CODEX_OTHER_TASK".into());
+        store.push(codex);
+    });
+
+    r.aether.say("¿Qué está haciendo Claude?").unwrap();
+    r.aether.say("¿Qué hace este botón?").unwrap();
+    r.aether.say("¿Cómo va el diseño?").unwrap();
+    r.aether.say("Busca en internet qué novedades trae Claude").unwrap();
+
+    let prompts = r.prompts();
+    let claude_world = section(&prompts[0], "world");
+    assert!(claude_world.contains("Revisar el compilador"), "{claude_world}");
+    assert!(!claude_world.contains("CODEX_OTHER_TASK"), "unrelated harness must stay out:\n{claude_world}");
+
+    for (idx, label) in [(1, "botón"), (2, "diseño"), (3, "web query")] {
+        let w = section(&prompts[idx], "world");
+        assert!(!w.contains("Revisar el compilador") && !w.contains("CODEX_OTHER_TASK"), "{label} must stay Minimal:\n{w}");
+    }
+}

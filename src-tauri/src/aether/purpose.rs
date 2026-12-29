@@ -192,8 +192,10 @@ impl Aether {
         }
         // On fleet Overview or Turn 1 of a new saved conversation with >= 1 open purpose,
         // emit a compact <= 3-line `<purpose_index>` even when phrasing misses keywords.
+        // Skip unsolicited injection on explicit web queries so local purpose titles never taint web_search/web_fetch.
+        let is_web_turn = super::research::is_explicit_web_turn(text) || super::research::explicit_web_request(text);
         let is_first_turn = db.conversation_turns(&scope.chat, 2).len() <= 1;
-        if fleet_overview || is_first_turn {
+        if !is_web_turn && (fleet_overview || is_first_turn) {
             let mut pending = select::pending(&book);
             if !pending.is_empty() {
                 pending.sort_by_key(|&i| {

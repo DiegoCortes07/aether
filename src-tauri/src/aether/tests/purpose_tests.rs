@@ -734,3 +734,22 @@ fn new_conversation_turn_one_and_overview_emit_compact_purpose_index_and_goal_pr
     assert!(!return_prompt.contains("UNRELATED_BETA_SESSION"), "goal_project must omit unrelated project:\n{return_prompt}");
     assert!(return_prompt.contains("## Background Git") && return_prompt.contains("fixture-branch"), "goal_project must resolve Git:\n{return_prompt}");
 }
+
+#[test]
+fn turn_one_explicit_web_search_does_not_inject_purpose_index_or_taint_web_calls() {
+    let r = chat();
+    record_through_model(&r, "Quiero configurar el servidor satelital", vec![
+        serde_json::json!({"op":"upsert_goal","title":"Configurar servidor satelital"}),
+    ]);
+
+    r.aether.new_conversation().unwrap();
+    let calls = super::web_research_tests::fake(&r, Ok(super::web_research_tests::sample()));
+    let web_call = serde_json::json!({"calls":[{"tool":"web_search","args":{"query":"RFC HTTP 3"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([web_call, r#"{"say":"HTTP/3 está definido en RFC 9114."}"#.into()]);
+    let before = r.prompts().len();
+    let reply = r.aether.say("Investiga en internet qué RFC define HTTP/3").unwrap().reply;
+    let prompts = r.prompts();
+    assert!(!prompts[before].contains("<purpose_index>"), "explicit web turn must not inject unsolicited <purpose_index>:\n{}", prompts[before]);
+    assert_eq!(*calls.lock().unwrap(), ["RFC HTTP 3"], "web_search must not be tainted by open purposes on Turn 1");
+    assert!(reply.contains("RFC 9114") && reply.contains("NASA"), "{reply}");
+}

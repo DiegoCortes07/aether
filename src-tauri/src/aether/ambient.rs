@@ -1,6 +1,6 @@
 //! Which already-observed work belongs in this turn's prompt. This is not an access check:
 //! tools, code targets, action guards and the underlying Radar snapshot keep their full inputs.
-use super::{context::work_state, snapshot};
+use super::{context::work_state, prefetch, research, snapshot, thread};
 use crate::assistant::{self, SessionRow};
 use crate::persistence::{Memory, ProjectMemory};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -127,6 +127,54 @@ fn matches_project_basename(padded_tokens: &str, words_folded: &HashSet<String>,
         || (is_distinctive_basename(base) && words_folded.contains(base))
 }
 
+/// Sessions matching an explicitly named harness/agent in an agent-status query
+/// (e.g. "¿Qué está haciendo Claude?" or "¿Cómo va Gentle Shell?"), never ordinary prose
+/// and never explicit web searches about a CLI product.
+fn named_harness_sessions(user: &str, padded_tokens: &str, rows: &[SessionRow]) -> HashSet<String> {
+    if research::is_explicit_web_turn(user) || !prefetch::asks_about_an_agent(user) {
+        return HashSet::new();
+    }
+    let has = |cue: &str| padded_tokens.contains(&format!(" {cue} "));
+    let mut matched = HashSet::new();
+    let mut add_matching = |pred: &dyn Fn(&SessionRow) -> bool| {
+        for row in rows {
+            if pred(row) {
+                matched.insert(row.id.clone());
+            }
+        }
+    };
+    for source in ["claude", "codex", "pi", "agy", "opencode"] {
+        let hit = thread::harness_words(source).iter().any(|w| has(w))
+            || (source == "pi" && has("pi"))
+            || (source == "opencode" && has("open code"));
+        if !hit {
+            continue;
+        }
+        match source {
+            "pi" => add_matching(&|r| {
+                r.source.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("gentle-shell") || s.eq_ignore_ascii_case("pi"))
+            }),
+            "opencode" => add_matching(&|r| {
+                r.agent.eq_ignore_ascii_case("opencode")
+                    || r.source.as_deref().is_some_and(|s| s.to_ascii_lowercase().contains("opencode"))
+            }),
+            other => add_matching(&|r| {
+                r.agent.eq_ignore_ascii_case(other)
+                    || r.source.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(other))
+            }),
+        }
+    }
+    for family in ["gemini", "deepseek"] {
+        if has(family) {
+            add_matching(&|r| {
+                r.agent.eq_ignore_ascii_case(family)
+                    || r.model.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains(family))
+            });
+        }
+    }
+    matched
+}
+
 impl Ambient {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn for_turn(
@@ -191,7 +239,9 @@ impl Ambient {
         });
 
         // (1) Explicit fleet/overview phrases when no single folder or tag narrows it -> Overview.
-        if !narrowed_by_tag_or_id
+        // Never pull local fleet/audit context into an explicit web-search turn.
+        if !research::is_explicit_web_turn(user)
+            && !narrowed_by_tag_or_id
             && !narrowed_by_single_folder
             && (asks_fleet_overview(&folded) || mentions_hosted_terminal)
         {
@@ -223,6 +273,12 @@ impl Ambient {
                 }
             }
             return Self::expand_focused(folder_sessions, explicit_projects, rows, snapshot, now);
+        }
+
+        // Explicit named harness/agent status query (e.g. "¿Qué está haciendo Claude?") -> Focused on that harness.
+        let harness_sessions = named_harness_sessions(user, &padded_tokens, rows);
+        if !harness_sessions.is_empty() {
+            return Self::expand_focused(harness_sessions, BTreeSet::new(), rows, snapshot, now);
         }
 
         // (4) Active `goal_project` or `held_folder` (`Via::Thread`) -> Focused (project Mental Desk).
