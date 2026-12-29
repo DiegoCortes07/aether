@@ -1487,14 +1487,9 @@ pub(super) fn is_local_memory_write(name: &str) -> bool {
 /// reads and the summary of its `Tool` event.
 pub(crate) const PLAN_REFUSAL: &str = "modo plan activo: AETHER solo puede leer, así que esta herramienta no se ejecutó (el usuario lo desactiva con Shift+Tab o /plan)";
 
-/// What the prompt adds while plan mode is on, so the model plans instead of trying (S14). Fixed text: no data of the
-/// world or the user's files.
-fn plan_rules() -> String {
-    format!(
-        "\nPLAN MODE IS ON (the user's choice for this session): you may only read. Call only these read-only tools: {}. Never call a tool that writes, starts, messages, stops, hides, deletes, saves or dispatches: Radar refuses it before the user is asked. Investigate what you need, then answer with a concrete plan: the steps you would take, with which tool and arguments, and what the user would have to confirm. The user leaves plan mode with Shift+Tab or /plan.\n",
-        READ_ONLY_TOOLS.join(", "),
-    )
-}
+/// The active list already applies the plan gate and can be narrower still.
+/// Repeating READ_ONLY_TOOLS here would offer sources unavailable this turn.
+const PLAN_RULES: &str = "\nPLAN MODE IS ON (the user's choice for this session): call only read-only tools marked active. Never call a tool that writes, starts, messages, stops, hides, deletes, saves or dispatches: Radar refuses it before the user is asked. Investigate what you need, then answer with a concrete plan: the steps you would take, with which tool and arguments, and what the user would have to confirm. The user leaves plan mode with Shift+Tab or /plan.\n";
 
 /// A last line of defence in the instructions' own words, appended when the model tried a native tool anyway.
 const NO_NATIVE_TOOLS: &str = "
@@ -4288,7 +4283,7 @@ impl Aether {
             let last = last || (step > 1 && reading_turn && !acted && TEST_FINAL_READ.with(std::cell::Cell::get));
             let limit = engine.input_limit(sticky);
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
-            let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
+            let plan = if self.plan.load(Ordering::SeqCst) { PLAN_RULES } else { "" };
             let progress = progress_block(step, &notes);
             // The refusal is said on the step right after the answer that gave up, never on later ones (it would go stale).
             let retry = std::mem::take(&mut retry_note);

@@ -2593,7 +2593,9 @@ fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
         assert_eq!(names.contains("create_project"), index < 2, "{names}");
         let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes on resume too");
         assert!(routes.contains("chat_history") && routes.contains("nextBefore") && routes.contains("nextOffset"), "{routes}");
-        assert!(routes.contains("session_read") && routes.contains("memory_observation"), "{routes}");
+        assert!(routes.contains("session_read") && !routes.contains("memory_observation"), "{routes}");
+        assert!(names.contains("memory_status") && !names.contains("memory_search") && !names.contains("memory_save"),
+            "no Engram client on this host: offer diagnostics, not project data");
         assert!(!routes.contains("ui_read") && !routes.contains("conversation_recall"), "{routes}");
     }
 }
@@ -2636,6 +2638,8 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let plan = fake.seen();
     assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "plan mode removes mutating schemas");
     assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
+    assert!(plan.prompt.contains("PLAN MODE IS ON") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));
+    assert!(!plan.prompt.contains("- memory_search(") && plan.prompt.contains("- memory_status("));
 }
 
 #[test]

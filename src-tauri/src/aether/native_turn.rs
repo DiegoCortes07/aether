@@ -1830,7 +1830,6 @@ impl Aether {
     /// would have without it: the envelope loop, with the inputs it was given.
     pub(super) fn native_branch(&self, t: NativeTurn<'_>) -> Option<Result<String, AssistantError>> {
         let native = self.native_engine(t.engine)?;
-        let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let image_guide = self.image_prompt(t.engine, native.id, &native.model);
@@ -1880,7 +1879,8 @@ impl Aether {
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
-            let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
+            let plan = if self.plan.load(Ordering::SeqCst) { super::PLAN_RULES } else { "" };
+            let read_only = gate.is_read_only_only() || !plan.is_empty();
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());

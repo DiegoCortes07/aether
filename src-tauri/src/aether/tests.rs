@@ -6236,7 +6236,10 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
         // The model reads why, and every prompt of the turn says plan mode is on.
         let prompts = r.prompts();
         assert!(prompts[1].contains(&format!("refused: {PLAN_REFUSAL}")), "{tool}: {}", prompts[1]);
-        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("Call only these read-only tools: session_list")), "{tool}");
+        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("only read-only tools marked active")), "{tool}");
+        let names = prompts[0].lines().find_map(|s| s.strip_prefix("Active tools: ")).unwrap();
+        assert!(names.contains("session_list") && !names.split(',').any(|name| name == tool), "{names}");
+        assert!(!prompts[0].contains(&READ_ONLY_TOOLS.join(", ")), "do not offer a second, unfiltered list");
     }
 }
 
@@ -7443,7 +7446,10 @@ fn u5_block(prompt: &str) -> Option<serde_json::Value> {
 
 #[test]
 fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine() {
+    use self::memory_tests::{ctx, page, FakeMemory};
     let r = rig(&[r#"{"say":"Hecho."}"#], none());
+    let client = FakeMemory::new(Ok(page(vec![])), Ok(ctx("unused")));
+    r.aether.set_memory_client(client.clone());
     r.on_the_claude_code_engine();
     r.aether.say("mira").unwrap();
     let prompt = &r.prompts()[0];
@@ -7451,9 +7457,11 @@ fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine(
     let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
     assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
     let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
-    assert!(tools.contains("read_file") && tools.contains("chat_history"), "{tools}");
+    assert_eq!(tools, "catalog above");
     let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes in the envelope");
-    assert!(routes.contains("chat_history") && routes.contains("memory_projects") && routes.contains("session_list"), "{routes}");
+    assert!(routes.contains("read_file") && routes.contains("chat_history") && routes.contains("session_list"), "{routes}");
+    assert!(routes.contains("memory_projects") && routes.contains("memory_observation"), "{routes}");
+    assert!(client.calls().is_empty(), "building a guide must not query Engram");
     assert!(!routes.contains("ui_read") && !routes.contains("conversation_recall"), "{routes}");
 }
 

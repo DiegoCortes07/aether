@@ -18,11 +18,13 @@ Lead with the current decision or preference. Include the recorded reason and bl
 
 The model gets a **Sources** line on turns with relevant reads. It is built from the current turn, not from a fixed number of tools. Use the shortest applicable route; don't call every source. The current availability notice takes precedence over examples in the shared instructions or a cached schema.
 
+Plan mode applies the same availability checks to its read-only catalog. No attached Engram client means no project-memory route, even though the diagnostic `memory_status` may still be available. Listing a configured route does not assert that the service is online, and never grants permission.
+
 | Missing fact | Where to look |
 |---|---|
 | What was said in **this** chat? | `chat_history` for saved messages. Browse without arguments or pass a distinctive `query`. Follow `nextBefore` as `before`; for a cut message use its `id` and continue with `offset=nextOffset`. |
 | Which original words did this request refer to? | `conversation_recall` only when an original was selected; follow `nextOffset`. Incomplete quotations are not a handoff. |
-| What did we decide in another chat? | `purpose_read` for scoped saved decisions, not a transcript browser. An empty page with a cursor is not the end. |
+| What did we decide in another chat? | `purpose_read` for scoped saved decisions, not a transcript browser. Pass `nextCursor` as `cursor` even after an empty page. |
 | What does the project remember? | Resolve the exact Engram key with `memory_projects` if needed, then use context, search and the full observation. Do not guess the project from a folder name. |
 | What did an agent actually do? | Check capture limits with `source_coverage` if unclear. Use the session ID or find it with `session_list`, inspect `session_read` and check artifacts or verification receipts. |
 

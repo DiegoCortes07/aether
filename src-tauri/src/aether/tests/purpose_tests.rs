@@ -439,7 +439,9 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     let prompt_with_active = r.prompts().into_iter().rev().nth(1).unwrap();
     assert!(prompt_with_active.contains("Active tools:") && prompt_with_active.contains("purpose_read") && prompt_with_active.contains("purpose_record"), "{prompt_with_active}");
     let routes = prompt_with_active.lines().find(|l| l.starts_with("Sources: ")).unwrap();
-    assert!(routes.contains("purpose_read") && routes.contains("memory_search"), "{routes}");
+    assert!(routes.contains("purpose_read") && routes.contains("nextCursor"), "{routes}");
+    assert!(!routes.contains("memory_search"), "saved chat decisions do not need an Engram client: {routes}");
+    assert!(prompt_with_active.lines().any(|l| l.starts_with("Inactive this turn: ") && l.contains("memory_search")));
 
     *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Ok."}"#.into()]);
     r.aether.say("Gracias").unwrap();

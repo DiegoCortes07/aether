@@ -33,12 +33,16 @@ impl Aether {
         let recall = self.thread.portable.has_recall_page();
         let ui = self.ui_bridge.is_active();
         let history = self.assistant.memory().is_some() && !self.is_chat_excluded();
+        // Configuration only. A health check would introduce I/O and a live
+        // client can still report unavailable; memory_status is diagnostic.
+        let engram = self.memory_client.lock().unwrap().is_some();
         let (names, hidden) = catalog.iter().map(String::as_str)
             .filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
             .partition(|&name| gate.advertises(name) && web(name) && match name {
                 chat_history::TOOL => history,
                 "conversation_recall" => recall,
                 purpose::TOOL | purpose::RECORD_TOOL => purposes,
+                "memory_projects" | "memory_context" | "memory_search" | "memory_observation" | "memory_save" => engram,
                 visible_context::TOOL => ui,
                 image_reading::TOOL => image_guide,
                 _ => true,
@@ -58,9 +62,6 @@ impl ActiveTools<'_> {
             // Don't repeat an entire catalog, especially at a page boundary.
             ToolList::Envelope if self.hidden.len() < self.names.len() => {
                 out.push_str("catalog above");
-                if self.contains("read_file") && self.contains(chat_history::TOOL) {
-                    out.push_str(" (including read_file,chat_history)");
-                }
                 if !self.hidden.is_empty() {
                     out.push_str("\nInactive this turn: ");
                     out.push_str(&self.hidden.join(","));
@@ -72,11 +73,11 @@ impl ActiveTools<'_> {
         // Use fixed labels, never project names, user text or tool responses.
         // Independent entries also work for a single-source continuation.
         let routes: &[(&[&str], &str)] = &[
-            (&[chat_history::TOOL], "this chat, not logs: chat_history (optional query; repeat with before=nextBefore even if empty; open by id alone, offset=matchOffset or nextOffset)"),
+            (&[chat_history::TOOL], "this chat, not logs: chat_history (optional query; repeat with before=nextBefore even if empty; open by id without query, offset=matchOffset or nextOffset)"),
             (&["conversation_recall"], "requested originals: conversation_recall (offset=nextOffset)"),
-            (&[purpose::TOOL], "decisions across saved chats: purpose_read(query)"),
+            (&[purpose::TOOL], "decisions across saved chats: purpose_read(query; cursor=nextCursor)"),
             (&["memory_projects", "memory_context", "memory_search", "memory_observation"],
-                "Engram: memory_projects → memory_context → memory_search → memory_observation (exact project key)"),
+                "Engram: memory_projects if key unknown; exact project for memory_context → memory_search → memory_observation(id)"),
             (&["source_coverage"], "capture limits: source_coverage"),
             (&["session_list", "session_read"], "agent logs: session_list → session_read(sessionId, view=index)"),
             (&["verification_status"], "receipts: verification_status"),
