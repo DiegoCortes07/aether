@@ -352,6 +352,10 @@ pub(super) fn host_agent(s: &crate::terminal::protocol::SessionInfo) -> (&str, &
 pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::protocol::SessionInfo], now: u64) {
     for s in hosted {
         let id = host_row_id(s);
+        let cloud = s.program == crate::terminal::protocol::PROGRAM_CLOUD;
+        // A closed SSH view says nothing about the remote job. It must not
+        // replace live telemetry or hide a newer view of the same run.
+        if cloud && !s.alive { continue; }
         let (agent, cwd) = host_agent(s);
         if let Some(row) = radar.rows.iter_mut().find(|r| r.id == id) {
             if s.program == crate::terminal::console::PROGRAM_SHELL {
@@ -367,7 +371,7 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             continue;
         }
         radar.rows.push(RadarRow {
-            id, depth: 0, agent: agent.into(), source: None,
+            id, depth: 0, agent: if cloud { crate::assistant::clean(&s.title, 64) } else { agent.into() }, source: None,
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),

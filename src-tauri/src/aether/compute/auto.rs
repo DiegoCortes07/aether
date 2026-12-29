@@ -177,14 +177,16 @@ struct Origin {
     branch: Option<String>,
     #[serde(default)]
     steps: bool,
+    #[serde(default)]
+    terminal: bool,
 }
 
 impl Origin {
     fn path(db: &Store, id: &str) -> PathBuf { db.dir.join("chat").join(format!("{id}.json")) }
 
-    fn save(db: &Store, id: &str, source: &Source, steps: bool) -> Result<(), String> {
+    fn save(db: &Store, id: &str, source: &Source, steps: bool, terminal: bool) -> Result<(), String> {
         store::private_dir(&db.dir.join("chat"))?;
-        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone(), steps }).to_string();
+        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone(), steps, terminal }).to_string();
         private::publish(&Self::path(db, id), |file| file.write_all(text.as_bytes()).map_err(|_| "no se pudo guardar el encargo".into()))
     }
 
@@ -431,7 +433,9 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     }
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
     let steps = r.agent().is_some() && checked.caps.iter().any(|cap| cap == "agent_steps");
-    Origin::save(db, &id, source, steps)?;
+    let terminal = r.agent().is_some() && ["attach", "agent_visit"].iter()
+        .all(|name| checked.caps.iter().any(|cap| cap == name));
+    Origin::save(db, &id, source, steps, terminal)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         // Once the order may have left, what became of it is asked and never assumed.
         let r = db.lookup(&source.project, &id)?;

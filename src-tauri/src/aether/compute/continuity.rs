@@ -392,6 +392,7 @@ pub(super) fn command(
 pub(super) enum Query<'a> {
     Events,
     Steps { after: u64 },
+    Visit,
     /// The last words of an agent that stopped, however it ended.
     Answer,
     Offer(results::Kind),
@@ -410,7 +411,7 @@ pub(super) fn query(
         return Err("El seguimiento se cerró localmente. No se contactó al equipo.".into());
     }
     let target = match &action {
-        Query::Events | Query::Answer | Query::Steps { .. } => bound_target(&current)?,
+        Query::Events | Query::Answer | Query::Visit | Query::Steps { .. } => bound_target(&current)?,
         Query::Offer(kind) | Query::Chunk { kind, .. } => kind.target(db, &current)?,
     };
     let rid = RID.fetch_add(1, Ordering::Relaxed);
@@ -421,6 +422,7 @@ pub(super) fn query(
             body["op"] = json!("agent_events");
             body["after"] = json!(0);
         }
+        Query::Visit => body["op"] = json!("agent_visit"),
         Query::Steps { after } => {
             body["op"] = json!("agent_steps");
             body["after"] = json!(after);

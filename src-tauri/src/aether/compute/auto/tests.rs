@@ -458,6 +458,33 @@ fn the_code_continues_after_a_cut_and_nothing_runs_without_it() {
 }
 
 #[test]
+fn finish_reads_a_burst_longer_than_one_poll_before_publishing_turn_end() {
+    use crate::{model::Kind, store::EventStore};
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push("agent_steps");
+    let plan = ask(&cloud, &mut db, &Work::agent(Some("claude"), "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let events = EventStore::new(64);
+    cloud.then(0, "completed");
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] != "agent_steps" { return cloud.reply(machine, body); }
+        let n = body["after"].as_u64().unwrap() + 1;
+        assert!(n <= 3);
+        Ok(json!({"ok": true, "rid": body["rid"], "result": {
+            "steps":[{"kind":"says", "text":format!("p{n}")}], "next":n, "more":n < 3
+        }}))
+    };
+    let end = cloud.with(|io| follow(&mut db, &repo, &cloud.project, r.id(), &Io {
+        request: &request, events: Some(&events), ..*io
+    })).unwrap();
+    assert!(matches!(end, End::Done(done) if done.outcome == Some(Outcome::Passed)));
+    let seen = events.snapshot();
+    assert_eq!(seen.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>(), ["p1", "p2", "p3"]);
+    assert_eq!(seen.last().unwrap().kind, Kind::TurnEnd);
+}
+
+#[test]
 fn live_steps_use_the_approved_route_and_replay_after_the_observer_clears() {
     use crate::{model::Kind, store::EventStore};
     let (cloud, mut db) = lab(VM);

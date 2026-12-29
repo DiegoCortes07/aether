@@ -128,7 +128,7 @@ fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
 
     h.aether.set_plan_mode(true);
     cloud.seen.take();
-    for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"})] {
+    for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"}), json!({"action":"terminal"})] {
         assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
     }
     let status = answered(&h, &cloud, json!({"action":"status"}));
@@ -270,4 +270,29 @@ fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now).unwrap();
     assert_eq!(h.aether.cloud_machine_prompt("para eso"), guide::GUIDE);
     drop(ticket);
+}
+
+#[test]
+fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
+    let (h, cloud, _) = rig();
+    let refused = |args| match direct(&h, &cloud, args) { Direct::Refused(why) => why, other => panic!("{other:?}") };
+    let none = refused(json!({"action":"terminal"}));
+    assert!(none.contains("no hay un agente"), "{none}");
+    assert!(!sent(&cloud));
+    let call = json!({"action":"terminal","task":"try typing"});
+    assert!(refused(call).contains("solo la carpeta"), "no input for the assistant");
+    assert!(!sent(&cloud));
+}
+
+#[test]
+fn only_a_positive_finished_visit_has_something_new_to_deliver() {
+    for bad in [json!({"state":"completed","visit":10001}), json!({"state":"completed","visit":"1"}),
+        json!({"state":"completed","visit":2,"run":"other"}), json!({"state":"ended","visit":1})] {
+        assert!(visits::parse(bad).is_err());
+    }
+    for state in ["running","unavailable"] {
+        assert_eq!(visits::parse(json!({"state":state,"visit":1})).unwrap().complete(), None);
+    }
+    assert_eq!(visits::parse(json!({"state":"completed","visit":0})).unwrap().complete(), None);
+    assert_eq!(visits::parse(json!({"state":"completed","visit":2})).unwrap().complete(), Some(2));
 }

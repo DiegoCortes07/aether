@@ -30,6 +30,26 @@ fn lines(r: &Radar) -> Vec<String> {
 // ---------- radar ----------
 
 #[test]
+fn leaving_a_cloud_view_does_not_end_the_remote_agent() {
+    let id = "cloud-0123456789abcdef0123456789abcdef";
+    let mut remote = ev(id, Kind::Message, NOW);
+    remote.source = Some("cloud:Claude@nube".into());
+    let mut board = radar(&[remote], NOW, Coverage::Live);
+    let before = board.rows[0].state;
+    let mut host = crate::terminal::protocol::SessionInfo {
+        id: "host".into(), program: "cloud".into(), title: "Claude @nube".into(), cwd: "/app".into(),
+        linked_session_id: Some(id.into()), started_ms: NOW, alive: false,
+        exit_code: Some(255), idle_ms: None, agents: Vec::new(),
+    };
+    reconcile_hosted(&mut board, &[host.clone()], NOW);
+    assert_eq!(board.rows[0].state, before);
+    let mut empty = radar(&[], NOW, Coverage::Live);
+    host.alive = true;
+    reconcile_hosted(&mut empty, &[host], NOW);
+    assert_eq!(empty.rows[0].agent, "Claude @nube");
+}
+
+#[test]
 fn only_cloud_runs_show_the_machine_and_keep_their_link_id() {
     let id = "cloud-0123456789abcdef0123456789abcdef";
     let mut remote = ev(id, Kind::Message, NOW);

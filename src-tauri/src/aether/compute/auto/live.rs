@@ -63,7 +63,8 @@ impl<'a> Feed<'a> {
 
     pub(in crate::aether::compute) fn finish(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
         if r.phase != Phase::Ended || r.agent().is_none() { return; }
-        // One last bounded read for records written between the last pulse and exit.
+        // At exit there is no more cancellation to service. Allow a final burst,
+        // but cap both the page count and time spent on an untrusted 'more'.
         self.read(db, r, now, request);
         if self.started {
             let mut end = self.event(r, now(), Kind::TurnEnd);
@@ -79,8 +80,10 @@ impl<'a> Feed<'a> {
             self.after = 0;
             self.started = false;
         }
-        // Catch up without letting an endless `more` starve status or cancellation.
-        for _ in 0..2 {
+        let started = std::time::Instant::now();
+        let pages = if r.phase == Phase::Ended { 32 } else { 2 };
+        for _ in 0..pages {
+            if started.elapsed() >= Duration::from_secs(10) { break; }
             let query = continuity::Query::Steps { after: self.after };
             let Ok(value) = continuity::query(db, r, query, now, request) else { return };
             let Some(page) = Page::checked(value, self.after) else { return };

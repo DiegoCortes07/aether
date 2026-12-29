@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod visits;
 #[cfg(test)]
 mod tests;
 
@@ -46,7 +47,7 @@ pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Action { Status, Agent, Build, Result, Cancel, Prepare }
+enum Action { Status, Agent, Build, Result, Cancel, Prepare, Terminal }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +145,7 @@ impl Ask {
             Approval::Start { plan: Plan { job: Job::Agent { .. }, .. }, .. } => vec![
                 FOLLOWS,
                 "Lo que haga llega a una rama aparte; no se une a nada.",
+                "Si continúas en la terminal, sus cambios también vuelven al salir del agente.",
                 "Gasta la suscripción iniciada en esa máquina. No puedo comprobar si cobra algo más; si se queda sin cuota, traigo lo que lleve.",
             ],
             Approval::Start { plan: Plan { job: Job::Build { level: "release" }, .. }, .. } =>
@@ -188,6 +190,9 @@ fn attend(
             "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
             r.plan.run.destination, what(&r)) })),
     };
+    if let Some(visit) = visits::delivery(db, &r, io)? {
+        return deliver::visit(db, repo, &r, branch, visit, io).map(Some);
+    }
     deliver::report(db, repo, &r, branch, lost, io).map(Some)
 }
 
@@ -247,7 +252,10 @@ fn overview(
     lines.push(if shown.is_empty() { "En este proyecto todavía no se ha enviado ningún trabajo".into() } else { "Trabajos de este proyecto".into() });
     for r in shown {
         let step = followed.iter().find(|(target, _)| *target == row(&r.plan.run.destination)).map(|(_, step)| step.as_str());
-        lines.push(format!("- {:.8} · {} · {}", r.id(), what(r), state(db, r, step, (io.now)())));
+        let progress = if r.phase != Phase::Ended && on(&r.plan.run.destination) == Some(None) {
+            format!("sin contacto · no se sabe cómo sigue · última noticia a las {}", db.clock(r.changed_ms))
+        } else { state(db, r, step, (io.now)()) };
+        lines.push(format!("- {:.8} · {} · {}", r.id(), what(r), progress));
     }
     Ok(lines.join("\n"))
 }
@@ -353,7 +361,7 @@ impl Aether {
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
-            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel o prepare) y solo sus parámetros");
+            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel, terminal o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
         let done = match req.action {
@@ -362,6 +370,7 @@ impl Aether {
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
             Action::Prepare => self.cloud_installer(&req),
+            Action::Terminal => self.cloud_terminal(&req),
         };
         match done {
             Ok(text) => {
@@ -447,7 +456,10 @@ impl Aether {
         if let (true, Some((root, project))) = (asks, &here) {
             // The card of a job of the chat already said that its result would come by itself.
             for r in jobs(&db, Some(project))? {
-                if Origin::of(&db, r.id()).is_none() || (r.phase == Phase::Ended && deliver::settled(&db, &r)) { continue; }
+                if Origin::of(&db, r.id()).is_none() { continue; }
+                if r.phase == Phase::Ended && deliver::settled(&db, &r) {
+                    if !visits::pending(&db, &r, &io) { continue; }
+                }
                 if self.cloud_resume(&r, root, None).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
             }
         }
@@ -494,6 +506,10 @@ impl Aether {
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
                 let r = launch(db, repo, &plan, io)?;
+                if let Some(engine) = line.engine.upgrade() {
+                    // The terminal is optional; an older host or node cannot invalidate the approved job.
+                    let _ = engine.open_view(db, repo.root, &r);
+                }
                 attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io)
             }));
         match started {

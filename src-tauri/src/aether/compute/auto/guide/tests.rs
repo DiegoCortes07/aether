@@ -32,7 +32,8 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     assert!(find("").is_none());
     let tool = find(GUIDE).unwrap();
     assert_eq!(tool["inputSchema"]["required"], serde_json::json!(["action"]));
-    assert_eq!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().len(), 6);
+    assert_eq!(tool["inputSchema"]["properties"]["action"]["enum"],
+        serde_json::json!(["status", "agent", "build", "result", "cancel", "prepare", "terminal"]));
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
     // A plan only reads: there it does not exist at all.
     assert!(!native_tools::tools_for(true, GUIDE).iter().any(|tool| tool["name"] == "cloud_machine"));

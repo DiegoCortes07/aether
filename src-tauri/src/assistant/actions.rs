@@ -143,6 +143,10 @@ pub trait Terminals: Send + Sync {
     fn spawn_resume(&self, _program: &str, _cwd: &str, _title: &str, _resume: &str, _options: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
         Err(TermError::resume_unsupported())
     }
+    /// Compute alone requests a bound, read-only-by-default view. No general command or input.
+    fn cloud_view(&self, _cwd: &str, _title: &str, _run: &str) -> Result<String, TermError> {
+        Err(TermError::resume_unsupported())
+    }
     /// Whether `spawn_resume` works on this host, asked before a restart is offered. The default host cannot.
     fn resumes(&self) -> bool { false }
     /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words

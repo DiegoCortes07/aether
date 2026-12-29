@@ -9,6 +9,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
 | Parar | «para lo de la nube» |
 | Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
 
@@ -39,9 +40,19 @@ Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho re
 - Si la máquina se reinicia y no reconoce el trabajo, Aether lo cierra allí para que no arranque más tarde, y te lo dice.
 - Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado.
 
+## Entrar en la terminal
+
+En la lista del proyecto, selecciona **agente @máquina** y pulsa Intro. Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista y escribe **sí**. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
+
+Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Si cerraste Aether, pide que abra la terminal de la nube de nuevo. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
+
+Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
+
+Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. Si tienes terminales abiertas de una versión anterior de Aether, ciérralas antes de volver a pedir la terminal.
+
 ## Al terminar
 
-- **Un agente** deja su trabajo en una rama nueva con carpeta propia: un solo commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
+- **Un agente** deja su trabajo en una rama nueva con carpeta propia: un primer commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
 - **Un agente sin cuota** entrega lo que dejó a medias.
 - **Una compilación** deja sus cinco programas de Linux en la carpeta de datos de Aether, sin firmar y sin ejecutarlos.
 - **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
