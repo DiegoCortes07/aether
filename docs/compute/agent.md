@@ -96,6 +96,16 @@ task. It is part of the approved bytes and digest; a spec without one keeps the
 bytes it always had. An older node refuses the field as `invalid_agent_spec`
 before admitting anything, so the client does not send it without the capability.
 
+When `hello.caps` includes `agent_repair`, a frozen `AgentSpec` may also carry
+optional `repair: true` (omitted when `false` to preserve v1 bytes and digests).
+In repair mode the node replaces the interactive build prompt guidance with
+concise non-interactive repair guidance so automated Cloud Delivery rounds apply
+the minimal fix and exit cleanly without asking interactive questions. When
+sealing results (`agent_result`), tracked source files keep full `portable_path`
+and `eligible_blob` checks while the credential-name filename heuristic applies
+only to newly created untracked files. Multi-parent merge commits are supported
+as `source_sha` and seal a single-parent repair delta on top of that merge commit.
+
 `agent_start` requires the matching session alias, Codex version, and model,
 plus frozen `AgentSpec` bytes and an exact-byte `Approval`. The node checks the
 project and full commit against its local bare repository, materializes only
@@ -254,6 +264,8 @@ inferred from prose.
 A project may opt into [Git pack quarantine](incoming.md) with `"allowImport": true`.
 This is off by default and independent of the build account. Only `put` and
 `agent_start`, whose handoff has its own limit, can use a 1 MiB frame; the other
-agent operations keep the 128 KiB bound. An import is not a grant
+agent operations keep the 128 KiB bound. Incremental `put` uploads may base on
+either a commit in `sourceBare` or an already-verified prior import of the exact
+same machine, role, and project. An import is not a grant
 to start Codex. The exact project, agent machine, role and approved commit
 are checked again before materialization.

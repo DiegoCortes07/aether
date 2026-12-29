@@ -7,7 +7,7 @@ mod tests;
 /// Diagnostics can contain machine-specific paths and must never become protocol data.
 pub(super) fn environment_status(recipe: &str, result: Result<(), String>) -> &'static str {
     let Err(reason) = result else { return "ok" };
-    if recipe == "full" && reason.contains("protected /usr/local/bin/aether-node") {
+    if matches!(recipe, "full" | aether_run::deliver::RECIPE) && reason.contains("protected /usr/local/bin/aether-node") {
         return "isolation_unavailable";
     }
     if reason.contains("missing fixed tool") || reason.contains("tool version unavailable") {

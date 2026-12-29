@@ -320,8 +320,9 @@ fn reject_checkout_entries(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub const RELEASE_OUTPUTS: [&str; 5] = ["aether-tui", "aether-observer", "agent-radar-history", "aether-agy-statusline", "aether-worktrees"];
+pub const RELEASE_OUTPUTS: [&str; 5] = aether_run::deliver::LINUX_FILES;
 pub const WINDOWS_RELEASE_OUTPUTS: [&str; 5] = aether_run::windows_release::FILES;
+pub const DELIVER_OUTPUTS: [&str; 10] = aether_run::deliver::ALL_FILES;
 
 pub(crate) const MAX_OUTPUT: u64 = 128 * 1024 * 1024;
 
@@ -336,12 +337,15 @@ pub(crate) fn release_outputs(recipe: &str) -> Option<&'static [&'static str]> {
     match recipe {
         "release" => Some(&RELEASE_OUTPUTS),
         aether_run::windows_release::RECIPE => Some(&WINDOWS_RELEASE_OUTPUTS),
+        aether_run::deliver::RECIPE => Some(&DELIVER_OUTPUTS),
         _ => None,
     }
 }
 
 pub(crate) fn release_relative(name: &str, recipe: &str) -> PathBuf {
-    if recipe == aether_run::windows_release::RECIPE {
+    if recipe == aether_run::windows_release::RECIPE
+        || (recipe == aether_run::deliver::RECIPE && aether_run::deliver::is_windows_file(name))
+    {
         let base = if name == "aether-worktrees.exe" { "crates/aether-worktrees" } else { "src-tauri" };
         return Path::new(base).join("target/x86_64-pc-windows-gnu/release").join(name);
     }
@@ -349,8 +353,62 @@ pub(crate) fn release_relative(name: &str, recipe: &str) -> PathBuf {
     Path::new(base).join("target/release").join(name)
 }
 
+const DEBUG_TARGET_CRATES: [&str; 5] = [
+    "src-tauri",
+    "crates/aether-desktop",
+    "crates/aether-run",
+    "crates/aether-worktrees",
+    "crates/aether-node",
+];
+
+/// Remove `<crate>/target/debug` between full tests and release builds so disk stays within budget.
+/// Never follows symlinks or modifies anything outside the private checkout.
+pub(crate) fn clean_debug_targets(checkout: &Path) -> Result<(), String> {
+    let checkout_meta = fs::symlink_metadata(checkout).map_err(|_| "checkout unavailable")?;
+    if !checkout_meta.is_dir()
+        || checkout_meta.file_type().is_symlink()
+        || checkout_meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err("checkout directory is unsafe".into());
+    }
+    let root = fs::canonicalize(checkout).map_err(|_| "checkout unavailable")?;
+    for crate_dir in DEBUG_TARGET_CRATES {
+        let relative = Path::new(crate_dir).join("target/debug");
+        let mut current = root.clone();
+        let mut found = true;
+        for component in relative.components() {
+            if !matches!(component, Component::Normal(_)) {
+                return Err("debug target path is unsafe".into());
+            }
+            current.push(component.as_os_str());
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    found = false;
+                    break;
+                }
+                Err(_) => return Err("debug target path unavailable".into()),
+            };
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err("debug target path is unsafe".into());
+            }
+        }
+        if found {
+            fs::remove_dir_all(&current).map_err(|_| "failed to clean debug target")?;
+        }
+    }
+    Ok(())
+}
+
 pub fn collect_release_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
     collect_recipe_outputs(checkout, evidence, "release")
+}
+
+pub fn collect_deliver_outputs(checkout: &Path, evidence: &Path) -> Result<(), String> {
+    collect_recipe_outputs(checkout, evidence, aether_run::deliver::RECIPE)
 }
 
 pub(crate) fn collect_recipe_outputs(checkout: &Path, evidence: &Path, recipe: &str) -> Result<(), String> {
@@ -369,8 +427,8 @@ pub(crate) fn collect_recipe_outputs(checkout: &Path, evidence: &Path, recipe: &
         let source = root.join(release_relative(name, recipe));
         let (input, before) = open_release_source(&root, &source)?;
         if before.len() > MAX_OUTPUT {
-            if recipe == aether_run::windows_release::RECIPE {
-                return Err("Windows release output exceeds the validated transfer limit".into());
+            if matches!(recipe, aether_run::windows_release::RECIPE | aether_run::deliver::RECIPE) {
+                return Err("release output exceeds the validated transfer limit".into());
             }
             verify_release_source(&root, &source, &input, &before)?;
             verify_evidence_directory(evidence, &evidence_meta)?;
@@ -386,7 +444,9 @@ pub(crate) fn collect_recipe_outputs(checkout: &Path, evidence: &Path, recipe: &
         (&input).read_exact(&mut bytes).map_err(|_| "release output copy failed")?;
         verify_release_source(&root, &source, &input, &before)?;
         let digest = aether_run::sha256(&bytes);
-        if recipe == aether_run::windows_release::RECIPE && !aether_run::windows_release::valid_exe(&bytes) {
+        let is_windows = recipe == aether_run::windows_release::RECIPE
+            || (recipe == aether_run::deliver::RECIPE && aether_run::deliver::is_windows_file(name));
+        if is_windows && !aether_run::windows_release::valid_exe(&bytes) {
             return Err("Windows release output is not a valid x64 PE executable".into());
         }
         let mut output = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
