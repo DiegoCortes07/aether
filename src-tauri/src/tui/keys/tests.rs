@@ -3496,3 +3496,18 @@ fn merge_activity_left_opens_only_the_empty_ordinary_composer() {
     assert_eq!(state.handle(kev(K::Char('r'), M::ALT)), Action::DraftMergeAction);
     assert_eq!(state.handle(kev(K::Char('m'), M::ALT)), Action::None);
 }
+
+// The person copies the last line of the installer from a browser terminal, which cuts it in several rows.
+#[test]
+fn the_line_of_a_machine_installer_is_a_command_and_not_a_message() {
+    let connect = Action::Command("equipos conectar aether-vm1:abcdef.12345678:fin".into());
+    for text in ["aether-vm1:abcdef.12345678:fin", "aether-vm1:abc\ndef.1234\n5678:fin\n", "/equipos conectar aether-vm1:abc def.12345678:fin"] {
+        let mut s = typing();
+        s.paste(text);
+        assert_eq!(s.handle(key(K::Enter)), connect, "{text:?}");
+        assert!(s.input.is_empty());
+    }
+    let mut s = typing();
+    s.paste("¿qué hace aether-vm1:?");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("¿qué hace aether-vm1:?".into()));
+}

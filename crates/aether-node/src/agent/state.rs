@@ -34,6 +34,8 @@ pub(super) struct StatusRecord {
     pub attempt: u32,
     pub epoch: u64,
     pub spec_sha: String,
+    #[serde(default)]
+    pub visit: u64,
     pub state: String,
     pub reason: Option<String>,
     pub quota_until_ms: Option<u64>,
@@ -44,6 +46,7 @@ impl StatusRecord {
     fn matches(&self, run: &str, digest: &str) -> bool {
         self.version == VERSION && self.run == run && self.attempt == 1
             && self.epoch == 1 && self.spec_sha == digest
+            && self.visit <= 10_000 && (self.state != "attended" || self.visit > 0)
             && aether_run::agent::activity::valid_state(&self.state, self.reason.as_deref(), self.exit_code)
     }
 }
@@ -84,6 +87,9 @@ pub(super) fn valid_identity(run: &str, attempt: u32, epoch: u64, digest: &str) 
     valid_run(run) && attempt == 1 && epoch == 1 && lower_hex(digest, 64)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access { Inspect, Launch, Terminal }
+
 impl AgentNode {
     pub(super) fn guard(&self) -> Result<File, String> {
         crate::worker_lock(&self.root.join("agent-serve.lock"))
@@ -122,7 +128,7 @@ impl AgentNode {
         };
         let status = StatusRecord {
             version: VERSION, run: run.id.clone(), attempt: 1, epoch: 1, spec_sha: digest,
-            state: "accepted".into(), reason: None, quota_until_ms: None, exit_code: None,
+            visit: 0, state: "accepted".into(), reason: None, quota_until_ms: None, exit_code: None,
         };
         write_json_atomic(&dir, "owner.json", &identity)?;
         write_bytes_atomic(&dir, "spec.json", wire.as_bytes())?;
@@ -149,6 +155,18 @@ impl AgentNode {
     pub(super) fn checked(&self, run: &str, requested: Option<&str>, launch: bool)
         -> Result<(StatusRecord, AgentSpec), String>
     {
+        self.check_access(run, requested, if launch { Access::Launch } else { Access::Inspect })
+    }
+
+    pub(super) fn checked_terminal(&self, run: &str, digest: &str)
+        -> Result<(StatusRecord, AgentSpec), String>
+    {
+        self.check_access(run, Some(digest), Access::Terminal)
+    }
+
+    fn check_access(&self, run: &str, requested: Option<&str>, access: Access)
+        -> Result<(StatusRecord, AgentSpec), String>
+    {
         if !valid_run(run) { return Err("invalid run".into()); }
         let dir = self.run_dir(run, 1);
         if !private_dir(&self.root.join("runs").join(run)) || !private_dir(&dir) {
@@ -161,20 +179,30 @@ impl AgentNode {
         let digest = sha256(&bytes);
         if requested.is_some_and(|v| v != digest) || !status.matches(run, &digest)
             || owner.version != VERSION || owner.run != run || owner.attempt != 1 || owner.epoch != 1
-            || owner.spec_sha != digest || owner.policy_sha != self.policy_sha()?
+            || owner.spec_sha != digest
             || spec.run.id != run || spec.run.source_sha != owner.commit || spec.run.project != owner.project
             || spec.run.destination != self.policy.machine || owner.machine != self.policy.machine
             || !self.policy.projects.contains_key(&owner.project)
         {
             return Err("agent identity or policy mismatch".into());
         }
-        if launch {
+        if access != Access::Inspect {
+            // Both launch and terminal access require the original policy; inspection does not.
+            if owner.policy_sha != self.policy_sha()? { return Err("agent policy changed since the approval".into()); }
             let approval: Approval = read_json(&dir.join("approval.json"))?;
             let boot = (self.read_boot)()?;
             let budget = Budget::load(&dir, &spec.run, owner.attempt, &digest, &boot)?;
             budget.remaining_secs()?;
-            if !approval.matches(&bytes, &spec.approval_binding()?, budget.effective_ms()?)
-            {
+            // Only a terminal continuing an admitted conversation may outlive the proposal.
+            // Initial spawn rechecks approval even after marking the attempt running.
+            let continuing = access == Access::Terminal && (matches!(status.state.as_str(), "running" | "attended")
+                || (status.state == "ended" && status.reason.as_deref() == Some("completed")));
+            let valid = if continuing {
+                approval == spec.approval(&bytes, approval.expires_ms)?
+            } else {
+                approval.matches(&bytes, &spec.approval_binding()?, budget.effective_ms()?)
+            };
+            if !valid {
                 return Err("agent authorization expired or changed".into());
             }
         }
@@ -201,7 +229,7 @@ impl AgentNode {
         }
         let cancelled = StatusRecord {
             version: VERSION, run: run.into(), attempt: 1, epoch: 1, spec_sha: digest.into(),
-            state: "ended".into(), reason: Some("cancelled".into()), quota_until_ms: None, exit_code: None,
+            visit: 0, state: "ended".into(), reason: Some("cancelled".into()), quota_until_ms: None, exit_code: None,
         };
         write_json_atomic(&dir, run, &cancelled)?;
         Ok(Some(cancelled))
@@ -216,10 +244,10 @@ impl AgentNode {
             if !valid_run(id) || !private_dir(&entry.path()) { return true; }
             let path = self.run_dir(id, 1);
             if !private_dir(&path) { return true; }
-            // Ended and explicitly suspended attempts no longer own the worker.
+            // Attended, ended and explicitly suspended attempts no longer own the worker.
             // Neither needs to retain a current project grant forever.
             read_json::<StatusRecord>(&path.join("status.json")).map_or(true, |s| {
-                !matches!(s.state.as_str(), "ended" | "suspended")
+                !matches!(s.state.as_str(), "ended" | "suspended" | "attended")
                     || !lower_hex(&s.spec_sha, 64) || !s.matches(id, &s.spec_sha)
             })
         })

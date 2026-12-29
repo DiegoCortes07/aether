@@ -183,6 +183,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
+        "cloud_machine" => ("Runs agents, builds and tests in the user's own cloud machine and brings the result. agent, repair, build and cancel show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair"], "repair: propose a fix for a failed cloud build using its id and the user-selected agent, without task or level; terminal: open an existing cloud agent terminal for the user; agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; cancel: stop a job; prepare: write the installer of a new or updated machine")),
+            ("folder", text("Absolute path of the project; only status may omit it")),
+            ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
+            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
+            ("level", one_of(&["release", "full"], "With build: release compiles, full runs every test; release by default")),
+            ("machine", text("Only when the user named one: a name that status lists")),
+            ("id", text("Required for repair: the failed build ID (at least 8 characters). With result, terminal or cancel: the job, as status lists it; omit it for the latest")),
+        ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),
         "memory_projects" => ("Lists the project keys Engram knows.", &[], vec![

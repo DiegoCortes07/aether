@@ -107,7 +107,7 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 
 ## Compute: trabajo fuera del PC
 
-Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
+Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nube». Estas órdenes hacen cada paso por separado y no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
 
 | Orden | Ejemplo | Qué hace |
 |---|---|---|
@@ -122,6 +122,7 @@ Estas órdenes son directas: no pasan por el modelo. Empieza por el [manual de C
 | [`/equipos instantanea`](compute/snapshot.md), `enviar` | `/equipos enviar ayuda` | Separa crear una copia privada de autorizar el envío de un historial Git preciso. |
 | [`/llevar`](compute/continuity.md) | `/llevar taller codex -- Revisa los tests` | Prepara una sesión nueva con resumen. `ver`, `confirmar`, `actualizar`, `actividad` y `cancelar` actúan sobre esa tarea. |
 | [`/llevar resultado`](compute/results.md), `parcial` | `/llevar resultado <id>` | Solicita el manifiesto. `recoger`, `archivos` y `parche` no aplican cambios. Una pausa por cuota permite revisar `suspender` y después `continuar` con nuevo permiso. |
+| [`/nube [carpeta]`](compute/ask.md) | `/nube` | Tus máquinas, si responden, y los trabajos de este proyecto en ellas. |
 | [`/ausencia`](compute/briefing.md) | `/ausencia informe` | Compilaciones, transferencias y tareas que requieren atención. `avisos` y `avisos visto <número>` son locales. |
 | [`/gasto`](compute/spending.md) | `/gasto manual lista` | Compromisos de VM, simulaciones, topes y recuperación. No administra recursos reales. Para modelos usa `/cost` y `/budget`. |
 

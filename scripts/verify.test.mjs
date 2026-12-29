@@ -38,6 +38,37 @@ test('Linux Compute scratch is fresh, private under /tmp, and only its owner is 
   }
 });
 
+test('Compute also accepts a private user tmpfs, never a user-owned shared directory', { skip: process.platform !== 'linux' }, () => {
+  const { lstatSync, readFileSync } = fs;
+  const actual = lstatSync('/tmp');
+  const uid = process.getuid();
+  const mount = '31 20 0:41 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n';
+  let info = mount;
+  let root = { uid, mode: 0o40700 };
+  try {
+    fs.lstatSync = (file, ...args) => file === '/tmp'
+      ? Object.assign(Object.create(actual), root) : lstatSync(file, ...args);
+    fs.readFileSync = (file, ...args) => {
+      if (file === '/proc/self/mountinfo') return info;
+      if (/^\/proc\/self\/fdinfo\/\d+$/.test(file)) return 'mnt_id:\t31\n';
+      return readFileSync(file, ...args);
+    };
+    const owned = createComputeTempDir();
+    assert.equal(cleanupComputeTempDir(owned), true);
+    for (const bad of [{ uid: uid + 1 }, { uid: 65534 }, { uid: uid || 1000, mode: 0o41777 }, { mode: 0o40750 }, { mode: 0o120700 }]) {
+      root = { uid, mode: 0o40700, ...bad };
+      assert.throws(createComputeTempDir, /raíz/);
+    }
+    root = { uid, mode: 0o40700 };
+    for (info of ['', mount.replace('/tmp ', '/other '), mount.replace('31 ', '32 '), mount.replace('tmpfs', 'ext4')]) {
+      assert.throws(createComputeTempDir, /raíz/);
+    }
+  } finally {
+    fs.lstatSync = lstatSync;
+    fs.readFileSync = readFileSync;
+  }
+});
+
 test('Compute scratch cleanup refuses a replaced path or weakened permissions', { skip: process.platform !== 'linux' }, () => {
   const owned = createComputeTempDir();
   const holder = createComputeTempDir();
@@ -189,6 +220,17 @@ test('coordinator wraps the original argv only outside a live lease', async (t) 
   try {
     assert.equal(coordinationCommand({ ...env, AETHER_BUILD_SEMAPHORE_HELD: guard.heldEnvValue }, args), null);
   } finally { guard.release(); }
+});
+
+test('Linux Compute bounds concurrent terminal copies without overriding explicit settings', () => {
+  const env = Object.freeze({ PATH: 'tools', AETHER_COMPUTE_CHECKS: '1' });
+  const [program, args] = steps('full')[0];
+  assert.deepEqual(stepEnvironment(env, program, args, 'linux'), { PATH: 'tools', RUST_TEST_THREADS: '2' });
+  assert.deepEqual(stepEnvironment({ ...env, RUST_TEST_THREADS: '3' }, program, args, 'linux'),
+    { PATH: 'tools', RUST_TEST_THREADS: '3' });
+  assert.deepEqual(stepEnvironment(env, program, [...args, '--', '--test-threads=1'], 'linux'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment(env, 'npm', ['test'], 'linux'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment({ ...env, AETHER_COMPUTE_CHECKS: '0' }, program, args, 'linux'), { PATH: 'tools' });
 });
 
 test('Windows cargo test bounds Git fan-out without overriding explicit thread counts or changing other steps', async () => {

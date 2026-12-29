@@ -19,13 +19,13 @@ pub(super) fn propose(
 ) -> Result<Record,String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
-    let run = plan(project,commit,level,machine,now)?;
+    let run = plan(&db.conn,project,commit,level,machine,now)?;
     let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
     db.propose(run,json!(target),now,now.saturating_add(remote::EXPIRY))
 }
 
 pub(super) fn plan(
-    project: &str, commit: &str, level: &str, machine: &str, now: u64,
+    db: &rusqlite::Connection, project: &str, commit: &str, level: &str, machine: &str, now: u64,
 ) -> Result<Run, String> {
     if !matches!(level, "full" | "release") || matches!(machine, "aqui" | "aquí") {
         return Err("elige full o release y un equipo Linux registrado; no se usará este PC".into());
@@ -35,7 +35,8 @@ pub(super) fn plan(
     let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
-        effects:Effects::None, deadline_ms:expires.saturating_add(limits.time_secs * 1000),
+        effects:Effects::None,
+        deadline_ms:remote::deadline(db, machine, now, expires.saturating_add(limits.time_secs * 1000), 45)?,
     };
     let recipe = Recipe {
         recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),
@@ -181,18 +182,21 @@ fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Va
     Some(json!({"step":step,"log_bytes":log_bytes,"capped":capped,"silence_secs":silence_secs}))
 }
 
-/// A read-only summary of one authenticated, typed build-progress observation.
+/// The typed progress of the last authenticated answer about an open build.
 /// No older-node, malformed, or non-build record is rendered as activity detail.
-pub(super) fn progress_summary(record: &Record) -> Option<String> {
+fn progress(record: &Record) -> Option<&Value> {
     if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
         || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release") { return None; }
     let receipt = record.receipt.as_ref()?;
     let state = receipt.get("state")?.as_str()?;
     if !matches!(state,"running" | "stopping") { return None; }
-    let progress = receipt.get("progress")?;
-    let step = progress.get("step")?.as_str()?;
     validated_progress(receipt, record, state)?;
-    let label = match step {
+    receipt.get("progress")
+}
+
+/// The step an open build was in when its machine last answered.
+pub(super) fn step_label(record: &Record) -> Option<&'static str> {
+    Some(match progress(record)?.get("step")?.as_str()? {
         "full_loopback_probe" => "Comprobación de red privada",
         "npm_install" => "Instalación offline de npm",
         "cargo_fetch_0" => "Preparación de Cargo (1/5)",
@@ -203,7 +207,12 @@ pub(super) fn progress_summary(record: &Record) -> Option<String> {
         "verify_full" => "Verificación completa",
         "verify_release" => "Verificación de release",
         _ => return None,
-    };
+    })
+}
+
+/// A read-only summary of one authenticated, typed build-progress observation.
+pub(super) fn progress_summary(record: &Record) -> Option<String> {
+    let (progress, label) = (progress(record)?, step_label(record)?);
     let bytes = progress.get("log_bytes")?.as_u64()?;
     let capped = progress.get("capped")?.as_bool()?;
     let silence = progress.get("silence_secs").and_then(Value::as_u64);

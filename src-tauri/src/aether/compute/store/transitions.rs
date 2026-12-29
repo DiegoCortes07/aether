@@ -113,7 +113,7 @@ impl Store {
     pub fn request_suspension(&mut self, old: &Record, proof: &str, now: u64) -> Result<Record, String> {
         self.writable()?;
         if old.phase != Phase::Active || old.stop_requested || old.handle.as_deref() != Some(old.id())
-            || old.plan.run.recipe.name != "codex-agent" || proof.len() != 64 {
+            || old.agent().is_none() || proof.len() != 64 {
             return Err(CHANGED.into());
         }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;

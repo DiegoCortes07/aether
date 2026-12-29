@@ -12,6 +12,7 @@ mod cloud_profile_tests;
 mod autonomy_scope_tests;
 mod budget_gate_tests;
 mod folder_mission_tests;
+mod compute_folder_tests;
 mod github_ci_tests;
 mod mcp_tools_tests;
 mod computer_use;

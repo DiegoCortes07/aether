@@ -200,8 +200,8 @@ impl TerminalClient {
         if let Some(resume) = resume {
             fields["resume"] = json!(resume);
         }
-        if program == protocol::PROGRAM_OPENCODE {
-            return parse(self.inner.request_opencode_launch("spawn", fields)?);
+        if matches!(program, protocol::PROGRAM_OPENCODE | protocol::PROGRAM_CLOUD) {
+            return parse(self.inner.request_current_launch("spawn", fields)?);
         }
         self.inner.leave_older_host()?;
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
@@ -211,7 +211,8 @@ impl TerminalClient {
     /// with live terminals without asking them to shut down.
     /// Never starts a new host, never asks the running host to shut down, and never leaks a background connection/thread.
     pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
-        let needs_current_build = program == protocol::PROGRAM_OPENCODE
+        let exact_program = matches!(program, protocol::PROGRAM_OPENCODE | protocol::PROGRAM_CLOUD);
+        let needs_current_build = exact_program
             || (program == protocol::PROGRAM_GENTLE_SHELL && options.permissions.is_some());
         let needs_supported_v2 = program == protocol::PROGRAM_GENTLE_SHELL
             && (options.model.is_some() || options.effort.is_some() || options.profile.is_some());
@@ -219,7 +220,7 @@ impl TerminalClient {
             if needs_current_build { build == Some(super::HOST_BUILD_ID) }
             else { !needs_supported_v2 || supports_gentle_choices(build) }
         };
-        let stale = || if program == protocol::PROGRAM_OPENCODE { TermError::host_build_mismatch() } else { TermError::host_stale() };
+        let stale = || if exact_program { TermError::host_build_mismatch() } else { TermError::host_stale() };
         if let Some(conn) = self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
             if conn.version != PROTOCOL_VERSION {
                 let live = live_terminals(&conn);
@@ -271,13 +272,18 @@ impl TerminalClient {
     /// Like `spawn_resume`, with the model, effort and profile in `options`. Gentle Shell choices require an authenticated,
     /// versioned v2 host with a nonempty build identity, and are sent on that same connection.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
+        // The assistant's resume adapter comes through here even with no options.
+        // Only Compute uses spawn_resume directly with the internal cloud program.
+        if program == protocol::PROGRAM_CLOUD {
+            return Err(TermError::launch_unsupported());
+        }
         if options.is_empty() && !options.shared_cargo_target {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
         let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
         if program == protocol::PROGRAM_OPENCODE || options.mission_web.is_some() {
             // The very same host whose build we checked must consume the web policy.
-            return parse(self.inner.request_opencode_launch("spawn_launch", fields).map_err(outdated_host)?);
+            return parse(self.inner.request_current_launch("spawn_launch", fields).map_err(outdated_host)?);
         }
         if program == protocol::PROGRAM_GENTLE_SHELL {
             // A tagged v2 host knows the Gentle Shell handoff. Other, newer fields still
@@ -463,7 +469,7 @@ impl Inner {
 
     /// Launch on the very connection whose build was checked. Recheck after a failed send instead of using the
     /// ordinary request retry, which may reconnect to another build.
-    fn request_opencode_launch(self: &Arc<Self>, op: &str, fields: Value) -> Result<Value, TermError> {
+    fn request_current_launch(self: &Arc<Self>, op: &str, fields: Value) -> Result<Value, TermError> {
         for _ in 0..2 {
             let conn = self.ensure_current_host(true).map_err(|err| {
                 if err.code == "host_stale" { TermError::host_build_mismatch() } else { err }
@@ -1138,6 +1144,22 @@ mod tests {
 
     fn chosen(model: Option<&str>, profile: Option<&str>) -> protocol::LaunchOptions {
         protocol::LaunchOptions { model: model.map(str::to_owned), profile: profile.map(str::to_owned), ..Default::default() }
+    }
+
+    #[test]
+    fn cloud_never_sends_a_launch_to_a_busy_host_from_another_build() {
+        let host = FakeHost::start(None, true);
+        let client = host.client();
+        let run = Some("0123456789abcdef0123456789abcdef");
+        for options in [chosen(None, None), chosen(Some("model"), None)] {
+            let err = client.spawn_launch("cloud", "C:\\w", None, run, &options, 80, 24).unwrap_err();
+            assert_eq!(err.code, "launch_unsupported");
+        }
+        assert!(host.ops().is_empty());
+        let err = client.preflight_launch("cloud", &Default::default()).unwrap_err();
+        assert_eq!(err.code, "host_build_mismatch");
+        assert_eq!(client.spawn_resume("cloud", "C:\\w", None, run, 80, 24).unwrap_err(), err);
+        assert_eq!(host.ops(), ["hello", "list", "hello", "shutdown"]);
     }
 
     #[test]

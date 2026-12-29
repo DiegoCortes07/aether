@@ -403,6 +403,39 @@ fn storage_inventory_requires_a_sealed_terminal_attempt_and_returns_only_typed_l
 }
 
 #[test]
+fn the_end_of_a_log_is_read_only_after_the_attempt_and_with_its_whole_identity() {
+    let (node, root, run) = setup();
+    let spec = serde_json::to_string(&run).unwrap();
+    let spec_sha = aether_run::sha256(spec.as_bytes());
+    let approval = Approval::bind(spec.as_bytes(), ApprovalBinding {
+        project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+        recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()), limits: run.permit.limits.clone(),
+    }, u64::MAX).unwrap();
+    assert!(matches!(node.handle(start(&run, approval)), Response::Accepted { .. }));
+    let log = |spec_sha: &str| node.handle(Request::Log {
+        v: 1, rid: 41, run: run.id.clone(), attempt: 1, epoch: run.epoch, spec_sha: spec_sha.into(),
+    }).to_value();
+    assert_eq!(log(&spec_sha)["error"]["reason"], "attempt_not_terminal");
+
+    assert_eq!(node.exec_attempt(&run.id, 1).unwrap(), 0);
+    let path = root.join("state/runs").join(&run.id).join("1/output.log");
+    fs::write(&path, "error[E0425]: \u{1b}ñ\r\n  Tests fallidos: a::b\n").unwrap();
+    assert_eq!(log(&spec_sha), serde_json::json!({"rid":41,"ok":true,"result":{
+        "run":run.id, "attempt":1, "epoch":run.epoch, "spec_sha":spec_sha,
+        "text":"error[E0425]: ñ\n  Tests fallidos: a::b\n", "cut":false,
+    }}));
+    assert_eq!(log(&"f".repeat(64))["error"]["reason"], "attempt_identity_mismatch");
+
+    fs::write(&path, format!("{}\nlast\n", "x".repeat(300 * 1024))).unwrap();
+    let long = log(&spec_sha);
+    assert_eq!((&long["result"]["text"], &long["result"]["cut"]), (&serde_json::json!("last\n"), &serde_json::json!(true)));
+    fs::hard_link(&path, root.join("second")).unwrap();
+    assert_eq!(log(&spec_sha)["error"]["reason"], "log_unavailable");
+    drop(node);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn mismatched_idle_limits_are_refused_and_legacy_none_remains_valid() {
     let (node, root, mut run) = setup();
     run.recipe.limits.idle_secs = Some(900);
@@ -433,7 +466,7 @@ fn probe_reports_build_capabilities_and_machine_identity() {
     assert_eq!(before_hello["error"]["reason"], "state_changed");
     let hello = node.handle(Request::Hello { v: 1, rid: 8 }).to_value();
     assert_eq!(hello["ok"], true);
-    assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == "storage"));
+    for op in ["storage", "log", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == op), "{op}"); }
     let value = node.handle(Request::Probe { v: 1, rid: 9 }).to_value();
     let result = &value["result"];
     for key in ["state_id", "boot_id"] {

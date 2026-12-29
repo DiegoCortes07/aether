@@ -1,4 +1,5 @@
 use super::store::{Phase, Record, Store};
+use aether_run::agent::{profile_name, recipe_profile};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const PAGE_SIZE: i64 = 20;
@@ -34,8 +35,10 @@ fn recipe_key(recipe: &str) -> Option<&'static str> {
     match recipe {
         "full" => Some("full"),
         "release" => Some("release"),
-        "codex-agent" => Some("codex-agent"),
         "source-pack" => Some("source-pack"),
+        // The table of an earlier Aether only accepts this name, so it means any agent here.
+        // The list reads the exact one from the run.
+        _ if recipe_profile(recipe).is_some() => Some("codex-agent"),
         _ => None,
     }
 }
@@ -61,7 +64,7 @@ fn quota_receipt(receipt: &serde_json::Value) -> bool {
 
 fn quota_transition(recipe: &str, old_phase: &str, phase: &str,
     old_receipt: Option<&serde_json::Value>, receipt: Option<&str>) -> bool {
-    if recipe != "codex-agent" || phase != "active" { return false; }
+    if recipe_profile(recipe).is_none() || phase != "active" { return false; }
     let Some(receipt) = receipt.and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok()) else {
         return false;
     };
@@ -171,13 +174,13 @@ fn kind_label(kind: &str) -> &'static str {
     }
 }
 
-fn recipe_label(recipe: &str) -> &'static str {
+fn recipe_label(recipe: &str) -> String {
     match recipe {
-        "full" => "compilación completa",
-        "release" => "binarios de distribución",
-        "codex-agent" => "agente Codex",
-        "source-pack" => "paquete de código",
-        _ => "trabajo de Compute",
+        "full" => "compilación completa".into(),
+        "release" => "binarios de distribución".into(),
+        "source-pack" => "paquete de código".into(),
+        _ => recipe_profile(recipe).and_then(profile_name)
+            .map_or_else(|| "trabajo de Compute".into(), |name| format!("agente {name}")),
     }
 }
 
@@ -192,7 +195,8 @@ struct Notice {
 fn page(db: &Connection, project: Option<&str>) -> Result<Vec<Notice>, String> {
     let bound = lower_bound(db, project)?;
     let mut stmt = db.prepare(
-        "SELECT n.seq,n.recipe,n.kind,n.project_id,n.run_id FROM compute_notices n
+        "SELECT n.seq,COALESCE(r.recipe,n.recipe),n.kind,n.project_id,n.run_id FROM compute_notices n
+         LEFT JOIN runs r ON r.run_id=n.run_id
          WHERE (?1 IS NULL OR n.project_id=?1) AND n.seq>?2
            AND n.seq>COALESCE((SELECT c.seen_seq FROM compute_notice_cursors c
              WHERE c.scope=n.project_id),0)
@@ -248,8 +252,8 @@ pub(super) fn command(db: &mut Store, project: Option<&str>, args: &str) -> Resu
     let mut output = format!("Avisos locales sin leer ({}):\n", rows.len());
     for notice in &rows {
         let verb = match notice.recipe.as_str() {
-            "codex-agent" => "/llevar",
             "source-pack" => "/equipos enviar",
+            recipe if recipe_profile(recipe).is_some() => "/llevar",
             _ => "/compilar",
         };
         output.push_str(&format!("- #{} · proyecto {:.12} · {}: {} · {verb} ver {:.12}\n",

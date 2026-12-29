@@ -58,6 +58,6 @@ fn render(scope: &str, missions: Option<usize>, pending: bool, cached: Option<(u
         "Al apagar este PC se detendrán los procesos y agentes locales. Un trabajo remoto ya aceptado podría continuar, sujeto a su permiso y al último estado conocido.\n\
          {known}{pending}\n\
          {terminals} Recuentos incompletos; no se consultó el host.\n\
-         /llevar <equipo> codex -- <resumen> propone una sesión nueva; no transfiere el proceso activo."
+         /llevar <equipo> <agente> -- <resumen> propone una sesión nueva; no transfiere el proceso activo."
     )
 }

@@ -74,9 +74,9 @@ impl History {
         Ok(prefix.len())
     }
 
-    fn display(&self, skip: usize, refreshed: bool) -> String {
+    fn display(&self, agent: &str, skip: usize, refreshed: bool) -> String {
         let source = if refreshed { "consulta explícita al equipo" } else { "historial local · sin conexión" };
-        let mut text = format!("Codex · {} · {source}\nActividad observada; no es un recibo de ejecución.", self.run);
+        let mut text = format!("{agent} · {} · {source}\nActividad observada; no es un recibo de ejecución.", self.run);
         if !self.complete { text.push_str("\nHistorial incompleto: puede haber transiciones sin registrar."); }
         if skip == self.events.len() {
             text.push_str(if refreshed { "\nSin sucesos nuevos." } else { "\nNo hay sucesos guardados." });
@@ -109,7 +109,7 @@ pub(super) fn command(
     bound_target(r)?;
     if !refresh {
         let cached = History::read(&db.conn,r)?;
-        let message = cached.map_or_else(|| "Sin actividad guardada en este PC.".into(), |h| h.display(0,false));
+        let message = cached.map_or_else(|| "Sin actividad guardada en este PC.".into(), |h| h.display(r.agent_name(),0,false));
         if super::super::loss::closed_by_user(r) { return Ok(message); }
         return Ok(format!("{message}\nConsultar el equipo: /llevar actividad {} actualizar",r.id()));
     }
@@ -118,5 +118,5 @@ pub(super) fn command(
     let value = query(db,r,Query::Events,now,request)?;
     let history = History::parse(value,r)?;
     let skip = history.save(db,r)?;
-    Ok(history.display(skip,true))
+    Ok(history.display(r.agent_name(),skip,true))
 }

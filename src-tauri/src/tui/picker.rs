@@ -4,7 +4,7 @@
 //! `Outcome::Run` is a line of the input bar the loop runs as if it had been typed (`Panel::run_command_scoped`), so
 //! AETHER's confirmation card still asks «sí» before anything starts.
 //!
-//! The picker has three steps. The programs the host can start (`Launcher::new` gets them): Up/Down or `j`/`k` move,
+//! Nube returns an exact approved run, never a command line. Only local programs use the three steps. The programs the host can start (`Launcher::new` gets them): Up/Down or `j`/`k` move,
 //! Enter goes on, Esc or `q` close it. The folders (the selected session's project first, so Enter twice starts there,
 //! then the hosted terminal's folder, the other projects of the radar and the missions' worktrees), and a last row to
 //! type one: Enter on a folder runs `/new <programa> @"<carpeta>"` (no task: the agent opens idle), Esc goes back to the
@@ -13,6 +13,9 @@
 //! step, as it clears the radar filter. A held key repeats only the arrows and the typing; a release counts for nothing.
 use super::select::{self, Columns, Item};
 use super::theme;
+use crate::aether::compute::CloudTab;
+use crate::terminal::protocol::SessionInfo;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -118,6 +121,13 @@ pub(crate) enum Outcome {
     Close,
     /// The window closed: run this line (the command without its `/`) as if it had been typed.
     Run(String),
+    BrowseCloud,
+    Cloud(CloudTab),
+}
+
+pub(crate) enum CloudReply {
+    Tabs(Vec<CloudTab>),
+    Open(Box<SessionInfo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,12 +135,16 @@ enum Step {
     Program,
     Folder,
     Path,
+    Cloud,
 }
 
 /// The new-terminal picker of `n`.
 pub(crate) struct Launcher {
     programs: Vec<Program>,
     folders: Vec<Folder>,
+    cloud: Option<Vec<CloudTab>>,
+    tab: usize,
+    waiting: Option<Receiver<Result<CloudReply, String>>>,
     step: Step,
     program: usize,
     /// The folder row: one of `folders`, or `folders.len()` for the row that types one.
@@ -164,8 +178,36 @@ pub(crate) fn new_command(program: &str, folder: &str) -> String {
 
 impl Launcher {
     pub(crate) fn new(programs: Vec<Program>, folders: Vec<Folder>) -> Self {
-        Self { programs, folders, step: Step::Program, program: 0, folder: 0, typed: String::new() }
+        Self { programs, folders, cloud: None, tab: 0, waiting: None, step: Step::Program, program: 0, folder: 0, typed: String::new() }
     }
+
+    /// The cloud row stays after all local programs, including when there are none.
+    pub(crate) fn with_cloud(mut self, choices: Vec<CloudTab>) -> Self {
+        self.cloud = Some(choices);
+        self
+    }
+
+    pub(crate) fn set_tabs(&mut self, tabs: Vec<CloudTab>) {
+        self.cloud = Some(tabs);
+        self.tab = 0;
+    }
+
+    pub(crate) fn wait_for(&mut self, reply: Receiver<Result<CloudReply, String>>) {
+        self.waiting = Some(reply);
+    }
+
+    /// Dropping the picker drops the receiver too. A late reply cannot steal the keyboard.
+    pub(crate) fn poll_cloud(&mut self) -> Option<Result<CloudReply, String>> {
+        let reply = match self.waiting.as_ref()?.try_recv() {
+            Ok(reply) => reply,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("No se pudo consultar la terminal de la nube.".into()),
+        };
+        self.waiting = None;
+        Some(reply)
+    }
+
+    fn tabs(&self) -> &[CloudTab] { self.cloud.as_deref().unwrap_or_default() }
 
     fn chosen(&self) -> Option<&Program> {
         self.programs.get(self.program)
@@ -201,6 +243,9 @@ impl Launcher {
             KeyCode::Char('k') if self.step != Step::Path => Some(false),
             _ => None,
         };
+        if self.waiting.is_some() {
+            return if !held && key.code == KeyCode::Esc { Outcome::Close } else { Outcome::None };
+        }
         if self.step == Step::Path {
             return match key.code {
                 KeyCode::Char(c) if types_text(key.modifiers) && !c.is_control() => {
@@ -221,7 +266,11 @@ impl Launcher {
         }
         if let Some(down) = down {
             return match self.step {
-                Step::Program => Self::step_in(&mut self.program, self.programs.len(), down),
+                Step::Program => Self::step_in(&mut self.program, self.programs.len() + usize::from(self.cloud.is_some()), down),
+                Step::Cloud => {
+                    let n = self.tabs().len();
+                    Self::step_in(&mut self.tab, n, down)
+                }
                 _ => Self::step_in(&mut self.folder, self.folders.len() + 1, down),
             };
         }
@@ -234,6 +283,11 @@ impl Launcher {
                 self.folder = 0;
                 Outcome::Redraw
             }
+            (Step::Program, KeyCode::Enter) if self.cloud.is_some() => {
+                self.step = Step::Cloud;
+                if self.tabs().is_empty() { Outcome::BrowseCloud } else { Outcome::Redraw }
+            }
+            (Step::Cloud, KeyCode::Enter) => self.tabs().get(self.tab).cloned().map_or(Outcome::None, Outcome::Cloud),
             (Step::Program, KeyCode::Esc | KeyCode::Char('q')) => Outcome::Close,
             (Step::Folder, KeyCode::Enter) => match self.folders.get(self.folder) {
                 Some(folder) => self.run(&folder.path.clone()),
@@ -242,7 +296,7 @@ impl Launcher {
                     Outcome::Redraw
                 }
             },
-            (Step::Folder, KeyCode::Esc | KeyCode::Char('q')) => {
+            (Step::Folder | Step::Cloud, KeyCode::Esc | KeyCode::Char('q')) => {
                 self.step = Step::Program;
                 Outcome::Redraw
             }
@@ -263,6 +317,7 @@ impl Launcher {
 
     fn title(&self) -> String {
         match (self.step, self.chosen()) {
+            (Step::Cloud, _) => "Nube · terminales existentes".into(),
             (Step::Program, _) | (_, None) => format!("{TITLE} · programa"),
             (Step::Folder, Some(p)) => format!("{TITLE} · carpeta para {}", p.id),
             (Step::Path, Some(p)) => format!("{TITLE} · escribe la carpeta para {}", p.id),
@@ -280,7 +335,21 @@ impl Launcher {
         match self.step {
             Step::Program => {
                 let row = |p: &Program| Item::new(p.label.as_str()).of_agent(select::brand(&p.id)).cell(p.id.as_str());
-                (self.programs.iter().map(row).collect(), self.program)
+                let mut items: Vec<_> = self.programs.iter().map(row).collect();
+                if self.cloud.is_some() { items.push(Item::new("Nube").cell("terminales existentes")); }
+                (items, self.program)
+            }
+            Step::Cloud if self.tabs().is_empty() => {
+                let label = if self.waiting.is_some() { "Buscando sesiones…" } else { "No hay sesiones disponibles" };
+                (vec![Item::new(label)], 0)
+            }
+            Step::Cloud => {
+                let rows = self.tabs().iter().map(|tab| {
+                    let folder = tab.root.file_name().unwrap_or_default().to_string_lossy();
+                    Item::new(&tab.agent).of_agent(select::brand(&tab.agent.to_ascii_lowercase()))
+                        .cell(format!("@{}", tab.machine)).cell(format!("{:.8}", tab.run)).cell(one_line(&folder))
+                }).collect();
+                (rows, self.tab)
             }
             Step::Folder => (self.folders.iter().map(|f| Item::path(&f.path).cell(f.why)).chain(std::iter::once(Item::new(TYPE_FOLDER))).collect(), self.folder),
             Step::Path => (Vec::new(), 0),
@@ -331,8 +400,18 @@ pub(crate) fn render(frame: &mut Frame, body: Rect, manage: &Manage) {
                 Step::Program => KEYS_PROGRAMS,
                 Step::Folder => KEYS_FOLDERS,
                 Step::Path => KEYS_PATH,
+                Step::Cloud if launcher.waiting.is_some() => "Esc cierra",
+                Step::Cloud if launcher.tabs().is_empty() => "Esc vuelve",
+                Step::Cloud => "↑↓ elige · Enter abre · Esc vuelve",
             };
-            (launcher.title(), typed, launcher.rows(), keys, ASKS)
+            let note = match launcher.step {
+                Step::Program if launcher.chosen().is_none() => "Abre una sesión existente sin iniciar otro encargo.",
+                Step::Cloud if launcher.waiting.is_some() && !launcher.tabs().is_empty() => "Abriendo la terminal…",
+                Step::Cloud if launcher.tabs().is_empty() => "Aquí aparecen los agentes con un encargo vigente aprobado en el chat.",
+                Step::Cloud => "Ctrl+] vuelve al radar sin cerrar la sesión.",
+                _ => ASKS,
+            };
+            (launcher.title(), typed, launcher.rows(), keys, note)
         }
         Manage::Rename(rename) => (format!("Nombre de t-{} ({})", rename.id, rename.what), Some(field(RENAME_PROMPT, &rename.text)), (Vec::new(), 0), KEYS_RENAME, RENAME_NOTE),
     };

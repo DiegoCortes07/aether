@@ -2,42 +2,75 @@
 
 use super::{
     checkout::{OutputStamp, MAX_OUTPUT, RELEASE_OUTPUTS},
-    private_state::{private_regular, safe_directory_chain},
+    private_state::{private_regular, read_tail, safe_directory_chain},
     receipt_matches, owner_matches_policy, read_json, lock, Backend, Identity, Node, Receipt,
 };
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs,
-    path::Path,
+    fs::{self, File},
+    path::{Path, PathBuf},
 };
+
+/// Enough for the summary of the project's checks and the errors before it.
+const LOG_BYTES: usize = 256 * 1024;
+
+/// An attempt that ended, for whoever knows its whole identity. The lock lasts as long as what is read from it.
+struct Sealed { dir: PathBuf, owner: Identity, _guard: File }
+
+fn sealed<B: Backend>(
+    node: &Node<B>, run: &str, attempt: u32, epoch: u64, spec_sha: &str,
+) -> Result<Sealed, &'static str> {
+    if !super::valid_run_id(run) || attempt == 0 || epoch == 0 || !super::lower_hex(spec_sha, 64) {
+        return Err("invalid_storage_identity");
+    }
+    let guard = lock(&node.state_dir.join("serve.lock")).map_err(|_| "state_busy")?;
+    let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
+    if !safe_directory_chain(&node.state_dir, &dir) { return Err("attempt_unavailable"); }
+    let owner: Identity = read_json(&dir.join("owner.json")).map_err(|_| "attempt_unavailable")?;
+    if owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha
+        || owner.destination != node.config.machine || !owner_matches_policy(&dir, &owner, &node.config) {
+        return Err("attempt_identity_mismatch");
+    }
+    let receipt: Receipt = read_json(&dir.join("receipt.json")).map_err(|_| "attempt_not_terminal")?;
+    if !receipt_matches(&receipt, &owner) { return Err("receipt_identity_mismatch"); }
+    Ok(Sealed { dir, owner, _guard: guard })
+}
+
+fn denied(rid: u64, reason: &str) -> Value {
+    json!({"rid":rid,"ok":false,"error":{"code":"denied","reason":reason}})
+}
+
+/// The end of what the build printed: text of the project and of its tools, without control characters.
+pub(super) fn log<B: Backend>(
+    node: &Node<B>, rid: u64, run: &str, attempt: u32, epoch: u64, spec_sha: &str,
+) -> Value {
+    let sealed = match sealed(node, run, attempt, epoch, spec_sha) {
+        Ok(sealed) => sealed,
+        Err(reason) => return denied(rid, reason),
+    };
+    let Ok((bytes, whole)) = read_tail(&sealed.dir.join("output.log"), LOG_BYTES) else { return denied(rid, "log_unavailable"); };
+    let (text, cut) = display_tail(&bytes);
+    json!({"rid":rid,"ok":true,"result":{
+        "run":run, "attempt":attempt, "epoch":epoch, "spec_sha":spec_sha, "text":text, "cut":!whole || cut,
+    }})
+}
+
+fn display_tail(bytes: &[u8]) -> (String, bool) {
+    let mut text = crate::plain::plain(&String::from_utf8_lossy(bytes));
+    let mut start = text.len().saturating_sub(LOG_BYTES);
+    while !text.is_char_boundary(start) { start += 1; }
+    text.drain(..start);
+    (text, start != 0)
+}
 
 pub(super) fn inspect<B: Backend>(
     node: &Node<B>, rid: u64, run: &str, attempt: u32, epoch: u64, spec_sha: &str,
 ) -> Value {
-    let fail = |reason: &str| json!({"rid":rid,"ok":false,"error":{"code":"denied","reason":reason}});
-    if !super::valid_run_id(run) || attempt == 0 || epoch == 0 || !super::lower_hex(spec_sha, 64) {
-        return fail("invalid_storage_identity");
-    }
-    let _guard = match lock(&node.state_dir.join("serve.lock")) {
-        Ok(guard) => guard,
-        Err(_) => return fail("state_busy"),
+    let Sealed { dir, owner, _guard } = match sealed(node, run, attempt, epoch, spec_sha) {
+        Ok(sealed) => sealed,
+        Err(reason) => return denied(rid, reason),
     };
-    let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
-    if !safe_directory_chain(&node.state_dir, &dir) { return fail("attempt_unavailable"); }
-    let owner: Identity = match read_json(&dir.join("owner.json")) {
-        Ok(value) => value,
-        Err(_) => return fail("attempt_unavailable"),
-    };
-    if owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha
-        || owner.destination != node.config.machine || !owner_matches_policy(&dir, &owner, &node.config) {
-        return fail("attempt_identity_mismatch");
-    }
-    let receipt: Receipt = match read_json(&dir.join("receipt.json")) {
-        Ok(value) => value,
-        Err(_) => return fail("attempt_not_terminal"),
-    };
-    if !receipt_matches(&receipt, &owner) { return fail("receipt_identity_mismatch"); }
 
     let checkout = directory_state(&node.state_dir, &dir.join("checkout"));
     let log_bytes = private_size(&node.state_dir, &dir.join("output.log"));
@@ -110,6 +143,14 @@ fn release_inventory(root: &Path, dir: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_log_keeps_plain_lines_and_bounds_expanded_tabs() {
+        assert_eq!(display_tail(b"one\n\x1b[31mtwo\x1b[0m"), ("one\ntwo".into(), false));
+        let (text, cut) = display_tail(format!("{}end", "\t".repeat(LOG_BYTES / 4)).as_bytes());
+        assert!(cut && text.ends_with("end"));
+        assert_eq!(text.len(), LOG_BYTES);
+    }
 
     #[test]
     fn inventory_distinguishes_an_oversize_stamp_from_an_observed_copy() {

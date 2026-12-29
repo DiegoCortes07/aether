@@ -1,4 +1,4 @@
-//! One-shot launch failure bookkeeping. Only failures that prove Codex was not
+//! One-shot launch failure bookkeeping. Only failures that prove the agent was not
 //! spawned can end a running attempt here; post-spawn uncertainty stays intact.
 
 #[cfg(test)]
@@ -6,14 +6,18 @@ mod tests;
 
 use super::{write_status, AgentNode, AgentPolicy};
 
-/// The Linux child receives at most one PIPE_BUF through a fresh pipe.
-/// Never block the worker (or hold the cancellation fence) waiting for Codex
+/// A summary of 4096 bytes in the JSON message of Antigravity.
+const MAX_INPUT_BYTES: usize = 6 * aether_run::agent::MAX_SUMMARY_BYTES + 128;
+
+/// The Linux child receives its input in one write to a fresh, empty pipe, which
+/// holds 64 KiB: an approved summary fits even when every character is escaped.
+/// Never block the worker (or hold the cancellation fence) waiting for the agent
 /// to consume input. A short write cannot be replayed safely.
 pub(super) fn deliver(
     mut sink: impl std::io::Write + std::os::unix::io::AsRawFd,
     summary: &[u8],
 ) -> Result<(), ()> {
-    if summary.is_empty() || summary.len() > aether_run::agent::MAX_SUMMARY_BYTES {
+    if summary.is_empty() || summary.len() > MAX_INPUT_BYTES {
         return Err(());
     }
     crate::control::nonblocking(&sink)?;
@@ -63,7 +67,7 @@ pub(super) fn fail_before_spawn(
             .map_err(|_| "agent failure state unavailable")?;
     }
     drop(guard);
-    Err("agent failed before Codex process creation".into())
+    Err("agent failed before process creation".into())
 }
 
 /// A child exists or may have exited, but no authoritative completion was

@@ -14,6 +14,23 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
+struct DecisionLock(std::fs::File);
+
+impl DecisionLock {
+    fn acquire(file: std::fs::File) -> Result<Self, String> {
+        file.try_lock().map_err(|_| "hay otra decisión en curso")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DecisionLock {
+    fn drop(&mut self) {
+        // A concurrent fork may keep the open file description alive after
+        // this decision ends. Release it explicitly, including on early returns.
+        let _ = self.0.unlock();
+    }
+}
+
 fn diff_choice(items: &str) -> Result<(), String> {
     if items.contains(',') {
         return Err("/diff: selecciona una sola pista".into());
@@ -530,7 +547,7 @@ impl Aether {
             .write(true)
             .open(report_dir.join(format!("{}.decision.lock", s.id)))
             .map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|_| "hay otra decisión en curso")?;
+        let _decision = DecisionLock::acquire(lock)?;
         let mut w = m.workbench_load(&s.id)?.ok_or("encargo desconocido")?;
         let repo_path = w.repo.clone();
         let repo = Path::new(&repo_path);

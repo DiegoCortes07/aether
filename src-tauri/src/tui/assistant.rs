@@ -200,6 +200,9 @@ pub(super) trait HostLink: Send + Sync {
         Err(TermError::resume_unsupported())
     }
     fn preflight_launch(&self, _program: &str, _options: &LaunchOptions) -> Result<(), TermError> { Ok(()) }
+    fn cloud_view(&self, _cwd: &str, _title: &str, _run: &str) -> Result<String, TermError> {
+        Err(TermError::resume_unsupported())
+    }
     /// Whether `spawn_resume` works over this link.
     fn resumes(&self) -> bool { false }
     /// Drops an ended terminal and its scrollback (`/forget`). A link that cannot refuses.
@@ -246,6 +249,9 @@ impl HostLink for ClientLink {
     }
     fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {
         self.client.preflight_launch(program, options)
+    }
+    fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+        self.client.spawn_resume(protocol::PROGRAM_CLOUD, cwd, Some(title), Some(run), 120, 30).map(|s| s.id)
     }
     fn resumes(&self) -> bool { true }
 }
@@ -343,6 +349,9 @@ impl Terminals for HostTerminals {
     }
     fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.link.spawn_resume(program, cwd, title, resume, options)
+    }
+    fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+        self.link.cloud_view(cwd, title, run)
     }
     fn resumes(&self) -> bool { self.link.resumes() }
     fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {

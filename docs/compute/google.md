@@ -1,5 +1,7 @@
 # Preparar una VM Linux de Google sin activarla
 
+Para poner en marcha una VM real, usa [un archivo y una línea](vm-installer.md): también le instala un apagado automático. Lo de esta página son cálculos y notas locales.
+
 Aether solo prepara aquí un plan local. No se conecta a Google, no consulta la VM manual existente y no crea, renueva, detiene ni borra instancias. El usuario debe revisar la consola y la factura de Google fuera de Aether.
 
 ## Plan local

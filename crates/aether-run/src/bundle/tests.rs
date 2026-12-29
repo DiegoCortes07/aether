@@ -33,6 +33,17 @@ fn the_result_is_bound_to_the_approved_attempt_and_sent_base() {
 }
 
 #[test]
+fn every_agent_can_return_a_result_and_a_build_cannot() {
+    let (_, bundle) = offer();
+    for profile in crate::agent::profiles() {
+        let mut run = AgentSpec::new(&bundle.run, &bundle.project, &bundle.base, "lab-agent", profile, "Review the parser", 90_000).unwrap().run;
+        assert!(bundle.check(&run, &bundle.spec_sha).is_ok(), "{profile}");
+        run.recipe.name = "release".into();
+        assert!(bundle.check(&run, &bundle.spec_sha).is_err(), "{profile}");
+    }
+}
+
+#[test]
 fn no_changes_is_explicit_not_a_truncated_pack() {
     let (run, mut bundle) = offer();
     bundle.bytes = 0;

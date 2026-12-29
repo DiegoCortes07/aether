@@ -28,7 +28,13 @@ const BUILD_DIRS: [&str; 10] = ["target", "node_modules", "dist", "build", "cove
 
 /// Freeze the first successful completed result. A pre-existing partial staging
 /// directory is uncertainty and is never repaired by overwriting its contents.
+#[cfg(test)]
 pub(super) fn offer(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str) -> Result<Bundle, String> {
+    offer_visit(node, run, attempt, epoch, spec_sha, None)
+}
+
+pub(super) fn offer_visit(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str,
+    expected: Option<u64>) -> Result<Bundle, String> {
     if !super::valid_identity(run, attempt, epoch, spec_sha) { return Err(FAILURE.into()); }
     // Seal at most one workspace at a time, but never hold the service lock
     // during a checkout/pack: other workers need that lock to record an exit.
@@ -38,10 +44,21 @@ pub(super) fn offer(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_
         node.checked(run, Some(spec_sha), false)?
     };
     ensure_completed(&status, run, attempt, epoch, spec_sha)?;
-    freeze(node, &spec, spec_sha, Seal::Completed)
+    if expected.is_some_and(|visit| visit != status.visit) { return Err(FAILURE.into()); }
+    freeze(node, &spec, spec_sha, Seal::Completed(status.visit))
 }
 
-pub(super) enum Seal { Completed, Quota }
+pub(super) enum Seal { Completed(u64), Quota }
+
+impl Seal {
+    fn folder(&self) -> String {
+        match self {
+            Self::Completed(0) => "result".into(),
+            Self::Completed(n) => format!("result-{n}"),
+            Self::Quota => "checkpoint".into(),
+        }
+    }
+}
 
 /// Caller checked the corresponding status and holds the agent seal lock, not
 /// the service lock. Only successful results may reuse a previously published
@@ -53,10 +70,10 @@ pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: S
     super::super::checkout::validate_source_path(&source).map_err(|_| FAILURE)?;
 
     let run_dir = node.run_dir(&spec.run.id, 1);
-    let name = match seal { Seal::Completed => "result", Seal::Quota => "checkpoint" };
-    let result_dir = run_dir.join(name);
+    let name = seal.folder();
+    let result_dir = run_dir.join(&name);
     match fs::symlink_metadata(&result_dir) {
-        Ok(meta) if matches!(seal, Seal::Completed) && meta.is_dir() && !meta.file_type().is_symlink() => {
+        Ok(meta) if matches!(seal, Seal::Completed(_)) && meta.is_dir() && !meta.file_type().is_symlink() => {
             return load_frozen(&result_dir, spec, spec_sha).map(|(bundle, _)| bundle);
         }
         Ok(_) => return Err(FAILURE.into()),
@@ -82,14 +99,24 @@ pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: S
 
 /// Return one immutable chunk. No workspace path, filenames, diagnostics, or
 /// provider output is serialized into this response.
+#[cfg(test)]
 pub(super) fn chunk(
     node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str, digest: &str, offset: u64,
+) -> Result<Value, String> {
+    chunk_visit(node, run, attempt, epoch, spec_sha, digest, offset, None)
+}
+
+pub(super) fn chunk_visit(
+    node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str, digest: &str, offset: u64,
+    expected: Option<u64>,
 ) -> Result<Value, String> {
     if !super::valid_identity(run, attempt, epoch, spec_sha) || !lower_hex(digest, 64) { return Err(FAILURE.into()); }
     let _guard = node.guard()?;
     let (status, spec) = node.checked(run, Some(spec_sha), false)?;
     ensure_completed(&status, run, attempt, epoch, spec_sha)?;
-    frozen_chunk(&node.run_dir(run, attempt).join("result"), &spec, spec_sha, digest, offset)
+    if expected.is_some_and(|visit| visit != status.visit) { return Err(FAILURE.into()); }
+    drop(_guard);
+    frozen_chunk(&node.run_dir(run, attempt).join(Seal::Completed(status.visit).folder()), &spec, spec_sha, digest, offset)
 }
 
 pub(super) fn frozen_chunk(

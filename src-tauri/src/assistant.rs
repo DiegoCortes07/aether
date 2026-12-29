@@ -1753,6 +1753,9 @@ impl Assistant {
     /// The events in memory, oldest first.
     pub fn events(&self) -> Vec<AgentEvent> { self.store.snapshot() }
 
+    /// In-process observations only; cloud activity follows the same ring and observer resets.
+    pub(crate) fn event_store(&self) -> Arc<EventStore> { self.store.clone() }
+
     pub(crate) fn mirror_progress(&self) -> Option<crate::store::MirrorProgress> { self.store.mirror_progress() }
 
     /// Cached shared snapshot of the visible events in memory, oldest first (O(1) clone when unchanged).

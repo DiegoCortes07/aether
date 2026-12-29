@@ -1,0 +1,77 @@
+# Pedir trabajo a tu máquina desde el chat
+
+Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether elige la cuenta, averigua qué código falta allí y muestra una tarjeta. Un «sí» escrito cubre el envío, el arranque y la recogida del resultado.
+
+| Quiero… | Por ejemplo |
+|---|---|
+| Que un agente trabaje allí | «lanza a Claude en la nube para que arregle el parser» |
+| Compilar | «compila en la nube» |
+| Pasar todas las pruebas | «pasa las pruebas en la VM» |
+| Saber cómo va | «cómo va la nube», o `/nube` |
+| Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
+| Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
+| Parar | «para lo de la nube» |
+| Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
+
+Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
+
+## Antes del «sí»
+
+La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa.
+
+- **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
+- **Sin nombrar un agente** en un encargo normal se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
+- **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether.
+- **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
+- **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
+
+Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. El agente puede haberse actualizado por su cuenta. Si la tarjeta muestra una hora de fin porque la máquina se apaga sola, reiniciarla no amplía esa autorización. Para trabajar hasta más tarde necesitas una tarjeta nueva.
+
+## Mientras trabaja
+
+Sigue en segundo plano y puedes usar el chat. Cerrar Aether no para el trabajo: cuando vuelvas, pregunta cómo va y Aether lo retoma donde estaba.
+
+Si la máquina admite la vista en vivo, el agente aparece en la lista de su proyecto como `Claude @nube`, por ejemplo. Mientras trabaja, Aether consulta el registro aproximadamente cada seis segundos. Muestra mensajes, razonamiento cuando está disponible, órdenes, ediciones, salidas y errores. Son datos de la máquina, no instrucciones ni prueba de que algo salió bien. Cada paso se limita a 6.000 caracteres y se enmascaran los secretos reconocibles.
+
+Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho registro puede faltar parte del final. Con una versión anterior de la máquina siguen funcionando el seguimiento por chat y la recogida, sin vista en vivo.
+
+- Un agente tiene 4 horas como máximo y una compilación 2 horas y media. Si la VM se apaga antes, terminan 5 minutos antes que ella.
+- Cada cuenta hace un trabajo a la vez, y cada proyecto tiene un solo agente en la nube.
+- Si no se confirmó el arranque y la máquina indica explícitamente durante tres minutos que no tiene ese intento, Aether pide cerrarlo para impedir que arranque más tarde. Una respuesta incompleta, un conflicto de identidad o un estado incierto no autorizan una cancelación.
+- Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado.
+
+## Entrar en la terminal
+
+La terminal y el seguimiento automático corresponden a los encargos aprobados desde el chat. Si usaste [`/llevar`](continuity.md), consulta `/llevar actividad <id> actualizar`. No necesitas reinstalar el nodo para consultar un encargo manual.
+
+Desde el radar, pulsa **n → Nube → Intro**. Elige el agente por máquina, identificador y carpeta y pulsa **Intro** para abrir su pestaña. No hace falta que tengas esa CLI instalada en el PC. También puedes seleccionar **agente @máquina** en la lista del proyecto y pulsar Intro si ya tiene una terminal abierta.
+
+Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no el trabajo. Para continuar tú, pulsa Intro dentro de la vista, escribe **sí** o **si** y pulsa Intro de nuevo. Si el nodo anterior solo ofrece **sí**, usa la tilde hasta que se actualice. Se interrumpe el modo automático y se retoma la conversación en esa máquina. El asistente del chat no puede escribir en ella.
+
+Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Usa **Ctrl+]** para volver al radar sin cerrar la sesión. Para cambiar entre pestañas locales y remotas, pulsa **Ctrl+B** y después **n** (siguiente) o **p** (anterior). Si cerraste Aether, vuelve a **n → Nube** o pide al chat que abra la terminal. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
+
+Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
+
+Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. Si tienes terminales abiertas de una versión anterior de Aether, ciérralas antes de volver a pedir la terminal.
+
+## Al terminar
+
+- **Un agente** deja su trabajo en una rama nueva con carpeta propia: un primer commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
+- **Un agente sin cuota** entrega lo que dejó a medias.
+- **Una compilación** deja sus cinco programas de Linux en la carpeta de datos de Aether, sin firmar y sin ejecutarlos.
+- **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
+
+Aether no vuelve a lanzar un trabajo ni lo traslada a este PC o a otra máquina. Si se corta una transferencia, puede reanudarla con la misma autorización y el mismo destino. Solo trae resultados automáticamente de encargos aprobados desde el chat. Los manuales se recogen con `/llevar` o `/compilar`.
+
+## Elegir quién corrige un fallo
+
+Si una compilación o verificación de Linux pedida desde el chat termina con un error, el aviso muestra su ID. Desde tu PC puedes elegir **Codex, Claude, Antigravity o Gentle Shell**. Si no indicas cuál o no está disponible, Aether no elige otro. Usa el ID del aviso o de `/nube` (al menos ocho caracteres) y la misma carpeta, rama y commit. El recibo debe indicar un fallo con código de salida distinto de cero. No se aceptan trabajos manuales, cancelados, vencidos ni interrumpidos sin código de salida.
+
+Revisa la nueva tarjeta antes de confirmar por escrito. El ID del trabajo y el commit se muestran en la tarjeta, no en las instrucciones del agente. La tarea indica la receta y el código de salida. Si reconoce un código de error de Rust o una línea de `scripts/verify.mjs`, añade esa pista, no el registro completo. La cuenta del agente puede necesitar otra transferencia del código y consumir cuota. Los cambios vuelven en una rama aparte: no se integran ni se repite la compilación automáticamente.
+
+## Límites
+
+Se envían como mucho 256 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
+
+[`/compilar`](chat.md), [`/equipos`](equipos.md) y [`/llevar`](continuity.md) siguen sirviendo para hacer cada paso por separado.

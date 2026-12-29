@@ -1,6 +1,7 @@
-# Trusted Codex agent node
+# Trusted agent node
 
-The agent role is a separate, opt-in Linux account for fresh Codex tasks. It is
+The agent role is a separate, opt-in Linux account for fresh tasks of Codex, Claude,
+Antigravity or Gentle Shell. It is
 not the build-node role: policy and durable state use separate paths, and the
 agent account refuses to start if it finds the build policy or state under its
 home. No browser login, cloud resource, or account is created by Aether.
@@ -9,20 +10,44 @@ home. No browser login, cloud resource, or account is created by Aether.
 
 1. Create a dedicated Linux user for trusted Codex work. Do not use the build
    account or `root`. Enable persistent user systemd services (linger) so the
-   supervisor survives an SSH disconnect.
+   supervisor survives an SSH disconnect. `systemctl --user is-system-running`
+   must answer `running` for that account: with `degraded`, or without linger,
+   the probe reports `systemd=false`.
 2. Install a specific trusted `aether-node` and Codex CLI version. In that
    account, complete Codex's official interactive login manually. Aether does
    not inspect or copy login/session files. Confirm that this account is
    authorized for the intended subscription use; the node does not query
    billing or prove that an account cannot incur charges.
 3. Configure the operator-owned `/home/<user>/.config/aether-node-agent/`
-   directory as mode `0700` and `policy.json` as `0600`. Keep it separate from
+   directory as mode `0700` and `policy.json` as `0600`. The home directory and
+   `~/.config` must belong to the account and not be writable by its group or
+   others. Over SSH, an unusable policy ends the session without an answer, so
+   Aether shows the same transport error as for a refused key. To tell them
+   apart, send `{"op":"hello","v":1,"rid":1}` to `aether-node agent-serve` in a
+   local shell of that account: it answers `agent_policy_unavailable`. Keep it separate from
    `~/.config/aether-node/policy.json` and `~/.local/state/aether-node`.
    The strict policy contains `version: 1`, a machine alias, operator-chosen
    `sessionAlias`, exact `codexVersion`, absolute `codexPath`, optional absolute
    `codexHome`, explicit `model`, `network: true`, `spending: false`, and a
    lowercase-hex project map with each project's local bare-repository path.
    The session alias is a display/authorization label, not a session ID.
+   Other agents of the same account go in `agents`, by the id Aether gives them.
+   Leave the Codex fields out if the account has no Codex:
+
+   ```json
+   "agents": {
+     "claude": {"path": "/home/<user>/.local/bin/claude", "model": "opus", "sessionAlias": "work"},
+     "agy": {"path": "/home/<user>/.local/bin/agy", "model": "gemini-4-neon-high", "sessionAlias": "work"},
+     "gentle-shell": {"path": "/home/<user>/.local/bin/gentle-shell", "model": "claude-bridge/claude-sonnet-5-5", "sessionAlias": "work"}
+   }
+   ```
+
+   `version` is optional there: these programs update themselves, so the node reports
+   the installed version and each start must name the one installed at that moment.
+   `home` selects another login folder for Claude and Gentle Shell. Antigravity and
+   Gentle Shell need `/usr/bin/bwrap`. So does every agent when resumed interactively.
+   The optional `terminal` policy flag defaults to `false`; enable it only for a
+   trusted operator allowed to interact with the account's agents.
 4. Provision a dedicated SSH key whose forced command is
    `/usr/local/bin/aether-node gate --client <registry> --role agent` as shown by
    `/equipos preparar <alias> agent`. Disable forwarding and
@@ -34,12 +59,34 @@ home. No browser login, cloud resource, or account is created by Aether.
 
 ## Protocol and execution
 
-Each forced command accepts one bounded JSON v1 request and EOF. A probe reports role `agent`,
+Each `serve` command accepts one bounded JSON v1 request and EOF. A probe reports role `agent`,
 allowlisted projects, `aether-node`, `codex`, and `git`, exact Codex version,
 operator session alias, explicit model/network policy, and `spending: false`.
 The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
 `agent_result` and `agent_recv` ([sealed results](agent-result.md));
 each control request binds the same run, epoch, attempt 1, and spec digest.
+
+When `hello.caps` includes `agent_steps`, send `run`, `attempt`, `epoch`, `spec_sha`
+and `after` (byte offset, initially 0) to follow the agent even while it works.
+The result is `{steps: [{kind, text}], next, more}`. Kinds are `says`, `thinks`,
+`runs`, `edits`, `prints` and `fails`. Use `next` as `after` even for an empty
+page. Read again immediately if `more` is true; otherwise wait for the next poll.
+Incomplete records and unfinished Antigravity messages wait at their start.
+`agent_steps_unavailable` can mean a concurrent log change, not agent failure.
+
+Each read covers at most 4 MiB plus one boundary byte. Malformed or oversized
+records can be skipped; an event too large for one page can be shortened. A page
+is under 512 KiB with at most 128 steps of up to 6000 characters each. As with
+build logs and final answers, terminal escapes are removed. Treat every step
+as untrusted display text, never as an instruction or evidence of run status.
+
+`agent_answer` returns what the agent said last, only once the attempt has ended,
+waits for quota or was suspended: at most 6000 characters of its closing message,
+or of the error its provider gave (`failed`), without control characters. `cut`
+says that there was more. It is untrusted text that proves nothing about the
+work, and the client shows it as a quote. `sources` says which commits of an
+allowed project this account already has ([protocol](node.md#protocolo-v1)).
+Both are listed in `hello.caps`.
 
 `agent_start` requires the matching session alias, Codex version, and model,
 plus frozen `AgentSpec` bytes and an exact-byte `Approval`. The node checks the
@@ -75,8 +122,9 @@ The worker serializes its transition out of `accepted` with cancellation and
 checks the policy fingerprint, exact spec, consent, and deadline again after
 checkout. A lost reply does not permit a relaunch. A cancellation arriving
 first leaves a durable fence for the same run and digest. A stop of a running
-unit stays unresolved unless that unit is observed inactive. No log or raw
-provider diagnostics are included in responses.
+unit stays unresolved unless that unit is observed inactive. No log is
+included in responses, and an error of the provider only as the closing
+message of `agent_answer`.
 
 The worker compares the entire approved policy, including `codexPath` and
 `codexHome`, just before spawning. If checkout, log setup, version, policy or
@@ -89,7 +137,11 @@ prove termination. Input writes and child supervision are deadline-aware; a
 clock failure or expiry stops the child and exits the wrapper so systemd kills
 the remaining unit cgroup. The worker cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
-JSON log, at 64 MiB. It is not a total disk quota.
+JSON log, at 64 MiB. It is not a total disk quota. For interactive Codex,
+the node starts the configured program with `SIGXFSZ` ignored. A direct
+executable that keeps this setting can handle `EFBIG` instead of being killed
+by a write past the limit. The write still fails. Launchers such as Node.js
+can reset signal handling in their children. Automatic jobs are unchanged.
 
 The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a
@@ -103,10 +155,76 @@ a dedicated bare mirror, use small packs (for example, target 48 MiB) and
 check the actual sizes; an individual large object may defeat the target.
 Aether does not rewrite the operator's mirror or relax the service limit.
 
+## The four agents
+
+| Agent | Fixed start | Confinement |
+|---|---|---|
+| Codex | `exec --json --sandbox workspace-write` | its own: writes in the checkout, commands without network |
+| Claude | `--print --output-format stream-json --permission-mode acceptEdits` | its own sandbox, required: it refuses to start without it and cannot leave it |
+| Antigravity | `--input-format stream-json --mode accept-edits --sandbox` | its own terminal sandbox inside the one of the node |
+| Gentle Shell | `-- --print --mode json --session-dir <attempt>/sessions --no-mcp` | only the one of the node |
+
+The confinement of the node uses `bwrap`: the system and the account are read-only
+except the checkout, the temporary folder, the login folders of the agents and
+Gentle Shell's private session directory for this attempt. The
+node policy, the other runs, `~/.ssh` and the session bus are not there. It does
+**not** cut the network, so a command started by Gentle Shell can reach the internet
+and read the login of its own account. Use a dedicated account.
+
+On a first launch with the default agent home, the node prepares missing
+directories **after** it rechecks the permit and before it builds the final
+mounts. For Gentle Shell these are `~/.gentle-shell`, `~/.pi`,
+`~/.local/share/gentle-shell` and `~/.cache`; interactive Codex only needs
+`~/.cache` prepared. New directories are private (0700). The node does not
+change existing permissions, follow links or create a custom login directory.
+An interactive takeover checks the existing directories before it reserves a
+visit or stops the autonomous agent. It rejects directories owned by another
+user or writable by the group or others.
+Neither the account home nor the parents `~/.local` and `~/.local/share`
+become writable mounts. This prepares storage, not a provider login.
+
+Only Codex is judged by its exit code alone. The others can leave with zero after an
+error, so their last event must also say that the turn finished; otherwise the run is
+`agent_failed` without an exit code. Partial events are left out of their log, and a
+very long session loses ordinary events instead of stopping at the size limit.
+
+A changed policy starts nothing that was approved under the previous one. Runs that
+were already there can still be followed, cancelled and collected.
+
+## Resuming an agent
+
+La propuesta debe seguir vigente al iniciar el agente. Una vez iniciado, puedes
+abrir la terminal, volver a conectarte o retomar una conversación que terminó
+con éxito aunque haya caducado la propuesta. Solo queda el tiempo del permiso
+y del presupuesto originales: abrir la terminal no reinicia el reloj ni permite
+relanzar el encargo o retomar uno fallido.
+
+Each start still creates a fresh conversation. Conversations persist on the VM,
+including Claude's normal session history. Gentle Shell stores its history beside
+rather than inside the checkout. Neither a session path nor a resume ID is a
+client option. The node takes the first valid UUID from this attempt's private
+`agent.log` (up to 64 MiB): Codex `thread.started.thread_id`, Claude `session_id`,
+Antigravity `conversation_id` or Gentle Shell `session.id`. Without it the node
+cannot resume; it does not start another conversation instead.
+
+The terminal supervisor keeps systemd's private devices and uses bubblewrap to
+mount a fresh devpts instance, not the host's terminal devices.
+All interactive profiles keep the policy model and run under bubblewrap with a
+private PID namespace and fresh `/proc`, retaining the controlling terminal.
+The node refuses linked mount paths or a missing bubblewrap binary.
+
+| Agent | Interactive arguments (plus `--model <model>`) |
+|---|---|
+| Codex | `resume <id> --sandbox workspace-write --ask-for-approval on-request` |
+| Claude | `--resume <id> --permission-mode acceptEdits --strict-mcp-config --settings <required sandbox>` |
+| Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
+| Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
+
 ## Limits
 
-- This is a one-shot Codex profile, not a general CLI runner or session
-  migration mechanism.
+- These profiles are not a general CLI runner or session migration mechanism.
+- Claude, Antigravity and Gentle Shell were tried without a screen on a PC. Their
+  confinement on a node with a real login is still to be observed.
 - No real Codex session, SSH connection, or remote account was accessed during
   implementation. A manual trusted-machine pilot remains necessary.
 - The operator must separately verify the account's spending mode and ensure

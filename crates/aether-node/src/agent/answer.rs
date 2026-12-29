@@ -1,0 +1,62 @@
+//! What an agent said last, read from its own log once it stopped. It is text of the model or of its provider: it is cut,
+//! loses its control characters and proves nothing about the work.
+
+#[cfg(test)]
+mod tests;
+
+use super::{quota, AgentNode};
+use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use serde_json::{json, Value};
+
+const MAX_CHARS: usize = 6000;
+
+pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str) -> Result<Value, String> {
+    if !super::valid_identity(run, attempt, epoch, spec_sha) { return Err("invalid agent identity".into()); }
+    let (status, spec) = { let _guard = node.guard()?; node.checked(run, Some(spec_sha), false)? };
+    if !matches!(status.state.as_str(), "ended" | "waiting" | "suspended") { return Err("agent has not stopped".into()); }
+    let tail = quota::final_tail(&node.run_dir(run, attempt).join("agent.log")).map_err(|()| "agent log unavailable")?;
+    let (text, failed) = last_words(&spec.profile, &tail).unwrap_or_default();
+    let (text, cut) = plain(&text);
+    Ok(json!({"run": status.run, "attempt": status.attempt, "epoch": status.epoch, "spec_sha": status.spec_sha,
+        "text": text, "failed": failed, "cut": cut}))
+}
+
+/// The closing message, and whether it is an error of the provider instead of an answer.
+fn last_words(profile: &str, tail: &[u8]) -> Option<(String, bool)> {
+    tail.split(|byte| *byte == b'\n').rev()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|event| match profile {
+            PROFILE_CODEX => match event["type"].as_str()? {
+                "turn.failed" => said(&event["error"]["message"], true),
+                "error" => said(&event["message"], true),
+                "item.completed" if event["item"]["type"] == "agent_message" => said(&event["item"]["text"], false),
+                _ => None,
+            },
+            PROFILE_CLAUDE if event["type"] == "result" => {
+                let failed = event["is_error"] != false;
+                said(&event["result"], failed).or_else(|| said(&event["subtype"], failed))
+            }
+            PROFILE_ANTIGRAVITY if event["event"] == "result" =>
+                said(&event["result"]["response"], false).or_else(|| said(&event["result"]["error"], true)),
+            PROFILE_GENTLE_SHELL if event["type"] == "message_end" && event["message"]["role"] == "assistant" => {
+                let message = &event["message"];
+                if message["stopReason"] == "error" { return said(&message["errorMessage"], true); }
+                let text: Vec<_> = message["content"].as_array()?.iter()
+                    .filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str()).collect();
+                said(&json!(text.join("\n")), false)
+            }
+            _ => None,
+        })
+}
+
+fn said(value: &Value, failed: bool) -> Option<(String, bool)> {
+    value.as_str().filter(|text| !text.trim().is_empty()).map(|text| (text.to_owned(), failed))
+}
+
+fn plain(text: &str) -> (String, bool) {
+    let text = crate::plain::plain(text);
+    let mut kept = text.trim().chars();
+    let start: String = kept.by_ref().take(MAX_CHARS).collect();
+    let cut = kept.next().is_some();
+    (start, cut)
+}

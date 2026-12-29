@@ -13,9 +13,11 @@ mod isolation;
 mod gate;
 mod idle;
 mod readiness;
+mod power;
 mod preflight;
 mod progress;
 mod storage;
+mod plain;
 mod private_state;
 pub use progress::Snapshot as BuildProgress;
 
@@ -95,12 +97,14 @@ pub enum Request {
     Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
     Storage { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    Log { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, mode: CancelMode, grace_s: u32 },
+    Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Log { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } | Self::Sources { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Log { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } | Self::Sources { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +114,7 @@ pub enum Response {
     Uploaded { rid: u64, result: Value },
     Preflight { rid: u64, result: Value },
     Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64 },
-    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64 },
+    Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64, stops_ms: Option<u64> },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
     Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
     Cancelled { rid: u64, state: String },
@@ -130,8 +134,12 @@ impl Response {
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","put"]}}),
-            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","log","sources","put"]}}),
+            Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms, stops_ms } => {
+                let mut reply = json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}});
+                add_machine_facts(&mut reply["result"], *stops_ms);
+                reply
+            }
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
                 let mut response = json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,
@@ -146,6 +154,12 @@ impl Response {
             Self::Error { rid, reason } => failure(*rid,"error",reason),
         }
     }
+}
+
+/// What only a machine prepared by the installer of Aether can say. An older Aether does not read it.
+fn add_machine_facts(result: &mut Value, stops_ms: Option<u64>) {
+    if let Some(at) = stops_ms { result["stops_ms"] = json!(at); }
+    if let Some(source) = option_env!("AETHER_NODE_SOURCE") { result["source"] = json!(source); }
 }
 
 fn memory_mib() -> u64 {
@@ -178,6 +192,9 @@ pub trait Backend {
     fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         self.validate_environment(&run.project)
+    }
+    fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
+        self.validate_recipe_environment(run)
     }
     fn validate_target_space(&self, _: &Path) -> Result<(), String> { Ok(()) }
     fn validate_source(&self, repo: &Path, commit: &str) -> Result<(), String>;
@@ -258,7 +275,7 @@ impl<B: Backend> Node<B> {
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
             Request::Probe { .. } => match remote_facts(&self.state_dir, false, self.backend.boot_identity()) {
-                Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms },
+                Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms, stops_ms: power::stops_ms(now_ms) },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
             Request::Put { upload, .. } => {
@@ -276,6 +293,17 @@ impl<B: Backend> Node<B> {
                 Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
             Request::Storage { run, attempt, epoch, spec_sha, .. } =>
                 Response::Artifact(storage::inspect(self, rid, &run, attempt, epoch, &spec_sha)),
+            Request::Log { run, attempt, epoch, spec_sha, .. } =>
+                Response::Artifact(storage::log(self, rid, &run, attempt, epoch, &spec_sha)),
+            Request::Sources { project, commits, .. } => {
+                let Some(policy) = self.config.projects.get(&project) else {
+                    return Response::Denied { rid, reason: "project_not_allowed".into() };
+                };
+                match incoming::known(&self.state_dir, &policy.source_bare, &project, &commits, policy.allow_import) {
+                    Ok(result) => Response::Artifact(json!({"rid":rid,"ok":true,"result":result})),
+                    Err(_) => Response::Denied { rid, reason: "source_unavailable".into() },
+                }
+            }
             Request::Status { run, attempt, epoch, .. } => self.status(rid, run, attempt, epoch),
             Request::Cancel { run, attempt, epoch, mode, grace_s, .. } => self.cancel(rid, run, attempt, epoch, mode, grace_s),
         }
@@ -693,7 +721,7 @@ impl<B: Backend> Node<B> {
         let state = State { version: 1, state: "running".into(), desired: "run".into(), at_ms: now_ms() };
         write_json_atomic(&dir, "state.json", &state)?;
         drop(guard);
-        self.backend.validate_recipe_environment(&run_spec)?;
+        self.backend.validate_worker_environment(&run_spec)?;
         let remaining = permit.remaining_secs()?;
         // Measure only the worker's recipe. Offer, queue and later polling
         // latency are not evidence of time spent compiling.
@@ -767,6 +795,10 @@ impl Backend for SystemdBackend {
     }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         if run.recipe.name == "full" { isolation::trusted_installation()?; }
+        self.validate_environment(&run.project)
+    }
+    fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
+        if run.recipe.name == "full" { isolation::supervisor_installation()?; }
         self.validate_environment(&run.project)
     }
     fn validate_environment(&self, project: &str) -> Result<(), String> {
@@ -910,7 +942,8 @@ impl Backend for SystemdBackend {
                 .args(["--user", "--quiet", "--wait", "--pipe", "--collect"])
                 .arg(format!("--unit={child_unit}"))
                 .args(["--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
-                    "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs", "--property=PrivateTmp=yes",
+                    "--property=ProtectSystem=strict", "--property=ProtectHome=tmpfs",
+                    "--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=0700 /var/tmp:rw,nosuid,nodev,mode=0700",
                     "--property=PrivateDevices=yes", "--property=PrivateNetwork=yes", "--property=IPAddressDeny=any"])
                 .args([isolation::STEP_UMASK, family_property])
                 .args(["--property=ProtectProc=invisible", "--property=ProcSubset=pid", "--property=TimeoutStopSec=300s"])
@@ -1405,6 +1438,7 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
         [command] if command == "agent-serve" => {
             if !gate::local_only() { 2 } else { agent::cli(args, input, output) }
         }
+        [command, ..] if command == "agent-terminal" && gate::local_only() => agent::cli(args, input, output),
         [command, ..] if command == "agent-exec" => {
             agent::cli(args, input, output)
         }

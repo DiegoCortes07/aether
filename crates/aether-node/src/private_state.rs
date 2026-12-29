@@ -2,7 +2,7 @@
 
 use std::{
     fs::OpenOptions,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -75,6 +75,33 @@ pub(crate) fn read_private(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Rea
         return Err(ReadError::Changed);
     }
     Ok(bytes)
+}
+
+/// The end of a private file in whole lines, and whether that is all of it.
+pub(crate) fn read_tail(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, bool), ReadError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| ReadError::Unavailable)?;
+    let before = file.metadata().map_err(|_| ReadError::Unavailable)?;
+    if !private_regular(&before) { return Err(ReadError::Unsafe); }
+    let start = before.len().saturating_sub(max_bytes as u64);
+    // One byte before the window says if it starts a line.
+    let from = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(from)).map_err(|_| ReadError::Unavailable)?;
+    let mut bytes = vec![0; usize::try_from(before.len() - from).map_err(|_| ReadError::TooLarge)?];
+    file.read_exact(&mut bytes).map_err(|_| ReadError::Changed)?;
+    let after = file.metadata().map_err(|_| ReadError::Unavailable)?;
+    let current_path = std::fs::symlink_metadata(path).map_err(|_| ReadError::Changed)?;
+    if !same_file_state(&before, &after) || current_path.file_type().is_symlink()
+        || !same_file_state(&before, &current_path) {
+        return Err(ReadError::Changed);
+    }
+    if start == 0 { return Ok((bytes, true)); }
+    // Not even one whole line fits: its end is still the best answer.
+    let line = bytes.iter().position(|byte| *byte == b'\n').filter(|at| at + 1 < bytes.len()).map_or(1, |at| at + 1);
+    Ok((bytes.split_off(line), false))
 }
 
 pub(crate) fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {

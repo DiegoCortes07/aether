@@ -300,6 +300,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn compute_command(&self, _command: &str, _args: &str, _folder: Option<&str>) -> Result<String, String> {
         Err(NO_DIRECT.to_owned())
     }
+    fn cloud_tabs(&self) -> Result<Vec<aether::compute::CloudTab>, String> { Ok(Vec::new()) }
+    fn open_cloud_tab(&self, _tab: &aether::compute::CloudTab) -> Result<crate::terminal::protocol::SessionInfo, String> {
+        Err(NO_DIRECT.into())
+    }
     /// The exact host terminal id the user's word names (`/open`). Blocking.
     fn resolve_terminal(&self, _reference: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
     /// `/open` of a terminal the user had hidden: shows it again and returns it; `None` when it was not hidden. Blocking.
@@ -446,6 +450,10 @@ impl Engine for aether::Aether {
     }
     fn compute_command(&self, command: &str, args: &str, folder: Option<&str>) -> Result<String, String> {
         aether::Aether::compute_command(self, command, args, folder)
+    }
+    fn cloud_tabs(&self) -> Result<Vec<aether::compute::CloudTab>, String> { self.cloud_tabs() }
+    fn open_cloud_tab(&self, tab: &aether::compute::CloudTab) -> Result<crate::terminal::protocol::SessionInfo, String> {
+        self.open_cloud_tab(tab)
     }
     fn resolve_terminal(&self, reference: &str) -> Result<String, String> {
         aether::Aether::resolve_terminal(self, reference)
@@ -1805,6 +1813,25 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
             None => "Proveedor: sin chat (no hay base de datos de Aether con la que armarlo)".to_owned(),
         }
+    }
+
+    /// This picker belongs to the keyboard, not the chat turn. Do not interrupt a
+    /// running model or pass it a command, the selection, or any terminal input.
+    pub(in crate::tui) fn cloud_picker(&self, tab: Option<aether::compute::CloudTab>)
+        -> Result<Receiver<Result<crate::tui::picker::CloudReply, String>>, String>
+    {
+        use crate::tui::picker::CloudReply;
+        let engine = self.engine.clone().ok_or(NO_DIRECT)?;
+        if tab.is_some() && self.question_waits() { return Err(QUESTION_FIRST.into()); }
+        let (tx, rx) = channel();
+        thread::Builder::new().name("aether-terminal-picker".into()).spawn(move || {
+            let result = match tab {
+                None => engine.cloud_tabs().map(CloudReply::Tabs),
+                Some(tab) => engine.open_cloud_tab(&tab).map(|s| CloudReply::Open(Box::new(s))),
+            };
+            let _ = tx.send(result);
+        }).map_err(|_| "No se pudo consultar la terminal de la nube.")?;
+        Ok(rx)
     }
 
     /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, a write comes while a question

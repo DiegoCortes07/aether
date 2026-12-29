@@ -9,7 +9,7 @@ Un corte, una clave distinta o un permiso vencido **no demuestran que el proceso
 3. Escribe `/equipos perdida <alias> <id completo>`. Revisa el proyecto, el commit, la cuenta de sistema y la huella original del servidor. Si no reconoces el destino, no confirmes.
 4. Solo si perdiste el contacto, usa la línea de la tarjeta que termina en `declarar <fecha> <huella> puede-seguir`. Se conserva la última observación. Siguen bloqueados la baja y el reemplazo: no se libera el intento por falta de respuesta.
 
-Se aplica a compilaciones Linux y encargos Codex en equipos registrados. No se puede usar sobre una propuesta, un intento ya cerrado, una ejecución de Actions o una transferencia. Para esta última consulta `/equipos enviar ayuda`. Cada confirmación de pérdida vale 15 minutos para una sola revisión del intento y de la máquina. Una observación nueva invalida la tarjeta anterior.
+Se aplica a compilaciones Linux y encargos de agentes en equipos registrados. No se puede usar sobre una propuesta, un intento ya cerrado, una ejecución de Actions o una transferencia. Para esta última consulta `/equipos enviar ayuda`. Cada confirmación de pérdida vale 15 minutos para una sola revisión del intento y de la máquina. Una observación nueva invalida la tarjeta anterior.
 
 Si otra ventana espera una respuesta del equipo, la confirmación local no se aplica por encima de ese intercambio. Una consulta en curso no impide pedir la cancelación. Espera la respuesta y vuelve a leer el estado y la tarjeta: el recibo puede haber llegado. No repitas el lanzamiento.
 

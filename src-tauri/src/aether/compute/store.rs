@@ -19,6 +19,8 @@ const CHANGED: &str = "la ejecución cambió en otra ventana; vuelve a consultar
 const INVALID: &str = "la identidad de la ejecución guardada no coincide; no se enviará nada";
 pub(super) const BUILD_PAGE: usize = 20;
 const BUILD_FILTER: &str = "r.recipe IN ('full','release')";
+/// Every recipe of the contract that runs an agent, for a query that names `runs` as `r`.
+pub(super) const AGENT_FILTER: &str = "r.recipe IN ('codex-agent','claude-agent','agy-agent','gentle-shell-agent')";
 const SELECT: &str = "SELECT r.run_id,r.project_id,r.spec_sha,s.body,s.expires_ms,s.account,r.state,r.desired,
     r.outcome,r.revision,a.handle,a.receipt,a.receipt_sha,r.created_ms,r.changed_ms,r.destination,r.commit_sha,r.recipe
     FROM runs r JOIN run_specs s ON s.spec_sha=r.spec_sha
@@ -81,6 +83,11 @@ pub(super) struct Record {
 impl Record {
     pub fn id(&self) -> &str { &self.plan.run.id }
     pub fn challenge(&self) -> &str { &self.digest[..12] }
+    /// The agent this run belongs to, by its id; `None` for builds and uploads.
+    pub fn agent(&self) -> Option<&'static str> { aether_run::agent::recipe_profile(&self.plan.run.recipe.name) }
+    pub fn agent_name(&self) -> &'static str {
+        self.agent().and_then(aether_run::agent::profile_name).unwrap_or("El agente")
+    }
 
     fn decode(row: &rusqlite::Row<'_>) -> Result<Self, String> {
         let body: String = row.get(3).map_err(error)?;
@@ -164,6 +171,18 @@ impl Store {
         self.project_by_hash(&sha256(key.as_bytes())).optional().map_err(error)
     }
 
+    /// That moment on the clock of this PC, for a person.
+    pub fn clock(&self, at_ms: u64) -> String {
+        self.conn.query_row("SELECT strftime('%H:%M',?1/1000,'unixepoch','localtime')", [at_ms], |r| r.get(0))
+            .unwrap_or_else(|_| "una hora desconocida".into())
+    }
+
+    /// Whether this registry gave that ID to a project.
+    pub fn knows_project(&self, id: &str) -> Result<bool, String> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM compute_projects WHERE project_id=?1)",
+            [id], |r| r.get(0)).map_err(error)
+    }
+
     fn project_by_hash(&self, hash: &str) -> rusqlite::Result<String> {
         self.conn.query_row("SELECT project_id FROM compute_projects WHERE location_key=?1",
             [hash], |r| r.get(0))
@@ -223,7 +242,7 @@ impl Store {
         let filter = match kind {
             History::All => "1",
             History::Build => BUILD_FILTER,
-            History::Agent => "r.recipe='codex-agent'",
+            History::Agent => AGENT_FILTER,
             History::Transfer => "r.recipe='source-pack'",
         };
         let sql = format!("{SELECT} WHERE (?1 IS NULL OR r.project_id=?1) AND {filter}

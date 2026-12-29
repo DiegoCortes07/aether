@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 90] = [
+pub(crate) const COMMANDS: [Command; 91] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -135,10 +135,11 @@ pub(crate) const COMMANDS: [Command; 90] = [
     Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },
     Command { name: "computer", usage: "/computer [<tarea>|on|off|pausa|motor|…]", about: "usa tu computador por ti: pídele algo; Esc dos veces lo detiene y /computer off lo cierra", takes_args: true },
     Command { name: "compilar", usage: "/compilar [full|release|destinos|buscar|ver|comprobar|confirmar|actualizar|recoger|archivos|espacio|entrega|…]", about: "pruebas y binarios fuera del PC; pide confirmación para enviar o descargar", takes_args: true },
-    Command { name: "equipos", usage: "/equipos [proyecto|preparar|instantanea|enviar|ver|permiso|perdida|baja|ayuda …]", about: "máquinas y permisos por proyecto; pide confirmación para autorizar", takes_args: true },
+    Command { name: "equipos", usage: "/equipos [instalador|conectar|proyecto|preparar|instantanea|enviar|ver|permiso|perdida|baja|ayuda …]", about: "máquinas y permisos; instalador prepara tu VM; pide confirmación para autorizar", takes_args: true },
     Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes y créditos; pide confirmación para cambios locales; sin gasto real", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "actividad local y avisos; pide confirmación para marcarlos; sin contactar equipos", takes_args: true },
-    Command { name: "llevar", usage: "/llevar <equipo> codex [commit] -- <resumen> | ver|comprobar|confirmar|continuar|resultado|recoger|parche|…", about: "sesión remota y cambios en cuarentena; pide confirmación para actuar", takes_args: true },
+    Command { name: "llevar", usage: "/llevar <equipo> <agente> [commit] -- <resumen> | ver|comprobar|confirmar|continuar|resultado|recoger|parche|…", about: "sesión remota y cambios en cuarentena; pide confirmación para actuar", takes_args: true },
+    Command { name: "nube", usage: "/nube [carpeta]", about: "tus máquinas y sus trabajos; para lanzar uno, pídelo en el chat («compila en la nube»)", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },

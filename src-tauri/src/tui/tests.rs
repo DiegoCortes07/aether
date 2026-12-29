@@ -5528,6 +5528,51 @@ fn hosted(id: &str) -> crate::terminal::protocol::SessionInfo {
     }
 }
 
+#[test]
+fn remote_tabs_follow_the_picker_to_the_exact_pane_before_the_radar_refreshes() {
+    use crate::aether::compute::CloudTab;
+    use crate::terminal::protocol::SessionInfo;
+    struct Remote(CloudTab, SessionInfo);
+    impl chat::Engine for Remote {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("no model") }
+        fn cancel(&self) { panic!("no cancellation") }
+        fn cloud_tabs(&self) -> Result<Vec<CloudTab>, String> { Ok(vec![self.0.clone()]) }
+        fn open_cloud_tab(&self, tab: &CloudTab) -> Result<SessionInfo, String> {
+            assert_eq!(tab, &self.0);
+            Ok(self.1.clone())
+        }
+    }
+
+    let tab = CloudTab { agent: "Claude".into(), root: "proyecto".into(), machine: "nube".into(), run: "a".repeat(32) };
+    let mut target = hosted("exact-host-id");
+    target.program = "cloud".into();
+    target.linked_session_id = Some(format!("cloud-{}", tab.run));
+    let host = terminal_view::FakeHost::start(vec![hosted("local"), target.clone()], &[]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(std::sync::Arc::new(Remote(tab, target)), rx);
+    let mut board = Board::default();
+    board.programs = Some(vec![]);
+    assert!(manage_terminal(keys::Manage::New, &mut board, Some(&mut panel)));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let (mut state, mut attached, mut leaving, mut selection) = (State::default(), None, Vec::new(), None);
+    for _ in 0..2 {
+        let outcome = board.manage.as_mut().unwrap().key(key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press));
+        managed(outcome, &mut board, Some(&mut panel));
+        assert!(host.wait(|_| answer_requests(&mut terminal, &mut panel, &mut board, &mut state,
+            &mut attached, &mut leaving, &mut selection, &host.config()).unwrap()));
+    }
+    assert!(board.manage.is_none());
+    let mut view = attached.unwrap();
+    assert_eq!(view.current().id, "exact-host-id");
+    assert_eq!(view.focus, terminal_view::Focus::Terminal);
+    assert_eq!(state.focus, Focus::Navigation);
+    assert!(host.wait(|h| h.count("attach") == 1));
+    view.paste("solo teclado");
+    assert!(host.wait(|h| h.writes().concat() == b"solo teclado"));
+    for worker in view.close() { worker.join().unwrap(); }
+    assert!(host.only_views());
+}
+
 /// An engine that answers nothing: the chat's events come from the test.
 struct Quiet;
 impl chat::Engine for Quiet {

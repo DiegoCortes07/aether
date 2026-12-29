@@ -87,6 +87,8 @@ pub(crate) enum Direct {
     Prs,
     /// `/integrations`: local cross-project Cloud Integration status, or a confirmed refresh/cancel of one root.
     Integrations { action: Option<CloudAction>, folder: Option<String> },
+    /// `/nube`: the machines of the user and the jobs of a project in them.
+    Machines { folder: Option<String> },
     /// A typed Compute request. It is intentionally not an agent-tool `Call`.
     Compute { command: &'static str, args: String },
 }
@@ -250,6 +252,7 @@ impl Direct {
             },
             "compilar" | "equipos" | "gasto" | "ausencia" | "llevar" =>
                 Some(Direct::Compute { command: find(word_typed)?.name, args: arg.trim().to_owned() }),
+            "nube" => optional_folder(arg).map(|folder| Direct::Machines { folder }),
             "memory" => Some(Direct::Memory { query: rest(arg) }),
             "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
             // The folder is the whole rest of the line (a path may hold blanks), quotes and a leading `@` dropped.
@@ -366,6 +369,7 @@ impl Direct {
             Direct::Prs => "prs",
             Direct::Integrations { .. } => "integrations",
             Direct::Compute { command, .. } => command,
+            Direct::Machines { .. } => "nube",
         }
     }
 
@@ -401,6 +405,11 @@ impl Direct {
             }
             Direct::Integrations { .. } => return None,
             Direct::Compute { .. } => return None,
+            Direct::Machines { folder: typed } => {
+                let mut args = json!({ "action": "status" });
+                if let Some(folder) = typed.as_deref().or(folder) { args["folder"] = json!(folder); }
+                ("cloud_machine", args)
+            }
             Direct::Roots => ("list_roots", json!({})),
             Direct::AddRoot { path } => ("add_root", json!({ "path": path })),
             Direct::RemoveRoot { path } => ("remove_root", json!({ "path": path })),

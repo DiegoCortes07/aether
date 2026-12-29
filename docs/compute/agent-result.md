@@ -1,10 +1,10 @@
-# Resultados sellados de Codex
+# Resultados sellados de un agente
 
 El resultado ordinario de un nodo Linux solo se ofrece para un intento de agente cuyo registro persistido identifica exactamente la ejecución completada con código de salida `0`. Las respuestas `held`, canceladas, fallidas o ambiguas no se exportan por `agent_result`/`agent_recv`. Cada solicitud vuelve a comprobar run, intento, epoch, `spec_sha` y la política del proyecto.
 
 ## Flujo v1
 
-1. El cliente solicita `offer(run, attempt, epoch, spec_sha)`. El nodo compara, sin invocar Git en el checkout mutable de Codex, los archivos regulares del checkout con una materialización nueva del SHA aprobado.
+1. El cliente solicita `offer(run, attempt, epoch, spec_sha)`. El nodo compara, sin invocar Git en el checkout mutable del agente, los archivos regulares del checkout con una materialización nueva del SHA aprobado.
 2. Para cambios, crea en un repositorio efímero limpio un commit sintético con un solo padre: el SHA aprobado. El commit usa identidad genérica fija; no modifica refs. El pack incluye únicamente la diferencia respecto de ese padre. Si no hay cambios, la respuesta identifica el SHA base, `files: 0`, `bytes: 0` y el SHA-256 de bytes vacíos.
 3. El nodo publica una vez el pack y su `Bundle` en el directorio privado del intento. Repetir la oferta devuelve exactamente esa misma descripción. Un staging incompleto se rechaza; no se sobrescribe ni se reconstruye como si fuese una oferta nueva.
 4. `chunk` solo lee ese pack inmutable. Devuelve `{run, attempt, epoch, spec_sha, sha256, offset, data, chunk_sha256, next_offset, complete}`. `data` es Base64 estándar con padding y cada bloque no supera 512 KiB. El cliente debe verificar digest de cada bloque, el SHA-256 total y la identidad de la oferta.

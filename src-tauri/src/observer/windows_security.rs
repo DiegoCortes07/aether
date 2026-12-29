@@ -121,6 +121,40 @@ impl ProcessIdentity {
     pub(crate) fn same_user(&self, other: &Self) -> bool { self.sid == other.sid }
 }
 
+/// Create (never adopt) a directory whose children inherit only the caller's
+/// access. Applying permissions *after* creation would expose the first file.
+pub(crate) fn create_private_directory(path: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct Attributes { size: u32, descriptor: *mut c_void, inherit_handle: i32 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(path: *const u16, attributes: *const Attributes) -> i32;
+    }
+
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) { return Err(invalid()); }
+    path.push(0);
+    let sid = ProcessIdentity::current()?.sid;
+    // Protected DACL. Object and container inheritance, full file access.
+    let text: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;{sid})\0").encode_utf16().collect();
+    let mut descriptor = LocalAllocation(null_mut());
+    // SAFETY: the SDDL is terminated and the owned allocation outlives
+    // CreateDirectoryW. No handle or ownership is passed to a child.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text.as_ptr(), 1, &mut descriptor.0, null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if descriptor.0.is_null() { return Err(invalid()); }
+    let attributes = Attributes {
+        size: std::mem::size_of::<Attributes>() as u32, descriptor: descriptor.0, inherit_handle: 0,
+    };
+    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // FILE_READ_DATA (1), FILE_WRITE_DATA (2), FILE_CREATE_PIPE_INSTANCE (4),
 // FILE_READ_ATTRIBUTES (0x80), READ_CONTROL (0x20000), SYNCHRONIZE (0x100000).
 // Deliberately allow future multiple instances; no generic mapping, EA/write-

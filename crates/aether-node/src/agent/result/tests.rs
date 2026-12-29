@@ -278,9 +278,28 @@ fn policy() -> AgentPolicy {
     AgentPolicy {
         version: VERSION, machine: "codex-lab".into(), session_alias: "operator-session".into(),
         codex_version: "codex 0.1.2".into(), codex_path: PathBuf::from("/usr/local/bin/codex"),
-        codex_home: None, model: "gpt-6-sol".into(), network: true, spending: false,
+        codex_home: None, model: "gpt-6-sol".into(), agents: BTreeMap::new(), terminal: false, network: true, spending: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/source.git"), allow_import: false })]),
     }
 }
 
 const RUN: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_new_visit_does_not_change_a_sealed_result_or_mix_chunks() {
+    let fixture = Fixture::new();
+    let (node, run, digest) = fixture.completed(false);
+    let dir = node.run_dir(&run, 1);
+    let first = offer(&node, &run, 1, 1, &digest).unwrap();
+    let (mut saved, _) = node.checked(&run, Some(&digest), false).unwrap();
+    saved.visit = 1;
+    write_status(&dir, &saved).unwrap();
+    fs::write(dir.join("checkout/after.txt"), "new\n").unwrap();
+    let next = offer_visit(&node, &run, 1, 1, &digest, Some(1)).unwrap();
+    assert_eq!(next.files, 1);
+    assert_ne!(first.sha256, next.sha256);
+    assert!(offer_visit(&node, &run, 1, 1, &digest, Some(0)).is_err());
+    assert!(chunk_visit(&node, &run, 1, 1, &digest, &first.sha256, 0, Some(1)).is_err());
+    assert!(chunk_visit(&node, &run, 1, 1, &digest, &next.sha256, 0, Some(1)).is_ok());
+    assert_eq!(fs::read(dir.join("result/pack.bin")).unwrap(), Vec::<u8>::new());
+}

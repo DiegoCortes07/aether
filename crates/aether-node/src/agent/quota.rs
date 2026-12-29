@@ -1,4 +1,4 @@
-//! Conservative quota evidence from the final structured Codex event only.
+//! Conservative quota evidence from the final structured Codex event only; the other agents reuse its safe log tail.
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +18,7 @@ pub(super) fn is_quota_exit(exit_code: Option<i32>, path: &Path) -> bool {
         && final_tail(path).is_ok_and(|tail| final_quota_event(&tail))
 }
 
-fn final_tail(path: &Path) -> Result<Vec<u8>, ()> {
+pub(super) fn final_tail(path: &Path) -> Result<Vec<u8>, ()> {
     let mut file = OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path).map_err(|_| ())?;

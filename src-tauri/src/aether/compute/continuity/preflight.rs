@@ -1,10 +1,11 @@
-//! Explicit, read-only readiness query for an unlaunched Codex proposal.
+//! Explicit, read-only readiness query for an unlaunched proposal.
 
 #[cfg(test)]
 mod tests;
 
 use super::{remote, Checkout, Store, Transport, workspace, route};
 use super::machines::Role;
+use aether_run::agent::{profile_name, PROFILE_CODEX};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -21,6 +22,9 @@ struct Query {
     session_alias: String,
     codex_version: String,
     model: String,
+    /// Left out for Codex, the only agent an older node knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -35,6 +39,8 @@ struct Report {
     session_alias: String,
     codex_version: String,
     model: String,
+    #[serde(default)]
+    profile: Option<String>,
     systemd: bool,
     codex: bool,
     source: bool,
@@ -47,15 +53,16 @@ impl Report {
         if report.run != query.run || report.attempt != query.attempt || report.epoch != query.epoch
             || report.machine != machine || report.project != query.project || report.source_sha != query.source_sha
             || report.session_alias != query.session_alias || report.codex_version != query.codex_version
-            || report.model != query.model
+            || report.model != query.model || report.profile != query.profile
         { return Err(INVALID.into()); }
         Ok(report)
     }
 
     fn display(&self, id: &str, challenge: &str, user: &str) -> String {
+        let agent = self.profile.as_deref().and_then(profile_name).unwrap_or("Codex");
         let status = |value| if value { "disponible" } else { "no disponible" };
         let mut result = format!(
-            "Comprobación explícita · propuesta {id}\nEquipo {} · proyecto {} · commit {}\nCodex · sesión {} · modelo {} · versión {}\nsystemd: {} · versión de Codex: {} · commit en el equipo: {} · agente ocupado: {}\nEsta consulta no envió el resumen ni inició, aprobó o reservó trabajo. No comprueba la cuenta ni el saldo.",
+            "Comprobación explícita · propuesta {id}\nEquipo {} · proyecto {} · commit {}\n{agent} · sesión {} · modelo {} · versión {}\nsystemd: {} · versión de {agent}: {} · commit en el equipo: {} · agente ocupado: {}\nEsta consulta no envió el resumen ni inició, aprobó o reservó trabajo. No comprueba la cuenta ni el saldo.",
             self.machine, self.project, self.source_sha, self.session_alias, self.model, self.codex_version,
             status(self.systemd), status(self.codex), status(self.source), if self.busy { "sí" } else { "no" }
         );
@@ -95,6 +102,7 @@ pub(super) fn command(
         run:r.id().to_owned(), attempt:1, epoch:r.plan.run.epoch, project:r.plan.run.project.clone(),
         source_sha:r.plan.run.source_sha.clone(), session_alias:profile.session_alias.clone(),
         codex_version:profile.codex_version.clone(), model:profile.model.clone(),
+        profile:r.agent().filter(|id| *id != PROFILE_CODEX).map(str::to_owned),
     };
     let mut body = serde_json::to_value(&query).map_err(|_| INVALID)?;
     body["v"] = json!(1); body["rid"] = json!(next_rid()); body["op"] = json!("agent_preflight");

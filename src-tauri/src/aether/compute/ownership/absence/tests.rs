@@ -27,7 +27,7 @@ fn report_explains_local_shutdown_and_fresh_task_boundary() {
     let text = render("todos los terminales locales", Some(0), false, None);
     assert!(text.contains("se detendrán los procesos y agentes locales"));
     assert!(text.contains("podría continuar, sujeto a su permiso y al último estado conocido"));
-    assert!(text.contains("/llevar <equipo> codex -- <resumen>"));
+    assert!(text.contains("/llevar <equipo> <agente> -- <resumen>"));
     assert!(text.contains("propone una sesión nueva") && text.contains("no transfiere el proceso activo"));
 }
 

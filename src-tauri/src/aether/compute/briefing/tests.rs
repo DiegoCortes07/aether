@@ -38,6 +38,7 @@ fn successful(db: &mut Store, project: &str, now: u64) -> Record {
         port: 22,
         trust: MachineTrust::Own,
         manual_window: None,
+        stops_ms: None,
         registry: None,
         state_id: None,
         fingerprint: "SHA256:test".into(),
@@ -142,7 +143,7 @@ fn absence_combines_local_observations_without_leaking_global_obligations_or_tas
     let (_temp, mut db, project) = store();
     let other = db.project("outside").unwrap();
     let external = proposed(&mut db, &other, 1, serde_json::json!({}));
-    let run = node::plan(&project, &"c".repeat(40), "full", "lab", 10).unwrap();
+    let run = node::plan(&db.conn, &project, &"c".repeat(40), "full", "lab", 10).unwrap();
     let build = db.propose(run, serde_json::json!({"untrusted":"no echo"}), 10, 100).unwrap();
     spending::command(&mut db, "manual confirmar crear privatelynamed 0 50 unknown unknown unknown unknown", 20).unwrap();
     let read = super::overview(&db, Some(&project), 80, false, "Local snapshot");
@@ -165,6 +166,6 @@ fn an_unreadable_section_cannot_hide_other_actionable_sections_or_suggest_all_cl
     db.conn.execute_batch("ALTER TABLE runs RENAME TO deliberately_unavailable").unwrap();
     let view = super::overview(&db, Some(&project), 80, false, "Local data");
     assert!(view.contains("Local data") && view.contains("Compilaciones: estado desconocido"));
-    assert!(view.contains("Transferencias: estado desconocido") && view.contains("Codex: estado desconocido"));
+    assert!(view.contains("Transferencias: estado desconocido") && view.contains("Agentes: estado desconocido"));
     assert!(!view.contains("Sin compilaciones pendientes") && !view.contains("deliberately_unavailable"));
 }

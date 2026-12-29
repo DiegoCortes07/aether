@@ -25,7 +25,7 @@ impl Fixture {
             AgentPolicy {
                 version: 1, machine: "codex-lab".into(), session_alias: "operator-session".into(),
                 codex_version: "codex 1.2.3".into(), codex_path: PathBuf::from("/usr/local/bin/codex"),
-                codex_home: None, model: "approved-model".into(), network: true, spending: false,
+                codex_home: None, model: "approved-model".into(), agents: BTreeMap::new(), terminal: false, network: true, spending: false,
                 projects: BTreeMap::from([(project.clone(), ProjectPolicy {
                     source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false,
                 })]),
@@ -127,7 +127,7 @@ fn one_shot_input_is_bounded_and_closed_without_waiting_for_the_reader() {
     reader.read_to_end(&mut received).unwrap();
     assert_eq!(received, summary);
     let (writer, mut reader) = UnixStream::pair().unwrap();
-    assert!(deliver(writer, &vec![0; summary.len() + 1]).is_err());
+    assert!(deliver(writer, &vec![0; MAX_INPUT_BYTES + 1]).is_err());
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
 }
 

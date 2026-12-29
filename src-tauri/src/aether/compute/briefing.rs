@@ -34,7 +34,7 @@ pub(super) fn overview(db: &Store, project: Option<&str>, now: u64, report: bool
     for (name, result) in [
         ("Compilaciones", compile::absence(db, project, now, report)),
         ("Transferencias", upload::absence(db, project, now)),
-        ("Codex", summary(db, project, now, report)),
+        ("Agentes", summary(db, project, now, report)),
     ] {
         sections.push(result.unwrap_or_else(|_| format!("{name}: estado desconocido; no se pudo leer el historial local.")));
     }
@@ -51,7 +51,7 @@ fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<
         .map(|record| classify(db, record, now))
         .collect();
     let scope = if project.is_some() { "proyecto seleccionado" } else { "todos los proyectos locales" };
-    let mut out = format!("Codex · {scope} · no se consultó ningún equipo ni se reintentó ningún encargo.\n");
+    let mut out = format!("Agentes · {scope} · no se consultó ningún equipo ni se reintentó ningún encargo.\n");
     if report {
         out.push_str("Incluye todos los encargos abiertos y hasta 50 finalizados recientemente.\n");
     }
@@ -72,7 +72,7 @@ fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<
         for item in rows.iter().take(MAX_PER_GROUP) {
             let id = item.record.id();
             let id = if report { id } else { id.get(..12).unwrap_or(id) };
-            let _ = write!(out, "- {id} · {} · {}", item.status, recency(now, item.record.changed_ms));
+            let _ = write!(out, "- {id} · {} · {} · {}", item.record.agent_name(), item.status, recency(now, item.record.changed_ms));
             if project.is_none() {
                 let key = &item.record.plan.run.project;
                 if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -89,7 +89,7 @@ fn summary(db: &Store, project: Option<&str>, now: u64, report: bool) -> Result<
         }
     }
     if !any {
-        out.push_str(if report { "Sin encargos de Codex en esta vista." } else { "Sin encargos abiertos ni propuestas vigentes." });
+        out.push_str(if report { "Sin encargos de agentes en esta vista." } else { "Sin encargos abiertos ni propuestas vigentes." });
     } else {
         out.push_str("/llevar ver <id> abre la ficha local. /llevar actualizar <id> consulta el equipo autorizado. Sin reintentos ni reemplazos automáticos.");
     }
@@ -129,7 +129,7 @@ fn classify<'a>(db: &Store, record: &'a Record, now: u64) -> Item<'a> {
             record, group: Group::Review, status: "proceso finalizado · comprueba los cambios", action: Some("/llevar resultado"),
         },
         Phase::Ended if record.outcome == Some(Outcome::Passed) => Item {
-            record, group: Group::Closed, status: "Codex terminó · resultado no validado para recuperación", action: Some("/llevar ver"),
+            record, group: Group::Closed, status: "el agente terminó · resultado no validado para recuperación", action: Some("/llevar ver"),
         },
         Phase::Ended => Item {
             record, group: Group::Closed, status: ended_status(record.outcome), action: Some("/llevar ver"),
@@ -139,11 +139,11 @@ fn classify<'a>(db: &Store, record: &'a Record, now: u64) -> Item<'a> {
 
 fn ended_status(outcome: Option<Outcome>) -> &'static str {
     match outcome {
-        Some(Outcome::Failed) => "Codex informó fallo · sin reintento automático",
+        Some(Outcome::Failed) => "el agente informó fallo · sin reintento automático",
         Some(Outcome::Cancelled) => "encargo cancelado",
         Some(Outcome::Refused) => "rechazado antes de iniciar",
         Some(Outcome::Incomplete) | None => "resultado incompleto · no se infiere éxito",
-        Some(Outcome::Passed) => "Codex terminó",
+        Some(Outcome::Passed) => "el agente terminó",
     }
 }
 

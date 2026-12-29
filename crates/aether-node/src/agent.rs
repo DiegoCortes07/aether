@@ -1,33 +1,39 @@
-//! Separate, trusted-user Codex agent supervisor and v1 SSH protocol.
+//! Separate, trusted-user agent supervisor and v1 SSH protocol.
 //!
 //! This module has its own policy and state roots. It never imports the build
-//! policy, reads a Codex session file, or resumes an existing conversation.
+//! policy or reads login files. Only an approved terminal may resume this attempt.
 
+mod answer;
+mod view;
+mod terminal;
+pub(super) use terminal::attach;
 mod result;
 mod checkpoint;
 mod events;
 mod launch;
 mod preflight;
+mod programs;
 mod quota;
 mod state;
 #[cfg(test)]
 mod tests;
+use programs::{installed_version, AgentProgram, Verdict};
 use state::{StatusRecord, valid_identity, write_status};
 use crate::{
     budget::{Budget, Origin},
     private_state::read_private,
 };
-use aether_run::{agent::AgentSpec, sha256, Approval};
+use aether_run::{agent::{AgentSpec, PROFILE_CODEX}, sha256, Approval};
 use super::{control, Backend, SystemdBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -52,15 +58,27 @@ pub struct ProjectPolicy {
 pub struct AgentPolicy {
     pub version: u8,
     pub machine: String,
-    /// An operator-chosen display label only; it is not a Codex session id.
+    /// Codex, in the fields of the first policy format. They are all given or all absent.
+    /// The alias is an operator-chosen display label only; it is not a Codex session id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_alias: String,
     /// Exact version text approved by the operator during manual provisioning.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_version: String,
+    #[serde(default, skip_serializing_if = "no_path")]
     pub codex_path: PathBuf,
+    #[serde(default)]
     pub codex_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Explicitly required: Codex needs its approved model service network.
+    /// The other agents of this account, by the id Aether gives them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentProgram>,
+    /// Explicitly required: an agent needs its approved model service network.
     pub network: bool,
+    /// Only a forced agent key may attach to a bound, already approved run.
+    #[serde(default, skip_serializing_if = "super::disabled")]
+    pub terminal: bool,
     /// Always false in this role; API-key billing is not permitted.
     pub spending: bool,
     pub projects: BTreeMap<String, ProjectPolicy>,
@@ -70,11 +88,8 @@ impl AgentPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.version != VERSION { return Err("unsupported agent policy version".into()); }
         if !machine_id(&self.machine) { return Err("invalid agent machine id".into()); }
-        if !label(&self.session_alias) { return Err("session_alias must be an operator label, not a session path or id".into()); }
-        if !safe_text(&self.codex_version, 128) || self.codex_version.is_empty() { return Err("codex_version must be exact nonempty version text".into()); }
-        if !self.codex_path.is_absolute() { return Err("codex_path must be absolute".into()); }
-        if self.codex_home.as_ref().is_some_and(|p| !p.is_absolute()) { return Err("codex_home must be absolute".into()); }
-        if !safe_text(&self.model, 128) || self.model.is_empty() { return Err("model must be explicit".into()); }
+        if self.agents.keys().any(|profile| aether_run::agent::profile_name(profile).is_none()) { return Err("unknown agent in the policy".into()); }
+        self.validate_programs()?;
         if !self.network || self.spending { return Err("agent policy requires network=true and spending=false".into()); }
         if self.projects.is_empty() || self.projects.len() > 128 { return Err("agent policy must allow 1 to 128 projects".into()); }
         for (id, project) in &self.projects {
@@ -96,15 +111,16 @@ enum Request {
     #[serde(rename = "agent_start")]
     Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, session_alias: String, codex_version: String, model: String },
     #[serde(rename = "agent_preflight")]
-    Preflight { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, project: String, source_sha: String, session_alias: String, codex_version: String, model: String },
+    Preflight { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, project: String, source_sha: String, session_alias: String, codex_version: String, model: String,
+        #[serde(default = "codex_profile")] profile: String },
     #[serde(rename = "agent_status")]
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_events")]
     Events { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, after: u64 },
     #[serde(rename = "agent_result")]
-    ResultOffer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    ResultOffer { #[serde(default)] visit: Option<u64>, v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_recv")]
-    ResultChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
+    ResultChunk { #[serde(default)] visit: Option<u64>, v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_suspend")]
     Suspend { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, exit_code: i32 },
     #[serde(rename = "agent_checkpoint")]
@@ -113,17 +129,25 @@ enum Request {
     CheckpointChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_cancel")]
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_visit")]
+    Visit { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_steps")]
+    Steps { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, after: u64 },
+    #[serde(rename = "agent_answer")]
+    Answer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "sources")]
+    Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
 }
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
-        | Self::Preflight { rid, .. } => *rid } }
+        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
-        | Self::Preflight { v, .. } => *v } }
+        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -152,6 +176,14 @@ impl AgentNode {
         self.handle_with_origin(request, None)
     }
 
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut caps = vec!["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel",
+            "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
+            "agent_answer", "agent_steps", "sources", "put", "agent_visit"];
+        if self.policy.terminal { caps.push("attach"); }
+        caps
+    }
+
     fn handle_with_origin(&self, request: Request, origin: Option<Origin>) -> Value {
         let rid = request.rid();
         if request.version() != VERSION {
@@ -173,13 +205,17 @@ impl AgentNode {
                     "result": {
                         "use": 1, "min": 1, "max": 1, "machine": self.policy.machine,
                         "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms,
-                        "caps": ["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel", "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv", "put"]
+                        "caps": self.capabilities()
                     }
                 }),
                 Err(_) => failure(rid, "denied", "state_changed"),
             },
             Request::Probe { .. } => {
-                if !codex_version_matches(&self.policy) {
+                // An agent that does not answer, or is not the approved version, is not offered.
+                let installed: BTreeMap<&str, (AgentProgram, String)> = self.policy.programs()
+                    .filter_map(|(profile, program)| { let version = installed_version(profile, &program)?; Some((profile, (program, version))) })
+                    .collect();
+                if installed.is_empty() {
                     return failure(rid, "denied", "codex_version_mismatch");
                 }
                 if !Path::new("/usr/bin/git").is_file() || std::env::current_exe().is_err() {
@@ -188,7 +224,8 @@ impl AgentNode {
                 let Ok((state_id, boot_id, now_ms)) = super::remote_facts(&self.root, false, (self.read_boot)()) else {
                     return failure(rid, "denied", "state_changed");
                 };
-                json!({
+                let tools: BTreeSet<&str> = ["aether-node", "git"].into_iter().chain(installed.keys().copied()).collect();
+                let mut answer = json!({
                     "rid": rid,
                     "ok": true,
                     "result": {
@@ -199,15 +236,25 @@ impl AgentNode {
                         "arch": if cfg!(target_arch = "x86_64") { "x64" } else { std::env::consts::ARCH },
                         "systemd_persistent": agent_systemd_persistent(),
                         "memory_mib": super::memory_mib(),
-                        "tools": ["aether-node", "codex", "git"],
-                        "codex_version": self.policy.codex_version,
-                        "session_alias": self.policy.session_alias,
-                        "model": self.policy.model,
+                        "tools": tools,
                         "network": self.policy.network,
                         "spending": self.policy.spending,
                         "state_id": state_id, "boot_id": boot_id, "now_ms": now_ms
                     }
-                })
+                });
+                super::add_machine_facts(&mut answer["result"], super::power::stops_ms(now_ms));
+                // Codex keeps the fields of the first protocol, which an older Aether reads.
+                if let Some((codex, version)) = installed.get(PROFILE_CODEX) {
+                    answer["result"]["codex_version"] = json!(version);
+                    answer["result"]["session_alias"] = json!(codex.session_alias);
+                    answer["result"]["model"] = json!(codex.model);
+                }
+                if installed.keys().any(|profile| *profile != PROFILE_CODEX) {
+                    answer["result"]["agents"] = installed.iter().map(|(profile, (program, version))| ((*profile).to_owned(), json!({
+                        "session_alias": program.session_alias, "version": version, "model": program.model,
+                    }))).collect::<serde_json::Map<_, _>>().into();
+                }
+                answer
             },
             Request::Start {
                 run,
@@ -221,9 +268,9 @@ impl AgentNode {
                 model,
                 ..
             } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, session_alias, codex_version, model, origin),
-            Request::Preflight { run, attempt, epoch, project, source_sha, session_alias, codex_version, model, .. } => {
+            Request::Preflight { run, attempt, epoch, project, source_sha, session_alias, codex_version, model, profile, .. } => {
                 if origin.is_none() { return failure(rid, "denied", "gate_required"); }
-                let query = preflight::Query { run, attempt, epoch, project, source_sha, session_alias, codex_version, model };
+                let query = preflight::Query { run, attempt, epoch, project, source_sha, session_alias, codex_version, model, profile };
                 match preflight::inspect(self, &query) {
                     Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
                     Err(reason) => failure(rid, "denied", reason),
@@ -238,14 +285,28 @@ impl AgentNode {
                     Err(_) => failure(rid, "conflict", "agent_activity_unavailable"),
                 }
             }
-            Request::ResultOffer { run, attempt, epoch, spec_sha, .. } => {
-                match result::offer(self, &run, attempt, epoch, &spec_sha) {
+            Request::Visit { run, attempt, epoch, spec_sha, .. } => {
+                if !valid_identity(&run, attempt, epoch, &spec_sha) { return failure(rid, "denied", "invalid_identity"); }
+                match self.checked(&run, Some(&spec_sha), false) {
+                    Ok((status, _)) => {
+                        let state = match (status.state.as_str(), status.reason.as_deref()) {
+                            ("attended" | "running" | "accepted", _) => "running",
+                            ("ended", Some("completed")) => "completed",
+                            _ => "unavailable",
+                        };
+                        json!({"rid":rid,"ok":true,"result":{"visit":status.visit,"state":state}})
+                    }
+                    Err(_) => failure(rid, "conflict", "attempt_identity_mismatch"),
+                }
+            }
+            Request::ResultOffer { run, attempt, epoch, spec_sha, visit, .. } => {
+                match result::offer_visit(self, &run, attempt, epoch, &spec_sha, visit) {
                     Ok(bundle) => json!({"ok":true,"rid":rid,"result":bundle}),
                     Err(_) => failure(rid, "denied", "agent_result_unavailable"),
                 }
             }
-            Request::ResultChunk { run, attempt, epoch, spec_sha, sha256, offset, .. } => {
-                match result::chunk(self, &run, attempt, epoch, &spec_sha, &sha256, offset) {
+            Request::ResultChunk { run, attempt, epoch, spec_sha, sha256, offset, visit, .. } => {
+                match result::chunk_visit(self, &run, attempt, epoch, &spec_sha, &sha256, offset, visit) {
                     Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
                     Err(_) => failure(rid, "denied", "agent_result_unavailable"),
                 }
@@ -270,6 +331,25 @@ impl AgentNode {
             }
             Request::Cancel { run, attempt, epoch, spec_sha, .. } => {
                 self.cancel(rid, &run, attempt, epoch, &spec_sha)
+            }
+            Request::Steps { run, attempt, epoch, spec_sha, after, .. } => {
+                match view::read(self, &run, attempt, epoch, &spec_sha, after) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "denied", "agent_steps_unavailable"),
+                }
+            }
+            Request::Answer { run, attempt, epoch, spec_sha, .. } => {
+                match answer::read(self, &run, attempt, epoch, &spec_sha) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "denied", "agent_answer_unavailable"),
+                }
+            }
+            Request::Sources { project, commits, .. } => {
+                let Some(policy) = self.policy.projects.get(&project) else { return failure(rid, "denied", "project_not_allowed"); };
+                match super::incoming::known(&self.root, &policy.source_bare, &project, &commits, policy.allow_import) {
+                    Ok(result) => json!({"rid":rid,"ok":true,"result":result}),
+                    Err(_) => failure(rid, "denied", "source_unavailable"),
+                }
             }
         }
     }
@@ -297,14 +377,17 @@ impl AgentNode {
         if !valid_identity(&run, attempt, epoch, &digest) || sha256(frozen.as_bytes()) != digest {
             return failure(rid, "denied", "invalid_identity_or_digest");
         }
-        if session_alias != self.policy.session_alias || codex_version != self.policy.codex_version
-            || model != self.policy.model
-        {
-            return failure(rid, "denied", "agent_profile_changed");
-        }
         let Ok(spec) = AgentSpec::parse(frozen.as_bytes()) else {
             return failure(rid, "denied", "invalid_agent_spec");
         };
+        let Some(program) = self.policy.program(&spec.profile) else {
+            return failure(rid, "denied", "agent_profile_changed");
+        };
+        if session_alias != program.session_alias || model != program.model
+            || program.version.as_ref().is_some_and(|approved| codex_version != *approved)
+        {
+            return failure(rid, "denied", "agent_profile_changed");
+        }
         if spec.run.id != run || spec.run.destination != self.policy.machine {
             return failure(rid, "denied", "agent_identity_mismatch");
         }
@@ -333,8 +416,14 @@ impl AgentNode {
         if !approval.matches(frozen.as_bytes(), &binding, approved_at) {
             return failure(rid, "denied", "approval_missing_mismatched_or_expired");
         }
-        if !agent_systemd_persistent() || !codex_version_matches(&self.policy) {
+        if !agent_systemd_persistent() {
             return failure(rid, "denied", "agent_unavailable");
+        }
+        match installed_version(&spec.profile, &program) {
+            Some(version) if version == codex_version => {}
+            // It updated itself after the approval, which names the version the user saw.
+            Some(_) => return failure(rid, "denied", "agent_profile_changed"),
+            None => return failure(rid, "denied", "agent_unavailable"),
         }
         let Ok(source) = super::incoming::source_for(&self.root, &project.source_bare, &spec.run.project,
             &spec.run.source_sha, &self.policy.machine, "agent", project.allow_import) else {
@@ -387,12 +476,18 @@ impl AgentNode {
             Err(_) => return failure(rid, "conflict", "cancel_fence_mismatch"),
             Ok(None) => {}
         }
+        if !super::path_present_or_unavailable(&self.run_dir(run, attempt)) {
+            return json!({"rid":rid,"ok":true,"result":{
+                "run":run,"attempt":attempt,"epoch":epoch,"spec_sha":digest,
+                "state":"not_found","exit_code":null,"quota_until_ms":null,"reason":null
+            }});
+        }
         let Ok((mut record, _)) = self.checked(run, Some(digest), false) else {
             return failure(rid, "conflict", "attempt_identity_mismatch");
         };
         drop(guard);
-        if matches!(record.state.as_str(), "accepted" | "running" | "stopping") {
-            match super::systemd_state(&unit_name(run, attempt)) {
+        if matches!(record.state.as_str(), "accepted" | "running" | "attended" | "stopping") {
+            match terminal::unit_state(&record) {
                 Ok(super::UnitState::Active) => {}
                 Ok(super::UnitState::Inactive) if record.state == "stopping" => {
                     let Ok(_guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
@@ -448,7 +543,10 @@ impl AgentNode {
         if record.state == "ended" { return status_response(rid, record); }
         let unit = unit_name(run, attempt);
         let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &unit], 10);
-        // Only observed inactivity of the exact worker can close the attempt.
+        if record.visit != 0 {
+            let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &terminal::unit(run)], 10);
+        }
+        // Only observed inactivity of both workers can close the attempt.
         self.status(rid, run, attempt, epoch, digest)
     }
 }
@@ -457,6 +555,7 @@ impl AgentNode {
 /// `args` includes the first verb (`agent-serve` or `agent-exec`).
 pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     match args {
+        [verb, run, digest, visit] if verb == "agent-terminal" => terminal::worker(run, digest, visit).unwrap_or(2),
         [verb] if verb == "agent-serve" => match load() {
             Ok((policy, root)) => match AgentNode::new(policy, root) {
                 Ok(node) => serve(&node, input, output),
@@ -611,10 +710,12 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     status.state = "running".into();
     write_status(&dir, &status)?;
     drop(guard);
-    // Failures in this preparation block all prove that the Codex task process
+    // Failures in this preparation block all prove that the agent process
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
-    let prepared = (|| -> Result<(PathBuf, Command), String> {
+    let direct = programs::writes_directly(&spec.profile);
+    let prepared = (|| -> Result<(PathBuf, fs::File, AgentProgram), String> {
+        let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
         let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
             &spec.run.source_sha, &node.policy.machine, "agent", project.allow_import)?;
@@ -627,21 +728,12 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         let log_path = dir.join("agent.log");
         let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
             .open(&log_path).map_err(|_| "agent log unavailable")?;
-        let mut command = Command::new(&node.policy.codex_path);
-        command.args(["exec", "--json", "--sandbox", "workspace-write", "--model", &node.policy.model, "-"])
-            .current_dir(&checkout)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home())
-            .env("LANG", "C.UTF-8")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::null());
-        if let Some(codex_home) = &node.policy.codex_home { command.env("CODEX_HOME", codex_home); }
-        if !codex_version_matches(&node.policy) { return Err("Codex version changed".into()); }
-        Ok((log_path, command))
+        // Validate the checkout and all mount paths before running the version probe.
+        programs::command(&spec.profile, &program, &node.root, &checkout)?;
+        if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
+        Ok((log_path, log, program))
     })();
-    let (log_path, mut command) = match prepared {
+    let (log_path, log, program) = match prepared {
         Ok(values) => values,
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
@@ -651,7 +743,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
     // Reload the policy and exact permit after checkout. Compare the full policy
-    // so codexPath and codexHome cannot drift between approval and child spawn.
+    // so no path or home can drift between approval and child spawn.
     let current = match load() {
         Ok((policy, root)) if root == node.root => AgentNode::new(policy, root),
         _ => Err("agent policy or state root changed".into()),
@@ -675,6 +767,17 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     }
+    let prepared = programs::prepare_home(Path::new(&home()), &spec.profile, &program, false)
+        .and_then(|()| programs::command(&spec.profile, &program, &node.root, &checkout));
+    let mut command = match prepared {
+        Ok(command) => command,
+        Err(_) => {
+            drop(guard);
+            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        }
+    };
+    command.stdin(Stdio::piped()).stderr(Stdio::null());
+    let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -685,7 +788,14 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
-        budget.effective_ms().is_ok() && launch::deliver(stdin, spec.summary.as_bytes()).is_ok()
+        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary)).is_ok()
+    });
+    // The channel closes when the last event is stored. A process the agent left behind can keep its output open, so
+    // the wait for it is bounded; the unit stops that process when this one returns.
+    let recorded = log.zip(child.stdout.take()).map(|(log, output)| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || { let _ = programs::record(output, log, MAX_LOG_BYTES); drop(done); });
+        wait
     });
     drop(guard);
     let outcome = if delivered {
@@ -698,36 +808,34 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     let exit = match outcome {
         Ok(exit) => exit,
         Err(()) => {
-            // Do not block waiting for the CLI. Exiting the wrapper lets
+            // Do not block waiting for the agent. Exiting the wrapper lets
             // KillMode=control-group cover descendants. No receipt is claimed.
             let _ = child.kill();
             let _ = child.try_wait();
             return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    let quota = quota::is_quota_exit(exit.code(), &log_path);
+    if let Some(recorded) = recorded { let _ = recorded.recv_timeout(Duration::from_secs(10)); }
+    let verdict = programs::verdict(&spec.profile, exit.code(), &log_path);
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
     if latest.state == "running" {
-        latest.state = if quota { "waiting" } else { "ended" }.into();
-        latest.reason = Some(if quota { "quota" } else if exit.success() { "completed" } else { "agent_failed" }.into());
-        latest.exit_code = exit.code();
+        let (state, reason) = match verdict {
+            Verdict::Completed => ("ended", "completed"),
+            Verdict::Quota => ("waiting", "quota"),
+            Verdict::Failed => ("ended", "agent_failed"),
+        };
+        latest.state = state.into();
+        latest.reason = Some(reason.into());
+        // A zero beside a failed turn is not evidence of anything.
+        latest.exit_code = exit.code().filter(|code| verdict == Verdict::Completed || *code != 0);
         write_status(&dir, &latest)?;
     }
     Ok(exit.code().unwrap_or(1))
 }
 
-fn version_line_matches(bytes: &[u8], expected: &str) -> bool {
-    let line = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(bytes);
-    !expected.is_empty() && safe_text(expected, 128) && line == expected.as_bytes()
-}
-
-fn codex_version_matches(policy: &AgentPolicy) -> bool {
-    let Ok(output) = control::run(&policy.codex_path, &["--version"],
-        &[("PATH", "/usr/bin:/bin"), ("HOME", &home())], Duration::from_secs(5), 130)
-        else { return false; };
-    output.status.success() && version_line_matches(&output.stdout, &policy.codex_version)
-}
+fn no_path(path: &Path) -> bool { path.as_os_str().is_empty() }
+fn codex_profile() -> String { PROFILE_CODEX.into() }
 
 fn manager_command(path: &str, args: &[&str], seconds: u64) -> Result<control::Output, control::Failure> {
     control::run(Path::new(path), args,
@@ -759,27 +867,44 @@ fn unit_launch_args(unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u3
     {
         return Err("invalid agent unit identity".into());
     }
+    unit_args(unit, seconds, exe, "agent-exec", &["--run", run, "--attempt", "1", "--epoch", "1"])
+}
+
+fn unit_args(unit: &str, seconds: u64, exe: &Path, verb: &str, tail: &[&str]) -> Result<Vec<String>, String> {
+    if seconds == 0 || !exe.is_absolute() { return Err("invalid agent unit".into()); }
     let exe = exe.to_str().ok_or("invalid agent executable")?;
-    Ok(vec![
+    let mut args = vec![
         "--user".into(), "--quiet".into(), "--collect".into(), format!("--unit={unit}"),
-        "--property=KillMode=control-group".into(), "--property=Restart=no".into(),
+        "--property=KillMode=control-group".into(), "--property=TimeoutStopSec=5s".into(), "--property=Restart=no".into(),
         "--property=NoNewPrivileges=yes".into(), "--property=UMask=0077".into(),
         "--property=ProtectSystem=full".into(), "--property=PrivateTmp=yes".into(),
         "--property=PrivateDevices=yes".into(), format!("--property=LimitFSIZE={MAX_LOG_BYTES}"),
-        format!("--property=RuntimeMaxSec={seconds}s"), exe.into(), "agent-exec".into(),
-        "--run".into(), run.into(), "--attempt".into(), "1".into(), "--epoch".into(), "1".into(),
-    ])
+        format!("--property=RuntimeMaxSec={seconds}s"),
+    ];
+    if verb == "agent-terminal" {
+        // In user units PrivateDevices can leave /dev/ptmx detached from
+        // devpts. Keep the unit's restrictions and mount a fresh private
+        // devpts for the supervisor. The CLI still has its own sandbox.
+        args.extend([programs::BWRAP, "--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--"].map(str::to_owned));
+    }
+    args.extend([exe.to_owned(), verb.to_owned()]);
+    args.extend(tail.iter().map(|s| (*s).to_owned()));
+    Ok(args)
 }
 
 fn start_unit(unit: &str, seconds: u64, exe: &Path, run: &str, attempt: u32, epoch: u64) -> Result<(), String> {
-    let args = unit_launch_args(unit, seconds, exe, run, attempt, epoch)?;
+    run_unit(unit_launch_args(unit, seconds, exe, run, attempt, epoch)?)
+}
+
+fn run_unit(args: Vec<String>) -> Result<(), String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let reply = manager_command("/usr/bin/systemd-run", &args, 10)
         .map_err(|_| "systemd-run unavailable")?;
     if reply.status.success() { Ok(()) } else { Err("systemd refused the bounded agent unit".into()) }
 }
 
-fn status_response(rid: u64, record: StatusRecord) -> Value {
+fn status_response(rid: u64, mut record: StatusRecord) -> Value {
+    if record.state == "attended" { record.state = "running".into(); }
     json!({"rid":rid,"ok":true,"result":{
         "run":record.run,"attempt":record.attempt,"epoch":record.epoch,"spec_sha":record.spec_sha,
         "state":record.state,"reason":record.reason,"quota_until_ms":record.quota_until_ms,

@@ -1,4 +1,4 @@
-# Recoger el trabajo de Codex en el PC
+# Recoger el trabajo de un agente en el PC
 
 Usa el mismo proyecto y el equipo de confianza de la propuesta. Si perdiste la conexión, consulta `/llevar actualizar <id>` antes de repetir nada. Que el proceso devuelva 0 no significa que el encargo se haya cumplido.
 

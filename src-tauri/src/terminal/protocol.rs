@@ -212,7 +212,8 @@ pub fn native_launch_owner(s: &SessionInfo) -> Option<ExpectedOwner> {
 
 /// The host uses this under its process/run-state lock through the actual write.
 pub fn accepts_owner(s: &SessionInfo, owner: &ExpectedOwner) -> bool {
-    if !s.alive { return false; }
+    // A cloud link is for display only. Even an exact owner cannot take control.
+    if s.program == PROGRAM_CLOUD || !s.alive { return false; }
     if s.program == super::console::PROGRAM_SHELL {
         return owner.run_id.as_deref().filter(|id| !id.is_empty()).is_some_and(|id| {
             s.agents.iter().rev().find(|r| r.running()).is_some_and(|r| {
@@ -431,6 +432,8 @@ pub const PROGRAM_TEST_SHELL: &str = "test-shell";
 pub const PROGRAM_CLAUDE: &str = "claude";
 pub const PROGRAM_CODEX: &str = "codex";
 pub const PROGRAM_OPENCODE: &str = "opencode";
+/// Internal Compute viewer, never advertised as a CLI or launch choice.
+pub(crate) const PROGRAM_CLOUD: &str = "cloud";
 pub const PROGRAM_AGY: &str = "agy";
 
 /// Longest and shortest session id accepted by `resume`.
@@ -878,6 +881,21 @@ pub fn resolve_program_launch(
     options: &LaunchOptions,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedProgram, TermError> {
+    if id == PROGRAM_CLOUD {
+        if options != &LaunchOptions::default() {
+            return Err(TermError::launch_unsupported());
+        }
+        let run = resume.filter(|r| {
+            r.len() == 32 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }).ok_or_else(TermError::bad_resume)?;
+        let exe = std::env::current_exe().map_err(|_| TermError::spawn_failed())?;
+        return Ok(ResolvedProgram {
+            argv: vec![exe.into_os_string(), "--aether-cloud-terminal".into(), run.into()],
+            env: Vec::new(),
+            linked_session_id: Some(format!("cloud-{run}")),
+            handoff: None,
+        });
+    }
     let known = id == PROGRAM_GENTLE_SHELL || id == super::console::PROGRAM_SHELL || CLI_PROGRAMS.iter().any(|c| c.id == id) || (id == PROGRAM_TEST_SHELL && test_shell_allowed(env));
     if !known {
         return Err(TermError::unknown_program());
@@ -1225,6 +1243,54 @@ mod tests {
         assert_eq!(remove_all(b"\x1b[6nab\x1b[6n\x1b[6nc\x1b[6", b"\x1b[6n"), b"abc\x1b[6");
         assert_eq!(remove_all(b"", b"\x1b[6n"), b"");
         assert_eq!(remove_all(b"xyz", b""), b"xyz");
+    }
+
+    const CLOUD_RUN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn cloud_is_internal_and_resolves_only_to_the_current_executable_and_run() {
+        assert!(!programs(&no_env).iter().any(|p| p.id == "cloud"));
+        let p = resolve_program_resume("cloud", Some(CLOUD_RUN), &|_| panic!("no CLI lookup")).unwrap();
+        assert_eq!(p.argv, vec![
+            std::env::current_exe().unwrap().into_os_string(),
+            "--aether-cloud-terminal".into(), CLOUD_RUN.into(),
+        ]);
+        assert_eq!(p.linked_session_id, Some(format!("cloud-{CLOUD_RUN}")));
+        assert!(p.env.is_empty() && p.handoff.is_none());
+    }
+
+    #[test]
+    fn cloud_requires_exact_lowercase_hex_and_no_launch_choices() {
+        assert_eq!(resolve_program("cloud", &no_env).unwrap_err().code, "bad_resume");
+        for bad in [String::new(), CLOUD_RUN[..31].into(), format!("{CLOUD_RUN}0"),
+            CLOUD_RUN.to_uppercase(), CLOUD_RUN.replace('f', "g"), CLOUD_RUN.replace('a', ";"),
+            format!("cloud-{CLOUD_RUN}")] {
+            assert_eq!(resolve_program_resume("cloud", Some(&bad), &no_env).unwrap_err().code, "bad_resume");
+        }
+        for options in [
+            LaunchOptions { model: Some("model".into()), ..Default::default() },
+            LaunchOptions { effort: Some("high".into()), ..Default::default() },
+            LaunchOptions { profile: Some("default".into()), ..Default::default() },
+            LaunchOptions { permissions: Some("plan".into()), ..Default::default() },
+            LaunchOptions { shared_cargo_target: true, ..Default::default() },
+        ] {
+            let err = resolve_program_launch("cloud", Some(CLOUD_RUN), &options, &no_env).unwrap_err();
+            assert_eq!(err.code, "launch_unsupported");
+        }
+    }
+
+    #[test]
+    fn even_the_exact_link_cannot_authorize_assistant_input_to_cloud() {
+        let session_id = format!("cloud-{CLOUD_RUN}");
+        let mut s = SessionInfo {
+            id: "hosted".into(), program: "cloud".into(), title: String::new(), cwd: String::new(),
+            linked_session_id: Some(session_id.clone()), started_ms: 10, alive: true,
+            exit_code: None, idle_ms: None, agents: vec![],
+        };
+        let owner = ExpectedOwner { session_id, run_id: None };
+        assert!(!accepts_owner(&s, &owner));
+        s.program = PROGRAM_CODEX.into();
+        assert!(accepts_owner(&s, &owner));
     }
 
     #[test]

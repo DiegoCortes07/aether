@@ -34,14 +34,14 @@ fn binding(db: &Store, old: &Record, key: &str, now: u64) -> Result<(Target, mac
     Ok((target, machine))
 }
 
-pub(super) fn inspect(
-    db: &Store, old: &Record, key: &str, now: u64, transport: &Transport<'_>,
-) -> Result<String, String> {
+/// One question about an attempt that ended. The answer is worth nothing if its permission changed meanwhile.
+fn ask(
+    db: &Store, record: &Record, key: &str, op: &str, now: u64, transport: &Transport<'_>,
+) -> Result<(Value, Target), String> {
     db.writable()?; // A rejected host key must be able to block the registered machine.
-    let (target, machine) = binding(db, old, key, now)?;
-    let record = old;
+    let (target, machine) = binding(db, record, key, now)?;
     let body = json!({
-        "op":"storage", "v":1, "rid":record.revision, "run":record.id(),
+        "op":op, "v":1, "rid":record.revision, "run":record.id(),
         "attempt":1, "epoch":record.plan.run.epoch, "spec_sha":target.wire_sha
     });
     let reply = match transport(&db.dir, &machine, &body) {
@@ -53,11 +53,31 @@ pub(super) fn inspect(
         _ => return Err(UNKNOWN.into()),
     };
     if let Some((_, reason)) = controller::denial(&reply) { return Err(reason.into()); }
-    let result = validate(&reply, record.revision, record, &target)?;
     // A pause, revocation, pin change, or concurrent record update invalidates this sample.
-    let (current, latest) = binding(db, old, key, now)?;
+    let (current, latest) = binding(db, record, key, now)?;
     if current != target || latest.revision != machine.revision { return Err(INVALID.into()); }
-    render(&result)
+    Ok((reply, target))
+}
+
+pub(super) fn inspect(
+    db: &Store, record: &Record, key: &str, now: u64, transport: &Transport<'_>,
+) -> Result<String, String> {
+    let (reply, target) = ask(db, record, key, "storage", now, transport)?;
+    render(&validate(&reply, record.revision, record, &target)?)
+}
+
+/// The end of what a build printed. It is text of the project and of its tools: it explains a failure, proves nothing.
+pub(in crate::aether::compute) fn log(
+    db: &Store, record: &Record, now: u64, transport: &Transport<'_>,
+) -> Result<String, String> {
+    let (reply, target) = ask(db, record, record.challenge(), "log", now, transport)?;
+    let result = &reply["result"];
+    if reply["ok"] != true || result.as_object().is_none_or(|object| object.len() != 6)
+        || result["run"] != record.id() || result["attempt"] != 1 || result["epoch"] != record.plan.run.epoch
+        || result["spec_sha"] != target.wire_sha || !result["cut"].is_boolean() {
+        return Err("La máquina no pudo dar el registro de este trabajo.".into());
+    }
+    result["text"].as_str().map(str::to_owned).ok_or_else(|| UNKNOWN.into())
 }
 
 fn validate(reply: &Value, rid: u64, record: &Record, target: &Target) -> Result<Value, String> {

@@ -560,7 +560,10 @@ struct Board {
 }
 
 impl Board {
-    fn sync_hosted(&mut self, hosted: Vec<crate::terminal::protocol::SessionInfo>, now: u64) -> bool {
+    fn sync_hosted(&mut self, mut hosted: Vec<crate::terminal::protocol::SessionInfo>, now: u64) -> bool {
+        // A cloud row belongs to the run, not to an exited SSH process. Match
+        // reconcile_hosted so every lookup by row id reaches the live view.
+        hosted.retain(|s| s.alive || s.program != crate::terminal::protocol::PROGRAM_CLOUD);
         self.host_seen = Some(std::time::Instant::now());
         self.host_known = true;
         let recovered = !self.host_current;
@@ -1521,6 +1524,22 @@ mod tests_hosted {
     use crate::terminal::protocol::SessionInfo;
 
     #[test]
+    fn remote_tabs_select_the_live_view_after_a_reconnection() {
+        let link = format!("cloud-{}", "a".repeat(32));
+        let old = SessionInfo {
+            id: "old".into(), program: "cloud".into(), title: "Claude @nube".into(),
+            cwd: "C:/work/task".into(), linked_session_id: Some(link.clone()), started_ms: 100,
+            alive: false, exit_code: Some(0), idle_ms: None, agents: vec![],
+        };
+        let live = SessionInfo { id: "live".into(), started_ms: 200, alive: true, exit_code: None, ..old.clone() };
+        let mut board = Board::default();
+        board.sync_hosted(vec![old, live], 300);
+        board.selection.select_id(&link, &board.ids);
+        assert_eq!(board.switchable()[0].id, "live");
+        assert_eq!(board.selected_terminal().unwrap().id, "live");
+    }
+
+    #[test]
     fn host_idle_samples_update_the_terminal_without_rebuilding_the_radar() {
         let now = 100_000;
         let mut host = SessionInfo { id: "active".into(), program: "claude".into(), title: "task".into(),
@@ -2184,6 +2203,27 @@ where
             }
         }
     }
+    if let Some(picker::Manage::New(launcher)) = board.manage.as_mut() {
+        if let Some(reply) = launcher.poll_cloud() {
+            match reply {
+                Ok(picker::CloudReply::Tabs(tabs)) => launcher.set_tabs(tabs),
+                Ok(picker::CloudReply::Open(target)) => {
+                    board.manage = None;
+                    // Neither replace a pane opened in the meantime nor wait
+                    // for the radar's next snapshot to resolve an ambiguous row.
+                    if attached.is_none() {
+                        open_pane(terminal, &target, attached, leaving, host)?;
+                        *selection = None;
+                        state.focus = Focus::Navigation;
+                    } else {
+                        panel.tell("La terminal de la nube está en el radar.".into());
+                    }
+                }
+                Err(why) => { board.manage = None; panel.tell(why); }
+            }
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
@@ -2194,7 +2234,6 @@ const NOT_HOSTED_CLOSE: &str = "Esa fila no es una terminal que aloje Radar: no 
 const NOT_HOSTED_RESTART: &str = "Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).";
 const NOTHING_TO_REMOVE: &str = "Selecciona en el radar la sesión o la terminal que quieres quitar (d).";
 const NOT_HOSTED_RENAME: &str = "Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.";
-const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).";
 
 /// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8, tui-remodel S4). `x` runs `/stop` and `R` `/restart` on the
 /// selected hosted terminal (its exact `t-` ref), as if typed, so AETHER asks «sí» first; on a row the host does not run,
@@ -2203,7 +2242,7 @@ const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda inici
 /// touched, so nothing is asked), a hosted terminal that ended is forgotten (`/forget`, AETHER asks «sí») and one that is
 /// alive is closed first (`/stop`, AETHER asks «sí»); with a project header selected the chat says what to select.
 /// `n` opens the new-terminal picker
-/// (`picker::Launcher`), whose Enter runs `/new`, and `r` the name prompt (`picker::Rename`), whose Enter runs `/alias`.
+/// (`picker::Launcher`), whose Enter runs `/new` locally or visits an existing cloud run, and `r` the name prompt (`picker::Rename`), whose Enter runs `/alias`.
 /// Without a chat there is nobody to ask, so nothing happens. True when the screen changed.
 fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut Panel>) -> bool {
     let Some(panel) = panel else { return false };
@@ -2211,12 +2250,8 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
     let session = board.selected_session().map(str::to_owned);
     match (manage, selected) {
         (keys::Manage::New, _) => {
-            let programs = board.startable_programs();
-            if programs.is_empty() {
-                panel.tell(NO_PROGRAMS.to_owned());
-            } else {
-                board.manage = Some(picker::Manage::New(picker::Launcher::new(programs, board.new_folders())));
-            }
+            let launcher = picker::Launcher::new(board.startable_programs(), board.new_folders());
+            board.manage = Some(picker::Manage::New(launcher.with_cloud(Vec::new())));
         }
         (keys::Manage::Close, Some((id, true))) => panel.run_command_scoped(&format!("stop t-{id}"), session.as_deref()),
         (keys::Manage::Close, Some((id, false))) => panel.tell(format!("t-{id} ya terminó: no hay nada que cerrar. d la olvida; R la reinicia.")),
@@ -2382,6 +2417,16 @@ fn managed(outcome: picker::Outcome, board: &mut Board, panel: Option<&mut Panel
         picker::Outcome::Redraw => Action::Redraw,
         picker::Outcome::Close => {
             board.manage = None;
+            Action::Redraw
+        }
+        choice @ (picker::Outcome::BrowseCloud | picker::Outcome::Cloud(_)) => {
+            let tab = match choice { picker::Outcome::Cloud(tab) => Some(tab), _ => None };
+            if let (Some(panel), Some(picker::Manage::New(launcher))) = (panel, board.manage.as_mut()) {
+                match panel.cloud_picker(tab) {
+                    Ok(rx) => launcher.wait_for(rx),
+                    Err(why) => { board.manage = None; panel.tell(why); }
+                }
+            }
             Action::Redraw
         }
         picker::Outcome::Run(line) => {

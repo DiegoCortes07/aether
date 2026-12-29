@@ -49,6 +49,12 @@ fn valid_build_gate_routes_the_original_inner_bytes_once() {
 }
 
 #[test]
+fn reading_a_finished_run_does_not_need_a_clock_like_new_work_does() {
+    for op in ["agent_answer", "agent_steps", "agent_result", "status", "log"] { assert!(!new_work(op), "{op}"); }
+    for op in ["sources", "agent_start", "put"] { assert!(new_work(op), "{op}"); }
+}
+
+#[test]
 fn only_a_gated_build_start_captures_a_permit_clock_origin() {
     assert!(capture_build_origin(Role::Build, "start", 1).unwrap().is_some());
     assert!(capture_build_origin(Role::Build, "status", 1).unwrap().is_none());
@@ -223,4 +229,19 @@ fn legacy_serve_entries_are_local_only() {
     assert!(!legacy_serve_allowed(false, true));
     assert!(!legacy_serve_allowed(true, false));
     assert!(!legacy_serve_allowed(true, true));
+}
+
+#[test]
+fn only_the_bound_agent_key_can_request_an_exact_attach() {
+    let key = parse_command(&args("agent", FULL)).unwrap();
+    let build = parse_command(&args("build", FULL)).unwrap();
+    let run = "a".repeat(32);
+    let line = format!("/usr/local/bin/aether-node attach --client {FULL} --state {OTHER} --run {run} --spec {FULL}");
+    assert_eq!(attach(&key, &line), Some((OTHER, run.as_str(), FULL)));
+    assert_eq!(attach(&build, &line), None);
+    for bad in [line.replace("attach ", "attach  "), line.replace("--spec", "--run"),
+        line.replace(FULL, OTHER), line.replace(OTHER, "no"), line.replace(&run, "A"),
+        format!("{line} "), format!("{line};sh"), format!("{line}\n")] {
+        assert!(attach(&key, &bad).is_none());
+    }
 }

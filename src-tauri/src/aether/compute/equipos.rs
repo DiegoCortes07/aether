@@ -71,17 +71,81 @@ mod tests {
         }
         let state = observation::parse(&answer["result"]).unwrap();
         let facts = parse_probe(&answer,2,"lab",&key(),&state,2).unwrap();
-        let profile = agent_profile(&answer["result"]).unwrap();
-        let seen = machines::record_verified_probe(db,"lab",&facts,Some(&profile),Some(first.revision),2).unwrap();
-        assert_eq!(machines::agent_profile(db,"lab").unwrap(),Some(profile.clone()));
+        let agents = remote_agents(&answer["result"]).unwrap();
+        let seen = machines::record_verified_probe(db,"lab",&facts,&agents,Some(first.revision),2).unwrap();
+        assert_eq!(machines::agents(db,"lab").unwrap(),agents);
         assert!(!machines::get_grant(db,"lab",&project).unwrap().agent);
         assert!(detail(&store,"lab").unwrap().contains("codex-stable"));
         machines::set_grant(db,"lab",&project,machines::Role::Agent,true,0,3).unwrap();
-        let mut changed = profile;
-        changed.session_alias = "other".into();
-        assert!(machines::record_verified_probe(db,"lab",&facts,Some(&changed),Some(first.revision),4).is_err());
-        machines::record_verified_probe(db,"lab",&facts,Some(&changed),Some(seen.revision),5).unwrap();
+        let mut changed = agents;
+        changed.get_mut("codex").unwrap().session_alias = "other".into();
+        assert!(machines::record_verified_probe(db,"lab",&facts,&changed,Some(first.revision),4).is_err());
+        machines::record_verified_probe(db,"lab",&facts,&changed,Some(seen.revision),5).unwrap();
         assert!(!machines::get_grant(db,"lab",&project).unwrap().agent);
+    }
+
+    #[test]
+    fn a_probe_reads_every_agent_and_only_another_account_or_model_revokes_the_permission() {
+        let temp = Temp::new();
+        let store = Store::open(&temp.0).unwrap();
+        let db = &store.conn;
+        machines::initialize(db).unwrap();
+        let project = "c".repeat(64);
+        machines::begin_pairing(db,"lab","linux.example","worker",22,machines::MachineTrust::Own,&key(),None,1).unwrap();
+        let mut answer = json!({"rid":2,"ok":true,"result":{"machine":"lab","role":"agent","projects":[project],
+            "linux":true,"arch":"x64","systemd_persistent":true,"memory_mib":8192,
+            "tools":["aether-node","git","claude","gentle-shell"],"network":true,"spending":false,
+            "agents":{"claude":{"session_alias":"work","version":"2.1.358 (Claude Code)","model":"opus[1m]"},
+                "gentle-shell":{"session_alias":"work","version":"gentle-shell 5.5.0 pi 1.6.0","model":"claude-bridge/claude-opus-5-6"}},
+            "state_id":"a".repeat(64),"boot_id":"b".repeat(64),"now_ms":2}});
+        let probe = |answer: &Value| {
+            let state = observation::parse(&answer["result"]).unwrap();
+            let facts = parse_probe(answer,2,"lab",&key(),&state,2)?;
+            machines::record_verified_probe(db,"lab",&facts,&remote_agents(&answer["result"])?,None,2)
+        };
+        for bad in [json!({}), json!([]), json!({"claude":{"session_alias":"work","version":"1","model":"a b"}}),
+            json!({"claude":{"session_alias":"work","version":"1"}}), json!({"codex":{"session_alias":"work","version":"1","model":"m"}})] {
+            let mut wrong = answer.clone();
+            wrong["result"]["agents"] = bad.clone();
+            assert!(probe(&wrong).is_err(), "{bad}");
+        }
+        probe(&answer).unwrap();
+        assert_eq!(machines::agents(db,"lab").unwrap().into_keys().collect::<Vec<_>>(), ["claude","gentle-shell"]);
+        let text = detail(&store,"lab").unwrap();
+        assert!(text.contains("Claude · sesión work · modelo opus[1m]") && text.contains("Gentle Shell"), "{text}");
+        machines::set_grant(db,"lab",&project,machines::Role::Agent,true,0,3).unwrap();
+        let granted = || machines::get_grant(db,"lab",&project).unwrap().agent;
+
+        answer["result"]["agents"]["claude"]["version"] = json!("2.1.360 (Claude Code)");
+        probe(&answer).unwrap();
+        assert!(granted(), "a program that updated itself is the same account");
+        let whole = answer.clone();
+        answer["result"]["agents"].as_object_mut().unwrap().remove("claude");
+        probe(&answer).unwrap();
+        assert!(granted());
+        assert_eq!(machines::agents(db,"lab").unwrap().into_keys().collect::<Vec<_>>(), ["gentle-shell"]);
+        assert!(machines::known_agents(db,"lab",false).unwrap().contains_key("claude"));
+        // It comes back with another model: whoever allowed the first one did not allow this.
+        let mut other = whole;
+        other["result"]["agents"]["claude"]["model"] = json!("haiku");
+        probe(&other).unwrap();
+        assert!(!granted());
+    }
+
+    #[test]
+    fn a_registry_that_only_knew_codex_keeps_its_agent() {
+        let temp = Temp::new();
+        let store = Store::open(&temp.0).unwrap();
+        let db = &store.conn;
+        machines::initialize(db).unwrap();
+        machines::begin_pairing(db,"lab","linux.example","worker",22,machines::MachineTrust::Own,&key(),None,1).unwrap();
+        db.execute_batch("DROP TABLE compute_machine_agents;
+            INSERT INTO compute_machine_agent_profiles VALUES('lab','work','pinned','codex-cli 1.2');").unwrap();
+        let before = machines::agents(db,"lab").unwrap();
+        assert_eq!(before["codex"].model, "pinned");
+        machines::initialize(db).unwrap();
+        machines::initialize(db).unwrap();
+        assert_eq!(machines::agents(db,"lab").unwrap(), before);
     }
 
     #[test]
@@ -150,6 +214,7 @@ mod setup;
 mod observation;
 
 use super::{machines,ssh,store::{Phase,Store}};
+use aether_run::agent::{profile_name,PROFILE_CODEX};
 use serde_json::{json,Value};
 use std::path::Path;
 mod removal;
@@ -207,18 +272,39 @@ fn check_hello(v: &Value, rid: u64, id: &str) -> Result<observation::StateEviden
     }
     observation::parse(r)
 }
-fn agent_profile(r: &Value) -> Result<machines::AgentProfile,String> {
-    fn label(r: &Value, field: &str, version: bool) -> Result<String,String> {
-        r[field].as_str().filter(|s| {
-            !s.trim().is_empty() && s.len() <= 128 && s.bytes().all(|c|
-                c.is_ascii_alphanumeric() || b"_.-+".contains(&c) || (version && b" ()".contains(&c)))
-        }).map(str::to_owned).ok_or_else(|| format!("Campo no válido del perfil Codex: {field}."))
-    }
+fn agent_profile(r: &Value, name: &str, version: &str) -> Result<machines::AgentProfile,String> {
+    let label = |field: &str, extra: &[u8]| r[field].as_str().filter(|s| {
+        !s.trim().is_empty() && s.len() <= 128
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-+".contains(&c) || extra.contains(&c))
+    }).map(str::to_owned).ok_or_else(|| format!("Campo no válido del perfil {name}: {field}."));
     Ok(machines::AgentProfile {
-        session_alias:label(r,"session_alias",false)?,
-        codex_version:label(r,"codex_version",true)?,
-        model:label(r,"model",false)?,
+        session_alias:label("session_alias",b"")?,
+        codex_version:label(version,b" ()")?,
+        // Gentle Shell names the provider too, and Claude the context size.
+        model:label("model",b"/:[]")?,
     })
+}
+
+/// Codex comes in the fields of the first protocol, the only ones an older node
+/// sends. The others come in `agents`; one this Aether does not know is left out.
+fn remote_agents(r: &Value) -> Result<machines::Agents,String> {
+    let mut found = machines::Agents::new();
+    if ["codex_version","session_alias","model"].iter().any(|field| r.get(*field).is_some()) {
+        found.insert(PROFILE_CODEX.into(), agent_profile(r,"Codex","codex_version")?);
+    }
+    if let Some(others) = r.get("agents") {
+        let others = others.as_object().ok_or("El equipo describió mal sus agentes.")?;
+        for (id, value) in others {
+            let Some(name) = profile_name(id) else { continue };
+            let info = agent_profile(value,name,"version")?;
+            if id == PROFILE_CODEX && found.get(id) != Some(&info) {
+                return Err("El equipo describió Codex de dos formas distintas.".into());
+            }
+            found.insert(id.clone(), info);
+        }
+    }
+    if found.is_empty() { return Err("El equipo no confirmó ningún agente. Revisa que estén instalados y en su política.".into()); }
+    Ok(found)
 }
 
 fn parse_probe(
@@ -257,9 +343,9 @@ fn parse_probe(
             .map(str::to_owned).ok_or_else(|| "Herramienta inválida.".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     if role == Some(machines::Role::Agent) {
-        agent_profile(r)?;
-        if !["codex","git","aether-node"].iter().all(|required| tools.iter().any(|t| t == *required)) {
-            return Err("El equipo no confirmó Codex, Git y aether-node.".into());
+        let agents = remote_agents(r)?;
+        if !["git","aether-node"].into_iter().chain(agents.keys().map(String::as_str)).all(|required| tools.iter().any(|t| t == required)) {
+            return Err("El equipo no confirmó Git, aether-node y sus agentes.".into());
         }
     }
     Ok(machines::Probe {
@@ -269,6 +355,7 @@ fn parse_probe(
         systemd_persistent: r.get("systemd_persistent").and_then(Value::as_bool) == Some(true),
         memory_mib: r.get("memory_mib").and_then(Value::as_u64).ok_or("Memoria inválida")?,
         tools,
+        stops_ms: r.get("stops_ms").and_then(Value::as_u64).filter(|at| *at > state.now_ms),
         state_id: state.state_id,
         boot_id: state.boot_id,
     })
@@ -333,15 +420,16 @@ fn list(s: &Store) -> Result<String, String> {
     Ok(output)
 }
 
+fn described(agents: &machines::Agents) -> impl Iterator<Item = String> + '_ {
+    agents.iter().map(|(profile, info)| info.describe(profile))
+}
+
 fn detail(s: &Store, id: &str) -> Result<String, String> {
     let machine = machines::get(&s.conn, id)?.ok_or("Máquina no encontrada")?;
     let role = machines::role(&s.conn, id)?
         .map(|role| format!("{role:?}"))
         .unwrap_or_else(|| "sin rol verificado".into());
-    let role = match machines::agent_profile(&s.conn,id)? {
-        Some(info) => format!("{role} · {}",info.describe()),
-        None => role,
-    };
+    let role = std::iter::once(role).chain(described(&machines::agents(&s.conn,id)?)).collect::<Vec<_>>().join(" · ");
     let projects = machines::projects(&s.conn, id)?.join(", ");
     let grants = machines::grants(&s.conn, id)?.into_iter()
         .map(|(project, grant)| format!("{project}: build={}, agent={}", grant.build, grant.agent))
@@ -377,8 +465,44 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     if !matches!(machine.state.as_str(), "pairing" | "active") {
         return Err("Máquina pausada/bloqueada/removida: probe no permitido.".into());
     }
+    let Checked { machine: updated, facts, agents, .. } = check(s, &machine, now, t)?;
+    let stops = facts.stops_ms.map(|at| format!(" Se apaga sola a las {}.", s.clock(at))).unwrap_or_default();
+    let label: String = described(&agents).map(|text| format!(" {text}.")).collect();
+    let reboot = machine.boot_id.as_deref().filter(|previous| *previous != facts.boot_id)
+        .map(|_| " El identificador de arranque cambió desde la prueba anterior; la identidad persistente coincide.")
+        .unwrap_or("");
+    Ok(format!(
+        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label}{reboot}{stops} No se concedieron permisos; cada proyecto requiere autorización explícita.",
+        updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
+        facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
+    ))
+}
+
+pub(super) struct Checked {
+    pub machine: machines::Machine,
+    pub facts: machines::Probe,
+    pub agents: machines::Agents,
+    /// The machine runs a program that this Aether did not make.
+    pub outdated: bool,
+    /// What that program can do, whatever its version.
+    pub caps: Vec<String>,
+}
+
+fn caps(hello: &Value) -> Vec<String> {
+    hello["result"]["caps"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// Whether the machine answers. It records nothing, so it can be asked in the middle of an upload.
+pub(super) fn answers(dir: &Path, machine: &machines::Machine, t: &Transport<'_>) -> Result<bool, String> {
+    let hello = t(dir, machine, &json!({"op":"hello","v":1,"rid":1}))?;
+    let state = check_hello(&hello, 1, &machine.id)?;
+    Ok(machine.boot_id.as_ref() == Some(&state.boot_id))
+}
+
+/// Ask a machine who it is and what it can do, and record the answer. It never grants anything.
+pub(super) fn check(s: &Store, machine: &machines::Machine, now: u64, t: &Transport<'_>) -> Result<Checked, String> {
     let started = std::time::Instant::now();
-    let hello = t(&s.dir, &machine, &json!({"op":"hello","v":1,"rid":1}))
+    let hello = t(&s.dir, machine, &json!({"op":"hello","v":1,"rid":1}))
         .map_err(|error| transport_error(s, &machine.id, machine.revision, now, error))?;
     let hello_state = check_hello(&hello, 1, &machine.id)?;
     if !observation::clock_ok(hello_state.now_ms, now) {
@@ -400,17 +524,10 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
         return Err("denied/clock_doubtful: hello y probe excedieron el límite de latencia.".into());
     }
     let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key, &hello_state, probe_sent_ms)?;
-    let info = if facts.role == Some(machines::Role::Agent) { Some(agent_profile(&answer["result"])?) } else { None };
-    let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,info.as_ref(),Some(machine.revision),now)?;
-    let label = info.map(|p| format!(" {}.",p.describe())).unwrap_or_default();
-    let reboot = machine.boot_id.as_deref().filter(|previous| *previous != facts.boot_id)
-        .map(|_| " El identificador de arranque cambió desde la prueba anterior; la identidad persistente coincide.")
-        .unwrap_or("");
-    Ok(format!(
-        "Probe correcto: {} estado={} rol={} Linux={} x64={} systemd={} RAM={} MiB tools={:?}.{label}{reboot} No se concedieron permisos; cada proyecto requiere autorización explícita.",
-        updated.id, updated.state, facts.role.map(|role| format!("{role:?}")).unwrap_or_else(|| "desconocido".into()),
-        facts.linux, facts.x64, facts.systemd_persistent, facts.memory_mib, facts.tools,
-    ))
+    let agents = if facts.role == Some(machines::Role::Agent) { remote_agents(&answer["result"])? } else { machines::Agents::new() };
+    let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,&agents,Some(machine.revision),now)?;
+    let outdated = answer["result"]["source"].as_str() != Some(super::vm::node_source().as_str());
+    Ok(Checked { machine: updated, facts, agents, outdated, caps: caps(&hello) })
 }
 fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<String,String>{
     if w.len() == 4 {
@@ -418,8 +535,9 @@ fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<Str
         let project_id = project.ok_or("No hay proyecto activo para autorizar.")?;
         if !project_ok(project_id) { return Err("Proyecto actual inválido.".into()); }
         let profile = if role(&w[2])? == machines::Role::Agent && w[3] == "conceder" {
-            let p = machines::agent_profile(&s.conn,&machine.id)?.ok_or("Prueba la cuenta de agente antes de conceder acceso.")?;
-            format!(" Equipo de confianza: {}. Usa otra cuenta del sistema para compilar.",p.describe())
+            let agents = machines::agents(&s.conn,&machine.id)?;
+            if agents.is_empty() { return Err("Prueba la cuenta de agente antes de conceder acceso.".into()); }
+            format!(" Equipo de confianza: {}. Usa otra cuenta del sistema para compilar.",described(&agents).collect::<Vec<_>>().join("; "))
         } else { String::new() };
         if !matches!(w[3].as_str(), "conceder" | "revocar") { return Err("Usa conceder o revocar.".into()); }
         let acl = machines::get_grant(&s.conn, &machine.id, project_id)?;
@@ -444,7 +562,7 @@ fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<Str
     {
         return Err("Confirmación no coincide con proyecto activo, cuenta, endpoint o pin.".into());
     }
-    if allowed && ((requested_role == machines::Role::Agent && machines::agent_profile(&s.conn,&machine.id)?.is_none())
+    if allowed && ((requested_role == machines::Role::Agent && machines::agents(&s.conn,&machine.id)?.is_empty())
         || !machines::projects(&s.conn, &machine.id)?.iter().any(|id| id == project_id)
         || machines::role(&s.conn, &machine.id)? != Some(requested_role))
     {
@@ -492,4 +610,4 @@ fn replace_pin(s: &mut Store, w: &[String], now: u64) -> Result<String, String> 
     Ok(format!("Nuevo pin guardado localmente ({new_fingerprint}); permisos revocados. Repite la comprobación de identidad antes de otorgar permisos. No se conectó."))
 }
 
-const HELP:&str="/equipos | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | perdida <alias> <id completo> | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";
+const HELP:&str="/equipos | instalador [nuevo] | conectar <línea del instalador> | proyecto | instantanea [crear <huella>] | enviar ayuda | ver <alias> | agregar <alias> <usuario> <host> <puerto> <own|google> ssh-ed25519 <base64> <\"ruta absoluta de identidad\"> | probar <alias> [confirmar <usuario> <host> <puerto> <huella> <\"ruta\">] | preparar <alias> <build|agent> | permiso <alias> <build|agent> <conceder|revocar> [confirmar <usuario> <host> <puerto> <huella> <proyecto> <rev-equipo> <rev-permiso>] | pausar|reanudar <alias> [confirmar <revisión> <huella>] | perdida <alias> <id completo> | baja <alias> [confirmar <revisión> <huella>] | pin <alias> ssh-ed25519 <base64> confirmar <revisión> <huella-anterior> <huella-nueva>";

@@ -106,7 +106,7 @@ fn release_target(r:&Record) -> Result<remote::Target,String> {
     Ok(target)
 }
 
-fn collect_with(
+pub(super) fn collect_with(
     db:&Store, old:&Record, key:&str, now:u64, transport:&remote::Transport<'_>,
     available: impl Fn(&Path) -> Option<u64>,
 ) -> Result<String,String> {

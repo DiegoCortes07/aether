@@ -6,6 +6,15 @@ accounts, or contact a machine while listing, adding, viewing, pausing,
 resuming, changing a pin, or removing a registry entry. External billing is not
 queried; a Google VM remains in the user's Google account.
 
+## Guided setup
+
+`/equipos instalador` writes one file to run on the VM, and the line that file prints, pasted in the chat, registers,
+probes and grants its accounts at once. See [vm-installer.md](vm-installer.md). The rest of this page is the manual path.
+
+- `/equipos instalador [nuevo]`: write the file for the selected project. It contacts nothing. `nuevo` prepares another
+  machine, with its own keys.
+- `/equipos conectar <línea>`: conecta con la máquina y permite solo ese proyecto. También puedes enviar la línea sola o con el encabezado «Listo…» del instalador. Se admiten los saltos de línea de la terminal. Citarla o incluirla en una pregunta no autoriza la conexión.
+
 ## Manual setup
 
 1. On the Linux VM, install the supported `aether-node` binary at
@@ -43,7 +52,10 @@ queried; a Google VM remains in the user's Google account.
 5. Read `/equipos ver lab`. To grant a project, first obtain its 64-character
    lowercase hexadecimal project key through the product's project identity
    surface. Use `/equipos permiso lab build conceder` or `agent conceder` and
-   type the exact project key, account, endpoint, and pin shown in confirmation.
+   send the confirmation line it prints, with the same `@"folder"` prefix if no
+   project is selected. The line is long: type `/equipos ` and paste the rest as
+   a single line, because a paste over 200 characters that starts with `/` is
+   sent to the model as a message.
    The node must have reported that project and matching role. ACL defaults to
    deny, and build/agent roles are exclusive per pinned account.
 
@@ -65,7 +77,7 @@ queried; a Google VM remains in the user's Google account.
 - `/equipos baja <alias>`: show a local inventory and the exact pinned command
   `/equipos baja <alias> confirmar <revisión> <huella>`. It includes the last
   verified role, declared projects and local grants, unresolved jobs, confirmed
-  Codex results, and whether a local key reference exists (never the path).
+  agent results, and whether a local key reference exists (never the path).
   Confirmation rejects offered, active or uncertain work for the target and
   rechecks the revision and fingerprint. It retires the local registry only;
   VM/account/billing state, credentials, work directories, mirrors and retained
@@ -86,11 +98,11 @@ reported as unknown and is never automatically retried.
 
 `/equipos proyecto` devuelve el identificador local de 64 caracteres que el administrador debe permitir en el nodo. Selecciona la sesión del proyecto o antepón `@"ruta absoluta"` después de `/equipos`. No se envía la ruta. La orden de confirmación de un permiso incluye las revisiones del equipo y del permiso. Si la ficha cambió o se revocó el acceso, pide otra vista previa. Una consulta al nodo no equivale a conceder permiso.
 
-## Cuenta dedicada para Codex
+## Cuenta dedicada para agentes
 
-La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, Codex y el nodo. Se guardan el nombre público asignado por el operador a la sesión, la versión de Codex y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
+La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, el nodo y al menos un agente: Codex, Claude, Antigravity o Gentle Shell. De cada uno se guardan el nombre público asignado por el operador a la sesión, la versión y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
 
-Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si cambian durante otra sonda, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
+Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si otra sonda describe otra sesión u otro modelo para un agente ya conocido, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Añadir un agente o actualizar su versión no lo retira: cada encargo muestra ambos antes de confirmar. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
 
 ## Enviar código sin publicar ramas
 

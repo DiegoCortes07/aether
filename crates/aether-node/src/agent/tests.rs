@@ -10,6 +10,8 @@ fn policy() -> AgentPolicy {
         codex_path: PathBuf::from("/usr/local/bin/codex"),
         codex_home: Some(PathBuf::from("/home/agent/.codex")),
         model: "gpt-6-sol".into(),
+        agents: BTreeMap::new(),
+        terminal: false,
         network: true,
         spending: false,
         projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: PathBuf::from("/srv/repos/project.git"), allow_import: false })]),
@@ -107,7 +109,7 @@ fn explicit_cancel_ends_quota_wait_without_reporting_success() {
         attempt: 1,
         epoch: 2,
         spec_sha: "a".repeat(64),
-        state: "waiting".into(),
+        visit: 0, state: "waiting".into(),
         reason: Some("quota".into()),
         quota_until_ms: None,
         exit_code: Some(1),
@@ -118,11 +120,11 @@ fn explicit_cancel_ends_quota_wait_without_reporting_success() {
     assert_eq!(status.exit_code, Some(1));
 }
 
-const RUN: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const RUN: &str = "0123456789abcdef0123456789abcdef";
 
-struct Fixture(AgentNode);
+pub(super) struct Fixture(pub(super) AgentNode);
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("aether-agent-{name}-{}-{}", std::process::id(), now_ms()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -131,7 +133,7 @@ impl Fixture {
         Self(AgentNode::fixture(policy(), root))
     }
 
-    fn prepare(&self) -> (String, Request) {
+    pub(super) fn prepare(&self) -> (String, Request) {
         let spec = AgentSpec::new(RUN, &"a".repeat(64), &"b".repeat(40),
             "codex-lab", "codex", "Fix parser", now_ms() + 60_000).unwrap();
         let wire = serde_json::to_string(&spec).unwrap();
@@ -191,6 +193,10 @@ fn exact_duplicate_and_quota_pause_are_durable_until_explicit_cancel() {
 fn early_cancel_is_a_durable_fence_even_when_start_arrives_late() {
     let f = Fixture::new("early");
     let (sha, start) = f.prepare();
+    assert_eq!(f.request("agent_status", &sha)["result"], json!({
+        "run":RUN, "attempt":1, "epoch":1, "spec_sha":sha, "state":"not_found",
+        "reason":null, "exit_code":null, "quota_until_ms":null
+    }));
     assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "cancelled");
     assert_eq!(f.0.handle(start)["result"]["reason"], "cancelled");
     assert_eq!(f.request("agent_status", &sha)["result"]["state"], "ended");
@@ -262,9 +268,11 @@ fn damaged_owner_spec_status_or_changed_profile_cannot_authorize_a_transition() 
             value["run"] = json!("e".repeat(32));
             super::super::replace_json_atomic(&dir, name, &value).unwrap();
         }
-        assert_eq!(f.request("agent_status", &sha)["ok"], false);
-        assert_eq!(f.request("agent_cancel", &sha)["ok"], false);
         assert_eq!(f.0.handle(start)["ok"], false);
+        // Another profile starts nothing, but the run approved before it can still be followed and closed.
+        let readable = name == "profile";
+        assert_eq!(f.request("agent_status", &sha)["ok"], readable, "{name}");
+        assert_eq!(f.request("agent_cancel", &sha)["ok"], readable, "{name}");
     }
 }
 
@@ -331,6 +339,52 @@ fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands(
 }
 
 #[test]
+fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
+    let f = Fixture::new("answer");
+    let (digest, start) = f.prepare();
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
+    for op in ["agent_answer", "agent_steps", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
+    let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    let log = dir.join("agent.log");
+    fs::write(&log, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Ready\"}}\n").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["error"]["reason"], "agent_answer_unavailable");
+    let steps = |sha: &str, after: u64| f.0.handle(serde_json::from_value(json!({
+        "op":"agent_steps","v":1,"rid":5,"run":RUN,"attempt":1,"epoch":1,"spec_sha":sha,"after":after
+    })).unwrap());
+    let end = log.metadata().unwrap().len();
+    assert_eq!(steps(&digest, 0), json!({"rid":5,"ok":true,"result":{
+        "steps":[{"kind":"says","text":"Ready"}],"next":end,"more":false}}));
+    assert_eq!(steps(&digest, end)["result"], json!({"steps":[],"next":end,"more":false}));
+    assert_eq!(steps(&"0".repeat(64), 0)["error"]["reason"], "agent_steps_unavailable");
+    assert_eq!(steps(&digest, end + 1)["ok"], false);
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(steps(&digest, 0)["ok"], false);
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    status.state = "ended".into();
+    status.reason = Some("completed".into());
+    status.exit_code = Some(0);
+    write_status(&dir, &status).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["result"], json!({"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest,
+        "text":"Ready","failed":false,"cut":false}));
+    assert_eq!(f.request("agent_answer", &"0".repeat(64))["ok"], false);
+    fs::remove_file(&log).unwrap();
+    assert_eq!(f.request("agent_answer", &digest)["error"]["reason"], "agent_answer_unavailable");
+}
+
+#[test]
+fn sources_are_told_only_for_an_allowed_project() {
+    let f = Fixture::new("sources");
+    let ask = |project: String| f.0.handle(serde_json::from_value(json!({"op":"sources","v":1,"rid":3,"project":project,"commits":["b".repeat(40)]})).unwrap());
+    assert_eq!(ask("e".repeat(64))["error"]["reason"], "project_not_allowed");
+    assert_eq!(ask("a".repeat(64))["error"]["reason"], "source_unavailable", "the mirror of this policy does not exist");
+}
+
+#[test]
 fn result_operations_are_versioned_and_never_export_a_quota_wait() {
     let f = Fixture::new("result-denied");
     let (digest, start) = f.prepare();
@@ -360,13 +414,13 @@ fn result_operations_are_versioned_and_never_export_a_quota_wait() {
 #[test]
 fn only_one_exact_bounded_version_line_can_match_the_agent_profile() {
     let version = "codex 0.1.2";
-    assert!(version_line_matches(b"codex 0.1.2\n", version));
-    assert!(version_line_matches(b"codex 0.1.2\r\n", version));
-    assert!(!version_line_matches(b"codex 0.1.3", version));
-    assert!(!version_line_matches(b"codex 0.1.2\n\n", version));
-    assert!(!version_line_matches(b"codex 0.1.2\nmore", version));
-    assert!(!version_line_matches(b"codex \xff", "codex \u{fffd}"));
-    assert!(!version_line_matches(&[b'a'; 129], &"a".repeat(129)));
+    assert!(programs::version_matches(b"codex 0.1.2\n", version));
+    assert!(programs::version_matches(b"codex 0.1.2\r\n", version));
+    assert!(!programs::version_matches(b"codex 0.1.3", version));
+    assert!(!programs::version_matches(b"codex 0.1.2\n\n", version));
+    assert!(!programs::version_matches(b"codex 0.1.2\nmore", version));
+    assert!(!programs::version_matches(b"codex \xff", "codex \u{fffd}"));
+    assert!(!programs::version_matches(&[b'a'; 129], &"a".repeat(129)));
 }
 
 #[test]
@@ -380,4 +434,71 @@ fn mismatched_unit_names_and_epochs_are_rejected_before_any_external_operation()
     assert!(args.iter().any(|v| v == "--property=KillMode=control-group"));
     assert!(args.iter().any(|v| v == "--property=Restart=no"));
     assert!(args.iter().any(|v| v == &format!("--property=LimitFSIZE={MAX_LOG_BYTES}")));
+}
+
+#[test]
+fn only_the_terminal_worker_gets_a_fresh_devpts_inside_private_devices() {
+    let bin = Path::new("/usr/local/bin/aether-node");
+    let run = "a".repeat(32);
+    let digest = "a".repeat(64);
+    let terminal = unit_args(&terminal::unit(&run), 120, bin, "agent-terminal", &[&run, &digest, "1"]).unwrap();
+    let automatic = unit_launch_args(&unit_name(&run, 1), 120, bin, &run, 1, 1).unwrap();
+    for args in [&terminal, &automatic] {
+        assert!(args.iter().any(|a| a == "--property=PrivateDevices=yes"));
+        assert!(args.iter().any(|a| a == "--property=NoNewPrivileges=yes"));
+    }
+    let expected = ["/usr/bin/bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--",
+        "/usr/local/bin/aether-node", "agent-terminal", &run, &digest, "1"];
+    assert_eq!(&terminal[terminal.len() - expected.len()..], expected);
+    assert!(!automatic.iter().any(|a| a == "/usr/bin/bwrap"));
+}
+
+#[test]
+fn a_changed_policy_stops_new_work_but_never_loses_a_run_that_was_already_there() {
+    let mut f = Fixture::new("policy-change");
+    let (sha, start) = f.prepare();
+    f.seed_wait(&start);
+    // The operator adds another agent while this run is open.
+    f.0.policy.agents.insert("claude".into(), AgentProgram {
+        path: "/usr/local/bin/claude".into(), home: None, version: None, model: "opus".into(), session_alias: "work".into(),
+    });
+    assert_eq!(f.request("agent_status", &sha)["result"]["state"], "waiting");
+    assert!(f.0.checked(RUN, Some(&sha), true).is_err(), "an approval never covers another policy");
+    assert_eq!(f.request("agent_cancel", &sha)["result"]["reason"], "quota_stopped_by_user");
+    // Without the project, or as another machine, it is not this node's run any more.
+    f.0.policy.machine = "other".into();
+    assert_eq!(f.request("agent_status", &sha)["ok"], false);
+}
+
+#[test]
+fn terminal_is_opt_in_and_visits_keep_the_old_status_shape() {
+    let mut f = Fixture::new("visit");
+    let mut legacy = json!(f.0.policy);
+    legacy.as_object_mut().unwrap().remove("terminal");
+    assert!(!serde_json::from_value::<AgentPolicy>(legacy).unwrap().terminal);
+    let hello = || Request::Hello { v: 1, rid: 1 };
+    let supports = |reply: Value| reply["result"]["caps"].as_array().unwrap().iter().any(|v| v == "attach");
+    assert!(!supports(f.0.handle(hello())));
+    f.0.policy.terminal = true;
+    assert!(supports(f.0.handle(hello())));
+    let (digest, start) = f.prepare();
+    let Request::Start { spec, approval, .. } = start else { panic!() };
+    let spec_obj = AgentSpec::parse(spec.as_bytes()).unwrap();
+    let mut saved = f.0.publish(&spec_obj, &spec, &approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    saved.state = "running".into();
+    write_status(&dir, &saved).unwrap();
+    saved.state = "attended".into();
+    saved.visit = 1;
+    write_status(&dir, &saved).unwrap();
+    assert!(!f.0.unresolved_exists());
+    let wire = status_response(3, saved.clone());
+    assert_eq!(wire["result"], json!({"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest,
+        "state":"running","reason":null,"exit_code":null,"quota_until_ms":null}));
+    assert_eq!(f.request("agent_visit", &"e".repeat(64))["ok"], false);
+    assert_eq!(f.request("agent_visit", &digest)["result"], json!({"visit":1,"state":"running"}));
+    saved.state = "stopping".into();
+    write_status(&dir, &saved).unwrap();
+    terminal::finish(&f.0, RUN, &digest, 1, Some(0)).unwrap();
+    assert_eq!(f.0.checked(RUN, Some(&digest), false).unwrap().0.state, "stopping");
 }

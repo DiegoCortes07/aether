@@ -49,6 +49,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
             super::cloud::Action::Cancel => vec!["This requests cancellation of the current GitHub run. It does not delete branches."],
             _ => vec!["This contacts GitHub and can trigger hosted workflows or incur provider charges."],
         },
+        Op::CloudMachine(ask) => ask.consequences(),
         Op::Cloud(_) => vec!["This changes only the shown project's Cloud integration state; it does not authorize any other operation."],
         Op::GlobalAgents(g) => match &g.kind {
             GlobalKind::Message { .. } => vec!["Cada agente lo recibe como si lo escribieras tú y puede actuar sobre tus archivos."],

@@ -1,0 +1,414 @@
+use super::*;
+use crate::agent::{AgentPolicy, ProjectPolicy};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+
+fn program() -> AgentProgram {
+    AgentProgram { path: "/usr/local/bin/agent".into(), home: None, version: None, model: "model-1".into(), session_alias: "work".into() }
+}
+
+fn policy(agents: &[&str]) -> AgentPolicy {
+    AgentPolicy {
+        version: 1, machine: "lab".into(), session_alias: String::new(), codex_version: String::new(), codex_path: PathBuf::new(),
+        codex_home: None, model: String::new(), agents: agents.iter().map(|name| ((*name).to_owned(), program())).collect(),
+        network: true, spending: false, terminal: false,
+        projects: BTreeMap::from([("a".repeat(64), ProjectPolicy { source_bare: "/srv/project.git".into(), allow_import: false })]),
+    }
+}
+
+pub(super) fn scratch(name: &str) -> PathBuf { scratch_in(&std::env::temp_dir(), name) }
+
+fn scratch_in(parent: &Path, name: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = parent.join(format!("aether-programs-{name}-{}-{nonce}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+pub(super) fn log(folder: &Path, events: &[Value]) -> PathBuf {
+    let path = folder.join("agent.log");
+    let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+#[test]
+fn a_policy_can_allow_several_agents_with_or_without_codex() {
+    let several = policy(&["claude", "agy", "gentle-shell"]);
+    assert!(several.validate().is_ok());
+    assert_eq!(several.programs().map(|(name, _)| name).collect::<Vec<_>>(), ["claude", "agy", "gentle-shell"]);
+    assert!(several.program("codex").is_none());
+
+    assert!(policy(&[]).validate().is_err(), "an agent account without agents");
+    assert!(policy(&["gemini"]).validate().is_err(), "an unknown agent");
+
+    // The first format keeps its exact bytes: the runs saved with it stay bound to the same policy.
+    let first = r#"{"version":1,"machine":"lab","sessionAlias":"work","codexVersion":"codex-cli 1.2.3","codexPath":"/usr/bin/codex","codexHome":null,"model":"gpt","network":true,"spending":false,"projects":{}}"#;
+    let mut first: AgentPolicy = serde_json::from_str(first).unwrap();
+    assert!(!serde_json::to_string(&first).unwrap().contains("agents"));
+    first.projects = policy(&["claude"]).projects;
+    assert!(first.validate().is_ok());
+    assert_eq!(first.program("codex").unwrap().version.as_deref(), Some("codex-cli 1.2.3"));
+    first.agents.insert("claude".into(), program());
+    assert!(first.validate().is_ok());
+    first.agents.insert("codex".into(), program());
+    assert!(first.validate().is_err(), "codex described twice");
+    first.agents.remove("codex");
+    first.codex_version.clear();
+    assert!(first.validate().is_err(), "codex described by halves");
+}
+
+#[test]
+fn an_agent_needs_a_safe_path_model_and_label() {
+    for change in [
+        |p: &mut AgentProgram| p.path = "agent".into(), |p: &mut AgentProgram| p.home = Some("home".into()),
+        |p: &mut AgentProgram| p.model.clear(), |p: &mut AgentProgram| p.model = "--dangerously-skip-permissions".into(),
+        |p: &mut AgentProgram| p.session_alias = "../other".into(), |p: &mut AgentProgram| p.version = Some(String::new()),
+    ] {
+        let mut changed = program();
+        change(&mut changed);
+        assert!(changed.validate("claude").is_err(), "{changed:?}");
+    }
+    let mut own_folder = program();
+    own_folder.home = Some("/srv/login".into());
+    assert!(own_folder.validate("claude").is_ok());
+    assert!(own_folder.validate("agy").is_err(), "Antigravity has no option for another folder");
+}
+
+#[test]
+fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summary() {
+    let state = scratch("flags");
+    let folder = scratch_in(&state, "checkout");
+    let line = |profile: &str| {
+        let command = command(profile, &program(), &state, &folder).unwrap();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        (command.get_program().to_string_lossy().into_owned(), args)
+    };
+    let (codex, args) = line("codex");
+    assert_eq!((codex.as_str(), args.join(" ").as_str()), ("/usr/local/bin/agent", "exec --json --sandbox workspace-write --model model-1 -"));
+
+    let (claude, args) = line("claude");
+    assert_eq!(claude, "/usr/local/bin/agent");
+    assert!(!args.iter().any(|a| a == "--no-session-persistence"));
+    let settings: Value = serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
+    assert_eq!(settings["sandbox"], json!({"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}));
+
+    if Path::new(BWRAP).is_file() {
+        for profile in ["agy", "gentle-shell"] {
+            let (outer, args) = line(profile);
+            assert_eq!(outer, BWRAP, "{profile}");
+            assert!(args.iter().any(|a| a == "--new-session"));
+            if profile == "gentle-shell" {
+                let sessions = state.join("sessions");
+                assert!(sessions.is_dir());
+                let dir = sessions.to_str().unwrap();
+                assert!(args.windows(3).any(|w| w == ["--bind", dir, dir]));
+                assert!(args.windows(2).any(|w| w == ["--session-dir", dir]));
+                assert!(!args.iter().any(|a| a == "--no-session"));
+            }
+            assert!(args.iter().any(|arg| arg == "/usr/local/bin/agent"), "{profile}");
+        }
+    }
+    for profile in aether_run::agent::profiles() {
+        let args = arguments(profile, &program(), None, "/sessions").unwrap();
+        assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
+        assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
+        let sent = String::from_utf8(input(profile, "Fix \"it\"")).unwrap();
+        if profile == "agy" {
+            assert_eq!(sent.matches('\n').count(), 1);
+            assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":"Fix \"it\""}}));
+        } else { assert_eq!(sent, "Fix \"it\""); }
+    }
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn the_containment_hides_the_node_and_opens_only_the_checkout_and_the_login() {
+    let args = contained(Path::new("/home/a"), Path::new("/home/a/.local/state/aether-node-agent"),
+        Path::new("/home/a/.local/state/aether-node-agent/runs/r/1/checkout"), Path::new("/run/user/7"),
+        None, None, false, &|path| Ok(!path.ends_with(".codex"))).unwrap().join(" ");
+    for hidden in ["/home/a/.local/state/aether-node-agent", "/home/a/.config/aether-node-agent", "/home/a/.ssh", "/run/user/7"] {
+        assert!(args.contains(&format!("--tmpfs {hidden}")), "{hidden}");
+    }
+    assert!(args.contains("--ro-bind / /"));
+    assert!(args.contains("--bind /home/a/.gemini /home/a/.gemini") && !args.contains(".codex"), "only folders that exist");
+    // The checkout is inside the hidden state, so it has to be mounted after it.
+    let (state, checkout) = (args.find("--tmpfs /home/a/.local/state").unwrap(), args.find("--bind /home/a/.local/state").unwrap());
+    assert!(state < checkout);
+    assert!(args.ends_with("--chdir /home/a/.local/state/aether-node-agent/runs/r/1/checkout --"));
+}
+
+#[test]
+fn fresh_profile_folders_are_private_and_only_writable_where_allowed() {
+    let root = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "fresh");
+    let home = scratch_in(&root, "home");
+    let runtime = scratch_in(&root, "runtime");
+    let state = home.join(".local/state/aether-node-agent");
+    let checkout = state.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let cache = home.join(".cache");
+    let config = program();
+    prepare_home(&home, PROFILE_CODEX, &config, true).unwrap();
+    assert!(cache.is_dir());
+    assert!(!home.join(".pi").exists() && !home.join(".gentle-shell").exists());
+    fs::write(cache.join("keep"), b"original").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        prepare_home(&home, PROFILE_GENTLE_SHELL, &config, false).unwrap();
+    }
+    assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::read(cache.join("keep")).unwrap(), b"original");
+    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    for folder in [".pi", ".gentle-shell", ".local/share/gentle-shell"] {
+        let path = home.join(folder);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(args.windows(3).any(|a| a[0] == "--bind" && Path::new(&a[1]) == path && a[2] == a[1]));
+    }
+    assert!(!home.join(".gemini").exists() && !home.join(".claude").exists() && !home.join(".codex").exists());
+    assert!(!args.windows(2).any(|a| a[0] == "--bind" && Path::new(&a[1]) == home));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_do_not_follow_links_or_replace_custom_homes() {
+    let root = scratch("linked-home");
+    let other = scratch_in(&root, "elsewhere");
+    let home = scratch_in(&root, "home");
+    let custom = AgentProgram { home: Some(other.clone()), ..program() };
+    prepare_home(&home, PROFILE_GENTLE_SHELL, &custom, false).unwrap();
+    assert!(!home.join(".gentle-shell").exists() && !home.join(".pi").exists());
+    let local = home.join(".local");
+    fs::create_dir_all(&local).unwrap();
+    std::os::unix::fs::symlink(&other, local.join("share")).unwrap();
+    assert_eq!(prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false).unwrap_err(), UNSAFE_MOUNT);
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_reject_unsafe_parents_before_making_changes() {
+    let home = scratch("unsafe-home");
+    let local = home.join(".local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o777)).unwrap();
+    let prepare = || prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false);
+    assert_eq!(prepare().unwrap_err(), UNSAFE_MOUNT);
+    assert!(!home.join(".cache").exists() && !home.join(".pi").exists());
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(local.join("share"), b"keep").unwrap();
+    assert_eq!(prepare().unwrap_err(), UNSAFE_MOUNT);
+    assert_eq!(fs::read(local.join("share")).unwrap(), b"keep");
+    assert!(!home.join(".gentle-shell").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn fresh_profile_folders_allow_agent_bootstrap_but_not_writes_to_parents() {
+    if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
+        .status().is_ok_and(|s| s.success()) {
+        eprintln!("bubblewrap unavailable: cannot exercise first launch");
+        return;
+    }
+    let home = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "first-launch");
+    let state = scratch_in(&home, "state");
+    let checkout = scratch_in(&state, "checkout");
+    let runtime = scratch_in(&home, "runtime");
+    prepare_home(&home, PROFILE_GENTLE_SHELL, &program(), false).unwrap();
+    let args = contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap();
+    let script = r#"set -e
+        mkdir "$1/.gentle-shell/agent" "$1/.pi/gentle-ai" "$1/.local/share/gentle-shell/data" "$1/.cache/work"
+        for p in "$1" "$1/.local" "$1/.local/share"; do
+            if mkdir "$p/unexpected" 2>/dev/null; then exit 1; fi
+        done"#;
+    let output = Command::new(BWRAP).args(args).args(["/bin/sh", "-c", script, "sh"]).arg(&home).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{output:?}");
+    assert!(home.join(".gentle-shell/agent").is_dir());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_contained_process_writes_in_the_checkout_and_reaches_nothing_of_the_node() {
+    // The shared temporary folder stays writable, so the account of this test lives beside the test program instead.
+    let root = scratch_in(std::env::current_exe().unwrap().parent().unwrap(), "contained");
+    let (home, runtime) = (root.join("home"), root.join("runtime"));
+    let state = home.join(".local/state/aether-node-agent");
+    let checkout = state.join("runs/r/1/checkout");
+    for folder in [&checkout, &home.join(".config/aether-node-agent"), &home.join(".ssh"), &home.join(".gemini"), &runtime] { fs::create_dir_all(folder).unwrap(); }
+    for secret in [home.join(".config/aether-node-agent/policy.json"), home.join(".ssh/authorized_keys"), state.join("other"), runtime.join("bus")] { fs::write(secret, "secret").unwrap(); }
+    let script = r#"cd "$1" && echo ok > made; echo ok > "$2/.gemini/login"; echo no > "$2/.bashrc"; echo no > /usr/bin/x
+        for hidden in "$2/.config/aether-node-agent/policy.json" "$2/.ssh/authorized_keys" "$2/.local/state/aether-node-agent/other" "$3/bus"; do [ -e "$hidden" ] && echo "$hidden" >> "$1/seen"; done; true"#;
+    let output = Command::new(BWRAP).args(contained(&home, &state, &checkout, &runtime, None, None, false, &directory).unwrap())
+        .args(["/bin/sh", "-c", script, "sh"]).args([&checkout, &home, &runtime]).output();
+    match output {
+        Ok(output) if output.status.success() => {
+            assert_eq!(fs::read_to_string(checkout.join("made")).unwrap(), "ok\n");
+            assert!(home.join(".gemini/login").exists(), "the login of the agent can be renewed");
+            assert!(!home.join(".bashrc").exists() && !checkout.join("seen").exists());
+        }
+        // Some machines forbid user namespaces; there the agent does not start either.
+        other => eprintln!("containment not tried here: {other:?}"),
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
+    let state = scratch("tty");
+    let checkout = scratch_in(&state, "checkout");
+    let sessions = scratch_in(&state, "login");
+    fs::create_dir(state.join("sessions")).unwrap();
+    fs::set_permissions(state.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "01940baa-b63a-724a-81a1-3ea5267d0ff0";
+    for (profile, flags) in [
+        ("codex", format!("resume {id} --sandbox workspace-write --ask-for-approval on-request")),
+        ("claude", format!("--resume {id} --permission-mode acceptEdits --strict-mcp-config --settings {CLAUDE_SETTINGS}")),
+        ("agy", format!("--conversation {id} --mode accept-edits --sandbox")),
+        ("gentle-shell", format!("--isolated -- --session-dir {}/sessions --session {id} --no-mcp", state.display())),
+    ] {
+        let build = |id: &str| interactive(profile, &program(), &state, &checkout, id);
+        assert!(build("--help").is_err());
+        if !Path::new(BWRAP).is_file() {
+            assert!(build(id).is_err());
+            continue;
+        }
+        let cmd = build(id).unwrap();
+        assert_eq!(cmd.get_program(), BWRAP);
+        let args = cmd.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ");
+        assert!(args.contains("--unshare-pid") && args.contains("--proc /proc") && !args.contains("--new-session"));
+        assert!(args.ends_with(&format!("-- /usr/local/bin/agent {flags} --model model-1")));
+        let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..program() };
+        assert!(interactive(profile, &unsafe_home, &state, &checkout, id).is_err());
+    }
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
+    use std::os::unix::process::CommandExt;
+
+    // As for containment itself, execution requires a host permitting user namespaces.
+    if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
+        .status().is_ok_and(|s| s.success()) {
+        eprintln!("bubblewrap unavailable: cannot exercise interactive Codex");
+        return;
+    }
+    let state = scratch("fsize");
+    let checkout = scratch_in(&state, "checkout");
+    let path = checkout.join("codex");
+    fs::write(&path, b"#!/bin/sh\nif printf x 2>/dev/null >> full; then exit 2; fi\nprintf continued\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let full = checkout.join("full");
+    fs::write(&full, b"1234").unwrap();
+    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, &state, &checkout,
+        "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 4, rlim_max: 4 };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    let after = fs::read(full).unwrap();
+    fs::remove_dir_all(state).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"continued");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(after, b"1234");
+}
+
+#[test]
+fn mounts_refuse_links_including_dangling_and_intermediate_ones() {
+    let home = scratch("mounts");
+    let state = scratch_in(&home, "state");
+    let checkout = scratch_in(&state, "checkout");
+    let login = scratch_in(&home, "login");
+    let build = || contained(&home, &state, &checkout, &home.join("runtime"), Some(&login), None, true, &directory);
+    let args = build().unwrap();
+    let p = login.to_str().unwrap();
+    assert!(args.windows(3).any(|w| w == ["--bind", p, p]));
+    for name in [".ssh", ".config", ".local", ".cache"] {
+        let path = home.join(name);
+        std::os::unix::fs::symlink(&state, &path).unwrap();
+        assert!(build().is_err());
+        fs::remove_file(&path).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("missing"), home.join(".ssh")).unwrap();
+    assert!(build().is_err());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_agent_succeeds_only_when_its_last_event_says_so() {
+    let folder = scratch("verdict");
+    let answer = |reason: &str, error: &str| json!({"type":"message_end","message":{"role":"assistant","stopReason":reason,"errorMessage":error}});
+    let settled = json!({"type":"agent_settled","aborted":false});
+    let claude = |error: bool, text: &str| json!({"type":"result","subtype":"success","is_error":error,"result":text});
+    let agy = |status: &str, error: &str| json!({"event":"result","result":{"status":status,"error":error}});
+    for (profile, code, events, expected) in [
+        ("claude", 0, vec![claude(false, "done")], Verdict::Completed),
+        ("claude", 0, vec![claude(true, "API error")], Verdict::Failed),
+        ("claude", 1, vec![claude(true, "You\u{2019}ve hit your limit \u{b7} resets 3pm")], Verdict::Quota),
+        ("claude", 1, vec![json!({"type":"result","is_error":true,"api_error_status":429})], Verdict::Quota),
+        ("claude", 0, vec![claude(false, "done"), json!({"type":"assistant"})], Verdict::Failed),
+        ("agy", 0, vec![agy("SUCCESS", "")], Verdict::Completed),
+        ("agy", 0, vec![agy("ERROR", "tool failed")], Verdict::Failed),
+        ("agy", 1, vec![agy("ERROR", "RESOURCE_EXHAUSTED")], Verdict::Quota),
+        ("gentle-shell", 0, vec![answer("stop", ""), settled.clone()], Verdict::Completed),
+        ("gentle-shell", 0, vec![answer("error", "bad request"), settled.clone()], Verdict::Failed),
+        ("gentle-shell", 1, vec![answer("error", "usage limit reached"), settled.clone()], Verdict::Quota),
+        ("gentle-shell", 0, vec![answer("stop", "")], Verdict::Failed),
+        ("gentle-shell", 0, vec![settled.clone()], Verdict::Failed),
+        ("codex", 0, vec![], Verdict::Completed),
+        ("codex", 1, vec![json!({"type":"turn.failed","error":{"code":"quota_exceeded"}})], Verdict::Quota),
+    ] {
+        assert_eq!(verdict(profile, Some(code), &log(&folder, &events)), expected, "{profile} {code} {events:?}");
+    }
+    // What the agent wrote about a quota is not evidence, and neither is a process ended by a signal.
+    assert_eq!(verdict("claude", Some(1), &log(&folder, &[json!({"type":"assistant","result":"quota"})])), Verdict::Failed);
+    assert_eq!(verdict("claude", None, &log(&folder, &[claude(false, "done")])), Verdict::Failed);
+    assert_eq!(verdict("claude", Some(0), &folder.join("absent")), Verdict::Failed);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
+    let mut events = vec![json!({"type":"session"}), json!({"type":"message_update","text":"partial"}), json!({"type":"agent_end","messages":["all"]})];
+    events.extend((0..50).map(|n| json!({"type":"tool_execution_end","n":n,"text":"x".repeat(100)})));
+    events.push(json!({"type":"agent_settled","aborted":false}));
+    let sent: String = events.iter().map(|event| format!("{event}\n")).collect();
+    let mut kept = Vec::new();
+    record(sent.as_bytes(), &mut kept, 2_000).unwrap();
+    assert!(kept.len() <= 2_000);
+    let kept = String::from_utf8(kept).unwrap();
+    assert!(kept.starts_with("{\"type\":\"session\"}") && kept.ends_with("{\"aborted\":false,\"type\":\"agent_settled\"}\n"), "{kept}");
+    assert!(!kept.contains("message_update") && !kept.contains("agent_end"));
+
+    let mut kept = Vec::new();
+    let oversized = [vec![b'x'; MAX_LINE as usize + 10], b"\n{\"type\":\"result\"}\n".to_vec()].concat();
+    record(oversized.as_slice(), &mut kept, MAX_LINE * 2).unwrap();
+    assert_eq!(kept, b"{\"type\":\"result\"}\n");
+}
+
+#[test]
+fn versions_are_one_plain_line_and_a_pin_must_match() {
+    assert_eq!(version_line(b"2.1.358 (Claude Code)\n").as_deref(), Some("2.1.358 (Claude Code)"));
+    for bad in [&b""[..], b"\n", b"one\ntwo\n", b"bad\x1b[0m\n"] { assert_eq!(version_line(bad), None); }
+    assert_eq!(gentle_version(br#"{"schema":"gentle-shell.version/v1","gentleShell":"5.5.0","pi":"1.6.0","home":{"dir":"/home/a"}}"#).as_deref(),
+        Some("gentle-shell 5.5.0 pi 1.6.0"));
+    assert_eq!(gentle_version(br#"{"gentleShell":"5.5.0","pi":"1.6.0"}"#), None);
+
+    let folder = scratch("version");
+    let path = folder.join("agent");
+    fs::write(&path, "#!/bin/sh\necho 1.6.4\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut installed = AgentProgram { path, ..program() };
+    assert_eq!(installed_version("agy", &installed).as_deref(), Some("1.6.4"), "without a pin the installed version is reported");
+    installed.version = Some("1.6.4".into());
+    assert!(installed_version("agy", &installed).is_some());
+    installed.version = Some("1.6.5".into());
+    assert!(installed_version("agy", &installed).is_none());
+    fs::remove_dir_all(folder).unwrap();
+}

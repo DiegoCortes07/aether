@@ -19,7 +19,7 @@ Los pasos siguientes son **pilotos separados**, no consecuencias de descargar o 
 | Piloto | Qué se quiere saber | Qué falta autorizar y observar |
 |---|---|---|
 | E0 · GitHub | ¿Devuelve resultados completos por sistema? | Commit ya publicado, controlador protegido, repositorio privado, cuenta, cuota y bloqueo efectivo de cargos. Comparar el [flujo nuevo](validation.md) con la referencia disponible, sin publicar. Recuperar los archivos y verificar huellas. Los flujos anteriores no se lanzan automáticamente. |
-| E1 · Agentes | ¿Conserva su identidad y funciona sin el PC? | Cuenta dedicada de confianza, sesión y modelo concretos para una tarea inocua de Codex. Probar la pérdida de conexión y el regreso. Esto no demuestra compatibilidad con los otros cuatro CLI. |
+| E1 · Agentes | ¿Conserva su identidad y funciona sin el PC? | Cuenta dedicada de confianza, sesión y modelo concretos para una tarea inocua de Codex. Probar la pérdida de conexión y el regreso. Hecho una vez con Codex ([registro](pilot-google.md)); faltan los demás agentes y apagar el PC a mitad del trabajo. |
 | E2 · VM manual | ¿Compila el mismo commit fuera del PC? | VM Linux y ventana autorizadas; empezar por una pasada en frío. Medir tiempos, RAM y disco y comparar con E0. Repetir en caliente y con un cambio solo en otra ventana aprobada. |
 | E3 · Uso real | ¿Qué falta al trabajar lejos del PC? | Dos semanas de uso voluntario con anotaciones. No hay vigilancia permanente ni avisos externos activados. |
 | E4 · Gestión de Google | ¿Funcionan cortes independientes y contabilidad real? | **No activado.** Preparación local y proveedor simulado. La prueba de aprovisionamiento, apagado y facturación requiere un permiso y un presupuesto propios. |
@@ -60,9 +60,9 @@ Usa material desechable en el entorno autorizado. No provoques pérdidas de dato
 ## Alcance de la implementación frente al diseño 3.1
 
 - **C1–C8.** [Actions](actions.md), [historial](history.md), [contrato](contract.md), [tarjetas](chat.md), diagnóstico y entrega. También hay cambios de [protección del puente](bridge.md), propiedad de misiones y resguardo de integración. No se da por validada la compatibilidad de hosts entre compilaciones ni se convierte una orden de integración en un permiso de publicación.
-- **C9–C16.** Supervisor y [distribución manual](node-distribution.md), [registro](machines.md), autorización por proyecto, Git y recepción de resultados. La selección es explícita, no aprovisiona ni reemplaza equipos. No se promete una cola distribuida de varios usuarios, limpieza remota automática, compatibilidad con cualquier entorno ni ejecución de recetas arbitrarias.
+- **C9–C16.** Supervisor, [instalador de un archivo](vm-installer.md) y [distribución manual](node-distribution.md), [registro](machines.md), autorización por proyecto, Git y recepción de resultados. La selección es explícita con las órdenes; [desde el chat](ask.md) Aether elige una cuenta libre. No aprovisiona ni reemplaza equipos. No se promete una cola distribuida de varios usuarios, limpieza remota automática, compatibilidad con cualquier entorno ni ejecución de recetas arbitrarias.
 - **C17.** No se publican ramas temporales. Una [instantánea privada](snapshot.md) no es un commit ya publicado para Actions.
-- **C18–C26.** Perfil Codex de un turno, eventos, revisión al volver, resultado y [continuación](continuity.md). No es una terminal remota general, migración de sesión, ejecución programada, avisos externos ni supervisión autónoma de planes con el PC apagado.
+- **C18–C26.** Codex, Claude, Antigravity y Gentle Shell en un turno sin pantalla, eventos, revisión al volver, resultado y [continuación](continuity.md). No es una terminal remota general, migración de sesión, ejecución programada, avisos externos ni supervisión autónoma de planes con el PC apagado.
 - **C27–C31.** Contratos, reservas y simulaciones; [preparación de Google](google.md) sin contratación, apagado ni cargos automáticos. No se activan otros proveedores.
 - **C32–C43.** Sin nuevos entrenamientos GPU, almacenes ni motor general de flujos. Se conservan los flujos preexistentes.
 

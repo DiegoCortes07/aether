@@ -18,9 +18,8 @@ pub(in crate::aether::compute) fn export_patch(db: &Store, repo: &Checkout<'_>, 
         return Err("el parche está vacío o supera el límite seguro".into());
     }
 
-    let directory = export_dir(db, &bundle.run)?;
-    let path = directory.join("changes.patch");
-    publish_patch_file(&path, &bytes)?;
+    export_dir(db, &bundle.run)?;
+    publish_patch_file(&patch_path(db, &bundle.run), &bytes)?;
     Ok(format!("{inspection}\n{}", summary(&bundle.run, &bytes)))
 }
 
@@ -34,11 +33,13 @@ fn diff_args(base: &str, commit: &str) -> Result<Vec<String>, String> {
     ].into_iter().map(str::to_owned).chain([base.to_owned(), commit.to_owned(), "--".to_owned()]).collect())
 }
 
-fn export_dir(db: &Store, run: &str) -> Result<PathBuf, String> {
+pub(in crate::aether::compute) fn patch_path(db: &Store, run: &str) -> PathBuf {
+    db.dir.join("exports").join(run).join("changes.patch")
+}
+
+fn export_dir(db: &Store, run: &str) -> Result<(), String> {
     if !super::hex(run, 32) { return Err(INVALID.into()); }
-    let destination = db.dir.join("exports").join(run);
-    super::ensure_private_chain(db, &destination)?;
-    Ok(destination)
+    super::ensure_private_chain(db, &db.dir.join("exports").join(run))
 }
 
 fn publish_patch_file(path: &Path, bytes: &[u8]) -> Result<(), String> {

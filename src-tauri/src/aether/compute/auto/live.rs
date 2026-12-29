@@ -1,0 +1,146 @@
+//! A read-only follower for one approved run. The cursor belongs to the local event ring,
+//! never to the job record. A page says nothing about whether the job succeeded.
+use super::*;
+use crate::{model::{Agent, AgentEvent, Kind, Status}, store::EventStore};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    steps: Vec<Step>,
+    next: u64,
+    more: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step { kind: ActionKind, text: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ActionKind { Says, Thinks, Runs, Edits, Prints, Fails }
+
+impl Page {
+    fn checked(value: Value, after: u64) -> Option<Self> {
+        let steps = value["steps"].as_array()?;
+        if steps.len() > 128 || steps.iter().any(|s| !s.is_object() || !s["kind"].is_string())
+            || serde_json::to_vec(&value).ok()?.len() >= 512 * 1024 {
+            return None;
+        }
+        let page: Self = serde_json::from_value(value).ok()?;
+        if page.next < after || (page.next == after && (page.more || !page.steps.is_empty()))
+            || page.steps.iter().any(|s| s.text.chars().count() > 6000) { return None; }
+        Some(page)
+    }
+}
+
+/// Does not launch, advance, collect or deliver anything. A manual follower can drive
+/// the same feed with its own status loop, without adopting the chat's approval.
+pub(in crate::aether::compute) struct Feed<'a> {
+    events: &'a EventStore,
+    project: String,
+    epoch: String,
+    after: u64,
+    due: u64,
+    started: bool,
+    provider: Option<Agent>,
+}
+
+impl<'a> Feed<'a> {
+    pub(in crate::aether::compute) fn new(events: &'a EventStore, root: &Path) -> Self {
+        Self { events, project: root.to_string_lossy().into_owned(), epoch: events.highwater().epoch,
+            after: 0, due: 0, started: false, provider: None }
+    }
+
+    pub(in crate::aether::compute) fn poll(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
+        if r.phase != Phase::Active || r.stop_requested || r.agent().is_none() || now() < self.due { return; }
+        if r.receipt.as_ref().is_none_or(|v| v["state"] != "running") { return; }
+        self.read(db, r, now, request);
+        self.due = now().saturating_add(6000);
+    }
+
+    pub(in crate::aether::compute) fn finish(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
+        if r.phase != Phase::Ended || r.agent().is_none() { return; }
+        // At exit there is no more cancellation to service. Allow a final burst,
+        // but cap both the page count and time spent on an untrusted 'more'.
+        self.read(db, r, now, request);
+        if self.started {
+            let mut end = self.event(r, now(), Kind::TurnEnd);
+            end.status = Some(if r.outcome == Some(Outcome::Passed) { Status::Ok } else { Status::Error });
+            self.events.push(end);
+        }
+    }
+
+    fn read(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
+        let epoch = self.events.highwater().epoch;
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.after = 0;
+            self.started = false;
+        }
+        let started = std::time::Instant::now();
+        let pages = if r.phase == Phase::Ended { 32 } else { 2 };
+        for _ in 0..pages {
+            if started.elapsed() >= Duration::from_secs(10) { break; }
+            let query = continuity::Query::Steps { after: self.after };
+            let Ok(value) = continuity::query(db, r, query, now, request) else { return };
+            let Some(page) = Page::checked(value, self.after) else { return };
+            if self.events.highwater().epoch != self.epoch { return; }
+            if !self.started {
+                if r.agent() == Some(PROFILE_GENTLE_SHELL) {
+                    self.provider = continuity::bound_target(r).ok().and_then(|t| t.profile)
+                        .and_then(|p| crate::pi_session::agent_for_model(&p.model));
+                }
+                self.events.push(self.event(r, now(), Kind::SessionStart));
+                self.started = true;
+            }
+            for step in page.steps { self.push(r, now(), step); }
+            self.after = page.next;
+            if !page.more { break; }
+        }
+    }
+
+    fn event(&self, r: &Record, ts: u64, kind: Kind) -> AgentEvent {
+        let agent = match r.agent() {
+            Some(PROFILE_CLAUDE) => Agent::Claude,
+            Some(PROFILE_ANTIGRAVITY) => Agent::Agy,
+            Some(PROFILE_GENTLE_SHELL) => self.provider.unwrap_or(Agent::Codex),
+            _ => Agent::Codex,
+        };
+        let mut e = AgentEvent::new(agent, format!("cloud-{}", r.id()), ts, kind);
+        e.project = Some(self.project.clone());
+        e.source = Some(format!("cloud:{}@{}", r.agent_name(), r.plan.run.destination));
+        e
+    }
+
+    fn push(&self, r: &Record, ts: u64, step: Step) {
+        use ActionKind::*;
+        let lines = crate::terminal::protocol::strip_ansi(step.text.as_bytes());
+        let plain: String = lines.join(" ").chars().filter(|c| !matches!(*c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            && (!c.is_control() || c.is_whitespace())).collect();
+        let text = clean(&plain, 6000);
+        if text.is_empty() { return; }
+        let (kind, tool) = match step.kind {
+            Says => (Kind::Message, None),
+            Thinks => (Kind::Reasoning, None),
+            Runs => (Kind::ToolStart, Some("Bash")),
+            Edits => (Kind::ToolStart, Some("Edit")),
+            Prints => (Kind::Observation, None),
+            Fails => (Kind::Error, None),
+        };
+        let mut e = self.event(r, ts, kind);
+        if matches!(kind, Kind::Message | Kind::Reasoning) { e.text = Some(text); }
+        else { e.detail = Some(text); }
+        e.tool = tool.map(str::to_owned);
+        self.events.push(e);
+        // The log describes actions, not open calls. No inferred success or waiting tool.
+        if let Some(tool) = tool {
+            let mut closed = self.event(r, ts, Kind::ToolEnd);
+            closed.tool = Some(tool.into());
+            self.events.push(closed);
+        }
+    }
+}

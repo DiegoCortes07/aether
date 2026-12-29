@@ -1,13 +1,14 @@
 //! Registry tags prevent an accidental second controller, not authentication.
 //! SSH still pins the host and authenticates a dedicated, restricted key.
-use super::{machines::Machine, private};
+use super::{machines::{self, Machine}, private};
 use rusqlite::Connection;
-use std::{io::Write, path::Path};
+use std::{io::Write, path::{Path, PathBuf}};
 
 #[cfg(test)]
 mod tests;
 
 const FILE: &str = "controller.local";
+const KEYS: &str = "compute-ssh-keys";
 const UNAVAILABLE: &str = "No se pudo verificar el registro local de Compute. Si restauraste una copia, aísla el PC anterior y vuelve a vincular el equipo con una clave nueva.";
 pub(super) const OTHER: &str = "El equipo reconoce otro registro de Compute. No repitas el envío. Revisa el usuario, la clave restringida y /equipos preparar.";
 
@@ -44,7 +45,29 @@ pub(super) fn for_db(db: &Connection, machine: &Machine) -> Result<String, Strin
     for_machine(root(db)?, machine)
 }
 
+/// Where the keys made for the installer of a machine are kept.
+pub(super) fn keys(root: &Path) -> PathBuf { root.join(KEYS) }
+
+/// The public half of a key of this PC, without its comment.
+pub(super) fn public_key(identity: &Path) -> Result<String, String> {
+    const MISSING: &str = "Falta la clave SSH de ese equipo o está dañada. Crea otro instalador con /equipos instalador nuevo.";
+    let bytes = private::read(&identity.with_extension("pub"), 1024).map_err(|_| MISSING)?;
+    let text = String::from_utf8(bytes).map_err(|_| MISSING)?;
+    let fields: Vec<_> = text.split_ascii_whitespace().take(2).collect();
+    machines::parse_pin(&fields.join(" ")).map(|(key, _)| key).map_err(|_| MISSING.into())
+}
+
+/// An installer carries this tag before the machine exists, so it depends on its key and not on the address:
+/// Google can give the same machine another IP.
+pub(super) fn for_key(root: &Path, identity: &Path) -> Result<String, String> {
+    let binding = ("aether-node-gate/3", read(root)?, public_key(identity)?);
+    Ok(aether_run::sha256(&serde_json::to_vec(&binding).map_err(|_| UNAVAILABLE)?))
+}
+
 pub(super) fn for_machine(root: &Path, machine: &Machine) -> Result<String, String> {
+    if let Some(identity) = machine.identity_file.as_deref().map(Path::new).filter(|path| path.starts_with(keys(root))) {
+        return for_key(root, identity);
+    }
     // Do not reveal a common PC identifier across endpoints. A new registration
     // or pin needs a new forced command; ordinary observations do not.
     let seed = read(root)?;

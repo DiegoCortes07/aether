@@ -2,9 +2,9 @@
 //! Until a real result or a separate external-stop attestation, retain all holds.
 use super::{
     continuity, machines, node, remote::{self, Target},
-    store::{Observation, Outcome, Phase, Record, Store},
+    store::{Observation, Outcome, Phase, Record, Store, AGENT_FILTER},
 };
-use aether_run::{sha256, Run};
+use aether_run::{agent::recipe_profile, sha256, Run};
 use rusqlite::{params, Connection};
 use serde_json::json;
 
@@ -15,7 +15,7 @@ const DECLARED: &str = "operator-reported-loss-v1";
 const CLOSED: &str = "operator-confirmed-retirement-v1";
 const MARGIN_MS: u64 = 120_000;
 const USAGE: &str = "Usa /equipos perdida <alias> <id completo> en el proyecto del intento.";
-const INVALID: &str = "Solo se admite un intento Linux o de Codex abierto de este proyecto y equipo. No se cambió nada.";
+const INVALID: &str = "Solo se admite un intento Linux o de un agente abierto de este proyecto y equipo. No se cambió nada.";
 const STALE: &str = "La confirmación no coincide, venció o cambió el intento o el equipo. Revisa /equipos perdida.";
 const UNKNOWN: &str = "No se pudo comprobar la declaración de pérdida. Revisa el registro local de Compute.";
 const WAIT: &str = "La pérdida de contacto no demuestra el fin del proceso y no libera la reserva local.";
@@ -32,16 +32,16 @@ fn marker(db: &Connection, r: &Record) -> Result<Option<u64>, String> {
 /// must not turn a lost run into an automatic retry.
 pub(super) fn allow_offer(db: &Connection, run: &Run) -> Result<(), String> {
     let agent = match run.recipe.name.as_str() {
-        "codex-agent" => true,
         "full" | "release" => false,
+        name if recipe_profile(name).is_some() => true,
         _ => return Ok(()),
     };
     let held: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs r JOIN run_events e ON r.run_id=e.run_id
+        &format!("SELECT EXISTS(SELECT 1 FROM runs r JOIN run_events e ON r.run_id=e.run_id
          WHERE r.project_id=?1 AND r.state IN ('offered','active','uncertain')
            AND e.kind=?2 AND e.revision<=r.revision
-           AND ((?3 AND r.recipe='codex-agent') OR
-                (NOT ?3 AND r.recipe IN ('full','release') AND r.commit_sha=?4)))",
+           AND ((?3 AND {AGENT_FILTER}) OR
+                (NOT ?3 AND r.recipe IN ('full','release') AND r.commit_sha=?4)))"),
         params![run.project, DECLARED, agent, run.source_sha], |row| row.get(0),
     ).map_err(|_| UNKNOWN)?;
     if held {
@@ -69,8 +69,8 @@ pub(super) fn history(db: &Connection, r: &Record) -> Result<String, String> {
 
 fn original(r: &Record) -> Result<Target, String> {
     match r.plan.run.recipe.name.as_str() {
-        "codex-agent" => continuity::bound_target(r),
         "full" | "release" => node::bound_target(r),
+        _ if r.agent().is_some() => continuity::bound_target(r),
         _ => Err(INVALID.into()),
     }
 }
@@ -118,7 +118,7 @@ impl Review {
         let alias = &r.plan.run.destination;
         let (action, acknowledgement) = self.step();
         let (role, cmd) = match r.plan.run.recipe.name.as_str() {
-            "codex-agent" => ("Codex", "llevar"),
+            _ if r.agent().is_some() => (r.agent_name(), "llevar"),
             recipe => (recipe, "compilar"),
         };
         let warning = if self.closing {

@@ -70,6 +70,21 @@ fn internal_entry_point_requires_a_protected_admin_installation() {
 }
 
 #[test]
+fn supervisor_requires_host_root_and_the_same_installed_files() {
+    let files = [(0o100755, 1, 42), (0o40755, 1, 12), (0o40755, 1, 7), (0o40755, 1, 6), (0o40755, 1, 2)];
+    let output = "0:81ed:1:42\n0:41ed:1:12\n0:41ed:1:7\n0:41ed:1:6\n0:41ed:1:2\n";
+    assert!(matches_host_installation(&files, output.as_bytes()));
+    for bad in [output.replace("0:81ed", "65534:81ed"), output.replace("0:41ed", "1000:41ed"),
+        output.replace("1:42", "2:42"), output.replace("1:12", "1:13"), output.replace("81ed", "81fd"),
+        output.trim_end().to_owned(), format!("{output}{output}"), String::new()] {
+        assert!(!matches_host_installation(&files, bad.as_bytes()));
+    }
+    let mut writable = files;
+    writable[0].0 |= 0o020;
+    assert!(!matches_host_installation(&writable, output.replace("81ed", "81fd").as_bytes()));
+}
+
+#[test]
 fn strict_checks_belong_only_to_the_fixed_verifiers() {
     assert_eq!(release_profile("release", "verify_release"), Some("AETHER_COMPUTE_CHECKS=1"));
     for step in ["verify_full", "cargo_fetch_0", "npm_install", "full_loopback_probe"] {
@@ -79,6 +94,9 @@ fn strict_checks_belong_only_to_the_fixed_verifiers() {
     assert!(release_profile("full", "verify_release").is_none());
     assert!(!FIXED_ENV.contains(&"AETHER_COMPUTE_CHECKS"));
     let command = full_driver(std::path::Path::new("/checkout"));
+    assert_eq!(command.get_program(), std::ffi::OsStr::new("/usr/bin/bwrap"));
+    assert_eq!(command.get_args().collect::<Vec<_>>(),
+        ["--die-with-parent", "--bind", "/", "/", "--dev", "/dev", "--", NODE, SCRIPT, "full"]);
     let marker = command.get_envs().find(|(name, _)| *name == "AETHER_COMPUTE_CHECKS");
     assert_eq!(marker.and_then(|(_, value)| value), Some(std::ffi::OsStr::new("1")));
 }

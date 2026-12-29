@@ -196,7 +196,7 @@ fn ambiguous_ack_cannot_claim_success_or_restart_and_only_exact_status_recovers(
 fn agent_needs_an_idle_checkout_an_explicit_safe_summary_and_a_dedicated_role() {
     let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
     let repo = Checkout::new(&Local,&temp.0);
-    for bad in ["lab codex", "lab claude -- continuar", "lab codex -- token=dummy", "lab codex --  ", "lab codex -- a\nb"] {
+    for bad in ["lab codex", "lab claude -- continuar", "lab gemini -- continuar", "lab codex -- token=dummy", "lab codex --  ", "lab codex -- a\nb"] {
         assert!(command(&mut db,&repo,&p,bad,||4,&none,||Ok(())).is_err());
     }
     let valid = "lab codex -- Revisar informe";
@@ -205,6 +205,78 @@ fn agent_needs_an_idle_checkout_an_explicit_safe_summary_and_a_dedicated_role() 
     let (_other,mut builds,project) = remote::tests::fixture(Role::Build);
     assert!(command(&mut builds,&repo,&project,valid,||4,&none,||Ok(())).is_err());
     assert!(builds.list(None).unwrap().is_empty());
+}
+
+/// The same account, with these agents answering its probe.
+fn probe(db: &Store, project: &str, agents: &[(&str, &str, &str)]) {
+    let machine = machines::get(&db.conn, "lab").unwrap().unwrap();
+    let found = agents.iter().map(|(id, version, model)| ((*id).to_owned(), machines::AgentProfile {
+        session_alias: "work".into(), codex_version: (*version).into(), model: (*model).into(),
+    })).collect();
+    machines::record_verified_probe(&db.conn, "lab", &machines::Probe {
+        state_id: "a".repeat(64), boot_id: "b".repeat(64), stops_ms: None, host_key: machine.pinned_host_key, role: Some(Role::Agent),
+        projects: vec![project.into()], linux: true, x64: true, systemd_persistent: true, memory_mib: 15_900,
+        tools: ["git", "aether-node"].into_iter().chain(agents.iter().map(|agent| agent.0)).map(String::from).collect(),
+    }, &found, None, 5).unwrap();
+}
+
+#[test]
+fn every_agent_of_the_account_can_take_a_task_and_is_named_as_itself() {
+    let claude = ("claude", "2.1.358 (Claude Code)", "opus");
+    for (word, id, name) in [("claude", "claude", "Claude"), ("antigravity", "agy", "Antigravity"),
+        ("agy", "agy", "Antigravity"), ("gentle", "gentle-shell", "Gentle Shell"), ("gentle-shell", "gentle-shell", "Gentle Shell")] {
+        let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
+        let repo = Checkout::new(&Local,&temp.0);
+        let task = format!("lab {word} -- Revisar informe");
+        let missing = command(&mut db,&repo,&p,&task,||4,&none,||Ok(())).unwrap_err();
+        assert!(missing.contains(name) && missing.contains("Codex"), "it says which one is missing and which are ready: {missing}");
+        probe(&db,&p,&[claude, ("agy","1.6.4","gemini-4-neon-high"), ("gentle-shell","gentle-shell 5.5.0 pi 1.6.0","claude-bridge/opus")]);
+        let view = command(&mut db,&repo,&p,&task,||6,&none,||Ok(())).unwrap();
+        assert!(view.starts_with(name) && !view.contains("Codex"), "{view}");
+        let draft = db.list(Some(&p)).unwrap().remove(0);
+        assert_eq!(draft.agent(), Some(id));
+        let accept = |_: &Path, _: &Machine, r: &Value| {
+            let spec = AgentSpec::parse(r["spec"].as_str().unwrap().as_bytes()).unwrap();
+            assert_eq!((spec.profile.as_str(), spec.run.recipe.steps[0].run[0].as_str()), (id, id));
+            Ok(reply(r,"accepted",None,None))
+        };
+        command(&mut db,&repo,&p,&format!("confirmar {} {} builder work sin-pago",draft.id(),draft.challenge()),||7,&accept,||Ok(())).unwrap();
+        // One writer per project, whichever the agent is.
+        let other = if id == "claude" { "agy" } else { "claude" };
+        command(&mut db,&repo,&p,&format!("lab {other} -- Otra tarea"),||8,&none,||Ok(())).unwrap();
+        let second = db.list(Some(&p)).unwrap().into_iter().find(|r| r.phase == Phase::Proposed).unwrap();
+        assert!(command(&mut db,&repo,&p,&format!("confirmar {} {} builder work sin-pago",second.id(),second.challenge()),||9,&none,||Ok(())).is_err());
+        let done = |_: &Path, _: &Machine, r: &Value| Ok(reply(r,"ended",Some("completed"),Some(0)));
+        let text = command(&mut db,&repo,&p,&format!("actualizar {}",draft.id()),||10,&done,||Ok(())).unwrap();
+        assert!(text.contains(&format!("{name} terminó")), "{text}");
+        assert!(super::super::briefing::overview(&db, Some(&p), 11, true, "").contains(name));
+    }
+}
+
+#[test]
+fn a_program_that_updates_itself_never_loses_its_open_run_but_another_model_does_not_inherit_it() {
+    let (temp,mut db,p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local,&temp.0);
+    probe(&db,&p,&[("claude", "2.1.358", "opus")]);
+    command(&mut db,&repo,&p,"lab claude -- Revisar informe",||6,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let start = format!("confirmar {} {} builder work sin-pago",draft.id(),draft.challenge());
+    probe(&db,&p,&[("claude", "2.1.360", "opus")]);
+    assert!(command(&mut db,&repo,&p,&start,||7,&none,||Ok(())).is_err(), "what was shown is what starts");
+    command(&mut db,&repo,&p,&format!("cancelar {} {}",draft.id(),draft.challenge()),||7,&none,||Ok(())).unwrap();
+    probe(&db,&p,&[("claude", "2.1.358", "opus")]);
+    command(&mut db,&repo,&p,"lab claude -- Revisar informe",||8,&none,||Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().into_iter().find(|r| r.id() != draft.id()).unwrap();
+    command(&mut db,&repo,&p,&format!("confirmar {} {} builder work sin-pago",draft.id(),draft.challenge()),||9,
+        &|_,_,r| Ok(reply(r,"accepted",None,None)),||Ok(())).unwrap();
+    let status = format!("actualizar {}",draft.id());
+    let running = |_: &Path, _: &Machine, r: &Value| Ok(reply(r,"running",None,None));
+    probe(&db,&p,&[("claude", "2.1.360", "opus")]);
+    command(&mut db,&repo,&p,&status,||10,&running,||Ok(())).unwrap();
+    probe(&db,&p,&[("agy", "1.6.4", "gemini-4-neon-high")]);
+    command(&mut db,&repo,&p,&status,||11,&running,||Ok(())).unwrap();
+    probe(&db,&p,&[("claude", "2.1.360", "haiku")]);
+    assert!(command(&mut db,&repo,&p,&status,||12,&none,||Ok(())).is_err());
 }
 
 #[test]

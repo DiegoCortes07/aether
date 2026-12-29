@@ -5,6 +5,12 @@ use std::{cell::Cell, fs, path::PathBuf};
 pub(crate) struct Temp(pub PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
+fn codex() -> machines::Agents {
+    [("codex".to_owned(), machines::AgentProfile {
+        session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into(),
+    })].into()
+}
+
 pub(crate) fn fixture(role: Role) -> (Temp, Store, String) {
     fixture_for(role, "aether-remote-test")
 }
@@ -27,12 +33,11 @@ pub(crate) fn fixture_with_trust(role: Role, location: &str, trust: MachineTrust
     let key = temp.0.join("identity reference");
     machines::begin_pairing(&store.conn, "lab", "lab.invalid", "builder",22,trust,
         &pin, key.to_str(),1).unwrap();
-    let info = machines::AgentProfile { session_alias:"work".into(),codex_version:"codex-cli 1.2".into(),model:"pinned".into() };
     machines::record_verified_probe(&store.conn,"lab",&Probe {
-        state_id: "a".repeat(64), boot_id: "b".repeat(64),
+        state_id: "a".repeat(64), boot_id: "b".repeat(64), stops_ms: None,
         host_key:pin, role:Some(role), projects:vec![project.clone()], linux:true, x64:true, systemd_persistent:true,
         memory_mib:15900, tools:["node","cargo","aether-node","rustc","git","npm","codex"].into_iter().map(String::from).collect(),
-    },(role == Role::Agent).then_some(&info),None,2).unwrap();
+    },&if role == Role::Agent { codex() } else { machines::Agents::new() },None,2).unwrap();
     machines::set_grant(&store.conn,"lab",&project,role,true,0,3).unwrap();
     (temp,store,project)
 }
@@ -66,6 +71,7 @@ fn add_build_alias(db: &Store, projects: &[String], alias: &str, user: &str, fil
         &Probe {
             state_id: format!("{:02x}", fill).repeat(32),
             boot_id: "b".repeat(64),
+            stops_ms: None,
             host_key,
             role: Some(Role::Build),
             projects: projects.to_vec(),
@@ -78,7 +84,7 @@ fn add_build_alias(db: &Store, projects: &[String], alias: &str, user: &str, fil
                 .map(String::from)
                 .collect(),
         },
-        None,
+        &machines::Agents::new(),
         None,
         now + 1,
     )
@@ -159,17 +165,13 @@ fn immutable_attempt_target_keeps_alias_slot_occupied_after_pin_and_role_rotatio
         11,
     )
     .unwrap();
-    let profile = machines::AgentProfile {
-        session_alias: "work".into(),
-        codex_version: "codex-cli 1.2".into(),
-        model: "pinned".into(),
-    };
     machines::record_verified_probe(
         &db.conn,
         "lab",
         &Probe {
             state_id: "a".repeat(64),
             boot_id: "b".repeat(64),
+            stops_ms: None,
             host_key: replacement_key,
             role: Some(Role::Agent),
             projects: vec![project.clone()],
@@ -179,7 +181,7 @@ fn immutable_attempt_target_keeps_alias_slot_occupied_after_pin_and_role_rotatio
             memory_mib: 15_900,
             tools: ["git", "codex"].into_iter().map(String::from).collect(),
         },
-        Some(&profile),
+        &codex(),
         Some(pairing.revision),
         12,
     )
@@ -355,4 +357,53 @@ fn an_old_route_remains_readable_but_cannot_adopt_the_new_state() {
     let restored: Target = serde_json::from_str(&legacy).unwrap();
     assert_eq!(encode(&restored).unwrap(), legacy, "preserve historical route digests");
     assert!(restored.current(&db.conn, &run).is_err());
+}
+
+fn report_stop(db: &Store, stops_ms: Option<u64>, boot: &str) {
+    let machine = machines::get(&db.conn, "lab").unwrap().unwrap();
+    machines::record_verified_probe(&db.conn, "lab", &Probe {
+        state_id: machine.state_id.unwrap(), boot_id: boot.repeat(64), stops_ms, host_key: machine.pinned_host_key,
+        role: Some(Role::Build), projects: machines::projects(&db.conn, "lab").unwrap(), linux: true, x64: true,
+        systemd_persistent: true, memory_mib: 15900, tools: machine.tools,
+    }, &machines::Agents::new(), None, 5).unwrap();
+}
+
+#[test]
+fn a_machine_that_stops_by_itself_needs_no_declared_window_and_its_jobs_end_before() {
+    const MINUTE: u64 = 60_000;
+    let (_tmp, mut db, project) = fixture_with_trust(Role::Build, "project", MachineTrust::Google);
+    let commit = |n: u8| format!("{n:040x}");
+    let usual = 10 + EXPIRY + 9_000_000;
+    assert!(node::propose(&mut db, &project, &commit(1), "full", "lab", 10).is_err(), "nobody said when it stops");
+
+    report_stop(&db, Some(480 * MINUTE), "b");
+    let draft = node::propose(&mut db, &project, &commit(2), "full", "lab", 10).unwrap();
+    let target = node::target(&draft).unwrap();
+    assert_eq!((target.stops_ms, target.manual_window.is_none()), (Some(480 * MINUTE), true));
+    assert_eq!(draft.plan.run.permit.deadline_ms, usual);
+    assert!(target.describe().contains("se apaga sola"));
+    // The next answer of the same start works it out again some milliseconds apart.
+    report_stop(&db, Some(480 * MINUTE + 900), "b");
+    assert_eq!(machines::stops_ms(&db.conn, "lab").unwrap(), Some(480 * MINUTE));
+
+    report_stop(&db, Some(100 * MINUTE), "c");
+    let short = node::propose(&mut db, &project, &commit(3), "full", "lab", 10).unwrap();
+    assert_eq!(short.plan.run.permit.deadline_ms, 95 * MINUTE);
+    report_stop(&db, Some(49 * MINUTE + 10), "d");
+    let why = node::propose(&mut db, &project, &commit(4), "full", "lab", 10).unwrap_err();
+    assert!(why.contains("44 minutos") && why.contains("hacen falta 45"), "{why}");
+
+    // Without its timer it is again a machine that someone has to remember.
+    report_stop(&db, None, "d");
+    assert!(node::propose(&mut db, &project, &commit(5), "full", "lab", 10).is_err());
+    assert!(node::execute(&mut db, &draft, Action::Start(draft.challenge()), || 11,
+        |_, _, _| panic!("the stop it was approved with is gone")).is_err());
+}
+
+#[test]
+fn an_own_machine_with_a_timer_also_ends_its_jobs_before_it_stops() {
+    let (_tmp, mut db, project) = fixture(Role::Build);
+    report_stop(&db, Some(6_000_000), "b");
+    let run = node::propose(&mut db, &project, &"a".repeat(40), "release", "lab", 10).unwrap().plan.run;
+    assert_eq!(run.permit.deadline_ms, 6_000_000 - 5 * 60_000);
 }

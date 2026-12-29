@@ -22,7 +22,7 @@ fn preview(store: &Store, id: &str) -> Result<String, String> {
         .unwrap_or_else(|| "sin rol verificado".into());
     let projects = machines::projects(&store.conn, id)?;
     let grants = machines::grants(&store.conn, id)?;
-    let (unresolved, completed_codex) = job_inventory(store, id)?;
+    let (unresolved, completed) = job_inventory(store, id)?;
     let key_reference = if machine.identity_file.is_some() { "Hay una referencia local de clave" } else { "No hay referencia local de clave" };
 
     let mut lines = vec![
@@ -33,16 +33,16 @@ fn preview(store: &Store, id: &str) -> Result<String, String> {
         format!("{key_reference}. No se lee ni se revoca esa clave. Revisa las claves de acceso en ambas direcciones."),
         "No se consultaron la VM, la cuenta ni la facturación. Comprueba los cargos, espejos, carpetas de trabajo y artefactos en el equipo.".into(),
     ];
-    if !completed_codex.is_empty() {
+    if !completed.is_empty() {
         lines.push(format!(
-            "Encargos Codex terminados en el historial reciente: {}. Antes de retirar el acceso, comprueba si falta recoger resultados.",
-            summarize_ids(&completed_codex)));
+            "Encargos de agentes terminados en el historial reciente: {}. Antes de retirar el acceso, comprueba si falta recoger resultados.",
+            summarize_ids(&completed)));
     }
     if machine.state == "removed" {
         lines.push("Este registro ya está retirado.".into());
     } else if !unresolved.is_empty() {
         lines.push(format!("Baja bloqueada. Revisa los trabajos sin cerrar: {}.", summarize_ids(&unresolved)));
-        lines.push(format!("Si perdiste el contacto, selecciona cada proyecto. Para intentos Linux o Codex vencidos: /equipos perdida {id} <id completo>. Para un envío pendiente, revisa /equipos enviar ayuda."));
+        lines.push(format!("Si perdiste el contacto, selecciona cada proyecto. Para intentos Linux o de agentes vencidos: /equipos perdida {id} <id completo>. Para un envío pendiente, revisa /equipos enviar ayuda."));
     } else {
         let verb = if machine.state == "removing" { "Completar la baja pendiente" } else { "Retirar solo el registro local" };
         lines.push(format!("{verb}:\n/equipos baja {} confirmar {} {}", machine.id, machine.revision, machine.fingerprint));
@@ -101,12 +101,12 @@ fn job_inventory(store: &Store, id: &str) -> Result<(Vec<String>, Vec<String>), 
             && super::targets_machine(&record.plan.run.destination, &record.plan.route, id))
         .map(|record| record.id().to_owned())
         .collect();
-    let completed_codex = records.iter()
-        .filter(|record| record.plan.run.recipe.name == "codex-agent")
+    let completed = records.iter()
+        .filter(|record| record.agent().is_some())
         .filter(|record| super::super::continuity::result_target(record).is_ok_and(|target| target.machine == id))
         .map(|record| record.id().to_owned())
         .collect();
-    Ok((unresolved, completed_codex))
+    Ok((unresolved, completed))
 }
 
 fn matching_unresolved(store: &Store, id: &str) -> Result<Vec<String>, String> {

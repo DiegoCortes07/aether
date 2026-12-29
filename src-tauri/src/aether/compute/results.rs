@@ -1,4 +1,4 @@
-//! Two explicit steps: read a sealed Codex offer, then receive exactly that
+//! Two explicit steps: read a sealed offer of an agent, then receive exactly that
 //! pack. No checkout, merge, published ref, command from the reply or auto-retry.
 use super::{
     continuity::{self, Query},
@@ -48,7 +48,7 @@ impl Kind {
     fn label(self, text: String) -> String {
         match self {
             Self::Completed => text,
-            Self::Checkpoint => format!("Suspensión por cuota · trabajo parcial sin validar. No reanuda Codex.\n{text}"),
+            Self::Checkpoint => format!("Suspensión por cuota · trabajo parcial sin validar. No reanuda al agente.\n{text}"),
         }
     }
 
@@ -120,8 +120,8 @@ pub(super) fn checkpoint_for_commit(
     Ok((sha256(&encode(&b)?), tree))
 }
 
-fn preview(b: &Bundle, machine: &str, kind: Kind) -> Result<String, String> {
-    let header = format!("Resultado de Codex · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
+fn preview(b: &Bundle, agent: &str, machine: &str, kind: Kind) -> Result<String, String> {
+    let header = format!("Resultado de {agent} · {} · {machine}\nProyecto: {}\nBase aprobada: {}",
         b.run, b.project, b.base);
     if b.files == 0 {
         return Ok(format!("{header}\nEl equipo informa: sin cambios. Esto no demuestra que se cumpliera el encargo."));
@@ -157,7 +157,7 @@ pub(super) fn command(
     let b = offer(&dir.join("offer.json"), r, &target.wire_sha, matches!(action, Action::Preview | Action::Partial), ||
         continuity::query(db, r, Query::Offer(kind), now, request))?;
     let key = match action {
-        Action::Preview | Action::Partial => return Ok(kind.label(preview(&b, &target.machine, kind)?)),
+        Action::Preview | Action::Partial => return Ok(kind.label(preview(&b, r.agent_name(), &target.machine, kind)?)),
         Action::Collect(key) | Action::Patch(key) => key,
     };
     if b.files == 0 || key != kind.key(&b)? { return Err(NEED_OFFER.into()); }
@@ -181,6 +181,42 @@ pub(super) fn command(
     let report = quarantine::inspect(db, repo, &b, &pack)?;
     Ok(kind.label(format!("{report}\nCommit en cuarentena: {}\nSHA-256 del paquete: {}\
         \nExportar un parche privado sin aplicarlo: /llevar parche {} {key}", b.commit, b.sha256, r.id())))
+}
+
+/// The checked work of a run, still outside the project.
+pub(super) struct Brought { pub bundle: Bundle, pub pack: PathBuf, pub patch: PathBuf, pub dir: PathBuf }
+
+/// Every step of a result in order, for a task whose card already said that its result would be brought. `None` when
+/// the agent changed nothing. What was already received is not asked for again.
+pub(super) fn bring(
+    db: &Store, repo: &Checkout<'_>, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Option<Brought>, String> {
+    let kind = Kind::for_record(r);
+    let target = kind.target(db, r)?;
+    let first = match kind { Kind::Completed => Action::Preview, Kind::Checkpoint => Action::Partial };
+    command(db, repo, r, first, now, request)?;
+    let dir = inventory::result_dir(db, r.id(), kind)?.ok_or(INVALID)?;
+    let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into()))?;
+    if bundle.files == 0 { return Ok(None); }
+    let key = kind.key(&bundle)?;
+    command(db, repo, r, Action::Collect(&key), now, request)?;
+    command(db, repo, r, Action::Patch(&key), now, request)?;
+    Ok(Some(Brought { pack: dir.join("result.pack"), patch: quarantine::patch_path(db, &bundle.run), dir, bundle }))
+}
+
+/// Where the result of a run is kept, and whether its offer says that nothing changed. `None` before its first request.
+pub(super) fn folder(db: &Store, r: &Record) -> Option<(PathBuf, bool)> {
+    let (dir, bundle) = retained_offer(db, r)?;
+    Some((dir, bundle.files == 0))
+}
+
+/// Also retain the exact base for a terminal visit that undoes every change.
+pub(super) fn retained_offer(db: &Store, r: &Record) -> Option<(PathBuf, Bundle)> {
+    let kind = Kind::for_record(r);
+    let target = kind.target(db, r).ok()?;
+    let dir = inventory::result_dir(db, r.id(), kind).ok()??;
+    let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into())).ok()?;
+    Some((dir, bundle))
 }
 
 fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, String> {

@@ -15,7 +15,7 @@ mod absence;
 
 const CHUNK: usize = 512 * 1024;
 const RECIPE: &str = "source-pack";
-pub(super) const HELP: &str = "/equipos enviar <equipo> [SHA completo] [desde <SHA que ya está allí>]\n/equipos enviar lista · ver <id> · cancelar <id> <huella>\nSe revisa el historial de Git local. No envía cambios sin confirmar ni publica ramas.";
+pub(super) const HELP: &str = "/equipos enviar <equipo> [SHA completo] [desde <SHA que ya está allí>]\n/equipos enviar lista · ver <id> · cancelar <id> <huella>\nSe revisa el historial de Git local. No envía cambios sin confirmar ni publica ramas.\nEl chat espera a que resuelvas los envíos pendientes de esa cuenta.";
 const CHANGED: &str = "el envío, el permiso o la copia del proyecto cambió o venció; no se enviaron más datos";
 const CUT: &str = "no hay un acuse válido. No se sabe qué llegó; usa el mismo id para reanudar";
 
@@ -58,6 +58,111 @@ pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
     route(r)?.target.approved(r)
 }
 
+/// What an upload carries, as its card showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Contents { pub sha256:String, pub bytes:u64, pub commits:usize }
+
+/// Sends the code of a job whose card showed these contents. A cut is resumed with the same id; if it cannot be
+/// finished, it is closed here so it does not hold the machine: nothing runs from an upload.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transfer(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, mut approved:Target, commit:&str, base:Option<&str>, shown:&Contents,
+    now:&dyn Fn()->u64, request:&Transport<'_>, retry:&dyn Fn()->bool,
+) -> Result<(),String> {
+    let mut words = vec![approved.machine.as_str(),commit];
+    if let Some(base) = base { words.extend(["desde",base]); }
+    let mut r = propose(db,repo,project,&words,now())?;
+    let saved = route(&r)?;
+    // A pack has its own manifest and names the account's default agent, not
+    // necessarily the requested one. Pin everything else, including the exact
+    // machine revision checked at launch. reserve checks it again at claim.
+    approved.wire_sha.clone_from(&saved.target.wire_sha);
+    approved.profile.clone_from(&saved.target.profile);
+    if saved.target != approved {
+        db.request_stop(&r,now())?;
+        return Err(CHANGED.into());
+    }
+    if (&saved.manifest.sha256,saved.manifest.bytes,saved.commits) != (&shown.sha256,shown.bytes,shown.commits) {
+        db.request_stop(&r,now())?;
+        return Err("lo que habría que enviar ya no es lo que mostraba la tarjeta; pídelo otra vez".into());
+    }
+    let id = r.id().to_owned();
+    let _lock = exclusive(db,&r)?;
+    let mut last = Ok(());
+    for attempt in 0..4 {
+        if attempt > 0 && !retry() { break; }
+        let (key,resume) = (r.challenge().to_owned(),r.phase!=Phase::Proposed);
+        last = send(db,repo,r,resume,&saved.target.user,&key,now,request).map(|_| ());
+        r = db.lookup(project,&id)?;
+        match (r.phase,r.outcome) {
+            (Phase::Ended,Some(Outcome::Passed)) => return Ok(()),
+            (Phase::Ended,_) => return Err(refusal(&r)),
+            (Phase::Proposed,_) => break, // Nothing left this PC, and asking again would say the same.
+            _ => {}
+        }
+    }
+    close(db,&r,now())?;
+    Err(last.err().unwrap_or_else(|| "se cortó el envío del código y no se pudo retomar; no se inició nada".into()))
+}
+
+/// Keep the proposal's pinned account valid through confirmation or resumption.
+pub(super) fn before_probe(db:&mut Store, machine:&str, now:u64) -> Result<UploadLock,String> {
+    let guard = probe_lock(db, machine)?;
+    for r in db.history(None,super::store::History::Transfer)? {
+        if r.phase == Phase::Ended || r.plan.run.destination != machine { continue; }
+        let _lock = exclusive(db, &r)?;
+        // A pending proposal could have been confirmed while we waited for the snapshot.
+        let current = db.lookup(&r.plan.run.project, r.id())?;
+        if current.phase == Phase::Ended { continue; }
+        let deadline = current.plan.run.permit.deadline_ms;
+        if current.phase == Phase::Proposed && now >= current.plan.expires_ms.min(deadline) { continue; }
+        if now < deadline {
+            return Err(format!("«{machine}» tiene un envío pendiente. Revisa /equipos enviar lista en el proyecto del envío."));
+        }
+        // Only an expired, already admitted upload can leave a stale occupied slot.
+        close(db, &current, now)?;
+    }
+    Ok(guard)
+}
+
+fn close(db:&mut Store, r:&Record, now:u64) -> Result<Record,String> {
+    if r.phase==Phase::Proposed { return db.request_stop(r,now); }
+    db.observe(r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now)
+}
+
+pub(super) struct UploadLock(std::fs::File);
+
+/// Serialize publishing an upload target with the chat's probe, not with the full transfer.
+fn probe_lock(db:&Store, machine:&str) -> Result<UploadLock,String> {
+    let path = db.dir.join(format!(".upload-probe-{}.lock", sha256(machine.as_bytes())));
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
+    lock.try_lock().map_err(|_| "otra ventana está comprobando el equipo; inténtalo de nuevo")?;
+    Ok(UploadLock(lock))
+}
+
+impl Drop for UploadLock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold the same open file description
+        // until exec. Closing only our descriptor would delay the next resume.
+        let _ = self.0.unlock();
+    }
+}
+
+/// A second process must not resume or close the same upload mid-frame.
+fn exclusive(db:&Store, r:&Record) -> Result<UploadLock,String> {
+    let path = db.dir.join(format!(".upload-{}.lock",r.id()));
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
+    lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
+    Ok(UploadLock(lock))
+}
+
+fn refusal(r:&Record) -> String {
+    r.receipt.as_ref().and_then(|v| v["reason"].as_str()).and_then(super::controller::explanation)
+        .unwrap_or("la máquina no admite recibir el código de este proyecto; ejecuta otra vez el instalador en ella").into()
+}
+
 fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u64) -> Result<Record,String> {
     let (machine,tip,base) = match words {
         [id] => (*id,None,None),
@@ -77,7 +182,8 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u
         "kind":"task","source":"project","steps":[{"run":["aether-node","put"],"cwd":"."}],
         "limits":{"timeSecs":2700,"logMb":1},"effects":"external"}"#)?;
     let permit = Permit { version:1,run:id.clone(),limits:recipe.limits.clone(),
-        retries:RetryBudget::default(),effects:Effects::External,deadline_ms:now.saturating_add(2_700_000) };
+        retries:RetryBudget::default(),effects:Effects::External,
+        deadline_ms:remote::deadline(&db.conn,machine,now,now.saturating_add(2_700_000),20)? };
     let run = Run::new(&id,project,&commit,machine,"pc",recipe,permit)?;
     // Reject missing permissions before inspecting a potentially large history.
     Target::bind(&db.conn,&run,role,"")?;
@@ -88,6 +194,7 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u
         base:base.map(str::to_owned),sha256:pack.sha256,bytes:pack.bytes.len() as u64,
         expires_ms:run.permit.deadline_ms,
     };
+    let _guard = probe_lock(db, machine)?;
     let target = Target::bind(&db.conn,&run,role,&remote::encode(&manifest)?)?;
     let saved = Route { target, manifest, commits:pack.commits };
     db.propose(run,json!(saved),now,now.saturating_add(remote::EXPIRY))
@@ -268,16 +375,10 @@ pub(super) fn command(
     let r = db.lookup(project,id)?;
     if r.plan.run.recipe.name!=RECIPE || r.challenge()!=key || r.phase==Phase::Ended { return Err(CHANGED.into()); }
     db.writable()?;
-    // A second process must not resume or close the same upload mid-frame.
-    let path = db.dir.join(format!(".upload-{}.lock",r.id()));
-    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
-    lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
+    let _lock = exclusive(db,&r)?;
     if words[0]=="cancelar" {
         let _ = route(&r)?;
-        let result = if r.phase==Phase::Proposed { db.request_stop(&r,now())? } else {
-            db.observe(&r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now())?
-        };
+        let result = close(db,&r,now())?;
         return show(&result,now());
     }
     send(db,repo,r,words[0]=="reanudar",words[3],key,now,request)

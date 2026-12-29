@@ -1,6 +1,8 @@
 # Compute desde el chat
 
-Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.
+Para usar tu máquina hablando, [pídelo en el chat](ask.md). Esta página es la referencia de las órdenes que hacen cada paso por separado.
+
+Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. También sirve una raíz de trabajo si ella misma es el repositorio Git. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.
 
 ## Pruebas y binarios de Windows y Linux
 
@@ -53,7 +55,7 @@ Con ambos resultados de GitHub completos, `/compilar entrega <id>` muestra un [r
 
 - `/equipos`: equipos, identidad SSH y permisos. `/equipos enviar ayuda`: envío independiente de un commit a un equipo autorizado. No pegues claves privadas en el chat.
 - `/gasto`: límites de máquinas. Se distingue de `/cost` (modelos) y `/budget` (sus topes).
-- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo de Codex y último estado conocido. La orden opcional `/llevar comprobar …` consulta el equipo antes de enviar el resumen. No alquila equipos, no migra una sesión ni sustituye a `/llevar confirmar …`.
+- [`/llevar` y `/ausencia`](continuity.md): encargo nuevo a un agente y último estado conocido. La orden opcional `/llevar comprobar …` consulta el equipo antes de enviar el resumen. No alquila equipos, no migra una sesión ni sustituye a `/llevar confirmar …`.
 
 `/comp` sigue completando `/compact` y `/computer` conserva su función.
 
