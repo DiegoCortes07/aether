@@ -614,13 +614,16 @@ export function acquireBuildSlot(options = {}) {
 }
 
 export function stepEnvironment(env, program, args, platform = process.platform) {
+  const linuxCompute = platform === 'linux' && env.AETHER_COMPUTE_CHECKS === '1';
   if (Object.keys(env).some((key) => key.toUpperCase() === 'AETHER_COMPUTE_CHECKS')) {
     env = { ...env };
     for (const key of Object.keys(env)) if (key.toUpperCase() === 'AETHER_COMPUTE_CHECKS') delete env[key];
   }
   // A single test can launch several Git processes. One such test per logical
   // CPU on Windows can starve unrelated timers even with just one build slot.
-  if (platform !== 'win32' || program !== 'cargo' || args[0] !== 'test') return env;
+  // On Compute, each concurrent terminal integration test copies a full
+  // debug executable into the unit's private, memory-backed /tmp.
+  if ((!linuxCompute && platform !== 'win32') || program !== 'cargo' || args[0] !== 'test') return env;
   if (Object.keys(env).some(key => key.toUpperCase() === 'RUST_TEST_THREADS')
       || args.some(arg => arg === '--test-threads' || arg.startsWith('--test-threads='))) return env;
   return { ...env, RUST_TEST_THREADS: '2' };

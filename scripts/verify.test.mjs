@@ -222,6 +222,17 @@ test('coordinator wraps the original argv only outside a live lease', async (t) 
   } finally { guard.release(); }
 });
 
+test('Linux Compute bounds concurrent terminal copies without overriding explicit settings', () => {
+  const env = Object.freeze({ PATH: 'tools', AETHER_COMPUTE_CHECKS: '1' });
+  const [program, args] = steps('full')[0];
+  assert.deepEqual(stepEnvironment(env, program, args, 'linux'), { PATH: 'tools', RUST_TEST_THREADS: '2' });
+  assert.deepEqual(stepEnvironment({ ...env, RUST_TEST_THREADS: '3' }, program, args, 'linux'),
+    { PATH: 'tools', RUST_TEST_THREADS: '3' });
+  assert.deepEqual(stepEnvironment(env, program, [...args, '--', '--test-threads=1'], 'linux'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment(env, 'npm', ['test'], 'linux'), { PATH: 'tools' });
+  assert.deepEqual(stepEnvironment({ ...env, AETHER_COMPUTE_CHECKS: '0' }, program, args, 'linux'), { PATH: 'tools' });
+});
+
 test('Windows cargo test bounds Git fan-out without overriding explicit thread counts or changing other steps', async () => {
   const { stepEnvironment } = await import('./verify.mjs');
   const base = Object.freeze({ PATH: 'tools', TEMP: 'scratch' });
