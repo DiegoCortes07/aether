@@ -114,13 +114,23 @@ fn close(db:&mut Store, r:&Record, now:u64) -> Result<Record,String> {
     db.observe(r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now)
 }
 
+struct UploadLock(std::fs::File);
+
+impl Drop for UploadLock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold the same open file description
+        // until exec. Closing only our descriptor would delay the next resume.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A second process must not resume or close the same upload mid-frame.
-fn exclusive(db:&Store, r:&Record) -> Result<std::fs::File,String> {
+fn exclusive(db:&Store, r:&Record) -> Result<UploadLock,String> {
     let path = db.dir.join(format!(".upload-{}.lock",r.id()));
     let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(path).map_err(|_| "no se pudo bloquear el envío")?;
     lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
-    Ok(lock)
+    Ok(UploadLock(lock))
 }
 
 fn refusal(r:&Record) -> String {

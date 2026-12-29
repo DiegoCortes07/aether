@@ -39,6 +39,26 @@ pub(super) fn ack(request:&Value,offset:usize) -> Value {
     }})
 }
 
+#[cfg(unix)]
+#[test]
+fn a_duplicate_descriptor_cannot_keep_a_finished_upload_locked() {
+    let (temp, mut db, project) = remote::tests::fixture(Role::Build);
+    let runner = Local(AtomicU8::new(41));
+    let repo = Checkout::new(&runner, &temp.0);
+    command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
+    let run = db.list(Some(&project)).unwrap().remove(0);
+    let held = exclusive(&db, &run).unwrap();
+    // dup and fork share the same open file description until exec.
+    let inherited = held.0.try_clone().unwrap();
+    assert_eq!(exclusive(&db, &run).err().as_deref(), Some("otra ventana está enviando este paquete"));
+    drop(held);
+    let resumed = exclusive(&db, &run).unwrap();
+    drop(inherited);
+    assert!(exclusive(&db, &run).is_err());
+    drop(resumed);
+    assert!(exclusive(&db, &run).is_ok());
+}
+
 #[test]
 fn exact_upload_rechecks_approval_before_data_and_uses_the_remote_offset_after_a_cut() {
     let (temp,mut db,p) = remote::tests::fixture(Role::Build);
