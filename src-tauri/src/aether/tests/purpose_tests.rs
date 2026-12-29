@@ -414,9 +414,8 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
         scrolled: false,
         error: Some("error visible".into()),
         banner: Some("aviso cabecera".into()),
-        situation: None,
         clarification_needed: true,
-        captured_at: std::time::Instant::now(),
+        ..Default::default()
     };
     let clarified = r.aether.say_with_visible_context("¿y esto?", &[], false, None, None, Some(&view)).unwrap().reply;
     assert!(clarified.contains("aviso de la cabecera") && clarified.contains("error del chat"), "{clarified}");
@@ -440,10 +439,7 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
         queued: 0,
         scrolled: false,
         error: Some("Fallo visible en estado".into()),
-        banner: None,
-        situation: None,
-        clarification_needed: false,
-        captured_at: std::time::Instant::now(),
+        ..Default::default()
     };
     let ev_ts = crate::collector::now_ms();
     let mut ev = crate::model::AgentEvent::new(crate::model::Agent::Claude, "obs-session-1", ev_ts, crate::model::Kind::Prompt);

@@ -690,9 +690,22 @@ impl Board {
     fn visible_situation(&self, inspector: inspector::View, obscured: bool) -> Option<crate::aether::visible_context::UiSituation> {
         use crate::aether::visible_context::{UiSituation, ViewKind};
         if self.changes.is_open() { return self.changes.surface(); }
-        if obscured || inspector != inspector::View::General {
+        if obscured || self.inbox.is_open() || self.manage.is_some() || self.window_open() || inspector != inspector::View::General {
+            let focus = if self.inbox.is_open() {
+                "Inbox overlay is open"
+            } else if self.manage.is_some() {
+                "Terminal manager overlay is open"
+            } else if self.window_open() {
+                "Session detail window is open"
+            } else if inspector == inspector::View::Agent {
+                "Orbit inspector: Agent"
+            } else if inspector == inspector::View::Memory {
+                "Orbit inspector: Memory"
+            } else {
+                "another AETHER panel is selected"
+            };
             return Some(UiSituation {
-                view: Some(ViewKind::Other), focus: Some("another AETHER panel is selected".into()),
+                view: Some(ViewKind::Other), focus: Some(focus.into()),
                 ambiguous: true, ..Default::default()
             });
         }
@@ -701,7 +714,13 @@ impl Board {
         let header_selected = self.selection.selected_is_header();
         let selected = self.selected_session();
         let status = session.map(|model| {
-            let state = if model.live { model.state.to_owned() } else { format!("{}; latest observation may be stale", model.state) };
+            let state = if !model.telemetry {
+                format!("{}; telemetry may be stale", model.state)
+            } else if !model.live {
+                format!("{} (ended)", model.state)
+            } else {
+                model.state.to_owned()
+            };
             let mission = selected.and_then(|id| content.stages.iter().find(|(of, _)| of == id)).map(|(_, stage)| {
                 format!("; mission progress {} of {} (display-only)", stage.reached, stage.all)
             }).unwrap_or_default();
@@ -718,8 +737,9 @@ impl Board {
                 .or_else(|| header_selected.then(|| "Project group selected".into())),
             status,
             focused_session: selected.map(str::to_owned),
+            session_live: session.map(|model| model.live),
             ambiguous: session.is_none() && !header_selected,
-            stale: session.is_some_and(|model| !model.live || !model.telemetry),
+            stale: session.is_some_and(|model| !model.telemetry),
             ..Default::default()
         })
     }
@@ -1373,12 +1393,89 @@ mod visible_situation_tests {
         let board = Board::default();
         for situation in [
             board.visible_situation(inspector::View::Agent, false).unwrap(),
+            board.visible_situation(inspector::View::Memory, false).unwrap(),
             board.visible_situation(inspector::View::General, true).unwrap(),
         ] {
             assert!(matches!(situation.view, Some(crate::aether::visible_context::ViewKind::Other)));
             assert!(situation.ambiguous);
             assert!(situation.focused_session.is_none());
         }
+    }
+
+    #[test]
+    fn finished_radar_agent_with_telemetry_is_not_marked_stale() {
+        let now = 200_000;
+        let mut ev = AgentEvent::new(crate::model::Agent::Claude, "finished-1", now - 90_000, crate::model::Kind::TurnEnd);
+        ev.project = Some("C:/work/aether".into());
+        let mut board = Board { coverage: Some(Coverage::Incomplete), ..Board::default() };
+        Arc::make_mut(&mut board.events).push(ev);
+        board.rebuild(now);
+        let sit = board.visible_situation(inspector::View::General, false).unwrap();
+        assert_eq!(sit.focused_session.as_deref(), Some("finished-1"));
+        assert_eq!(sit.session_live, Some(false), "non-live agent reports session_live=false");
+        assert!(!sit.stale, "agent with telemetry must NOT be marked stale merely because !model.live");
+        assert!(!sit.ambiguous);
+
+        // Host-only terminal without agent telemetry (`!model.telemetry`) IS marked stale.
+        let host = crate::terminal::protocol::SessionInfo {
+            id: "h1".into(), program: "claude".into(), title: "task".into(),
+            cwd: "C:/work/aether".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        };
+        let mut host_board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        host_board.sync_hosted(vec![host], now);
+        let host_sit = host_board.visible_situation(inspector::View::General, false).unwrap();
+        assert!(host_sit.stale, "missing agent telemetry (`!model.telemetry`) marks ui_stale=true");
+        assert_eq!(host_sit.session_live, Some(true));
+    }
+
+    #[test]
+    fn capture_submit_situation_covers_all_overlays_and_prioritizes_changes() {
+        let now = 200_000;
+        let mut ev = AgentEvent::new(crate::model::Agent::Claude, "live-1", now, crate::model::Kind::Prompt);
+        ev.project = Some("C:/work/aether".into());
+        let mut board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        Arc::make_mut(&mut board.events).push(ev);
+        board.rebuild(now);
+
+        // Detail window open
+        board.nav.pane = Some(keys::Pane::Activity);
+        board.rebuild(now);
+        assert!(board.window_open());
+        let win_sit = capture_submit_situation(&State::default(), &board, None, None, false).unwrap();
+        assert_eq!(win_sit.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(win_sit.ambiguous && win_sit.focused_session.is_none());
+        board.nav.pane = None;
+        board.rebuild(now);
+
+        // Modal, secret, code_reader, inbox, manage
+        let mut modal_state = State::default();
+        modal_state.modal = Some(keys::Modal::Provider);
+        let s = capture_submit_situation(&modal_state, &board, None, None, false).unwrap();
+        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(s.focused_session.is_none());
+
+        let mut secret_state = State::default();
+        secret_state.secret = Some(secret::Secret::default());
+        let s = capture_submit_situation(&secret_state, &board, None, None, false).unwrap();
+        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(s.focused_session.is_none());
+
+        let s = capture_submit_situation(&State::default(), &board, None, None, true).unwrap();
+        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(s.focused_session.is_none());
+
+        let mut inbox_board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        inbox_board.inbox.open(Vec::new());
+        let s = capture_submit_situation(&State::default(), &inbox_board, None, None, false).unwrap();
+        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(s.focused_session.is_none());
+
+        let mut manage_board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        manage_board.manage = Some(picker::Manage::Rename(picker::Rename::new("t1", "claude", None)));
+        let s = capture_submit_situation(&State::default(), &manage_board, None, None, false).unwrap();
+        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        assert!(s.focused_session.is_none());
     }
 }
 
@@ -3997,16 +4094,19 @@ where
             // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
             let images = state.take_images();
             let quoted = matches!(action, Action::SubmitQuoted(_));
+            let situation = capture_submit_situation(
+                &state,
+                &board,
+                panel.as_ref(),
+                attached.as_ref(),
+                code_reader.borrow().is_some(),
+            );
             let result = panel.as_mut().map(|p| if quoted {
-                p.submit_quoted(text, images, board.selected_session())
+                p.submit_quoted_with_situation(text, images, board.selected_session(), situation)
             } else if images.is_empty() {
-                let covered = state.modal.is_some() || board.manage.is_some() || board.inbox.is_open();
-                let situation = if let Some(terminal) = attached.as_ref().filter(|_| !covered) {
-                    Some(terminal_situation(terminal))
-                } else { board.visible_situation(state.inspector, covered) };
                 p.submit_input_with_situation(text, board.selected_session(), situation)
             } else {
-                p.submit_input_with_images(text, images, board.selected_session())
+                p.submit_input_with_images_and_situation(text, images, board.selected_session(), situation)
             });
             match result {
                 Some(Submit::Sent | Submit::Queued) => {
@@ -5287,6 +5387,49 @@ fn act_changes(outcome: changes::Outcome, board: &mut Board, panel: Option<&mut 
             Action::Redraw
         }
     }
+}
+
+fn capture_submit_situation(
+    state: &State,
+    board: &Board,
+    panel: Option<&Panel>,
+    attached: Option<&terminal_view::Attached>,
+    code_reader_open: bool,
+) -> Option<crate::aether::visible_context::UiSituation> {
+    use crate::aether::visible_context::{UiSituation, ViewKind};
+    if board.changes.is_open() {
+        return board.changes.surface();
+    }
+    let overlay_focus = if state.secret.is_some() {
+        Some("Secret input prompt is open")
+    } else if code_reader_open {
+        Some("Code viewer is open")
+    } else if board.inbox.is_open() {
+        Some("Inbox overlay is open")
+    } else if state.modal.is_some() {
+        Some("Modal dialog is open")
+    } else if board.manage.is_some() {
+        Some("Terminal manager overlay is open")
+    } else if panel.is_some_and(|p| p.live_test.is_open()) {
+        Some("Live test viewer is open")
+    } else {
+        None
+    };
+    if let Some(focus) = overlay_focus {
+        return Some(UiSituation {
+            view: Some(ViewKind::Other),
+            focus: Some(focus.into()),
+            ambiguous: true,
+            ..Default::default()
+        });
+    }
+    if let Some(surface) = panel.filter(|p| p.integrations_shown()).and_then(Panel::integrations_surface) {
+        return Some(surface);
+    }
+    if let Some(terminal) = attached {
+        return Some(terminal_situation(terminal));
+    }
+    board.visible_situation(state.inspector, false)
 }
 
 fn terminal_situation(view: &terminal_view::Attached) -> crate::aether::visible_context::UiSituation {

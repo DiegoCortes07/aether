@@ -92,6 +92,13 @@ impl Engine for Fake {
         self.view_clarifications.lock().unwrap().push(view.clarification_needed);
         self.say(text, session)
     }
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, _: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        if !images.is_empty() {
+            self.images.lock().unwrap().push(images.to_vec());
+        }
+        self.view_clarifications.lock().unwrap().push(view.clarification_needed);
+        self.say(text, session)
+    }
     fn cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         if self.cancel_ends_turn {

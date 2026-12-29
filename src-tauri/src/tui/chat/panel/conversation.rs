@@ -189,6 +189,7 @@ impl Panel {
     pub(super) fn show_turns(&mut self, turns: &[AetherTurn]) {
         self.origins = Default::default();
         self.log.show_history(turns);
+        self.recent_surface = None;
         self.arrivals.clear();
         self.last_submitted = None;
         self.last_images.clear();
@@ -204,6 +205,7 @@ impl Panel {
     pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn], restored_files: &[PathBuf]) {
         let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
         let on_screen = self.log.drop_exchange(user);
+        self.recent_surface = None;
         self.origins = Default::default();
         self.arrivals.clear();
         self.rendered.take();

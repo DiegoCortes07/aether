@@ -721,3 +721,29 @@ pub(in crate::tui) fn scene(w: u16, h: u16, keys: &[(K, KeyModifiers)], conflict
     terminal.draw(|f| render(f, &rig.changes, None)).unwrap();
     terminal.backend().buffer().clone()
 }
+
+#[test]
+fn surface_exposes_redacted_filename_delta_and_note_without_full_path_or_secrets() {
+    let lab = Lab::new();
+    lab.write("app/secret-folder/src/lib.rs", b"fn a() {}\n");
+    lab.commit("app");
+    lab.write("app/secret-folder/src/lib.rs", b"fn a() {}\nfn b() {}\n");
+    let app = lab.path("app");
+    let events = vec![
+        edit("a", &app, 1, &format!("{app}/secret-folder/src/lib.rs (+1)")),
+        event("a", &app, 2, "turn.end", json!({})),
+    ];
+    let mut rig = Rig::open(lab, events);
+    {
+        let v = rig.changes.view.as_mut().unwrap();
+        v.snapshot.rows[0].added = Some(3);
+        v.snapshot.rows[0].removed = Some(1);
+        v.shown = None;
+        v.note = Some(("No pude guardar: token=my-secret-value".into(), true));
+    }
+    let facts = rig.changes.surface().expect("changes open");
+    assert!(facts.focus.as_deref().unwrap().contains("lib.rs (+3/-1)"), "{facts:?}");
+    assert!(!facts.focus.as_deref().unwrap().contains("secret-folder"), "must never expose full path: {facts:?}");
+    assert!(facts.blocker.as_deref().unwrap().contains("No pude guardar"), "{facts:?}");
+    assert!(!format!("{facts:?}").contains("my-secret-value"), "note must be redacted: {facts:?}");
+}

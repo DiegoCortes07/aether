@@ -253,9 +253,17 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn say_with_images(&self, text: &str, _images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say_with_origin(text, session, prompt_save)
     }
-    /// An explicit typed question about the chat frame, not an attachment or an approval.
+    /// An explicit typed question about the chat frame, not an approval.
     fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, _view: &aether::visible_context::ChatView) -> Result<(), String> {
         self.say_with_origin(text, session, prompt_save)
+    }
+    /// A typed question with optional images and visible UI context.
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        if images.is_empty() {
+            self.say_about_view(text, session, prompt_save, view)
+        } else {
+            self.say_with_images(text, images, session, prompt_save)
+        }
     }
     fn cancel(&self);
     /// A directly typed, local process-control request. `None` means ordinary chat should continue.
@@ -401,6 +409,9 @@ impl Engine for aether::Aether {
     }
     fn say_about_view(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
         self.say_with_visible_context(text, &[], false, session, prompt_save, Some(view)).map(drop).map_err(|e| e.message)
+    }
+    fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
+        self.say_with_visible_context(text, images, false, session, prompt_save, Some(view)).map(drop).map_err(|e| e.message)
     }
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
@@ -2865,19 +2876,27 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Check again on Enter: a question may have arrived after the selection.
     pub(in crate::tui) fn submit_quoted(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        self.submit_quoted_with_situation(text, images, session, None)
+    }
+
+    pub(in crate::tui) fn submit_quoted_with_situation(&mut self, text: &str, images: Vec<String>, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         if self.question_waits() || self.autonomy_pending.is_some() {
             self.note = Some("Hay una confirmación pendiente. Alt+C quita la cita antes de responder.".to_owned());
             return Submit::Unavailable;
         }
-        self.submit_input_with_images(text, images, session)
+        self.submit_input_with_images_and_situation(text, images, session, situation)
     }
 
     /// `submit_input` of a message with images (aether-documents-and-images S4): `images` are the paths of its `[Imagen #N]`
     /// markers, in order, sent or queued with it.
     pub(in crate::tui) fn submit_input_with_images(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        self.submit_input_with_images_and_situation(text, images, session, None)
+    }
+
+    pub(in crate::tui) fn submit_input_with_images_and_situation(&mut self, text: &str, images: Vec<String>, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
         self.told_over_the_line(&images);
         let origin = Arc::new(OnceLock::new());
-        let submitted = self.submit_with_origin(text, images, session, Some(origin.clone()));
+        let submitted = self.submit_observed(text, images, session, Some(origin.clone()), false, situation);
         if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
         submitted
     }
@@ -2947,7 +2966,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
         }
         self.long_told = None;
-        let view = if voice || !images.is_empty() || self.asking { None } else { self.chat_view_with_situation(text, situation) };
+        let view = if voice || self.asking { None } else { self.chat_view_with_situation(text, situation) };
         self.recent_surface = None;
         let message = Queued { text: text.to_owned(), view, images, session: session.map(str::to_owned), prompt_save, voice };
         if self.turn.is_some() {
@@ -2971,12 +2990,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Queued { text, mut view, images, session: scope, prompt_save, voice } = message;
         if let Some(snapshot) = view.as_mut().filter(|snapshot| !snapshot.is_fresh()) {
             // Queued UI evidence is bound to the frame at Enter, not to whatever the UI
-            // shows when the queue drains. Expire every captured detail before the engine.
+            // shows when the queue drains. Expire every captured detail before the engine
+            // without resetting `captured_at`, so `"La vista pudo cambiar..."` triggers.
             snapshot.error = None;
             snapshot.banner = None;
+            snapshot.chat = Default::default();
             snapshot.situation = None;
+            snapshot.recent_surface = None;
+            snapshot.expired = true;
             snapshot.clarification_needed = true;
-            snapshot.captured_at = std::time::Instant::now();
         }
         let text = text.as_str();
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
@@ -3003,8 +3025,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let attached = images.clone();
         let started = if voice {
             self.start(engine, STATE_HEARD, move |engine| engine.say_voice(&said, scope.as_deref()).map(|()| Finished::default()))
-        } else if let Some(view) = view.filter(|_| !answers && chosen.is_none() && attached.is_empty()) {
-            self.start(engine, STATE_HEARD, move |engine| engine.say_about_view(&said, scope.as_deref(), prompt_save.as_deref(), &view).map(|()| Finished::default()))
+        } else if let Some(view) = view.filter(|_| !answers && chosen.is_none()) {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_with_images_and_view(&said, &attached, scope.as_deref(), prompt_save.as_deref(), &view).map(|()| Finished::default()))
         } else if attached.is_empty() {
             self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
         } else {

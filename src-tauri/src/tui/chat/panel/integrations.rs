@@ -160,7 +160,7 @@ impl View {
     }
 
     /// The selected local snapshot, not a refresh, remote read, or approval.
-    /// Keep failure class and phase; never keep a PR, branch list, log or path.
+    /// Keep redacted project basename, tab, phase, and redacted error; never keep a PR, branch list, log or full path.
     fn snapshot(&self) -> UiSituation {
         let mut view = UiSituation { view: Some(ViewKind::Integration), ..Default::default() };
         let Some(project) = self.projects.get(self.selected).filter(|_| self.missing.is_none()) else {
@@ -168,8 +168,13 @@ impl View {
             return view;
         };
         let tab = match self.tab { Tab::Summary => "Status", Tab::Branches => "Branches", Tab::Errors => "Errors" };
-        view.focus = Some(format!("{tab}: project {} of {}", self.selected + 1, self.projects.len()));
-        view.status = Some(format!("Local snapshot: {}", phase(project)));
+        let project_name = crate::assistant::clean(&project.root.file_name().unwrap_or_default().to_string_lossy(), 48);
+        view.focus = Some(if project_name.is_empty() {
+            format!("{tab}: project {} of {}", self.selected + 1, self.projects.len())
+        } else {
+            format!("{tab}: {project_name} ({}/{})", self.selected + 1, self.projects.len())
+        });
+        view.status = Some(format!("Local snapshot ({tab}): {}", phase(project)));
         view.blocker = if !project.waiting.is_empty() {
             Some(format!("Waiting on {} agent(s)", project.waiting.len()))
         } else if project.pending.is_some() {
@@ -179,8 +184,11 @@ impl View {
                 Stage::Review if batch.approval.is_none() => Some("Independent review still pending".into()),
                 Stage::Escalated => Some("Stopped: owner input required".into()),
                 Stage::Fix => Some("A local correction has been requested".into()),
-                _ if batch.error.is_some() => Some("Failure recorded; see Errors for diagnostics".into()),
-                _ => None,
+                _ => batch.error.as_deref().map(|err| {
+                    let clean = crate::assistant::clean(err, 140);
+                    if clean.is_empty() { "Failure recorded; see Errors for diagnostics".into() }
+                    else { format!("Failure recorded: {clean}") }
+                }),
             }
         } else { None };
         view.controls = vec!["Status / Branches / Errors".into(), "Refresh / Cancel".into()];
@@ -260,6 +268,10 @@ impl Panel {
 
     pub(in crate::tui) fn integrations_shown(&self) -> bool { self.integrations.as_ref().is_some_and(|view| view.shown.get()) }
 
+    pub(in crate::tui) fn integrations_surface(&self) -> Option<UiSituation> {
+        self.integrations_view().map(View::snapshot)
+    }
+
     pub(in crate::tui) fn render_integrations(&self, frame: &mut Frame, area: Rect) -> bool {
         let Some(view) = self.integrations_view() else { return false };
         view.render(frame, area);
@@ -325,9 +337,39 @@ mod tests {
         p.waiting.push("a private branch".into());
         let view = View::new(vec![p], None);
         let facts = view.snapshot();
+        assert!(facts.focus.as_deref().unwrap().contains("one"), "{facts:?}");
         assert!(facts.status.as_ref().unwrap().contains("Waiting for agents"));
+        assert!(facts.status.as_ref().unwrap().contains("Status"));
         assert!(facts.blocker.is_some());
         assert!(!format!("{facts:?}").contains("private"));
+    }
+
+    #[test]
+    fn snapshot_exposes_redacted_batch_error_and_active_tab() {
+        let mut p = project("secret-dir/aether");
+        p.batch = Some(crate::aether::cloud::Batch {
+            id: "1".into(),
+            stage: Stage::Running,
+            base: "develop".into(),
+            control: "main".into(),
+            attempt: 1,
+            revision: None,
+            candidate: None,
+            deliveries: vec![],
+            run: None,
+            pr: None,
+            approval: None,
+            platforms: vec![],
+            fixes: 0,
+            error: Some("CI failed: token=super-secret-token".into()),
+        });
+        let mut view = View::new(vec![p], None);
+        view.select(Tab::Errors);
+        let facts = view.snapshot();
+        assert!(facts.focus.as_deref().unwrap().contains("Errors: aether"), "{facts:?}");
+        assert!(facts.blocker.as_deref().unwrap().contains("CI failed"), "{facts:?}");
+        assert!(!format!("{facts:?}").contains("super-secret-token"));
+        assert!(!format!("{facts:?}").contains("secret-dir"));
     }
 
     #[test]

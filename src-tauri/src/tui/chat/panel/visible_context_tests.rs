@@ -28,7 +28,7 @@ fn integration_questions_use_the_rows_actually_painted_not_hidden_or_changed_ste
     let _ = drawn(120, 60, &panel);
     let q = "¿Por qué no me deja integrar?";
     let view = panel.chat_view(q).unwrap();
-    assert!(view.situation.unwrap().status.unwrap().contains("Falta validar"));
+    assert!(view.chat.integration_progress.as_deref().unwrap().contains("Falta validar"));
     panel.integration_progress.as_mut().unwrap()[0].detail = "Error nuevo".into();
     assert!(panel.chat_view(q).unwrap().clarification_needed);
 }
@@ -156,4 +156,164 @@ fn queued_situation_expires_before_send_and_becomes_a_clarification() {
     wait_idle(&mut panel);
     assert_eq!(fake.view_clarifications.lock().unwrap().as_slice(), &[true], "expired queued evidence is removed before it reaches Engine");
     assert_eq!(fake.scopes.lock().unwrap().as_slice(), &[None, None]);
+}
+
+#[test]
+fn queued_expiry_sets_expired_without_resetting_captured_at_and_triggers_stale_clarification() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<(bool, bool, Option<String>)>>);
+    impl Engine for Capture {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn say_about_view(&self, _: &str, _: Option<&str>, _: Option<&OnceLock<bool>>,
+            view: &aether::visible_context::ChatView) -> Result<(), String> {
+            self.0.lock().unwrap().push((view.expired, view.is_fresh(), view.clarification()));
+            Ok(())
+        }
+        fn cancel(&self) {}
+    }
+    let cap = Arc::new(Capture::default());
+    let (gate_tx, gate_rx) = channel::<Result<(), String>>();
+    struct Held { cap: Arc<Capture>, gate: Mutex<Receiver<Result<(), String>>> }
+    impl Engine for Held {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { self.gate.lock().unwrap().recv().unwrap_or(Ok(())) }
+        fn say_about_view(&self, t: &str, s: Option<&str>, p: Option<&OnceLock<bool>>,
+            v: &aether::visible_context::ChatView) -> Result<(), String> {
+            self.cap.say_about_view(t, s, p, v)?;
+            self.say(t, s)
+        }
+        fn cancel(&self) {}
+    }
+    let (_events, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Held { cap: cap.clone(), gate: Mutex::new(gate_rx) }), rx);
+    assert_eq!(panel.submit("first"), Submit::Sent);
+    let _ = drawn(120, 60, &panel);
+    let sit = crate::aether::visible_context::UiSituation {
+        view: Some(crate::aether::visible_context::ViewKind::Radar),
+        focus: Some("Agente".into()), status: Some("working".into()), ..Default::default()
+    };
+    assert_eq!(panel.submit_input_with_situation("¿Y esto?", None, Some(sit)), Submit::Queued);
+    panel.queue.front_mut().unwrap().view.as_mut().unwrap().captured_at =
+        Instant::now() - std::time::Duration::from_secs(31);
+    gate_tx.send(Ok(())).unwrap();
+    gate_tx.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let recorded = cap.0.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].0, "snapshot.expired must be true");
+    assert!(!recorded[0].1, "snapshot must remain stale (captured_at not reset)");
+    assert!(recorded[0].2.as_deref().unwrap_or("").contains("La vista pudo cambiar"), "{:?}", recorded[0].2);
+}
+
+#[test]
+fn chat_frame_revision_prevents_drop_draft_aba_and_invalidates_on_undo() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.log.push(Entry::User(crate::tui::chat::Sent::at("primero", 1)));
+    panel.log.push(Entry::Error("Error viejo".into()));
+    panel.log.apply(&crate::aether::AetherEvent::SayDelta { text: "borrador".into() });
+    let _ = drawn(120, 60, &panel);
+    assert!(panel.chat_view("¿Ves el error?").unwrap().error.as_deref().unwrap().contains("Error viejo"));
+    // Drop draft (which decrements `pushed`) and push a new entry (restoring `pushed` to the same count!).
+    panel.log.apply(&crate::aether::AetherEvent::Say { text: "respuesta final".into(), is_final: true });
+    // Even if `pushed` happens to match the old count, monotonic `revision` MUST mark the frame stale.
+    assert!(panel.chat_view("¿Ves el error?").is_none(), "frame revision must catch ABA after drop_draft");
+
+    // Re-draw, then /undo (`drop_exchange`) must invalidate `last_view` and bump revision.
+    let _ = drawn(120, 60, &panel);
+    assert!(panel.chat_view("¿Ves el error?").unwrap().error.is_some());
+    let removed = vec![AetherTurn { id: 1, ts: 1, role: "user".into(), text: "primero".into() }];
+    panel.drop_exchange(&removed, &[]);
+    assert!(panel.chat_view("¿Ves el error?").is_none(), "/undo must clear last_view and bump revision");
+}
+
+#[test]
+fn chat_diag_is_orthogonal_and_never_clobbers_situation_or_recent_mission_surface() {
+    use crate::aether::agent_integration::{Stage, Step};
+    use crate::aether::visible_context::{UiSituation, ViewKind};
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.integration_progress = Some(vec![Step { title: "Build".into(), stage: Stage::Failed, detail: "falló test".into() }]);
+    panel.log.push(Entry::Options { labels: vec!["Reintentar".into(), "Cancelar".into()], pick: Pick::Open });
+    panel.log.push(Entry::Confirm {
+        title: "Integrar".into(),
+        what: "Merge a develop".into(),
+        danger: Vec::new(),
+        parts: Vec::new(),
+        answered: None,
+    });
+    panel.log.set_card(crate::tui::chat::Card::Keys);
+    let _ = drawn(120, 60, &panel);
+
+    let radar = UiSituation {
+        view: Some(ViewKind::Mission),
+        focus: Some("Selected agent: Claude; project: aether".into()),
+        status: Some("working".into()),
+        focused_session: Some("sess-mission-1".into()),
+        session_live: Some(true),
+        ..Default::default()
+    };
+    panel.remember_surface(UiSituation {
+        view: Some(ViewKind::Changes),
+        focus: Some("File 1 of 2: app.rs (+4/-1)".into()),
+        status: Some("unsaved edits".into()),
+        ..Default::default()
+    });
+    let view = panel.chat_view_with_situation("¿Por qué no puedo continuar aquí?", Some(radar)).unwrap();
+    let sit = view.situation.as_ref().expect("situation must survive add_visible_chat_state");
+    assert_eq!(sit.view, Some(ViewKind::Mission));
+    assert_eq!(sit.focused_session.as_deref(), Some("sess-mission-1"));
+    assert!(view.chat.integration_progress.as_deref().unwrap().contains("falló test"));
+    assert_eq!(view.chat.open_options, vec!["Reintentar", "Cancelar"]);
+    assert!(view.chat.open_confirm.as_deref().unwrap().contains("Integrar"));
+    let recent = view.recent_surface.as_ref().expect("recent_surface must not be dropped on ViewKind::Mission");
+    assert_eq!(recent.view, Some(ViewKind::Changes));
+    assert!(!view.clarification_needed);
+}
+
+#[test]
+fn widened_banner_dispatch_refusal_show_turns_terminal_referent_and_image_quoted_submits() {
+    use crate::aether::visible_context::{UiSituation, ViewKind};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    // Widened diagnostic banner
+    panel.note = Some("/tools requiere /edits on.".into());
+    let _ = drawn(140, 54, &panel);
+    assert!(panel.chat_view("¿Ves el aviso en pantalla?").unwrap().banner.as_deref().unwrap().contains("requiere /edits on"));
+
+    // show_turns clears recent_surface and last_view
+    panel.remember_surface(UiSituation { view: Some(ViewKind::Integration), status: Some("Queued".into()), ..Default::default() });
+    panel.show_turns(&[]);
+    assert!(panel.chat_view("¿Por qué no me deja integrar?").unwrap().clarification_needed, "show_turns must clear recent_surface and last_view");
+
+    // Terminal referent inversion fixed
+    let _ = drawn(120, 60, &panel);
+    let term = UiSituation {
+        view: Some(ViewKind::Terminal),
+        focus: Some("Terminal input".into()),
+        status: Some("Attached Aether terminal, at bottom. Output and commands are NOT visible to the assistant.".into()),
+        ..Default::default()
+    };
+    let ask_terminal = panel.chat_view_with_situation("¿Qué error sale en esta terminal?", Some(term.clone())).unwrap();
+    assert!(ask_terminal.clarification_needed, "asking about terminal output must ask clarification");
+    assert!(ask_terminal.clarification().unwrap().contains("no su contenido"));
+    let ask_focus = panel.chat_view_with_situation("¿Dónde está el foco del teclado aquí?", Some(term)).unwrap();
+    assert!(!ask_focus.clarification_needed, "asking about keyboard focus IS grounded by terminal_situation");
+
+    // Quoted and image submits preserve visible UI context
+    panel.note = Some("No se pudieron consultar las herramientas del turno.".into());
+    let _ = drawn(140, 54, &panel);
+    assert_eq!(
+        panel.submit_input_with_images_and_situation("¿Ves el aviso de arriba?", vec!["/tmp/a.png".into()], None, None),
+        Submit::Sent
+    );
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(fake.images.lock().unwrap().len(), 1);
+    assert_eq!(fake.view_clarifications.lock().unwrap().as_slice(), &[false]);
+    panel.note = Some("No se pudieron comprobar los cambios pendientes de AETHER.".into());
+    let _ = drawn(140, 54, &panel);
+    assert_eq!(
+        panel.submit_quoted_with_situation("¿Ves este aviso?", vec![], None, None),
+        Submit::Sent
+    );
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(fake.view_clarifications.lock().unwrap().as_slice(), &[false, false]);
 }
