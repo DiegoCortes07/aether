@@ -27,6 +27,12 @@ El mismo comando se puede repetir cuando quieras: conserva cuentas, sesiones y t
 - Una copia de Git del proyecto y las dependencias para compilar sin red. Se ponen al día cada vez que la VM arranca. Si el proyecto no se puede descargar sin contraseña, la copia empieza vacía y Aether envía el código desde el PC.
 - En una VM de Google, un temporizador que la apaga 8 horas después de cada encendido, aunque el PC esté apagado.
 
+## Si Windows rechaza la clave
+
+Aether usa el cliente y el generador de claves de **OpenSSH de Windows**, no los de Git Bash. Los juegos nuevos se crean en una carpeta protegida para el usuario actual, antes de generar la primera clave.
+
+Si OpenSSH indica `UNPROTECTED PRIVATE KEY FILE` o `bad permissions`, no desactives la comprobación. Una clave que pudo quedar accesible para otras cuentas debe sustituirse. Usa `/equipos instalador nuevo` para crear otro juego y pide al administrador que retire las autorizaciones del juego anterior en la VM. Instalar un juego distinto no revoca las claves anteriores. No compartas claves privadas ni las pegues en el chat.
+
 ## Qué autoriza la línea
 
 Pegarla registra la máquina, la consulta y permite **ese proyecto** en esas cuentas. No envía código ni inicia trabajos. Lleva la dirección, la clave pública del servidor y los nombres de las cuentas; no lleva secretos, y Aether solo la acepta si las claves las creó este PC.

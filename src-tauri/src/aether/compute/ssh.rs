@@ -144,8 +144,7 @@ pub(super) fn terminal(
     let pin = pin_file(root, machine, &key)?;
     let args = attach_args(machine, &identity, &pin, client, run, spec)?;
     #[cfg(windows)]
-    let program = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
-        .join(r"System32\OpenSSH\ssh.exe");
+    let program = windows_openssh("ssh")?;
     #[cfg(not(windows))]
     let program = PathBuf::from("/usr/bin/ssh");
     if !program.is_absolute() { return Err("invalid SSH path".into()); }
@@ -214,12 +213,23 @@ fn limit_environment(cmd: &mut Command) {
     }
 }
 
+// The Git for Windows programs can precede Windows OpenSSH on PATH. They
+// use different path handling and different rules for securing private keys.
+#[cfg(windows)]
+fn windows_openssh(program: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?);
+    if !root.is_absolute() || !matches!(program, "ssh" | "ssh-keygen") { return Err("invalid SSH path".into()); }
+    Ok(root.join(r"System32\OpenSSH").join(format!("{program}.exe")))
+}
+
 /// An OpenSSH program without a console window and with the limited environment.
-pub(super) fn command(program: &str) -> Command {
+pub(super) fn command(program: &str) -> Result<Command, String> {
+    #[cfg(windows)]
+    let program = windows_openssh(program)?;
     let mut cmd = Command::new(program);
     limit_environment(&mut cmd);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-    cmd
+    Ok(cmd)
 }
 
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
@@ -232,7 +242,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let (key, identity) = safe_machine(machine, op)?;
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
-    let mut cmd = command("ssh");
+    let mut cmd = command("ssh")?;
     cmd.args(args).current_dir(root);
     let (job, mut child) = crate::opencode_process::spawn_owned_with_stdin(&mut cmd, std::process::Stdio::piped())
         .map_err(|_| "remote outcome unknown: SSH could not start")?;
@@ -345,6 +355,8 @@ mod tests {
     fn the_openssh_of_windows_starts_with_the_limited_environment() {
         // By full path: another `ssh` earlier in PATH, such as Git's, does not need `ProgramData`.
         let ssh = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe");
+        assert_eq!(command("ssh").unwrap().get_program(), ssh.as_os_str());
+        assert_eq!(command("ssh-keygen").unwrap().get_program(), ssh.with_file_name("ssh-keygen.exe").as_os_str());
         if !ssh.is_file() { return; } // An optional Windows feature.
         let mut cmd = Command::new(ssh);
         limit_environment(&mut cmd);

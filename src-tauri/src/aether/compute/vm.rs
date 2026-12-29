@@ -86,10 +86,21 @@ fn keys(root: &Path, set: &str) -> Result<Vec<String>, String> {
     let folder = controller::keys(root);
     store::private_dir(&folder)?;
     let folder = folder.join(set);
+    let fresh = !folder.try_exists().map_err(|_| "No se pudo comprobar la carpeta de claves.")?;
+    #[cfg(windows)]
+    if fresh {
+        crate::observer::windows_security::create_private_directory(&folder)
+            .map_err(|_| "No se pudo crear una carpeta privada para las claves de la máquina.")?;
+    }
+    #[cfg(windows)]
+    if !super::private::safe_dir(&folder) { return Err("Carpeta de claves no válida.".into()); }
+    #[cfg(not(windows))]
     store::private_dir(&folder)?;
     SLOTS.iter().map(|slot| {
         let key = folder.join(slot);
-        if !key.is_file() { new_key(&key)?; }
+        // Never fill a partial legacy set in a directory of unknown permissions.
+        if fresh { new_key(&key)?; }
+        else if !key.is_file() { return Err("Falta una clave. Crea otro instalador con /equipos instalador nuevo.".into()); }
         Ok(format!("{} {}", controller::for_key(root, &key)?, controller::public_key(&key)?))
     }).collect()
 }
@@ -97,10 +108,17 @@ fn keys(root: &Path, set: &str) -> Result<Vec<String>, String> {
 fn new_key(path: &Path) -> Result<(), String> {
     const FAILED: &str = "No se pudo crear la clave SSH de la máquina. Comprueba que Windows tenga instalado el cliente OpenSSH.";
     let temporary = path.with_file_name(format!("new-{}", uuid::Uuid::new_v4().simple()));
-    let done = ssh::command("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "aether", "-f"]).arg(&temporary)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let done = ssh::command("ssh-keygen")?.args(["-q", "-t", "ed25519", "-N", "", "-C", "aether", "-f"]).arg(&temporary)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    // Windows OpenSSH checks the resulting permissions. Do not publish
+    // a pair that the client refuses, even on a volume without ACLs.
+    #[cfg(windows)]
+    let done = done && ssh::command("ssh-keygen").is_ok_and(|mut check| {
+        check.args(["-y", "-P", "", "-f"]).arg(&temporary)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    });
     // The public half first: a private key in its place always has it.
-    let moved = done.is_ok_and(|status| status.success())
+    let moved = done
         && fs::rename(temporary.with_extension("pub"), path.with_extension("pub")).is_ok()
         && fs::rename(&temporary, path).is_ok();
     if moved { return Ok(()); }

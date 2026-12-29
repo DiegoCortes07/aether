@@ -137,12 +137,22 @@ fn a_new_installer_replaces_its_own_file_and_no_other() {
 
 #[test]
 fn a_key_is_made_once_and_its_label_does_not_depend_on_the_address() {
-    if ssh::command("ssh-keygen").arg("-?").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+    if ssh::command("ssh-keygen").unwrap().arg("-?").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
         return; // An optional Windows feature.
     }
     let (_temp, store, _) = lab();
     let made = keys(&store.dir, "nube2").unwrap();
     assert_eq!(made, keys(&store.dir, "nube2").unwrap());
+    #[cfg(windows)]
+    for slot in SLOTS {
+        // Windows OpenSSH refuses a key readable by extra groups. Do not read
+        // the key here; let the system client validate its permissions.
+        let keygen = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh-keygen.exe");
+        let status = std::process::Command::new(keygen).args(["-y", "-P", "", "-f"])
+            .arg(controller::keys(&store.dir).join("nube2").join(slot))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(status.success(), "Windows OpenSSH rejected {slot}");
+    }
     assert_eq!(made.len(), SLOTS.len());
     assert_eq!(made.iter().collect::<std::collections::BTreeSet<_>>().len(), SLOTS.len());
     let folder = controller::keys(&store.dir).join("nube2");
