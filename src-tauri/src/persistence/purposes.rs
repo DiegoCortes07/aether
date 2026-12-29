@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
+mod projection;
 
 const CHANGED: &str = "The saved purpose changed or is not available";
 const MAX_ITEMS: i64 = 192;
@@ -114,6 +115,8 @@ impl Memory {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         user_turn(&tx, &scope.chat, turn)?;
+        if exclude == excluded(&tx, &scope.chat)? { return Ok(()); }
+        projection::exclude(&tx, &scope.chat)?;
         if exclude {
             for sql in [
                 "INSERT OR IGNORE INTO aether_purpose_exclusions VALUES (?1)",
@@ -170,22 +173,23 @@ impl Memory {
         Ok(Some(Book { focus: focus.filter(|id| items.iter().any(|p| p.id == *id)), items, more }))
     }
 
-    pub(crate) fn edit_purposes(&self, scope: &Scope, turn: i64, items: &[&Purpose], focus: Option<i64>) -> Result<(), String> {
+    pub(crate) fn edit_purposes(&self, scope: &Scope, turn: i64, items: &[&Purpose], focus: Option<i64>) -> Result<bool, String> {
         self.store_purposes(scope, Some(turn), items, focus, None)
     }
 
     /// A new observation and its (optional) single local message share a transaction.
     /// A second window cannot deliver against a revision the user muted or cancelled.
     pub(crate) fn observe_purpose(&self, scope: &Scope, item: &Purpose, notice: Option<(&str, u64)>) -> Result<(), String> {
-        self.store_purposes(scope, None, &[item], None, notice)
+        self.store_purposes(scope, None, &[item], None, notice).map(|_| ())
     }
 
     fn store_purposes(&self, scope: &Scope, turn: Option<i64>, items: &[&Purpose], focus: Option<i64>,
-        notice: Option<(&str, u64)>) -> Result<(), String> {
+        notice: Option<(&str, u64)>) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         if !scope.valid() || excluded(&tx, &scope.chat)? { return Err(CHANGED.into()); }
         if let Some(turn) = turn { user_turn(&tx, &scope.chat, turn)?; }
+        let mut revised = false;
         for item in items {
             if item.parts.len() > 32 || item.title.len() > 1024 || item.parts.values().any(|p| p.body.len() > 4096) {
                 return Err(CHANGED.into());
@@ -201,6 +205,7 @@ impl Memory {
                 let current: bool = tx.query_row(&access, params![scope.family, scope.chat, scope.project, scope.overview,
                     item.id, item.revision], |r| r.get(0)).map_err(|e| e.to_string())?;
                 if !current { return Err(CHANGED.into()); }
+                if turn.is_some() { revised |= projection::revise(&tx, item).map_err(|e| e.to_string())?; }
                 if item.forget {
                     if turn.is_none() { return Err(CHANGED.into()); }
                     tx.execute("DELETE FROM aether_purposes WHERE root=?1", [item.id]).map_err(|e| e.to_string())?;
@@ -209,6 +214,9 @@ impl Memory {
                 tx.execute("UPDATE aether_purposes SET revision=revision+1, project=?1, restricted=?2, touched=?3 WHERE root=?4",
                     params![item.project, item.restricted, item.touched as i64, item.id]).map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM aether_purpose_parts WHERE root=?1", [item.id]).map_err(|e| e.to_string())?;
+            }
+            if let Some(turn) = turn {
+                projection::link(&tx, item.id, turn).map_err(|e| e.to_string())?;
             }
             for (slot, part) in &item.parts {
                 let bare = part.session.as_deref().map(|s| s.rsplit(':').next().unwrap_or(s));
@@ -230,7 +238,8 @@ impl Memory {
                     params![scope.chat, turn, root]).map_err(|e| e.to_string())?;
             }
         }
-        if let Some((text, now)) = notice { Self::insert_named_turn(&tx, &scope.chat, "aether", text, now)?; }
-        tx.commit().map_err(|e| e.to_string())
+        if let Some((text, now)) = notice { projection::display(&tx, &scope.chat, text, now)?; }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(revised)
     }
 }

@@ -48,7 +48,7 @@ impl Memory {
             Some((session_id, through_turn, true)) => {
                 let delta = {
                     let mut stmt = tx.prepare(
-                        "SELECT role, text FROM aether_conversation_turns
+                        "SELECT role, text FROM aether_context_turns
                          WHERE conversation=?1 AND id>?2 AND id<?3 ORDER BY id ASC LIMIT ?4")?;
                     let rows = stmt.query_map(params![chat, through_turn, turn, i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)],
                         |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -86,7 +86,7 @@ impl Memory {
         if !boundary_is_reply { return Ok(false); }
         let current_delta = {
             let mut stmt = tx.prepare(
-                "SELECT role, text FROM aether_conversation_turns WHERE conversation=?1 AND id>?2 AND id<?3 ORDER BY id ASC LIMIT ?4")?;
+                "SELECT role, text FROM aether_context_turns WHERE conversation=?1 AND id>?2 AND id<?3 ORDER BY id ASC LIMIT ?4")?;
             let limit = cursor.delta.len() as i64 + 1;
             let rows = stmt.query_map(params![chat, cursor.through_turn, turn, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?

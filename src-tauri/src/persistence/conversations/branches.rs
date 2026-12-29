@@ -28,6 +28,9 @@ impl Memory {
              OR EXISTS(SELECT 1 FROM aether_conversation_turns WHERE conversation=?1)", [id], |r| r.get::<_, bool>(0)
         ).map_err(|e| e.to_string());
         if !exists(source)? || exists(child)? { return Err("origen inexistente o destino ya ocupado".into()); }
+        let excluded: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM aether_purpose_exclusions WHERE conversation=?1)",
+            [source], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if excluded { return Err("la conversación está excluida".into()); }
 
         // Stream source text through SQLite instead of holding an unbounded
         // transcript or every image in memory. Only row IDs need a map.
@@ -47,6 +50,10 @@ impl Memory {
                 let old: i64 = row.get(0).map_err(|e| e.to_string())?;
                 insert.execute(params![child, old]).map_err(|e| e.to_string())?;
                 let new_id = tx.last_insert_rowid();
+                tx.execute("INSERT INTO aether_context_withheld SELECT ?2 FROM aether_context_withheld WHERE turn_id=?1",
+                    params![old, new_id]).map_err(|e| e.to_string())?;
+                tx.execute("INSERT INTO aether_context_origins SELECT root,?2 FROM aether_context_origins WHERE turn_id=?1",
+                    params![old, new_id]).map_err(|e| e.to_string())?;
                 if row.get::<_, String>(1).map_err(|e| e.to_string())? == "user" {
                     super::super::chat_media::copy_turn(&tx, old, new_id).map_err(|e| e.to_string())?;
                 }

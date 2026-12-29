@@ -199,9 +199,15 @@ impl super::Frame {
             book.focus = focus.map(|i| book.items[i].id);
         }
         let items: Vec<_> = edited.iter().map(|&i| &book.items[i]).collect();
-        if !items.is_empty() { db.edit_purposes(scope, turn, &items, book.focus).map_err(|_| FAILURE)?; }
+        let revised = !items.is_empty() && db.edit_purposes(scope, turn, &items, book.focus).map_err(|_| FAILURE)?;
+        if revised {
+            aether.thread.leases.invalidate();
+            aether.thread.portable.clear(Some(&scope.chat));
+        }
         if let Some(answer) = reply.filter(|_| !has_request) { return Ok(Frame::local(answer)); }
-        Ok(focus.map(|index| Frame::selected(scope, &book.items[index], turn, now)).unwrap_or_default())
+        let mut frame = focus.map(|index| Frame::selected(scope, &book.items[index], turn, now)).unwrap_or_default();
+        frame.revised = revised;
+        Ok(frame)
     }
 }
 

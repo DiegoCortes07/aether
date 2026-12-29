@@ -45,7 +45,7 @@ impl super::Memory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT t.id, m.ordinal, m.media_type, m.bytes FROM aether_chat_media m
-             JOIN aether_conversation_turns t ON t.id=m.user_turn
+             JOIN aether_context_turns t ON t.id=m.user_turn
              WHERE t.conversation=?1 AND t.role='user' AND t.id BETWEEN ?2 AND ?3
                AND m.ordinal>=0 AND m.ordinal<?4 AND length(m.bytes) BETWEEN 1 AND ?5
              ORDER BY t.id DESC, m.ordinal LIMIT ?6")?;

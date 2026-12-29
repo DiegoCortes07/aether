@@ -1,0 +1,92 @@
+//! Projection provenance. A visible transcript is not a standing instruction
+//! to reuse its contents. Discard derived caches, never the user's history.
+use super::*;
+
+fn invalidate(conn: &Connection, chat: &str, all: bool) -> rusqlite::Result<()> {
+    for sql in [
+        "DELETE FROM aether_chat_sessions WHERE conversation=?1",
+        "DELETE FROM aether_compaction_state WHERE conversation=?1",
+        "DELETE FROM aether_work_state WHERE conversation=?1",
+        "DELETE FROM aether_memory_syntheses WHERE conversation=?1",
+    ] { conn.execute(sql, [chat])?; }
+    // The extractive summary does not carry per-sentence provenance.
+    // Pinned facts are independent, except when the whole chat opted out.
+    conn.execute("UPDATE aether_conversation_memory SET summary='', pins=CASE WHEN ?2 THEN '[]' ELSE pins END
+        WHERE conversation=?1", params![chat, all])?;
+    Ok(())
+}
+
+pub(super) fn exclude(conn: &Connection, chat: &str) -> Result<(), String> {
+    let rows = (|| -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = conn.prepare("SELECT DISTINCT o.root FROM aether_context_origins o
+            JOIN aether_conversation_turns t ON t.id=o.turn_id WHERE t.conversation=?1")?;
+        let roots = stmt.query_map([chat], |row| row.get(0))?;
+        roots.collect()
+    })().map_err(|e| e.to_string())?;
+    for root in rows { retire(conn, root).map_err(|e| e.to_string())?; }
+    conn.execute("INSERT OR IGNORE INTO aether_context_withheld SELECT id FROM aether_conversation_turns
+        WHERE conversation=?1", [chat]).map_err(|e| e.to_string())?;
+    invalidate(conn, chat, true).map_err(|e| e.to_string())
+}
+
+/// An exchange can include a quotation, a model paraphrase, or a summary of
+/// several slots. Withdraw those exchanges as units; the other facets remain
+/// available in the current, authoritative purpose and through the read tool.
+fn retire(conn: &Connection, root: i64) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT DISTINCT t.conversation FROM aether_context_origins o
+        JOIN aether_conversation_turns t ON t.id=o.turn_id WHERE o.root=?1")?;
+    let chats: Vec<String> = stmt.query_map([root], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    conn.execute("INSERT OR IGNORE INTO aether_context_withheld
+        SELECT a.id FROM aether_context_origins o
+        JOIN aether_conversation_turns u ON u.id=o.turn_id
+        JOIN aether_conversation_turns a ON a.conversation=u.conversation AND a.id>=u.id
+          AND a.id<COALESCE((SELECT MIN(n.id) FROM aether_conversation_turns n
+              WHERE n.conversation=u.conversation AND n.id>u.id AND n.role='user'),9223372036854775807)
+        WHERE o.root=?1", [root])?;
+    conn.execute("DELETE FROM aether_context_origins WHERE root=?1", [root])?;
+    for chat in chats { invalidate(conn, &chat, false)?; }
+    Ok(())
+}
+
+pub(super) fn revise(conn: &Connection, item: &Purpose) -> rusqlite::Result<bool> {
+    let mut changed = item.forget || matches!(item.get("state"), Some("done" | "cancelled"));
+    if !changed {
+        changed = conn.query_row("SELECT restricted<>?2 OR project IS NOT ?3 FROM aether_purposes WHERE root=?1",
+            params![item.id, item.restricted, item.project], |r| r.get(0))?;
+    }
+    if !changed {
+        let mut stmt = conn.prepare("SELECT slot,body FROM aether_purpose_parts WHERE root=?1")?;
+        let mut rows = stmt.query([item.id])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if matches!(key.as_str(), "cursor" | "offer" | "notify" | "after" | "mute") { continue; }
+            if item.get(&key) != Some(row.get::<_, String>(1)?.as_str()) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if changed { retire(conn, item.id)?; }
+    Ok(changed)
+}
+
+pub(super) fn link(conn: &Connection, root: i64, turn: i64) -> rusqlite::Result<usize> {
+    conn.execute("INSERT OR IGNORE INTO aether_context_origins(root,turn_id) VALUES(?1,?2)", params![root, turn])
+}
+
+/// Local controls and notices are rendered in the chat. They never become a
+/// second, independently indexed copy of an old answer or a new instruction.
+pub(super) fn display(conn: &Connection, chat: &str, text: &str, now: u64) -> Result<(), String> {
+    let id = Memory::insert_named_turn(conn, chat, "aether", text, now)?;
+    conn.execute("INSERT INTO aether_context_withheld VALUES(?1)", [id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+impl Memory {
+    pub(crate) fn purpose_reply(&self, chat: &str, text: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        display(&tx, chat, text, now)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+}

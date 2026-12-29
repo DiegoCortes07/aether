@@ -30,6 +30,7 @@ pub(super) struct Frame {
     pub(super) reply: Option<String>,
     pub(super) context: String,
     pub(super) anchor: Option<String>,
+    pub(super) revised: bool,
     capture: Option<(Scope, i64, i64)>,
 }
 
@@ -117,6 +118,8 @@ impl Aether {
             let exclude = kind == Some(OptOut);
             if db.exclude_purposes(&scope, turn, exclude).is_err() { return Frame::local(update::FAILURE); }
             self.thread.leases.invalidate();
+            self.thread.portable.clear(Some(&scope.chat));
+            *self.chat_images.lock().unwrap() = None;
             return Frame::local(if exclude {
                 "Excluí esta conversación de la continuidad futura y retiré sus objetivos y avisos. No borré el historial."
             } else { "La continuidad vuelve a estar activa para mensajes nuevos. No recuperé datos retirados." });

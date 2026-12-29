@@ -241,6 +241,7 @@ pub(super) fn pin_message(memory: &Memory, conversation: Option<&str>, message: 
 
 pub(super) fn record(memory: &Memory, conversation: Option<&str>, role: &str, text: &str) {
     if role != "user" && role != "aether" { return; }
+    if conversation.is_some_and(|c| memory.purposes_excluded(c)) { return; }
     let _ = memory.conversation_memory_edit(key(conversation), crate::collector::now_ms(), |row| {
         let mut state = from_row(row);
         state.update(role, text);
@@ -249,6 +250,7 @@ pub(super) fn record(memory: &Memory, conversation: Option<&str>, role: &str, te
 }
 
 pub(super) fn prompt_text(memory: &Memory, conversation: Option<&str>) -> String {
+    if conversation.is_some_and(|c| memory.purposes_excluded(c)) { return String::new(); }
     state(memory, conversation).prompt_text()
 }
 

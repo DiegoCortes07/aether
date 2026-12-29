@@ -90,3 +90,35 @@ fn exclusion_removes_derived_state_and_does_not_erase_the_visible_transcript() {
     let answer = r.aether.say("¿Qué nos queda pendiente?").unwrap().reply;
     assert!(answer.contains("calendario") && !answer.contains("prado") && !answer.contains("amapola"), "{answer}");
 }
+
+#[test]
+fn corrected_decisions_are_not_replayed_by_the_old_chat_its_summary_or_its_clone() {
+    let r = chat();
+    r.aether.say("Quiero mejorar la interfaz").unwrap();
+    r.aether.say("Prefiero la paleta calipso").unwrap();
+    assert!(r.aether.say("¿Cómo vamos?").unwrap().reply.contains("calipso"));
+    r.aether.say("He cambiado de opinión. Prefiero la paleta amatista").unwrap();
+    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("amatista") && !prompt.contains("calipso"), "{prompt}");
+    assert!(r.aether.history().iter().any(|row| row.text.contains("calipso")));
+    r.aether.clone_conversation().unwrap();
+    r.aether.say("Dime cómo seguir con la interfaz").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("calipso"));
+}
+
+#[test]
+fn excluding_a_chat_stops_automatic_replay_even_after_reenabling() {
+    let r = chat();
+    r.aether.say("Quiero preparar el servidor arce").unwrap();
+    r.aether.say("No utilices esta conversación como contexto futuro").unwrap();
+    r.aether.say("Explícame el color cereza").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("servidor arce"));
+    assert!(r.aether.compact_conversation().is_err());
+    assert!(r.aether.clone_conversation().is_err());
+    r.aether.say("Vuelve a usar esta conversación como contexto").unwrap();
+    r.aether.say("Explícame el color rubí").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(!prompt.contains("servidor arce") && !prompt.contains("color cereza"), "{prompt}");
+    assert!(r.aether.history().iter().any(|row| row.text.contains("servidor arce")));
+}

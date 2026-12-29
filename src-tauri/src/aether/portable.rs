@@ -230,6 +230,7 @@ impl State {
             (frame.chat.clone(), target, frame.event.requested.clone())
         };
         let chat = id.as_ref();
+        if chat.zip(db).is_some_and(|(chat, db)| db.purposes_excluded(chat)) { return Cow::Borrowed(history); }
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
         let compacted = if self.persistent_chat() {
             chat.zip(db).zip(current).and_then(|((chat, db), id)| {

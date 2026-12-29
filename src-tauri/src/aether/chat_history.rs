@@ -51,6 +51,9 @@ impl Aether {
         let unavailable = || json!({"state": "unavailable", "reason": "no pude leer el historial guardado"}).to_string();
         let memory = self.assistant.memory().ok_or_else(unavailable)?;
         let key = self.conversation_key();
+        if key.as_deref().is_some_and(|c| memory.purposes_excluded(c)) {
+            return Err("refused: el usuario excluyó este chat del contexto futuro".into());
+        }
         let now = crate::collector::now_ms();
         let ago = |ts: u64| now.saturating_sub(ts) / 1000;
         let page = |before: i64, n: usize| -> Result<Vec<AetherTurn>, String> {

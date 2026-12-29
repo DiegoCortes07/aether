@@ -434,6 +434,23 @@ CREATE TABLE IF NOT EXISTS aether_purpose_focus (
   root INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS aether_purpose_exclusions (conversation TEXT PRIMARY KEY);
+-- Transcript and projection are different things. Keep visible history and
+-- explicit exports intact even after a user retracts a contribution.
+CREATE TABLE IF NOT EXISTS aether_context_withheld (turn_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS aether_context_origins (
+  root INTEGER NOT NULL,
+  turn_id INTEGER NOT NULL,
+  PRIMARY KEY(root, turn_id)
+);
+CREATE INDEX IF NOT EXISTS aether_context_by_turn ON aether_context_origins(turn_id);
+CREATE VIEW IF NOT EXISTS aether_context_turns AS
+  SELECT t.* FROM aether_conversation_turns t
+  WHERE NOT EXISTS (SELECT 1 FROM aether_context_withheld w WHERE w.turn_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM aether_purpose_exclusions x WHERE x.conversation=t.conversation);
+CREATE TRIGGER IF NOT EXISTS aether_context_drop AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_context_withheld WHERE turn_id=OLD.id;
+  DELETE FROM aether_context_origins WHERE turn_id=OLD.id OR root=OLD.id;
+END;
 CREATE TRIGGER IF NOT EXISTS aether_purpose_drop AFTER DELETE ON aether_purposes BEGIN
   DELETE FROM aether_purpose_parts WHERE root=OLD.root;
   DELETE FROM aether_purpose_focus WHERE root=OLD.root;
@@ -1543,8 +1560,17 @@ impl Memory {
 
     /// Exact recall must distinguish an exhausted archive from a failed read.
     pub(crate) fn conversation_page(&self, conversation: &str, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        self.turn_page(conversation, before, n, false)
+    }
+
+    pub(crate) fn context_turns(&self, conversation: &str, before: i64, n: usize) -> Vec<AetherTurn> {
+        self.turn_page(conversation, before, n, true).unwrap_or_default()
+    }
+
+    fn turn_page(&self, conversation: &str, before: i64, n: usize, projected: bool) -> rusqlite::Result<Vec<AetherTurn>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC")?;
+        let source = if projected { "aether_context_turns" } else { "aether_conversation_turns" };
+        let mut stmt = conn.prepare(&format!("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM {source} WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC"))?;
         let rows = stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))?;
         rows.collect()
     }

@@ -28,7 +28,7 @@ impl Aether {
         if !matches!(provider, "openai" | "claude" | "agy" | "opencode") { return None; }
         let conversation = self.conversation_key()?;
         let memory = self.assistant.memory()?;
-        if !scoped_memory(std::env::var_os("AETHER_NATIVE_CHAT_MEMORY").as_deref()) {
+        if memory.purposes_excluded(&conversation) || !scoped_memory(std::env::var_os("AETHER_NATIVE_CHAT_MEMORY").as_deref()) {
             self.thread.leases.invalidate();
             let _ = memory.drop_chat_sessions(&conversation);
             return None;

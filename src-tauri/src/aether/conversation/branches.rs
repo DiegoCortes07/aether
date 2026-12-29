@@ -30,6 +30,9 @@ impl Aether {
             return Err("hay mensajes privados en este chat; no se copiaron ni se cambió de conversación".into());
         }
         let memory = self.conversation_memory()?;
+        if memory.purposes_excluded(&bound.current) {
+            return Err("Esta conversación está excluida del contexto futuro. No creé una copia.".into());
+        }
         let child = fresh_id(&memory, &bound.family);
         let now = crate::collector::now_ms();
         match through {

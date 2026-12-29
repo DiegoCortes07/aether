@@ -3156,14 +3156,18 @@ impl Aether {
         let save_transcript = self.thread.portable.saves_transcript(&engine);
         let private_api = portable.private_api;
         // Only a private engine can read the turns and pins left in RAM.
-        let range = recall::Range::parse(text);
-        let request = if range.is_none() { recall::Request::parse(&user) } else { None };
+        let excluded = memory.as_ref().zip(key.as_ref()).is_some_and(|(db, chat)| db.purposes_excluded(chat));
+        let range = (!excluded).then(|| recall::Range::parse(text)).flatten();
+        let request = if !excluded && range.is_none() { recall::Request::parse(&user) } else { None };
         let load = if key.is_none() && (request.is_some() || range.is_some()) { 500 } else { MAX_HISTORY_TURNS };
-        let recent = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), load)).unwrap_or_default();
+        let recent = memory.as_ref().map(|m| match key.as_deref() {
+            Some(chat) => m.context_turns(chat, i64::MAX, load),
+            None => m.aether_turns(load),
+        }).unwrap_or_default();
         // Use the same frozen selection, privacy checks and isolated mission preview as an
         // explicit recall. Never reconstruct a private or unnamed conversation from another chat.
         let range = range.or_else(|| {
-            if key.is_none() || !save_transcript || request.is_some() { return None; }
+            if excluded || key.is_none() || !save_transcript || request.is_some() { return None; }
             recall::Range::approved_followup(text, &recent)
         });
         // A stored image belongs to its original user message. Load at most
@@ -3241,8 +3245,8 @@ impl Aether {
         }
         if !save_transcript { self.thread.leases.invalidate(); }
         // Saving in the local transcript does not opt into reusable prompt files.
-        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && paths.is_empty() && !engine.is_direct_api()); }
-        let pin = if !paths.is_empty() { continuous::PinResult::NotPin } else if save_transcript {
+        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && !excluded && paths.is_empty() && !engine.is_direct_api()); }
+        let pin = if !paths.is_empty() || excluded { continuous::PinResult::NotPin } else if save_transcript {
             memory.as_ref().map(|m| continuous::pin_status(m, key.as_deref(), text.trim())).unwrap_or(continuous::PinResult::NotPin)
         } else { self.thread.volatile_pin(key.as_ref(), text.trim()) };
         let volatile = if private_api { self.thread.volatile_memory(key.as_ref()) } else { String::new() };
@@ -3337,9 +3341,29 @@ impl Aether {
                 let purpose = if goal_input && watch.is_none() && !web_action && !web_direct_prefix {
                     self.purpose_turn(text, session_id, save_transcript && !private_api, view.is_some())
                 } else { purpose::Frame::default() };
-                if let Some(reply) = watch.as_ref().or(purpose.reply.as_ref()) {
+                // The turn began before the correction was applied. A cloned,
+                // cached history would still contain the retracted exchange.
+                let fresh_history = purpose.revised.then(|| {
+                    let Some((db, chat)) = memory.as_ref().zip(key.as_ref()) else { return Vec::new() };
+                    let Some(id) = *self.current_turn_id.lock().unwrap() else { return Vec::new() };
+                    let rows = db.context_turns(chat, id, MAX_HISTORY_TURNS);
+                    self.thread.portable.index(&rows, Vec::new());
+                    portable::Context::assemble(rows.into_iter().map(|t| (t.ts, t.role, t.text)).collect(),
+                        None, continuous::prompt_text(db, Some(chat))).history()
+                });
+                let history = fresh_history.as_ref().unwrap_or(&history);
+                if let Some(reply) = watch.as_ref() {
                     if !standalone { self.clear_offered_options(); }
                     self.finish_turn(reply, save_transcript)
+                } else if let Some(reply) = purpose.reply.as_ref() {
+                    if !standalone { self.clear_offered_options(); }
+                    self.state("hablando");
+                    let text = reply.chars().take(2_000).collect::<String>();
+                    if let Some((db, chat)) = memory.as_ref().zip(key.as_ref()).filter(|_| save_transcript) {
+                        let _ = db.purpose_reply(chat, &text, crate::collector::now_ms());
+                    }
+                    self.emit(AetherEvent::Say { text: text.clone(), is_final: true });
+                    text
                 } else if let Some(question) = view.filter(|_| goal_input).and_then(visible_context::ChatView::clarification) {
                     self.finish_turn(&question, save_transcript)
                 } else if let Some(question) = fresh.then(|| self.action_from_notice(text)).flatten() {
