@@ -72,7 +72,7 @@ impl ActiveTools<'_> {
         // Use fixed labels, never project names, user text or tool responses.
         // Independent entries also work for a single-source continuation.
         let routes: &[(&[&str], &str)] = &[
-            (&[chat_history::TOOL], "this chat, not logs: chat_history (before=nextBefore; cut: id, offset=nextOffset)"),
+            (&[chat_history::TOOL], "this chat, not logs: chat_history (optional query; repeat with before=nextBefore even if empty; open by id alone, offset=matchOffset or nextOffset)"),
             (&["conversation_recall"], "requested originals: conversation_recall (offset=nextOffset)"),
             (&[purpose::TOOL], "decisions across saved chats: purpose_read(query)"),
             (&["memory_projects", "memory_context", "memory_search", "memory_observation"],

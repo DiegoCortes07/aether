@@ -530,6 +530,8 @@ mod schema_tests {
         assert_eq!(of("session_read")["properties"]["kinds"]["items"]["enum"], json!(crate::session_timeline::KINDS));
         assert_eq!(of("read_file")["properties"]["startLine"]["type"], "integer", "an argument only the prose of RULES names");
         assert_eq!(of("list_projects")["properties"]["query"]["type"], "string");
+        assert_eq!(of("chat_history")["properties"]["query"]["type"], "string");
+        assert!(of("chat_history").get("required").is_none());
         assert!(of("list_projects").get("required").is_none(), "unfiltered inventory remains valid");
         assert_eq!(of("worktrees_integrate_apply")["properties"]["verify"]["enum"], json!(["full", "quick", "none"]));
         assert_eq!(of("create_project")["properties"]["git"]["type"], "boolean");
@@ -636,6 +638,7 @@ mod rule_tests {
         assert!(plan_ref.contains("- read_file(folder*:str, path*:str,"), "{plan_ref}");
         assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
         assert!(plan_ref.contains("- purpose_read(") && plan_ref.contains("cursor:str"), "{plan_ref}");
+        assert!(plan_ref.contains("- chat_history(before:int, id:int, offset:int, query:str)"), "{plan_ref}");
         assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "plan mode excludes mutating tools");
 
         let normal_ref = compact_tool_reference(&tools_for(false, ""));

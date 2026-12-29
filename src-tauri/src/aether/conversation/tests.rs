@@ -793,6 +793,88 @@ fn chat_history_keeps_the_newest_turns_when_the_page_does_not_fit() {
 }
 
 #[test]
+fn chat_history_query_finds_a_buried_match_after_an_empty_window_and_opens_the_original() {
+    let r = rig(&[]);
+    r.aether.set_plan_mode(true);
+    // Lowercasing İ produces two scalars. Offsets must still refer to the original.
+    let prefix = "İ 🐚 ".repeat(240);
+    let tail = "VÁLVULA azul: usar la caja 37.";
+    let id = r.memory.insert_chat_turn("tui", "aether", &format!("{prefix}{tail}"), 1).unwrap();
+    for _ in 0..140 { r.memory.conversation_add_turn("tui", "user", "unrelated", 2).unwrap(); }
+    r.memory.conversation_add_turn("other", "user", "válvula AJENA", 3).unwrap();
+    r.aether.thread.add_turn(Some(&"tui".to_owned()), "user", "válvula PRIVADA", 4);
+
+    let first = history_page(&r.aether, serde_json::json!({"query":"valvula"}), 2_000);
+    assert_eq!(first["state"], "partial");
+    assert_eq!(first["turns"], serde_json::json!([]));
+    assert!(first["notSaved"].is_string() && first["nextBefore"].is_i64(), "{first}");
+    let page = history_page(&r.aether, serde_json::json!({"query":"valvula","before":first["nextBefore"]}), 2_000);
+    assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+    assert!(page["nextBefore"].is_null() && page["untrusted"] == true, "{page}");
+    let hit = &page["turns"][0];
+    assert_eq!(hit["id"], id);
+    assert_eq!(hit["role"], "aether");
+    assert_eq!(hit["matchOffset"], prefix.chars().count());
+    assert!(hit["cut"] == true && hit["text"].as_str().unwrap().ends_with(tail), "{page}");
+    let original = history_page(&r.aether, serde_json::json!({"id":id, "offset":hit["matchOffset"]}), 2_000);
+    assert_eq!(original["text"], tail);
+    assert!(original["nextOffset"].is_null());
+}
+
+#[test]
+fn chat_history_search_uses_the_desktop_table_without_matching_or_returning_masked_text() {
+    let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[], false);
+    let raw = "token=private-example Marfil y su fecha";
+    let visible = crate::assistant::redact(raw);
+    assert!(!visible.contains("private-example"), "invalid fixture");
+    r.memory.aether_add_turn("user", raw, 1).unwrap();
+    r.memory.conversation_add_turn("tui", "user", "Marfil AJENO", 2).unwrap();
+    let secret = history_page(&r.aether, serde_json::json!({"query":"private-example"}), 2_000);
+    assert_eq!(secret["turns"], serde_json::json!([]));
+    let page = history_page(&r.aether, serde_json::json!({"query":"Marfil"}), 2_000);
+    assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+    let hit = &page["turns"][0];
+    assert_eq!(hit["text"], visible);
+    let from_hit = history_page(&r.aether, serde_json::json!({"id":hit["id"], "offset":hit["matchOffset"]}), 2_000);
+    assert_eq!(from_hit["text"], "Marfil y su fecha");
+    assert_eq!(r.memory.aether_turns(1)[0].text, raw, "the projection never rewrites stored messages");
+}
+
+#[test]
+fn chat_history_query_honors_small_budgets_without_skipping_matches_or_changing_the_default_page() {
+    let r = rig(&[]);
+    let mut wanted = Vec::new();
+    for n in 0..15 {
+        let text = format!("{}asunto.[{n}] {}", "🟡".repeat(130), "«detalle» ".repeat(40));
+        wanted.push(r.memory.insert_chat_turn("tui", "user", &text, 1).unwrap());
+        r.memory.conversation_add_turn("tui", "aether", "asuntoX no coincide", 2).unwrap();
+    }
+    let (mut before, mut seen) = (0i64, Vec::new());
+    loop {
+        let raw = chat_history(&r.aether, serde_json::json!({"before":before, "query":"asunto.["}), 950);
+        assert!(raw.len() <= 950 && !raw.contains("no coincide"), "{raw}");
+        let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for turn in page["turns"].as_array().unwrap().iter().rev() {
+            assert!(turn["text"].as_str().unwrap().contains("asunto.["), "{turn}");
+            seen.push(turn["id"].as_i64().unwrap());
+        }
+        let Some(next) = page["nextBefore"].as_i64() else { break };
+        assert!(next > 0 && (before == 0 || next < before));
+        before = next;
+    }
+    seen.reverse();
+    assert_eq!(seen, wanted);
+    assert!(history_page(&r.aether, serde_json::json!({}), 12_000).to_string().contains("no coincide"));
+    for args in [
+        serde_json::json!({"query":"   "}), serde_json::json!({"query":1}),
+        serde_json::json!({"query":"x".repeat(121)}), serde_json::json!({"query":"x","id":wanted[0]}),
+        serde_json::json!({"query":"x","offset":2}), serde_json::json!({"query":"x","conversation":"other"}),
+    ] {
+        assert!(chat_history(&r.aether, args, 2_000).starts_with("refused:"));
+    }
+}
+
+#[test]
 fn a_failed_engine_turn_is_read_back_next_to_the_question_it_left_without_an_answer() {
     let r = rig(&[]);
     let failure = |conversation: &str, message: &str| crate::persistence::engine_failures::EngineFailure {

@@ -172,10 +172,11 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("question", text("Optional concrete visual question when mode is visual")),
             ("compare_previous", flag("With visual mode, compare against the previous captured frame")),
         ]),
-        "chat_history" => ("Reads earlier turns of this chat and the engine's failures.", &[], vec![
-            ("before", whole("Turns older than this one: the nextBefore of the previous page; 0 or omitted for the latest")),
-            ("id", whole("One whole turn, by its id; 0 or omitted to list turns")),
-            ("offset", whole("With id: the character to continue the turn from")),
+        "chat_history" => ("This chat only. Browse with failures or search saved messages. Follow nextBefore even without hits.", &[], vec![
+            ("query", text("Optional literal fragment (1–120 characters). Keep it when paging. Omit for id reads and ordinary history.")),
+            ("before", whole("Older messages: nextBefore of the last page, even if empty. Omit for latest.")),
+            ("id", whole("Open one message by id instead of searching or listing")),
+            ("offset", whole("With id: character offset (0 from start, matchOffset for a hit or nextOffset to continue)")),
         ]),
         "cloud_integration" => ("Local status/brief snapshots do not require approval; every other Cloud action, including remote reads, requires typed user confirmation. Status alone may omit folder.", &["action"], vec![
             ("action", one_of(&["status", "brief", "draft", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud operation; all except status require folder")),

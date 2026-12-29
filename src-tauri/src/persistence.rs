@@ -1748,6 +1748,23 @@ impl Memory {
             .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// Strict, bounded page for model reads of the unnamed desktop chat.
+    /// The UI's best-effort aether_turns() cannot distinguish errors from
+    /// exhaustion. Mask after dropping the database lock, before matching.
+    pub(crate) fn legacy_context_page(&self, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
+        let mut turns = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT id, ts, role, text FROM aether_turns WHERE id < ?1 ORDER BY id DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![before, i64::try_from(n).unwrap_or(i64::MAX)], |row| Ok(AetherTurn {
+                id: row.get(0)?, ts: row.get::<_, i64>(1)? as u64, role: row.get(2)?, text: row.get(3)?,
+            }))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        turns.reverse();
+        for turn in &mut turns { turn.text = crate::assistant::redact(&turn.text); }
+        Ok(turns)
+    }
+
     pub fn aether_clear_turns(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; DELETE FROM aether_engine_failures WHERE conversation = ''; VACUUM;").map_err(|e| e.to_string())?;

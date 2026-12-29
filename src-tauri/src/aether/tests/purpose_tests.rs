@@ -397,6 +397,13 @@ fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
     let results = tool_out.rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
     assert!(!results.contains("calipso"), "chat_history must not leak withheld turns or Ask turns: {results}");
     assert!(results.contains("amatista"), "{results}");
+
+    let query = serde_json::json!({"say":"","calls":[{"tool":"chat_history","args":{"query":"paleta"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([query, r#"{"say":"Amatista."}"#.into()]);
+    r.aether.say("Revisa el historial sobre la paleta. PREGUNTA_ACTUAL").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    let results = prompt.rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(results.contains("amatista") && !results.contains("calipso") && !results.contains("PREGUNTA_ACTUAL"), "{results}");
 }
 
 #[test]
