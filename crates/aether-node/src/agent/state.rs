@@ -76,7 +76,7 @@ fn private_dir(path: &Path) -> bool {
 }
 
 fn frozen(dir: &Path) -> Result<Vec<u8>, String> {
-    private_state::read_private(&dir.join("spec.json"), MAX_AGENT_BYTES)
+    private_state::read_private(&dir.join("spec.json"), aether_run::agent::MAX_SPEC_BYTES)
         .map_err(|error| match error {
             ReadError::Unsafe | ReadError::TooLarge => "unsafe agent spec file",
             ReadError::Unavailable | ReadError::Changed => "agent spec unavailable",

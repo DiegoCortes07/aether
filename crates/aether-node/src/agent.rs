@@ -179,7 +179,7 @@ impl AgentNode {
     fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = vec!["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel",
             "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
-            "agent_answer", "agent_steps", "sources", "put", "agent_visit"];
+            "agent_answer", "agent_steps", "sources", "put", "agent_visit", aether_run::agent::HANDOFF_CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -609,7 +609,8 @@ fn serve_with_origin(node: &AgentNode, input: impl Read, mut output: impl Write,
         failure(0, "error", "request_too_large")
     } else {
         match serde_json::from_slice::<Request>(&bytes) {
-            Ok(request) if bytes.len() <= MAX_AGENT_BYTES || matches!(&request, Request::Put { .. }) =>
+            // Only code and a task with its brief are longer; the brief has its own limit (`AgentSpec::parse`).
+            Ok(request) if bytes.len() <= MAX_AGENT_BYTES || matches!(&request, Request::Put { .. } | Request::Start { .. }) =>
                 node.handle_with_origin(request, origin.take()),
             _ if bytes.len() > MAX_AGENT_BYTES => failure(0, "error", "request_too_large"),
             _ => failure(0, "error", "invalid_request"),
@@ -788,7 +789,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
-        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary)).is_ok()
+        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref())).is_ok()
     });
     // The channel closes when the last event is stored. A process the agent left behind can keep its output open, so
     // the wait for it is bounded; the unit stops that process when this one returns.

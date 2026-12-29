@@ -124,7 +124,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         let args = arguments(profile, &program(), None, "/sessions").unwrap();
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
-        let sent = String::from_utf8(input(profile, "Fix \"it\"")).unwrap();
+        let sent = String::from_utf8(input(profile, "Fix \"it\"", None)).unwrap();
         let expected = format!("Fix \"it\"\n\n{BUILD_GUIDANCE}");
         assert!(expected.contains("¿Llevo la compilación a la nube?"));
         if profile == "agy" {
@@ -133,6 +133,29 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         } else { assert_eq!(sent, expected); }
     }
     fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn every_agent_receives_the_whole_handoff_and_not_its_short_name() {
+    let brief = "# Handoff\n\n## objective\n\nArregla \"parse()\"\n\n## conversation\n\nuser: hola\taqui\n";
+    for profile in aether_run::agent::profiles() {
+        let sent = String::from_utf8(input(profile, "Nombre corto", Some(brief))).unwrap();
+        let text = if profile == "agy" {
+            assert_eq!(sent.matches('\n').count(), 1, "one JSON line");
+            serde_json::from_str::<Value>(&sent).unwrap()["message"]["content"].as_str().unwrap().to_owned()
+        } else { sent };
+        assert_eq!(text, format!("{HANDOFF_LEAD}\n\n{brief}\n\n{BUILD_GUIDANCE}"), "{profile}");
+        assert!(!text.contains("Nombre corto"), "{profile}");
+    }
+}
+
+#[test]
+fn the_longest_handoff_fits_in_the_input_of_every_agent() {
+    let brief = "\"".repeat(aether_run::agent::MAX_HANDOFF_BYTES);
+    for profile in aether_run::agent::profiles() {
+        let sent = input(profile, "Nombre corto", Some(&brief));
+        assert!(sent.len() <= 2 * aether_run::agent::MAX_HANDOFF_BYTES + 8 * 1024, "{profile}: {}", sent.len());
+    }
 }
 
 #[test]

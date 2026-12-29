@@ -1,5 +1,5 @@
 //! The agents a policy can allow: how each one is described, started without a screen, contained and judged.
-//! Every flag is fixed here. Nothing in this file comes from the client except the summary sent through standard input.
+//! Every flag is fixed here. Nothing in this file comes from the client except the task sent through standard input.
 
 mod session;
 #[cfg(test)]
@@ -165,11 +165,18 @@ fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessio
 
 const BUILD_GUIDANCE: &str = "Aether: elegir un agente en la VM no autoriza una compilación. Si hace falta compilar sin destino explícito, pregunta en tu respuesta «¿Llevo la compilación a la nube?» y ofrece también el PC o cancelar. Espera la decisión del usuario en Aether. Respeta los permisos del proyecto y no inicies otro trabajo por tu cuenta.";
 
-/// Keep the approved task intact and include the same fixed build policy for each CLI.
-pub(super) fn input(profile: &str, summary: &str) -> Vec<u8> {
-    let summary = format!("{summary}\n\n{BUILD_GUIDANCE}");
-    if profile != PROFILE_ANTIGRAVITY { return summary.into_bytes(); }
-    let mut line = json!({"event":"user","message":{"role":"user","content":summary}}).to_string().into_bytes();
+/// Said before a whole brief: on the PC the agent opens it as a file, and here it is all in its input.
+const HANDOFF_LEAD: &str = "Este es tu encargo completo, preparado por AETHER. Léelo entero antes de empezar: no hay ningún otro archivo de encargo que abrir en esta máquina.";
+
+/// Keep the approved task intact and include the same fixed build policy for each CLI. A whole brief says everything its
+/// short name says, so it takes its place.
+pub(super) fn input(profile: &str, summary: &str, handoff: Option<&str>) -> Vec<u8> {
+    let text = match handoff {
+        Some(handoff) => format!("{HANDOFF_LEAD}\n\n{handoff}\n\n{BUILD_GUIDANCE}"),
+        None => format!("{summary}\n\n{BUILD_GUIDANCE}"),
+    };
+    if profile != PROFILE_ANTIGRAVITY { return text.into_bytes(); }
+    let mut line = json!({"event":"user","message":{"role":"user","content":text}}).to_string().into_bytes();
     line.push(b'\n');
     line
 }

@@ -89,11 +89,18 @@ work, and the client shows it as a quote. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
 Both are listed in `hello.caps`.
 
+When `hello.caps` includes `agent_handoff`, a frozen `AgentSpec` may carry an
+optional `handoff`: the whole brief of the task, up to 64 KiB in several lines.
+The agent receives it instead of `summary`, which stays as the short name of the
+task. It is part of the approved bytes and digest; a spec without one keeps the
+bytes it always had. An older node refuses the field as `invalid_agent_spec`
+before admitting anything, so the client does not send it without the capability.
+
 `agent_start` requires the matching session alias, Codex version, and model,
 plus frozen `AgentSpec` bytes and an exact-byte `Approval`. The node checks the
 project and full commit against its local bare repository, materializes only
 that commit, and starts one bounded systemd user unit. Codex receives the
-user-provided summary on stdin with fixed `codex exec --json --sandbox
+user-provided summary, or the handoff, on stdin with fixed `codex exec --json --sandbox
 workspace-write --model <policy-model> -` arguments. It does not resume or
 import a previous transcript and never uses a sandbox-bypass flag, caller
 argv, fallback model, or automatic retry. The environment is cleared; only
@@ -245,7 +252,8 @@ inferred from prose.
 ## Optional source import
 
 A project may opt into [Git pack quarantine](incoming.md) with `"allowImport": true`.
-This is off by default and independent of the build account. Only `put` can use
-a 1 MiB frame; agent operations keep the 128 KiB bound. An import is not a grant
+This is off by default and independent of the build account. Only `put` and
+`agent_start`, whose handoff has its own limit, can use a 1 MiB frame; the other
+agent operations keep the 128 KiB bound. An import is not a grant
 to start Codex. The exact project, agent machine, role and approved commit
 are checked again before materialization.

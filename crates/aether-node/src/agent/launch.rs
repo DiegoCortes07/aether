@@ -6,24 +6,40 @@ mod tests;
 
 use super::{write_status, AgentNode, AgentPolicy};
 
-/// A summary of 4096 bytes in the JSON message of Antigravity.
-const MAX_INPUT_BYTES: usize = 6 * aether_run::agent::MAX_SUMMARY_BYTES + 128;
+/// The longest handoff in the JSON message of Antigravity, where each character takes two at most, with the fixed text
+/// around it.
+const MAX_INPUT_BYTES: usize = 2 * aether_run::agent::MAX_HANDOFF_BYTES + 8 * 1024;
+/// What a new pipe of Linux holds.
+const PIPE_BYTES: usize = 64 * 1024;
 
-/// The Linux child receives its input in one write to a fresh, empty pipe, which
-/// holds 64 KiB: an approved summary fits even when every character is escaped.
+/// The Linux child receives its input in one write to a fresh, empty pipe, made
+/// larger first when the input does not fit in an ordinary one.
 /// Never block the worker (or hold the cancellation fence) waiting for the agent
 /// to consume input. A short write cannot be replayed safely.
 pub(super) fn deliver(
     mut sink: impl std::io::Write + std::os::unix::io::AsRawFd,
-    summary: &[u8],
+    input: &[u8],
 ) -> Result<(), ()> {
-    if summary.is_empty() || summary.len() > MAX_INPUT_BYTES {
+    if input.is_empty() || input.len() > MAX_INPUT_BYTES {
         return Err(());
     }
+    if input.len() > PIPE_BYTES { enlarge(&sink, input.len())?; }
     crate::control::nonblocking(&sink)?;
-    if sink.write(summary).map_err(|_| ())? != summary.len() { return Err(()); }
+    if sink.write(input).map_err(|_| ())? != input.len() { return Err(()); }
     sink.flush().map_err(|_| ())
 }
+
+/// Linux lets any account have pipes of up to 1 MiB. Without the room nothing is written.
+#[cfg(target_os = "linux")]
+fn enlarge(pipe: &impl std::os::unix::io::AsRawFd, bytes: usize) -> Result<(), ()> {
+    let wanted = libc::c_int::try_from(bytes.next_power_of_two()).map_err(|_| ())?;
+    // SAFETY: the pipe remains borrowed and open for the call, which takes and returns only integers.
+    let size = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, wanted) };
+    if usize::try_from(size).is_ok_and(|size| size >= bytes) { Ok(()) } else { Err(()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enlarge(_: &impl std::os::unix::io::AsRawFd, _: usize) -> Result<(), ()> { Err(()) }
 
 /// Deadline-first polling keeps the process wait interruptible by the sealed
 /// clock. The poll closure must be nonblocking; tests inject all three steps.
