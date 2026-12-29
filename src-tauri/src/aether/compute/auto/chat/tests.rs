@@ -1,0 +1,273 @@
+use super::*;
+use crate::aether::{
+    compute::auto::tests::{git, lab, Cloud, VM},
+    direct::Direct,
+    worktree_tools::tests::{harness_over, Harness},
+};
+use crate::persistence::AutonomySettings;
+use serde_json::json;
+use std::fs;
+
+/// The chat of a new Aether over the data of another one, with a simulated VM at the other end.
+fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness {
+    let memory = Arc::new(Memory::open(&data.join("memory.db")).unwrap());
+    memory.set_settings(&AutonomySettings::default(), 1).unwrap();
+    memory.aether_add_root(&cloud.pc.to_string_lossy(), 2).unwrap();
+    let h = harness_over(&[r#"{"say":"ok"}"#], memory);
+    // A job is only waited for while its Aether is open.
+    let _ = h.aether.me.set(Arc::downgrade(&h.aether));
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    h
+}
+
+/// The data folder of Aether: the registry of the jobs is one of the folders in it.
+fn home(db: &Store) -> PathBuf { db.dir.parent().unwrap().into() }
+
+fn rig() -> (Harness, Arc<Cloud>, PathBuf) {
+    let (cloud, db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    (open_aether(&cloud, &data), cloud, data)
+}
+
+fn direct(h: &Harness, cloud: &Cloud, mut args: Value) -> Direct {
+    args["folder"] = json!(cloud.pc);
+    h.aether.run_direct(&Call { tool: TOOL.into(), args }).unwrap()
+}
+
+fn asked(h: &Harness, cloud: &Cloud, args: Value) -> String {
+    match direct(h, cloud, args) { Direct::Asked(question) => question, other => panic!("{other:?}") }
+}
+
+fn answered(h: &Harness, cloud: &Cloud, args: Value) -> String {
+    match direct(h, cloud, args) { Direct::Answer(text) => text, other => panic!("{other:?}") }
+}
+
+/// The last card, as the terminal draws it.
+fn card(h: &Harness) -> String {
+    h.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Confirm { parts, danger, .. } => {
+            assert!(danger.is_empty());
+            Some(parts.iter().map(|part| format!("{}: {}", part.label, part.text)).collect::<Vec<_>>().join("\n"))
+        }
+        _ => None,
+    }).unwrap()
+}
+
+fn until<T>(what: &str, found: impl Fn() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = found() { return found; }
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn notice(h: &Harness, words: &str) -> String {
+    until(words, || h.events.lock().unwrap().iter().find_map(|event| match event {
+        AetherEvent::Say { text, .. } if text.contains(words) => Some(text.clone()),
+        _ => None,
+    }))
+}
+
+fn idle(h: &Harness) { until("the job ends", || h.aether.background.running().is_empty().then_some(())) }
+
+fn sent(cloud: &Cloud) -> bool { cloud.seen.borrow().iter().any(|op| op.starts_with("put") || op.contains("start")) }
+
+fn audited(h: &Harness) -> Vec<(String, bool)> {
+    h.memory.audit_list(20).into_iter().filter(|row| row.action_kind == AUDIT).map(|row| (row.execution_status, row.approved_by_user)).collect()
+}
+
+#[test]
+fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
+    let (h, cloud, _) = rig();
+    cloud.commit("src/parser.rs", "fn parse() {}\n", "Añade el parser");
+    cloud.leaves(&[("src/parser.rs", "fn parse() -> u8 { 1 }\n")]);
+    cloud.states.set(vec![(0, "completed")]);
+    fs::write(cloud.pc.join("README.md"), "sin guardar\n").unwrap();
+
+    let question = asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Arregla el\nparser"}));
+    assert!(question.contains("lanzar Claude en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
+    let card = card(&h);
+    for text in ["Tarea para Claude: Arregla el parser", "Modelo y sesión: opus · vm", "Código que sale de este PC: 2 commits, ",
+        "Lo que no está en un commit se queda aquí", "Límite: 4 h de trabajo", "Si autorizas: ", "Gasta la suscripción"] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
+    assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)") && said.contains("Te aviso aquí"), "{said}");
+    let text = notice(&h, "sin unir a nada");
+    idle(&h);
+    let missions = h.aether.missions.lock().unwrap();
+    let [mission] = &missions[..] else { panic!("one mission") };
+    let plan = &mission.request.plan;
+    assert!(text.contains(&plan.branch) && text.contains(&format!("/merge {}", plan.slug)), "{text}");
+    assert_eq!((mission.request.program.as_str(), plan.source_branch.as_deref()), ("claude", Some("main")));
+    assert_eq!(git(&cloud.pc, &["show", &format!("{}:src/parser.rs", plan.branch)]), "fn parse() -> u8 { 1 }");
+    assert_eq!(git(&cloud.pc, &["branch", "--show-current"]), "main");
+    assert_eq!(fs::read_to_string(cloud.pc.join("README.md")).unwrap(), "sin guardar\n");
+    assert_eq!(audited(&h), [("ok".to_owned(), true)]);
+    // The conversation keeps it too, for whoever was not looking.
+    assert!(h.aether.history().iter().any(|turn| turn.role == "aether" && turn.text.contains("sin unir a nada")));
+}
+
+#[test]
+fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
+    let (h, cloud, _) = rig();
+    let task = json!({"action":"agent","task":"Revisa"});
+    asked(&h, &cloud, task.clone());
+    h.aether.say("no").unwrap();
+    // A voice may have been heard wrong.
+    asked(&h, &cloud, task.clone());
+    h.aether.say_with("sí", true).unwrap();
+    assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+
+    h.aether.set_plan_mode(true);
+    cloud.seen.take();
+    for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"})] {
+        assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+    }
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    assert!(status.contains("- nube · ") && !status.contains("responde"), "{status}");
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn a_call_that_is_not_clear_is_refused_with_what_is_missing() {
+    let (h, cloud, _) = rig();
+    let refused = |args| match direct(&h, &cloud, args) { Direct::Refused(why) => why, other => panic!("{other:?}") };
+    assert!(refused(json!({"action":"agent"})).contains("tarea"));
+    assert!(refused(json!({"action":"agent","task":"Revisa","agent":"gemini"})).contains("gentle-shell"));
+    assert!(refused(json!({"action":"agent","task":"Revisa","machine":"otra"})).contains("«otra»"));
+    assert!(refused(json!({"action":"build","level":"todo"})).contains("release"));
+    assert!(refused(json!({"action":"launch"})).contains("status, agent, build"));
+    assert!(refused(json!({"action":"status","force":true})).contains("solo sus parámetros"));
+    assert!(refused(json!({"action":"result","id":"abc"})).contains("6 caracteres"));
+    assert!(refused(json!({"action":"cancel"})).contains("no hay ningún trabajo en marcha"));
+    assert!(refused(json!({"action":"result"})).contains("todavía no se ha enviado ningún trabajo"));
+    let elsewhere = h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"build","folder":cloud.pc.parent().unwrap()}) }).unwrap();
+    assert!(matches!(elsewhere, Direct::Refused(why) if why.contains("fuera") || why.contains("raíces")));
+    assert!(cloud.seen.borrow().iter().all(|op| !op.contains("start")));
+}
+
+#[test]
+fn a_job_is_stopped_from_the_chat_and_said_only_once() {
+    let (h, cloud, _) = rig();
+    asked(&h, &cloud, json!({"action":"agent","agent":"codex","task":"Revisa"}));
+    h.aether.say("sí").unwrap();
+    until("the agent starts", || cloud.seen.borrow().iter().any(|op| op == "agent_status nube").then_some(()));
+    // Whoever asks meanwhile learns where it is, and a second one waits.
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    assert!(status.contains("Codex en «nube» («Revisa») · el agente trabaja · desde hace"), "{status}");
+    let pending = answered(&h, &cloud, json!({"action":"result"}));
+    assert!(pending.contains("Todavía no") && pending.contains("el agente trabaja"), "{pending}");
+    assert!(matches!(direct(&h, &cloud, json!({"action":"agent","task":"Otra"})), Direct::Refused(why) if why.contains("Codex")));
+
+    let question = asked(&h, &cloud, json!({"action":"cancel"}));
+    assert!(question.contains("parar Codex en «nube» («Revisa»)"), "{question}");
+    assert!(card(&h).contains("Se pierde lo que lleve hecho."));
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.contains("Paré Codex en «nube» («Revisa»)."), "{said}");
+    idle(&h);
+    let told = h.events.lock().unwrap().iter().filter(|event| matches!(event, AetherEvent::Say { text, .. } if text.contains("canceló"))).count();
+    assert_eq!((told, h.aether.missions.lock().unwrap().len()), (0, 0));
+    assert!(answered(&h, &cloud, json!({"action":"status"})).contains("Codex en «nube» («Revisa») · se canceló"));
+}
+
+#[test]
+fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
+    let (h, cloud, data) = rig();
+    let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    cloud.states.set(vec![(0, "failed")]);
+    cloud.log.set("ok 1\nerror[E0425]: cannot find value `x`\nFALLÓ rust\n".into());
+    let question = asked(&h, &cloud, json!({"action":"build","level":"full"}));
+    assert!(question.contains(&format!("pasar todas las pruebas en tu máquina «nube-compila», desde el commit {commit:.7}")), "{question}");
+    h.aether.say("sí").unwrap();
+    let text = notice(&h, "no terminó bien en la nube");
+    assert!(text.contains("cannot find value") && text.contains("FALLÓ rust"), "{text}");
+    idle(&h);
+    assert_eq!(audited(&h), [("failed".to_owned(), true)]);
+
+    cloud.states.set(vec![(0, "completed")]);
+    assert!(asked(&h, &cloud, json!({"action":"build"})).contains("compilar en tu máquina"));
+    assert!(card(&h).contains("Código que sale de este PC: nada: la máquina ya tiene ese commit"));
+    h.aether.say("sí").unwrap();
+    let text = notice(&h, "Los 5 programas están en");
+    assert!(text.contains(data.to_str().unwrap()), "{text}");
+}
+
+#[test]
+fn a_job_that_was_left_open_is_taken_up_again_when_someone_asks() {
+    let (cloud, mut db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    cloud.now.set(now_ms());
+    cloud.leaves(&[("notas.md", "hecho\n")]);
+    let repo = Checkout::new(&crate::aether::workspace::SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("antigravity"), "Escribe las notas").unwrap();
+    let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, io)).unwrap();
+    let r = cloud.with(|io| launch(&mut db, &repo, &plan, io)).unwrap();
+    drop(db);
+
+    // Aether was closed meanwhile. Opening it contacts nobody.
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.seen.take();
+    let h = open_aether(&cloud, &data);
+    assert!(cloud.seen.borrow().is_empty());
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    assert!(status.contains(&format!("- {:.8} · Antigravity en «nube» («Escribe las notas»)", r.id())), "{status}");
+    assert!(status.contains(&format!("Sigo pendiente de {:.8}", r.id())), "{status}");
+    let text = notice(&h, "sin unir a nada");
+    idle(&h);
+    let branch = h.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
+    assert!(text.starts_with("Antigravity terminó en la nube") && text.contains(&branch), "{text}");
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    assert!(status.contains(&format!("terminó; su trabajo está en la rama {branch}")) && !status.contains("Sigo pendiente"), "{status}");
+    // Asking for it again brings nothing twice, and does not need the machine.
+    cloud.states.set(vec![(0, "off")]);
+    answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    notice(&h, "ya estaba en la rama");
+    idle(&h);
+    assert_eq!(h.aether.missions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_state_says_what_each_machine_does_and_whether_it_answers() {
+    let (cloud, db) = lab(&[]);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    drop(db);
+    let h = open_aether(&cloud, &data);
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    assert!(status.contains("todavía no hay ninguna máquina preparada"), "{status}");
+
+    let (h, cloud, _) = rig();
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    for line in ["- nube · ", "Claude", "Antigravity", "Codex", "Gentle Shell", "- nube-compila · compila y prueba · responde", "todavía no se ha enviado ningún trabajo"] {
+        assert!(status.contains(line), "{line}: {status}");
+    }
+    // One question for both accounts: they are the same machine.
+    assert_eq!(*cloud.seen.borrow(), ["hello nube"]);
+    cloud.states.set(vec![(0, "off")]);
+    assert!(answered(&h, &cloud, json!({"action":"status"})).contains("- nube-compila · compila y prueba · no responde"));
+    let alone = h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"status"}) }).unwrap();
+    assert!(matches!(alone, Direct::Answer(text) if text.contains("- nube · ") && !text.contains("proyecto")));
+}
+
+#[test]
+fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
+    let (h, _, _) = rig();
+    assert_eq!(h.aether.cloud_machine_prompt("arregla el login"), "");
+    assert_eq!(h.aether.cloud_machine_prompt("lanza un agente en la nuve"), guide::GUIDE);
+    // «Sí, con Claude» goes on with what was being said.
+    let now = now_ms();
+    h.memory.aether_add_turn("aether", "¿Qué agente uso en la nube?", now).unwrap();
+    assert_eq!(h.aether.cloud_machine_prompt("con claude"), guide::GUIDE);
+    h.memory.aether_add_turn("aether", "Listo, cambié el título.", now + 1).unwrap();
+    assert_eq!(h.aether.cloud_machine_prompt("con claude"), "");
+    let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now).unwrap();
+    assert_eq!(h.aether.cloud_machine_prompt("para eso"), guide::GUIDE);
+    drop(ticket);
+}

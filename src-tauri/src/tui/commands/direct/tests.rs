@@ -104,7 +104,7 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
-        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "compilar", "equipos", "gasto", "ausencia", "llevar", "prs", "integrations", "integrador", "stop-integrator m", "integrator-prompt id",
+        "compare r opus sonnet task", "hide a", "unhide a", "hidden", "compilar", "equipos", "gasto", "ausencia", "llevar", "nube", "prs", "integrations", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -132,6 +132,17 @@ fn integrations_panel_commands_are_read_only_or_confirmed_and_bind_the_exact_roo
         "integrations \"", "integrations cancel @", "integrations refresh \"\""] {
         assert!(parse(line).is_some_and(|result| result.is_err()), "{line}");
     }
+}
+
+#[test]
+fn the_machines_are_read_with_or_without_a_project() {
+    let call = |line: &str, selected| ok(line).call(selected).map(|c| (c.tool, c.args)).unwrap();
+    assert_eq!(call("nube", None), ("cloud_machine".into(), json!({"action":"status"})));
+    assert_eq!(call("nube", Some("C:/radar")), ("cloud_machine".into(), json!({"action":"status","folder":"C:/radar"})));
+    assert_eq!(call(r#"nube "C:\Mis repos\app""#, Some("C:/radar")).1["folder"], r"C:\Mis repos\app");
+    assert!(!ok("nube").is_write());
+    let shown = ok("nube").present("Máquinas\n- lab-agente · Claude · responde").unwrap();
+    assert_eq!(shown, ("/nube".into(), "Máquinas\n- lab-agente · Claude · responde".into()));
 }
 
 #[test]

@@ -1,0 +1,557 @@
+//! The chat side of the work in a machine of the person: one tool, one card, and a thread that follows the job until it
+//! can say how it ended. Nothing here contacts a machine until someone asks.
+use super::{
+    deliver::{self, Landed, Report},
+    doing, follow, guide, jobs, launch, nobody, open, prepare, registered, size, step, End, Io, Job, Origin, Plan, Work,
+};
+use crate::{
+    aether::{
+        background::{elapsed, Ticket},
+        compute::{
+            continuity, equipos, machines::{self, Machine, Role},
+            remote::{Action as Message, Transport},
+            source::Checkout,
+            store::{Outcome, Phase, Record, Store},
+            vm,
+        },
+        dispatch::tools::{Mission, MissionRequest},
+        record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL,
+    },
+    assistant::clean,
+    collector::now_ms,
+    persistence::Memory,
+};
+use aether_run::agent::profile_name;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+pub(in crate::aether) const TOOL: &str = "cloud_machine";
+pub(in crate::aether) const AUDIT: &str = "aether_cloud_machine";
+const FOLDER: &str = "indica la carpeta del proyecto con su ruta completa";
+/// Finished jobs that the state of a project still mentions.
+const FINISHED: usize = 4;
+/// How long a stop waits for the machine to confirm it.
+const STOPPING: Duration = Duration::from_secs(45);
+
+/// How a message reaches a machine. Tests put a machine of their own here.
+pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<Value, String> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Action { Status, Agent, Build, Result, Cancel, Prepare }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    action: Action,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+fn given(value: &Option<String>) -> Option<&str> { value.as_deref().map(str::trim).filter(|text| !text.is_empty()) }
+
+/// What a yes in the chat approves.
+#[derive(Clone)]
+pub(in crate::aether) struct Ask(Approval);
+
+#[derive(Clone)]
+enum Approval {
+    /// `until` is the time in this PC when the job is over at the latest.
+    Start { plan: Plan, until: String },
+    Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
+}
+
+impl Ask {
+    pub(in crate::aether) fn starts(&self) -> bool { matches!(self.0, Approval::Start { .. }) }
+
+    pub(in crate::aether) fn target(&self) -> String {
+        match &self.0 { Approval::Start { plan, .. } => row(plan.machine()), Approval::Stop { machine, .. } => row(machine) }
+    }
+
+    pub(in crate::aether) fn summary(&self) -> String {
+        match &self.0 {
+            Approval::Start { plan, .. } => {
+                let (name, from) = (plan.machine(), format!("desde el commit {:.7} «{}»", plan.source.commit, plan.source.subject));
+                match &plan.job {
+                    Job::Agent { profile, .. } => format!("lanzar {} en tu máquina «{name}», {from}", agent(profile)),
+                    Job::Build { level: "release" } => format!("compilar en tu máquina «{name}», {from}"),
+                    Job::Build { .. } => format!("pasar todas las pruebas en tu máquina «{name}», {from}"),
+                }
+            }
+            Approval::Stop { what, .. } => format!("parar {what}"),
+        }
+    }
+
+    /// The card, apart from the sentence.
+    fn facts(&self) -> Vec<(&'static str, String)> {
+        let Approval::Start { plan, until } = &self.0 else { return Vec::new() };
+        let mut facts = Vec::new();
+        if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
+            facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
+        }
+        let mut code = match &plan.send {
+            Some(send) => format!("{}, {}, con todo lo que traen", many(send.contents.commits as u64, "commit"), size(send.contents.bytes)),
+            None => "nada: la máquina ya tiene ese commit".into(),
+        };
+        if plan.source.dirty { code.push_str(". Lo que no está en un commit se queda aquí"); }
+        facts.push(("Código que sale de este PC", code));
+        let hours = if matches!(plan.job, Job::Agent { .. }) { "4 h" } else { "2 h y media" };
+        facts.push(("Límite", if plan.cut_short { format!("hasta las {until}, porque la máquina se apaga sola") } else { format!("{hours} de trabajo") }));
+        if plan.outdated {
+            facts.push(("Aviso", "la máquina tiene otra versión del programa de Aether; conviene ejecutar otra vez el instalador".into()));
+        }
+        facts
+    }
+
+    fn task(&self) -> Option<(&'static str, &str)> {
+        match &self.0 { Approval::Start { plan: Plan { job: Job::Agent { profile, task }, .. }, .. } => Some((agent(profile), task)), _ => None }
+    }
+
+    /// The same card for who reads it as text.
+    pub(in crate::aether) fn details(&self) -> String {
+        let task = self.task().map(|(_, task)| format!("\nTarea: {task}")).unwrap_or_default();
+        self.facts().iter().fold(task, |text, (name, value)| format!("{text}\n{name}: {value}"))
+    }
+
+    pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
+        let mut parts = vec![ConfirmPart::action(self.summary())];
+        parts.extend(self.task().map(|(who, task)| ConfirmPart::prompt(format!("Tarea para {who}"), task)));
+        parts.extend(self.facts().into_iter().map(|(name, value)| ConfirmPart::data(name, value)));
+        parts
+    }
+
+    pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
+        const FOLLOWS: &str = "Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar.";
+        match &self.0 {
+            Approval::Start { plan: Plan { job: Job::Agent { .. }, .. }, .. } => vec![
+                FOLLOWS,
+                "Lo que haga llega a una rama aparte; no se une a nada.",
+                "Gasta la suscripción iniciada en esa máquina. No puedo comprobar si cobra algo más; si se queda sin cuota, traigo lo que lleve.",
+            ],
+            Approval::Start { plan: Plan { job: Job::Build { level: "release" }, .. }, .. } =>
+                vec![FOLLOWS, "Los programas compilados llegan a la carpeta de datos de Aether; aquí no se ejecuta nada."],
+            Approval::Start { .. } => vec![FOLLOWS],
+            Approval::Stop { .. } => vec!["Se pierde lo que lleve hecho."],
+        }
+    }
+}
+
+fn agent(profile: &str) -> &'static str { profile_name(profile).unwrap_or("el agente") }
+
+/// Two jobs of one account never run at once.
+fn row(machine: &str) -> String { format!("nube:{machine}") }
+
+fn many(n: u64, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+
+/// What a job is, for a sentence that goes on.
+fn what(r: &Record) -> String {
+    let (commit, place) = (&r.plan.run.source_sha, &r.plan.run.destination);
+    match (r.agent(), r.plan.run.recipe.name.as_str()) {
+        (Some(profile), _) => {
+            let task = continuity::summary(r).map(|task| format!(" («{}»)", clean(&task, 70))).unwrap_or_default();
+            format!("{} en «{place}»{task}", agent(profile))
+        }
+        (None, "release") => format!("la compilación del commit {commit:.7} en «{place}»"),
+        _ => format!("las pruebas del commit {commit:.7} en «{place}»"),
+    }
+}
+
+/// Follows a job and says how it ended. `None` when there is nothing to say: someone stopped it, who already had an
+/// answer, or Aether is closing.
+fn attend(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, branch: Option<&str>, io: &Io<'_>,
+) -> Result<Option<Report>, String> {
+    let (r, lost) = match follow(db, repo, project, id, io)? {
+        End::Done(r) if r.outcome == Some(Outcome::Cancelled) => return Ok(None),
+        End::Done(r) => (r, false),
+        End::Lost(r) => (r, true),
+        End::Closing => return Ok(None),
+        End::Silent(r) => return Ok(Some(Report { ok: false, landed: None, text: format!(
+            "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
+            r.plan.run.destination, what(&r)) })),
+    };
+    deliver::report(db, repo, &r, branch, lost, io).map(Some)
+}
+
+/// What the state of a project shows, after asking the machines about the jobs that nobody follows.
+fn overview(
+    db: &mut Store, repo: Option<(&Checkout<'_>, &str)>, followed: &[(String, String)], ask: bool, io: &Io<'_>,
+) -> Result<String, String> {
+    machines::initialize(&db.conn)?;
+    let known = registered(db, None)?;
+    if known.is_empty() { return nobody(db, "", &Work::Build { level: "full" }, None); }
+    let mut lines = vec!["Máquinas".to_owned()];
+    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
+    let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
+    for machine in &known {
+        let role = machines::role(&db.conn, &machine.id)?;
+        let mut line = format!("- {} · {}", machine.id, match role {
+            Some(Role::Agent) => {
+                let ready: Vec<_> = machines::agents(&db.conn, &machine.id)?.keys().filter_map(|id| profile_name(id)).collect();
+                if ready.is_empty() { "ningún agente listo".into() } else { ready.join(", ") }
+            }
+            Some(Role::Build) => "compila y prueba".into(),
+            None => "sin comprobar".into(),
+        });
+        line.push_str(match machine.state.as_str() {
+            "paused" => " · en pausa",
+            "blocked" => " · bloqueada: contestó otro servidor en su dirección",
+            _ => match on(&machine.id) {
+                Some(Some(_)) => " · responde",
+                Some(None) => " · no responde",
+                None => "",
+            },
+        });
+        if let Some((_, project)) = repo {
+            let grant = machines::get_grant(&db.conn, &machine.id, project)?;
+            if !(grant.build || grant.agent) { line.push_str(" · no conoce este proyecto"); }
+        }
+        // The time that was read before a restart says nothing of this one.
+        if on(&machine.id) == Some(Some(true)) {
+            if let Some(at) = machines::stops_ms(&db.conn, &machine.id)?.filter(|at| *at > (io.now)()) {
+                line.push_str(&format!(" · se apaga a las {}", db.clock(at)));
+            }
+        }
+        lines.push(line);
+    }
+    let Some((repo, project)) = repo else { return Ok(lines.join("\n")) };
+    if ask {
+        for r in open(db, project)? {
+            let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
+            let watched = followed.iter().any(|(target, _)| *target == row(&r.plan.run.destination));
+            // Whatever goes wrong here, the job stays as it was and its line says so.
+            if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
+        }
+    }
+    let all = jobs(db, Some(project))?;
+    let shown: Vec<_> = all.iter().filter(|r| r.phase != Phase::Ended)
+        .chain(all.iter().filter(|r| r.phase == Phase::Ended).take(FINISHED)).collect();
+    lines.push(if shown.is_empty() { "En este proyecto todavía no se ha enviado ningún trabajo".into() } else { "Trabajos de este proyecto".into() });
+    for r in shown {
+        let step = followed.iter().find(|(target, _)| *target == row(&r.plan.run.destination)).map(|(_, step)| step.as_str());
+        lines.push(format!("- {:.8} · {} · {}", r.id(), what(r), state(db, r, step, (io.now)())));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Whether each account answers and, if so, whether the machine is still in the start that was checked. The accounts of
+/// one address answer the same: only the first one is asked.
+fn answers(db: &Store, known: &[Machine], request: &Transport<'_>) -> Vec<(String, Option<bool>)> {
+    let mut asked: Vec<(&Machine, Option<bool>)> = Vec::new();
+    for machine in known.iter().filter(|m| m.state == "active") {
+        let same = asked.iter().find(|(first, _)| first.host == machine.host && first.port == machine.port).map(|(_, on)| *on);
+        asked.push((machine, same.unwrap_or_else(|| equipos::answers(&db.dir, machine, request).ok())));
+    }
+    asked.into_iter().map(|(machine, on)| (machine.id.clone(), on)).collect()
+}
+
+fn state(db: &Store, r: &Record, step: Option<&str>, now: u64) -> String {
+    if r.phase != Phase::Ended {
+        let step = step.filter(|step| !step.is_empty()).map_or_else(|| doing(r), str::to_owned);
+        return format!("{step} · desde hace {}", elapsed(now.saturating_sub(r.created_ms)));
+    }
+    match r.outcome {
+        _ if !deliver::settled(db, r) => "terminó; falta traer su resultado".into(),
+        Some(Outcome::Passed) => match deliver::branch(db, r) {
+            Some(branch) => format!("terminó; su trabajo está en la rama {branch}"),
+            None => "terminó bien".into(),
+        },
+        Some(Outcome::Cancelled) => "se canceló".into(),
+        Some(Outcome::Failed) => "no terminó bien; pide su resultado para ver el motivo".into(),
+        Some(Outcome::Refused) => "la máquina no lo admitió".into(),
+        _ => deliver::branch(db, r).map_or_else(|| "se cortó".into(), |branch| format!("se cortó; lo que dejó está en la rama {branch}")),
+    }
+}
+
+/// The job someone means: the one with that id or, without one, the only candidate or the newest.
+fn pick(db: &Store, project: &str, id: Option<&str>, wanted: impl Fn(&Record) -> bool, none: &str) -> Result<Record, String> {
+    let all = jobs(db, Some(project))?;
+    match id {
+        Some(id) if id.len() >= 6 => all.into_iter().find(|r| r.id().starts_with(&id.to_lowercase()))
+            .ok_or_else(|| format!("no hay ningún trabajo «{}» en este proyecto", clean(id, 40))),
+        Some(_) => Err("el id de un trabajo tiene al menos 6 caracteres; pide el estado de la nube para verlo".into()),
+        None => all.into_iter().find(wanted).ok_or_else(|| none.into()),
+    }
+}
+
+/// What a thread that follows a job needs of the one that started it.
+struct Line {
+    engine: std::sync::Weak<Aether>,
+    data: PathBuf,
+    link: Link,
+    runner: Arc<dyn crate::aether::workspace::Runner>,
+    root: PathBuf,
+}
+
+impl Line {
+    /// Runs `work` against the registry and the machines, with the row of the job to say where it is.
+    fn run<T>(&self, ticket: &Ticket, work: impl FnOnce(&mut Store, &Checkout<'_>, &Io<'_>) -> Result<T, String>) -> Result<T, String> {
+        let mut db = Store::open(&self.data)?;
+        let repo = Checkout::new(self.runner.as_ref(), &self.root);
+        // The engine goes away before the process: until then a wait notices it soon.
+        let wait = |time: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < time {
+                if self.engine.strong_count() == 0 { return false; }
+                std::thread::sleep(Duration::from_millis(200).min(time));
+            }
+            self.engine.strong_count() > 0
+        };
+        work(&mut db, &repo, &Io { now: &now_ms, request: &*self.link, wait: &wait, say: &|text| ticket.step(text) })
+    }
+}
+
+impl Aether {
+    /// The instructions of the tool, when the user speaks of a machine of theirs, the last answer did or a job is running.
+    pub(in crate::aether) fn cloud_machine_prompt(&self, user: &str) -> &'static str {
+        let answered = || self.history().iter().rev().find(|turn| turn.role == "aether").is_some_and(|turn| guide::named(&turn.text));
+        let running = || self.background.running().iter().any(|job| job.kind == AUDIT);
+        if guide::named(user) || running() || answered() { guide::GUIDE } else { "" }
+    }
+
+    fn cloud_link(&self) -> Link {
+        #[cfg(test)]
+        if let Some(link) = self.cloud_link.lock().unwrap().clone() { return link; }
+        Arc::new(crate::aether::compute::ssh::request)
+    }
+
+    fn cloud_store(&self) -> Result<Store, String> {
+        let data = self.assistant.memory().and_then(|m| m.live_data_dir()).ok_or("no hay una carpeta de datos donde llevar el registro")?;
+        Store::open(&data)
+    }
+
+    /// The repository of a folder, and its project in the registry.
+    fn cloud_project_of(&self, db: &mut Store, folder: Option<&str>) -> Result<(PathBuf, String), String> {
+        let folder = self.compute_folder(folder.ok_or(FOLDER)?)?;
+        let args = ["rev-parse", "--show-toplevel"].map(str::to_owned);
+        let root = match self.runner.run_readonly_git(&args, &folder) {
+            Ok((0, top)) => self.compute_folder(top.trim_end_matches(['\r', '\n']))?,
+            _ => return Err("esa carpeta no es un proyecto de Git".into()),
+        };
+        let project = db.project(&Checkout::new(self.runner.as_ref(), &root).project_key()?)?;
+        Ok((root, project))
+    }
+
+    pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
+        let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
+            return self.refuse(TOOL, "indica una acción (status, agent, build, result, cancel o prepare) y solo sus parámetros");
+        };
+        if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        let done = match req.action {
+            Action::Status => self.cloud_status(&req),
+            Action::Agent | Action::Build => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Result => self.cloud_result(&req),
+            Action::Prepare => self.cloud_installer(&req),
+        };
+        match done {
+            Ok(text) => {
+                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
+                ToolOutcome::Result(text)
+            }
+            Err(why) => self.refuse(TOOL, &why),
+        }
+    }
+
+    fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
+        let work = match req.action {
+            Action::Agent => Work::agent(given(&req.agent), given(&req.task).unwrap_or_default())?,
+            _ => Work::Build { level: match given(&req.level) {
+                None | Some("release") => "release",
+                Some("full") => "full",
+                Some(_) => return Err("el nivel es release (compilar) o full (pasar todas las pruebas)".into()),
+            } },
+        };
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        let repo = Checkout::new(self.runner.as_ref(), &root);
+        let link = self.cloud_link();
+        let io = Io { now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
+        let danger = plan.danger();
+        let until = db.clock(plan.ends_ms);
+        Ok(self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until }))), danger))
+    }
+
+    fn cloud_stop(&self, req: &Request) -> Result<ToolOutcome, String> {
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        let r = pick(&db, &project, given(&req.id), |r| r.phase != Phase::Ended, "no hay ningún trabajo en marcha en la nube en este proyecto")?;
+        if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(&r))); }
+        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(&r), machine: r.plan.run.destination.clone() });
+        Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()))
+    }
+
+    /// Stops a job and waits a moment for its machine to confirm it.
+    pub(in crate::aether) fn run_cloud_stop(&self, ask: &Ask) -> Result<String, String> {
+        let Ask(Approval::Stop { project, root, id, what, .. }) = ask else { return Err("ese trabajo solo empieza en segundo plano".into()) };
+        let mut db = self.cloud_store()?;
+        let repo = Checkout::new(self.runner.as_ref(), root);
+        let link = self.cloud_link();
+        let mut r = db.lookup(project, id)?;
+        let start = Instant::now();
+        let mut stopped = false;
+        while r.phase != Phase::Ended && start.elapsed() < STOPPING {
+            let key = r.challenge().to_owned();
+            let action = if stopped { Message::Status } else { Message::Stop(&key) };
+            match step(&mut db, &repo, &r, action, &now_ms, &*link) {
+                Ok(_) => stopped = true,
+                // The thread that follows the job may have just written what it knows of it.
+                Err(why) if !stopped && start.elapsed() > STOPPING / 3 => return Err(why),
+                Err(_) => {}
+            }
+            r = db.lookup(project, id)?;
+            if r.phase != Phase::Ended { std::thread::sleep(Duration::from_secs(2)); }
+        }
+        Ok(match (r.phase, r.outcome) {
+            (Phase::Ended, Some(Outcome::Cancelled)) => format!("Paré {what}."),
+            (Phase::Ended, _) => format!("No hizo falta: {what} ya había terminado."),
+            _ => format!("Pedí parar {what}, pero la máquina no lo ha confirmado. No se lanzará otra vez."),
+        })
+    }
+
+    fn cloud_installer(&self, req: &Request) -> Result<String, String> {
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        vm::installer(&db, &Checkout::new(self.runner.as_ref(), &root), &project, false)
+    }
+
+    fn cloud_status(&self, req: &Request) -> Result<String, String> {
+        let mut db = self.cloud_store()?;
+        let here = given(&req.folder).map(|folder| self.cloud_project_of(&mut db, Some(folder))).transpose()?;
+        let followed: Vec<_> = self.background.running().into_iter().filter(|job| job.kind == AUDIT).map(|job| (job.target, job.step)).collect();
+        let link = self.cloud_link();
+        let io = Io { now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let place = here.as_ref().map(|(root, project)| (Checkout::new(self.runner.as_ref(), root), project.as_str()));
+        let asks = !self.plan_mode();
+        let mut text = overview(&mut db, place.as_ref().map(|(repo, project)| (repo, *project)), &followed, asks, &io)?;
+        if let (true, Some((root, project))) = (asks, &here) {
+            // The card of a job of the chat already said that its result would come by itself.
+            for r in jobs(&db, Some(project))? {
+                if Origin::of(&db, r.id()).is_none() || (r.phase == Phase::Ended && deliver::settled(&db, &r)) { continue; }
+                if self.cloud_resume(&r, root, None).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
+            }
+        }
+        Ok(text)
+    }
+
+    fn cloud_result(&self, req: &Request) -> Result<String, String> {
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        let id = given(&req.id);
+        let r = pick(&db, &project, id, |r| r.phase != Phase::Ended || !deliver::settled(&db, r), "")
+            .or_else(|why| if id.is_some() { Err(why) } else { pick(&db, &project, None, |_| true, "en este proyecto todavía no se ha enviado ningún trabajo a la nube") })?;
+        let target = row(&r.plan.run.destination);
+        if let Some(job) = self.background.running().into_iter().find(|job| job.target == target) {
+            let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
+            return Ok(format!("Todavía no: sigo con {}.{step} Te aviso cuando termine.", what(&r)));
+        }
+        self.cloud_resume(&r, &root, None)?;
+        Ok(match r.phase {
+            Phase::Ended => format!("Voy a traer el resultado de {}. Te aviso aquí.", what(&r)),
+            _ => format!("Retomo {}. Te aviso aquí cuando termine.", what(&r)),
+        })
+    }
+
+    /// Continues with a job that was already approved, from wherever it is.
+    fn cloud_resume(&self, r: &Record, root: &Path, branch: Option<String>) -> Result<(), String> {
+        let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
+        self.cloud_thread(&r.plan.run.destination, root, &what(r), || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
+            let branch = branch.or_else(|| Origin::of(db, &id).and_then(|origin| origin.branch));
+            attend(db, repo, &project, &id, branch.as_deref(), io)
+        }))
+    }
+
+    /// The approved start: everything it does comes after its audit row.
+    pub(in crate::aether) fn start_cloud_machine(&self, ask: Ask, ran: &mut bool) -> String {
+        let Ask(Approval::Start { plan, .. }) = ask.clone() else { return "No pude hacerlo: eso no corre en segundo plano".into() };
+        let summary = match &plan.job {
+            Job::Agent { profile, task } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
+            Job::Build { level: "release" } => format!("la compilación en «{}»", plan.machine()),
+            Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),
+        };
+        let (machine, root) = (plan.machine().to_owned(), plan.source.root.clone());
+        let started = self.cloud_thread(&machine, &root, &summary,
+            || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
+            move |line, ticket| line.run(ticket, |db, repo, io| {
+                let r = launch(db, repo, &plan, io)?;
+                attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io)
+            }));
+        match started {
+            Ok(()) => { *ran = true; format!("Empecé {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
+            Err(why) => format!("No pude hacerlo: {why}"),
+        }
+    }
+
+    fn cloud_thread(
+        &self, machine: &str, root: &Path, summary: &str, admit: impl FnOnce() -> Result<Option<(Arc<Memory>, String)>, String>,
+        work: impl FnOnce(&Line, &Ticket) -> Result<Option<Report>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let memory = self.assistant.memory().ok_or("no hay registro de auditoría; no se ejecuta nada sin dejar constancia")?;
+        let line = Line {
+            engine: self.me.get().cloned().unwrap_or_default(), link: self.cloud_link(), runner: self.runner.clone(), root: root.into(),
+            data: memory.live_data_dir().ok_or("no hay una carpeta de datos donde llevar el registro")?,
+        };
+        let ticket = self.background.start(AUDIT, &row(machine), summary, now_ms())?;
+        let audit = admit()?;
+        let failed = audit.clone();
+        let (sink, conversation, missions) = (self.sink.clone(), self.conversation_key(), self.missions.clone());
+        let summary = summary.to_owned();
+        std::thread::Builder::new().name("aether-cloud-machine".into()).spawn(move || {
+            let done = work(&line, &ticket);
+            if let Some((memory, id)) = &audit {
+                let ok = done.as_ref().is_ok_and(|report| report.as_ref().is_none_or(|report| report.ok));
+                let _ = memory.audit_update_status(id, if ok { "ok" } else { "failed" });
+            }
+            drop(ticket);
+            let text = match done {
+                Ok(None) => return,
+                Ok(Some(report)) => {
+                    if let Some(landed) = report.landed { settle(&mut missions.lock().unwrap(), landed); }
+                    report.text
+                }
+                Err(why) => format!("No pude seguir con {summary}: {why}"),
+            };
+            let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
+            Aether::emit_background_notice(&line.engine, &sink, conversation.as_deref(), text);
+        }).map_err(|_| {
+            if let Some((memory, id)) = failed { let _ = memory.audit_update_status(&id, "failed"); }
+            "no se pudo abrir el hilo para seguir el trabajo; no se inició nada"
+        })?;
+        Ok(())
+    }
+}
+
+/// The work that arrived is one more mission, so /diff, /merge and /discard take it.
+fn settle(missions: &mut Vec<Mission>, landed: Landed) {
+    let Landed { plan, profile, task } = landed;
+    if missions.iter().any(|m| m.request.plan.branch == plan.branch) { return; }
+    let id = plan.branch.rsplit('-').next().unwrap_or_default().to_owned();
+    missions.push(Mission {
+        request: MissionRequest {
+            id, plan, program: profile.into(), label: format!("{} en la nube", agent(profile)), reason: "lo pediste para la nube".into(), task,
+            note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(),
+            web_policy: crate::aether::mission_web::Policy::No,
+        },
+        hosted: String::new(), started_ms: now_ms(), settled: Some("su trabajo llegó de la nube".into()), failed: None, merged: None,
+        discarded: false, settled_ms: Some(now_ms()), ready: None,
+    });
+}

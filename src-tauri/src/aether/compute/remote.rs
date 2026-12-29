@@ -32,7 +32,7 @@ pub(super) enum Action<'a> { Start(&'a str), Status, Stop(&'a str), Suspend(&'a 
 
 pub(super) type Transport<'a> = dyn Fn(&Path, &Machine, &Value) -> Result<Value,String> + 'a;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     pub role: Role,

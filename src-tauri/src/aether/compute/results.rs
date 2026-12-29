@@ -183,6 +183,36 @@ pub(super) fn command(
         \nExportar un parche privado sin aplicarlo: /llevar parche {} {key}", b.commit, b.sha256, r.id())))
 }
 
+/// The checked work of a run, still outside the project.
+pub(super) struct Brought { pub bundle: Bundle, pub pack: PathBuf, pub patch: PathBuf, pub dir: PathBuf }
+
+/// Every step of a result in order, for a task whose card already said that its result would be brought. `None` when
+/// the agent changed nothing. What was already received is not asked for again.
+pub(super) fn bring(
+    db: &Store, repo: &Checkout<'_>, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Option<Brought>, String> {
+    let kind = Kind::for_record(r);
+    let target = kind.target(db, r)?;
+    let first = match kind { Kind::Completed => Action::Preview, Kind::Checkpoint => Action::Partial };
+    command(db, repo, r, first, now, request)?;
+    let dir = inventory::result_dir(db, r.id(), kind)?.ok_or(INVALID)?;
+    let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into()))?;
+    if bundle.files == 0 { return Ok(None); }
+    let key = kind.key(&bundle)?;
+    command(db, repo, r, Action::Collect(&key), now, request)?;
+    command(db, repo, r, Action::Patch(&key), now, request)?;
+    Ok(Some(Brought { pack: dir.join("result.pack"), patch: quarantine::patch_path(db, &bundle.run), dir, bundle }))
+}
+
+/// Where the result of a run is kept, and whether its offer says that nothing changed. `None` before its first request.
+pub(super) fn folder(db: &Store, r: &Record) -> Option<(PathBuf, bool)> {
+    let kind = Kind::for_record(r);
+    let target = kind.target(db, r).ok()?;
+    let dir = inventory::result_dir(db, r.id(), kind).ok()??;
+    let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into())).ok()?;
+    Some((dir, bundle.files == 0))
+}
+
 fn decode(b: &Bundle, offset: u64, size: usize, v: Value) -> Result<Vec<u8>, String> {
     let next = offset + size as u64;
     if !v.as_object().is_some_and(|o| o.len() == 10)

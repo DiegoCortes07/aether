@@ -1,0 +1,51 @@
+# Pedir trabajo a tu máquina desde el chat
+
+Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether elige la cuenta, averigua qué código falta allí y muestra una tarjeta. Un «sí» escrito cubre el envío, el arranque y la recogida del resultado.
+
+| Quiero… | Por ejemplo |
+|---|---|
+| Que un agente trabaje allí | «lanza a Claude en la nube para que arregle el parser» |
+| Compilar | «compila en la nube» |
+| Pasar todas las pruebas | «pasa las pruebas en la VM» |
+| Saber cómo va | «cómo va la nube», o `/nube` |
+| Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Parar | «para lo de la nube» |
+| Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
+
+Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
+
+## Antes del «sí»
+
+La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa.
+
+- **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
+- **Sin nombrar un agente** se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
+- **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether.
+- **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada.
+- **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
+
+Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. Solo puede cambiar la versión de un agente que se actualizó por su cuenta.
+
+## Mientras trabaja
+
+Sigue en segundo plano y puedes usar el chat. Cerrar Aether no para el trabajo: cuando vuelvas, pregunta cómo va y Aether lo retoma donde estaba.
+
+- Un agente tiene 4 horas como máximo y una compilación 2 horas y media. Si la VM se apaga antes, terminan 5 minutos antes que ella.
+- Cada cuenta hace un trabajo a la vez, y cada proyecto tiene un solo agente en la nube.
+- Si la máquina se reinicia y no reconoce el trabajo, Aether lo cierra allí para que no arranque más tarde, y te lo dice.
+- Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado.
+
+## Al terminar
+
+- **Un agente** deja su trabajo en una rama nueva con carpeta propia: un solo commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
+- **Un agente sin cuota** entrega lo que dejó a medias.
+- **Una compilación** deja sus cinco programas de Linux en la carpeta de datos de Aether, sin firmar y sin ejecutarlos.
+- **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
+
+Nada se reintenta solo ni pasa a este PC o a otra máquina.
+
+## Límites
+
+Se envían como mucho 256 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
+
+[`/compilar`](chat.md), [`/equipos`](equipos.md) y [`/llevar`](continuity.md) siguen sirviendo para hacer cada paso por separado.

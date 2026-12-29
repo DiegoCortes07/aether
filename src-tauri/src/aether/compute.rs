@@ -1,5 +1,6 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
 mod author;
+pub(super) mod auto;
 mod briefing;
 mod compile;
 mod continuity;
@@ -52,8 +53,8 @@ impl Aether {
         Ok(path)
     }
 
-    /// Only the direct chat command has this entry point. A model, startup,
-    /// notification or periodic refresh cannot approve a proposal.
+    /// Only the direct chat command has this entry point. What a model may ask for is `auto::chat`, where nothing starts
+    /// without a typed yes. Startup, a notification or a periodic refresh cannot approve a proposal.
     pub(crate) fn compute_command(&self, command: &str, args: &str, selected: Option<&str>) -> Result<String, String> {
         if command == "compilar" && (matches!(args,"ayuda" | "help") || (args.is_empty() && selected.is_none())) {
             return Ok(compile::help());

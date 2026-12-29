@@ -58,6 +58,76 @@ pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
     route(r)?.target.approved(r)
 }
 
+/// What an upload carries, as its card showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Contents { pub sha256:String, pub bytes:u64, pub commits:usize }
+
+/// Sends the code of a job whose card showed these contents. A cut is resumed with the same id; if it cannot be
+/// finished, it is closed here so it does not hold the machine: nothing runs from an upload.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transfer(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, machine:&str, commit:&str, base:Option<&str>, shown:&Contents,
+    now:&dyn Fn()->u64, request:&Transport<'_>, retry:&dyn Fn()->bool,
+) -> Result<(),String> {
+    let mut words = vec![machine,commit];
+    if let Some(base) = base { words.extend(["desde",base]); }
+    let mut r = propose(db,repo,project,&words,now())?;
+    let saved = route(&r)?;
+    if (&saved.manifest.sha256,saved.manifest.bytes,saved.commits) != (&shown.sha256,shown.bytes,shown.commits) {
+        db.request_stop(&r,now())?;
+        return Err("lo que habría que enviar ya no es lo que mostraba la tarjeta; pídelo otra vez".into());
+    }
+    let id = r.id().to_owned();
+    let _lock = exclusive(db,&r)?;
+    let mut last = Ok(());
+    for attempt in 0..4 {
+        if attempt > 0 && !retry() { break; }
+        let (key,resume) = (r.challenge().to_owned(),r.phase!=Phase::Proposed);
+        last = send(db,repo,r,resume,&saved.target.user,&key,now,request).map(|_| ());
+        r = db.lookup(project,&id)?;
+        match (r.phase,r.outcome) {
+            (Phase::Ended,Some(Outcome::Passed)) => return Ok(()),
+            (Phase::Ended,_) => return Err(refusal(&r)),
+            (Phase::Proposed,_) => break, // Nothing left this PC, and asking again would say the same.
+            _ => {}
+        }
+    }
+    close(db,&r,now())?;
+    Err(last.err().unwrap_or_else(|| "se cortó el envío del código y no se pudo retomar; no se inició nada".into()))
+}
+
+/// Closes the uploads to a machine that an earlier session of Aether left halfway: those of this project, and those of
+/// others that can no longer be resumed. One that is being sent now is left alone.
+pub(super) fn abandon(db:&mut Store, project:&str, machine:&str, now:u64) -> Result<(),String> {
+    for r in db.history(None,super::store::History::Transfer)? {
+        let run = &r.plan.run;
+        if r.phase==Phase::Ended || run.recipe.name!=RECIPE || run.destination!=machine
+            || (run.project!=project && now<run.permit.deadline_ms) { continue; }
+        let Ok(_lock) = exclusive(db,&r) else { continue };
+        close(db,&r,now)?;
+    }
+    Ok(())
+}
+
+fn close(db:&mut Store, r:&Record, now:u64) -> Result<Record,String> {
+    if r.phase==Phase::Proposed { return db.request_stop(r,now); }
+    db.observe(r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now)
+}
+
+/// A second process must not resume or close the same upload mid-frame.
+fn exclusive(db:&Store, r:&Record) -> Result<std::fs::File,String> {
+    let path = db.dir.join(format!(".upload-{}.lock",r.id()));
+    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
+    lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
+    Ok(lock)
+}
+
+fn refusal(r:&Record) -> String {
+    r.receipt.as_ref().and_then(|v| v["reason"].as_str()).and_then(super::controller::explanation)
+        .unwrap_or("la máquina no admite recibir el código de este proyecto; ejecuta otra vez el instalador en ella").into()
+}
+
 fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u64) -> Result<Record,String> {
     let (machine,tip,base) = match words {
         [id] => (*id,None,None),
@@ -269,16 +339,10 @@ pub(super) fn command(
     let r = db.lookup(project,id)?;
     if r.plan.run.recipe.name!=RECIPE || r.challenge()!=key || r.phase==Phase::Ended { return Err(CHANGED.into()); }
     db.writable()?;
-    // A second process must not resume or close the same upload mid-frame.
-    let path = db.dir.join(format!(".upload-{}.lock",r.id()));
-    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .open(path).map_err(|_| "no se pudo bloquear el envío")?;
-    lock.try_lock().map_err(|_| "otra ventana está enviando este paquete")?;
+    let _lock = exclusive(db,&r)?;
     if words[0]=="cancelar" {
         let _ = route(&r)?;
-        let result = if r.phase==Phase::Proposed { db.request_stop(&r,now())? } else {
-            db.observe(&r,Observation::Finished(Outcome::Incomplete,&json!({"local_only":true})),now())?
-        };
+        let result = close(db,&r,now())?;
         return show(&result,now());
     }
     send(db,repo,r,words[0]=="reanudar",words[3],key,now,request)

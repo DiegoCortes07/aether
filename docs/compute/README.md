@@ -4,6 +4,7 @@
 
 | Quiero… | Empieza por | ¿Sale algo del PC? |
 |---|---|---|
+| Compilar o usar un agente en mi máquina, hablando | [Pídelo en el chat](ask.md): «compila en la nube», «lanza a Claude en la nube para…» | Sí: los commits que muestra la tarjeta, después de tu «sí» |
 | Ver trabajos y recuperar una descarga | `/compilar` o `/compilar buscar <SHA>`, después `/compilar ver <id>` | No, hasta consultar o recoger |
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Preparar una VM de Google o de otro proveedor | `/equipos instalador`: [un archivo y una línea](vm-installer.md) | No al crear el archivo. Pegar la línea consulta la máquina por SSH |
@@ -14,7 +15,7 @@
 | Un equipo no responde | [Pérdida de contacto](lost-contact.md) y `/equipos baja <alias>` | No. Declarar la pérdida no detiene el trabajo ni libera la reserva |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
 
-Son órdenes directas del chat, no mensajes al modelo. Selecciona la sesión de tu proyecto. Si no hay una, indica la raíz absoluta, por ejemplo `/compilar @"C:\Proyectos\Mi aplicación" full`. En los ejemplos, sustituye los campos entre `< >`; no pegues tokens, claves privadas ni conversaciones. [Referencia de órdenes](chat.md).
+Las órdenes con `/` no pasan por el modelo. Selecciona la sesión de tu proyecto. Si no hay una, indica la raíz absoluta, por ejemplo `/compilar @"C:\Proyectos\Mi aplicación" full`. En los ejemplos, sustituye los campos entre `< >`; no pegues tokens, claves privadas ni conversaciones. [Referencia de órdenes](chat.md).
 
 ## 1. Obtener las dos plataformas de un commit publicado
 

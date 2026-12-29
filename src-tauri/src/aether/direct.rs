@@ -38,7 +38,7 @@ mod work;
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations in `work`, `mission`, `deliver`, and `resolve`. Those operations exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 36] = [
+const TOOLS: [&str; 37] = [
     super::mission_question::ASK, super::mission_question::READ,
     super::comparison::LAUNCH, super::comparison::SHOW,
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
@@ -47,6 +47,8 @@ const TOOLS: [&str; 36] = [
     "hide_agent", "unhide_agent", "hidden_agents",
     // `/folders` and `/folders forget`: the approved launch folders (`assistant::actions::folders`), typed-only.
     work::FOLDERS, work::FORGET_FOLDER, "cloud_integration",
+    // `/nube`: the machines of the user and their jobs, as the model reads them.
+    super::compute::auto::chat::TOOL,
     // `/roots`: the list, the model's `add_root` as a typed command, and the typed-only removal.
     roots::LIST, roots::ADD, roots::REMOVE,
     // `/prs`: the model's read-only `pr_status` (C5), through the same client, cache and offline rules.

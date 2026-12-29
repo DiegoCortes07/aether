@@ -148,6 +148,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
+        "cloud_machine" => ("Runs agents, builds and tests in the user's own cloud machine and brings the result. agent, build and cancel show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare"], "agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; cancel: stop a job; prepare: write the installer of a new or updated machine")),
+            ("folder", text("Absolute path of the project; only status may omit it")),
+            ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
+            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell"], "With agent: only the one the user named; omit it otherwise")),
+            ("level", one_of(&["release", "full"], "With build: release compiles, full runs every test; release by default")),
+            ("machine", text("Only when the user named one: a name that status lists")),
+            ("id", text("With result or cancel: the job, as status lists it; omit it for the latest")),
+        ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),
         "memory_projects" => ("Lists the project keys Engram knows.", &[], vec![

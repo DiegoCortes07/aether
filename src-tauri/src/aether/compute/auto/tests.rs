@@ -1,0 +1,551 @@
+use super::*;
+use crate::aether::{
+    compute::{
+        machines::{AgentProfile, Agents, MachineTrust, Probe},
+        remote::tests::Temp,
+        transfers, vm,
+    },
+    workspace::{pin_git_env, Runner, SystemRunner},
+};
+use aether_run::sha256;
+use std::{collections::BTreeMap, fs, process::Command, sync::{Mutex, MutexGuard}};
+
+const HOST: &str = "nube.invalid";
+const MINUTES: u64 = 60_000;
+
+type Account = (&'static str, &'static str, Role, &'static [(&'static str, &'static str)]);
+
+/// Two accounts of one VM: every agent in the first one, builds in the second.
+pub(super) const VM: &[Account] = &[
+    ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus"), ("agy", "gemini"), ("gentle-shell", "sonnet")]),
+    ("nube-compila", HOST, Role::Build, &[]),
+];
+
+/// A `RefCell` that a job can also reach from a thread of its own.
+#[derive(Default)]
+pub(super) struct Shared<T>(Mutex<T>);
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self { Self(Mutex::new(value)) }
+    pub fn borrow(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn set(&self, value: T) { *self.0.lock().unwrap() = value; }
+}
+impl<T: Copy> Shared<T> { pub fn get(&self) -> T { *self.0.lock().unwrap() } }
+impl<T: Default> Shared<T> { pub fn take(&self) -> T { std::mem::take(&mut *self.0.lock().unwrap()) } }
+
+/// A VM that answers what its node would, with real Git repositories at both ends.
+pub(super) struct Cloud {
+    temp: Temp,
+    pub pc: PathBuf,
+    pub project: String,
+    pub now: Shared<u64>,
+    /// Operation and account of every message.
+    pub seen: Shared<Vec<String>>,
+    pub said: Shared<Vec<String>>,
+    pub mirror: Shared<Vec<String>>,
+    pub sent: Shared<Vec<String>>,
+    /// What the machine says of its job from each moment on.
+    pub states: Shared<Vec<(u64, &'static str)>>,
+    /// Hosts and operations that get no answer.
+    pub silent: Shared<Vec<&'static str>>,
+    pub models: Shared<BTreeMap<&'static str, Vec<(&'static str, &'static str)>>>,
+    pub caps: Shared<Vec<&'static str>>,
+    pub closing: Shared<bool>,
+    pub answer: Shared<&'static str>,
+    pub log: Shared<String>,
+    /// The commit an agent left, its pack and how many files it changed.
+    work: Shared<Option<(String, Vec<u8>, u64)>>,
+    /// The hash of the last build it admitted: later messages about a build do not repeat it.
+    admitted: Shared<Value>,
+}
+
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    pin_git_env(&mut cmd);
+    let output = cmd.current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_ALLOW_PROTOCOL", "file").env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "user.name=Fixture", "-c", "user.email=test@invalid", "-c", "core.autocrlf=false"])
+        .args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn pin(id: &str) -> String {
+    let mut blob = 11u32.to_be_bytes().to_vec();
+    blob.extend(b"ssh-ed25519");
+    blob.extend(32u32.to_be_bytes());
+    blob.extend(sha256(id.as_bytes()).bytes().take(32));
+    format!("ssh-ed25519 {}", machines::b64_encode(&blob))
+}
+
+fn padded(bytes: &[u8]) -> String {
+    let mut data = machines::b64_encode(bytes);
+    while data.len() % 4 != 0 { data.push('='); }
+    data
+}
+
+pub(super) fn lab(accounts: &[Account]) -> (Cloud, Store) {
+    let temp = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    let pc = temp.0.join("app");
+    fs::create_dir_all(&pc).unwrap();
+    fs::create_dir(temp.0.join("data")).unwrap();
+    git(&pc, &["init", "--quiet", "--template=", "--initial-branch=main"]);
+    // As Git for Windows leaves it, and without a name to sign commits with.
+    for (key, value) in [("core.autocrlf", "true"), ("user.name", ""), ("user.email", "")] { git(&pc, &["config", key, value]); }
+    let mut db = Store::open(&temp.0.join("data")).unwrap();
+    machines::initialize(&db.conn).unwrap();
+    let project = db.project(&Checkout::new(&SystemRunner, &pc).project_key().unwrap()).unwrap();
+    let cloud = Cloud {
+        temp, pc, project, now: Shared::new(1000), seen: Default::default(), said: Default::default(), mirror: Default::default(),
+        sent: Default::default(), states: Shared::new(vec![(0, "running")]), silent: Default::default(), models: Default::default(),
+        caps: Shared::new(vec!["hello", "probe", "sources", "agent_answer", "log"]), closing: Shared::new(false),
+        answer: Shared::new("Listo."), log: Default::default(), work: Default::default(), admitted: Default::default(),
+    };
+    cloud.commit("README.md", "uno\n", "Primer commit");
+    for account in accounts { cloud.register(&db, *account); }
+    (cloud, db)
+}
+
+impl Cloud {
+    fn register(&self, db: &Store, (id, host, role, agents): Account) {
+        let key = db.dir.join(format!("{id}-key"));
+        machines::begin_pairing(&db.conn, id, host, id, 22, MachineTrust::Own, &pin(id), key.to_str(), 1).unwrap();
+        self.models.borrow_mut().insert(id, agents.to_vec());
+        let profiles: Agents = agents.iter().map(|(agent, model)| ((*agent).to_owned(), AgentProfile {
+            session_alias: "vm".into(), codex_version: "1.0".into(), model: (*model).into(),
+        })).collect();
+        machines::record_verified_probe(&db.conn, id, &Probe {
+            state_id: sha256(id.as_bytes()), boot_id: "b".repeat(64), stops_ms: None, host_key: pin(id), role: Some(role),
+            projects: vec![self.project.clone()], linux: true, x64: true, systemd_persistent: true, memory_mib: 16_000,
+            tools: tools(role, agents),
+        }, &profiles, None, 2).unwrap();
+        machines::set_grant(&db.conn, id, &self.project, role, true, 0, 3).unwrap();
+    }
+
+    pub fn commit(&self, file: &str, text: &str, subject: &str) -> String {
+        fs::create_dir_all(self.pc.join(file).parent().unwrap()).unwrap();
+        fs::write(self.pc.join(file), text).unwrap();
+        git(&self.pc, &["add", "."]);
+        git(&self.pc, &["commit", "--quiet", "-m", subject]);
+        git(&self.pc, &["rev-parse", "HEAD"])
+    }
+
+    /// What the agent changes, in a clone that shares nothing with this PC.
+    pub fn leaves(&self, files: &[(&str, &str)]) {
+        let base = git(&self.pc, &["rev-parse", "HEAD"]);
+        let far = self.temp.0.join("far");
+        git(&self.temp.0, &["clone", "--quiet", "--no-hardlinks", self.pc.to_str().unwrap(), "far"]);
+        for (file, text) in files {
+            fs::create_dir_all(far.join(file).parent().unwrap()).unwrap();
+            fs::write(far.join(file), text).unwrap();
+        }
+        git(&far, &["add", "."]);
+        git(&far, &["commit", "--quiet", "-m", "sealed"]);
+        let commit = git(&far, &["rev-parse", "HEAD"]);
+        let pack = SystemRunner.local_compute_pack(&far, &commit, Some(&base)).unwrap();
+        *self.work.borrow_mut() = Some((commit, pack, files.len() as u64));
+    }
+
+    pub fn then(&self, minutes: u64, state: &'static str) { self.states.borrow_mut().push((self.now.get() + minutes * MINUTES, state)); }
+
+    fn state(&self) -> &'static str {
+        self.states.borrow().iter().rfind(|(at, _)| *at <= self.now.get()).unwrap().1
+    }
+
+    pub fn with<T>(&self, run: impl FnOnce(&Io<'_>) -> T) -> T {
+        run(&Io {
+            now: &|| self.now.get(),
+            request: &|_, machine, body| self.reply(machine, body),
+            wait: &|time| { self.now.set(self.now.get() + time.as_millis() as u64); !self.closing.get() },
+            say: &|text| self.said.borrow_mut().push(text.into()),
+        })
+    }
+
+    /// Everything from a request in the chat to its last answer.
+    pub fn run(&self, db: &mut Store, work: &Work) -> Record {
+        let repo = Checkout::new(&SystemRunner, &self.pc);
+        let plan = self.with(|io| prepare(db, &repo, &self.project, work, None, io)).unwrap();
+        let r = self.with(|io| launch(db, &repo, &plan, io)).unwrap();
+        match self.with(|io| follow(db, &repo, &self.project, r.id(), io)).unwrap() {
+            End::Done(r) | End::Lost(r) => r,
+            End::Silent(_) | End::Closing => panic!("the job is still open"),
+        }
+    }
+
+    pub fn reply(&self, machine: &Machine, body: &Value) -> Result<Value, String> {
+        let op = body["op"].as_str().unwrap();
+        self.seen.borrow_mut().push(format!("{op} {}", machine.id));
+        let state = self.state();
+        if op == "start" { self.admitted.set(body["spec_sha"].clone()); }
+        if state == "off" || self.silent.borrow().iter().any(|quiet| *quiet == op || *quiet == machine.host) {
+            return Err("remote outcome unknown: the connection was cut".into());
+        }
+        Ok(match self.result(machine, op, state, body) {
+            Ok(mut result) => {
+                if !matches!(op, "hello" | "probe" | "sources" | "put") {
+                    let hash = if body["spec_sha"].is_null() { self.admitted.borrow().clone() } else { body["spec_sha"].clone() };
+                    let mut named = vec![("run", body["run"].clone()), ("attempt", json!(1))];
+                    // The first answer to a build only says that it was accepted.
+                    if op != "start" { named.extend([("epoch", body["epoch"].clone()), ("spec_sha", hash)]); }
+                    for (name, value) in named { if result.get(name).is_none() { result[name] = value; } }
+                }
+                json!({"rid":body["rid"], "ok":true, "result":result})
+            }
+            Err((code, reason)) => json!({"rid":body["rid"], "ok":false, "error":{"code":code, "reason":reason}}),
+        })
+    }
+
+    fn result(&self, machine: &Machine, op: &str, state: &str, body: &Value) -> Result<Value, (&'static str, &'static str)> {
+        let agent = |state: &str, reason: Value, exit: Value| Ok(json!({
+            "state":state, "reason":reason, "exit_code":exit, "quota_until_ms":null,
+        }));
+        let build = |state: &str, outcome: Value, exit: Value| Ok(json!({"state":state, "outcome":outcome, "exit_code":exit}));
+        match op {
+            "hello" | "probe" => Ok(self.describe(machine, op)),
+            "sources" => {
+                let asked = |known: &Shared<Vec<String>>| -> Vec<Value> {
+                    body["commits"].as_array().unwrap().iter().filter(|c| known.borrow().iter().any(|k| k == c.as_str().unwrap())).cloned().collect()
+                };
+                Ok(json!({"project":body["project"], "mirror":asked(&self.mirror), "sent":asked(&self.sent)}))
+            }
+            "put" => {
+                let upload = &body["upload"];
+                let data = upload["data"].as_str().unwrap();
+                let size = if data.is_empty() { 0 } else { machines::b64_decode(data).unwrap().len() as u64 };
+                let next = upload["offset"].as_u64().unwrap() + size;
+                let complete = json!(next) == upload["bytes"];
+                if complete { self.sent.borrow_mut().push(upload["commit"].as_str().unwrap().into()); }
+                let mut result = json!({"next_offset":next, "complete":complete});
+                for name in ["project", "commit", "run", "sha256", "bytes"] { result[name] = upload[name].clone(); }
+                Ok(result)
+            }
+            "agent_start" => agent("accepted", Value::Null, Value::Null),
+            "agent_status" => match state {
+                "completed" => agent("ended", json!("completed"), json!(0)),
+                "failed" => agent("ended", json!("agent_failed"), json!(1)),
+                "quota" => agent("waiting", json!("quota"), json!(1)),
+                "lost" => Err(("conflict", "attempt_identity_mismatch")),
+                _ => agent("running", Value::Null, Value::Null),
+            },
+            "agent_suspend" => agent("suspended", json!("quota_checkpoint"), json!(1)),
+            "agent_cancel" => agent("ended", json!("cancelled"), Value::Null),
+            "agent_answer" => Ok(json!({"text":*self.answer.borrow(), "failed":state == "failed", "cut":false})),
+            "agent_result" | "agent_checkpoint" => Ok(self.offer(body)),
+            "agent_recv" | "agent_checkpoint_recv" => {
+                let work = self.work.borrow();
+                let bytes = &work.as_ref().unwrap().1;
+                Ok(json!({"sha256":body["sha256"], "offset":0, "data":padded(bytes), "chunk_sha256":sha256(bytes),
+                    "next_offset":bytes.len(), "complete":true}))
+            }
+            "start" => Ok(json!({"state":"accepted"})),
+            "status" => match state {
+                "completed" => build("ended", json!("ok"), json!(0)),
+                "failed" => build("ended", json!("failed"), json!(1)),
+                "lost" => Err(("not_found", "attempt_not_found")),
+                _ => build("running", Value::Null, Value::Null),
+            },
+            "cancel" => {
+                let mut result = build("ended", json!("refused"), Value::Null)?;
+                result["spec_sha"] = Value::Null;
+                Ok(result)
+            }
+            "log" => Ok(json!({"text":*self.log.borrow(), "cut":false})),
+            "recv" => {
+                let bytes = format!("bytes of {}", body["file"].as_str().unwrap()).into_bytes();
+                Ok(json!({"file":body["file"], "offset":0, "chunk_bytes":bytes.len(), "chunk_sha256":sha256(&bytes),
+                    "total_bytes":bytes.len(), "sha256":sha256(&bytes), "data_b64":padded(&bytes)}))
+            }
+            _ => panic!("unexpected {op}"),
+        }
+    }
+
+    fn describe(&self, machine: &Machine, op: &str) -> Value {
+        let agents = self.models.borrow()[machine.id.as_str()].clone();
+        let role = if agents.is_empty() { Role::Build } else { Role::Agent };
+        let mut result = json!({"machine":machine.id, "state_id":sha256(machine.id.as_bytes()), "boot_id":"b".repeat(64),
+            "now_ms":self.now.get(), "source":vm::node_source()});
+        let more = if op == "hello" { json!({"use":1, "min":1, "max":1, "caps":*self.caps.borrow()}) } else {
+            json!({"role":if role == Role::Build { "build" } else { "agent" }, "projects":[self.project], "linux":true, "arch":"x64",
+                "systemd_persistent":true, "memory_mib":16_000, "tools":tools(role, &agents), "network":role == Role::Agent, "spending":false})
+        };
+        for (name, value) in more.as_object().unwrap() { result[name] = value.clone(); }
+        if op == "probe" && role == Role::Agent {
+            result["agents"] = agents.iter().map(|(id, model)| ((*id).to_owned(), json!({"session_alias":"vm", "version":"1.0", "model":model})))
+                .collect::<serde_json::Map<_, _>>().into();
+            if let Some((_, model)) = agents.iter().find(|(id, _)| *id == "codex") {
+                for (name, value) in [("session_alias", "vm"), ("codex_version", "1.0"), ("model", *model)] { result[name] = json!(value); }
+            }
+        }
+        result
+    }
+
+    fn offer(&self, body: &Value) -> Value {
+        let base = git(&self.pc, &["rev-parse", "HEAD"]);
+        let (commit, pack, files) = self.work.borrow().clone().unwrap_or((base.clone(), Vec::new(), 0));
+        json!({"version":1, "run":body["run"], "attempt":1, "epoch":body["epoch"], "spec_sha":body["spec_sha"], "project":self.project,
+            "base":base, "commit":commit, "files":files, "bytes":pack.len(), "sha256":sha256(&pack)})
+    }
+}
+
+fn tools(role: Role, agents: &[(&str, &str)]) -> Vec<String> {
+    let mut found = vec!["git", "aether-node"];
+    match role {
+        Role::Build => found.extend(["node", "npm", "cargo", "rustc"]),
+        Role::Agent => found.extend(agents.iter().map(|(id, _)| *id)),
+    }
+    found.into_iter().map(str::to_owned).collect()
+}
+
+fn ask(cloud: &Cloud, db: &mut Store, work: &Work, wanted: Option<&str>) -> Result<Plan, String> {
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    cloud.with(|io| prepare(db, &repo, &cloud.project, work, wanted, io))
+}
+
+fn start(cloud: &Cloud, db: &mut Store, plan: &Plan) -> Result<Record, String> {
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    cloud.with(|io| launch(db, &repo, plan, io))
+}
+
+fn watch(cloud: &Cloud, db: &mut Store, r: &Record) -> End {
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    cloud.with(|io| follow(db, &repo, &cloud.project, r.id(), io)).unwrap()
+}
+
+#[test]
+fn a_card_shows_what_would_run_and_leaves_no_trace_until_its_yes() {
+    let (cloud, mut db) = lab(VM);
+    let commit = cloud.commit("parser.rs", "fn parse() {}\n", "Añade el parser");
+    fs::write(cloud.pc.join("README.md"), "sin guardar\n").unwrap();
+    let work = Work::agent(Some("Claude Code"), "Arregla  el\nparser").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+    assert_eq!(plan.job, Job::Agent { profile: "claude", task: "Arregla el parser".into() });
+    assert_eq!((plan.machine(), &plan.source.commit, plan.source.dirty), ("nube", &commit, true));
+    assert_eq!((plan.source.branch.as_deref(), plan.source.subject.as_str()), (Some("main"), "Añade el parser"));
+    let send = plan.send.as_ref().unwrap();
+    assert_eq!((send.base.as_ref(), send.contents.commits), (None, 2));
+    assert!(send.contents.bytes > 0 && plan.danger().is_empty() && !plan.outdated && !plan.cut_short);
+    assert!(db.list(Some(&cloud.project)).unwrap().is_empty());
+
+    cloud.seen.take();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "put nube", "put nube", "agent_start nube"]);
+    assert_eq!((r.phase, r.agent()), (Phase::Active, Some("claude")));
+    // Another one would have to wait for this one, and the machine is not even asked.
+    cloud.seen.take();
+    let refused = ask(&cloud, &mut db, &work, None).unwrap_err();
+    assert!(refused.contains("Claude") && refused.contains(&r.id()[..8]), "{refused}");
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn only_the_code_the_machine_lacks_is_sent() {
+    let (cloud, mut db) = lab(VM);
+    let first = git(&cloud.pc, &["rev-parse", "HEAD"]);
+    let second = cloud.commit("a.txt", "a\n", "Dos");
+    let third = cloud.commit("b.txt", "b\n", "Tres");
+    let work = Work::agent(None, "Revisa").unwrap();
+    // A commit that was only sent works as a start, never as a base: the machine keeps it apart from its mirror.
+    *cloud.mirror.borrow_mut() = vec![first.clone()];
+    *cloud.sent.borrow_mut() = vec![second.clone()];
+    let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
+    assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&first), 2));
+    cloud.mirror.borrow_mut().push(second.clone());
+    let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
+    assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&second), 1));
+    cloud.sent.borrow_mut().push(third);
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    assert!(plan.send.is_none());
+    cloud.seen.take();
+    start(&cloud, &mut db, &plan).unwrap();
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "agent_start nube"]);
+}
+
+#[test]
+fn an_unnamed_task_goes_to_the_first_agent_ready_and_a_machine_that_is_off_is_asked_once() {
+    const TWO: &[Account] = &[
+        ("casa", "casa.invalid", Role::Agent, &[("gentle-shell", "sonnet")]),
+        ("casa-2", "casa.invalid", Role::Agent, &[("claude", "opus")]),
+        ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus")]),
+    ];
+    let (cloud, mut db) = lab(TWO);
+    let any = Work::agent(None, "Revisa").unwrap();
+    assert_eq!(ask(&cloud, &mut db, &any, None).unwrap().job, Job::Agent { profile: "gentle-shell", task: "Revisa".into() });
+    // By the name of the machine, which is also the start of the name of its accounts.
+    let only = ask(&cloud, &mut db, &any, Some("nube")).unwrap();
+    assert_eq!((only.machine(), &only.job), ("nube", &Job::Agent { profile: "claude", task: "Revisa".into() }));
+    let codex = Work::agent(Some("codex"), "Revisa").unwrap();
+    assert_eq!(ask(&cloud, &mut db, &codex, None).unwrap().machine(), "nube");
+
+    cloud.silent.borrow_mut().push("casa.invalid");
+    cloud.seen.take();
+    let plan = ask(&cloud, &mut db, &any, None).unwrap();
+    assert_eq!(plan.machine(), "nube");
+    assert_eq!(*cloud.seen.borrow(), ["hello casa", "hello nube", "probe nube", "sources nube"]);
+    cloud.silent.borrow_mut().push(HOST);
+    let why = ask(&cloud, &mut db, &any, None).unwrap_err();
+    assert!(why.contains("«casa» no responde") && why.contains("enciéndela en Google Cloud"), "{why}");
+}
+
+#[test]
+fn whoever_cannot_help_says_why_and_what_to_do() {
+    let agent = Work::agent(Some("antigravity"), "Revisa").unwrap();
+    let build = Work::Build { level: "full" };
+    let (cloud, mut db) = lab(&[]);
+    assert!(ask(&cloud, &mut db, &agent, None).unwrap_err().contains("todavía no hay ninguna máquina preparada"));
+    assert!(ask(&cloud, &mut db, &build, None).unwrap_err().contains(SCRIPT));
+
+    cloud.commit(SCRIPT, "// verify\n", "Verificación");
+    cloud.register(&db, ("nube", HOST, Role::Agent, &[("codex", "gpt")]));
+    assert!(ask(&cloud, &mut db, &build, None).unwrap_err().contains("16 GB de memoria"));
+    assert!(ask(&cloud, &mut db, &agent, Some("otra")).unwrap_err().contains("«otra»"));
+    let why = ask(&cloud, &mut db, &agent, None).unwrap_err();
+    assert!(why.contains("Antigravity no está listo") && why.contains("están listos: Codex"), "{why}");
+    let codex = Work::agent(Some("codex"), "Revisa").unwrap();
+    let revision = |db: &Store| machines::get(&db.conn, "nube").unwrap().unwrap().revision;
+    machines::pause(&db.conn, "nube", revision(&db), 5).unwrap();
+    assert!(ask(&cloud, &mut db, &codex, None).unwrap_err().contains("/equipos reanudar nube"));
+    machines::resume(&db.conn, "nube", revision(&db), 6).unwrap();
+    *cloud.caps.borrow_mut() = vec!["hello", "probe"];
+    assert!(ask(&cloud, &mut db, &codex, None).unwrap_err().contains("anterior a este"));
+    let grant = machines::get_grant(&db.conn, "nube", &cloud.project).unwrap().revision;
+    machines::set_grant(&db.conn, "nube", &cloud.project, Role::Agent, false, grant, 7).unwrap();
+    assert!(ask(&cloud, &mut db, &codex, None).unwrap_err().contains("todavía no conocen este proyecto"));
+    assert!(db.list(Some(&cloud.project)).unwrap().is_empty());
+}
+
+#[test]
+fn what_changed_after_the_card_starts_nothing() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("claude"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    // Another model or account is another agreement, and the code did not leave this PC either.
+    cloud.models.borrow_mut().insert("nube", vec![("claude", "haiku")]);
+    cloud.seen.take();
+    let why = start(&cloud, &mut db, &plan).unwrap_err();
+    assert!(!cloud.seen.borrow().iter().any(|op| op.starts_with("put") || op.starts_with("agent_start")), "{why}");
+
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    let grant = machines::get_grant(&db.conn, "nube", &cloud.project).unwrap().revision;
+    let off = machines::set_grant(&db.conn, "nube", &cloud.project, Role::Agent, false, grant, 7).unwrap();
+    assert!(start(&cloud, &mut db, &plan).is_err());
+    machines::set_grant(&db.conn, "nube", &cloud.project, Role::Agent, true, off, 8).unwrap();
+    assert_eq!(start(&cloud, &mut db, &plan).unwrap_err(), CHANGED);
+    // The project moved on: the card talked about one commit, and that one is still there.
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    cloud.commit("README.md", "dos\n", "Otro");
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    assert_eq!(r.plan.run.source_sha, plan.source.commit);
+}
+
+#[test]
+fn the_code_continues_after_a_cut_and_nothing_runs_without_it() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("codex"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    cloud.silent.borrow_mut().push("put");
+    let why = start(&cloud, &mut db, &plan).unwrap_err();
+    assert!(why.contains("no se inició nada"), "{why}");
+    assert!(!cloud.seen.borrow().iter().any(|op| op.starts_with("agent_start")));
+    // The upload that failed does not hold the account.
+    cloud.silent.take();
+    assert_eq!(start(&cloud, &mut db, &plan).unwrap().phase, Phase::Active);
+}
+
+#[test]
+fn a_job_is_followed_until_its_machine_closes_it() {
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    // Forty minutes with a cut in the middle.
+    cloud.then(10, "off");
+    cloud.then(20, "running");
+    cloud.then(40, "completed");
+    let begun = cloud.now.get();
+    let End::Done(r) = watch(&cloud, &mut db, &r) else { panic!("it ended") };
+    assert_eq!(r.outcome, Some(Outcome::Passed));
+    assert!(cloud.now.get() - begun >= 40 * MINUTES);
+    let said = cloud.said.borrow();
+    for text in ["comprobando la máquina", "arrancando el trabajo", "el agente trabaja", "esperando respuesta de la máquina"] {
+        assert!(said.iter().any(|line| line == text), "{text}: {said:?}");
+    }
+    assert!(said.iter().any(|line| line.starts_with("enviando el código (")), "{said:?}");
+    assert!(!cloud.seen.borrow().iter().any(|op| op.starts_with("agent_cancel")));
+}
+
+#[test]
+fn a_job_its_machine_no_longer_knows_is_closed_there_once() {
+    for level in [None, Some("full")] {
+        let (cloud, mut db) = lab(VM);
+        cloud.commit(SCRIPT, "// verify\n", "Verificación");
+        let work = level.map_or_else(|| Work::agent(None, "Revisa").unwrap(), |level| Work::Build { level });
+        // The order was lost on its way, so nobody knows whether it runs.
+        cloud.silent.borrow_mut().push(if level.is_some() { "start" } else { "agent_start" });
+        let plan = ask(&cloud, &mut db, &work, None).unwrap();
+        let r = start(&cloud, &mut db, &plan).unwrap();
+        assert_eq!(r.phase, Phase::Uncertain);
+        cloud.then(0, "lost");
+        let begun = cloud.now.get();
+        let End::Lost(r) = watch(&cloud, &mut db, &r) else { panic!("it was closed") };
+        assert_eq!((r.phase, r.outcome), (Phase::Ended, Some(Outcome::Cancelled)));
+        assert!((LOST_MS..2 * LOST_MS).contains(&(cloud.now.get() - begun)));
+        let stops = cloud.seen.borrow().iter().filter(|op| op.contains("cancel")).count();
+        assert_eq!(stops, 1);
+        // The account is free again.
+        assert!(occupied(&db, plan.machine()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn nobody_waits_for_ever_for_a_machine_that_is_off() {
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    cloud.then(0, "off");
+    let begun = cloud.now.get();
+    let End::Silent(r) = watch(&cloud, &mut db, &r) else { panic!("nobody answers") };
+    assert!((SILENT_MS..SILENT_MS + 2 * MINUTES).contains(&(cloud.now.get() - begun)));
+    assert_ne!(r.phase, Phase::Ended);
+    // It is still there for whoever asks after turning the machine on again.
+    cloud.then(0, "completed");
+    let End::Done(r) = watch(&cloud, &mut db, &r) else { panic!("it had ended") };
+    assert_eq!(r.outcome, Some(Outcome::Passed));
+
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    cloud.closing.set(true);
+    assert!(matches!(watch(&cloud, &mut db, &r), End::Closing));
+}
+
+#[test]
+fn a_task_is_one_line_for_a_known_agent_and_never_a_forbidden_one() {
+    let named = |name| Work::agent(Some(name), "Revisa");
+    for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("Gentle Shell", "gentle-shell")] {
+        assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into() });
+    }
+    assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into() });
+    assert!(named("gemini").unwrap_err().contains("gentle-shell"));
+    assert!(Work::agent(None, " \n ").is_err());
+    assert!(Work::agent(None, &"palabra ".repeat(600)).unwrap_err().contains("4096"));
+}
+
+#[test]
+fn builds_and_agents_of_a_vm_do_not_wait_for_each_other() {
+    let (cloud, mut db) = lab(VM);
+    cloud.commit(SCRIPT, "// verify\n", "Verificación");
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    start(&cloud, &mut db, &plan).unwrap();
+    let build = Work::Build { level: "release" };
+    let plan = ask(&cloud, &mut db, &build, None).unwrap();
+    assert_eq!((plan.machine(), &plan.job), ("nube-compila", &Job::Build { level: "release" }));
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    assert_eq!(open(&db, &cloud.project).unwrap().len(), 2);
+    let busy = ask(&cloud, &mut db, &build, None).unwrap_err();
+    assert!(busy.contains("ocupada") && busy.contains(&r.id()[..8]), "{busy}");
+    assert_eq!(transfers::FILES.len(), 5);
+}

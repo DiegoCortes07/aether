@@ -484,6 +484,8 @@ enum Op {
     GlobalAgents(Box<dispatch::global::GlobalAgentsOp>),
     /// One explicitly confirmed cloud-integration operation.
     Cloud(Box<cloud::Plan>),
+    /// An agent or a build in a machine of the user, or stopping one.
+    CloudMachine(Box<compute::auto::chat::Ask>),
 }
 
 impl Op {
@@ -523,6 +525,7 @@ impl Op {
             Op::Pilot(_) => pilot::AUDIT,
             Op::GlobalAgents(g) => g.kind(),
             Op::Cloud(_) => "aether_cloud_integration",
+            Op::CloudMachine(_) => compute::auto::chat::AUDIT,
         }
     }
     fn target(&self) -> String {
@@ -561,13 +564,14 @@ impl Op {
             Op::Pilot(p) => p.target(),
             Op::GlobalAgents(g) => g.target(),
             Op::Cloud(p) => p.target(),
+            Op::CloudMachine(ask) => ask.target(),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::Cloud(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::EditsOn | Op::WorktreeRead { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::Cloud(_) | Op::CloudMachine(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
-    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::Process(_) | Op::ResolveMission(_)) }
+    fn runs_in_background(&self) -> bool { matches!(self, Op::CloudMachine(ask) if ask.starts()) || matches!(self, Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) | Op::Publish(_) | Op::Process(_) | Op::ResolveMission(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -840,6 +844,9 @@ pub struct Aether {
     transcript_roots: Arc<Mutex<Option<Vec<PathBuf>>>>,
     #[cfg(test)]
     retained_get: Mutex<Option<RetainedGetter>>,
+    /// The machine of the user in tests: unset, a message leaves by SSH.
+    #[cfg(test)]
+    cloud_link: Mutex<Option<compute::auto::chat::Link>>,
     /// The seam of the engine's native runner in tests: unset, no engine has one (a test never finds a real CLI).
     #[cfg(test)]
     native_runner_for: Mutex<Option<NativeRunnerFor>>,
@@ -2228,6 +2235,7 @@ fn op_summary(op: &Op) -> String {
         Op::Pilot(p) => p.summary(),
         Op::GlobalAgents(g) => g.summary(),
         Op::Cloud(p) => p.summary(),
+        Op::CloudMachine(ask) => ask.summary(),
         Op::Run(r) => run_summary(r),
         Op::Process(plan) => plan.summary(),
     }
@@ -2259,6 +2267,7 @@ fn op_details(op: &Op) -> String {
         Op::Pipeline(p) => p.details(),
         Op::Workbench(b) => b.details(),
         Op::Cloud(p) => format!(":\n{}", p.details()),
+        Op::CloudMachine(ask) => ask.details(),
         Op::Run(r) => {
             let project = clean(&r.project.to_string_lossy(), 200);
             let mut details = match &r.declared {
@@ -2309,6 +2318,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::Pilot(p) => p.parts(),
         Op::GlobalAgents(g) => g.parts(),
         Op::Cloud(p) => p.parts(),
+        Op::CloudMachine(ask) => ask.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -2495,7 +2505,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -4106,6 +4116,7 @@ impl Aether {
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
             let cloud = cloud_guide::prompt_for(user);
+            let machine = self.cloud_machine_prompt(user);
             let local = self.local_checks.guide(original);
             let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
@@ -4132,7 +4143,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{local}{resume}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{machine}{local}{resume}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -5571,6 +5582,7 @@ impl Aether {
             github_ci::PR_TOOL => self.pr_status_tool(call, budget),
             github_ci::LOG_TOOL => self.ci_failure_log_tool(call, budget),
             "cloud_integration" => self.cloud_tool(call, budget),
+            compute::auto::chat::TOOL => self.cloud_machine_tool(call),
             image_reading::TOOL => self.look_at_image_tool(call, budget),
             mcp_tools::LIST_TOOL => self.mcp_list_tool(call, budget),
             mcp_tools::DESCRIBE_TOOL => self.mcp_describe_tool(call, budget),
@@ -6496,6 +6508,7 @@ impl Aether {
             };
         }
         if let Op::ResolveMission(r) = op { return self.start_integrator(*r, ran); }
+        if let Op::CloudMachine(ask) = op { return self.start_cloud_machine(*ask, ran); }
         if matches!(op, Op::AgentIntegration(_)) { return self.start_agent_integration(op, ran); }
         let summary = op_summary(&op);
         // One at a time per repository, whatever branches each one names.
@@ -6709,6 +6722,9 @@ impl Aether {
         {
             return Err("Cloud Integration requiere tu confirmación escrita vigente y no puede ejecutarse en modo plan ni después de detener AETHER; no hice nada".into());
         }
+        if matches!(op, Op::CloudMachine(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("trabajar en tu máquina de la nube requiere tu confirmación escrita y vigente, fuera del modo plan; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
@@ -6739,6 +6755,7 @@ impl Aether {
             Op::Pilot(p) => p.audit_payload(),
             Op::GlobalAgents(g) => g.audit_payload(),
             Op::Cloud(p) => format!("{}\n{}", p.summary(), p.details()),
+            Op::CloudMachine(ask) => clean(&crate::assistant::redact(&format!("{}{}", ask.summary(), ask.details())), 2_000),
             Op::MissionQuestion(q) => q.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
@@ -6824,6 +6841,7 @@ impl Aether {
             Op::Pilot(p) => self.pilot_open(p),
             Op::GlobalAgents(g) => self.execute_global_agents(g),
             Op::Cloud(plan) => self.execute_cloud(plan, memory),
+            Op::CloudMachine(ask) => self.run_cloud_stop(ask),
         }
     }
 

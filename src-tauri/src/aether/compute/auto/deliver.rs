@@ -1,0 +1,265 @@
+//! What a finished job leaves in this PC: the work of an agent in a branch of its own, the files of a build, or the
+//! reason why there is nothing. Whatever an agent or a tool wrote is quoted; it is never told as a fact.
+use super::{suspension, Io};
+use crate::{
+    aether::{background::elapsed, dispatch::worktree, workspace::Runner},
+    assistant::clean,
+};
+use crate::aether::compute::{
+    compile::storage, continuity::{self, Query}, controller, loss, node, private, quarantine,
+    results::{self, Brought}, source::Checkout, store::{Outcome, Record, Store}, transfers::{self, Copy},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{io::Write, path::{Path, PathBuf}, time::Duration};
+
+#[cfg(test)]
+mod tests;
+
+/// Left next to the received result once it is in a branch.
+const MARK: &str = "delivered.json";
+const RETRY: Duration = Duration::from_secs(10);
+
+#[derive(Serialize, Deserialize)]
+struct Mark { branch: String, path: PathBuf, slug: String, source: Option<String> }
+
+pub(in crate::aether::compute) struct Report {
+    pub ok: bool,
+    pub text: String,
+    pub landed: Option<Landed>,
+}
+
+/// The work of an agent in a branch and a folder of its own, that nobody merged.
+pub(in crate::aether::compute) struct Landed {
+    pub plan: worktree::Plan,
+    pub profile: &'static str,
+    pub task: String,
+}
+
+impl Report {
+    fn new(ok: bool, text: String) -> Self { Self { ok, text, landed: None } }
+}
+
+/// `branch` is the one the folder had when the job was asked for. `lost` says that Aether closed the job because its
+/// machine no longer knew it, not because someone cancelled it.
+pub(in crate::aether::compute) fn report(
+    db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost: bool, io: &Io<'_>,
+) -> Result<Report, String> {
+    if r.agent().is_some() { agent(db, repo, r, branch, lost, io) } else { build(db, r, lost, io) }
+}
+
+fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost: bool, io: &Io<'_>) -> Result<Report, String> {
+    let who = r.agent_name();
+    if r.outcome == Some(Outcome::Passed) && r.stop_requested {
+        return Ok(Report::new(false, format!("{who} terminó en la nube justo cuando se canceló, y de un encargo cancelado no se trae nada.")));
+    }
+    let partial = r.outcome == Some(Outcome::Incomplete) && suspension::target(db, r).is_ok();
+    if r.outcome != Some(Outcome::Passed) && !partial {
+        return Ok(Report::new(false, format!("{who} no terminó en la nube: {}.{}", failure(r, lost), said(db, r, io))));
+    }
+    (io.say)("trayendo el resultado");
+    let brought = again(io, || results::bring(db, repo, r, io.now, io.request))?;
+    let how = if partial { format!("{who} agotó su cuota en la nube tras {}. Esto es lo que dejó a medias", took(r)) }
+        else { format!("{who} terminó en la nube en {}", took(r)) };
+    let said = said(db, r, io);
+    let Some(brought) = brought else {
+        return Ok(Report::new(!partial, format!("{how}: no cambió ningún archivo.{said}")));
+    };
+    let (task, profile) = (continuity::summary(r)?, r.agent().unwrap_or_default());
+    if let Some(mark) = delivered(&brought.dir) {
+        let tip = git(repo.runner, repo.root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", mark.branch)]);
+        if tip.is_err() {
+            return Ok(Report::new(true, format!("{how}. La rama {} donde quedó su trabajo ya no existe; sus cambios siguen en {}.{said}",
+                mark.branch, brought.patch.display())));
+        }
+        let plan = worktree::Plan {
+            repo: repo.root.into(), path: mark.path, branch: mark.branch, slug: mark.slug, commit_base: brought.bundle.base,
+            source_branch: mark.source, folder_reason: None,
+        };
+        let text = format!("{how}. Su trabajo ya estaba en la rama {}.{said}", plan.branch);
+        // Its folder may be gone while the branch stays.
+        let landed = worktree::registered(repo.runner, &plan).is_ok().then_some(Landed { plan, profile, task });
+        return Ok(Report { ok: true, text, landed });
+    }
+    let plan = land(db, repo, r, &brought, &task, branch)
+        .map_err(|why| format!("{how}, pero no pude ponerlo en una rama: {why}. Sus cambios están en {}", brought.patch.display()))?;
+    let files = match brought.bundle.files { 1 => "1 archivo".into(), n => format!("{n} archivos") };
+    let text = format!("{how}. Cambió {files}, en la rama {} y sin unir a nada.{said}\nPara verlo: /diff {1}. Para unirlo: /merge {1}",
+        plan.branch, plan.slug);
+    Ok(Report { ok: true, text, landed: Some(Landed { plan, profile, task }) })
+}
+
+fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {
+    let release = r.plan.run.recipe.name == "release";
+    let what = if release { "La compilación" } else { "La verificación con pruebas" };
+    let of = format!("del commit {:.7}", r.plan.run.source_sha);
+    if r.outcome != Some(Outcome::Passed) {
+        // Only a build that ran has something to show.
+        let log = if r.outcome == Some(Outcome::Failed) { storage::log(db, r, (io.now)(), io.request).unwrap_or_default() } else { String::new() };
+        return Ok(Report::new(false, format!("{what} {of} no terminó bien en la nube: {}.{}", failure(r, lost), wrong(&log))));
+    }
+    let done = format!("{what} {of} terminó bien en la nube en {}.", took(r));
+    if !release { return Ok(Report::new(true, done)); }
+    (io.say)("trayendo los programas compilados");
+    let free = |dir: &Path| aether_worktrees::resources::sample(dir).disk_free_mb;
+    let whole = again(io, || {
+        transfers::collect_with(db, r, r.challenge(), (io.now)(), io.request, free)?;
+        let copies = transfers::saved_copies(db, r)?;
+        let whole = copies.iter().flatten().filter(|copy| matches!(copy, Copy::Complete { .. })).count();
+        if whole == transfers::FILES.len() { Ok(()) } else {
+            Err(format!("traje {whole} de {} programas", transfers::FILES.len()))
+        }
+    });
+    let folder = transfers::directory(db, r)?;
+    Ok(match whole {
+        Ok(()) => Report::new(true, format!("{done} Los {} programas están en {}. Son para Linux y no van firmados.",
+            transfers::FILES.len(), folder.display())),
+        Err(why) => Report::new(false, format!("{done} Pero {why}. Pide el resultado otra vez para traer lo que falta.")),
+    })
+}
+
+/// A download that was cut continues where it stayed.
+fn again<T>(io: &Io<'_>, mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut last = attempt();
+    for _ in 0..2 {
+        if last.is_ok() || !(io.wait)(RETRY) { break; }
+        last = attempt();
+    }
+    last
+}
+
+fn took(r: &Record) -> String {
+    let worked = r.receipt.as_ref().and_then(|v| v["active_secs"].as_u64()).map(|secs| secs * 1000);
+    elapsed(worked.unwrap_or_else(|| r.changed_ms.saturating_sub(r.created_ms)))
+}
+
+fn failure(r: &Record, lost: bool) -> String {
+    let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
+    match r.outcome {
+        _ if lost && r.handle.is_none() => "la orden no llegó a la máquina y no se inició nada".into(),
+        _ if lost => "se cortó, porque la máquina se reinició o lo perdió".into(),
+        _ if loss::closed_by_user(r) => "se cerró su seguimiento en este PC".into(),
+        Some(Outcome::Cancelled) => "se canceló".into(),
+        Some(Outcome::Refused) => refusal(reason.unwrap_or_default()),
+        Some(Outcome::Failed) if node::permit_timeout(r) => "se acabó su plazo".into(),
+        Some(Outcome::Failed) if node::idle_timeout(r) => "pasó 15 minutos sin avanzar y se detuvo".into(),
+        Some(Outcome::Failed) => format!("falló tras {}", took(r)),
+        _ => "se cortó, porque la máquina se reinició o lo perdió".into(),
+    }
+}
+
+fn refusal(reason: &str) -> String {
+    if let Some(known) = controller::explanation(reason) { return known.trim_end_matches('.').into(); }
+    match reason {
+        "agent_worker_busy" | "worker_busy" => "la máquina ya tenía otro trabajo sin cerrar",
+        "agent_profile_changed" => "ese agente cambió de versión, cuenta o modelo en la máquina. Pídelo otra vez",
+        "agent_unavailable" => "ese agente no está disponible en la máquina; puede que haya que iniciar sesión otra vez en ella",
+        "commit_not_available_locally" => "la máquina no encontró el código que se le envió",
+        "agent_source_limits" => "el proyecto es demasiado grande para la cuenta del agente",
+        "project_not_allowed" | "recipe_not_allowed" => "la máquina no admite este proyecto; ejecuta otra vez en ella el instalador",
+        "permit_expired" | "approval_missing_mismatched_or_expired" => "el permiso venció antes de empezar. Pídelo otra vez",
+        "build_environment_unavailable" => "a la máquina le faltan herramientas o dependencias; ejecuta otra vez en ella el instalador",
+        "target_volume_below_safe_free_space" => "a la máquina le quedan menos de 40 GB de disco libres",
+        "worker_not_viable" => "la máquina no pudo aislar el trabajo; ejecuta otra vez en ella el instalador",
+        _ => return format!("la máquina no lo admitió ({})", clean(reason, 80)),
+    }.into()
+}
+
+/// What the agent said last, as a quote of its own.
+fn said(db: &Store, r: &Record, io: &Io<'_>) -> String {
+    let Ok(answer) = continuity::query(db, r, Query::Answer, io.now, io.request) else { return String::new() };
+    let text = clean(answer["text"].as_str().unwrap_or_default(), 1200);
+    if answer["run"] != r.id() || text.is_empty() { return String::new(); }
+    format!("\n{} «{text}»", if answer["failed"] == true { "Error que dio:" } else { "Dice, sin comprobar:" })
+}
+
+/// The lines of a log that explain a failure: its own summary and the last errors, or else how it ends.
+fn wrong(log: &str) -> String {
+    const ERRORS: [&str; 6] = ["error[", "error:", "panicked at", "... FAILED", "npm error", "npm ERR!"];
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let summary = |line: &str| line.starts_with("FALLÓ ") || line.starts_with("Tests fallidos:");
+    let last = |wanted: &dyn Fn(&str) -> bool, most: usize| {
+        let mut found: Vec<&str> = Vec::new();
+        for line in lines.iter().rev().filter(|line| wanted(line)) {
+            if found.len() == most { break; }
+            if !found.contains(line) { found.push(line); }
+        }
+        found.reverse();
+        found
+    };
+    let mut shown = last(&|line| !summary(line) && ERRORS.iter().any(|mark| line.contains(mark)), 8);
+    shown.extend(last(&summary, 6));
+    if shown.is_empty() { shown = last(&|_| true, 8); }
+    if shown.is_empty() { return String::new(); }
+    let shown: Vec<String> = shown.into_iter().map(|line| format!("  {}", clean(line, 220))).collect();
+    format!("\nEn su registro:\n{}", shown.join("\n"))
+}
+
+fn delivered(dir: &Path) -> Option<Mark> {
+    serde_json::from_slice(&private::read(&dir.join(MARK), 64 * 1024).ok()?).ok()
+}
+
+/// The branch where the work of an agent already is.
+pub(in crate::aether::compute) fn branch(db: &Store, r: &Record) -> Option<String> {
+    Some(delivered(&results::folder(db, r)?.0)?.branch)
+}
+
+/// Whether nothing of this job is left to bring.
+pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
+    let release = r.plan.run.recipe.name == "release";
+    if r.outcome == Some(Outcome::Passed) && release {
+        return transfers::saved_copies(db, r).ok().flatten()
+            .is_some_and(|copies| copies.iter().all(|copy| matches!(copy, Copy::Complete { .. })));
+    }
+    if r.agent().is_none() || r.outcome != Some(Outcome::Passed) && suspension::target(db, r).is_err() { return true; }
+    results::folder(db, r).is_some_and(|(dir, empty)| empty || delivered(&dir).is_some())
+}
+
+/// A new branch from the approved commit with the checked patch as its only commit. The folder and the branch where
+/// the person works do not change.
+fn land(
+    db: &Store, repo: &Checkout<'_>, r: &Record, brought: &Brought, task: &str, branch: Option<&str>,
+) -> Result<worktree::Plan, String> {
+    let short = &r.id()[..6];
+    let place = |name: String| worktree::plan(repo.runner, repo.root, &worktree::slugify(&name), short);
+    let mut plan = place(format!("nube {task}")).or_else(|why| {
+        if why.contains("ya existe la carpeta") { place(format!("nube {short} {task}")) } else { Err(why) }
+    })?;
+    plan.commit_base.clone_from(&brought.bundle.base);
+    if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
+    worktree::create(repo.runner, &plan)?;
+    let done = commit(repo.runner, &plan, r, task, &brought.patch)
+        .and_then(|tip| quarantine::reviewed_tree(db, repo, &brought.bundle, &brought.pack, &tip));
+    if let Err(why) = done {
+        // Nobody has worked in this folder yet: it was made some lines above.
+        let _ = git(repo.runner, &plan.path, &["reset", "--hard", "--quiet", &plan.commit_base]);
+        let _ = worktree::remove(repo.runner, &plan);
+        return Err(why);
+    }
+    let mark = json!(Mark {
+        branch: plan.branch.clone(), path: plan.path.clone(), slug: plan.slug.clone(), source: plan.source_branch.clone(),
+    }).to_string();
+    let _ = private::publish(&brought.dir.join(MARK), |file| file.write_all(mark.as_bytes()).map_err(|_| private::UNSAFE.into()));
+    Ok(plan)
+}
+
+/// The index takes the exact bytes of the patch, whatever line endings the folder uses.
+fn commit(runner: &dyn Runner, plan: &worktree::Plan, r: &Record, task: &str, patch: &Path) -> Result<String, String> {
+    git(runner, &plan.path, &["apply", "--index", "--whitespace=nowarn", &patch.to_string_lossy()])?;
+    let message = format!("{}\n\nAether-Run: {}\nAether-Agent: {} ({})", clean(task, 72), r.id(), r.agent_name(), r.plan.run.destination);
+    let commit = ["commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", &message];
+    git(runner, &plan.path, &commit).or_else(|_| {
+        // Someone who never set up their name in Git also gets the result.
+        let unnamed = ["-c", "user.name=AETHER", "-c", "user.email=aether@localhost"];
+        git(runner, &plan.path, &[&unnamed[..], &commit].concat())
+    })?;
+    Ok(git(runner, &plan.path, &["rev-parse", "--verify", "HEAD"])?.trim().to_owned())
+}
+
+fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
+    match runner.run("git", &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), dir)? {
+        (0, out) => Ok(out),
+        (_, out) => Err(format!("git {} falló: {}", args.iter().find(|arg| !arg.starts_with('-') && !arg.contains('=')).unwrap_or(&""),
+            clean(&out, 160))),
+    }
+}

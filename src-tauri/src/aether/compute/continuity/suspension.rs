@@ -23,7 +23,7 @@ fn proof(r: &Record, exit: i64) -> String {
     sha256(format!("quota-suspend-v1:{}:{}:1:{}:{exit}",r.id(),r.digest,r.plan.run.epoch).as_bytes())
 }
 
-pub(super) fn key(r: &Record) -> Option<String> {
+pub(in crate::aether::compute) fn key(r: &Record) -> Option<String> {
     if r.phase != Phase::Active || r.stop_requested || r.outcome.is_some() { return None; }
     bound_target(r).ok()?;
     Some(format!("pausa-{}", &proof(r,waiting(r)?)[..16]))

@@ -1,5 +1,5 @@
-//! User-typed commands only. No invocation via assistant tool arguments,
-//! no implicit publication and no "try it locally" on executor failure.
+//! User-typed commands only: the chat asks for the same work through `auto`, with a card of its own.
+//! No implicit publication and no "try it locally" on executor failure.
 use super::{
     evidence::{CheckStatus, FailureKind, Platform},
     github::{self, Remote, Request},
@@ -12,7 +12,7 @@ mod tests;
 mod cards;
 pub(super) mod resources;
 mod preflight;
-mod storage;
+pub(super) mod storage;
 mod absence;
 pub(super) use absence::absence;
 pub(super) mod analysis;

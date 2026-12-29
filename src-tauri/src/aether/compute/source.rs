@@ -88,6 +88,39 @@ impl<'a> Checkout<'a> {
         Ok(head)
     }
 
+    /// The commit that a request made in the chat talks about, and whether the folder may have changes outside it.
+    pub fn head(&self) -> Result<(String, bool), String> {
+        let head = self.oid("HEAD").ok_or("el proyecto aún no tiene un commit")?;
+        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"].map(str::to_owned);
+        let clean = matches!(self.runner.compute_listing(&args, self.root), Ok((0, output)) if output.is_empty());
+        Ok((head, !clean))
+    }
+
+    /// The branch the folder is on; `None` when it is on a commit without one.
+    pub fn branch(&self) -> Option<String> {
+        self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).filter(|name| !name.is_empty())
+    }
+
+    /// The first line of a commit message: text of the project, to be cleaned before it is shown.
+    pub fn subject(&self, commit: &str) -> String {
+        self.git(&["log", "-1", "--format=%s", commit]).unwrap_or_default()
+    }
+
+    /// Up to 64 commits a machine may already have, the nearest first: the line of the branch and, at the end, the
+    /// point where it left the published one. An upload takes at most 256 commits, so there is no use in going farther.
+    pub fn ancestors(&self, commit: &str) -> Vec<String> {
+        let line = self.git(&["rev-list", "--first-parent", "--max-count=257", commit]).unwrap_or_default();
+        let line: Vec<_> = line.lines().filter(|s| sha(s)).collect();
+        let mut found: Vec<String> = (0..32).chain((32..=256).step_by(8)).filter_map(|at| line.get(at)).map(|s| (*s).to_owned()).collect();
+        let published = self.oid("refs/remotes/origin/HEAD").and_then(|tip| self.git(&["merge-base", commit, &tip])).filter(|s| sha(s));
+        if let Some(base) = published.filter(|base| !found.contains(base)) { found.push(base); }
+        found
+    }
+
+    pub fn holds(&self, commit: &str, file: &str) -> bool {
+        self.git(&["cat-file", "-e", &format!("{commit}:{file}")]).is_some()
+    }
+
     pub fn slug(&self) -> Result<String, String> {
         self.git(&["config", "--local", "--no-includes", "--get-all", "remote.origin.url"])
             .as_deref().and_then(repo_slug)

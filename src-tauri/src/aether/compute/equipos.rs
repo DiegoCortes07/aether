@@ -484,6 +484,19 @@ pub(super) struct Checked {
     pub agents: machines::Agents,
     /// The machine runs a program that this Aether did not make.
     pub outdated: bool,
+    /// What that program can do, whatever its version.
+    pub caps: Vec<String>,
+}
+
+fn caps(hello: &Value) -> Vec<String> {
+    hello["result"]["caps"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// Whether the machine answers. It records nothing, so it can be asked in the middle of an upload.
+pub(super) fn answers(dir: &Path, machine: &machines::Machine, t: &Transport<'_>) -> Result<bool, String> {
+    let hello = t(dir, machine, &json!({"op":"hello","v":1,"rid":1}))?;
+    let state = check_hello(&hello, 1, &machine.id)?;
+    Ok(machine.boot_id.as_ref() == Some(&state.boot_id))
 }
 
 /// Ask a machine who it is and what it can do, and record the answer. It never grants anything.
@@ -514,7 +527,7 @@ pub(super) fn check(s: &Store, machine: &machines::Machine, now: u64, t: &Transp
     let agents = if facts.role == Some(machines::Role::Agent) { remote_agents(&answer["result"])? } else { machines::Agents::new() };
     let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,&agents,Some(machine.revision),now)?;
     let outdated = answer["result"]["source"].as_str() != Some(super::vm::node_source().as_str());
-    Ok(Checked { machine: updated, facts, agents, outdated })
+    Ok(Checked { machine: updated, facts, agents, outdated, caps: caps(&hello) })
 }
 fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<String,String>{
     if w.len() == 4 {

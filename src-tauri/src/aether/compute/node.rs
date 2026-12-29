@@ -182,18 +182,21 @@ fn validated_progress(result: &Value, record: &Record, state: &str) -> Option<Va
     Some(json!({"step":step,"log_bytes":log_bytes,"capped":capped,"silence_secs":silence_secs}))
 }
 
-/// A read-only summary of one authenticated, typed build-progress observation.
+/// The typed progress of the last authenticated answer about an open build.
 /// No older-node, malformed, or non-build record is rendered as activity detail.
-pub(super) fn progress_summary(record: &Record) -> Option<String> {
+fn progress(record: &Record) -> Option<&Value> {
     if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
         || !matches!(record.plan.run.recipe.name.as_str(),"full" | "release") { return None; }
     let receipt = record.receipt.as_ref()?;
     let state = receipt.get("state")?.as_str()?;
     if !matches!(state,"running" | "stopping") { return None; }
-    let progress = receipt.get("progress")?;
-    let step = progress.get("step")?.as_str()?;
     validated_progress(receipt, record, state)?;
-    let label = match step {
+    receipt.get("progress")
+}
+
+/// The step an open build was in when its machine last answered.
+pub(super) fn step_label(record: &Record) -> Option<&'static str> {
+    Some(match progress(record)?.get("step")?.as_str()? {
         "full_loopback_probe" => "Comprobación de red privada",
         "npm_install" => "Instalación offline de npm",
         "cargo_fetch_0" => "Preparación de Cargo (1/5)",
@@ -204,7 +207,12 @@ pub(super) fn progress_summary(record: &Record) -> Option<String> {
         "verify_full" => "Verificación completa",
         "verify_release" => "Verificación de release",
         _ => return None,
-    };
+    })
+}
+
+/// A read-only summary of one authenticated, typed build-progress observation.
+pub(super) fn progress_summary(record: &Record) -> Option<String> {
+    let (progress, label) = (progress(record)?, step_label(record)?);
     let bytes = progress.get("log_bytes")?.as_u64()?;
     let capped = progress.get("capped")?.as_bool()?;
     let silence = progress.get("silence_secs").and_then(Value::as_u64);

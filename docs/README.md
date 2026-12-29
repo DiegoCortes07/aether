@@ -60,7 +60,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 
 ## Verificación y desarrollo
 
-- [Aether Compute](compute/README.md): preparar una compilación en Windows y Linux, recoger resultados, registrar una VM y revisar una tarea de Codex. [Alcance y pilotos pendientes](compute/pilots.md).
+- [Aether Compute](compute/README.md): [pedir en el chat](compute/ask.md) que tu máquina compile o que un agente trabaje en ella, probar en Windows y Linux, y recoger resultados. [Alcance y pilotos pendientes](compute/pilots.md).
 
 - [Arquitectura y datos locales](ARCHITECTURE.md): procesos, flujos, privacidad y mapa de módulos.
 - [Trabajar en el repositorio](development.md): entorno, scripts, pruebas, datos de ejemplo y distribución. [Reducir tiempos de compilación](build-speed.md).
