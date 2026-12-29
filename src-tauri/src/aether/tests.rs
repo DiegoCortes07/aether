@@ -5186,6 +5186,8 @@ fn verification_status_filters_narrow_by_session_and_project() {
     assert_eq!(sessions(&verification(&r, serde_json::json!({"sessionId":"session-b"}))), vec!["session-b"]);
     assert_eq!(sessions(&verification(&r, serde_json::json!({"project":"C:/work/app"}))), vec!["session-b", "session-a"]);
     assert_eq!(sessions(&verification(&r, serde_json::json!({"project":"C:/work/app","sessionId":"session-a"}))), vec!["session-a"], "filters only narrow");
+    assert!(sessions(&verification(&r, serde_json::json!({"project":"app"}))).is_empty(), "not a basename search");
+    assert!(sessions(&verification(&r, serde_json::json!({"sessionId":"session-a","project":"app"}))).is_empty(), "never silently widen");
     let none_found = verification(&r, serde_json::json!({"sessionId":"session-zzz"}));
     assert_eq!(none_found["state"], "verification_receipts");
     assert_eq!(none_found["rows"].as_array().unwrap().len(), 0);
@@ -5348,6 +5350,26 @@ fn verification_status_injected_excerpt_stays_inside_tool_results_and_triggers_n
     assert!(seeded.aether.pending.lock().unwrap().is_none(), "no question is open");
     let audit_after: Vec<String> = seeded.memory.audit_list(50).into_iter().map(|a| a.id).collect();
     assert_eq!(audit_after, audit_before, "the audit is unchanged");
+}
+
+#[test]
+fn verification_status_teaches_exact_receipt_lookup_in_each_catalog() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("session-a", "C:/work/app", "passed", "ok"), 10);
+    for plan in [false, true] {
+        let tools = native_tools::tools_for(plan, "");
+        let tool = tools.iter().find(|t| t["name"] == "verification_status").unwrap();
+        let example = tool["description"].as_str().unwrap().strip_prefix("Ejemplo: ").unwrap();
+        let args = serde_json::Deserializer::from_str(example).into_iter::<serde_json::Value>().next().unwrap().unwrap();
+        assert_eq!(verification(&r, args)["rows"][0]["sessionId"], "session-a", "no placeholder filters");
+        let project = tool["inputSchema"]["properties"]["project"]["description"].as_str().unwrap();
+        let compact = native_tools::compact_tool_reference(&tools);
+        for phrase in ["exact project path", "not basename", "sessionId alone", "no match"] {
+            assert!(project.contains(phrase) && compact.contains(phrase), "missing {phrase}");
+        }
+        assert!(compact.len() < 12_000);
+    }
+    assert!(RULES.contains("no el nombre de la carpeta") && RULES.contains("sin coincidencia"));
 }
 
 #[test]

@@ -25,6 +25,8 @@ Las búsquedas recursivas omiten los directorios `reports/` (también `Reports/`
 
 El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o `password_reset.py` de configuraciones privadas como `.env`, `credentials.json` o `secrets.py`. La excepción para código solo se aplica al archivo, nunca a las carpetas de su ruta.
 
+Para saber qué se verificó, consulta los recibos con `verification_status` y el `sessionId` exacto del agente. Para acotar por `project`, usa la ruta completa, no solo la última carpeta. Si envías ambos filtros deben coincidir los dos. Una página vacía no prueba que no existan recibos; un resultado favorable solo acredita la comprobación descrita, no la integración.
+
 ## Catálogo base
 
 | Tarea | Nombres exactos |

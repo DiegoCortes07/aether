@@ -18,6 +18,7 @@ pub(super) struct Declared {
 const SOURCES: &[&str] = &["pi", "claude", "codex", "agy", "opencode", "gentle-shell"];
 const PROGRAMS: &str = "Agent program: claude, codex, opencode, agy or gentle-shell";
 const REPOSITORY: &str = "Absolute path of the repository";
+const RECEIPT_SCOPE: &str = "Saved receipts, newest first. Prefer sessionId alone. Use exact project path, not basename. Filters intersect; empty = no match.";
 const RECORD_OPS: &str = "One op per call; no secrets or grants. upsert_goal: title, optional status (active|paused|blocked), no summary. \
     add_entry: entry_type + summary; omit id if standalone, else use id=purposeId returned by the goal. \
     supersede_entry: supersedes_id=entryId + new summary. Both entry ops: no title/status.";
@@ -132,9 +133,9 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("sessionId", text("Only this orchestrator's session; omit it for the most recent ones")),
             ("limit", whole("Orchestrators to show, 1 to 12; 6 is a good page")),
         ]),
-        "verification_status" => ("Reads the saved verification receipts, newest first.", &[], vec![
+        "verification_status" => (RECEIPT_SCOPE, &[], vec![
             ("sessionId", text("Only receipts of this session")),
-            ("project", text("Only receipts of this project")),
+            ("project", text(RECEIPT_SCOPE)),
             ("limit", whole("Receipts, 1 to 10; 5 by default")),
         ]),
         "conversation_recall" => ("Reads the user's original words this turn refers to.", &[], vec![
