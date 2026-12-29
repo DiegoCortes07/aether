@@ -78,7 +78,9 @@ impl Memory {
 
     #[cfg(test)]
     pub(crate) fn cloud_enable_for_test(&self, folder: &Path) {
-        let profile = serde_json::from_str(include_str!("../../../.aether/cloud.json")).unwrap();
+        // Tests opting into Git-only must not depend on the operator's current pilot policy.
+        let mut profile: crate::aether::cloud::Profile = serde_json::from_str(include_str!("../../../.aether/cloud.json")).unwrap();
+        profile.local_policy = LocalPolicy::GitOnly;
         let root = workspace::real_path(folder).unwrap_or_else(|_| folder.to_owned());
         self.cloud_store(&mut Project::new(root, profile)).unwrap();
     }

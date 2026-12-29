@@ -489,12 +489,14 @@ mod tests {
         memory.edit_purposes(&scope, turn, &[&p], Some(turn)).unwrap();
 
         // Trigger a real FileCollision alert in Monitor on the same project.
+        // Only Windows normalizes drive-letter case when matching the purpose.
+        let event_project = if cfg!(windows) { "C:/work/app" } else { "c:/work/app" };
         let mut e1 = AgentEvent::new(Agent::Claude, "sess-a", now - 500, Kind::ToolStart);
-        e1.project = Some("C:/work/app".into());
+        e1.project = Some(event_project.into());
         e1.tool = Some("Edit".into());
         e1.detail = Some("src/auth.rs".into());
         let mut e2 = AgentEvent::new(Agent::Codex, "sess-b", now - 200, Kind::ToolStart);
-        e2.project = Some("C:/work/app".into());
+        e2.project = Some(event_project.into());
         e2.tool = Some("Edit".into());
         e2.detail = Some("src/auth.rs".into());
         aether.monitor.observe_at(&e1, now - 500);
