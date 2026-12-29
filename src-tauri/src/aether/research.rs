@@ -28,6 +28,7 @@ pub(super) fn is_sensitive_local_tool(name: &str) -> bool {
         || name == super::chat_history::TOOL
         || name == super::purpose::TOOL
         || name == super::purpose::RECORD_TOOL
+        || name == super::visible_context::TOOL
         || name == super::mission_question::READ
         || name == super::github_ci::PR_TOOL
         || name == super::github_ci::LOG_TOOL

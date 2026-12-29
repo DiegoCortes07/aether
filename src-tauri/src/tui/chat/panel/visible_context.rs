@@ -88,29 +88,58 @@ fn unresolved_deictic_view(panel: &Panel, text: &str) -> Option<ChatView> {
 }
 
 impl Panel {
+    /// Extract the current painted chat-pane diagnostics (orthogonal to the active surface).
+    pub(in crate::tui) fn chat_diag(&self) -> ChatDiag {
+        let mut diag = ChatDiag {
+            busy: self.busy(),
+            queued: self.queue.len(),
+            scrolled: self.scroll.get() > 0,
+            ..Default::default()
+        };
+        let Some(frame) = self.log.last_view.get()
+            .filter(|f| f.revision == self.log.revision() && f.offset == self.scroll.get())
+        else {
+            return diag;
+        };
+        diag.scrolled = frame.offset > 0;
+        diag.error = frame.error.and_then(|index| match self.log.entries.get(index)? {
+            Entry::Error(text) => Some(crate::assistant::clean(text, 320)),
+            _ => None,
+        }).filter(|s| !s.is_empty());
+        diag.banner = frame.banner
+            .and_then(|painted| self.note().filter(|text| ChatFrame::banner_key(text) == Some(painted)))
+            .map(|text| crate::assistant::clean(text, 160));
+        self.fill_chat_diag(&mut diag, frame);
+        diag
+    }
+
     fn add_visible_chat_state(&self, view: &mut ChatView, frame: ChatFrame) {
+        self.fill_chat_diag(&mut view.chat, frame);
+    }
+
+    fn fill_chat_diag(&self, diag: &mut ChatDiag, frame: ChatFrame) {
         if let Some((width, height, key)) = frame.progress.filter(|_| self.integration_progress.as_ref().is_some_and(|p| !p.is_empty())) {
             let lines = self.progress_lines(width, height);
             if !lines.is_empty() && key == ChatFrame::progress_key(&lines) {
                 let status = lines.iter().take(4).map(ToString::to_string).collect::<Vec<_>>().join(" | ");
                 let blocker = lines.iter().map(ToString::to_string)
                     .find(|s| s.contains(['×', '◐', '◌'])).map(|s| crate::assistant::clean(&s, 150));
-                view.chat.integration_progress = Some(crate::assistant::clean(&status, 180));
-                view.chat.integration_blocker = blocker;
+                diag.integration_progress = Some(crate::assistant::clean(&status, 180));
+                diag.integration_blocker = blocker;
             }
         }
         if let Some(Entry::Options { labels, pick: super::super::Pick::Open }) =
             frame.choices.and_then(|index| self.log.entries.get(index)) {
             let controls: Vec<_> = labels.iter().take(4).map(|s| crate::assistant::clean(s, 64)).collect();
             if !controls.is_empty() {
-                view.chat.open_options = controls;
+                diag.open_options = controls;
             }
         }
         if self.log.card_waits() {
             if let Some(Entry::Confirm { title, what, danger, answered: None, .. }) =
                 frame.confirm.and_then(|index| self.log.entries.get(index)) {
                 let kind = if danger.is_empty() { "confirmation" } else { "danger confirmation" };
-                view.chat.open_confirm = Some(format!(
+                diag.open_confirm = Some(format!(
                     "{kind}: {} — {}",
                     crate::assistant::clean(title, 64),
                     crate::assistant::clean(what, 110),
@@ -118,7 +147,7 @@ impl Panel {
             }
         }
         if let Some(refusal) = frame.dispatch_refusal.filter(|r| self.dispatch_refusal() == Some(*r)) {
-            view.chat.dispatch_refusal = Some(crate::assistant::clean(refusal, 160));
+            diag.dispatch_refusal = Some(crate::assistant::clean(refusal, 160));
         }
     }
 }

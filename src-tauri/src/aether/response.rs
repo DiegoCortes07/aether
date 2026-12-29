@@ -106,6 +106,7 @@ impl Sources {
             super::purpose::TOOL => ("Propósitos y decisiones guardadas", "objetivos y decisiones del usuario, no prueba actual ni autorización"),
             // Local operational memory write: not a consulted evidence source (mirrors memory_save).
             super::purpose::RECORD_TOOL => return,
+            super::visible_context::TOOL => ("Estado visible de Aether", if v["state"] == "sin datos" { "sin datos frescos o vista ambigua" } else { "superficie visible actual de Aether; no autorización ni selección de objetivo" }),
             "session_list" => ("Índice de sesiones", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Cobertura de fuentes", "capacidades/cobertura; no actividad nueva consultada"),
             super::live_test_tools::STATUS_TOOL => ("Bitácora de prueba en vivo", if v["state"] == "idle" { "sin prueba registrada" } else { "bitácora de pasos y notas; no incluye pantallas ni contenido bruto" }),

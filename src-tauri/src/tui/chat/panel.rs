@@ -275,6 +275,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// Explicit application shutdown; ordinary conversation changes must not stop these processes.
     fn shutdown_processes(&self) {}
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
+    fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> { None }
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
@@ -394,6 +395,7 @@ impl Engine for aether::Aether {
         self.regenerate_text(answer)
     }
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.live_memory() }
+    fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> { Some(self.ui_bridge()) }
     fn live_roots(&self) -> Vec<String> { self.roots() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
@@ -1073,6 +1075,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// AETHER's question that waits for the user's «sí», for the Bandeja (bandeja S2): only while its keys may answer
     /// it (`question_keys`: no turn runs and the engine still holds it unexpired), with the newest card's words.
+    /// A turn starts here, or the one that ran ended.
+    pub(in crate::tui) fn ui_bridge(&self) -> Option<Arc<aether::visible_context::UiBridge>> {
+        self._backend.as_ref().map(|b| b.aether.ui_bridge())
+            .or_else(|| self.engine.as_ref().and_then(|e| e.ui_bridge()))
+    }
+
+    pub(in crate::tui) fn conversation_key(&self) -> Option<String> {
+        self._backend.as_ref().and_then(|b| b.aether.conversation_id())
+    }
+
     pub(in crate::tui) fn open_question(&self) -> Option<crate::tui::inbox::Asked> {
         let asked = self.question.filter(|_| self.question_keys() != Question::None)?;
         let (title, what) = self.log.last_confirm()?;

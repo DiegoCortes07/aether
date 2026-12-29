@@ -190,6 +190,9 @@ impl Panel {
         self.origins = Default::default();
         self.log.show_history(turns);
         self.recent_surface = None;
+        if let Some(bridge) = self.ui_bridge() {
+            bridge.clear_conversation();
+        }
         self.arrivals.clear();
         self.last_submitted = None;
         self.last_images.clear();

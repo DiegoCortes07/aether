@@ -690,23 +690,51 @@ impl Board {
     fn visible_situation(&self, inspector: inspector::View, obscured: bool) -> Option<crate::aether::visible_context::UiSituation> {
         use crate::aether::visible_context::{UiSituation, ViewKind};
         if self.changes.is_open() { return self.changes.surface(); }
-        if obscured || self.inbox.is_open() || self.manage.is_some() || self.window_open() || inspector != inspector::View::General {
-            let focus = if self.inbox.is_open() {
-                "Inbox overlay is open"
-            } else if self.manage.is_some() {
-                "Terminal manager overlay is open"
-            } else if self.window_open() {
-                "Session detail window is open"
-            } else if inspector == inspector::View::Agent {
-                "Orbit inspector: Agent"
-            } else if inspector == inspector::View::Memory {
-                "Orbit inspector: Memory"
-            } else {
-                "another AETHER panel is selected"
+        if obscured {
+            return Some(UiSituation {
+                view: Some(ViewKind::Other), focus: Some("another AETHER panel is selected".into()),
+                ambiguous: true, ..Default::default()
+            });
+        }
+        if self.inbox.is_open() {
+            return Some(UiSituation {
+                view: Some(ViewKind::Inbox), focus: Some("Inbox overlay is open".into()),
+                controls: vec!["j/k move".into(), "o open terminal".into(), "x dismiss".into(), "Esc close".into()],
+                ..Default::default()
+            });
+        }
+        if self.manage.is_some() {
+            return Some(UiSituation {
+                view: Some(ViewKind::Modal), focus: Some("Terminal manager overlay is open".into()),
+                controls: vec!["Enter confirm".into(), "Esc close".into()],
+                ..Default::default()
+            });
+        }
+        if self.window_open() {
+            let pane_label = match self.nav.pane {
+                Some(keys::Pane::Session) => "Session detail sheet",
+                Some(keys::Pane::Subagents) => "Subagents detail window",
+                Some(keys::Pane::Activity) => "Activity detail window",
+                Some(keys::Pane::Files) => "Files detail window",
+                Some(keys::Pane::Message) => "Message detail window",
+                None => "Detail sheet",
             };
             return Some(UiSituation {
-                view: Some(ViewKind::Other), focus: Some(focus.into()),
-                ambiguous: true, ..Default::default()
+                view: Some(ViewKind::DetailSheet), focus: Some(pane_label.into()),
+                controls: vec!["Esc back".into()],
+                ..Default::default()
+            });
+        }
+        if inspector != inspector::View::General {
+            let (view, label) = match inspector {
+                inspector::View::Agent => (ViewKind::InspectorAgent, "Orbit inspector: Agent"),
+                inspector::View::Memory => (ViewKind::InspectorMemory, "Orbit inspector: Memory"),
+                inspector::View::General => unreachable!(),
+            };
+            return Some(UiSituation {
+                view: Some(view), focus: Some(label.into()),
+                controls: vec!["F4 switch inspector".into()],
+                ..Default::default()
             });
         }
         let content = self.content()?;
@@ -1390,16 +1418,20 @@ mod visible_situation_tests {
 
     #[test]
     fn covered_or_non_general_panels_never_masquerade_as_radar() {
+        use crate::aether::visible_context::ViewKind;
         let board = Board::default();
-        for situation in [
-            board.visible_situation(inspector::View::Agent, false).unwrap(),
-            board.visible_situation(inspector::View::Memory, false).unwrap(),
-            board.visible_situation(inspector::View::General, true).unwrap(),
-        ] {
-            assert!(matches!(situation.view, Some(crate::aether::visible_context::ViewKind::Other)));
-            assert!(situation.ambiguous);
-            assert!(situation.focused_session.is_none());
-        }
+        let agent = board.visible_situation(inspector::View::Agent, false).unwrap();
+        assert_eq!(agent.view, Some(ViewKind::InspectorAgent));
+        assert!(agent.focused_session.is_none());
+
+        let memory = board.visible_situation(inspector::View::Memory, false).unwrap();
+        assert_eq!(memory.view, Some(ViewKind::InspectorMemory));
+        assert!(memory.focused_session.is_none());
+
+        let obscured = board.visible_situation(inspector::View::General, true).unwrap();
+        assert_eq!(obscured.view, Some(ViewKind::Other));
+        assert!(obscured.ambiguous);
+        assert!(obscured.focused_session.is_none());
     }
 
     #[test]
@@ -1430,7 +1462,8 @@ mod visible_situation_tests {
     }
 
     #[test]
-    fn capture_submit_situation_covers_all_overlays_and_prioritizes_changes() {
+    fn capture_submit_situation_covers_all_overlays_and_build_ui_snapshot_tracks_panes() {
+        use crate::aether::visible_context::{FocusPane, ViewKind};
         let now = 200_000;
         let mut ev = AgentEvent::new(crate::model::Agent::Claude, "live-1", now, crate::model::Kind::Prompt);
         ev.project = Some("C:/work/aether".into());
@@ -1443,38 +1476,40 @@ mod visible_situation_tests {
         board.rebuild(now);
         assert!(board.window_open());
         let win_sit = capture_submit_situation(&State::default(), &board, None, None, false).unwrap();
-        assert_eq!(win_sit.view, Some(crate::aether::visible_context::ViewKind::Other));
-        assert!(win_sit.ambiguous && win_sit.focused_session.is_none());
+        assert_eq!(win_sit.view, Some(ViewKind::DetailSheet));
+        assert!(win_sit.focused_session.is_none());
         board.nav.pane = None;
         board.rebuild(now);
 
         // Modal, secret, code_reader, inbox, manage
         let mut modal_state = State::default();
         modal_state.modal = Some(keys::Modal::Provider);
-        let s = capture_submit_situation(&modal_state, &board, None, None, false).unwrap();
-        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        let s = build_ui_snapshot(Rect::new(0, 0, 120, 40), &modal_state, &board, None, None, false);
+        assert_eq!(s.view, ViewKind::Modal);
+        assert_eq!(s.focus_pane, FocusPane::Modal);
         assert!(s.focused_session.is_none());
 
         let mut secret_state = State::default();
         secret_state.secret = Some(secret::Secret::default());
-        let s = capture_submit_situation(&secret_state, &board, None, None, false).unwrap();
-        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
-        assert!(s.focused_session.is_none());
+        let s = build_ui_snapshot(Rect::new(0, 0, 120, 40), &secret_state, &board, None, None, false);
+        assert_eq!(s.view, ViewKind::Settings);
+        assert!(s.secret_active && s.ambiguous && s.focused_session.is_none());
 
-        let s = capture_submit_situation(&State::default(), &board, None, None, true).unwrap();
-        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        let s = build_ui_snapshot(Rect::new(0, 0, 120, 40), &State::default(), &board, None, None, true);
+        assert_eq!(s.view, ViewKind::CodeViewer);
         assert!(s.focused_session.is_none());
 
         let mut inbox_board = Board { coverage: Some(Coverage::Live), ..Board::default() };
         inbox_board.inbox.open(Vec::new());
-        let s = capture_submit_situation(&State::default(), &inbox_board, None, None, false).unwrap();
-        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        let s = build_ui_snapshot(Rect::new(0, 0, 120, 40), &State::default(), &inbox_board, None, None, false);
+        assert_eq!(s.view, ViewKind::Inbox);
+        assert_eq!(s.focus_pane, FocusPane::Modal);
         assert!(s.focused_session.is_none());
 
         let mut manage_board = Board { coverage: Some(Coverage::Live), ..Board::default() };
         manage_board.manage = Some(picker::Manage::Rename(picker::Rename::new("t1", "claude", None)));
-        let s = capture_submit_situation(&State::default(), &manage_board, None, None, false).unwrap();
-        assert_eq!(s.view, Some(crate::aether::visible_context::ViewKind::Other));
+        let s = build_ui_snapshot(Rect::new(0, 0, 120, 40), &State::default(), &manage_board, None, None, false);
+        assert_eq!(s.view, ViewKind::Modal);
         assert!(s.focused_session.is_none());
     }
 }
@@ -2771,17 +2806,22 @@ where
         let _draw = perf::hosted_latency::timer("draw");
         coordinator::begin_frame();
         let mut text = String::new();
+        let mut attached = attached;
         terminal
             .draw(|frame| {
+                let frame_area = frame.area();
                 // «Cambios» takes the whole screen: nothing is drawn under it, so no caret of what is there shows through.
                 if board.changes.is_open() {
                     changes::render(frame, &board.changes, state.quit_hint());
                     theme::repaint(frame.buffer_mut(), Rect::default());
+                    if let Some(bridge) = panel.and_then(Panel::ui_bridge) {
+                        bridge.publish(build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_reader.borrow().is_some()));
+                    }
                     return;
                 }
                 let _pin = composer::pin_scroll(selection.as_deref().and_then(selection::Selection::composer_scroll));
                 let body = attached.as_ref().map(|view| view.zoom);
-                match attached {
+                match attached.as_deref_mut() {
                     Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
                     None => render_board_chat(frame, state, hud, board.content(), picker, panel),
                 }
@@ -2820,6 +2860,9 @@ where
                 // an attached terminal's pane keeps the program's own colours.
                 let raw = body.and_then(|zoom| layout::attached(frame.area(), input_rows(state, frame.area(), Some(zoom)), zoom)).map_or(Rect::default(), |l| l.pane);
                 theme::repaint(frame.buffer_mut(), raw);
+                if let Some(bridge) = panel.and_then(Panel::ui_bridge) {
+                    bridge.publish(build_ui_snapshot(frame_area, state, board, panel, attached.as_deref(), code_reader.borrow().is_some()));
+                }
             })
             .map_err(io::Error::other)?;
         Ok::<_, io::Error>(text)
@@ -5400,26 +5443,59 @@ fn capture_submit_situation(
     if board.changes.is_open() {
         return board.changes.surface();
     }
-    let overlay_focus = if state.secret.is_some() {
-        Some("Secret input prompt is open")
-    } else if code_reader_open {
-        Some("Code viewer is open")
-    } else if board.inbox.is_open() {
-        Some("Inbox overlay is open")
-    } else if state.modal.is_some() {
-        Some("Modal dialog is open")
-    } else if board.manage.is_some() {
-        Some("Terminal manager overlay is open")
-    } else if panel.is_some_and(|p| p.live_test.is_open()) {
-        Some("Live test viewer is open")
-    } else {
-        None
-    };
-    if let Some(focus) = overlay_focus {
+    if state.secret.is_some() {
         return Some(UiSituation {
-            view: Some(ViewKind::Other),
-            focus: Some(focus.into()),
+            view: Some(ViewKind::Settings),
+            focus: Some("Secret input prompt is open".into()),
+            status: Some("Secret entry active; input is hidden.".into()),
             ambiguous: true,
+            ..Default::default()
+        });
+    }
+    if code_reader_open {
+        return Some(UiSituation {
+            view: Some(ViewKind::CodeViewer),
+            focus: Some("Code viewer is open".into()),
+            controls: vec!["Esc close".into()],
+            ..Default::default()
+        });
+    }
+    if board.inbox.is_open() {
+        return Some(UiSituation {
+            view: Some(ViewKind::Inbox),
+            focus: Some("Inbox overlay is open".into()),
+            controls: vec!["j/k move".into(), "o open terminal".into(), "x dismiss".into(), "Esc close".into()],
+            ..Default::default()
+        });
+    }
+    if let Some(modal) = state.modal {
+        let (view, focus) = match modal {
+            Modal::Legend if state.doc().is_some() => (ViewKind::Handoff, "Agent handoff viewer"),
+            Modal::Legend => (ViewKind::Modal, "Help and shortcuts modal"),
+            Modal::Provider => (ViewKind::Modal, "Provider/model selector modal"),
+            Modal::Effort => (ViewKind::Modal, "Reasoning effort selector modal"),
+            Modal::Choice => (ViewKind::Modal, "Command choice selector modal"),
+        };
+        return Some(UiSituation {
+            view: Some(view),
+            focus: Some(focus.into()),
+            controls: vec!["Enter select".into(), "Esc close".into()],
+            ..Default::default()
+        });
+    }
+    if board.manage.is_some() {
+        return Some(UiSituation {
+            view: Some(ViewKind::Modal),
+            focus: Some("Terminal manager overlay is open".into()),
+            controls: vec!["Enter confirm".into(), "Esc close".into()],
+            ..Default::default()
+        });
+    }
+    if panel.is_some_and(|p| p.live_test.is_open()) {
+        return Some(UiSituation {
+            view: Some(ViewKind::LiveTest),
+            focus: Some("Live test spectator is open".into()),
+            controls: vec!["/live close".into()],
             ..Default::default()
         });
     }
@@ -5430,6 +5506,66 @@ fn capture_submit_situation(
         return Some(terminal_situation(terminal));
     }
     board.visible_situation(state.inspector, false)
+}
+
+/// Build the authoritative `UiSnapshot` published to `UiBridge` at the end of `draw(...)`.
+fn build_ui_snapshot(
+    area: Rect,
+    state: &State,
+    board: &Board,
+    panel: Option<&Panel>,
+    attached: Option<&terminal_view::Attached>,
+    code_reader_open: bool,
+) -> crate::aether::visible_context::UiSnapshot {
+    use crate::aether::visible_context::{FocusPane, UiLayout, UiSnapshot, ViewKind};
+    let layout = match interface::current() {
+        interface::Interface::Classic => UiLayout::Classic,
+        interface::Interface::Rail => UiLayout::Rail,
+        interface::Interface::Orbit => UiLayout::Orbit,
+        interface::Interface::Horizon => UiLayout::Horizon,
+        interface::Interface::Colony => UiLayout::Colony,
+    };
+    let focus_pane = if board.changes.is_open() {
+        FocusPane::Changes
+    } else if state.modal.is_some() || board.manage.is_some() || board.inbox.is_open() || code_reader_open || state.secret.is_some() {
+        FocusPane::Modal
+    } else if attached.is_some_and(|t| t.focus == terminal_view::Focus::Terminal) {
+        FocusPane::Terminal
+    } else if state.focus == Focus::Input {
+        FocusPane::Input
+    } else {
+        FocusPane::Navigation
+    };
+    let sit = capture_submit_situation(state, board, panel, attached, code_reader_open);
+    let chat = panel.map(Panel::chat_diag).unwrap_or_default();
+    let mut clipped = Vec::new();
+    if matches!(screen_for(area, state), Screen::TooSmall(_)) {
+        clipped.push("terminal too small".into());
+    }
+    let conversation = panel.and_then(Panel::conversation_key);
+    let mut controls = sit.as_ref().map(|s| s.controls.clone()).unwrap_or_default();
+    if !chat.open_options.is_empty() {
+        controls.extend(chat.open_options.iter().take(4).cloned());
+    }
+    UiSnapshot {
+        conversation,
+        view: sit.as_ref().and_then(|s| s.view).unwrap_or(ViewKind::Chat),
+        layout,
+        cols: area.width,
+        rows: area.height,
+        focus_pane,
+        focus: sit.as_ref().and_then(|s| s.focus.clone()),
+        status: sit.as_ref().and_then(|s| s.status.clone()),
+        blocker: sit.as_ref().and_then(|s| s.blocker.clone()),
+        controls,
+        clipped,
+        chat,
+        focused_session: sit.as_ref().and_then(|s| s.focused_session.clone()),
+        session_live: sit.as_ref().and_then(|s| s.session_live),
+        ambiguous: sit.as_ref().is_some_and(|s| s.ambiguous),
+        ui_stale: sit.as_ref().is_some_and(|s| s.stale),
+        secret_active: state.secret.is_some(),
+    }
 }
 
 fn terminal_situation(view: &terminal_view::Attached) -> crate::aether::visible_context::UiSituation {

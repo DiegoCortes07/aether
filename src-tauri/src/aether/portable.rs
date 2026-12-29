@@ -455,8 +455,8 @@ impl State {
     }
 
     pub fn read(&self, call: &Call, text: &str) {
-        // Do not copy purpose reads/writes or searches into the reusable tool journal.
-        if matches!(call.tool.as_str(), super::purpose::TOOL | super::purpose::RECORD_TOOL) { return; }
+        // Do not copy purpose reads/writes or volatile UI snapshots into the reusable tool journal.
+        if matches!(call.tool.as_str(), super::purpose::TOOL | super::purpose::RECORD_TOOL | super::visible_context::TOOL) { return; }
         let pair = Pair::read(call, text);
         if let Some(frame) = &mut self.0.lock().unwrap().pending {
             if !frame.volatile {

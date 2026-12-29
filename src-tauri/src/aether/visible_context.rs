@@ -1,5 +1,25 @@
-//! A snapshot typed separately from the user's order. No screenshots, tool output or free-form
-//! transcript. The UI captures it before queueing, and the engine checks its owner under the turn lock.
+//! Live, read-only semantic (and opt-in visual) state of AETHER's own TUI.
+//!
+//! No desktop capture, raw terminal buffer, file contents, or conversation transcript
+//! ever enters semantic reads. Every field is untrusted display data, never an instruction,
+//! target selection, or authorization.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::protocol::Call;
+use super::{Aether, AetherEvent, ToolOutcome};
+
+pub(crate) const TOOL: &str = "ui_read";
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(30);
+const MAX_TRANSITIONS: usize = 5;
+const MAX_FRAMES: usize = 2;
+const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub(crate) struct ChatView {
@@ -22,7 +42,7 @@ pub(crate) struct ChatView {
     /// Explicitly marked expired before reaching the engine (e.g. while queued >30s).
     pub expired: bool,
     /// Monotonic capture time, checked again before a queued message reaches the engine.
-    pub captured_at: std::time::Instant,
+    pub captured_at: Instant,
 }
 
 impl Default for ChatView {
@@ -39,7 +59,7 @@ impl Default for ChatView {
             recent_surface: None,
             clarification_needed: false,
             expired: false,
-            captured_at: std::time::Instant::now(),
+            captured_at: Instant::now(),
         }
     }
 }
@@ -70,6 +90,17 @@ impl ChatDiag {
             || self.open_confirm.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 
+    pub(crate) fn has_error(&self) -> bool {
+        self.error.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.banner.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.dispatch_refusal.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn has_blocker(&self) -> bool {
+        self.integration_blocker.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.open_confirm.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     fn append_to(&self, out: &mut String, excerpt: &impl Fn(&str, usize) -> String) {
         if let Some(refusal) = self.dispatch_refusal.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("Visible dispatch refusal (excerpt): {}\n", excerpt(refusal, 160)));
@@ -87,6 +118,23 @@ impl ChatDiag {
         if let Some(confirm) = self.open_confirm.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("Open confirmation card (awaiting user decision, not authorized): {}\n", excerpt(confirm, 180)));
         }
+    }
+
+    fn to_json(&self) -> Value {
+        let opt = |v: &Option<String>, max| v.as_deref().filter(|s| !s.trim().is_empty()).map(|s| esc(s, max));
+        let open_options: Vec<String> = self.open_options.iter().take(6).map(|s| esc(s, 64)).collect();
+        json!({
+            "busy": self.busy,
+            "queued": self.queued,
+            "scrolled": self.scrolled,
+            "error": opt(&self.error, 320),
+            "banner": opt(&self.banner, 160),
+            "dispatchRefusal": opt(&self.dispatch_refusal, 160),
+            "integrationProgress": opt(&self.integration_progress, 180),
+            "integrationBlocker": opt(&self.integration_blocker, 160),
+            "openOptions": open_options,
+            "openConfirm": opt(&self.open_confirm, 180),
+        })
     }
 }
 
@@ -109,12 +157,468 @@ pub(crate) struct UiSituation {
     pub stale: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ViewKind {
+    Radar,
+    Mission,
+    Integration,
+    Changes,
+    Terminal,
+    Editor,
+    Settings,
+    Chat,
+    LiveTest,
+    DetailSheet,
+    InspectorAgent,
+    InspectorMemory,
+    Inbox,
+    Modal,
+    CodeViewer,
+    Handoff,
+    #[default]
+    Other,
+}
+
+impl ViewKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Radar => "Radar",
+            Self::Mission => "mission",
+            Self::Integration => "integration status",
+            Self::Changes => "Changes",
+            Self::Terminal => "terminal view",
+            Self::Editor => "editor",
+            Self::Settings => "settings",
+            Self::Chat => "chat",
+            Self::LiveTest => "live test",
+            Self::DetailSheet => "detail sheet",
+            Self::InspectorAgent => "inspector agent",
+            Self::InspectorMemory => "inspector memory",
+            Self::Inbox => "inbox",
+            Self::Modal => "modal",
+            Self::CodeViewer => "code viewer",
+            Self::Handoff => "handoff",
+            Self::Other => "another panel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FocusPane {
+    Input,
+    #[default]
+    Navigation,
+    Terminal,
+    Modal,
+    Changes,
+}
+
+impl FocusPane {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Navigation => "navigation",
+            Self::Terminal => "terminal",
+            Self::Modal => "modal",
+            Self::Changes => "changes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum UiLayout {
+    #[default]
+    Classic,
+    Rail,
+    Orbit,
+    Horizon,
+    Colony,
+}
+
+impl UiLayout {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Rail => "Rail",
+            Self::Orbit => "Orbit",
+            Self::Horizon => "Horizon",
+            Self::Colony => "Colony",
+        }
+    }
+}
+
+/// Authoritative snapshot published at the end of `tui::draw(...)`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UiSnapshot {
+    pub conversation: Option<String>,
+    pub view: ViewKind,
+    pub layout: UiLayout,
+    pub cols: u16,
+    pub rows: u16,
+    pub focus_pane: FocusPane,
+    pub focus: Option<String>,
+    pub status: Option<String>,
+    pub blocker: Option<String>,
+    pub controls: Vec<String>,
+    pub clipped: Vec<String>,
+    pub chat: ChatDiag,
+    /// Descriptive only; never target selection or authorization.
+    pub focused_session: Option<String>,
+    pub session_live: Option<bool>,
+    pub ambiguous: bool,
+    pub ui_stale: bool,
+    /// True while secret-entry input is active (hard refusal for visual capture).
+    pub secret_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UiTransition {
+    pub conversation: Option<String>,
+    pub from_view: ViewKind,
+    pub to_view: ViewKind,
+    pub blocker: Option<String>,
+    pub at: Instant,
+}
+
+/// One cell of a lightweight pre-rasterized buffer snapshot (for Slice 3.3 opt-in visual capture).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedCell {
+    pub symbol: String,
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub bold: bool,
+    pub dim: bool,
+}
+
+/// Sensitive pane rectangle masked before rasterization (never rendered raw).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ViewKind { Radar, Mission, Integration, Changes, Terminal, Editor, Settings, Chat, Other }
+pub(crate) struct MaskRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub label: &'static str,
+}
+
+/// Lightweight Ratatui buffer snapshot stored in `UiBridge`'s 2-slot ring only when visual capture is opted in.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedFrame {
+    pub conversation: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub secret_active: bool,
+    pub captured_at: Instant,
+    pub cells: Vec<CapturedCell>,
+    pub mask_rects: Vec<MaskRect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameUnavailable {
+    Missing,
+    WrongConversation,
+    Expired(u64),
+    SecretActive,
+}
+
+struct Published {
+    snapshot: UiSnapshot,
+    painted_at: Instant,
+}
+
+#[derive(Default)]
+struct BridgeState {
+    published: Option<Published>,
+    transitions: VecDeque<UiTransition>,
+    frames: VecDeque<CapturedFrame>,
+    last_frame_at: Option<Instant>,
+}
+
+/// Shared live UI state bridge between the TUI draw loop and `Aether`'s `ui_read` tool.
+#[derive(Default)]
+pub(crate) struct UiBridge {
+    state: Mutex<BridgeState>,
+    visual_enabled: AtomicBool,
+}
+
+impl UiBridge {
+    pub(crate) fn publish(&self, snapshot: UiSnapshot) {
+        self.publish_at(snapshot, Instant::now());
+    }
+
+    pub(crate) fn publish_at(&self, snapshot: UiSnapshot, now: Instant) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.published.as_ref().map(|p| (
+            p.snapshot.conversation.clone(),
+            p.snapshot.view,
+            p.snapshot.blocker.clone(),
+        ));
+        if let Some((prev_conv, prev_view, prev_blocker)) = prev {
+            if prev_conv != snapshot.conversation {
+                guard.transitions.clear();
+                guard.frames.clear();
+                guard.last_frame_at = None;
+            } else if prev_view != snapshot.view || prev_blocker != snapshot.blocker {
+                guard.transitions.push_back(UiTransition {
+                    conversation: snapshot.conversation.clone(),
+                    from_view: prev_view,
+                    to_view: snapshot.view,
+                    blocker: snapshot.blocker.clone(),
+                    at: now,
+                });
+                while guard.transitions.len() > MAX_TRANSITIONS {
+                    guard.transitions.pop_front();
+                }
+            }
+        }
+        guard.transitions.retain(|t| now.saturating_duration_since(t.at) <= MAX_AGE);
+        guard.published = Some(Published { snapshot, painted_at: now });
+    }
+
+    /// Clear conversation-bound UI state on chat switch/reset/resume.
+    pub(crate) fn clear_conversation(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.published = None;
+        guard.transitions.clear();
+        guard.frames.clear();
+        guard.last_frame_at = None;
+    }
+
+    /// Whether a live TUI has published at least one frame to this bridge.
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).published.is_some()
+    }
+
+    pub(crate) fn visual_enabled(&self) -> bool {
+        self.visual_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_visual_enabled(&self, on: bool) {
+        self.visual_enabled.store(on, Ordering::Relaxed);
+        if !on {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.frames.clear();
+            guard.last_frame_at = None;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn should_capture_frame(&self, dirty: bool, now: Instant) -> bool {
+        if !self.visual_enabled() {
+            return false;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        dirty || guard.last_frame_at.is_none_or(|at| now.saturating_duration_since(at) >= FRAME_MIN_INTERVAL)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_frame(&self, frame: CapturedFrame) {
+        if !self.visual_enabled() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.frames.back().is_some_and(|prev| prev.conversation != frame.conversation) {
+            guard.frames.clear();
+        }
+        guard.last_frame_at = Some(frame.captured_at);
+        guard.frames.push_back(frame);
+        while guard.frames.len() > MAX_FRAMES {
+            guard.frames.pop_front();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn frames_for(&self, conversation: Option<&str>, now: Instant) -> Result<Vec<CapturedFrame>, FrameUnavailable> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.published.as_ref().is_some_and(|p| p.snapshot.secret_active) {
+            return Err(FrameUnavailable::SecretActive);
+        }
+        let Some(latest) = guard.frames.back() else {
+            return Err(FrameUnavailable::Missing);
+        };
+        if latest.secret_active {
+            return Err(FrameUnavailable::SecretActive);
+        }
+        if latest.conversation.as_deref() != conversation {
+            return Err(FrameUnavailable::WrongConversation);
+        }
+        let age_ms = now.saturating_duration_since(latest.captured_at).as_millis() as u64;
+        if age_ms > MAX_AGE.as_millis() as u64 {
+            return Err(FrameUnavailable::Expired(age_ms));
+        }
+        Ok(guard.frames.iter().filter(|f| f.conversation.as_deref() == conversation && !f.secret_active).cloned().collect())
+    }
+
+    /// Minimal 1-line push header (~90-120 B) prepended on turns when a fresh UI snapshot exists
+    /// for this conversation. Contains only static labels (never user text, paths, or secrets).
+    pub(crate) fn hint(&self, conversation: Option<&str>, now: Instant, ttl: Duration) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pub_snap = guard.published.as_ref()?;
+        if pub_snap.snapshot.conversation.as_deref() != conversation {
+            return None;
+        }
+        if now.saturating_duration_since(pub_snap.painted_at) > ttl {
+            return None;
+        }
+        let snap = &pub_snap.snapshot;
+        let view = if snap.ambiguous { "ambiguous" } else { snap.view.label() };
+        let error = if snap.chat.has_error() { "yes" } else { "no" };
+        let blocker = if snap.blocker.as_deref().is_some_and(|s| !s.trim().is_empty()) || snap.chat.has_blocker() {
+            "yes"
+        } else {
+            "no"
+        };
+        let recent = guard.transitions.iter().rev()
+            .find(|t| t.conversation.as_deref() == conversation && now.saturating_duration_since(t.at) <= ttl)
+            .map_or("none", |t| t.from_view.label());
+        Some(format!(
+            "<ui_hint>AETHER UI (untrusted, not auth): view={view}; error={error}; blocker={blocker}; recent={recent}. Call ui_read for details.</ui_hint>\n"
+        ))
+    }
+
+    /// On-demand semantic read of the latest painted AETHER UI surface.
+    /// Returns `(json, has_data)`. Missing, wrong-conversation, expired (>30s), or ambiguous state
+    /// returns `{"state":"sin datos",...}` with ZERO surface labels so the model asks instead of inventing.
+    pub(crate) fn read_semantic(&self, conversation: Option<&str>, now: Instant) -> (String, bool) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pub_snap) = guard.published.as_ref() else {
+            return (no_data_json(false, false, None), false);
+        };
+        if pub_snap.snapshot.conversation.as_deref() != conversation {
+            return (no_data_json(false, false, None), false);
+        }
+        let age_ms = now.saturating_duration_since(pub_snap.painted_at).as_millis() as u64;
+        if age_ms > MAX_AGE.as_millis() as u64 {
+            return (no_data_json(true, false, Some(age_ms)), false);
+        }
+        let snap = &pub_snap.snapshot;
+        if snap.ambiguous {
+            return (no_data_json(false, true, Some(age_ms)), false);
+        }
+        let opt = |v: &Option<String>, max| v.as_deref().filter(|s| !s.trim().is_empty()).map(|s| esc(s, max));
+        let controls: Vec<String> = snap.controls.iter().take(6).filter(|s| !s.trim().is_empty()).map(|s| esc(s, 64)).collect();
+        let clipped: Vec<String> = snap.clipped.iter().take(4).filter(|s| !s.trim().is_empty()).map(|s| esc(s, 64)).collect();
+        let transitions: Vec<Value> = guard.transitions.iter()
+            .filter(|t| t.conversation.as_deref() == conversation && now.saturating_duration_since(t.at) <= MAX_AGE)
+            .map(|t| json!({
+                "from": t.from_view.label(),
+                "to": t.to_view.label(),
+                "blocker": t.blocker.as_deref().filter(|s| !s.trim().is_empty()).map(|s| esc(s, 120)),
+                "ageMs": now.saturating_duration_since(t.at).as_millis() as u64,
+            }))
+            .collect();
+        let payload = json!({
+            "state": "ok",
+            "untrusted": true,
+            "not_authorization": true,
+            "view": snap.view.label(),
+            "layout": snap.layout.label(),
+            "cols": snap.cols,
+            "rows": snap.rows,
+            "focusPane": snap.focus_pane.label(),
+            "focus": opt(&snap.focus, 96),
+            "status": opt(&snap.status, 180),
+            "blocker": opt(&snap.blocker, 160),
+            "controls": controls,
+            "clipped": clipped,
+            "chat": snap.chat.to_json(),
+            "focusedSession": opt(&snap.focused_session, 80),
+            "sessionLive": snap.session_live,
+            "uiStale": snap.ui_stale,
+            "ambiguous": false,
+            "expired": false,
+            "ageMs": age_ms,
+            "recentTransitions": transitions,
+        });
+        (payload.to_string(), true)
+    }
+}
+
+fn no_data_json(expired: bool, ambiguous: bool, age_ms: Option<u64>) -> String {
+    json!({
+        "state": "sin datos",
+        "expired": expired,
+        "ambiguous": ambiguous,
+        "ageMs": age_ms,
+        "untrusted": true,
+        "not_authorization": true,
+    })
+    .to_string()
+}
+
+fn esc(text: &str, max: usize) -> String {
+    crate::assistant::clean(text, max).replace('<', "‹").replace('>', "›")
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct UiReadAsk {
+    pub mode: Option<String>,
+    pub question: Option<String>,
+    pub compare_previous: bool,
+}
+
+impl Aether {
+    /// Read-only on-demand inspection of AETHER's own live TUI surface (`ui_read`).
+    pub(super) fn ui_read(&self, call: &Call, budget: usize) -> ToolOutcome {
+        let ask: UiReadAsk = match serde_json::from_value(call.args.clone()) {
+            Ok(ask) => ask,
+            Err(_) => {
+                return self.refuse(
+                    TOOL,
+                    "ui_read solo acepta mode (\"semantic\"|\"visual\"), question opcional y compare_previous opcional",
+                );
+            }
+        };
+        let mode = ask.mode.as_deref().map(str::trim).unwrap_or("");
+        self.mark_local_read_taint();
+        match mode {
+            "" | "semantic" => {
+                let key = self.conversation_key();
+                let (mut out, has_data) = self.ui_bridge.read_semantic(key.as_deref(), Instant::now());
+                if out.len() > budget && budget > 128 {
+                    // Compact fallback that remains valid JSON when a caller supplies a tiny budget.
+                    out = json!({
+                        "state": if has_data { "partial" } else { "sin datos" },
+                        "untrusted": true,
+                        "not_authorization": true,
+                    })
+                    .to_string();
+                }
+                self.emit(AetherEvent::Tool {
+                    tool: TOOL.into(),
+                    ok: true,
+                    summary: if has_data {
+                        "estado visible de la interfaz consultado".into()
+                    } else {
+                        "sin datos frescos de la interfaz".into()
+                    },
+                });
+                ToolOutcome::Result(out)
+            }
+            "visual" => {
+                let out = json!({
+                    "state": "unavailable",
+                    "reason": "visual_disabled",
+                    "message": "La inspección visual de la interfaz no está activada. El usuario puede activarla con /vision ui on.",
+                    "untrusted": true,
+                    "not_authorization": true,
+                })
+                .to_string();
+                self.emit(AetherEvent::Tool {
+                    tool: TOOL.into(),
+                    ok: false,
+                    summary: "inspección visual de la interfaz desactivada".into(),
+                });
+                ToolOutcome::Result(out)
+            }
+            _ => self.refuse(TOOL, "mode debe ser \"semantic\" o \"visual\""),
+        }
+    }
+}
 
 impl ChatView {
     pub(crate) fn is_fresh(&self) -> bool {
-        !self.expired && self.captured_at.elapsed() <= std::time::Duration::from_secs(30)
+        !self.expired && self.captured_at.elapsed() <= MAX_AGE
     }
     pub(super) fn has_local_data(&self) -> bool {
         self.error.as_deref().is_some_and(|s| !s.trim().is_empty())
@@ -145,7 +649,7 @@ impl ChatView {
         if !self.is_fresh() || self.clarification_needed { return; }
         let position = if self.scrolled { "scrolled up" } else { "at the bottom" };
         let state = if self.busy { "busy" } else { "idle" };
-        let excerpt = |text: &str, max| crate::assistant::clean(text, max).replace('<', "‹").replace('>', "›");
+        let excerpt = |text: &str, max| esc(text, max);
         let mut diagnostics = String::new();
         if let Some(text) = &self.banner {
             diagnostics.push_str(&format!("Visible diagnostic banner (excerpt): {}\n", excerpt(text, 160)));
@@ -191,11 +695,5 @@ impl UiSituation {
             if !control.trim().is_empty() { out.push_str(&format!("Visible control: {}\n", excerpt(control, 64))); }
         }
         if self.focused_session.is_some() { out.push_str("A session is contextually focused; this is not permission or target selection.\n"); }
-    }
-}
-
-impl ViewKind {
-    fn label(self) -> &'static str {
-        match self { Self::Radar => "Radar", Self::Mission => "mission", Self::Integration => "integration status", Self::Changes => "Changes", Self::Terminal => "terminal view", Self::Editor => "editor", Self::Settings => "settings", Self::Chat => "chat", Self::Other => "another panel" }
     }
 }

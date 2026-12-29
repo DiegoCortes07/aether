@@ -32,8 +32,14 @@ use crate::persistence::{AutonomySettings, Memory};
 
 pub const FLAG: &str = "--mcp-serve";
 
-/// Chat-scoped tools have no active conversation in standalone `--mcp-serve`.
-const CHAT_ONLY_TOOLS: &[&str] = &[super::purpose::TOOL, super::purpose::RECORD_TOOL, super::chat_history::TOOL, "conversation_recall"];
+/// Chat- and UI-scoped tools have no active conversation or TUI in standalone `--mcp-serve`.
+const CHAT_ONLY_TOOLS: &[&str] = &[
+    super::purpose::TOOL,
+    super::purpose::RECORD_TOOL,
+    super::visible_context::TOOL,
+    super::chat_history::TOOL,
+    "conversation_recall",
+];
 
 fn standalone_tools() -> Vec<Value> {
     native_tools::tools()
@@ -174,7 +180,7 @@ mod tests {
             .into_iter()
             .filter_map(|t| t["name"].as_str().map(str::to_owned))
             .collect();
-        for excluded in ["purpose_read", "purpose_record", "chat_history", "conversation_recall"] {
+        for excluded in ["purpose_read", "purpose_record", "ui_read", "chat_history", "conversation_recall"] {
             assert!(!names.iter().any(|n| n == excluded), "{excluded} must not be advertised in standalone --mcp-serve");
         }
         assert!(names.iter().any(|n| n == "read_file") && names.iter().any(|n| n == "git_status"));
@@ -191,7 +197,7 @@ mod tests {
         let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Dummy), None, Limits::default()));
         let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(1));
         aether.set_plan_mode(true);
-        for excluded in ["purpose_read", "purpose_record", "chat_history", "conversation_recall"] {
+        for excluded in ["purpose_read", "purpose_record", "ui_read", "chat_history", "conversation_recall"] {
             let (msg, err) = call(&aether, excluded, json!({}));
             assert!(err && msg.contains("conversación de Aether"), "{excluded}: {msg}");
         }

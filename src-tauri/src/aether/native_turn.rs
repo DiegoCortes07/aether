@@ -1880,8 +1880,10 @@ impl Aether {
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let has_image_guide = !image_guide.is_empty();
             let has_purpose = self.thread.portable.has_purpose_access();
+            let has_ui = self.ui_bridge.is_active();
             let visible = |name: &str| (has_image_guide || name != super::image_reading::TOOL)
                 && (has_purpose || !matches!(name, super::purpose::TOOL | super::purpose::RECORD_TOOL))
+                && (has_ui || name != super::visible_context::TOOL)
                 && gate.advertises(name);
             let active = context::active_tools(catalog.iter().map(String::as_str).filter(|name| visible(name)), &gate);
             // Only a runner that carries the schemas in its text pays for building every one of them.
