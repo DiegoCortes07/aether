@@ -251,7 +251,11 @@ fn a_log_without_known_errors_is_told_by_its_end() {
 #[test]
 fn a_job_the_machine_lost_is_told_apart_from_a_cancelled_one() {
     let (cloud, mut db) = lab(AGENT);
-    let r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "lost");
+    // Only an unacknowledged start can be fenced as missing. A later
+    // contradiction of an acknowledged start stays uncertain instead.
+    cloud.silent.borrow_mut().push("agent_start");
+    cloud.then(0, "lost");
+    let r = cloud.run(&mut db, &Work::agent(None, "Mira").unwrap());
     assert_eq!(r.outcome, Some(Outcome::Cancelled));
     let text = |lost| tell(&cloud, &db, &r, lost).text;
     assert!(text(true).contains("la máquina se reinició o lo perdió") && text(false).contains("se canceló"));

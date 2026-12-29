@@ -37,7 +37,7 @@ Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho re
 
 - Un agente tiene 4 horas como máximo y una compilación 2 horas y media. Si la VM se apaga antes, terminan 5 minutos antes que ella.
 - Cada cuenta hace un trabajo a la vez, y cada proyecto tiene un solo agente en la nube.
-- Si la máquina se reinicia y no reconoce el trabajo, Aether lo cierra allí para que no arranque más tarde, y te lo dice.
+- Si no se confirmó el arranque y la máquina indica explícitamente durante tres minutos que no tiene ese intento, Aether pide cerrarlo para impedir que arranque más tarde. Una respuesta incompleta, un conflicto de identidad o un estado incierto no autorizan una cancelación.
 - Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado.
 
 ## Entrar en la terminal
@@ -59,7 +59,7 @@ Una versión anterior del nodo permite seguir trabajando sin esta vista. Para ac
 - **Una compilación** deja sus cinco programas de Linux en la carpeta de datos de Aether, sin firmar y sin ejecutarlos.
 - **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
 
-Nada se reintenta solo ni pasa a este PC o a otra máquina.
+Aether no vuelve a lanzar un trabajo ni lo traslada a este PC o a otra máquina. Si se corta una transferencia, puede reanudarla con la misma autorización y el mismo destino. Solo trae resultados automáticamente de encargos aprobados desde el chat. Los manuales se recogen con `/llevar` o `/compilar`.
 
 ## Límites
 

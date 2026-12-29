@@ -464,6 +464,21 @@ pub(super) enum End {
     Closing,
 }
 
+/// A response on the pinned route is not proof that an attempt is missing.
+/// Only an exact status reply for the unacknowledged start permits a fence.
+fn absent(r: &Record, request: &Value, reply: &Value) -> bool {
+    if r.handle.is_some() || r.stop_requested || request["run"] != r.id() || request["attempt"] != 1
+        || request["epoch"] != r.plan.run.epoch || request["rid"] != r.revision { return false; }
+    let result = match (r.agent().is_some(), request["op"].as_str()) {
+        (true, Some("agent_status")) => json!({"run":r.id(), "attempt":1, "epoch":r.plan.run.epoch,
+            "spec_sha":request["spec_sha"], "state":"not_found", "exit_code":null, "reason":null, "quota_until_ms":null}),
+        (false, Some("status")) => json!({"run":r.id(), "attempt":1, "epoch":null, "spec_sha":null,
+            "state":"not_found", "exit_code":null, "outcome":null}),
+        _ => return false,
+    };
+    reply == &json!({"rid":r.revision,"ok":true,"result":result})
+}
+
 pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, io: &Io<'_>) -> Result<End, String> {
     let mut live: Option<live::Feed<'_>> = None;
     let (mut quiet, mut lost) = (None, None);
@@ -496,22 +511,23 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
             None => Action::Status,
         };
         closed |= close;
-        let heard = Cell::new(false);
+        let missing = Cell::new(false);
         let request = |dir: &Path, machine: &Machine, message: &Value| {
             let answer = (io.request)(dir, machine, message);
-            heard.set(answer.is_ok());
+            missing.set(answer.as_ref().is_ok_and(|reply| absent(&r, message, reply)));
             answer
         };
         match step(db, repo, &r, action, io.now, &request) {
             Ok(next) => {
                 failures = 0;
                 let known = matches!(next.phase, Phase::Active | Phase::Ended);
-                quiet = if heard.get() { None } else { quiet.or(Some(now)) };
-                if known { lost = None; } else if heard.get() { lost = lost.or(Some(now)); }
+                quiet = if known { None } else { quiet.or(Some(now)) };
+                lost = if !known && missing.get() { lost.or(Some(now)) } else { None };
                 if next.phase == Phase::Ended { continue; }
             }
             // Another window may be asking the same at this moment.
             Err(why) => {
+                lost = None;
                 failures += 1;
                 if failures == 5 { return Err(why); }
             }

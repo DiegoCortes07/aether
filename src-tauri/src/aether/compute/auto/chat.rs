@@ -176,11 +176,18 @@ fn what(r: &Record) -> String {
     }
 }
 
+const MANUAL_RESULT: &str = "no encontré la autorización del chat para recoger ese trabajo. Consulta el resultado con /llevar o /compilar según corresponda";
+
+fn authorized_origin(db: &Store, root: &Path, id: &str) -> Result<Origin, String> {
+    Origin::of(db, id).filter(|origin| origin.root == root).ok_or_else(|| MANUAL_RESULT.into())
+}
+
 /// Follows a job and says how it ended. `None` when there is nothing to say: someone stopped it, who already had an
 /// answer, or Aether is closing.
 fn attend(
     db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, branch: Option<&str>, io: &Io<'_>,
 ) -> Result<Option<Report>, String> {
+    authorized_origin(db, repo.root, id)?;
     let (r, lost) = match follow(db, repo, project, id, io)? {
         End::Done(r) if r.outcome == Some(Outcome::Cancelled) => return Ok(None),
         End::Done(r) => (r, false),
@@ -190,6 +197,7 @@ fn attend(
             "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
             r.plan.run.destination, what(&r)) })),
     };
+    authorized_origin(db, repo.root, id)?;
     if let Some(visit) = visits::delivery(db, &r, io)? {
         return deliver::visit(db, repo, &r, branch, visit, io).map(Some);
     }
@@ -456,7 +464,7 @@ impl Aether {
         if let (true, Some((root, project))) = (asks, &here) {
             // The card of a job of the chat already said that its result would come by itself.
             for r in jobs(&db, Some(project))? {
-                if Origin::of(&db, r.id()).is_none() { continue; }
+                if authorized_origin(&db, root, r.id()).is_err() { continue; }
                 if r.phase == Phase::Ended && deliver::settled(&db, &r) {
                     if !visits::pending(&db, &r, &io) { continue; }
                 }
@@ -472,6 +480,7 @@ impl Aether {
         let id = given(&req.id);
         let r = pick(&db, &project, id, |r| r.phase != Phase::Ended || !deliver::settled(&db, r), "")
             .or_else(|why| if id.is_some() { Err(why) } else { pick(&db, &project, None, |_| true, "en este proyecto todavía no se ha enviado ningún trabajo a la nube") })?;
+        authorized_origin(&db, &root, r.id())?;
         let target = row(&r.plan.run.destination);
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == target) {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
@@ -488,7 +497,8 @@ impl Aether {
     fn cloud_resume(&self, r: &Record, root: &Path, branch: Option<String>) -> Result<(), String> {
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
         self.cloud_thread(&r.plan.run.destination, root, &what(r), || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
-            let branch = branch.or_else(|| Origin::of(db, &id).and_then(|origin| origin.branch));
+            let origin = authorized_origin(db, repo.root, &id)?;
+            let branch = branch.or(origin.branch);
             attend(db, repo, &project, &id, branch.as_deref(), io)
         }))
     }

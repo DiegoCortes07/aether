@@ -227,7 +227,9 @@ impl Cloud {
                 "completed" => agent("ended", json!("completed"), json!(0)),
                 "failed" => agent("ended", json!("agent_failed"), json!(1)),
                 "quota" => agent("waiting", json!("quota"), json!(1)),
-                "lost" => Err(("conflict", "attempt_identity_mismatch")),
+                "lost" => agent("not_found", Value::Null, Value::Null),
+                "mismatch" => Err(("conflict", "attempt_identity_mismatch")),
+                "uncertain" => agent("uncertain", json!("worker_status_unavailable"), Value::Null),
                 _ => agent("running", Value::Null, Value::Null),
             },
             "agent_suspend" => agent("suspended", json!("quota_checkpoint"), json!(1)),
@@ -244,7 +246,9 @@ impl Cloud {
             "status" => match state {
                 "completed" => build("ended", json!("ok"), json!(0)),
                 "failed" => build("ended", json!("failed"), json!(1)),
-                "lost" => Err(("not_found", "attempt_not_found")),
+                "lost" => Ok(json!({"state":"not_found","outcome":null,"exit_code":null,"epoch":null,"spec_sha":null})),
+                "mismatch" => Err(("conflict", "attempt_identity_mismatch")),
+                "uncertain" => build("uncertain", Value::Null, Value::Null),
                 _ => build("running", Value::Null, Value::Null),
             },
             "cancel" => {
@@ -589,6 +593,27 @@ fn a_job_its_machine_no_longer_knows_is_closed_there_once() {
         assert_eq!(stops, 1);
         // The account is free again.
         assert!(occupied(&db, plan.machine()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn uncertain_status_is_not_permission_to_cancel() {
+    for build in [true, false] {
+        for (ack, state) in [(false, "mismatch"), (false, "uncertain"), (true, "lost"), (true, "uncertain")] {
+            let (cloud, mut db) = lab(VM);
+            cloud.commit(SCRIPT, "// verify\n", "Verificación");
+            let work = if build { Work::Build { level: "full" } } else { Work::agent(None, "Revisa").unwrap() };
+            if !ack { cloud.silent.borrow_mut().push(if build { "start" } else { "agent_start" }); }
+            let plan = ask(&cloud, &mut db, &work, None).unwrap();
+            let r = start(&cloud, &mut db, &plan).unwrap();
+            cloud.then(0, state);
+            cloud.then(6, "completed");
+            let end = watch(&cloud, &mut db, &r);
+            assert!(!cloud.seen.borrow().iter().any(|op| op.contains("cancel")), "{build} {ack} {state}");
+            let End::Done(result) = end else { panic!("the machine recovered") };
+            assert_eq!(result.outcome, Some(Outcome::Passed));
+            assert!(!result.stop_requested);
+        }
     }
 }
 

@@ -285,6 +285,25 @@ fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
 }
 
 #[test]
+fn result_cannot_adopt_manual_work() {
+    let (h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.leaves(&[("README.md", "pendiente\n")]);
+    let run = cloud.run(&mut db, &Work::agent(Some("claude"), "Revisa").unwrap());
+    let branches = git(&cloud.pc, &["branch", "--list"]);
+    fs::remove_file(Origin::path(&db, run.id())).unwrap();
+    cloud.seen.take();
+    for args in [json!({"action":"result","id":run.id()}), json!({"action":"result"})] {
+        assert_eq!(direct(&h, &cloud, args), Direct::Refused("no encontré la autorización del chat para recoger ese trabajo. Consulta el resultado con /llevar o /compilar según corresponda".into()));
+        assert!(cloud.seen.borrow().is_empty());
+        assert!(h.aether.background.running().is_empty());
+        assert!(h.aether.missions.lock().unwrap().is_empty());
+        assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
+    }
+}
+
+#[test]
 fn a_run_without_chat_origin_is_not_a_reason_to_upgrade_the_node() {
     let (h, cloud, data) = rig();
     let mut db = Store::open(&data).unwrap();
