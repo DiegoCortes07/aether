@@ -1512,7 +1512,7 @@ pub(super) enum ToolGate<'a> {
 
 fn handoff_tool(name: &str) -> bool {
     matches!(name, "message_agent" | "terminal_agents" | "terminal_tail" | "agent_status" | "mission_status"
-        | "chat_history" | "conversation_recall" | "session_list" | "session_read")
+        | "chat_history" | "conversation_recall" | "purpose_read" | "session_list" | "session_read")
 }
 
 fn handoff_block(call: &Call) -> Option<&'static str> {

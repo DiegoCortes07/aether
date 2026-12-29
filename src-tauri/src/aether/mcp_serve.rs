@@ -32,6 +32,16 @@ use crate::persistence::{AutonomySettings, Memory};
 
 pub const FLAG: &str = "--mcp-serve";
 
+/// Chat-scoped tools have no active conversation in standalone `--mcp-serve`.
+const CHAT_ONLY_TOOLS: &[&str] = &[super::purpose::TOOL, super::chat_history::TOOL, "conversation_recall"];
+
+fn standalone_tools() -> Vec<Value> {
+    native_tools::tools()
+        .into_iter()
+        .filter(|t| t["name"].as_str().is_none_or(|name| !CHAT_ONLY_TOOLS.contains(&name)))
+        .collect()
+}
+
 type Built = Result<(Arc<Aether>, Headless, PathBuf), String>;
 
 /// The spike's tools: the engine is built on the first call, while the client initializes.
@@ -55,7 +65,7 @@ impl Spike {
 }
 
 impl ToolHost for Spike {
-    fn tools(&self) -> Vec<Value> { native_tools::tools() }
+    fn tools(&self) -> Vec<Value> { standalone_tools() }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
         self.ready();
@@ -108,6 +118,9 @@ pub fn main(args: &[OsString]) -> i32 {
 
 /// One tool call through the engine's own gate. Only read-only tools are served; plan mode is on as a second guard.
 fn call(aether: &Aether, name: &str, args: Value) -> (String, bool) {
+    if CHAT_ONLY_TOOLS.contains(&name) {
+        return (format!("{name}: esta herramienta solo está disponible dentro de una conversación de Aether"), true);
+    }
     if !READ_ONLY_TOOLS.contains(&name) {
         return (format!("{name}: este servidor solo sirve herramientas de lectura"), true);
     }
@@ -147,5 +160,42 @@ fn note(log: &Option<PathBuf>, row: Value) {
     let Some(path) = log else { return };
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{row}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::EventStore;
+
+    #[test]
+    fn standalone_mcp_serve_excludes_and_refuses_chat_only_and_mutating_tools() {
+        let names: Vec<String> = standalone_tools()
+            .into_iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        for excluded in ["purpose_read", "chat_history", "conversation_recall"] {
+            assert!(!names.iter().any(|n| n == excluded), "{excluded} must not be advertised in standalone --mcp-serve");
+        }
+        assert!(names.iter().any(|n| n == "read_file") && names.iter().any(|n| n == "git_status"));
+
+        struct Dummy;
+        impl crate::assistant::Provider for Dummy {
+            fn name(&self) -> &'static str { "claude" }
+            fn model(&self) -> String { "dummy".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+                unreachable!()
+            }
+        }
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Dummy), None, Limits::default()));
+        let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(1));
+        aether.set_plan_mode(true);
+        for excluded in ["purpose_read", "chat_history", "conversation_recall"] {
+            let (msg, err) = call(&aether, excluded, json!({}));
+            assert!(err && msg.contains("conversación de Aether"), "{excluded}: {msg}");
+        }
+        let (msg, err) = call(&aether, "create_project", json!({"name": "demo"}));
+        assert!(err && msg.contains("solo sirve herramientas de lectura"), "{msg}");
     }
 }

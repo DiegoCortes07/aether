@@ -300,3 +300,66 @@ fn chat_history_and_ask_provenance_do_not_leak_retracted_decisions() {
     assert!(!results.contains("calipso"), "chat_history must not leak withheld turns or Ask turns: {results}");
     assert!(results.contains("amatista"), "{results}");
 }
+
+#[test]
+fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_portable_exclusion() {
+    assert!(research::is_sensitive_local_tool(purpose::TOOL));
+
+    let r = chat();
+    r.aether.say("Quiero configurar la VM del servidor coral").unwrap();
+    r.aether.new_conversation().unwrap();
+
+    // Plan mode must still invoke view.clarification() (decoupled from !planning).
+    r.aether.set_plan_mode(true);
+    let view = visible_context::ChatView {
+        conversation: r.aether.conversation_key(),
+        busy: false,
+        queued: 0,
+        scrolled: false,
+        error: Some("error visible".into()),
+        banner: Some("aviso cabecera".into()),
+        situation: None,
+        clarification_needed: true,
+        captured_at: std::time::Instant::now(),
+    };
+    let clarified = r.aether.say_with_visible_context("¿y esto?", &[], false, None, None, Some(&view)).unwrap().reply;
+    assert!(clarified.contains("aviso de la cabecera") && clarified.contains("error del chat"), "{clarified}");
+
+    // Normal turn reading purpose_read populates Sources footer, mentions purpose_read in Active tools,
+    // and never stores purpose_read into Past reads / aether_session_records.
+    r.aether.set_plan_mode(false);
+    let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_read","args":{"query":"coral"}}]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call, r#"{"say":"Coral sigue pendiente."}"#.into()]);
+    let reply = r.aether.say("¿Cómo queda el servidor coral?").unwrap().reply;
+    assert!(reply.contains("Propósitos y decisiones guardadas"), "Sources footer must record purpose_read: {reply}");
+    let prompt_with_active = r.prompts().into_iter().rev().nth(1).unwrap();
+    assert!(prompt_with_active.contains("Active tools:") && prompt_with_active.contains("purpose_read"), "{prompt_with_active}");
+
+    // Next turn must NOT replay purpose_read inside Past reads.
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Ok."}"#.into()]);
+    r.aether.say("Gracias").unwrap();
+    let follow_prompt = r.prompts().pop().unwrap();
+    assert!(!follow_prompt.contains("call=purpose_read"), "purpose_read must never enter Past reads: {follow_prompt}");
+
+    // ToolGate::Observations path keeps view and purpose context via think_with_context.
+    let status_view = visible_context::ChatView {
+        conversation: r.aether.conversation_key(),
+        busy: false,
+        queued: 0,
+        scrolled: false,
+        error: Some("Fallo visible en estado".into()),
+        banner: None,
+        situation: None,
+        clarification_needed: false,
+        captured_at: std::time::Instant::now(),
+    };
+    let ev_ts = crate::collector::now_ms();
+    let mut ev = crate::model::AgentEvent::new(crate::model::Agent::Claude, "obs-session-1", ev_ts, crate::model::Kind::Prompt);
+    ev.text = Some("trabajando en coral".into());
+    ev.project = Some(r.folder.to_string_lossy().into_owned());
+    r.store.push(ev);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Veo el agente y el fallo."}"#.into()]);
+    r.aether.say_with_visible_context("¿Qué están haciendo los agentes?", &[], false, None, None, Some(&status_view)).unwrap();
+    let obs_prompt = r.prompts().pop().unwrap();
+    assert!(obs_prompt.contains("<visible_ui>") && obs_prompt.contains("Fallo visible en estado"), "Observations gate must preserve view: {obs_prompt}");
+}

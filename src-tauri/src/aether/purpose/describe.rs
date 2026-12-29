@@ -74,7 +74,7 @@ pub(super) fn index(items: &[&Purpose], more: bool, now: u64) -> String {
         let title = title.replace('<', "‹").replace('>', "›");
         out.push_str(&format!("{} · {} · {title}\n", item.id, status(item, now)));
     }
-    if items.len() > LIMIT || more { out.push_str("More: page with before.\n"); }
+    if items.len() > LIMIT || more { out.push_str("More: page with cursor.\n"); }
     out.push_str("</purpose_index>\n");
     out
 }

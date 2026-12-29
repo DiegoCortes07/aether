@@ -600,11 +600,13 @@ mod rule_tests {
         assert!(plan_ref.contains("3-100 chars"), "{plan_ref}");
         assert!(plan_ref.contains("- read_file(folder*:str, path*:str,"), "{plan_ref}");
         assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
+        assert!(plan_ref.contains("- purpose_read(") && plan_ref.contains("cursor:str"), "{plan_ref}");
         assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "plan mode excludes mutating tools");
 
         let normal_ref = compact_tool_reference(&tools_for(false, ""));
         assert!(normal_ref.contains("- stop_agent(target:str, targets:str[])") && normal_ref.contains("target: \"all\""), "{normal_ref}");
         assert!(normal_ref.contains("handoff:obj{objective*,"), "{normal_ref}");
+        println!("compact_tool_reference_bytes: normal={} plan={}", normal_ref.len(), plan_ref.len());
         assert!(normal_ref.len() < 12_000, "compact reference must stay small: {} bytes", normal_ref.len());
     }
 

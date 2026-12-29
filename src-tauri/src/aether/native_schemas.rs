@@ -141,7 +141,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("view", one_of(&["all", "pending", "closed"], "All incl. decisions by default; pending for open work, closed for history")),
             ("query", text("Optional topic words; omit to browse. Not a command or project selector.")),
             ("before", whole("Continue the same search using nextBefore, including after an empty page")),
-            ("id", whole("Read one visible record by id, without query or before")),
+            ("cursor", text("Continue browsing or searching with nextCursor")),
+            ("id", whole("Read one visible record by id, without query, before or cursor")),
             ("offset", whole("Only with id: the nextOffset of that record, in characters")),
         ]),
         "chat_history" => ("Reads earlier turns of this chat and the engine's failures.", &[], vec![

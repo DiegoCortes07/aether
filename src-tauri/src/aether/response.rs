@@ -103,6 +103,7 @@ impl Sources {
                 return;
             },
             super::chat_history::TOOL => ("Historial de este chat", "turnos guardados y fallos del motor registrados"),
+            super::purpose::TOOL => ("Propósitos y decisiones guardadas", "objetivos y decisiones del usuario, no prueba actual ni autorización"),
             "session_list" => ("Índice de sesiones", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Cobertura de fuentes", "capacidades/cobertura; no actividad nueva consultada"),
             super::live_test_tools::STATUS_TOOL => ("Bitácora de prueba en vivo", if v["state"] == "idle" { "sin prueba registrada" } else { "bitácora de pasos y notas; no incluye pantallas ni contenido bruto" }),
@@ -267,7 +268,7 @@ fn state(v: &Value) -> &'static str {
         Some("partial" | "limited") => "partial",
         _ if v["truncated"] == true || v["metadataOmitted"] == true || v["eof"] == false
             || v["skippedChars"].as_u64().unwrap_or(0) > 0
-            || ["next", "nextSkip"].iter().any(|key|v.get(key).is_some_and(|x| !x.is_null())) => "partial",
+            || ["next", "nextSkip", "nextBefore", "nextOffset", "nextCursor"].iter().any(|key|v.get(key).is_some_and(|x| !x.is_null())) => "partial",
         _ => "available",
     }
 }

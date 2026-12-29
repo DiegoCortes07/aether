@@ -322,6 +322,11 @@ impl State {
         (j.pending.is_some() && scope.chat == chat && *id == turn).then(|| scope.clone())
     }
 
+    pub fn has_purpose_access(&self) -> bool {
+        let j = self.0.lock().unwrap();
+        j.purposes.is_some() && j.pending.is_some()
+    }
+
     pub fn saw_purposes(&self, ids: &[i64]) {
         self.0.lock().unwrap().purpose_reads.extend(ids);
     }

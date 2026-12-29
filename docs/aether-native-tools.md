@@ -2,7 +2,7 @@
 
 Las herramientas son operaciones que el modelo puede solicitar a AETHER. No son comandos para teclear en la terminal ni servidores que tengas que instalar. Si quieres conectar un programa externo, consulta [servidores MCP](aether-mcp.md).
 
-El catálogo base de 57 nombres se extrae de las líneas `{"tool":"…"}` de `RULES` en `src-tauri/src/aether.rs`.
+El catálogo base de 61 nombres se extrae de las líneas `{"tool":"…"}` de `RULES` en `src-tauri/src/aether.rs`.
 Cada herramienta de este catálogo lleva un esquema JSON declarado en [`native_schemas.rs`](../src-tauri/src/aether/native_schemas.rs): una descripción por argumento, los obligatorios, los valores admitidos y la forma de los anidados. Las líneas de `RULES` siguen siendo el texto que leen los motores que usan el protocolo de mensajes JSON. Las herramientas que solo existen en algunos turnos (PR y CI, cadenas de misiones, servidores MCP) conservan un esquema deducido de su línea de ejemplo. Un esquema describe la llamada, no la autoriza: cada herramienta vuelve a comprobar sus argumentos.
 
 Al añadir una línea a `RULES`, declara también su esquema; una prueba falla si falta la herramienta o uno de sus argumentos.
@@ -29,7 +29,7 @@ El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o
 
 | Tarea | Nombres exactos |
 |---|---|
-| Evidencia de sesiones y agentes | `session_list`, `session_read`, `source_coverage`, `agent_status`, `last_failure`, `agent_tree`, `terminal_agents`, `start_agent`, `resume_agent` (condicional), `recommend_agent`, `message_agent`, `stop_agent`, `hide_agent`, `unhide_agent`, `hidden_agents`, `delete_agent` |
+| Evidencia de sesiones y agentes | `session_list`, `session_read`, `source_coverage`, `agent_status`, `last_failure`, `agent_tree`, `terminal_agents`, `start_agent`, `resume_agent` (condicional), `recommend_agent`, `message_agent`, `stop_agent`, `hide_agent`, `unhide_agent`, `hidden_agents`, `delete_agent`, `batch_actions` |
 | Preguntas y misiones | `dispatch_mission`, `mission_status`, `ask_mission_agent`, `mission_followups`, `mission_handoff` |
 | Proyectos y espacios | `project_card`, `list_projects`, `scan_projects`, `list_workspaces`, `add_root`, `create_project`, `create_github_repo`, `project_process` |
 | Archivos y terminal | `list_dir`, `read_file`, `search`, `terminal_tail`, `git_status`, `git`, `audit` |
@@ -42,7 +42,7 @@ El modo plan admite estos 46 nombres. Es una lista de permisos, no la suma de la
 
 En modo normal, AETHER añade capacidades según la configuración, el contexto y los permisos del turno. Por ejemplo, [`edit_file` y `run_command`](aether-autonomy.md#ediciones-pequeñas-del-asistente) solo actúan con `/edits on` y fuera del modo plan; con las ediciones apagadas, llamarlas solo pregunta si quieres activarlas. Otras operaciones condicionales son `pipeline_status`, `workbench_status`, `workbench_report`, `live_test_plan`, `pr_status`, `ci_failure_log`, `mcp_list`, `mcp_describe_tool`, `mcp_call`, `look_at_image`, `computer_task`, `computer_observe` y `computer_act`. `computer_task` propone usar [todo el escritorio](aether-desktop.md) y solo se ofrece cuando hay un modelo con visión listo; las últimas dos, durante una autorización activa de ventana; servidor MCP solo con configuración disponible; pipeline/pruebas/CI dependen de turno, repositorio y función instalada. Las herramientas de imagen se invocan internamente con `look_at_image` (la CLI visible es `/vision`). La capacidad real se confirma en el `tools/list` del turno.
 
-La [búsqueda web pública](aether-web-research.md) la hace el modelo seleccionado en un turno aislado. No es una herramienta del servidor MCP de Aether.
+La [búsqueda web pública](aether-web-research.md) (`web_search`, `web_fetch`) la hace el modelo seleccionado en un turno aislado. No es una herramienta del servidor MCP de Aether. El modo servidor independiente `--mcp-serve` también omite las herramientas exclusivas de conversación (`purpose_read`, `chat_history`, `conversation_recall`).
 
 ## Continuar una sesión guardada
 

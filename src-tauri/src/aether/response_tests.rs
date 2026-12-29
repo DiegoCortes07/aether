@@ -204,3 +204,28 @@ fn finish_strips_stray_world_tags_and_duplicate_footers_without_touching_code_fe
     let cleaned = Sources::default().finish(quoted, false, false);
     assert!(!cleaned.contains("#world") && !cleaned.contains("«»") && !cleaned.contains("``"), "{cleaned}");
 }
+
+#[test]
+fn purpose_read_and_pagination_cursors_record_provenance_and_partial_state() {
+    let mut avail = Sources::default();
+    assert!(avail.is_empty());
+    avail.record(&call("purpose_read"), r#"{"untrusted":true,"items":[{"id":1,"detail":"x"}],"nextBefore":null,"nextCursor":null}"#);
+    assert!(!avail.is_empty(), "purpose_read must populate Sources so native_turn sees non-empty provenance");
+    let out = avail.finish("Resumen.", false, false);
+    assert!(out.contains("Propósitos y decisiones guardadas (disponible):"), "{out}");
+
+    for payload in [
+        r#"{"untrusted":true,"items":[{"id":1}],"nextBefore":1,"nextCursor":null}"#,
+        r#"{"untrusted":true,"items":[{"id":1}],"nextBefore":null,"nextCursor":"100:1"}"#,
+        r#"{"untrusted":true,"id":1,"detail":"abc","nextOffset":3}"#,
+    ] {
+        let mut s = Sources::default();
+        s.record(&call("purpose_read"), payload);
+        let text = s.finish("Resumen.", false, false);
+        assert!(text.contains("Propósitos y decisiones guardadas (parcial):"), "{payload} -> {text}");
+    }
+
+    let mut hist = Sources::default();
+    hist.record(&call("chat_history"), r#"{"state":"ok","turns":[],"nextBefore":42}"#);
+    assert!(hist.finish("R", false, false).contains("Historial de este chat (parcial):"));
+}
