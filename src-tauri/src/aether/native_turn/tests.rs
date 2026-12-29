@@ -10,6 +10,7 @@ mod codex_continuity;
 mod message_calls;
 mod several_agents;
 mod opencode;
+mod source_eval;
 
 struct Quiet;
 

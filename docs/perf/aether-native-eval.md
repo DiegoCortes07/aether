@@ -12,6 +12,7 @@ Elige el experimento según la pregunta. Para revisar un informe que ya tienes *
 | Datos de perfiles de Gentle Shell | [`profile-benchmarks.cjs`](../../scripts/profile-benchmarks.cjs) | Lee perfiles y tareas locales y escribe resultados. Examina las rutas y el contenido privado antes de ejecutarlo. |
 | AETHER y Codex directo sobre un mismo seguimiento | [Protocolo de preguntas de seguimiento](grounded-followups.md) | Llama a una cuenta real mediante un test optativo; puede compilar y gastar cuota. |
 | Herramientas nativas frente a llamadas estructuradas | [`eval_live.rs`](../../src-tauri/src/aether/eval_live.rs) | Prueba ignorada por defecto con herramientas y proveedores reales. Necesita autorización y presupuesto propios. |
+| Cómo encuentra cada modelo un dato que no aparece en la pregunta | [Descubrimiento de fuentes](aether-source-discovery.md) | Casos sintéticos de historial, originales, acuerdos guardados y memoria de proyecto. Los controles sin proveedor no comparan modelos reales. |
 
 Estas pruebas no deciden si integrar una misión A/B: para eso consulta [comparación de misiones](../aether-comparison.md).
 
