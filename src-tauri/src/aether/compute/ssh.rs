@@ -1,4 +1,4 @@
-//! Pinned, non-interactive SSH transport for the fixed `aether-node serve` protocol.
+//! Pinned SSH transport for `aether-node serve` and the separate, fixed `attach` command.
 //!
 //! This module never discovers identities or routes. Callers must select and authorize a
 //! registry entry before calling `request`; every argument is validated again at this boundary.
@@ -28,7 +28,7 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
         "paused" => matches!(op,
             "hello" | "probe" | "status" | "cancel" | "recv" | "storage" | "log"
             | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
-            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps"
+            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit"
         ),
         _ => false,
     };
@@ -83,8 +83,21 @@ fn pin_file(root: &Path, machine: &super::machines::Machine, key: &str) -> Resul
 }
 
 fn ssh_args(machine: &super::machines::Machine, identity: &str, known_hosts: &Path) -> Vec<String> {
+    let mut args = pinned_args(machine, identity, known_hosts, false);
+    args.push("serve".into());
+    args
+}
+
+fn pinned_args(machine: &super::machines::Machine, identity: &str, known_hosts: &Path, tty: bool) -> Vec<String> {
     let alias = format!("aether-compute-{}", machine.id);
-    let mut args = vec!["-T".into(), "-F".into(), "none".into(), "-i".into(), identity.into()];
+    let flag = if tty { "-tt" } else { "-T" };
+    let mut args = vec![flag.into(), "-F".into(), "none".into(), "-i".into(), identity.into()];
+    if tty {
+        for option in ["EscapeChar=none", "ServerAliveInterval=15", "ServerAliveCountMax=2"] {
+            args.push("-o".into());
+            args.push(option.into());
+        }
+    }
     for (key, value) in [
         ("IdentitiesOnly", "yes"), ("IdentityAgent", "none"), ("ForwardAgent", "no"),
         // If -i fails, do not let OpenSSH add its default set of private keys.
@@ -95,7 +108,7 @@ fn ssh_args(machine: &super::machines::Machine, identity: &str, known_hosts: &Pa
         ("KbdInteractiveAuthentication", "no"), ("PubkeyAuthentication", "yes"),
         ("GSSAPIAuthentication", "no"), ("HostbasedAuthentication", "no"),
         ("ProxyCommand", "none"), ("PermitLocalCommand", "no"),
-        ("RequestTTY", "no"), ("StrictHostKeyChecking", "yes"),
+        ("RequestTTY", if tty { "force" } else { "no" }), ("StrictHostKeyChecking", "yes"),
         ("GlobalKnownHostsFile", "none"), ("HostKeyAlgorithms", "ssh-ed25519"),
         ("CheckHostIP", "no"), ("UpdateHostKeys", "no"), ("ConnectionAttempts", "1"),
         ("ConnectTimeout", "10"),
@@ -105,11 +118,44 @@ fn ssh_args(machine: &super::machines::Machine, identity: &str, known_hosts: &Pa
     args.push("-o".into()); args.push(format!("UserKnownHostsFile=\"{path}\""));
     args.push("-p".into()); args.push(machine.port.to_string());
     args.push(format!("{}@{}", machine.user, machine.host));
-    args.push(NODE.into()); args.push("serve".into());
+    args.push(NODE.into());
     args
 }
 
-fn read_capped<R: Read>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+fn attach_args(
+    machine: &super::machines::Machine, identity: &str, known_hosts: &Path,
+    client: &str, run: &str, spec: &str,
+) -> Result<Vec<String>, String> {
+    // SSH joins remote arguments with spaces. Every variable word must be a fixed-size hex id.
+    let state = machine.state_id.as_deref().unwrap_or_default();
+    if !super::attach::valid_run(run) || ![client, state, spec].into_iter().all(super::machines::valid_state_id) {
+        return Err("invalid terminal binding".into());
+    }
+    let mut args = pinned_args(machine, identity, known_hosts, true);
+    args.extend(["attach", "--client", client, "--state", state, "--run", run, "--spec", spec].map(String::from));
+    Ok(args)
+}
+
+/// Inherit the terminal (including ConPTY); `command` hides the console for batch jobs only.
+pub(super) fn terminal(
+    root: &Path, machine: &super::machines::Machine, client: &str, run: &str, spec: &str,
+) -> Result<Command, String> {
+    let (key, identity) = safe_machine(machine, "attach")?;
+    let pin = pin_file(root, machine, &key)?;
+    let args = attach_args(machine, &identity, &pin, client, run, spec)?;
+    #[cfg(windows)]
+    let program = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
+        .join(r"System32\OpenSSH\ssh.exe");
+    #[cfg(not(windows))]
+    let program = PathBuf::from("/usr/bin/ssh");
+    if !program.is_absolute() { return Err("invalid SSH path".into()); }
+    let mut cmd = Command::new(program);
+    limit_environment(&mut cmd);
+    cmd.args(args).current_dir(root).env("TERM", "xterm-256color");
+    Ok(cmd)
+}
+
+pub(super) fn read_capped<R: Read>(mut reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut out=Vec::new(); let mut buf=[0u8;8192];
     loop { let n=reader.read(&mut buf)?; if n==0 {break;} let keep=limit.saturating_add(1).saturating_sub(out.len()).min(n); out.extend_from_slice(&buf[..keep]); }
     Ok(out)
@@ -233,7 +279,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
         "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "log" | "put"
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
-        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "sources"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "sources"
     ) {
         return Err("request must be an aether-node v1 operation".into());
     }
@@ -256,6 +302,34 @@ mod tests {
             pinned_host_key:format!("ssh-ed25519 {key}"),fingerprint,observed_fingerprint:None,state:"active".into(),linux:Some(true),x64:Some(true),
             systemd_persistent:Some(true),memory_mib:Some(8192),tools:vec![],revision:1,created_ms:1,seen_ms:None,
             state_id: Some("a".repeat(64)), boot_id: Some("b".repeat(64)) }
+    }
+
+    #[test]
+    fn only_attach_requests_a_pty_and_visit_remains_a_read() {
+        let mut machine = pinned_machine("agent", IDENTITY);
+        let pin = Path::new("known_hosts");
+        let run = "d".repeat(32);
+        let client = "c".repeat(64);
+        let spec = "b".repeat(64);
+        let args = attach_args(&machine, IDENTITY, pin, &client, &run, &spec).unwrap();
+        assert_eq!(args[0], "-tt");
+        for option in ["EscapeChar=none", "ServerAliveInterval=15", "BatchMode=yes",
+            "IdentityAgent=none", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes"] {
+            assert!(args.iter().any(|a| a == option));
+        }
+        assert!(!args.iter().any(|a| a == "RequestTTY=no" || a == "serve"));
+        assert_eq!(args[args.len()-11..].join(" "), format!(
+            "agent@host.example {NODE} attach --client {client} --state {} --run {run} --spec {spec}", "a".repeat(64)));
+        assert!(attach_args(&machine, IDENTITY, pin, &client, "x;id", &spec).is_err());
+        assert!(attach_args(&machine, IDENTITY, pin, "", &run, &spec).is_err());
+        assert!(attach_args(&machine, IDENTITY, pin, &client, &run, "").is_err());
+        machine.state = "paused".into();
+        assert!(safe_machine(&machine, "attach").is_err());
+        for op in ["agent_steps", "agent_visit"] {
+            assert!(safe_machine(&machine, op).is_ok());
+            assert!(validate_request(&json!({"op":op,"v":1,"rid":1})).is_ok());
+        }
+        assert!(validate_request(&json!({"op":"attach","v":1,"rid":1})).is_err());
     }
 
     #[test]

@@ -72,6 +72,12 @@ Para reanudar un CLI desde el selector de la TUI, elige la sesión y acción de 
 
 Si el cliente o la TUI se cierran, el host y las terminales alojadas pueden continuar. La sesión reaparece al reconectar mientras el host y el proceso sigan vivos. La salida que el usuario no alcanzó a ver está limitada por el anillo/scrollback; no es un registro de duración ilimitada.
 
+### Entrar en la terminal de un encargo de Compute
+
+Abre la terminal asociada al encargo desde su fila. No es una consola remota de uso general. El programa interno `cloud` no aparece en el selector. Solo admite `spawn` con `resume` igual al identificador del encargo (32 dígitos hexadecimales en minúsculas). El host ejecuta su propio binario con `--aether-cloud-terminal <run>`, sin opciones de lanzamiento ni variables adicionales del solicitante.
+
+El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Si hay terminales abiertas en un host de otra compilación, se rechaza abrir esta vista sin interrumpir esas terminales ni el encargo remoto.
+
 ### Reanudar una sesión desde el chat
 
 Pide «retoma la sesión de cloud9» y AETHER continúa esa sesión en una terminal suya (`resume_agent`). La tarjeta dice que la sesión ya existe y que no se inicia un agente nuevo, y muestra la sesión, su última actividad, la carpeta y los permisos. Nada se abre antes de tu «sí»; si son varias sesiones, pregunta por cada una.

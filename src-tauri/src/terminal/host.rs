@@ -110,8 +110,10 @@ fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path, program: &str) -> 
     // OpenCode mini reads PWD even on Windows. Inheriting the host's value would create its
     // session in the host's project instead of the validated launch directory.
     if program == protocol::PROGRAM_OPENCODE { cmd.env("PWD", cwd); }
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
+    if program != protocol::PROGRAM_CLOUD {
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+    }
     // A host started with credentials in its environment must not pass them to PTY children.
     cmd.env_remove("ANTHROPIC_API_KEY");
     cmd.env_remove("OPENAI_API_KEY");
@@ -329,6 +331,9 @@ impl Session {
     /// and the write happen under the session's lock, which the output reader takes to draw, so nothing the program
     /// prints can come between them. Anything else, or a session that ended, is refused and nothing is written.
     fn write_if_screen(&self, data: &[u8], screen: &[String]) -> Result<(), TermError> {
+        if self.program == protocol::PROGRAM_CLOUD {
+            return Err(TermError::not_found());
+        }
         let state = self.state.lock().unwrap();
         if !state.alive {
             return Err(TermError::exited());
@@ -649,6 +654,15 @@ impl Host {
     fn spawn(self: &Arc<Self>, request: &Value, chosen: bool) -> Result<Value, TermError> {
         let program_id = request.get("program").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
         let cwd_text = request.get("cwd").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+        // Only Compute's plain spawn envelope; no choice of agent, environment or command.
+        if program_id == protocol::PROGRAM_CLOUD {
+            let fields = request.as_object().ok_or_else(TermError::bad_request)?;
+            if chosen || fields.keys().any(|key| !matches!(key.as_str(),
+                "rid" | "op" | "program" | "resume" | "cwd" | "title" | "cols" | "rows"
+            )) {
+                return Err(TermError::launch_unsupported());
+            }
+        }
         // `resume` is the only caller text that can reach the program's argv; resolve_program_resume validates it.
         let resume = match request.get("resume") {
             None | Some(Value::Null) => None,
@@ -670,7 +684,7 @@ impl Host {
         let cwd = protocol::validate_cwd(cwd_text, is_remote_drive)?;
         // Record the launch folder as trusted in the CLI's own state before starting it, so its first-run folder-trust
         // question is never shown. Best effort: an unreadable or changed user file is left untouched.
-        if self.trust_writes && env_lookup(super::trust::ENV_DISABLE_WRITES).as_deref() != Some("1") {
+        if program_id != protocol::PROGRAM_CLOUD && self.trust_writes && env_lookup(super::trust::ENV_DISABLE_WRITES).as_deref() != Some("1") {
             let _ = super::trust::ensure_trusted(program_id, &cwd, &env_lookup);
         }
         // A launch with a profile or a model needs its extension and one-shot handoff on disk before Gentle Shell starts; a
@@ -705,8 +719,10 @@ impl Host {
         for (key, value) in &program.env {
             cmd.env(key, value);
         }
-        apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
-        apply_resource_environment(&mut cmd, self.shim_path.as_deref(), &launch_id);
+        if program_id != protocol::PROGRAM_CLOUD {
+            apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
+            apply_resource_environment(&mut cmd, self.shim_path.as_deref(), &launch_id);
+        }
 
         // Serialize shutdown acceptance with the entire spawn transaction.
         let mut life = self.lifecycle.lock().unwrap();
@@ -1138,12 +1154,31 @@ mod tests {
         assert_eq!(retry_pty_io(|| broken.next().unwrap()).unwrap_err().kind(), BrokenPipe);
     }
 
-    fn launch_fixture(program: &str, unix: &str, windows: &str) -> (Arc<Host>, Result<Value, TermError>) {
-        let host = Arc::new(Host {
+    fn fixture_host() -> Arc<Host> {
+        Arc::new(Host {
             token: String::new(), info_path: PathBuf::new(), shim_path: None, trust_writes: false,
             sessions: Mutex::new(Vec::new()), clients: Mutex::new(HashMap::new()),
             next_client: AtomicU64::new(1), lifecycle: Mutex::new(Lifecycle { idle_since: None, exiting: false }),
-        });
+        })
+    }
+
+    #[test]
+    fn cloud_refuses_extra_fields_even_on_plain_spawn() {
+        let host = fixture_host();
+        for op in ["spawn", "spawn_launch"] {
+            for key in ["model", "sharedCargoTarget", "missionWeb", "env", "argv", "agent"] {
+                let mut request = json!({
+                    "op": op, "program": "cloud", "resume": "0123456789abcdef0123456789abcdef", "cwd": "",
+                });
+                request[key] = json!(true);
+                assert_eq!(host.handle_request(0, &request).unwrap_err(), TermError::launch_unsupported());
+            }
+        }
+        assert!(host.sessions.lock().unwrap().is_empty());
+    }
+
+    fn launch_fixture(program: &str, unix: &str, windows: &str) -> (Arc<Host>, Result<Value, TermError>) {
+        let host = fixture_host();
         let argv = if cfg!(windows) { vec!["cmd.exe", "/d", "/c", windows] } else { vec!["/bin/sh", "-c", unix] };
         let resolved = protocol::ResolvedProgram {
             argv: argv.into_iter().map(Into::into).collect(), env: vec![], linked_session_id: None, handoff: None,
@@ -1178,6 +1213,20 @@ mod tests {
     }
 
     #[test]
+    fn cloud_rejects_screen_answers_but_keeps_keyboard_input() {
+        let (host, result) = launch_fixture("cloud", "read line", "set /p line=");
+        let id = result.unwrap()["id"].clone();
+        let screen = host.handle_request(0, &json!({"op": "screen", "id": id})).unwrap();
+        let answer = json!({
+            "op": "write_if_screen", "id": id, "screen": screen["lines"], "data": base64::encode(b"x"),
+        });
+        let err = host.handle_request(0, &answer).unwrap_err();
+        assert_eq!(err, TermError::not_found());
+        host.handle_request(0, &json!({"op": "write", "id": id, "data": base64::encode(b"y")})).unwrap();
+        host.handle_request(0, &json!({"op": "kill", "id": id})).unwrap();
+    }
+
+    #[test]
     fn early_launch_exit_allows_a_live_opencode() {
         let (host, result) = launch_fixture("opencode", "read line", "set /p line=");
         let value = result.unwrap();
@@ -1192,6 +1241,18 @@ mod tests {
     fn early_launch_exit_preserves_other_programs_spawn_acknowledgement() {
         let (_, result) = launch_fixture("claude", "exit 1", "exit /b 1");
         assert!(result.unwrap()["id"].is_string());
+    }
+
+    #[test]
+    fn cloud_keeps_environment_scrubbing_without_pty_overrides() {
+        let mut cmd = CommandBuilder::from_argv(vec!["fixture".into()]);
+        cmd.env("TERM", "original");
+        cmd.env("COLORTERM", "original");
+        cmd.env("GH_TOKEN", "fixture");
+        let cmd = configure_pty_command(cmd, Path::new("worktree"), "cloud");
+        assert_eq!(cmd.get_env("TERM"), Some(OsStr::new("original")));
+        assert_eq!(cmd.get_env("COLORTERM"), Some(OsStr::new("original")));
+        assert!(cmd.get_env("GH_TOKEN").is_none());
     }
 
     #[test]

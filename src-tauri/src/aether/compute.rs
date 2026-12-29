@@ -1,4 +1,5 @@
 //! User-initiated Compute. Merely opening the TUI must not contact an executor.
+pub(crate) mod attach;
 mod author;
 pub(super) mod auto;
 mod briefing;
