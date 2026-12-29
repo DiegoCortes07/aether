@@ -30,6 +30,19 @@ fn lines(r: &Radar) -> Vec<String> {
 // ---------- radar ----------
 
 #[test]
+fn only_cloud_runs_show_the_machine_and_keep_their_link_id() {
+    let id = "cloud-0123456789abcdef0123456789abcdef";
+    let mut remote = ev(id, Kind::Message, NOW);
+    remote.source = Some("cloud:Claude@nube".into());
+    let mut local = remote.clone();
+    local.session_id = "local".into();
+    let board = radar(&[remote, local], NOW, Coverage::Live);
+    let row = board.rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row.agent, "Claude @nube");
+    assert_eq!(board.rows.iter().find(|r| r.id == "local").unwrap().agent, "claude");
+}
+
+#[test]
 fn a_session_is_one_exact_line_with_agent_project_word_age_and_open_tools() {
     let events = vec![
         with_project(ev("s1", Kind::Prompt, NOW - 200_000), "C:\\work\\agent-radar"),

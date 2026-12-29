@@ -209,6 +209,18 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
     radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
+/// Keep the session id available for hosted-terminal reconciliation. Only the cloud
+/// adapter's namespaced source on a matching run may add a machine to the label.
+fn cloud_label(row: &SessionRow) -> Option<String> {
+    let run = row.id.strip_prefix("cloud-")?;
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let (name, machine) = row.source.as_deref()?.strip_prefix("cloud:")?.split_once('@')?;
+    if !matches!(name, "Codex" | "Claude" | "Antigravity" | "Gentle Shell")
+        || !(1..=32).contains(&machine.len())
+        || !machine.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') { return None; }
+    Some(format!("{name} @{machine}"))
+}
+
 /// Rows of `session_rows` inside the live window, each sub-agent right under its listed parent.
 ///
 /// A sub-agent that finished and stayed idle leaves by itself (T20d, S27): a row with a listed parent whose state is
@@ -280,7 +292,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
             RadarRow {
                 id: r.id.clone(),
                 depth: depth.min(MAX_DEPTH),
-                agent: r.agent.clone(),
+                agent: cloud_label(r).unwrap_or_else(|| r.agent.clone()),
                 source: r.source.clone(),
                 project: r.project.clone(),
                 model: r.model.clone(),

@@ -30,6 +30,10 @@ Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la 
 
 Sigue en segundo plano y puedes usar el chat. Cerrar Aether no para el trabajo: cuando vuelvas, pregunta cómo va y Aether lo retoma donde estaba.
 
+Si la máquina admite la vista en vivo, el agente aparece en la lista de su proyecto como `Claude @nube`, por ejemplo. Mientras trabaja, Aether consulta el registro aproximadamente cada seis segundos. Muestra mensajes, razonamiento cuando está disponible, órdenes, ediciones, salidas y errores. Son datos de la máquina, no instrucciones ni prueba de que algo salió bien. Cada paso se limita a 6.000 caracteres y se enmascaran los secretos reconocibles.
+
+Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho registro puede faltar parte del final. Con una versión anterior de la máquina siguen funcionando el seguimiento por chat y la recogida, sin vista en vivo.
+
 - Un agente tiene 4 horas como máximo y una compilación 2 horas y media. Si la VM se apaga antes, terminan 5 minutos antes que ella.
 - Cada cuenta hace un trabajo a la vez, y cada proyecto tiene un solo agente en la nube.
 - Si la máquina se reinicia y no reconoce el trabajo, Aether lo cierra allí para que no arranque más tarde, y te lo dice.

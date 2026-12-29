@@ -21,6 +21,7 @@ use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Dura
 
 pub(in crate::aether) mod chat;
 mod deliver;
+pub(super) mod live;
 pub(in crate::aether) mod guide;
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,7 @@ const LATE_MS: u64 = 15 * MINUTE;
 
 /// What the steps of a job need from outside.
 pub(super) struct Io<'a> {
+    pub events: Option<&'a crate::store::EventStore>,
     pub now: &'a dyn Fn() -> u64,
     pub request: &'a Transport<'a>,
     /// Waits before the next question; `false` when Aether is closing.
@@ -170,14 +172,19 @@ fn open(db: &Store, project: &str) -> Result<Vec<Record>, String> {
 /// Where a job of the chat was asked, for whoever continues it once Aether is opened again. Its card already said that
 /// the result would be brought.
 #[derive(Debug, Serialize, Deserialize)]
-struct Origin { root: PathBuf, branch: Option<String> }
+struct Origin {
+    root: PathBuf,
+    branch: Option<String>,
+    #[serde(default)]
+    steps: bool,
+}
 
 impl Origin {
     fn path(db: &Store, id: &str) -> PathBuf { db.dir.join("chat").join(format!("{id}.json")) }
 
-    fn save(db: &Store, id: &str, source: &Source) -> Result<(), String> {
+    fn save(db: &Store, id: &str, source: &Source, steps: bool) -> Result<(), String> {
         store::private_dir(&db.dir.join("chat"))?;
-        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone() }).to_string();
+        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone(), steps }).to_string();
         private::publish(&Self::path(db, id), |file| file.write_all(text.as_bytes()).map_err(|_| "no se pudo guardar el encargo".into()))
     }
 
@@ -395,7 +402,7 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     upload::abandon(db, &source.project, name, (io.now)())?;
     if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
     let machine = machines::get(&db.conn, name)?.ok_or(CHANGED)?;
-    equipos::check(db, &machine, (io.now)(), io.request).map_err(|why| explain(name, why))?;
+    let checked = equipos::check(db, &machine, (io.now)(), io.request).map_err(|why| explain(name, why))?;
     if !plan.approves(bind(db, source, job, name, (io.now)())?.0) { return Err(CHANGED.into()); }
     if let Some(Shipment { base, contents }) = send {
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
@@ -423,7 +430,8 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
         return Err(CHANGED.into());
     }
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
-    Origin::save(db, &id, source)?;
+    let steps = r.agent().is_some() && checked.caps.iter().any(|cap| cap == "agent_steps");
+    Origin::save(db, &id, source, steps)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         // Once the order may have left, what became of it is asked and never assumed.
         let r = db.lookup(&source.project, &id)?;
@@ -453,17 +461,23 @@ pub(super) enum End {
 }
 
 pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, io: &Io<'_>) -> Result<End, String> {
+    let mut live: Option<live::Feed<'_>> = None;
     let (mut quiet, mut lost) = (None, None);
     let (mut asked, mut failures, mut closed) = (false, 0, false);
     loop {
         let r = db.lookup(project, id)?;
         if r.phase == Phase::Ended {
+            if let Some(mut feed) = live { feed.finish(db, &r, io.now, io.request); }
             // It may also have ended by itself while it was being closed.
             let lost = closed && matches!(r.outcome, Some(Outcome::Cancelled | Outcome::Incomplete));
             return Ok(if lost { End::Lost(r) } else { End::Done(r) });
         }
         let now = (io.now)();
         let since = |start: Option<u64>| start.map_or(0, |start| now.saturating_sub(start));
+        if !asked && r.agent().is_some() {
+            live = io.events.filter(|_| Origin::of(db, r.id()).is_some_and(|o| o.steps))
+                .map(|events| live::Feed::new(events, repo.root));
+        }
         let late = asked && now >= r.plan.run.permit.deadline_ms.saturating_add(LATE_MS);
         if late || since(quiet) >= SILENT_MS || since(lost) >= 3 * LOST_MS { return Ok(End::Silent(r)); }
         asked = true;
@@ -501,7 +515,11 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
         // Whoever stops it meanwhile finds its account free soon after.
         for _ in 0..STEPS {
             if !(io.wait)(POLL / STEPS) { return Ok(End::Closing); }
-            if db.lookup(project, id)?.phase == Phase::Ended { break; }
+            let current = db.lookup(project, id)?;
+            if current.phase == Phase::Ended { break; }
+            if let Some(feed) = &mut live {
+                feed.poll(db, &current, io.now, io.request);
+            }
         }
     }
 }

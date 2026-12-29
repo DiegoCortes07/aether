@@ -315,7 +315,8 @@ impl Line {
             }
             self.engine.strong_count() > 0
         };
-        work(&mut db, &repo, &Io { now: &now_ms, request: &*self.link, wait: &wait, say: &|text| ticket.step(text) })
+        let events = self.engine.upgrade().map(|engine| engine.assistant.event_store());
+        work(&mut db, &repo, &Io { events: events.as_deref(), now: &now_ms, request: &*self.link, wait: &wait, say: &|text| ticket.step(text) })
     }
 }
 
@@ -384,7 +385,7 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
         let link = self.cloud_link();
-        let io = Io { now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
         let danger = plan.danger();
         let until = db.clock(plan.ends_ms);
@@ -439,7 +440,7 @@ impl Aether {
         let here = given(&req.folder).map(|folder| self.cloud_project_of(&mut db, Some(folder))).transpose()?;
         let followed: Vec<_> = self.background.running().into_iter().filter(|job| job.kind == AUDIT).map(|job| (job.target, job.step)).collect();
         let link = self.cloud_link();
-        let io = Io { now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let place = here.as_ref().map(|(root, project)| (Checkout::new(self.runner.as_ref(), root), project.as_str()));
         let asks = !self.plan_mode();
         let mut text = overview(&mut db, place.as_ref().map(|(repo, project)| (repo, *project)), &followed, asks, &io)?;

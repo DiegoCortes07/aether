@@ -391,6 +391,7 @@ pub(super) fn command(
 /// The node can report activity, seal an already-ended result, or read its immutable bytes.
 pub(super) enum Query<'a> {
     Events,
+    Steps { after: u64 },
     /// The last words of an agent that stopped, however it ended.
     Answer,
     Offer(results::Kind),
@@ -409,7 +410,7 @@ pub(super) fn query(
         return Err("El seguimiento se cerró localmente. No se contactó al equipo.".into());
     }
     let target = match &action {
-        Query::Events | Query::Answer => bound_target(&current)?,
+        Query::Events | Query::Answer | Query::Steps { .. } => bound_target(&current)?,
         Query::Offer(kind) | Query::Chunk { kind, .. } => kind.target(db, &current)?,
     };
     let rid = RID.fetch_add(1, Ordering::Relaxed);
@@ -419,6 +420,10 @@ pub(super) fn query(
         Query::Events => {
             body["op"] = json!("agent_events");
             body["after"] = json!(0);
+        }
+        Query::Steps { after } => {
+            body["op"] = json!("agent_steps");
+            body["after"] = json!(after);
         }
         Query::Answer => body["op"] = json!("agent_answer"),
         Query::Offer(kind) => body["op"] = json!(match kind {

@@ -28,7 +28,7 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
         "paused" => matches!(op,
             "hello" | "probe" | "status" | "cancel" | "recv" | "storage" | "log"
             | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
-            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer"
+            | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps"
         ),
         _ => false,
     };
@@ -219,6 +219,9 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let Some(status)=status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
     if diagnostics.contains("Permission denied (") { return Err("remote outcome unknown: SSH key refused".into()); }
     if !sent || !status.success() { return Err("remote outcome unknown: SSH transport failed".into()); }
+    if op == "agent_steps" && stdout.len() >= 512 * 1024 {
+        return Err("remote outcome unknown: activity response too large".into());
+    }
     validate_response(&stdout,rid)
 }
 
@@ -230,7 +233,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
         "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "log" | "put"
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
-        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "sources"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "sources"
     ) {
         return Err("request must be an aether-node v1 operation".into());
     }
@@ -369,7 +372,7 @@ mod tests {
         assert!(safe_machine(&pairing,"preflight").is_err());
         assert!(safe_machine(&pairing,"status").is_err());
         let mut paused=pinned_machine("builder",IDENTITY); paused.state="paused".into();
-        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_events",
+        for op in ["agent_start", "agent_status", "agent_cancel", "agent_result", "agent_recv", "agent_events", "agent_steps",
                    "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv"] {
             assert!(validate_request(&json!({"v":1,"op":op,"rid":7})).is_ok());
             assert!(safe_machine(&pairing,op).is_err());

@@ -156,6 +156,7 @@ impl Cloud {
 
     pub fn with<T>(&self, run: impl FnOnce(&Io<'_>) -> T) -> T {
         run(&Io {
+            events: None,
             now: &|| self.now.get(),
             request: &|_, machine, body| self.reply(machine, body),
             wait: &|time| { self.now.set(self.now.get() + time.as_millis() as u64); !self.closing.get() },
@@ -457,6 +458,66 @@ fn the_code_continues_after_a_cut_and_nothing_runs_without_it() {
 }
 
 #[test]
+fn live_steps_use_the_approved_route_and_replay_after_the_observer_clears() {
+    use crate::{model::Kind, store::EventStore};
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push("agent_steps");
+    let plan = ask(&cloud, &mut db, &Work::agent(Some("claude"), "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    let target = continuity::target(&r).unwrap();
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let events = EventStore::new(64);
+    let polls = Cell::new(0);
+    cloud.then(1, "completed");
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] != "agent_steps" { return cloud.reply(machine, body); }
+        assert_eq!(machine.id, "nube");
+        assert_eq!(body["run"], r.id());
+        assert_eq!(body["spec_sha"], target.wire_sha);
+        assert_eq!(body["attempt"], 1);
+        assert_eq!(body["epoch"], r.plan.run.epoch);
+        let n = polls.get();
+        polls.set(n + 1);
+        let after = body["after"].as_u64().unwrap();
+        let result = match n {
+            0 | 2 => {
+                assert_eq!(after, 0);
+                json!({"steps":[{"kind":"says", "text":"hola\u{1b}\u{202e} ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+                    {"kind":"thinks","text":"idea"}, {"kind":"runs","text":"cargo test"}], "next":75,"more":true})
+            }
+            1 => {
+                assert_eq!(after, 75);
+                assert!(!events.snapshot().is_empty());
+                events.clear();
+                return Err("remote outcome unknown".into());
+            }
+            3 => {
+                assert_eq!(after, 75);
+                json!({"steps":[{"kind":"edits","text":"app.rs"},{"kind":"prints","text":"ok"},
+                    {"kind":"fails","text":"oops"}],"next":99,"more":false})
+            }
+            _ => {
+                assert_eq!(after, 99);
+                json!({"steps":[],"next":99,"more":false})
+            }
+        };
+        Ok(json!({"ok":true,"rid":body["rid"],"result":result}))
+    };
+    let end = cloud.with(|io| follow(&mut db, &repo, &cloud.project, r.id(), &Io {
+        request: &request, events: Some(&events), ..*io
+    })).unwrap();
+    assert!(matches!(end, End::Done(done) if done.outcome == Some(Outcome::Passed)));
+    let seen = events.snapshot();
+    assert!(seen.iter().all(|e| e.session_id == format!("cloud-{}", r.id())
+        && e.project.as_deref() == cloud.pc.to_str() && e.source.as_deref() == Some("cloud:Claude@nube")));
+    let text = seen.iter().flat_map(|e| e.text.iter().chain(&e.detail)).cloned().collect::<Vec<_>>().join(" ");
+    for expected in ["hola", "idea", "cargo test", "app.rs", "oops"] { assert!(text.contains(expected)); }
+    assert!(!text.contains("ghp_") && !text.contains('\u{202e}') && !text.chars().any(char::is_control));
+    assert_eq!(seen.iter().filter(|e| e.kind == Kind::Message).count(), 1);
+    assert_eq!(seen.last().unwrap().kind, Kind::TurnEnd);
+}
+
+#[test]
 fn a_job_is_followed_until_its_machine_closes_it() {
     let (cloud, mut db) = lab(VM);
     let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
@@ -466,7 +527,11 @@ fn a_job_is_followed_until_its_machine_closes_it() {
     cloud.then(20, "running");
     cloud.then(40, "completed");
     let begun = cloud.now.get();
-    let End::Done(r) = watch(&cloud, &mut db, &r) else { panic!("it ended") };
+    let events = crate::store::EventStore::new(64);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let end = cloud.with(|io| follow(&mut db, &repo, &cloud.project, r.id(), &Io { events: Some(&events), ..*io })).unwrap();
+    let End::Done(r) = end else { panic!("it ended") };
+    assert!(events.snapshot().is_empty(), "an older node is not asked for steps");
     assert_eq!(r.outcome, Some(Outcome::Passed));
     assert!(cloud.now.get() - begun >= 40 * MINUTES);
     let said = cloud.said.borrow();
