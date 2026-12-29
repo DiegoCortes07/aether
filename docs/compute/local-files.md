@@ -13,3 +13,5 @@ Una coincidencia local solo confirma que esos bytes coinciden con su recibo guar
 Para descargas de la VM, la carpeta se muestra solo si los cinco programas coinciden y no hay entradas desconocidas. También puedes [preguntar desde el chat](ask.md#encontrar-una-entrega-con-la-vm-apagada).
 
 En una descarga Linux interrumpida, el contador de bytes parciales incluye solo los bloques consecutivos que vuelven a coincidir con sus huellas y con el manifiesto del intento. Puede aparecer incluso antes de que termine el primer archivo. No cuenta como binario recuperado: aún falta comprobar la huella final. Si los fragmentos son ilegibles o contradictorios, el comando lo indica sin modificarlos.
+
+Las descargas de `release-windows` se guardan separadas de las copias Linux. Antes de publicar un `.exe` final, Compute comprueba de forma estática que sea un ejecutable PE/AMD64; al reutilizar una copia vuelve a comprobar el formato y la huella. Esto no es una firma ni demuestra que el programa sea seguro o que se haya ejecutado en Windows.

@@ -125,7 +125,12 @@ pub(super) fn command(
                         repo.select(Some(&r.plan.run.source_sha))?;
                         Action::Start(key)
                     }
-                    ("recoger",[key] | [key,"linux" | "linux-x64" | "todos"]) => {
+                    ("recoger",[key,selection @ ..]) if match selection {
+                        [] | ["todos"] => true,
+                        ["windows" | "windows-x64"] => r.plan.run.recipe.name == aether_run::windows_release::RECIPE,
+                        ["linux" | "linux-x64"] => r.plan.run.recipe.name == "release",
+                        _ => false,
+                    } => {
                         transfers::collect(db,&r,key,now())?;
                         return cards::show(db,&r,now());
                     }

@@ -111,7 +111,7 @@ pub(super) fn busy_note(
             let valid = db.lookup(project, &id).ok().is_some_and(|record| {
                 record.id() == id.as_str()
                     && record.plan.run.project == project
-                    && matches!(record.plan.run.recipe.name.as_str(), "full" | "release")
+                    && matches!(record.plan.run.recipe.name.as_str(), "full" | "release" | aether_run::windows_release::RECIPE)
                     && matches!(record.phase, Phase::Offered | Phase::Active | Phase::Uncertain)
                     && node::target(&record).is_ok_and(|saved| {
                         saved.role == Role::Build && saved.fingerprint == target.fingerprint

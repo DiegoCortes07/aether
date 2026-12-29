@@ -18,8 +18,8 @@ fn reply(body:&Value, bytes:&[u8]) -> Value {
     }})
 }
 
-fn release(db:&mut Store, project:&str) -> Record {
-    let r = node::propose(db,project,&"a".repeat(40),"release","lab",10).unwrap();
+fn release_with(db:&mut Store, project:&str, recipe:&str) -> Record {
+    let r = node::propose(db,project,&"a".repeat(40),recipe,"lab",10).unwrap();
     let end = node::execute(db,&r,Action::Start(r.challenge()),||11,|_,_,body|
         Ok(json!({"rid":body["rid"],"ok":true,"result":{
             "state":"ended","outcome":"ok","exit_code":0,"run":r.id(),"attempt":1,
@@ -27,6 +27,48 @@ fn release(db:&mut Store, project:&str) -> Record {
         }}))).unwrap();
     assert_eq!(end.phase,Phase::Ended);
     end
+}
+
+fn release(db:&mut Store, project:&str) -> Record { release_with(db,project,"release") }
+
+fn windows_exe() -> Vec<u8> {
+    let mut exe = vec![0u8;1024];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[60] = 64;
+    exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    exe[70] = 1;
+    exe[84] = 240;
+    exe[86] = 2;
+    exe[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+    exe[104..108].copy_from_slice(&4096u32.to_le_bytes());
+    let section = 88 + 240;
+    exe[section + 12..section + 16].copy_from_slice(&4096u32.to_le_bytes());
+    exe[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    exe[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    exe[section + 39] = 0x20;
+    exe
+}
+
+#[test]
+fn windows_collection_keeps_only_valid_pe_files_in_its_separate_directory() {
+    let (_tmp,mut db,project) = fixture(Role::Build);
+    let r = release_with(&mut db,&project,aether_run::windows_release::RECIPE);
+    let exe = windows_exe();
+    let report = collect_with(&db,&r,r.challenge(),12,&|_,_,body| Ok(reply(body,&exe)),|_|Some(4096)).unwrap();
+    assert!(report.contains("Windows: 5/5"),"{report}");
+    assert_eq!(verified_windows_count(&db,&r).unwrap(),5);
+    let dir = directory(&db,&r).unwrap();
+    assert!(dir.components().any(|part| part.as_os_str() == std::ffi::OsStr::new("windows")));
+    assert!(WINDOWS_FILES.into_iter().all(|name| dir.join(name).is_file()));
+    let local = super::super::local_files::summary(&db,&project,r.id()).unwrap();
+    assert!(local.contains("Copia Windows") && local.contains("Copias que coinciden con la descarga: 5/5"),"{local}");
+
+    let bad = release_with(&mut db,&project,aether_run::windows_release::RECIPE);
+    let rejected = collect_with(&db,&bad,bad.challenge(),12,&|_,_,body| Ok(reply(body,b"not a PE executable")),|_|Some(4096)).unwrap();
+    assert!(rejected.contains("sin verificar") && !rejected.contains("5/5"),"{rejected}");
+    let bad_dir = directory(&db,&bad).unwrap();
+    assert!(WINDOWS_FILES.into_iter().all(|name| !bad_dir.join(name).exists()));
+    assert_eq!(verified_windows_count(&db,&bad).unwrap(),0);
 }
 
 #[test]

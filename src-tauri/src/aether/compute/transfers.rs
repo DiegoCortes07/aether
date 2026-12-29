@@ -1,4 +1,4 @@
-//! Explicit, resumable downloads from a pinned Linux build account. Never
+//! Explicit, resumable downloads from a pinned build account. Never
 //! append to a pre-existing file or execute, replace or auto-open a result.
 use super::{machines, node, remote, ssh, store::{Outcome, Phase, Record, Store}};
 use super::private::{length, open_read_private, publish, safe_dir, UNSAFE};
@@ -19,6 +19,11 @@ mod partials;
 pub(super) use partials::{is_part, partial_bytes};
 
 pub(super) use super::evidence::BINARIES as FILES;
+pub(super) const WINDOWS_FILES: [&str;5] = aether_run::windows_release::FILES;
+fn files(r:&Record) -> &'static [&'static str;5] {
+    if r.plan.run.recipe.name == aether_run::windows_release::RECIPE { &WINDOWS_FILES } else { &FILES }
+}
+fn windows(r:&Record) -> bool { r.plan.run.recipe.name == aether_run::windows_release::RECIPE }
 const CHUNK: usize = 640 * 1024;
 pub(super) const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MIN_FREE_MIB: u64 = 512;
@@ -36,11 +41,12 @@ pub(super) enum Copy {
     LowDisk,
 }
 
-fn render(dir: &Path, copies: &[Copy], reused: &[bool;5]) -> String {
+fn render(dir: &Path, copies: &[Copy], reused: &[bool;5], names:&[&str;5], windows:bool) -> String {
     use std::fmt::Write as _;
     let n = copies.iter().filter(|c| matches!(c,Copy::Complete { .. })).count();
-    let mut msg = format!("Última recogida Linux: {n}/5 copias comprobadas · sin firmar, no ejecutadas\n{}",dir.display());
-    for (index,(name,copy)) in FILES.iter().zip(copies).enumerate() {
+    let platform = if windows { "Windows" } else { "Linux" };
+    let mut msg = format!("Última recogida {platform}: {n}/5 copias comprobadas · sin firmar, no ejecutadas\n{}",dir.display());
+    for (index,(name,copy)) in names.iter().zip(copies).enumerate() {
         let state = match copy {
             Copy::Complete { bytes,sha256 } => format!("{bytes} bytes · SHA-256 {sha256}{}",if reused[index] { " · copia local reutilizada" } else { "" }),
             Copy::Partial => "incompleta o sin enlace verificable; revisa /compilar archivos <id> y consulta antes de mover los restos".into(),
@@ -56,13 +62,13 @@ fn render(dir: &Path, copies: &[Copy], reused: &[bool;5]) -> String {
 
 pub(super) fn directory(db:&Store, r:&Record) -> Result<PathBuf,String> {
     let target = node::target(r)?;
-    Ok(db.dir.join("linux").join(r.id()).join("1").join(target.wire_sha))
+    Ok(db.dir.join(if windows(r) { "windows" } else { "linux" }).join(r.id()).join("1").join(target.wire_sha))
 }
 
 pub(super) fn saved(db:&Store, r:&Record) -> Result<Option<String>,String> {
     let Some(copies) = saved_copies(db,r)? else { return Ok(None); };
     Ok(Some(format!("Registro histórico · usa /compilar archivos {} para comprobar las copias actuales.\n{}",
-        r.id(),render(&directory(db,r)?,&copies,&[false;5]))))
+        r.id(),render(&directory(db,r)?,&copies,&[false;5],files(r),windows(r)))))
 }
 
 pub(super) fn saved_copies(db:&Store, r:&Record) -> Result<Option<[Copy;5]>,String> {
@@ -95,12 +101,13 @@ fn release_target(r:&Record) -> Result<remote::Target,String> {
     let target = node::target(r)?;
     let receipt = r.receipt.as_ref().ok_or(INVALID)?;
     let route = sha256(remote::encode(&target)?.as_bytes());
+    let recipe = if windows(r) { aether_run::windows_release::RECIPE } else { "release" };
     if r.phase != Phase::Ended || r.outcome != Some(Outcome::Passed)
         || r.handle.as_deref() != Some(r.id()) || r.account.as_ref() != Some(&route)
         || receipt["state"] != "ended" || receipt["platform"] != "linux-x64"
-        || run.recipe.name != "release" || receipt["outcome"] != "ok" || receipt["exit_code"] != 0
+        || run.recipe.name != recipe || receipt["outcome"] != "ok" || receipt["exit_code"] != 0
         || receipt["run"] != r.id() || receipt["epoch"] != run.epoch || receipt["attempt"] != 1
-        || receipt["spec_sha"] != target.wire_sha || receipt["recipe"] != "release" {
+        || receipt["spec_sha"] != target.wire_sha || receipt["recipe"] != recipe {
         return Err(INVALID.into());
     }
     Ok(target)
@@ -118,7 +125,7 @@ pub(super) fn collect_with(
     target.current(&db.conn,run)?;
     if !safe_dir(&db.dir) { return Err(UNSAFE.into()); }
     let mut dir = db.dir.clone();
-    for part in ["linux",r.id(),"1",target.wire_sha.as_str()] {
+    for part in [if windows(&r) { "windows" } else { "linux" },r.id(),"1",target.wire_sha.as_str()] {
         dir.push(part);
         super::store::private_dir(&dir)?;
         if !safe_dir(&dir) { return Err(UNSAFE.into()); }
@@ -128,11 +135,12 @@ pub(super) fn collect_with(
     let mut checkpoint = saved_copies(db,&r)?.unwrap_or_else(|| std::array::from_fn(|_| Copy::Partial));
     let mut copies = checkpoint.clone();
     let mut reused = [false;5];
-    for (index,name) in FILES.into_iter().enumerate() {
+    let names = files(&r);
+    for (index,name) in names.iter().copied().enumerate() {
         let expected = if let Copy::Complete { bytes,sha256 } = &checkpoint[index] {
             let path = dir.join(name);
             if let Some(len) = length(&path)? {
-                if len == *bytes && hash_file(&path,len)? == *sha256 {
+                if len == *bytes && hash_file(&path,len)? == *sha256 && valid_artifact(&path,len,windows(&r))? {
                     reused[index] = true;
                     partials::discard_staging(&dir, &r, index, &target.wire_sha, &checkpoint[index]);
                 } else {
@@ -175,7 +183,7 @@ pub(super) fn collect_with(
         }
         partials::discard_staging(&dir, &r, index, &target.wire_sha, &copies[index]);
     }
-    Ok(render(&dir,&copies,&reused))
+    Ok(render(&dir,&copies,&reused,names,windows(&r)))
 }
 
 fn save_copies(db:&Store, r:&Record, copies:&[Copy;5], now:u64) -> Result<(),String> {
@@ -231,6 +239,46 @@ pub(super) fn hash_file(path:&Path, length:u64)->Result<String,String> {
     }
     if file.limit() != 1 || !super::private::same_file(path, file.get_ref()) { return Err(UNSAFE.into()); }
     Ok(hex(ctx.finish().as_ref()))
+}
+
+pub(super) fn valid_artifact(path:&Path, length:u64, is_windows:bool)->Result<bool,String> {
+    if !is_windows { return Ok(true); }
+    if length > MAX_FILE { return Ok(false); }
+    let mut file = open_read_private(path)?.take(length);
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.read_to_end(&mut bytes).map_err(|_| UNSAFE)?;
+    if bytes.len() as u64 != length { return Ok(false); }
+    Ok(aether_run::windows_release::valid_exe(&bytes))
+}
+
+pub(super) fn verified_windows_count(db:&Store, r:&Record) -> Result<usize,String> {
+    if !windows(r) { return Err(INVALID.into()); }
+    let target = release_target(r)?;
+    target.current(&db.conn,&r.plan.run)?;
+    let Some(copies) = saved_copies(db,r)? else { return Ok(0); };
+    let dir = directory(db,r)?;
+    let mut cursor = db.dir.clone();
+    if !safe_dir(&cursor) { return Err(UNSAFE.into()); }
+    for component in dir.strip_prefix(&db.dir).map_err(|_| UNSAFE)?.components() {
+        let std::path::Component::Normal(part) = component else { return Err(UNSAFE.into()); };
+        cursor.push(part);
+        if fs::symlink_metadata(&cursor).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound) { return Ok(0); }
+        if !safe_dir(&cursor) { return Err(UNSAFE.into()); }
+    }
+    let mut count = 0;
+    for (name,copy) in WINDOWS_FILES.into_iter().zip(copies) {
+        if let Copy::Complete { bytes,sha256 } = copy {
+            let path = dir.join(name);
+            if length(&path)? == Some(bytes) && hash_file(&path,bytes)? == sha256 && valid_artifact(&path,bytes,true)? { count += 1; }
+        }
+    }
+    for entry in fs::read_dir(&dir).map_err(|_| UNSAFE)? {
+        let path = entry.map_err(|_| UNSAFE)?.path();
+        let leaf = path.file_name().and_then(|n| n.to_str()).ok_or(UNSAFE)?;
+        let lock = leaf == ".receive.lock" && length(&path)? == Some(0);
+        if !WINDOWS_FILES.contains(&leaf) && !lock && !partials::is_part(&dir,leaf) { return Ok(0); }
+    }
+    Ok(count)
 }
 
 fn valid_hex(s:&str,n:usize)->bool {

@@ -41,7 +41,7 @@ pub(super) fn summary(db: &Store, project: &str, id: &str) -> Result<String, Str
     ];
     if record.plan.run.destination != github::DESTINATION {
         node::target(&record)?;
-        lines.extend(transported_linux(db, &record)?);
+        lines.extend(transported_build(db, &record)?);
         return Ok(lines.join("\n"));
     }
     lines.push("Retención solicitada por Actions: 14 días, no garantizada.".into());
@@ -180,11 +180,15 @@ fn inspect_directory(folder: &Path, platform: Platform, known: &[String], expect
     results
 }
 
-fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String> {
+fn transported_build(db: &Store, record: &Record) -> Result<Vec<String>, String> {
+    let is_windows = record.plan.run.recipe.name == aether_run::windows_release::RECIPE;
+    let platform = if is_windows { "Windows" } else { "Linux" };
+    let names = if is_windows { &transfers::WINDOWS_FILES } else { &transfers::FILES };
     let saved = transfers::saved_copies(db, record)?;
     let unrecorded = saved.is_none();
-    if unrecorded && (record.plan.run.recipe.name != "release" || record.outcome != Some(super::store::Outcome::Passed)) {
-        return Ok(vec!["Linux: sin registro local de descarga.".into()]);
+    let recipe = if is_windows { aether_run::windows_release::RECIPE } else { "release" };
+    if unrecorded && (record.plan.run.recipe.name != recipe || record.outcome != Some(super::store::Outcome::Passed)) {
+        return Ok(vec![format!("{platform}: sin registro local de descarga.")]);
     }
     // The first cut may precede even the first per-file database checkpoint.
     let copies = saved.unwrap_or_else(|| std::array::from_fn(|_| SavedCopy::Partial));
@@ -196,21 +200,25 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
         cursor.push(part);
         if fs::symlink_metadata(&cursor).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             let missing = if unrecorded {
-                "Linux: sin registro local de descarga."
+                if is_windows { "Windows: sin registro local de descarga." } else { "Linux: sin registro local de descarga." }
             } else {
-                "Linux: faltan las copias retenidas."
+                if is_windows { "Windows: faltan las copias retenidas." } else { "Linux: faltan las copias retenidas." }
             };
             return Ok(vec![missing.into()]);
         }
         if !private::safe_dir(&cursor) { return Err(INVALID.into()); }
     }
-    let mut lines = vec!["Copia Linux · comparación local con la última descarga, sin ejecutar.".into()];
+    let mut lines = vec![format!("Copia {platform} · comparación local con la última descarga, sin ejecutar.")];
     let mut matching = 0;
-    for (index, (name, copy)) in transfers::FILES.into_iter().zip(copies).enumerate() {
-        let state = match copy {
+    for (index, (name, copy)) in names.iter().copied().zip(copies).enumerate() {
+        let mut state = match copy {
             SavedCopy::Complete { bytes, sha256 } => recheck_file(&dir.join(name), bytes, &sha256),
             SavedCopy::Partial | SavedCopy::Missing | SavedCopy::TooLarge | SavedCopy::NotVerified | SavedCopy::LowDisk => FileState::Missing,
         };
+        if is_windows && state == FileState::Match {
+            let bytes = fs::metadata(dir.join(name)).map_err(|_| INVALID)?.len();
+            if !transfers::valid_artifact(&dir.join(name), bytes, true)? { state = FileState::Modified; }
+        }
         let status = match state {
             FileState::Match => {
                 matching += 1;
@@ -239,7 +247,7 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
     let mut extra = false;
     for entry in fs::read_dir(&dir).map_err(|_| INVALID)? {
         let name = entry.map_err(|_| INVALID)?.file_name();
-        let known = name.to_str().is_some_and(|s| transfers::FILES.contains(&s)
+        let known = name.to_str().is_some_and(|s| names.contains(&s)
             || transfers::is_part(&dir, s)
             || (s == ".receive.lock" && private::length(&dir.join(s)).is_ok_and(|len| len == Some(0))));
         if !known {
@@ -248,7 +256,7 @@ fn transported_linux(db: &Store, record: &Record) -> Result<Vec<String>, String>
             break;
         }
     }
-    let count = transfers::FILES.len();
+    let count = names.len();
     lines.push(format!("Copias que coinciden con la descarga: {matching}/{count}."));
     if matching == count && !extra && private::safe_dir(&dir) {
         lines.push(format!("  carpeta de copias: {}", dir.display()));

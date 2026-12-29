@@ -49,7 +49,7 @@ struct Retained {
 fn base_header(r: &Record, index: usize, spec: &str) -> ResumeHeader {
     ResumeHeader {
         version: 1, run: r.id().into(), attempt: 1, epoch: r.plan.run.epoch,
-        spec_sha: spec.into(), index, file: FILES[index].into(), total: 0, digest: String::new(),
+        spec_sha: spec.into(), index, file: files(r)[index].into(), total: 0, digest: String::new(),
     }
 }
 
@@ -60,7 +60,7 @@ fn offset(text: &str) -> Option<u64> {
 
 enum Piece { Header, Stamp(u64), Data(u64) }
 
-fn piece(name: &str, index: usize) -> Result<Option<Piece>, String> {
+fn piece(name: &str, index: usize, names:&[&str;5]) -> Result<Option<Piece>, String> {
     let prefix = format!(".resume-{index}");
     if name == format!("{prefix}.json") { return Ok(Some(Piece::Header)); }
     if let Some(suffix) = name.strip_prefix(&format!("{prefix}-")) {
@@ -68,7 +68,7 @@ fn piece(name: &str, index: usize) -> Result<Option<Piece>, String> {
             .ok_or_else(|| UNSAFE.into());
     }
     if name.ends_with(".part") {
-        if let Some(suffix) = name.strip_prefix(&format!(".{}.", FILES[index])) {
+        if let Some(suffix) = name.strip_prefix(&format!(".{}.", names[index])) {
             return suffix.strip_suffix(".part").and_then(offset).map(|n| Some(Piece::Data(n)))
                 .ok_or_else(|| UNSAFE.into());
         }
@@ -77,7 +77,13 @@ fn piece(name: &str, index: usize) -> Result<Option<Piece>, String> {
 }
 
 pub(in crate::aether::compute) fn is_part(dir: &Path, leaf: &str) -> bool {
-    (0..FILES.len()).any(|i| match piece(leaf, i) {
+    (0..FILES.len()).any(|i| match piece(leaf, i, &FILES) {
+        Ok(Some(kind)) => {
+            let limit = if matches!(kind, Piece::Data(_)) { CHUNK as u64 } else { 8192 };
+            length(&dir.join(leaf)).is_ok_and(|n| n.is_some_and(|n| n > 0 && n <= limit))
+        }
+        _ => false,
+    }) || (0..WINDOWS_FILES.len()).any(|i| match piece(leaf, i, &WINDOWS_FILES) {
         Ok(Some(kind)) => {
             let limit = if matches!(kind, Piece::Data(_)) { CHUNK as u64 } else { 8192 };
             length(&dir.join(leaf)).is_ok_and(|n| n.is_some_and(|n| n > 0 && n <= limit))
@@ -92,13 +98,14 @@ fn read_stamp(path: &Path) -> Result<BlockStamp, String> {
 
 fn load(dir: &Path, mut expected: ResumeHeader) -> Result<Retained, String> {
     let index = expected.index;
+    let names = if expected.file.ends_with(".exe") { &WINDOWS_FILES } else { &FILES };
     let mut files = BTreeSet::new();
     let mut stamps = BTreeSet::new();
     let mut has_header = false;
     for entry in fs::read_dir(dir).map_err(|_| UNSAFE)? {
         let leaf = entry.map_err(|_| UNSAFE)?.file_name();
         let Some(leaf) = leaf.to_str() else { continue };
-        match piece(leaf, index)? {
+        match piece(leaf, index, names)? {
             Some(Piece::Header) => has_header = true,
             Some(Piece::Data(n)) => { files.insert(n); }
             Some(Piece::Stamp(n)) => { stamps.insert(n); }
@@ -170,7 +177,7 @@ pub(super) fn receive(
     fetch: impl Fn(u64) -> Result<Result<Chunk,Copy>,String>,
     free: impl Fn() -> Option<u64>,
 ) -> Result<Copy,String> {
-    let name = FILES[index];
+    let name = files(r)[index];
     let base = base_header(r, index, spec);
     let Ok(Retained { mut parts, mut offset, binding: bound }) = load(dir, base.clone()) else {
         return Ok(Copy::Partial);
@@ -180,7 +187,8 @@ pub(super) fn receive(
         if length == 0 || length > MAX_FILE { return Ok(Copy::NotVerified); }
         let Ok(last) = fetch(length)? else { return Ok(Copy::NotVerified) };
         return Ok(if last.total == length && bound.as_ref().is_none_or(|(n, digest)| *n == length && *digest == last.digest)
-            && hash_file(&final_path,length)? == last.digest {
+            && hash_file(&final_path,length)? == last.digest
+            && valid_artifact(&final_path,length,r.plan.run.recipe.name == aether_run::windows_release::RECIPE)? {
             Copy::Complete { bytes:length, sha256:last.digest }
         } else { Copy::NotVerified });
     }
@@ -228,17 +236,25 @@ pub(super) fn receive(
     }
     let assembled = publish(&final_path,|out| {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut windows_bytes = Vec::with_capacity(if r.plan.run.recipe.name == aether_run::windows_release::RECIPE { current.total as usize } else { 0 });
         for (part,n) in &parts {
             let mut data = Vec::new();
             open_read_private(part)?.take(n+1).read_to_end(&mut data).map_err(|_| UNSAFE)?;
             if data.len() as u64 != *n { return Err(UNSAFE.into()); }
             hash.update(&data);
-            out.write_all(&data).map_err(|_| UNSAFE)?;
+            if r.plan.run.recipe.name == aether_run::windows_release::RECIPE { windows_bytes.extend_from_slice(&data); }
+            else { out.write_all(&data).map_err(|_| UNSAFE)?; }
         }
         if hex(hash.finish().as_ref()) != current.digest { return Err("digest".into()); }
+        if r.plan.run.recipe.name == aether_run::windows_release::RECIPE {
+            if !aether_run::windows_release::valid_exe(&windows_bytes) { return Err("format".into()); }
+            out.write_all(&windows_bytes).map_err(|_| UNSAFE)?;
+        }
         Ok(())
     });
-    if assembled.is_err() { return Ok(Copy::Partial); }
+    if let Err(error) = assembled {
+        return Ok(if error == "format" { Copy::NotVerified } else { Copy::Partial });
+    }
     if hash_file(&final_path,current.total)? != current.digest { return Ok(Copy::NotVerified); }
     Ok(Copy::Complete { bytes:current.total,sha256:current.digest })
 }
