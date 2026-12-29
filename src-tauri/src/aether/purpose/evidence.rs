@@ -27,7 +27,7 @@ pub(super) enum Link {
 pub(super) enum Resolution { Bound(Link), Missing, Ambiguous }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum SignalKind {
+pub(in crate::aether) enum SignalKind {
     Reported,
     NeedsInput,
     Permission,
@@ -41,7 +41,7 @@ pub(super) enum SignalKind {
 }
 
 impl SignalKind {
-    pub(super) fn slug(self) -> &'static str {
+    pub(in crate::aether) fn slug(self) -> &'static str {
         match self {
             Self::Reported => "reported",
             Self::NeedsInput => "needs_input",

@@ -12,6 +12,7 @@ const RETRY_MS: u64 = 60_000;
 
 mod questions;
 pub(super) mod goals;
+pub(in crate::aether) mod proactivity;
 #[cfg(test)]
 #[path = "attention/goal_tests.rs"]
 mod goal_tests;
@@ -23,8 +24,8 @@ mod goal_tests;
 pub(super) struct Lookout {
     episodes: HashMap<String, Episode>,
     announced: Vec<super::live_wait::Signal>,
-    #[allow(dead_code)]
     integration_cache: super::purpose::IntegrationCache,
+    purpose_check: u64,
 }
 
 enum Claim<'a> {
@@ -87,24 +88,32 @@ impl Lookout {
 
     pub(super) fn check(&mut self, aether: &Aether, now: u64) {
         self.dialogs(aether);
+        // Autonomous purpose/watch follow-up runs every 5s BEFORE the empty-events early return,
+        // so persisted purposes and post-restart catch-up work even when the event ring is cold.
+        let is_first_tick = self.purpose_check == 0;
+        if is_first_tick || now.saturating_sub(self.purpose_check) >= super::purpose::followup::TICK_MS {
+            if super::purpose::followup::tick(aether, now, &mut self.integration_cache, is_first_tick) {
+                self.purpose_check = now.max(1);
+            }
+        }
         let mut events = aether.assistant.events();
         if events.is_empty() { self.episodes.clear(); return; }
         events.sort_by_key(|e| e.ts);
         let hidden = aether.hidden_session_ids();
-        let all_rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
-            !row.spawned && row.parent.is_none() && row.state != "interrupted" && usable_id(&row.id)
+        let watch_rows: Vec<_> = assistant::session_rows(&events).into_iter().filter(|row| {
+            !row.spawned && row.parent.is_none() && usable_id(&row.id)
                 && !hidden.contains(read_progress::bare_session_id(&row.id))
         }).collect();
-        let rows: Vec<&SessionRow> = all_rows.iter()
-            .filter(|row| now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS)
+        let rows: Vec<&SessionRow> = watch_rows.iter()
+            .filter(|row| row.state != "interrupted" && now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS)
             .collect();
         self.episodes.retain(|id, _| rows.iter().any(|r| r.id == *id));
-        if all_rows.is_empty() { return; }
+        if watch_rows.is_empty() { return; }
         let mut by_id: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
         for e in events.iter().filter(|e| root(e)) {
             by_id.entry(&e.session_id).or_default().push(e);
         }
-        goals::notify(aether, &all_rows, &by_id, now);
+        goals::notify(aether, &watch_rows, &by_id, now);
         if rows.is_empty() { return; }
         let host = aether.assistant.terminals();
         let terminals = match host.as_ref() {

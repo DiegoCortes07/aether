@@ -1,11 +1,12 @@
 //! Durable, user-directed purposes. These are context, never grants of authority.
 mod language;
-mod evidence;
+pub(in crate::aether) mod evidence;
 mod select;
 mod describe;
 mod update;
 mod read;
 mod record;
+pub(in crate::aether) mod followup;
 pub(super) use read::TOOL;
 pub(super) use record::RECORD_TOOL;
 pub(super) use evidence::IntegrationCache;
@@ -43,8 +44,12 @@ impl Frame {
     fn local(answer: impl Into<String>) -> Self { Self { reply: Some(answer.into()), ..Self::default() } }
 
     fn selected(item: &Purpose, now: u64) -> Self {
+        Self::selected_with_inbox(item, &[], now)
+    }
+
+    fn selected_with_inbox(item: &Purpose, deferred: &[String], now: u64) -> Self {
         Self {
-            context: describe::index(&[item], false, now),
+            context: describe::index_with_inbox(&[item], false, deferred, now),
             project: item.project.clone(),
             ..Self::default()
         }
@@ -170,7 +175,8 @@ impl Aether {
                     projs.all(|p| p == first).then(|| first.to_owned())
                 })
             };
-            return Frame { context: describe::query(&book, &relevant, now), project, ..Frame::default() };
+            let deferred = followup::deferred_inbox_lines(&db, &scope.family, &book);
+            return Frame { context: describe::query_with_inbox(&book, &relevant, &deferred, now), project, ..Frame::default() };
         }
         if control && !visual && !self.plan_mode() {
             return Frame::change(self, &db, &scope, &mut book, &clauses, has_non_control, turn, now, selected)
@@ -183,7 +189,8 @@ impl Aether {
         };
         if let Some(index) = chosen {
             let item = &book.items[index];
-            let mut frame = Frame::selected(item, now);
+            let deferred = followup::deferred_inbox_lines(&db, &scope.family, &book);
+            let mut frame = Frame::selected_with_inbox(item, &deferred, now);
             self.thread.portable.saw_purposes(&[item.id]);
             if let Some(link) = item.get("wait").and_then(|body| serde_json::from_str::<Link>(body).ok()) {
                 let events = self.assistant.events_arc();
@@ -207,8 +214,9 @@ impl Aether {
                 self.thread.portable.saw_purposes(&shown);
                 let items: Vec<&Purpose> = pending.iter().filter_map(|&i| book.items.get(i)).collect();
                 let more = book.more || pending.len() > 3;
+                let deferred = followup::deferred_inbox_lines(&db, &scope.family, &book);
                 return Frame {
-                    context: describe::index(&items, more, now),
+                    context: describe::index_with_inbox(&items, more, &deferred, now),
                     project: scope.project.clone(),
                     ..Frame::default()
                 };

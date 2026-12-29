@@ -112,15 +112,47 @@ impl Aether {
             && snapshot.terminals.iter().any(|t| t.id == m.hosted && awaiting::runs(t, &row.id))) {
             return Some(format!("La misión de #{tag} ya tiene seguimiento propio. No dupliqué el aviso."));
         }
-        Some(match db.watch_goal(&chat, turn, &row.id, source, now.max(row.last_ts)) {
+        let purpose_root = self.matching_active_purpose(&db, &chat, row.project.as_deref());
+        Some(match db.watch_goal_linked(&chat, turn, &row.id, source, now.max(row.last_ts), purpose_root) {
             Ok(true) => format!("Aviso registrado para #{tag}. Te avisaré aquí si observo su informe de cierre. Para cancelarlo, escribe «ya no me avises #{tag}»."),
             Ok(false) => format!("No añadí otro aviso para #{tag}. Comprueba la sesión o cancela el aviso anterior con «ya no me avises #{tag}»."),
             Err(_) => failure.into(),
         })
     }
+
+    /// Attaches a watch to a purpose only when a single active matching purpose exists in the same project.
+    fn matching_active_purpose(
+        &self,
+        db: &crate::persistence::Memory,
+        chat: &str,
+        session_project: Option<&str>,
+    ) -> Option<i64> {
+        let family = self.conversation.lock().unwrap().as_ref()?.family.clone();
+        let norm_proj = session_project.map(assistant::norm);
+        let scope = crate::persistence::purposes::Scope {
+            family,
+            chat: chat.to_owned(),
+            project: norm_proj.clone(),
+            overview: false,
+        };
+        let book = db.purpose_book(&scope).ok().flatten()?;
+        let mut matches = book.items.iter().filter(|p| {
+            !p.forget
+                && !p.title.is_empty()
+                && !matches!(p.status.as_str(), "completed" | "abandoned" | "superseded" | "lifted")
+                && !matches!(p.get("state"), Some("done" | "cancelled"))
+                && match (norm_proj.as_deref(), p.project.as_deref()) {
+                    (Some(sp), Some(pp)) => assistant::norm(pp) == sp,
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first.id)
+    }
 }
 
-pub(super) fn reported(own: &[&AgentEvent], after: u64, now: u64) -> bool {
+pub(in crate::aether) fn reported(own: &[&AgentEvent], after: u64, now: u64) -> bool {
     own.iter().copied().rev().find(|e| root(e) && !assistant::pi_metadata(e)
         && matches!(e.kind, Kind::Message | Kind::SessionStart | Kind::Prompt))
         .is_some_and(|e| e.ts > after && e.ts <= now && e.declares_roster_work_done())
@@ -150,10 +182,22 @@ pub(super) fn notify(aether: &Aether, rows: &[SessionRow], by_id: &HashMap<&str,
         let tag = short_session(&row.id);
         // Monitor alerts don't include a transcript source. Don't guess in a mixed stream.
         let can_warn = own.len() == events.len() && !watch.alerted;
-        let (finished, text) = if own.iter().any(|e| e.kind == Kind::SessionStart
+        let (finished, text) = if row.state == "interrupted" && row.last_ts > watch.after && row.last_ts <= now {
+            (true, format!("La sesión #{tag} se interrumpió antes de entregar un informe. Cerré el aviso pendiente; revisa su terminal si quieres reanudarla. No ejecuté ni aprobé nada."))
+        } else if own.iter().any(|e| e.kind == Kind::SessionStart
             && !assistant::pi_metadata(e) && e.ts > watch.after && e.ts <= now) {
             (true, format!("La sesión #{tag} se reinició. Cerré el aviso anterior sin dar la tarea por terminada."))
         } else if reported(&own, watch.after, now) {
+            let report_ts = own.iter().copied().rev()
+                .find(|e| root(e) && !assistant::pi_metadata(e) && e.declares_roster_work_done())
+                .map_or(row.last_ts, |e| e.ts);
+            let claim_key = crate::aether::purpose::evidence::normalized_claim_key(
+                &watch.source, &watch.session, report_ts, "reported",
+            );
+            if matches!(db.followup_claim_state(&claim_key).as_deref(), Some("delivered" | "suppressed")) {
+                let _ = db.finish_goal_watch(&chat, &watch, true);
+                continue;
+            }
             (true, format!("La sesión #{tag} entregó su informe. Revisa el resultado antes de continuar: no verifiqué los cambios ni las pruebas."))
         } else if let Some(alert) = alerts.iter().find(|a| can_warn && a.ts > watch.after && a.ts <= now
             && now - a.ts <= LIVE_WINDOW_MS && a.sessions.contains(&row.id)

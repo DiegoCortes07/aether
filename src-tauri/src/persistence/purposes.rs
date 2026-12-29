@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashMap};
 mod tests;
 mod projection;
 pub(super) use projection::retire_turns;
+pub(super) fn display_notice(conn: &Connection, chat: &str, text: &str, now: u64) -> Result<(), String> {
+    projection::display(conn, chat, text, now)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -317,6 +320,41 @@ impl Memory {
         self.load_purposes(scope, None)
     }
 
+    /// Loads `restricted=1` purposes owned directly by `chat` in `family` so autonomous follow-up
+    /// can still notify the owner chat without exposing them to any other chat or project.
+    pub(crate) fn purpose_owner_restricted(&self, family: &str, chat: &str) -> Result<Vec<Purpose>, String> {
+        let conn = self.conn.lock().unwrap();
+        if excluded(&conn, chat)? { return Ok(Vec::new()); }
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT p.project FROM aether_purposes p
+             JOIN aether_conversation_turns t ON t.id=p.root
+             WHERE p.family=?1 AND t.conversation=?2 AND p.restricted=1 AND p.project IS NOT NULL",
+        ).map_err(|e| e.to_string())?;
+        let projects: Vec<String> = stmt.query_map(params![family, chat], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+        drop(stmt);
+        drop(conn);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for proj in projects {
+            let scope = Scope {
+                family: family.to_owned(),
+                chat: chat.to_owned(),
+                project: Some(proj),
+                overview: false,
+            };
+            if let Ok(Some(book)) = self.purpose_book(&scope) {
+                for item in book.items {
+                    if item.restricted && item.owner == chat && seen.insert(item.id) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Keyset pages have no recency ceiling. Reading by id is still a
     /// scoped lookup, never a shortcut through the original chat.
     pub(crate) fn purpose_page(&self, scope: &Scope, query: PageQuery) -> Result<Option<Book>, String> {
@@ -504,8 +542,15 @@ impl Memory {
                 if turn.is_some() { revised |= projection::revise(&tx, item).map_err(|e| e.to_string())?; }
                 if item.forget {
                     if turn.is_none() { return Err(CHANGED.into()); }
+                    cleanup_purpose_followups(&tx, item.id)?;
                     tx.execute("DELETE FROM aether_purposes WHERE root=?1", [item.id]).map_err(|e| e.to_string())?;
                     continue;
+                }
+                if matches!(item.get("state"), Some("done" | "cancelled"))
+                    || CLOSED_STATUSES.contains(&item.status.as_str())
+                    || item.get("mute").is_some()
+                {
+                    cleanup_purpose_followups(&tx, item.id)?;
                 }
                 tx.execute(
                     "UPDATE aether_purposes
@@ -617,6 +662,7 @@ impl Memory {
             let retired = CLOSED_STATUSES.contains(&new_status);
             if retired {
                 cleanup_closed_parts(&tx, id)?;
+                cleanup_purpose_followups(&tx, id)?;
                 tx.execute("DELETE FROM aether_purpose_focus WHERE root=?1", [id]).map_err(|e| e.to_string())?;
                 projection::retire(&tx, id).map_err(|e| e.to_string())?;
             } else if new_kind == "goal" && new_status != "paused" {
@@ -869,6 +915,7 @@ impl Memory {
         let retired = CLOSED_STATUSES.contains(&input.status.as_str());
         if retired {
             cleanup_closed_parts(&tx, root)?;
+            cleanup_purpose_followups(&tx, root)?;
             tx.execute("DELETE FROM aether_purpose_focus WHERE root=?1", [root]).map_err(|e| e.to_string())?;
             projection::retire(&tx, root).map_err(|e| e.to_string())?;
         } else if input.status == "paused" {
@@ -1000,6 +1047,17 @@ fn encode_discarded(items: &[DiscardedAlternative]) -> Result<Option<String>, St
 fn cleanup_closed_parts(conn: &Connection, root: i64) -> Result<(), String> {
     conn.execute(
         "DELETE FROM aether_purpose_parts WHERE root=?1 AND slot IN ('wait','after','condition','offer','notify','state')",
+        [root],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Unifies watch and follow-up claim lifecycles when a purpose is closed, cancelled, muted or forgotten.
+fn cleanup_purpose_followups(conn: &Connection, root: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM aether_goal_watches WHERE purpose_root=?1", [root])
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE aether_followup_claims SET state='suppressed' WHERE purpose_root=?1 AND state='deferred'",
         [root],
     ).map_err(|e| e.to_string())?;
     Ok(())

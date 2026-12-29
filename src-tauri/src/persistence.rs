@@ -397,6 +397,7 @@ CREATE TABLE IF NOT EXISTS aether_goal_watches (
   tag TEXT NOT NULL,
   after_ms INTEGER NOT NULL,
   alerted INTEGER NOT NULL DEFAULT 0,
+  purpose_root INTEGER,
   UNIQUE(conversation, tag)
 );
 CREATE TRIGGER IF NOT EXISTS aether_goal_forget AFTER DELETE ON aether_conversation_turns BEGIN
@@ -503,6 +504,27 @@ END;
 CREATE TRIGGER IF NOT EXISTS aether_purpose_drop_v2 AFTER DELETE ON aether_purposes BEGIN
   DELETE FROM aether_purpose_entries WHERE root=OLD.root;
   DELETE FROM aether_purpose_deps WHERE root=OLD.root OR depends_on=OLD.root;
+END;
+CREATE TABLE IF NOT EXISTS aether_followup_claims (
+  claim_key TEXT PRIMARY KEY,
+  family TEXT NOT NULL,
+  purpose_root INTEGER,
+  watch_turn INTEGER,
+  tier TEXT NOT NULL CHECK(tier IN ('silent','informative','relevant','blocking','critical')),
+  state TEXT NOT NULL CHECK(state IN ('deferred','delivered','suppressed')),
+  event_ts INTEGER NOT NULL,
+  claimed_ms INTEGER NOT NULL,
+  chat TEXT,
+  summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_followup_family_state
+  ON aether_followup_claims(family, state, event_ts DESC);
+CREATE TRIGGER IF NOT EXISTS aether_followup_purpose_drop AFTER DELETE ON aether_purposes BEGIN
+  DELETE FROM aether_followup_claims WHERE purpose_root = OLD.root;
+  DELETE FROM aether_goal_watches WHERE purpose_root = OLD.root;
+END;
+CREATE TRIGGER IF NOT EXISTS aether_followup_watch_drop AFTER DELETE ON aether_goal_watches BEGIN
+  DELETE FROM aether_followup_claims WHERE watch_turn = OLD.user_turn;
 END;
 CREATE TRIGGER IF NOT EXISTS aether_purpose_forget AFTER DELETE ON aether_conversation_turns BEGIN
   DELETE FROM aether_purposes WHERE root=OLD.id;
@@ -924,6 +946,22 @@ fn migrate_purposes_v2(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn goal_watches_has_purpose_root(conn: &Connection) -> Result<bool, String> {
+    let has: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('aether_goal_watches') WHERE name = 'purpose_root'", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(has > 0)
+}
+
+/// Additive migration adding `aether_goal_watches.purpose_root` for watch/purpose lifecycle unification.
+fn migrate_followup_v1(conn: &Connection) -> Result<(), String> {
+    if goal_watches_has_purpose_root(conn)? { return Ok(()); }
+    match conn.execute_batch("ALTER TABLE aether_goal_watches ADD COLUMN purpose_root INTEGER") {
+        Ok(()) => Ok(()),
+        Err(e) => if goal_watches_has_purpose_root(conn).unwrap_or(false) { Ok(()) } else { Err(e.to_string()) },
+    }
+}
+
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
@@ -956,6 +994,7 @@ impl Memory {
         conn.execute_batch(engine_failures::SCHEMA).map_err(|e| e.to_string())?;
         migrate_audit_transport(&conn)?;
         migrate_purposes_v2(&conn)?;
+        migrate_followup_v1(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         response_benchmarks::init(&conn)?;
@@ -1876,7 +1915,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_entries; DELETE FROM aether_purpose_deps; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_followup_claims; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_entries; DELETE FROM aether_purpose_deps; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
         self.digest_prune_invalidate();
         checkpoint_wal_truncate(&conn)
     }
