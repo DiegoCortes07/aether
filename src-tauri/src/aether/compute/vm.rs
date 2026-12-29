@@ -73,11 +73,26 @@ pub(super) fn node_source() -> String {
 
 /// The line of the installer inside a pasted message, without the breaks a terminal adds to it.
 pub(crate) fn pasted(text: &str) -> Option<String> {
-    let start = text.find(PREFIX)?;
-    let end = text[start..].find(END).map(|at| start + at + END.len());
-    // Someone may also be asking about it: without its end it only counts when the message starts with it.
-    if end.is_none() && start != text.len() - text.trim_start().len() { return None; }
-    Some(text[start..end.unwrap_or(text.len())].split_whitespace().collect())
+    let text = text.trim();
+    let (before, rest) = text.split_once(PREFIX)?;
+    let installer = match before.trim_end() {
+        // The TUI sees the whole command; compute receives only its arguments.
+        "" | "/equipos conectar" | "conectar" => false,
+        "Listo. Copia la línea:" | "Listo. Copia entera la línea siguiente y pégala en el chat de Aether:" => true,
+        _ => return None,
+    };
+    if !before.is_empty() && !before.ends_with(char::is_whitespace) { return None; }
+    let token = match rest.split_once(END) {
+        Some((_, "")) | None => rest,
+        Some((body, tail)) => {
+            // A selection from the installer may include the next empty shell prompt.
+            let prompt = tail.trim();
+            if !installer || !tail.starts_with(['\r', '\n']) || !prompt.contains('@') || !prompt.contains(':')
+                || !prompt.ends_with(['$', '#']) || prompt.contains(char::is_whitespace) { return None; }
+            &rest[..body.len() + END.len()]
+        }
+    };
+    Some(format!("{PREFIX}{}", token.split_whitespace().collect::<String>()))
 }
 
 /// One private key for each account the installer can prepare. The same ones serve for every installer of a machine,
@@ -100,9 +115,23 @@ fn keys(root: &Path, set: &str) -> Result<Vec<String>, String> {
         let key = folder.join(slot);
         // Never fill a partial legacy set in a directory of unknown permissions.
         if fresh { new_key(&key)?; }
-        else if !key.is_file() { return Err("Falta una clave. Crea otro instalador con /equipos instalador nuevo.".into()); }
-        Ok(format!("{} {}", controller::for_key(root, &key)?, controller::public_key(&key)?))
+        else if !fs::symlink_metadata(&key).is_ok_and(|meta| meta.is_file() && super::private::regular(&meta)) {
+            return Err("Falta una clave. Crea otro instalador con /equipos instalador nuevo.".into());
+        }
+        let public = controller::public_key(&key)?;
+        if !fresh && !valid_pair(&key, &public) {
+            return Err("OpenSSH no pudo validar las claves. Crea otro instalador con /equipos instalador nuevo.".into());
+        }
+        Ok(format!("{} {public}", controller::for_key(root, &key)?))
     }).collect()
+}
+
+// Only OpenSSH opens the private half. Its output is the public key, optionally followed by a comment.
+fn valid_pair(path: &Path, public: &str) -> bool {
+    let Ok(mut check) = ssh::command("ssh-keygen") else { return false; };
+    check.args(["-y", "-P", "", "-f"]).arg(path).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout)
+            .split_ascii_whitespace().take(2).eq(public.split_ascii_whitespace()))
 }
 
 fn new_key(path: &Path) -> Result<(), String> {
@@ -112,11 +141,7 @@ fn new_key(path: &Path) -> Result<(), String> {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     // Windows OpenSSH checks the resulting permissions. Do not publish
     // a pair that the client refuses, even on a volume without ACLs.
-    #[cfg(windows)]
-    let done = done && ssh::command("ssh-keygen").is_ok_and(|mut check| {
-        check.args(["-y", "-P", "", "-f"]).arg(&temporary)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-    });
+    let done = done && controller::public_key(&temporary).is_ok_and(|public| valid_pair(&temporary, &public));
     // The public half first: a private key in its place always has it.
     let moved = done
         && fs::rename(temporary.with_extension("pub"), path.with_extension("pub")).is_ok()

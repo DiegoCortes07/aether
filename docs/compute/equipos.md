@@ -13,7 +13,7 @@ probes and grants its accounts at once. See [vm-installer.md](vm-installer.md). 
 
 - `/equipos instalador [nuevo]`: write the file for the selected project. It contacts nothing. `nuevo` prepares another
   machine, with its own keys.
-- `/equipos conectar <line>`: what pasting the line runs. It contacts that machine and grants only that project.
+- `/equipos conectar <línea>`: conecta con la máquina y permite solo ese proyecto. También puedes enviar la línea sola o con el encabezado «Listo…» del instalador. Se admiten los saltos de línea de la terminal. Citarla o incluirla en una pregunta no autoriza la conexión.
 
 ## Manual setup
 

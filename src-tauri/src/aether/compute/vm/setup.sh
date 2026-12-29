@@ -49,8 +49,6 @@ check_machine() {
   [ -d /run/systemd/system ] || stop 'esta máquina no arrancó con systemd.'
   local version; version=$(systemctl --version | sed -n '1s/^systemd \([0-9]*\).*/\1/p')
   [ "${version:-0}" -ge 255 ] || stop 'este Linux es demasiado antiguo para aislar los trabajos. Crea la máquina con Debian 13.'
-  # A program of an account shares this terminal while it runs: it must not be able to type in it.
-  sysctl -qw dev.tty.legacy_tiocsti=0 2>/dev/null || true
 }
 
 packages() {
@@ -106,13 +104,21 @@ install_aether_node() {
 }
 
 administrator() {
-  id -nG "$1" | tr ' ' '\n' | grep -qxE 'root|sudo|google-sudoers|wheel|admin|docker|lxd' && return 0
-  command -v sudo >/dev/null && sudo -n -l -U "$1" 2>/dev/null | grep -q 'may run'
+  local uid groups
+  uid=$(id -u "$1") && groups=$(id -nG "$1") || return 0
+  [ "$uid" != 0 ] || return 0
+  [[ " $groups " =~ ' '(root|sudo|google-sudoers|wheel|admin|docker|lxd)' ' ]] && return 0
+  command -v sudo >/dev/null && sudo -n -l -U "$1" >/dev/null 2>&1
+}
+
+require_unprivileged() {
+  if administrator "$1"; then stop "la cuenta $1 tiene privilegios de administrador o no se pudo comprobar. Usa una cuenta sin privilegios."; fi
 }
 
 create_account() {
   local user=$1 uid
   id "$user" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$user"
+  require_unprivileged "$user"
   uid=$(id -u "$user")
   chmod go-w "$(home_of "$user")"
   # The node refuses a state that others can change, and many systems create these folders open to the group.
@@ -392,6 +398,7 @@ refresh() {
     for home in /home/*; do
       user=${home##*/}
       id "$user" >/dev/null 2>&1 && [ "$(home_of "$user")" = "$home" ] && [ -d "$(mirror_of "$user" "$project")" ] || continue
+      if administrator "$user"; then continue; fi
       mirror "$user" "$project" "$url"
       if [ -e "$(policy_of build "$user")" ] && has_recipe "$user" "$project"; then cache "$user" "$project"; fi
     done
@@ -423,6 +430,13 @@ main() {
     return 0
   fi
   check_machine
+  # Check both reserved names before system changes, even if discovery would skip the account.
+  local reserved
+  for reserved in "$AGENT_USER" "$BUILD_USER"; do
+    if id "$reserved" >/dev/null 2>&1; then require_unprivileged "$reserved"; fi
+  done
+  # A program of an account shares this terminal while it runs: it must not be able to type in it.
+  sysctl -qw dev.tty.legacy_tiocsti=0 2>/dev/null || true
   WORK=$(mktemp -d /var/tmp/aether-setup.XXXXXX); chmod 755 "$WORK"
   packages
   install_node

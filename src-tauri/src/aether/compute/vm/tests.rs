@@ -108,16 +108,16 @@ fn the_installer_carries_every_source_file_of_the_node() {
 #[test]
 fn the_installer_holds_public_keys_and_labels_and_is_the_same_the_next_time() {
     let (_temp, store, project) = lab();
-    let text = script(&store.dir, FIRST, &project, "https://github.com/owner/repo.git").unwrap();
+    let text = script(&store.dir, "nube2", &project, "https://github.com/owner/repo.git").unwrap();
     assert!(text.starts_with(&format!("#!/bin/bash\n{MARK}")) && !text.contains('\r'));
     assert!(!text.contains("PRIVATE HALF"));
-    for (number, slot) in SLOTS.iter().enumerate() {
-        let key = controller::keys(&store.dir).join(FIRST).join(slot);
-        let line = format!("'{} {}'", controller::for_key(&store.dir, &key).unwrap(), public(number as u8 + 1));
+    for slot in SLOTS {
+        let key = controller::keys(&store.dir).join("nube2").join(slot);
+        let line = format!("'{} {}'", controller::for_key(&store.dir, &key).unwrap(), controller::public_key(&key).unwrap());
         assert!(text.contains(&line), "{slot}");
     }
     assert!(text.contains(&format!("PROJECT='{project}'\nPROJECT_URL='https://github.com/owner/repo.git'\nSOURCE='{}'\n", node_source())));
-    assert_eq!(text, script(&store.dir, FIRST, &project, "https://github.com/owner/repo.git").unwrap());
+    assert_eq!(text, script(&store.dir, "nube2", &project, "https://github.com/owner/repo.git").unwrap());
     for unsafe_url in ["https://github.com/a/b'; reboot #", "https://github.com/a/$(id)", "a\nb"] {
         assert!(script(&store.dir, FIRST, &project, unsafe_url).is_err(), "{unsafe_url}");
     }
@@ -135,11 +135,55 @@ fn a_new_installer_replaces_its_own_file_and_no_other() {
     assert_eq!(fs::read_to_string(temp.0.join(FILE)).unwrap(), "#!/bin/bash\necho mine\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn reserved_administrators_stop_setup_before_mutation() {
+    let setup = unix(SETUP);
+    let functions = &setup[setup.find("administrator() {").unwrap()..setup.find("create_account() {").unwrap()];
+    let main = &setup[setup.find("main() {").unwrap()..setup.find("\n  packages\n").unwrap()];
+    let script = [r#"
+set -euo pipefail
+AGENT_USER=aether-agent BUILD_USER=aether-build
+check_machine() { :; }
+stop() { echo refused; exit 1; }
+sysctl() { exit 42; }
+mktemp() { exit 42; }
+chmod() { exit 42; }
+sudo() { return 1; }
+id() {
+  case $1 in
+    -u) echo 1001 ;;
+    -nG) if [[ $2 == "$privileged" ]]; then echo sudo; else echo users; fi ;;
+  esac
+}
+"#, functions, main, "\n}\nmain\n"].concat();
+    for user in ["aether-agent", "aether-build"] {
+        let out = std::process::Command::new("bash").env("privileged", user).args(["-c", &script]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"refused\n");
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn an_existing_complete_but_unusable_set_is_not_reused_or_replaced() {
+    let (_temp, store, project) = lab();
+    let folder = controller::keys(&store.dir).join(FIRST);
+    assert_eq!(script(&store.dir, FIRST, &project, "").unwrap_err(),
+        "OpenSSH no pudo validar las claves. Crea otro instalador con /equipos instalador nuevo.");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2 * SLOTS.len());
+    for (number, slot) in SLOTS.iter().enumerate() {
+        let key = folder.join(slot);
+        assert_eq!(fs::metadata(&key).unwrap().len(), "PRIVATE HALF".len() as u64);
+        assert_eq!(controller::public_key(&key).unwrap(), public(number as u8 + 1));
+    }
+}
+
 #[test]
 fn an_existing_incomplete_set_is_not_filled_or_replaced() {
     let (_temp, store, _) = lab();
     let folder = controller::keys(&store.dir).join("nube2");
-    fs::create_dir(&folder).unwrap();
+    store::private_dir(&folder).unwrap();
     let sentinel = folder.join("legacy.pub");
     fs::write(&sentinel, "unchanged").unwrap();
     assert_eq!(keys(&store.dir, "nube2").unwrap_err(),
@@ -185,10 +229,23 @@ impl Account<'_> {
 }
 
 #[test]
+fn quoted_or_embedded_registration_is_not_authorization() {
+    let line = seal(&json!({"v":1}));
+    for text in [format!("`{line}`"), format!("> {line}"), format!("No conectes:\n{line}"),
+        format!("{line}\n¿qué significa?"), format!("{line}\n{line}"), format!("/equipos conectar «{line}»"),
+        format!("Listo. Copia la línea:\n{line}\nno conectar")] {
+        assert_eq!(pasted(&text), None);
+    }
+    let output = format!("Listo. Copia entera la línea siguiente y pégala en el chat de Aether:\r\n\r\n{line}");
+    assert_eq!(pasted(&output), Some(line));
+}
+
+#[test]
 fn the_pasted_line_is_recognized_however_the_terminal_cut_it() {
     let line = "aether-vm1:abcdefghij.12345678:fin";
     for text in [line.to_owned(), format!("  {line}\n"), "aether-vm1:abc\r\ndefghij.1234\n  5678:fin".into(),
-        format!("Listo. Copia la línea:\n\n{line}\n\nusuario@vm:~$ "), format!("/equipos conectar {line}")] {
+        format!("Listo. Copia la línea:\n\n{line}\n\nusuario@vm:~$ "), format!("/equipos conectar {line}"),
+        format!("conectar {line}")] {
         assert_eq!(pasted(&text).as_deref(), Some(line), "{text:?}");
     }
     assert_eq!(pasted("aether-vm1:abc").as_deref(), Some("aether-vm1:abc"), "cut short: the command explains it");

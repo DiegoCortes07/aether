@@ -13,9 +13,11 @@ Una VM Linux queda lista para compilar y para usar agentes con un archivo que se
    ```
 
    Pregunta qué agentes quieres usar y abre el inicio de sesión de cada uno. Las sesiones quedan en la VM; Aether no las ve ni las copia.
-4. Copia la línea `aether-vm1:…:fin` que aparece al final y pégala en el chat de Aether.
+4. Copia la línea `aether-vm1:…:fin` que aparece al final y pégala sola en el chat de Aether, aunque ocupe varios renglones. Al enviarla autorizas la conexión y el acceso al proyecto.
 
 El mismo comando se puede repetir cuando quieras: conserva cuentas, sesiones y trabajos, y solo añade lo que falta. Repítelo cuando Aether avise de que el programa de la máquina es de otra versión, o para añadir un agente.
+
+Antes de cambiar el sistema, el instalador comprueba las cuentas reservadas `aether-agent` y `aether-build`. Si alguna ya existe y administra la máquina, se detiene sin modificarla.
 
 ## Qué deja en la VM
 
@@ -30,6 +32,8 @@ El mismo comando se puede repetir cuando quieras: conserva cuentas, sesiones y t
 ## Si Windows rechaza la clave
 
 Aether usa el cliente y el generador de claves de **OpenSSH de Windows**, no los de Git Bash. Los juegos nuevos se crean en una carpeta protegida para el usuario actual, antes de generar la primera clave.
+
+Antes de reutilizar un juego existente, Aether comprueba con OpenSSH que cada clave se pueda usar sin preguntar y corresponda a su parte pública. Si falla una, no genera el instalador ni modifica el juego.
 
 Si OpenSSH indica `UNPROTECTED PRIVATE KEY FILE` o `bad permissions`, no desactives la comprobación. Una clave que pudo quedar accesible para otras cuentas debe sustituirse. Usa `/equipos instalador nuevo` para crear otro juego y pide al administrador que retire las autorizaciones del juego anterior en la VM. Instalar un juego distinto no revoca las claves anteriores. No compartas claves privadas ni las pegues en el chat.
 
