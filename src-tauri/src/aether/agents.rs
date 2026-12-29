@@ -669,6 +669,11 @@ impl<'a> Ctx<'a> {
     }
 
     fn display(&self, row: &assistant::SessionRow, a: &Act) -> (&'static str, String) {
+        // An event-backed permission request is stronger than an inferred
+        // terminal wait, but it is only current while the session is live.
+        if row.state == "waiting-permission" && row.live_at(self.now) {
+            return ("waiting-permission", "permiso pendiente (evento observado)".into());
+        }
         if let Some(need) = super::live_wait::for_session(self.waits, row) {
             return (need.state(), format!("posible {} pendiente (heurística PTY)", need.label()));
         }
@@ -1017,7 +1022,10 @@ pub(super) fn tree_with_rows_filtered(
     // families before applying the limit, without changing the parent's state.
     fn priority(ctx: &Ctx<'_>, id: &str, depth: usize) -> (bool, bool, std::cmp::Reverse<u64>) {
         let row = ctx.rows[id];
-        let mut key = (super::live_wait::for_session(ctx.waits, row).is_none(), !row.live_at(ctx.now), std::cmp::Reverse(row.last_ts));
+        let live = row.live_at(ctx.now);
+        let event_wait = live && row.state == "waiting-permission";
+        let host_wait = super::live_wait::for_session(ctx.waits, row).is_some();
+        let mut key = (!(event_wait || host_wait), !live, std::cmp::Reverse(row.last_ts));
         if depth < MAX_DEPTH {
             for child in ctx.children.get(id).into_iter().flatten() {
                 key = key.min(priority(ctx, child, depth + 1));
