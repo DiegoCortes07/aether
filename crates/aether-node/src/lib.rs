@@ -115,7 +115,7 @@ pub enum Response {
     Progress { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, state: String, progress: BuildProgress },
     Uploaded { rid: u64, result: Value },
     Preflight { rid: u64, result: Value },
-    Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64 },
+    Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64, deliver_dual: bool },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64, stops_ms: Option<u64> },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
     Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
@@ -136,7 +136,16 @@ impl Response {
             }),
             Self::Uploaded { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
             Self::Preflight { rid, result } => json!({"rid":rid,"ok":true,"result":result}),
-            Self::Hello { rid, machine, state_id, boot_id, now_ms } => json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":["hello","probe","preflight","start","status","cancel","recv","storage","log","sources","put",aether_run::windows_release::CAPABILITY]}}),
+            Self::Hello { rid, machine, state_id, boot_id, now_ms, deliver_dual } => {
+                let mut caps = vec![
+                    "hello", "probe", "preflight", "start", "status", "cancel", "recv", "storage",
+                    "log", "sources", "put", aether_run::windows_release::CAPABILITY,
+                ];
+                if *deliver_dual {
+                    caps.push(aether_run::deliver::CAPABILITY);
+                }
+                json!({"rid":rid,"ok":true,"result":{"use":1,"min":1,"max":1,"machine":machine,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms,"caps":caps}})
+            }
             Self::Probe { rid, projects, systemd_persistent, memory_mib, tools, machine, state_id, boot_id, now_ms, stops_ms } => {
                 let mut reply = json!({"rid":rid,"ok":true,"result":{"role":"build","machine":machine,"projects":projects,"linux":cfg!(target_os="linux"),"arch":if cfg!(target_arch="x86_64") {"x64"} else {std::env::consts::ARCH},"systemd_persistent":systemd_persistent,"memory_mib":memory_mib,"tools":tools,"network":false,"spending":false,"state_id":state_id,"boot_id":boot_id,"now_ms":now_ms}});
                 add_machine_facts(&mut reply["result"], *stops_ms);
@@ -191,6 +200,7 @@ pub trait Backend {
     /// The production gate uses the kernel UUID; test backends need no host /proc access.
     fn boot_identity(&self) -> Result<String, String> { kernel_boot_identity() }
     fn systemd_persistent(&self) -> bool { false }
+    fn has_mingw(&self) -> bool { executable(Path::new("/usr/bin/x86_64-w64-mingw32-gcc")) }
     fn validate_environment(&self, _: &str) -> Result<(), String> { Ok(()) }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
         self.validate_environment(&run.project)
@@ -273,7 +283,10 @@ impl<B: Backend> Node<B> {
         if request.version() != VERSION { return Response::Denied { rid, reason: "unsupported_version".into() }; }
         match request {
             Request::Hello { .. } => match remote_facts(&self.state_dir, true, self.backend.boot_identity()) {
-                Ok((state_id, boot_id, now_ms)) => Response::Hello { rid, machine: self.config.machine.clone(), state_id, boot_id, now_ms },
+                Ok((state_id, boot_id, now_ms)) => Response::Hello {
+                    rid, machine: self.config.machine.clone(), state_id, boot_id, now_ms,
+                    deliver_dual: self.backend.has_mingw(),
+                },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
             Request::Probe { .. } => match remote_facts(&self.state_dir, false, self.backend.boot_identity()) {
@@ -796,16 +809,20 @@ impl Backend for SystemdBackend {
             && matches!(transient, Ok(o) if o.status.success())
     }
     fn validate_recipe_environment(&self, run: &Run) -> Result<(), String> {
-        if run.recipe.name == "full" { isolation::trusted_installation()?; }
-        if run.recipe.name == aether_run::windows_release::RECIPE
+        if matches!(run.recipe.name.as_str(), "full" | aether_run::deliver::RECIPE) {
+            isolation::trusted_installation()?;
+        }
+        if matches!(run.recipe.name.as_str(), aether_run::windows_release::RECIPE | aether_run::deliver::RECIPE)
             && !executable(Path::new("/usr/bin/x86_64-w64-mingw32-gcc")) {
             return Err("missing fixed tool: x86_64-w64-mingw32-gcc".into());
         }
         self.validate_environment(&run.project)
     }
     fn validate_worker_environment(&self, run: &Run) -> Result<(), String> {
-        if run.recipe.name == "full" { isolation::supervisor_installation()?; }
-        if run.recipe.name == aether_run::windows_release::RECIPE
+        if matches!(run.recipe.name.as_str(), "full" | aether_run::deliver::RECIPE) {
+            isolation::supervisor_installation()?;
+        }
+        if matches!(run.recipe.name.as_str(), aether_run::windows_release::RECIPE | aether_run::deliver::RECIPE)
             && !executable(Path::new("/usr/bin/x86_64-w64-mingw32-gcc")) {
             return Err("missing fixed tool: x86_64-w64-mingw32-gcc".into());
         }
@@ -903,7 +920,10 @@ impl Backend for SystemdBackend {
 
     fn run_recipe(&self, run: &Run, attempt: u32, checkout: &Path, seconds: u64, output: File) -> Result<RecipeOutcome, String> {
         use std::time::{Duration, Instant};
-        if !matches!(run.recipe.name.as_str(), "full" | "release" | aether_run::windows_release::RECIPE) || !idle_limit_allowed(&run.recipe, &run.permit) {
+        if !matches!(
+            run.recipe.name.as_str(),
+            "full" | "release" | aether_run::windows_release::RECIPE | aether_run::deliver::RECIPE
+        ) || !idle_limit_allowed(&run.recipe, &run.permit) {
             return Err("unsupported fixed recipe or idle limit".into());
         }
         let attempt_dir = checkout.parent().ok_or("attempt parent unavailable")?;
@@ -937,7 +957,8 @@ impl Backend for SystemdBackend {
         let idle_enabled = run.recipe.limits.idle_secs == Some(900) && run.permit.limits.idle_secs == Some(900);
         let spec_sha = digest.clone();
         let deadline = Instant::now() + Duration::from_secs(seconds);
-        let full_verify = run.recipe.name == "full";
+        let deliver = run.recipe.name == aether_run::deliver::RECIPE;
+        let full_verify = run.recipe.name == "full" || deliver;
         let supervisor_netns = if full_verify { Some(isolation::namespace_id()?) } else { None };
         let run_step = |step: &str, child_unit: &str, program: &str, args: &[&str]| -> Result<RecipeOutcome, String> {
             let left = permit.remaining_secs()?.min(deadline.saturating_duration_since(Instant::now()).as_secs());
@@ -982,7 +1003,8 @@ impl Backend for SystemdBackend {
                 .arg(format!("NPM_CONFIG_LOGS_DIR={}", home.join("npm-logs").display()))
                 .arg("NPM_CONFIG_OFFLINE=true").arg("NPM_CONFIG_AUDIT=false").arg("NPM_CONFIG_FUND=false")
                 .args(isolation::release_profile(&run.recipe.name, step))
-                .args((run.recipe.name == aether_run::windows_release::RECIPE).then_some([
+                .args((run.recipe.name == aether_run::windows_release::RECIPE
+                    || (deliver && step == "verify_release_windows")).then_some([
                     "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=/usr/bin/x86_64-w64-mingw32-gcc",
                     "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-static",
                 ]).into_iter().flatten())
@@ -1072,24 +1094,58 @@ impl Backend for SystemdBackend {
             if !status.success() { return Ok(RecipeOutcome::Exited(status)); }
         }
         if source_snapshot.validate(checkout).is_err()
-            || (run.recipe.name == "release" && checkout::source_guard::release_outputs_absent(checkout, "release").is_err())
-            || (run.recipe.name == aether_run::windows_release::RECIPE && checkout::source_guard::release_outputs_absent(checkout, aether_run::windows_release::RECIPE).is_err())
+            || (checkout::release_outputs(&run.recipe.name).is_some()
+                && checkout::source_guard::release_outputs_absent(checkout, &run.recipe.name).is_err())
         {
             return Ok(RecipeOutcome::invalid_evidence());
         }
         let terminal_unit = job_unit(&wrapper)?;
-        let verify_step = if full_verify { "verify_full" } else if run.recipe.name == aether_run::windows_release::RECIPE { "verify_release_windows" } else { "verify_release" };
-        let outcome = if full_verify {
+        let status = if deliver {
             let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
-            run_step(verify_step, &terminal_unit, isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?
+            let outcome = run_step("verify_full", &format!("{unit}-{VERIFY_FULL}.service"),
+                isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?;
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            if !status.success() {
+                if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
+                return RecipeOutcome::Exited(status).at_finish(permit.live());
+            }
+            if source_snapshot.validate(checkout).is_err()
+                || checkout::clean_debug_targets(checkout).is_err()
+                || checkout::source_guard::release_outputs_absent(checkout, aether_run::deliver::RECIPE).is_err()
+            {
+                return Ok(RecipeOutcome::invalid_evidence());
+            }
+            let outcome = run_step("verify_release", &format!("{unit}-{VERIFY_RELEASE}.service"),
+                "/usr/bin/node", &["scripts/verify.mjs", "release"])?;
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            if !status.success() {
+                if let Ok(log) = budget.lock() { let _ = log.file.sync_all(); }
+                return RecipeOutcome::Exited(status).at_finish(permit.live());
+            }
+            if source_snapshot.validate(checkout).is_err()
+                || checkout::source_guard::release_outputs_absent(checkout, aether_run::windows_release::RECIPE).is_err()
+            {
+                return Ok(RecipeOutcome::invalid_evidence());
+            }
+            let outcome = run_step("verify_release_windows", &terminal_unit,
+                "/usr/bin/node", &["scripts/verify.mjs", aether_run::windows_release::RECIPE])?;
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            status
         } else {
-            run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?
+            let verify_step = if full_verify { "verify_full" } else if run.recipe.name == aether_run::windows_release::RECIPE { "verify_release_windows" } else { "verify_release" };
+            let outcome = if full_verify {
+                let netns = supervisor_netns.as_deref().ok_or("network namespace unavailable")?;
+                run_step(verify_step, &terminal_unit, isolation::HELPER, &["__internal-full-verify", "--supervisor-netns", netns])?
+            } else {
+                run_step(verify_step, &terminal_unit, "/usr/bin/node", &["scripts/verify.mjs", &run.recipe.name])?
+            };
+            let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
+            status
         };
-        let RecipeOutcome::Exited(status) = outcome else { return Ok(outcome); };
         if status.success() && source_snapshot.validate(checkout).is_err() {
             return Ok(RecipeOutcome::invalid_evidence());
         }
-        if status.success() && matches!(run.recipe.name.as_str(), "release" | aether_run::windows_release::RECIPE) {
+        if status.success() && checkout::release_outputs(&run.recipe.name).is_some() {
             if checkout::collect_recipe_outputs(checkout, &evidence, &run.recipe.name).is_err()
                 || source_snapshot.validate(checkout).is_err()
             {
@@ -1119,6 +1175,7 @@ fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, Stri
         "full" => project.full,
         "release" => project.release,
         aether_run::windows_release::RECIPE => project.release_windows,
+        aether_run::deliver::RECIPE => project.full && project.release && project.release_windows,
         _ => false,
     };
     if !enabled { return Err("recipe_not_allowed".into()); }
@@ -1126,7 +1183,13 @@ fn fixed_recipe(run: &Run, project: &ProjectPolicy) -> Result<&'static str, Stri
 }
 
 fn fixed_recipe_shape(run: &Run) -> Result<&'static str, String> {
-    let name = match run.recipe.name.as_str() { "full" => "full", "release" => "release", aether_run::windows_release::RECIPE => aether_run::windows_release::RECIPE, _ => return Err("recipe_not_allowed".into()) };
+    let name = match run.recipe.name.as_str() {
+        "full" => "full",
+        "release" => "release",
+        aether_run::windows_release::RECIPE => aether_run::windows_release::RECIPE,
+        aether_run::deliver::RECIPE => aether_run::deliver::RECIPE,
+        _ => return Err("recipe_not_allowed".into()),
+    };
     if run.recipe.source != Some(RecipeSource::Project) || !run.recipe.outputs.is_empty() || run.recipe.steps.len() != 1 || run.recipe.steps[0].cwd != "."
         || !run.recipe.steps[0].run.iter().map(String::as_str).eq(["node", "scripts/verify.mjs", name]) {
         return Err("recipe_argv_not_allowed".into());
@@ -1142,6 +1205,8 @@ fn job_unit(unit: &str) -> Result<String, String> {
 }
 const FULL_PROBE: &str = "full-probe";
 const NPM_INSTALL: &str = "npm";
+const VERIFY_FULL: &str = "full";
+const VERIFY_RELEASE: &str = "release";
 const FETCH_MANIFESTS: &[&str] = &[
     "src-tauri/Cargo.toml",
     "crates/aether-desktop/Cargo.toml",
@@ -1161,7 +1226,7 @@ fn build_unit_state(
     // BindsTo is asynchronous. A stopped supervisor is not proof that a
     // bounded preflight or preparation service has finished deactivating.
     let prefix = job.strip_suffix(".service").ok_or("invalid job name")?;
-    for suffix in [FULL_PROBE, NPM_INSTALL] {
+    for suffix in [FULL_PROBE, NPM_INSTALL, VERIFY_FULL, VERIFY_RELEASE] {
         if inspect(&format!("{prefix}-{suffix}.service"))? == UnitState::Active {
             return Ok(UnitState::Active);
         }
@@ -1513,7 +1578,7 @@ mod build_unit_tests {
 
         let wrapper = unit_name(&"a".repeat(32), 8);
         let prefix = format!("aether-node-job-{}-8", "a".repeat(32));
-        for service in ["full-probe", "npm", "cargo-0", "cargo-1", "cargo-2", "cargo-3", "cargo-4"] {
+        for service in ["full-probe", "npm", "full", "release", "cargo-0", "cargo-1", "cargo-2", "cargo-3", "cargo-4"] {
             let still_running = format!("{prefix}-{service}.service");
             let state = build_unit_state(&wrapper, |name| {
                 Ok(if name == still_running { Active } else { Inactive })
@@ -1538,8 +1603,32 @@ mod build_unit_tests {
         assert!(!old.release_windows);
         let enabled: ProjectPolicy = serde_json::from_value(json!({"sourceBare":"/srv/repo.git","full":false,"release":false,"releaseWindows":true})).unwrap();
         assert!(enabled.release_windows);
-        let hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1 }.to_value();
+        let hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1, deliver_dual: false }.to_value();
         assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::windows_release::CAPABILITY));
+        assert!(!hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::deliver::CAPABILITY));
+        let dual_hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1, deliver_dual: true }.to_value();
+        assert!(dual_hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::deliver::CAPABILITY));
+    }
+
+    #[test]
+    fn deliver_recipe_requires_full_release_and_windows_release_opt_ins() {
+        let id = "a".repeat(32);
+        let limits = aether_run::Limits { time_secs: 60, idle_secs: None, log_mb: 1, recheck_secs: None };
+        let recipe = aether_run::Recipe { recipe: 1, name: aether_run::deliver::RECIPE.into(), title: "Dual deliver".into(),
+            kind: aether_run::RecipeKind::Task, source: Some(aether_run::RecipeSource::Project),
+            steps: vec![aether_run::Step { run: vec!["node".into(), "scripts/verify.mjs".into(), aether_run::deliver::RECIPE.into()], cwd: ".".into(), name: None, tests: false }],
+            limits: limits.clone(), retry: Default::default(), effects: aether_run::Effects::None, recheck: None, outputs: vec![] };
+        let permit = aether_run::Permit { version: 1, run: id.clone(), limits: limits.clone(), retries: Default::default(), effects: aether_run::Effects::None, deadline_ms: u64::MAX };
+        let run = aether_run::Run::new(id, "b".repeat(64), "c".repeat(40), "machine", "owner", recipe, permit).unwrap();
+        let policy = |full, release, release_windows| ProjectPolicy { source_bare: PathBuf::from("/srv/repo.git"), allow_import: false, full, release, release_windows };
+        for (full, release, release_windows) in [(true, true, false), (true, false, true), (false, true, true), (false, false, false)] {
+            assert_eq!(fixed_recipe(&run, &policy(full, release, release_windows)), Err("recipe_not_allowed".into()));
+        }
+        assert_eq!(fixed_recipe(&run, &policy(true, true, true)), Ok(aether_run::deliver::RECIPE));
+
+        let mut wrong_argv = run.clone();
+        wrong_argv.recipe.steps[0].run[2] = "full".into();
+        assert_eq!(fixed_recipe(&wrong_argv, &policy(true, true, true)), Err("recipe_argv_not_allowed".into()));
     }
 
     #[test]

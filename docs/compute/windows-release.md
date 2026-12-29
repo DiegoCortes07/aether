@@ -33,3 +33,9 @@ Antes del build, la VM rechaza cualquier salida previa en las rutas de destino. 
 | `aether-worktrees.exe` | `crates/aether-worktrees/target/x86_64-pc-windows-gnu/release/` |
 
 La máquina debe provisionar previamente el target Rust `x86_64-pc-windows-gnu`, las dependencias offline y el compilador MinGW-w64 en esa ruta. La receta no cambia el perfil ni descarga dependencias.
+
+## Entrega atómica doble (`deliver`)
+
+Cuando el proyecto tiene habilitados `full`, `release` y `releaseWindows` y el nodo dispone de `/usr/bin/x86_64-w64-mingw32-gcc`, `hello` anuncia la capacidad `deliver_dual` y el nodo admite la receta fija `deliver` (`node scripts/verify.mjs deliver`) sin migrar `policy.json`.
+
+En un único intento, checkout y recibo sobre el mismo commit, el nodo ejecuta la suite completa (`verify_full`), limpia los directorios `target/debug` de los crates para preservar espacio en disco, compila los cinco binarios Linux (`verify_release`) y los cinco `.exe` de Windows x64 (`verify_release_windows`), comprueba que cada `.exe` sea PE32+ x64 válido y sella los diez artefactos juntos en `evidence/outputs.json`. En `deliver`, superar el límite de 128 MiB en cualquiera de los diez binarios falla el intento.

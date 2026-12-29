@@ -72,3 +72,17 @@ fn windows_release_progress_accepts_only_its_fixed_terminal_step() {
     assert!(read("release").is_none());
     assert!(parse_record(&record("verify_release"), &"a".repeat(32), 1, 7, &"b".repeat(64), aether_run::windows_release::RECIPE).is_none());
 }
+
+#[test]
+fn deliver_progress_accepts_all_fixed_dual_platform_steps_and_rejects_unknown() {
+    let run = "a".repeat(32);
+    let digest = "b".repeat(64);
+    for step in [
+        "full_loopback_probe", "npm_install",
+        "cargo_fetch_0", "cargo_fetch_1", "cargo_fetch_2", "cargo_fetch_3", "cargo_fetch_4",
+        "verify_full", "verify_release", "verify_release_windows",
+    ] {
+        assert_eq!(parse_record(&record(step), &run, 1, 7, &digest, aether_run::deliver::RECIPE).as_deref(), Some(step), "{step}");
+    }
+    assert!(parse_record(&record("unknown_step"), &run, 1, 7, &digest, aether_run::deliver::RECIPE).is_none());
+}

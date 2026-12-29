@@ -111,14 +111,84 @@ fn packed_result_is_offline_non_thin_and_has_exactly_the_approved_parent() {
 
 #[test]
 fn secret_named_files_and_hard_links_are_not_exportable() {
-    assert!(!safe_result_path(".env.local"));
-    assert!(!safe_result_path("work/secrets/notes.txt"));
-    assert!(!safe_result_path("auth/token.json"));
+    assert!(!safe_result_path(".env.local", false));
+    assert!(!safe_result_path(".env.local", true));
+    assert!(!safe_result_path("auth.json", true));
+    assert!(!safe_result_path("work/secrets/notes.txt", false));
+    assert!(!safe_result_path("auth/token.json", false));
+    assert!(safe_result_path("src/auth.rs", true));
+    assert!(safe_result_path("src/token_store.rs", true));
+    assert!(!safe_result_path("src/auth.rs", false));
+    assert!(!safe_result_path("src/token_store.rs", false));
     let fixture = Fixture::new();
     let (node, run, digest) = fixture.completed(true);
     let checkout = node.run_dir(&run, 1).join("checkout");
     fs::hard_link(checkout.join("README.md"), checkout.join("copy.md")).unwrap();
     assert!(offer(&node, &run, 1, 1, &digest).is_err());
+}
+
+#[test]
+fn tracked_auth_and_token_source_files_export_while_untracked_credential_names_and_keys_fail() {
+    let fixture = Fixture::new_with_extra_tracked(&[
+        ("src/auth.rs", b"pub fn check() -> bool { true }\n"),
+        ("src/token_store.rs", b"pub fn load() {}\n"),
+    ]);
+    let (node, run, digest) = fixture.completed(false);
+    let checkout = node.run_dir(&run, 1).join("checkout");
+    fs::write(checkout.join("src/auth.rs"), b"pub fn check() -> bool { false }\n").unwrap();
+    fs::write(checkout.join("src/token_store.rs"), b"pub fn load() { let _ = 1; }\n").unwrap();
+    let bundle = offer(&node, &run, 1, 1, &digest).unwrap();
+    assert_eq!(bundle.files, 2);
+
+    // Untracked file matching credential-name heuristic is still refused.
+    let fixture2 = Fixture::new();
+    let (node2, run2, digest2) = fixture2.completed(false);
+    let checkout2 = node2.run_dir(&run2, 1).join("checkout");
+    write_as_worker(&checkout2.join("token_dump.txt"), b"leak\n");
+    assert!(offer(&node2, &run2, 1, 1, &digest2).is_err());
+
+    // Private key content inside even a tracked source file is still refused by eligible_blob.
+    let fixture3 = Fixture::new_with_extra_tracked(&[("src/auth.rs", b"pub fn check() {}\n")]);
+    let (node3, run3, digest3) = fixture3.completed(false);
+    let checkout3 = node3.run_dir(&run3, 1).join("checkout");
+    let key_line = format!("-----BEGIN OPENSSH {} KEY-----\n", "PRIVATE");
+    fs::write(checkout3.join("src/auth.rs"), key_line.as_bytes()).unwrap();
+    assert!(offer(&node3, &run3, 1, 1, &digest3).is_err());
+}
+
+#[test]
+fn merge_commit_source_checks_out_and_seals_a_clean_repair_bundle() {
+    let fixture = Fixture::new_merge_commit();
+    let merge_sha = String::from_utf8(git_out(&fixture.bare, &["rev-parse", "HEAD"])).unwrap().trim().to_owned();
+    let merge_obj = String::from_utf8(git_out(&fixture.bare, &["cat-file", "-p", &merge_sha])).unwrap();
+    assert_eq!(merge_obj.lines().filter(|line| line.starts_with("parent ")).count(), 2);
+
+    let (node, run, digest) = fixture.completed(false);
+    let checkout = node.run_dir(&run, 1).join("checkout");
+    assert_eq!(fs::read(checkout.join("branch_a.txt")).unwrap(), b"from a\n");
+    assert_eq!(fs::read(checkout.join("branch_b.txt")).unwrap(), b"from b\n");
+    fs::write(checkout.join("branch_b.txt"), b"from b repaired\n").unwrap();
+
+    let bundle = offer(&node, &run, 1, 1, &digest).unwrap();
+    assert_eq!(bundle.base, merge_sha);
+    assert_eq!(bundle.files, 1);
+    assert_ne!(bundle.commit, bundle.base);
+
+    let pack = fs::read(node.run_dir(&run, 1).join("result/pack.bin")).unwrap();
+    let verify = fixture.root.join("verify-merge.git");
+    git(&fixture.root, &["clone", "--quiet", "--bare", fixture.bare.to_str().unwrap(), verify.to_str().unwrap()]);
+    let mut command = std::process::Command::new("/usr/bin/git");
+    command.arg("index-pack").arg("--strict").arg("--stdin").current_dir(&verify).env_clear()
+        .env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&pack).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let commit_obj = String::from_utf8(git_out(&verify, &["cat-file", "-p", &bundle.commit])).unwrap();
+    assert_eq!(commit_obj.lines().filter(|line| line.starts_with("parent ")).collect::<Vec<_>>(),
+        vec![format!("parent {merge_sha}")]);
+    git(&verify, &["fsck", "--strict", "--connectivity-only", "--no-reflogs", "--no-dangling", &bundle.commit]);
 }
 
 #[test]
@@ -202,6 +272,10 @@ static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_extra_tracked(&[])
+    }
+
+    fn new_with_extra_tracked(extra: &[(&str, &[u8])]) -> Self {
         let serial = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("aether-agent-result-{}-{serial}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -215,10 +289,46 @@ impl Fixture {
         fs::create_dir(seed.join("target")).unwrap();
         fs::write(seed.join("target/tracked.txt"), b"tracked source\n").unwrap();
         fs::write(seed.join(".gitignore"), b"operator.local\n").unwrap();
-        git(&seed, &["add", "README.md", "target/tracked.txt", ".gitignore"]);
+        let mut add = vec!["add", "README.md", "target/tracked.txt", ".gitignore"];
+        for (rel, body) in extra {
+            let full = seed.join(rel);
+            if let Some(parent) = full.parent() { fs::create_dir_all(parent).unwrap(); }
+            fs::write(&full, body).unwrap();
+            add.push(rel);
+        }
+        git(&seed, &add);
         git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "base"]);
         git(&root, &["clone", "--quiet", "--bare", seed.to_str().unwrap(), bare.to_str().unwrap()]);
         // Git follows the login umask, which is group-writable on Debian 13.
+        fs::set_permissions(&bare, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root, bare }
+    }
+
+    fn new_merge_commit() -> Self {
+        let serial = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("aether-agent-merge-{}-{serial}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let bare = root.join("source.git");
+        let seed = root.join("seed");
+        fs::create_dir(&seed).unwrap();
+        fs::set_permissions(&seed, fs::Permissions::from_mode(0o700)).unwrap();
+        git(&seed, &["init", "--quiet", "--initial-branch=main"]);
+        fs::write(seed.join("README.md"), b"base\n").unwrap();
+        git(&seed, &["add", "README.md"]);
+        git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "base"]);
+        git(&seed, &["checkout", "--quiet", "-b", "branch-a"]);
+        fs::write(seed.join("branch_a.txt"), b"from a\n").unwrap();
+        git(&seed, &["add", "branch_a.txt"]);
+        git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "a"]);
+        git(&seed, &["checkout", "--quiet", "main"]);
+        git(&seed, &["checkout", "--quiet", "-b", "branch-b"]);
+        fs::write(seed.join("branch_b.txt"), b"from b\n").unwrap();
+        git(&seed, &["add", "branch_b.txt"]);
+        git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "b"]);
+        git(&seed, &["checkout", "--quiet", "branch-a"]);
+        git(&seed, &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "merge", "--quiet", "--no-ff", "--no-edit", "branch-b"]);
+        git(&root, &["clone", "--quiet", "--bare", seed.to_str().unwrap(), bare.to_str().unwrap()]);
         fs::set_permissions(&bare, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root, bare }
     }

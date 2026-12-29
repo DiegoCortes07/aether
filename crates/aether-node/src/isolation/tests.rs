@@ -43,7 +43,13 @@ fn loopback_capability_probe_is_a_distinct_non_build_role() {
 fn loopback_allowance_is_scoped_to_the_full_verification_step() {
     assert!(is_loopback_full_step("full", "full_loopback_probe"));
     assert!(is_loopback_full_step("full", "verify_full"));
-    for (recipe, step) in [("full", "npm_install"), ("full", "cargo_fetch_0"), ("release", "verify_release"), ("release", "full_loopback_probe")] {
+    assert!(is_loopback_full_step(aether_run::deliver::RECIPE, "full_loopback_probe"));
+    assert!(is_loopback_full_step(aether_run::deliver::RECIPE, "verify_full"));
+    for (recipe, step) in [
+        ("full", "npm_install"), ("full", "cargo_fetch_0"), ("release", "verify_release"), ("release", "full_loopback_probe"),
+        (aether_run::deliver::RECIPE, "npm_install"), (aether_run::deliver::RECIPE, "cargo_fetch_0"),
+        (aether_run::deliver::RECIPE, "verify_release"), (aether_run::deliver::RECIPE, "verify_release_windows"),
+    ] {
         assert!(!is_loopback_full_step(recipe, step));
     }
 }
@@ -88,9 +94,12 @@ fn supervisor_requires_host_root_and_the_same_installed_files() {
 fn strict_checks_belong_only_to_the_fixed_verifiers() {
     assert_eq!(release_profile("release", "verify_release"), Some("AETHER_COMPUTE_CHECKS=1"));
     assert_eq!(release_profile(aether_run::windows_release::RECIPE, "verify_release_windows"), Some("AETHER_COMPUTE_CHECKS=1"));
+    assert_eq!(release_profile(aether_run::deliver::RECIPE, "verify_release"), Some("AETHER_COMPUTE_CHECKS=1"));
+    assert_eq!(release_profile(aether_run::deliver::RECIPE, "verify_release_windows"), Some("AETHER_COMPUTE_CHECKS=1"));
     for step in ["verify_full", "cargo_fetch_0", "npm_install", "full_loopback_probe"] {
         assert!(release_profile("release", step).is_none());
         assert!(release_profile("full", step).is_none());
+        assert!(release_profile(aether_run::deliver::RECIPE, step).is_none());
     }
     assert!(release_profile("full", "verify_release").is_none());
     assert!(!FIXED_ENV.contains(&"AETHER_COMPUTE_CHECKS"));

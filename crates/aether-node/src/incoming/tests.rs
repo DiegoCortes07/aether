@@ -299,3 +299,79 @@ fn incremental_pack_uses_only_mirror_objects_and_requires_an_ancestor_base() {
     assert!(objects(&mirror).lines().any(|id| id == foreign.as_str()));
     assert_eq!(git(&mirror, &["for-each-ref", "--format=%(refname):%(objectname)"]), refs);
 }
+
+#[test]
+fn incremental_pack_can_base_on_a_prior_verified_import_for_the_same_role() {
+    use std::io::Write;
+    let temp = Temp::new("chained-import");
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet", "--initial-branch=main"]);
+    let commit_file = |file: &str, body: &[u8], msg: &str| {
+        fs::write(source.join(file), body).unwrap();
+        git(&source, &["add", "--", file]);
+        let out = Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", msg])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(git(&source, &["rev-parse", "HEAD"])).unwrap().trim().to_owned()
+    };
+    let c1 = commit_file("app.rs", b"fn main() {}\n", "candidate");
+    let c2 = commit_file("app.rs", b"fn main() { println!(\"fixed\"); }\n", "repair");
+    let make_pack = |input: String| {
+        let mut child = Command::new("/usr/bin/git")
+            .args(["pack-objects", "--stdout", "--revs", "--no-reuse-object", "--no-reuse-delta", "--threads=1", "--window=0", "--compression=9", "--quiet"])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let full_c1 = make_pack(format!("{c1}\n"));
+    let delta_c2 = make_pack(format!("{c2}\n^{c1}\n"));
+
+    // Mirror is completely empty: repair delta must base on the prior verified import of c1.
+    let mirror = temp.0.join("mirror.git");
+    fs::create_dir(&mirror).unwrap();
+    fs::set_permissions(&mirror, fs::Permissions::from_mode(0o700)).unwrap();
+    git(&mirror, &["init", "--bare", "--quiet"]);
+
+    let mut req1 = upload(&full_c1, 0, &"1".repeat(32));
+    req1.commit = c1.clone();
+    assert_eq!(accept(&temp.0, &mirror, "node-test", "build", &req1, 10).unwrap()["complete"], true);
+
+    // Cross-role or cross-machine base lookup against c1's build import must be rejected.
+    let mut wrong_role = upload(&delta_c2, 0, &"2".repeat(32));
+    wrong_role.role = "agent".into();
+    wrong_role.commit = c2.clone();
+    wrong_role.base = Some(c1.clone());
+    assert!(accept(&temp.0, &mirror, "node-test", "agent", &wrong_role, 10).is_err());
+
+    let mut wrong_machine = upload(&delta_c2, 0, &"3".repeat(32));
+    wrong_machine.machine = "other-node".into();
+    wrong_machine.commit = c2.clone();
+    wrong_machine.base = Some(c1.clone());
+    assert!(accept(&temp.0, &mirror, "other-node", "build", &wrong_machine, 10).is_err());
+
+    // Probe and incremental upload for the exact same machine/role/project succeed.
+    let mut probe_c2 = upload(&delta_c2, 0, &"4".repeat(32));
+    probe_c2.commit = c2.clone();
+    probe_c2.base = Some(c1.clone());
+    probe_c2.data.clear();
+    probe_c2.chunk_sha256 = aether_run::sha256(&[]);
+    assert_eq!(accept(&temp.0, &mirror, "node-test", "build", &probe_c2, 10).unwrap()["complete"], false);
+
+    let mut req2 = upload(&delta_c2, 0, &"4".repeat(32));
+    req2.commit = c2.clone();
+    req2.base = Some(c1.clone());
+    assert_eq!(accept(&temp.0, &mirror, "node-test", "build", &req2, 10).unwrap()["complete"], true);
+
+    let isolated = source_for(&temp.0, &mirror, &req2.project, &c2, "node-test", "build", true).unwrap();
+    assert_eq!(git(&isolated, &["cat-file", "-e", &format!("{c1}^{{commit}}")]), Vec::<u8>::new());
+    assert_eq!(git(&isolated, &["cat-file", "-e", &format!("{c2}^{{commit}}")]), Vec::<u8>::new());
+    assert!(git(&isolated, &["for-each-ref", "--format=%(refname)"]).is_empty());
+    assert!(git(&mirror, &["rev-list", "--all"]).is_empty());
+}

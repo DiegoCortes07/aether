@@ -69,7 +69,12 @@ pub struct AgentSpec {
     /// task. A task without one keeps the bytes, and so the hash, of a spec that does not know this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
+    /// Marks a non-interactive automated repair turn inside Cloud Delivery. Omitted when false to preserve v1 wire bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repair: bool,
 }
+
+fn is_false(flag: &bool) -> bool { !*flag }
 
 impl AgentSpec {
     /// Constructs one of the supported profiles with its fixed recipe and no retries.
@@ -136,6 +141,7 @@ impl AgentSpec {
             profile: profile.into(),
             summary: summary.into(),
             handoff: None,
+            repair: false,
         })
     }
 
@@ -144,6 +150,12 @@ impl AgentSpec {
         validate_handoff(handoff)?;
         self.handoff = Some(handoff.into());
         Ok(self)
+    }
+
+    /// Marks this task as a non-interactive automated repair turn.
+    pub fn with_repair(mut self, repair: bool) -> Self {
+        self.repair = repair;
+        self
     }
 
     /// What the agent has to do, as it receives it.
@@ -166,6 +178,7 @@ impl AgentSpec {
             &self.profile, &self.summary, run.permit.deadline_ms,
         )?;
         if let Some(handoff) = &self.handoff { expected = expected.with_handoff(handoff)?; }
+        if self.repair { expected = expected.with_repair(true); }
         // Keep the admission and construction contracts identical, including
         // every new field added to the run type (owner, epoch, idle policy...).
         if self != &expected {
@@ -367,5 +380,26 @@ mod tests {
         value = serde_json::to_value(spec()).unwrap();
         value["version"] = serde_json::json!(2);
         assert!(AgentSpec::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn repair_flag_is_optional_backwards_compatible_and_bound_by_approval() {
+        let base = spec();
+        assert!(!base.repair);
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let base_json: serde_json::Value = serde_json::from_slice(&base_bytes).unwrap();
+        assert!(base_json.get("repair").is_none());
+        assert_eq!(AgentSpec::parse(&base_bytes).unwrap(), base);
+
+        let repair = base.clone().with_repair(true);
+        assert!(repair.repair);
+        let repair_bytes = serde_json::to_vec(&repair).unwrap();
+        let repair_json: serde_json::Value = serde_json::from_slice(&repair_bytes).unwrap();
+        assert_eq!(repair_json["repair"], serde_json::json!(true));
+        assert_eq!(AgentSpec::parse(&repair_bytes).unwrap(), repair);
+
+        let approval = repair.approval(&repair_bytes, 8_000_000).unwrap();
+        assert!(approval.matches(&repair_bytes, &repair.approval_binding().unwrap(), 7_000_000));
+        assert!(!approval.matches(&base_bytes, &repair.approval_binding().unwrap(), 7_000_000));
     }
 }

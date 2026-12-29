@@ -179,7 +179,8 @@ impl AgentNode {
     fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = vec!["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel",
             "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
-            "agent_answer", "agent_steps", "sources", "put", "agent_visit", aether_run::agent::HANDOFF_CAPABILITY];
+            "agent_answer", "agent_steps", "sources", "put", "agent_visit",
+            aether_run::agent::HANDOFF_CAPABILITY, aether_run::deliver::REPAIR_CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -789,7 +790,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
-        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref())).is_ok()
+        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref(), spec.repair)).is_ok()
     });
     // The channel closes when the last event is stored. A process the agent left behind can keep its output open, so
     // the wait for it is bounded; the unit stops that process when this one returns.
