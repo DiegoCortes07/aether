@@ -730,6 +730,18 @@ impl Host {
             return Err(TermError::busy());
         }
         let mut sessions = self.sessions.lock().unwrap();
+        // A second UI (or the automatic view) may have won the race. Only the
+        // current-build spawn request can claim a view; list + spawn is not atomic.
+        if program_id == protocol::PROGRAM_CLOUD && program.linked_session_id.is_some() {
+            let mut live = sessions.iter().filter(|s| s.linked_session_id == program.linked_session_id
+                && s.state.lock().unwrap().alive);
+            if let Some(s) = live.next() {
+                if s.program != program_id || s.cwd != cwd_text || live.next().is_some() {
+                    return Err(TermError::bad_request());
+                }
+                return Ok(json!({ "id": s.id, "linkedSessionId": s.linked_session_id }));
+            }
+        }
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|_| TermError::spawn_failed())?;
@@ -1210,6 +1222,30 @@ mod tests {
         assert_eq!(opencode_exit_message(Some(1), opencode_known_error(&known)), "El proceso terminó con código 1: Unrecognized flag: --model in command opencode");
         assert_eq!(opencode_known_error(&["Error: Invalid configuration: '/private/path'".into()]), Some("Invalid configuration"));
         assert_eq!(opencode_known_error(&["Help: Model not found: an example".into()]), None);
+    }
+
+    #[test]
+    fn remote_tabs_spawn_only_once_per_live_run_under_the_host_lock() {
+        let host = fixture_host();
+        let cwd = std::env::current_dir().unwrap();
+        let link = format!("cloud-{}", "a".repeat(32));
+        let open = |cwd: &Path| {
+            let argv = if cfg!(windows) { vec!["cmd.exe", "/d", "/c", "set /p line="] } else { vec!["/bin/sh", "-c", "read line"] };
+            let program = protocol::ResolvedProgram {
+                argv: argv.into_iter().map(Into::into).collect(), env: vec![],
+                linked_session_id: Some(link.clone()), handoff: None,
+            };
+            host.spawn_resolved(&json!({}), false, "cloud", cwd.to_str().unwrap(), program)
+        };
+        let first = open(&cwd).unwrap();
+        let again = open(&cwd);
+        let wrong = open(cwd.parent().unwrap());
+        let sessions: Vec<_> = host.sessions.lock().unwrap().iter().map(|s| s.id.clone()).collect();
+        for id in &sessions { host.handle_request(0, &json!({"op":"kill","id":id})).unwrap(); }
+        assert_eq!(again.unwrap(), first);
+        assert_eq!(first["linkedSessionId"], link);
+        assert_eq!(wrong.unwrap_err(), TermError::bad_request());
+        assert_eq!(sessions.len(), 1);
     }
 
     #[test]

@@ -272,6 +272,100 @@ fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     drop(ticket);
 }
 
+// A real registry and Git project, with only the terminal transport substituted.
+#[test]
+fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
+    use crate::assistant::actions::Terminals;
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Views(Mutex<Vec<SessionInfo>>);
+    impl Terminals for Views {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output inspection") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local launch") }
+        fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+            let mut hosts = self.0.lock().unwrap();
+            if let Some(host) = hosts.iter().find(|s| s.alive && s.linked_session_id == Some(format!("cloud-{run}"))) {
+                return Ok(host.id.clone());
+            }
+            let id = format!("view-{}", hosts.len());
+            hosts.push(SessionInfo {
+                id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
+                linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+                alive: true, exit_code: None, idle_ms: None, agents: vec![],
+            });
+            Ok(id)
+        }
+    }
+
+    let (h, cloud, data) = rig();
+    let host = Arc::new(Views::default());
+    h.aether.assistant.set_terminals(host.clone());
+    let mut db = Store::open(&data).unwrap();
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let run = cloud.run(&mut db, &Work::agent(Some("claude"), "Revisa").unwrap());
+    cloud.seen.take();
+    let tabs = h.aether.cloud_tabs().unwrap();
+    assert_eq!(tabs.len(), 1);
+    let tab = &tabs[0];
+    assert_eq!(tab.run, run.id());
+    assert_eq!(tab.machine, run.plan.run.destination);
+    assert_eq!(tab.agent, run.agent_name());
+    assert!(host.list().unwrap().is_empty());
+    let first = h.aether.open_cloud_tab(tab).unwrap();
+    assert_eq!(first.linked_session_id, Some(format!("cloud-{}", run.id())));
+    assert_eq!(h.aether.open_cloud_tab(tab).unwrap().id, first.id);
+    assert_eq!(host.list().unwrap().len(), 1);
+    host.0.lock().unwrap()[0].alive = false;
+    assert_ne!(h.aether.open_cloud_tab(tab).unwrap().id, first.id);
+    let mut wrong = tab.clone();
+    wrong.run.truncate(8);
+    assert!(h.aether.open_cloud_tab(&wrong).is_err());
+    wrong = tab.clone();
+    wrong.root = data.clone();
+    assert!(h.aether.open_cloud_tab(&wrong).is_err());
+    wrong = tab.clone();
+    wrong.machine.push('x');
+    assert!(h.aether.open_cloud_tab(&wrong).is_err());
+    host.0.lock().unwrap()[1].cwd = data.to_string_lossy().into_owned();
+    assert!(h.aether.open_cloud_tab(tab).is_err());
+    fs::remove_file(Origin::path(&db, run.id())).unwrap();
+    assert!(h.aether.cloud_tabs().unwrap().is_empty());
+    assert!(h.aether.open_cloud_tab(tab).is_err());
+    assert_eq!(host.list().unwrap().len(), 2);
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
+    let (h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let agent = Work::agent(Some("codex"), "Revisa").unwrap();
+    let expired = cloud.run(&mut db, &agent);
+    assert!(expired.plan.run.permit.deadline_ms < now_ms());
+    assert!(h.aether.cloud_tabs().unwrap().is_empty());
+    cloud.now.set(now_ms());
+    let run = cloud.run(&mut db, &agent);
+    let tabs = h.aether.cloud_tabs().unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].run, run.id());
+    let grant = machines::get_grant(&db.conn, "nube", &cloud.project).unwrap().revision;
+    machines::set_grant(&db.conn, "nube", &cloud.project, Role::Agent, false, grant, now_ms()).unwrap();
+    cloud.seen.take();
+    assert!(h.aether.cloud_tabs().unwrap().is_empty());
+    assert!(h.aether.open_cloud_tab(&tabs[0]).is_err());
+    assert!(cloud.seen.borrow().is_empty());
+}
+
 #[test]
 fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
     let (h, cloud, _) = rig();

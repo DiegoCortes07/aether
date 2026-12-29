@@ -35,6 +35,23 @@ fn in_progress(receipt: &serde_json::Value, spec: &str) -> bool {
     }))
 }
 
+/// Both the picker and the SSH helper require an acknowledged, resumable run.
+pub(super) fn terminal_target(record: &super::store::Record) -> Result<super::remote::Target, String> {
+    if record.stop_requested || record.handle.as_deref() != Some(record.id()) { return Err(DENIED.into()); }
+    let target = match record.phase {
+        Phase::Active if record.outcome.is_none() => {
+            let target = continuity::bound_target(record)?;
+            if !record.receipt.as_ref().is_some_and(|r| in_progress(r, &target.wire_sha)) {
+                return Err(DENIED.into());
+            }
+            target
+        }
+        Phase::Ended => continuity::result_target(record)?,
+        _ => return Err(DENIED.into()),
+    };
+    Ok(target)
+}
+
 /// One database snapshot per connection. `current` binds the observed host key, grant
 /// revision, project, role, agent account/model, trust and remote state to the approval.
 fn authorize(db: &Store, run: &str, approved: &mut Option<String>) -> Result<(Command, String), String> {
@@ -48,17 +65,7 @@ fn authorize(db: &Store, run: &str, approved: &mut Option<String>) -> Result<(Co
     {
         return Err(DENIED.into());
     }
-    let target = match record.phase {
-        Phase::Active if record.outcome.is_none() => {
-            let target = continuity::bound_target(&record)?;
-            if !record.receipt.as_ref().is_some_and(|r| in_progress(r, &target.wire_sha)) {
-                return Err(DENIED.into());
-            }
-            target
-        }
-        Phase::Ended => continuity::result_target(&record)?,
-        _ => return Err(DENIED.into()),
-    };
+    let target = terminal_target(&record)?;
     let machine = target.current(&tx, &record.plan.run)?;
     let client = controller::for_machine(&db.dir, &machine)?;
     if machine.state != "active" || target.registry.as_ref() != Some(&client) {

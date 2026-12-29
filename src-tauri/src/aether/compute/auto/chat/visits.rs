@@ -1,7 +1,8 @@
 //! A visit never reopens the original receipt or authorizes an agent start.
 //! An exited SSH process is a reason to ask, not evidence of remote success.
 use super::*;
-use crate::aether::compute::{continuity::Query, loss};
+use crate::aether::compute::{attach, continuity::Query, loss, store::History, CloudTab};
+use crate::terminal::protocol::{SessionInfo, PROGRAM_CLOUD};
 use crate::assistant::actions::Terminals;
 
 const UNKNOWN: &str = "sin contacto: no se sabe si terminó la visita a la terminal";
@@ -53,7 +54,50 @@ pub(super) fn can_open(r: &Record) -> bool {
     r.agent().is_some() && !r.stop_requested && (r.phase == Phase::Active || continuity::result_target(r).is_ok())
 }
 
+fn approved_tab(db: &Store, root: &Path, r: &Record) -> Result<CloudTab, String> {
+    let origin = Origin::of(db, r.id()).filter(|o| o.root == root)
+        .ok_or("no encontré la autorización del chat para abrir esa terminal. Para encargos manuales usa /llevar actividad <id> actualizar")?;
+    if !origin.terminal || !can_open(r) || loss::closed_by_user(r) {
+        return Err("ese encargo no tiene terminal. Actualiza el nodo con el instalador antes del siguiente encargo".into());
+    }
+    let target = attach::terminal_target(r)?;
+    let machine = target.current(&db.conn, &r.plan.run)?;
+    if target.registry.is_none() || machine.state != "active" || now_ms() >= r.plan.run.permit.deadline_ms {
+        return Err("la máquina no está activa o se agotó el plazo del encargo".into());
+    }
+    Ok(CloudTab { root: origin.root, agent: r.agent_name().into(), machine: machine.id, run: r.id().into() })
+}
+
 impl Aether {
+    /// Local registry only. No SSH, model call or automatic delivery while browsing.
+    pub(crate) fn cloud_tabs(&self) -> Result<Vec<CloudTab>, String> {
+        if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        let db = self.cloud_store()?;
+        db.writable()?;
+        let mut tabs = Vec::new();
+        for r in db.history(None, History::Agent)? {
+            if !can_open(&r) || now_ms() >= r.plan.run.permit.deadline_ms { continue; }
+            let Some(origin) = Origin::of(&db, r.id()) else { continue };
+            let Some(path) = origin.root.to_str() else { continue };
+            if !origin.terminal || !self.compute_folder(path).is_ok_and(|root| root == origin.root) { continue; }
+            if let Ok(tab) = approved_tab(&db, &origin.root, &r) { tabs.push(tab); }
+        }
+        Ok(tabs)
+    }
+
+    pub(crate) fn open_cloud_tab(&self, tab: &CloudTab) -> Result<SessionInfo, String> {
+        if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        if !attach::valid_run(&tab.run) { return Err(NO_HOST.into()); }
+        let mut db = self.cloud_store()?;
+        db.writable()?;
+        let (root, project) = self.cloud_project_of(&mut db, tab.root.to_str())?;
+        let r = db.lookup(&project, &tab.run)?;
+        if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
+        let view = self.open_view(&db, &root, &r)?;
+        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None); }
+        Ok(view)
+    }
+
     pub(super) fn cloud_terminal(&self, req: &Request) -> Result<String, String> {
         if req.agent.is_some() || req.task.is_some() || req.level.is_some() || req.machine.is_some() {
             return Err("para abrir una terminal indica solo la carpeta y, si hace falta, el id del encargo".into());
@@ -66,29 +110,25 @@ impl Aether {
         Ok(format!("La terminal de {} @{} está en la lista del proyecto. Selecciona su fila y pulsa Intro.", r.agent_name(), r.plan.run.destination))
     }
 
-    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<(), String> {
-        if !Origin::of(db, r.id()).is_some_and(|o| o.root == root) {
-            return Err("no encontré la autorización del chat para abrir esa terminal. Para encargos manuales usa /llevar actividad <id> actualizar".into());
-        }
-        if !can_open(r) || !enabled(db, r) {
-            return Err("ese encargo no tiene terminal. Actualiza el nodo con el instalador antes del siguiente encargo".into());
-        }
-        let target = continuity::bound_target(r)?;
-        let machine = target.current(&db.conn, &r.plan.run)?;
-        if machine.state != "active" || now_ms() >= r.plan.run.permit.deadline_ms {
-            return Err("la máquina no está activa o se agotó el plazo del encargo".into());
-        }
+    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<SessionInfo, String> {
+        let tab = approved_tab(db, root, r)?;
         let term = self.assistant.terminals().ok_or(NO_HOST)?;
-        let session = format!("cloud-{}", r.id());
-        let list = term.list().map_err(|_| NO_HOST)?;
-        let host = if let Some(s) = list.iter().find(|s| s.alive && s.program == "cloud" && s.linked_session_id.as_ref() == Some(&session)) {
-            s.id.clone()
-        } else {
-            let title = format!("{} @{}", r.agent_name(), machine.id);
-            term.cloud_view(root.to_str().ok_or(FOLDER)?, &title, r.id()).map_err(|_| NO_HOST)?
-        };
-        self.after_view(term, host, r);
-        Ok(())
+        let title = format!("{} @{}", tab.agent, tab.machine);
+        // Reuse and creation go through the same build-checked host transaction.
+        let id = term.cloud_view(root.to_str().ok_or(FOLDER)?, &title, &tab.run).map_err(|_| NO_HOST)?;
+        let session = format!("cloud-{}", tab.run);
+        let view = term.list().map_err(|_| NO_HOST)?.into_iter()
+            .find(|s| s.id == id && s.alive && s.program == PROGRAM_CLOUD
+                && Path::new(&s.cwd) == root && s.linked_session_id.as_ref() == Some(&session))
+            .ok_or(NO_HOST)?;
+        if self.assistant.internal_terminal(&view) { return Err(NO_HOST.into()); }
+        let keys = crate::persistence::hidden::terminal_keys(&view);
+        let memory = self.assistant.memory().ok_or(NO_HOST)?;
+        if memory.hidden_agents().iter().any(|h| keys.contains(&h.session_id)) {
+            return Err("Esa terminal está oculta. Vuelve a mostrarla antes de abrirla.".into());
+        }
+        self.after_view(term, id, r);
+        Ok(view)
     }
 
     fn after_view(&self, term: Arc<dyn Terminals>, host: String, r: &Record) {

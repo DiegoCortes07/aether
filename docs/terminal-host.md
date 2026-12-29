@@ -76,6 +76,8 @@ Si el cliente o la TUI se cierran, el host y las terminales alojadas pueden cont
 
 Abre la terminal asociada al encargo desde su fila. No es una consola remota de uso general. El programa interno `cloud` no aparece en el selector. Solo admite `spawn` con `resume` igual al identificador del encargo (32 dígitos hexadecimales en minúsculas). El host ejecuta su propio binario con `--aether-cloud-terminal <run>`, sin opciones de lanzamiento ni variables adicionales del solicitante.
 
+Dos aperturas del mismo encargo desde la misma carpeta reutilizan la terminal activa. El host comprueba el enlace y la carpeta antes de crear el proceso, incluso si dos clientes lo solicitan a la vez. Si la carpeta no coincide, rechaza la apertura.
+
 El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Si hay terminales abiertas en un host de otra compilación, se rechaza abrir esta vista sin interrumpir esas terminales ni el encargo remoto.
 
 ### Reanudar una sesión desde el chat

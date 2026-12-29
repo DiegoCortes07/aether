@@ -39,6 +39,15 @@ use source::Checkout;
 use std::path::{Path, PathBuf};
 use store::Store;
 
+/// A local selection, not an authority. Recheck the complete run and its project on Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudTab {
+    pub agent: String,
+    pub machine: String,
+    pub root: PathBuf,
+    pub run: String,
+}
+
 impl Aether {
     /// The project may be a working root itself. That is refused elsewhere because an agent there would see
     /// every project at once; Compute only takes the Git repository of the folder, which `Checkout` requires.
