@@ -15,7 +15,7 @@ impl Runner for Git {
 #[test]
 fn reads_only_the_named_commit_and_never_implies_remote_checks() {
     let git = Git(Mutex::default());
-    let profile = super::super::Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap();
+    let profile = super::super::Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap();
     let row = capture(&git, Path::new("."), &profile, "aether/topic", &"a".repeat(40)).unwrap();
     assert_eq!(row.summary, "A small fix");
     assert!(!row.published);

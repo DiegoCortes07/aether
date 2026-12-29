@@ -41,7 +41,7 @@ impl Runner for Recorder {
 
 #[test]
 fn promotion_requires_review_and_uses_before_and_after_without_force() {
-    let fixture = include_str!("../../../../.aether/cloud.json");
+    let fixture = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"));
     let p = super::super::Profile::parse(fixture).unwrap();
     let runner = Recorder(Mutex::default());
     let c = Client::new(&runner, Path::new("."), &p);

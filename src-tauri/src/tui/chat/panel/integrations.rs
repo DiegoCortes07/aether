@@ -315,7 +315,7 @@ mod tests {
     use crate::aether::cloud::Delivery;
 
     fn project(name: &str) -> Project {
-        let profile = serde_json::from_str(include_str!("../../../../../.aether/cloud.json")).unwrap();
+        let profile = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap();
         Project::new(std::path::PathBuf::from(name), profile)
     }
 

@@ -3,7 +3,7 @@ use crate::persistence::Memory;
 
 fn project() -> Project {
     let root = crate::aether::workspace::real_path(&std::env::temp_dir()).unwrap();
-    Project::new(root, Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap())
+    Project::new(root, Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap())
 }
 
 fn sample(name: &str, c: &str) -> Delivery {

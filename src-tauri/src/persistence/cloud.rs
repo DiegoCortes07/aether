@@ -78,7 +78,7 @@ impl Memory {
 
     #[cfg(test)]
     pub(crate) fn cloud_enable_for_test(&self, folder: &Path) {
-        let profile = serde_json::from_str(include_str!("../../../.aether/cloud.json")).unwrap();
+        let profile = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap();
         let root = workspace::real_path(folder).unwrap_or_else(|_| folder.to_owned());
         self.cloud_store(&mut Project::new(root, profile)).unwrap();
     }

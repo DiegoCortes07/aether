@@ -1,8 +1,9 @@
 use super::*;
 use serde_json::{json, Value};
 
+// Synthetic, explicitly git-only profile: changing the checkout policy must not change security tests.
 fn pilot() -> Value {
-    serde_json::from_str(include_str!("../../../../.aether/cloud.json")).unwrap()
+    serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap()
 }
 
 #[test]
@@ -18,6 +19,14 @@ fn pilot_is_data_not_permission() {
         assert_eq!(p.build[0].last().unwrap(), "release");
         assert_eq!(p.artifacts.len(), 5);
     }
+}
+
+#[test]
+fn checked_in_profile_stays_valid_independent_of_local_policy() {
+    let config = Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap();
+    assert_eq!(config.repository, "DiegoCortes07/aether");
+    assert_eq!(config.target, "develop");
+    assert_eq!(config.platforms.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["windows", "linux"]);
 }
 
 #[test]

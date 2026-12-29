@@ -13,7 +13,7 @@ fn the_model_cannot_supply_proof_credentials_or_a_new_target() {
 
 #[test]
 fn remote_approval_is_separate_and_a_target_is_never_a_source() {
-    let p = Project::new(std::env::temp_dir(), Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap());
+    let p = Project::new(std::env::temp_dir(), Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap());
     assert!(!Action::Queue.remote(&p));
     assert!(!Action::Wait.remote(&p));
     assert!(!Action::Enable.remote(&p));
@@ -30,7 +30,7 @@ fn remote_approval_is_separate_and_a_target_is_never_a_source() {
 
 #[test]
 fn approval_card_identifies_every_outgoing_commit_and_destination() {
-    let p = Project::new(std::env::temp_dir(), Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap());
+    let p = Project::new(std::env::temp_dir(), Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap());
     let plan = Plan {
         project: p, action: Action::Publish, names: vec!["one".into()],
         rows: vec![Delivery { branch:"one".into(), sha:"e".repeat(40), summary:"summary".into(),
@@ -45,7 +45,7 @@ fn approval_card_identifies_every_outgoing_commit_and_destination() {
 
 #[test]
 fn a_long_scope_is_shown_whole_and_each_command_keeps_its_arguments_apart() {
-    let mut p = Project::new(std::env::temp_dir(), Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap());
+    let mut p = Project::new(std::env::temp_dir(), Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap());
     p.profile.platforms[0].test = vec![vec!["tool".into(), "two words".into()], vec!["tool".into(), "x".repeat(2048)], vec!["last".into(), "y".repeat(2048)]];
     let plan = Plan { project: p, action: Action::Dispatch, names: vec![], rows: vec![], origin: None, download: None, platform: None,
         doubts: vec!["The agent says it is not ready.".into()] };

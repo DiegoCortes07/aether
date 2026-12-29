@@ -251,7 +251,14 @@ impl Monitor {
     }
 
     fn touch(st: &mut State, out: &mut Vec<Alert>, sid: &str, path: &str, ts: u64) {
-        let key = norm(path);
+        // Relative tool paths only identify a file within their own checkout.
+        // Never compare unanchored paths from two unknown workspaces.
+        let path_key = norm(path);
+        let absolute = path_key.starts_with('/') || path_key.as_bytes().get(1) == Some(&b':');
+        let key = if absolute { path_key } else {
+            let Some(project) = st.sessions.get(sid).and_then(|s| s.project.as_deref()) else { return; };
+            format!("{project}/{path_key}")
+        };
         if st.touches.len() >= MAX_PATHS && !st.touches.contains_key(&key) {
             let stale: Vec<String> = st.touches.iter().filter(|(_, v)| v.iter().all(|(_, t)| ts.saturating_sub(*t) > COLLISION_WINDOW_MS)).map(|(k, _)| k.clone()).collect();
             for k in stale { st.touches.remove(&k); }

@@ -11,7 +11,7 @@ impl Runner for Calls {
     }
 }
 
-fn fixture() -> Profile { Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap() }
+fn fixture() -> Profile { Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap() }
 
 fn batch() -> Batch {
     let d = Delivery {

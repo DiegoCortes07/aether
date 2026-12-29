@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn example() -> (Profile, Batch, Value, Value, Value) {
-    let p = Profile::parse(include_str!("../../../../.aether/cloud.json")).unwrap();
+    let p = Profile::parse(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cloud/git-only.json"))).unwrap();
     let mut b = Batch::new(vec![], "a".repeat(40), "b".repeat(40));
     b.run = Some(7);
     let run = json!({

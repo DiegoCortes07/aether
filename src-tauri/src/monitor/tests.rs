@@ -56,6 +56,20 @@ fn two_unrelated_sessions_editing_the_same_file_within_five_minutes_collide() {
     assert_eq!(m.open_alerts().len(), 1);
 }
 
+#[test]
+fn relative_edits_are_scoped_to_the_checkout_and_match_absolute_paths() {
+    let (m, seen) = monitor();
+    m.observe_at(&edit(Agent::Claude, "one", "src/lib.rs", NOW - 2_000), NOW - 2_000);
+    let mut other = edit(Agent::Codex, "other", "src/lib.rs", NOW - 1_000);
+    other.project = Some("/w/other".into());
+    m.observe_at(&other, NOW - 1_000);
+    assert!(kinds(&seen).is_empty(), "same relative name in a different repository");
+    m.observe_at(&edit(Agent::Codex, "same", "/w/p/src/lib.rs", NOW), NOW);
+    let alerts = seen.lock().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].sessions, ["one", "same"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn files_whose_names_differ_only_in_case_are_different_files_on_unix() {
