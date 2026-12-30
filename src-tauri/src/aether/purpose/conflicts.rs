@@ -483,7 +483,7 @@ mod tests {
     fn file_collision_alert_joins_open_purpose_as_blocking_warning() {
         let now = 50_000u64;
         let (aether, memory) = rig(|_| {});
-        let scope = Scope { family: "tui".into(), chat: "tui".into(), project: Some("C:/work/app".into()), overview: false };
+        let scope = Scope { family: "tui".into(), chat: "tui".into(), project: Some("c:/work/app".into()), overview: false };
         let turn = memory.insert_chat_turn("tui", "user", "Refactorizar auth", 10_000).unwrap();
         let p = Purpose::new(&scope, turn, 10_000, "Refactorizar auth".into());
         memory.edit_purposes(&scope, turn, &[&p], Some(turn)).unwrap();
@@ -504,7 +504,7 @@ mod tests {
         assert!(aether.monitor.open_alerts().iter().any(|a| a.kind == AlertKind::FileCollision));
 
         let book = memory.purpose_book(&scope).unwrap().unwrap();
-        let notices = scan_collisions(&aether, &book, "tui", Some("C:/work/app"), now);
+        let notices = scan_collisions(&aether, &book, "tui", Some("c:/work/app"), now);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].tier, Tier::Blocking);
         assert!(notices[0].what.contains("colisión de archivos") && notices[0].what.contains("Refactorizar auth"));

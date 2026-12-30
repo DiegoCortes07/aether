@@ -8,7 +8,10 @@ fn pilot() -> Value {
 
 #[test]
 fn pilot_is_data_not_permission() {
-    let config = Profile::parse(&pilot().to_string()).unwrap();
+    let mut standard = pilot();
+    standard["localPolicy"] = json!("standard");
+    let config = Profile::parse(&standard.to_string()).unwrap();
+    assert_eq!(Profile::parse(&pilot().to_string()).unwrap().local_policy, LocalPolicy::GitOnly);
     assert_eq!(config.repository, "DiegoCortes07/aether");
     assert_eq!(config.target, "develop");
     assert_eq!(config.local_policy, LocalPolicy::Standard);
