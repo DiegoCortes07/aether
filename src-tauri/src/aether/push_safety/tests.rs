@@ -240,10 +240,12 @@ fn real_secrets_and_sensitive_paths_are_strictly_blocked_everywhere_without_leak
         let err = inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip.clone()], &[base])
             .expect_err(&format!("{label} must be blocked"));
         match &err {
-            OutgoingFailure::SecretMatch { commit, path: reported_path, rule } => {
+            OutgoingFailure::SecretMatch { commit, path: reported_path, line, rule } => {
                 assert_eq!(commit, &tip[..8], "{label}");
                 assert_eq!(reported_path, path, "{label}");
                 assert_eq!(*rule, expected_rule, "{label}");
+                let number = line.expect("a text file has lines");
+                assert!(msg_names_line(&err, number), "{label}: {}", err.compute_message(true));
             }
             other => panic!("{label}: expected SecretMatch, got {other:?}"),
         }
@@ -290,7 +292,7 @@ fn secret_added_then_deleted_within_outgoing_range_remains_blocked() {
     let err = inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]).unwrap_err();
     assert_eq!(
         err,
-        OutgoingFailure::SecretMatch { commit: added[..8].to_owned(), path: "leak.rs".into(), rule: "api-key-sk" }
+        OutgoingFailure::SecretMatch { commit: added[..8].to_owned(), path: "leak.rs".into(), line: Some(1), rule: "api-key-sk" }
     );
 }
 
@@ -315,9 +317,11 @@ fn binary_secret_in_mixed_commit_fails_closed() {
         OutgoingFailure::SecretMatch {
             commit: tip[..8].to_owned(),
             path: "assets/payload.bin".into(),
+            line: None,
             rule: "binary-secret-match",
         }
     );
+    assert!(!err.compute_message(true).contains("línea"));
 }
 
 #[test]
@@ -410,6 +414,7 @@ fn diff_header_spoofing_in_hunk_cannot_bypass_secret_detection() {
         OutgoingFailure::SecretMatch {
             commit: tip[..8].to_owned(),
             path: "src/app.rs".into(),
+            line: Some(4),
             rule: "api-key-sk",
         }
     );
@@ -425,37 +430,39 @@ fn diff_header_spoofing_in_hunk_cannot_bypass_secret_detection() {
         OutgoingFailure::SecretMatch {
             commit: tip2[..8].to_owned(),
             path: "src/prod.rs".into(),
+            line: Some(3),
             rule: "api-key-sk",
         }
     );
 }
 
 #[test]
-fn pem_literal_exemption_blocks_prod_files_same_line_concat_and_multiline_or_encrypted_arrays() {
+fn a_quoted_key_header_followed_by_its_key_is_blocked_on_the_same_line_in_arrays_and_when_encrypted() {
     let pem_hdr = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
     let pem_end = format!("-----END RSA {} KEY-----", "PRIVATE");
     let b64 = "MIIEpAIBAAKCAQEA2mZ3k8vX9pL4qW7rT1yU6iO0aS5dF8gH2jK4lZ9xC3vB6nM1";
 
-    let cases: [(&str, &str, String); 4] = [
-        // (a) Non-test file even with single-line quoted header
-        ("prod-pem-literal", "src/prod.rs", format!("const P: &str = \"{pem_hdr}\";\n")),
-        // (b) Same-line concatenation after closing quote inside a test file
-        ("same-line-concat", "src/tests.rs", format!("const P: &str = \"{pem_hdr}\\n\" + \"{b64}\";\n")),
-        // (c) Encrypted multiline PEM array with Proc-Type before base64 body
+    // (label, path, line of the header, text)
+    let cases: [(&str, &str, usize, String); 3] = [
+        // (a) Same-line concatenation after closing quote inside a test file
+        ("same-line-concat", "src/tests.rs", 1, format!("const P: &str = \"{pem_hdr}\\n\" + \"{b64}\";\n")),
+        // (b) Encrypted multiline PEM array with Proc-Type before base64 body
         (
             "encrypted-pem-array",
             "src/tests.rs",
+            2,
             format!("const LINES: &[&str] = &[\n    \"{pem_hdr}\",\n    \"Proc-Type: 4,ENCRYPTED\",\n    \"DEK-Info: AES-128-CBC,0123456789ABCDEF\",\n    \"\",\n    \"{b64}\",\n    \"{pem_end}\",\n];\n"),
         ),
-        // (d) Multiline PEM array with comment/blank line before base64 body
+        // (c) Multiline PEM array with comment/blank line before base64 body
         (
             "comment-separated-pem-array",
             "src/tests.rs",
+            2,
             format!("const LINES: &[&str] = &[\n    \"{pem_hdr}\",\n    // key body follows\n    \"\",\n    \"{b64}\",\n];\n"),
         ),
     ];
 
-    for (label, path, body) in cases {
+    for (label, path, line, body) in cases {
         let repo = new_repo();
         let base = commit_files(&repo.0, &[("README.md", b"init\n")], "init");
         let tip = commit_files(&repo.0, &[(path, body.as_bytes())], label);
@@ -466,9 +473,180 @@ fn pem_literal_exemption_blocks_prod_files_same_line_concat_and_multiline_or_enc
             OutgoingFailure::SecretMatch {
                 commit: tip[..8].to_owned(),
                 path: path.into(),
+                line: Some(line),
                 rule: "private-key-pem",
             },
             "case {label}"
         );
+    }
+}
+
+fn msg_names_line(err: &OutgoingFailure, line: usize) -> bool {
+    let named = format!("línea {line}, ");
+    err.compute_message(true).contains(&named) && err.publish_message().contains(&named)
+}
+
+fn commit_text(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(path, text)| (*path, text.as_bytes())).collect();
+    commit_files(dir, &files, message)
+}
+
+/// What the inspection says of each commit of a history, sent one after another: the first is already there.
+fn inspect_history(commits: &[&[(&str, &str)]]) -> Vec<Result<usize, OutgoingFailure>> {
+    let repo = new_repo();
+    let mut base = commit_text(&repo.0, &[("README.md", "init\n")], "init");
+    commits
+        .iter()
+        .map(|files| {
+            let tip = commit_text(&repo.0, files, "change");
+            let said = inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip.clone()], &[base.clone()]);
+            base = tip;
+            said
+        })
+        .collect()
+}
+
+/// Where a single commit with one file is stopped, if it is.
+fn stopped(path: &str, text: &str) -> Option<(Option<usize>, &'static str)> {
+    let files = [(path, text)];
+    match inspect_history(&[files.as_slice()]).remove(0) {
+        Ok(_) => None,
+        Err(OutgoingFailure::SecretMatch { line, rule, .. }) => Some((line, rule)),
+        Err(other) => panic!("{path}: {other:?}"),
+    }
+}
+
+fn key_header() -> String {
+    format!("-----BEGIN RSA {} KEY-----", "PRIVATE")
+}
+
+/// The body of a private key made up here, so that no file carries one: the DER opens as `head` says and goes on at random
+/// up to `size` bytes.
+fn key_body(head: &[u8], size: usize) -> String {
+    let mut der = head.to_vec();
+    let mut seed = 2026u32;
+    while der.len() < size {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        der.push((seed >> 16) as u8);
+    }
+    crate::terminal::base64::encode(&der)
+}
+
+/// PKCS#1, 2048 bits: 1188 bytes after its own four.
+fn rsa_body() -> String {
+    key_body(&[0x30, 0x82, 0x04, 0xa4, 2, 1, 0, 2, 0x82, 1, 1, 0], 1192)
+}
+
+/// PKCS#8 of Ed25519, the shortest there is: 48 bytes, a single line.
+fn ed25519_body() -> String {
+    key_body(&[0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20], 48)
+}
+
+fn wrapped(body: &str) -> String {
+    body.as_bytes().chunks(64).map(|line| format!("{}\n", String::from_utf8_lossy(line))).collect()
+}
+
+/// The commit that stopped a launch on the VM only quoted, in a comment, the header this file looks for. Nothing here is
+/// a credential, and once it is in the history no later commit can take it out.
+#[test]
+fn text_about_credentials_is_not_a_credential() {
+    let (header, body) = (key_header(), rsa_body());
+    let first_line = &body[..64];
+    let own_code = format!(
+        "/// (either header-only like `\"{header}\"` or a short escaped fixture\n/// like `\"{header}\\nabc\"`) with no key body.\nconst HEADER: &str = \"{header}\";\n// scheme://user:{}@host, not a template.\nconst ALPHABET: &[u8; 64] = b\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\nfn {}_approval_is_bound_to_a_local_manifest_and_the_actual_script() {{}}\n",
+        "password", "npm"
+    );
+    let readme = format!("Una clave empieza por `{header}`.\n\n    DATABASE_URL=postgres://postgres:{}@localhost:5432/app\n", "postgres");
+    let template = format!("pub fn pem(body: &str) -> String {{\n    format!(\"{header}\\n{{body}}\\n-----END RSA {} KEY-----\")\n}}\n", "PRIVATE");
+    // A test may carry one line of a long key next to a header: a line opens nothing.
+    let window_test = format!("let body = \"{first_line}\";\n{}let out = \"{header}\";\n", "let _ = 0;\n".repeat(20));
+    let net_test = format!(
+        "let cases = [\n    \"postgres://admin:{0}@db/app\",\n    \"https://a:{0}@cluster.example.net/x\",\n    \"{1}-syntheticCredential987654321\",\n    \"{1}-my-own-test-key-value\",\n];\n",
+        "s3cretpw9", "sk"
+    );
+    let files = [
+        ("src/guard.rs", own_code.as_str()),
+        ("README.md", readme.as_str()),
+        ("src/pem.rs", template.as_str()),
+        ("src/window/tests.rs", window_test.as_str()),
+        ("src/net/tests.rs", net_test.as_str()),
+    ];
+    for (path, text) in files {
+        assert_eq!(stopped(path, text), None, "{path}");
+    }
+
+    // The same goes for the message of a commit.
+    let repo = new_repo();
+    let base = commit_text(&repo.0, &[("README.md", "init\n")], "init");
+    let tip = commit_text(&repo.0, &[("a.txt", "a\n")], &format!("fix: look for \"{header}\" in the middle of a line"));
+    assert_eq!(inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]), Ok(1));
+}
+
+#[test]
+fn a_private_key_is_blocked_however_it_is_written() {
+    let (header, body, short) = (key_header(), rsa_body(), ed25519_body());
+    let lines = wrapped(&body);
+    let far = "// nothing here\n".repeat(40);
+    let cases: [(&str, &str, String, usize); 9] = [
+        ("key file", "docs/key.txt", format!("{header}\n{lines}"), 1),
+        // How a key file starts, whatever comes after it.
+        ("header on its own line", "docs/template.md", format!("Pega tu clave:\n\n  {header}\n  ...\n"), 3),
+        ("commented out", "src/prod.rs", format!("// {header}\n// {}\n", lines.replace('\n', "\n// ")), 1),
+        ("one line in a document", "docs/a.md", format!("Usa `{header}\\n{}`.\n", lines.replace('\n', "\\n")), 1),
+        ("in a test", "src/tests.rs", format!("let k = \"{header}\\n{}\";\n", lines.replace('\n', "\\n")), 1),
+        // The key in a constant and the header somewhere else in the file.
+        ("apart, on one line", "src/prod.rs", format!("const BODY: &str = \"{body}\";\n{far}const HEADER: &str = \"{header}\";\n"), 1),
+        ("apart, in lines", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"\n{lines}\";\n"), 1),
+        ("apart, in a test", "src/tests.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{body}\";\n"), 1),
+        ("apart, the shortest key", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{short}\";\n"), 1),
+    ];
+    for (label, path, text, line) in cases {
+        assert_eq!(stopped(path, &text), Some((Some(line), "private-key-pem")), "{label}");
+    }
+}
+
+#[test]
+fn a_key_is_blocked_when_it_arrives_after_its_header_or_before_it() {
+    let header = format!("pub const HEADER: &str = \"{}\";\n", key_header());
+    let body = format!("const BODY: &str = \"{}\";\n", rsa_body());
+    let both = format!("{header}fn a() {{}}\n{body}");
+    let said = inspect_history(&[&[("src/pem.rs", header.as_str())], &[("src/pem.rs", both.as_str())]]);
+    assert_eq!(said[0], Ok(1), "a header alone is public text");
+    assert!(matches!(&said[1], Err(OutgoingFailure::SecretMatch { line: Some(3), rule: "private-key-pem", .. })), "{:?}", said[1]);
+
+    let said = inspect_history(&[&[("src/pem.rs", body.as_str())], &[("src/pem.rs", both.as_str())]]);
+    assert!(matches!(&said[1], Err(OutgoingFailure::SecretMatch { line: Some(1), rule: "private-key-pem", .. })), "{:?}", said[1]);
+}
+
+#[test]
+fn an_address_with_a_password_only_passes_as_an_example() {
+    let address = |password: &str, host: &str| format!("postgres://admin:{password}@{host}/app");
+    let real = "s3cretpw9";
+    let cases = [
+        ("comment, a real host", "src/db.rs", format!("// {}\n", address(real, "db.corp.internal"))),
+        ("comment, a host that only starts like this PC", "src/db.rs", format!("// {}\n", address(real, "localhost.corp.internal"))),
+        ("comment, a machine of the local network", "src/db.rs", format!("// {}\n", address(real, "nas"))),
+        ("document, a real host", "docs/db.md", format!("{}\n", address(real, "db.corp.internal"))),
+        ("test, a real host", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "db.corp.internal"))),
+        ("code, this PC", "src/db.rs", format!("const U: &str = \"{}\";\n", address(real, "localhost"))),
+        ("code, a placeholder", "src/db.rs", format!("const U: &str = \"{}\";\n", address("password", "db.corp.internal"))),
+    ];
+    for (label, path, text) in cases {
+        assert_eq!(stopped(path, &text), Some((Some(1), "url-with-password")), "{label}");
+    }
+}
+
+#[test]
+fn a_key_or_a_token_in_a_commit_message_is_blocked() {
+    let header = key_header();
+    let key = format!("clave:\n\n{header}\n{}", wrapped(&rsa_body()));
+    let quoted = format!("usa \"{header}\\n{}\"", wrapped(&rsa_body()).replace('\n', "\\n"));
+    let address = format!("usa postgres://admin:{}@localhost/app", "s3cretpw9");
+    for (message, rule) in [(key, "private-key-pem"), (quoted, "private-key-pem"), (address, "url-with-password")] {
+        let repo = new_repo();
+        let base = commit_text(&repo.0, &[("README.md", "init\n")], "init");
+        let tip = commit_text(&repo.0, &[("a.txt", "a\n")], &message);
+        let commit = tip[..8].to_owned();
+        assert_eq!(inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]), Err(OutgoingFailure::SecretInMessage { commit, rule }));
     }
 }

@@ -8,6 +8,21 @@ Git is invoked without a shell through a fixed local operation. The pack is gene
 
 Tests use temporary local repositories and assert identical bytes for repeated packaging, full-history versus ancestor-excluding commit counts, refusal of unsafe history, and unchanged checkout state. They are authored here but are not run on the user's development PC under the repository's local-work policy; remote validation remains pending.
 
+## What the inspection stops
+
+Every outgoing commit is inspected, because history cannot be edited afterwards: a key that was added and then deleted still travels. A commit does not leave when it adds a sensitive path (`.env`, key and credential files), or when an added line or its message carries a credential: a service token, a three-part JWT, an address with its password, or a private key. The refusal names the commit, the file, the line and the rule, never the value.
+
+Text about credentials is not a credential, so this passes:
+
+- a private-key header quoted in code, a comment or a document, when no key comes with it: nothing that reads as key material on that line or the sixteen below, and no private key anywhere else in the file. A header that takes its whole line is how a key file starts, and never leaves;
+- in test code, a token that is visibly made up: counts, alphabets, or words such as `fake` or `fixture`;
+- a name that only starts like a token, such as a function called `npm_…`;
+- in comments, documents and test code, an address with a placeholder password, or one for this PC or for a name reserved for examples.
+
+A private key is also recognized by how it starts, so it is stopped when it arrives in a later commit than its header, or before it.
+
+## Transfer
+
 The [separate transfer command](equipos.md#enviar-código-sin-publicar-ramas) regenerates this package after consent and checks its digest, length and commit count before contacting a pinned account. The node must opt into [isolated imports](incoming.md); no build or agent starts as a consequence of receipt.
 
 ## Receiving on Linux
