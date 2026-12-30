@@ -448,7 +448,7 @@ impl Aether {
                     if let Some(remaining) = quota.remaining(agent) { w.quota_start.entry(name.to_owned()).or_insert(100.0 - remaining); }
                 }
                 memory.workbench_update(&w, ORIGIN, now)?;
-                self.workbenches.origins().insert(id.clone(), self.waits.origin(w.conversation.as_ref()));
+                self.workbenches.origins().insert(id.clone(), self.waits.origin_named(w.conversation.as_ref()));
                 self.entry(memory, id, EntryKind::Start, None, None, &format!("{} · {}", clean(&w.objective, 600), wb::describe(&w.limits)));
                 self.write_report(memory, &w);
                 drop(held);
@@ -476,7 +476,7 @@ impl Aether {
                 }
                 w.resume()?;
                 memory.workbench_update(&w, ORIGIN, now)?;
-                self.workbenches.origins().insert(id.clone(), self.waits.origin(w.conversation.as_ref()));
+                self.workbenches.origins().insert(id.clone(), self.waits.origin_named(w.conversation.as_ref()));
                 self.entry(memory, id, EntryKind::Note, None, None, "encargo reanudado por el usuario");
                 self.write_report(memory, &w);
                 let wake = w.wants_wake();
