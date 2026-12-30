@@ -1151,3 +1151,260 @@ fn cloud_delivery_rejects_cross_action_parameters_and_ungranted_or_seen_only_fol
     assert!(matches!(non_root_sub, Direct::Refused(why) if why.contains("raíz")), "subfolder is not a repo root");
     assert!(ungranted_cloud.seen.borrow().is_empty());
 }
+
+struct MockChatGcloud {
+    calls: std::sync::Mutex<Vec<Vec<String>>>,
+    handler: Box<dyn Fn(&[String], Option<&[u8]>) -> Result<(i32, String, String), String> + Send + Sync>,
+}
+
+impl MockChatGcloud {
+    fn new(
+        handler: impl Fn(&[String], Option<&[u8]>) -> Result<(i32, String, String), String> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(handler),
+        })
+    }
+
+    fn seen(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl vm::gcloud::GcloudRunner for MockChatGcloud {
+    fn run(
+        &self,
+        args: &[String],
+        stdin: Option<&[u8]>,
+        _timeout: Duration,
+    ) -> Result<(i32, String, String), String> {
+        self.calls.lock().unwrap().push(args.to_vec());
+        (self.handler)(args, stdin)
+    }
+}
+
+fn gce_list_json(status: &str, ip: &str) -> String {
+    json!([{
+        "name": "aether-lab",
+        "zone": "https://www.googleapis.com/compute/v1/projects/gen-lang-client-0112429518/zones/us-central1-f",
+        "machineType": "https://www.googleapis.com/compute/v1/projects/gen-lang-client-0112429518/zones/us-central1-f/machineTypes/e2-standard-8",
+        "status": status,
+        "lastStartTimestamp": "2026-12-29T12:36:08.655-08:00",
+        "networkInterfaces": [{"accessConfigs": [{"natIP": ip}]}]
+    }])
+    .to_string()
+}
+
+#[test]
+fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_upgrade() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, cloud) = delivery_rig();
+    {
+        let db = Store::open(&cloud.data_dir).unwrap();
+        db.conn
+            .execute(
+                "UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Parameter validation: prepare-only fields rejected on other actions, and vice versa.
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "status", "mode": "auto"})),
+        Direct::Refused(why) if why.contains("action=\"prepare\"")
+    ));
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "deliver", "windows": true})),
+        Direct::Refused(why) if why.contains("action=\"prepare\"")
+    ));
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "prepare", "task": "algo"})),
+        Direct::Refused(why) if why.contains("mode")
+    ));
+    // Without registered gcloud runner, explicit mode="auto" reports unavailable and suggests mode="script".
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "prepare", "mode": "auto"})),
+        Direct::Refused(why) if why.contains("mode=\"script\"")
+    ));
+
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let upgraded_gc = upgraded.clone();
+    let gc = MockChatGcloud::new(move |args, stdin| {
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if joined.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if joined.starts_with("compute instances list") {
+            Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
+        } else if joined.starts_with("compute scp") {
+            Ok((0, String::new(), String::new()))
+        } else if joined.starts_with("compute ssh") {
+            let body = std::str::from_utf8(stdin.unwrap()).unwrap();
+            assert!(body.contains("AETHER_NODE_SOURCE="));
+            assert!(body.contains("gcc-mingw-w64-x86-64"));
+            assert!(!body.contains("authorized_keys"));
+            upgraded_gc.store(true, Ordering::SeqCst);
+            Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
+        } else {
+            panic!("unexpected gcloud call: {args:?}");
+        }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&cloud.data_dir, gc.clone());
+
+    let upgraded_link = upgraded.clone();
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let mut resp = far.reply(machine, body)?;
+        let is_upgraded = upgraded_link.load(Ordering::SeqCst);
+        let op = body["op"].as_str().unwrap_or("");
+        if op == "probe" {
+            resp["result"]["source"] = json!(if is_upgraded { vm::node_source() } else { "0".repeat(64) });
+            if machine.id == "nube-compila" && is_upgraded {
+                if let Some(arr) = resp["result"]["tools"].as_array_mut() {
+                    if !arr.iter().any(|t| t == "x86_64-w64-mingw32-gcc") {
+                        arr.push(json!("x86_64-w64-mingw32-gcc"));
+                    }
+                }
+            }
+        } else if op == "hello" && !is_upgraded && machine.id == "nube-compila" {
+            if let Some(arr) = resp["result"]["caps"].as_array_mut() {
+                arr.retain(|c| c != delivery::CAPABILITY && c != windows_release::CAPABILITY);
+            }
+        }
+        Ok(resp)
+    }));
+
+    let q = asked_deliv(&h, &cloud, json!({"action": "prepare", "mode": "auto", "windows": true}));
+    assert!(q.contains("aether-lab") && q.contains("us-central1-f") && q.contains("gcloud"), "{q}");
+    let confirm = h.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        AetherEvent::Confirm { title, danger, parts, .. } => Some((title.clone(), danger.clone(), parts.clone())),
+        _ => None,
+    }).expect("confirm event");
+    assert_eq!(confirm.0, vm::gcloud::AUDIT);
+    assert!(confirm.1.is_empty());
+    assert!(confirm.2.iter().any(|p| p.text.contains("actualización quirúrgica")), "{:?}", confirm.2);
+    assert!(confirm.2.iter().any(|p| p.text.contains("claves SSH, authorized_keys, state_id")));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé a ") && started.contains("aether-lab"), "{started}");
+    let done = notice(&h, "verificada vía gcloud");
+    idle(&h);
+
+    assert!(done.contains("nube-compila") && done.contains("actualizado") && done.contains("MinGW listo"), "{done}");
+    assert!(done.contains(delivery::CAPABILITY), "{done}");
+    let vm_audits: Vec<_> = h.memory.audit_list(20).into_iter()
+        .filter(|row| row.action_kind == vm::gcloud::AUDIT)
+        .map(|row| (row.execution_status, row.approved_by_user))
+        .collect();
+    assert_eq!(vm_audits, [("ok".to_owned(), true)]);
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
+}
+
+#[test]
+fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_confirmation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, cloud) = delivery_rig();
+    cloud.add_worktree_branch("feat-gcloud", "src/gc.rs", "pub fn gc() -> bool { true }\n", "Add gcloud test");
+    {
+        let db = Store::open(&cloud.data_dir).unwrap();
+        db.conn
+            .execute(
+                "UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')",
+                [],
+            )
+            .unwrap();
+        // Simulate a stale previous-boot auto-stop timestamp in the past (would fail Target::bind before VM starts).
+        let stale = now_ms().saturating_sub(60_000) as i64;
+        for id in ["nube", "nube-compila"] {
+            db.conn
+                .execute(
+                    "INSERT OR REPLACE INTO compute_machine_power(machine_id, boot_id, stops_ms) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![id, "b".repeat(64), stale],
+                )
+                .unwrap();
+        }
+    }
+
+    let vm_running = Arc::new(AtomicBool::new(false));
+    let vm_running_gc = vm_running.clone();
+    let gc = MockChatGcloud::new(move |args, _| {
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if joined.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if joined.starts_with("compute instances list") {
+            let st = if vm_running_gc.load(Ordering::SeqCst) { "RUNNING" } else { "TERMINATED" };
+            Ok((0, gce_list_json(st, "35.188.64.255"), String::new()))
+        } else if joined.starts_with("compute instances start") {
+            vm_running_gc.store(true, Ordering::SeqCst);
+            Ok((0, "Started.".into(), String::new()))
+        } else if joined.starts_with("compute instances describe") {
+            let arr: Value = serde_json::from_str(&gce_list_json("RUNNING", "35.188.64.255")).unwrap();
+            Ok((0, arr[0].to_string(), String::new()))
+        } else if joined.starts_with("compute scp") || joined.starts_with("compute ssh") {
+            Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
+        } else {
+            panic!("unexpected gcloud call: {args:?}");
+        }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&cloud.data_dir, gc.clone());
+
+    let vm_running_link = vm_running.clone();
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if !vm_running_link.load(Ordering::SeqCst) {
+            return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into());
+        }
+        far.now.set(now_ms());
+        let mut resp = far.reply(machine, body)?;
+        if body["op"].as_str() == Some("probe") {
+            resp["result"]["stops_ms"] = json!(now_ms() + 8 * 60 * 60 * 1000);
+            if machine.id == "nube-compila" {
+                if let Some(arr) = resp["result"]["tools"].as_array_mut() {
+                    if !arr.iter().any(|t| t == "x86_64-w64-mingw32-gcc") {
+                        arr.push(json!("x86_64-w64-mingw32-gcc"));
+                    }
+                }
+            }
+        }
+        Ok(resp)
+    }));
+
+    // Single confirmation card for `deliver` includes the automatic gcloud start + upgrade preflight!
+    let q = asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-gcloud"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+    assert!(q.contains("feat-gcloud") && q.contains("nube-compila"), "{q}");
+    let (title, parts, danger) = last_confirm_event(&h);
+    assert_eq!(title, delivery::AUDIT);
+    assert!(danger.is_empty());
+    assert!(
+        parts.iter().any(|p| p.label == "Preparación previa (gcloud)"
+            && p.text.contains("encender «aether-lab» (us-central1-f)")),
+        "{parts:?}"
+    );
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert!(done.contains("Binarios Windows x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Git integrado: refs/heads/main"), "{done}");
+    assert_eq!(git(&cloud.pc, &["show", "main:src/gc.rs"]), "pub fn gc() -> bool { true }");
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "instances".into(), "start".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
+}

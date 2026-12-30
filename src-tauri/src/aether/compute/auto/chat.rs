@@ -85,6 +85,10 @@ struct Request {
     integrate_target: Option<bool>,
     #[serde(default)]
     cleanup_worktrees: Option<bool>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    windows: Option<bool>,
 }
 
 impl Request {
@@ -98,6 +102,10 @@ impl Request {
             || self.install_binaries.is_some()
             || self.integrate_target.is_some()
             || self.cleanup_worktrees.is_some()
+    }
+
+    fn has_prepare_fields(&self) -> bool {
+        self.mode.is_some() || self.windows.is_some()
     }
 }
 
@@ -136,6 +144,7 @@ enum Approval {
     /// `notes` are the facts of a handoff that only who wrote it knows.
     Start { plan: Plan, until: String, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)> },
     Deliver { plan: Box<delivery::DeliveryPlan>, details: String, parts: Vec<ConfirmPart> },
+    VmManage { plan: Box<vm::gcloud::VmPlan>, details: String, parts: Vec<ConfirmPart> },
     Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
     StopDelivery { project: String, root: PathBuf, id: String, what: String, target: String },
 }
@@ -144,18 +153,20 @@ impl Ask {
     pub(in crate::aether) fn kind(&self) -> &'static str {
         match &self.0 {
             Approval::Deliver { .. } => delivery::AUDIT,
+            Approval::VmManage { .. } => vm::gcloud::AUDIT,
             Approval::Start { .. } | Approval::Stop { .. } | Approval::StopDelivery { .. } => AUDIT,
         }
     }
 
     pub(in crate::aether) fn starts(&self) -> bool {
-        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. })
+        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. } | Approval::VmManage { .. })
     }
 
     pub(in crate::aether) fn target(&self) -> String {
         match &self.0 {
             Approval::Start { plan, .. } => row(plan.machine()),
             Approval::Deliver { plan, .. } => plan.target_lock(),
+            Approval::VmManage { plan, .. } => plan.target_lock(),
             Approval::Stop { machine, .. } => row(machine),
             Approval::StopDelivery { target, .. } => target.clone(),
         }
@@ -174,6 +185,7 @@ impl Ask {
                 }
             }
             Approval::Deliver { plan, .. } => plan.summary(),
+            Approval::VmManage { plan, .. } => plan.summary(),
             Approval::Stop { what, .. } | Approval::StopDelivery { what, .. } => format!("parar {what}"),
         }
     }
@@ -217,13 +229,17 @@ impl Ask {
 
     /// The same card for who reads it as text.
     pub(in crate::aether) fn details(&self) -> String {
-        if let Approval::Deliver { details, .. } = &self.0 { return details.clone(); }
+        if let Approval::Deliver { details, .. } | Approval::VmManage { details, .. } = &self.0 {
+            return details.clone();
+        }
         let task = self.task().map(|(_, task)| format!("\nTarea: {task}")).unwrap_or_default();
         self.facts().iter().fold(task, |text, (name, value)| format!("{text}\n{name}: {value}"))
     }
 
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
-        if let Approval::Deliver { parts, .. } = &self.0 { return parts.clone(); }
+        if let Approval::Deliver { parts, .. } | Approval::VmManage { parts, .. } = &self.0 {
+            return parts.clone();
+        }
         let mut parts = vec![ConfirmPart::action(self.summary())];
         parts.extend(self.task().map(|(who, task)| ConfirmPart::prompt(format!("Tarea para {who}"), task)));
         parts.extend(self.facts().into_iter().map(|(name, value)| ConfirmPart::data(name, value)));
@@ -237,6 +253,7 @@ impl Ask {
         const FOLLOWS: &str = "Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar.";
         match &self.0 {
             Approval::Deliver { plan, .. } => plan.consequences(),
+            Approval::VmManage { plan, .. } => plan.consequences(),
             Approval::Start { plan: Plan { job: Job::Agent { .. }, .. }, .. } => vec![
                 FOLLOWS,
                 "Lo que haga llega a una rama aparte; no se une a nada.",
@@ -476,7 +493,9 @@ impl Aether {
     /// The instructions of the tool, when the user speaks of a machine of theirs, the last answer did or a job is running.
     pub(in crate::aether) fn cloud_machine_prompt(&self, user: &str) -> &'static str {
         let answered = || self.history().iter().rev().find(|turn| turn.role == "aether").is_some_and(|turn| guide::named(&turn.text));
-        let running = || self.background.running().iter().any(|job| job.kind == AUDIT || job.kind == delivery::AUDIT);
+        let running = || self.background.running().iter().any(|job| {
+            job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT
+        });
         if guide::named(user) || running() || answered() { guide::GUIDE } else { "" }
     }
 
@@ -524,6 +543,13 @@ impl Aether {
         } else if req.has_deliver_fields() {
             return self.refuse(TOOL, "branches, target, platforms, repair_agent, max_repairs, deliver_binaries, install_binaries, integrate_target y cleanup_worktrees solo se usan con action=\"deliver\"");
         }
+        if req.action == Action::Prepare {
+            if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
+                return self.refuse(TOOL, "en prepare indica solo folder y opcionalmente machine, mode (auto o script) y windows");
+            }
+        } else if req.has_prepare_fields() {
+            return self.refuse(TOOL, "mode y windows solo se usan con action=\"prepare\"");
+        }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
             Action::Agent | Action::Build | Action::Repair => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
@@ -531,7 +557,7 @@ impl Aether {
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
             Action::Files => self.cloud_files(&req),
-            Action::Prepare => self.cloud_installer(&req),
+            Action::Prepare => return self.cloud_prepare(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Terminal => self.cloud_terminal(&req),
         };
         match done {
@@ -755,17 +781,53 @@ impl Aether {
         })
     }
 
-    fn cloud_installer(&self, req: &Request) -> Result<String, String> {
+    fn cloud_prepare(&self, req: &Request) -> Result<ToolOutcome, String> {
+        let mode = match given(&req.mode) {
+            None => None,
+            Some("auto") => Some("auto"),
+            Some("script") => Some("script"),
+            Some(_) => return Err("en prepare, «mode» debe ser \"auto\" (gcloud) o \"script\" (aether-vm.sh)".into()),
+        };
+        let windows = req.windows.unwrap_or(cfg!(windows));
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
-        vm::installer(&db, &Checkout::new(self.runner.as_ref(), &root), &project, false)
+        let repo = Checkout::new(self.runner.as_ref(), &root);
+
+        if mode == Some("script") {
+            let text = vm::installer(&db, &repo, &project, false)?;
+            self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
+            return Ok(ToolOutcome::Result(text));
+        }
+
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let runner = vm::gcloud::runner_for(&db.dir);
+        match vm::gcloud::prepare_vm_plan(&mut db, &repo, &project, given(&req.machine), windows, &io, &*runner)? {
+            Ok(plan) => {
+                let details = plan.details();
+                let parts = plan.parts();
+                Ok(self.ask_op(
+                    Op::CloudMachine(Box::new(Ask(Approval::VmManage { plan: Box::new(plan), details, parts }))),
+                    Vec::new(),
+                ))
+            }
+            Err(why) if mode == Some("auto") => Err(format!(
+                "no pude usar gcloud CLI automáticamente ({why}). Si prefieres el archivo manual, usa mode=\"script\"."
+            )),
+            Err(_) => {
+                // Default mode gracefully falls back to generating the offline installer script when gcloud is absent.
+                let text = vm::installer(&db, &repo, &project, false)?;
+                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
+                Ok(ToolOutcome::Result(text))
+            }
+        }
     }
 
     fn cloud_status(&self, req: &Request) -> Result<String, String> {
         let mut db = self.cloud_store()?;
         let here = given(&req.folder).map(|folder| self.cloud_project_of(&mut db, Some(folder))).transpose()?;
         let followed: Vec<_> = self.background.running().into_iter()
-            .filter(|job| job.kind == AUDIT || job.kind == delivery::AUDIT)
+            .filter(|job| job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT)
             .map(|job| (job.target, job.step)).collect();
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
@@ -958,6 +1020,7 @@ impl Aether {
     pub(in crate::aether) fn start_cloud_machine(&self, ask: Ask, ran: &mut bool) -> String {
         match ask.clone().0 {
             Approval::Deliver { plan, .. } => return self.start_cloud_delivery(ask, *plan, ran),
+            Approval::VmManage { plan, .. } => return self.start_cloud_vm(ask, *plan, ran),
             Approval::Start { plan, repair, .. } => {
                 let summary = match &plan.job {
                     Job::Agent { profile, task, .. } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
@@ -1015,6 +1078,33 @@ impl Aether {
             Ok(()) => {
                 *ran = true;
                 format!("Empecé la entrega en la nube: {summary}. Te aviso aquí con cada etapa y al terminar; mientras, puedes seguir hablándome.")
+            }
+            Err(why) => format!("No pude hacerlo: {why}"),
+        }
+    }
+
+    fn start_cloud_vm(&self, ask: Ask, plan: vm::gcloud::VmPlan, ran: &mut bool) -> String {
+        let summary = plan.summary();
+        let target_lock = plan.target_lock();
+        let root = plan.repo_root.clone();
+        let started = self.cloud_thread_with_kind(
+            vm::gcloud::AUDIT,
+            &target_lock,
+            &root,
+            &summary,
+            || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
+            move |line, ticket| {
+                line.run(ticket, |db, repo, io| {
+                    let runner = vm::gcloud::runner_for(&db.dir);
+                    let text = vm::gcloud::execute_vm_plan(db, repo, &plan, io, &*runner)?;
+                    Ok(Some(Report { ok: true, landed: None, text }))
+                })
+            },
+        );
+        match started {
+            Ok(()) => {
+                *ran = true;
+                format!("Empecé a {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.")
             }
             Err(why) => format!("No pude hacerlo: {why}"),
         }

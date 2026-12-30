@@ -2226,6 +2226,7 @@ fn card_title(title: &str) -> &str {
         "aether_workbench_resume" => "Reanudar un encargo",
         "aether_cloud_machine" => "Máquina en la nube",
         "aether_cloud_delivery" => "Entrega verificada en la nube",
+        "aether_cloud_vm" => "Máquina virtual (gcloud)",
         "mcp_call" => "Usar una herramienta MCP",
         other => other,
     }
@@ -2260,7 +2261,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     }
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud.bg(theme::SURFACE))]));
     let answer = match (card, danger.is_empty()) {
-        (Card::Ask, true) if matches!(title, "action_batch" | "aether_agent_integration" | "aether_cloud_delivery") =>
+        (Card::Ask, true) if matches!(title, "action_batch" | "aether_agent_integration" | "aether_cloud_delivery" | "aether_cloud_vm") =>
             Some("«sí» para aprobar el plan completo · «no» para cancelar".to_owned()),
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),

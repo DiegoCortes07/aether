@@ -232,6 +232,24 @@ pub(super) fn command(program: &str) -> Result<Command, String> {
     Ok(cmd)
 }
 
+fn classify_ssh_stderr(diagnostics: &str) -> Option<&'static str> {
+    if diagnostics.contains("Host key verification failed")
+        || diagnostics.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+    {
+        return Some("host_key_rejected: SSH refused the pinned host identity");
+    }
+    if diagnostics.contains("bad permissions")
+        || diagnostics.contains("UNPROTECTED PRIVATE KEY FILE")
+        || (diagnostics.contains("Permissions for") && diagnostics.contains("are too open"))
+    {
+        return Some("remote outcome unknown: local SSH key permissions rejected by OpenSSH");
+    }
+    if diagnostics.contains("Permission denied (") {
+        return Some("remote outcome unknown: SSH key refused");
+    }
+    None
+}
+
 /// Send one bounded request to a manually paired host. A transport failure has an unknown remote
 /// outcome; callers must not retry automatically. Host-key rejection is returned as a stable error.
 pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Value) -> Result<Value, String> {
@@ -269,11 +287,12 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let stdout=out_reader.join().ok().and_then(Result::ok).unwrap_or_default();
     let stderr=err_reader.join().ok().and_then(Result::ok).unwrap_or_default();
     let diagnostics=String::from_utf8_lossy(&stderr);
-    if diagnostics.contains("Host key verification failed") || diagnostics.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-        return Err("host_key_rejected: SSH refused the pinned host identity".into());
+    if let Some(error) = classify_ssh_stderr(&diagnostics) {
+        if error.starts_with("host_key_rejected:") { return Err(error.into()); }
+        let Some(_status) = status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
+        return Err(error.into());
     }
     let Some(status)=status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
-    if diagnostics.contains("Permission denied (") { return Err("remote outcome unknown: SSH key refused".into()); }
     if !sent || !status.success() { return Err("remote outcome unknown: SSH transport failed".into()); }
     if op == "agent_steps" && stdout.len() >= 512 * 1024 {
         return Err("remote outcome unknown: activity response too large".into());
@@ -478,5 +497,33 @@ mod tests {
         let mut blocked=pinned_machine("builder",IDENTITY); blocked.state="blocked".into();
         assert!(safe_machine(&blocked,"hello").is_err());
         assert!(safe_machine(&pinned_machine("builder",IDENTITY),"start").is_ok());
+    }
+
+    #[test]
+    fn ssh_stderr_distinguishes_local_key_permissions_from_remote_key_refusal() {
+        let bad_acl = "Permissions for 'C:\\Users\\diego\\AppData\\Roaming\\dev.diegocortes.agentradar\\compute\\compute-ssh-keys\\nube\\build' are too open.\r\n\
+            Load key \"...\": bad permissions\r\n\
+            aether-build@35.188.64.255: Permission denied (publickey).\r\n";
+        assert_eq!(
+            classify_ssh_stderr(bad_acl),
+            Some("remote outcome unknown: local SSH key permissions rejected by OpenSSH")
+        );
+        let unprotected = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+            @         WARNING: UNPROTECTED PRIVATE KEY FILE!          @\n\
+            @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+            Permission denied (publickey).";
+        assert_eq!(
+            classify_ssh_stderr(unprotected),
+            Some("remote outcome unknown: local SSH key permissions rejected by OpenSSH")
+        );
+        assert_eq!(
+            classify_ssh_stderr("aether-build@35.188.64.255: Permission denied (publickey)."),
+            Some("remote outcome unknown: SSH key refused")
+        );
+        assert_eq!(
+            classify_ssh_stderr("Host key verification failed."),
+            Some("host_key_rejected: SSH refused the pinned host identity")
+        );
+        assert_eq!(classify_ssh_stderr("Connection timed out"), None);
     }
 }
