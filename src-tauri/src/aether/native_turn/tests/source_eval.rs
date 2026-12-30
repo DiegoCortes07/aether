@@ -153,6 +153,15 @@ impl Lab {
     }
 }
 
+fn input_bytes_for(engine: &str) -> usize {
+    let default = Limits::default().input_bytes;
+    if crate::assistant::registry::get(engine).is_some_and(|row| row.large_context) {
+        default.max(crate::assistant::engine::DEEPSEEK_INPUT_BYTES)
+    } else {
+        default
+    }
+}
+
 /// Hold the portable turn through the last tool call, as in an actual saved
 /// chat. Only synthetic data enters the prompt, not the evaluation host's World.
 fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, run: impl FnOnce(Arc<Lab>, String, String) -> T) -> T {
@@ -204,7 +213,7 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
     }
     let initial = aether::build_prompt("Web search: disabled.", &history, &user, "", false);
     let mut prompt = initial.strip_prefix(aether::stable_prompt_prefix()).unwrap().to_owned();
-    prompt.push_str(&context::turn_header(engine, model, Limits::default().input_bytes, super::IDLE_TIMEOUT, 12, 1));
+    prompt.push_str(&context::turn_header(engine, model, input_bytes_for(engine), super::IDLE_TIMEOUT, 12, 1));
     prompt.push_str(&active.native_prompt(inline, || tools.clone()));
     let lab = Arc::new(Lab { app: app.clone(), tools, listed: Arc::new(AtomicBool::new(false)), challenge, proof, reads: Mutex::new(Vec::new()) });
     run(lab, system, prompt)
@@ -212,6 +221,7 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
 
 #[test]
 fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
+    assert_eq!(input_bytes_for("local"), Limits::default().input_bytes, "non-large-context engines keep the default input budget");
     for engine in ENGINES {
         for challenge in CHALLENGES {
             scenario(challenge, engine, "fixture", engine == "agy", |lab, system, prompt| {
@@ -219,6 +229,7 @@ fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
                 assert!(tools.iter().any(|t| t["name"] == challenge.tool()));
                 assert!(tools.iter().any(|t| t["name"] == "start_agent"));
                 assert!(!prompt.contains("PLAN MODE IS ON"));
+                assert!(prompt.contains("input_bytes=262144"), "{engine} must report its large-context input_bytes limit in turn_header");
                 assert!(prompt.contains("Sources: ") && prompt.contains(challenge.tool()), "{engine}: {challenge:?}");
                 assert_eq!(prompt.contains("Tool schemas ("), engine == "agy");
                 if challenge != Challenge::Absent {
