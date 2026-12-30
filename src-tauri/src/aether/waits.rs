@@ -81,6 +81,9 @@ impl Origin {
 /// News of a job, until a turn takes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Arrival {
+    /// A power approval is not a launch approval. Retain the original typed request
+    /// in memory, never in the model history or the visible completion message.
+    launch: Option<Box<super::compute::auto::chat::ResumeLaunch>>,
     /// The line the chat already shows.
     text: String,
     /// The end of what it wrote, for the model alone; may be empty.
@@ -205,10 +208,19 @@ impl State {
 
     /// False when no turn may come of it: the user stopped everything, or had the conversation forgotten.
     fn push(&self, origin: &Origin, text: &str, output: &str) -> bool {
+        self.enqueue(origin, text, output, None)
+    }
+
+    pub(super) fn push_launch(&self, origin: &Origin, text: &str, launch: Box<super::compute::auto::chat::ResumeLaunch>) {
+        self.enqueue(origin, text, "", Some(launch));
+    }
+
+    fn enqueue(&self, origin: &Origin, text: &str, output: &str, launch: Option<Box<super::compute::auto::chat::ResumeLaunch>>) -> bool {
         let mut book = self.book();
         let Some(chat) = book.open(origin) else { return false };
+        if launch.is_some() && chat.undone != origin.undone { return false; }
         let request = if chat.undone == origin.undone { origin.request.clone() } else { String::new() };
-        chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request });
+        chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request, launch });
         let extra = chat.arrived.len().saturating_sub(KEPT);
         chat.arrived.drain(..extra);
         true
@@ -244,7 +256,8 @@ impl State {
         let mut book = self.book();
         let chat = book.chat(conversation);
         if chat.arrived.is_empty() || chat.alone >= MAX_ALONE { return None; }
-        let taken = chat.arrived.len().min(PER_TURN);
+        // Each new card owns its turn. Leave unrelated completions queued in arrival order.
+        let taken = chat.arrived.iter().take(PER_TURN).take_while(|a| a.launch.is_none()).count().max(1);
         let arrivals: Vec<Arrival> = chat.arrived.drain(..taken).collect();
         chat.alone += 1;
         // What this turn leaves running, and the «sí» to a card of its own, belong to the same request.
@@ -278,6 +291,7 @@ impl State {
         let chat = book.chat(conversation);
         chat.undone += 1;
         chat.asked.clear();
+        chat.arrived.retain(|a| a.launch.is_none());
         for arrival in &mut chat.arrived { arrival.request.clear(); }
     }
 
@@ -428,11 +442,15 @@ impl Aether {
         let quiet = || Ok(TurnOutcome { reply: String::new() });
         let Ok(_turn) = self.turn.try_lock() else { return quiet() };
         if !self.nothing_asked() { return quiet(); }
-        let Some((arrivals, last)) = self.waits.take(self.conversation_key().as_ref()) else { return quiet() };
+        let Some((mut arrivals, last)) = self.waits.take(self.conversation_key().as_ref()) else { return quiet() };
         // A question that expired waits for nothing: closed like any message closes it.
         self.drop_pending();
         let _awake = self.waits.begin();
         let _latency = self.latency.start();
+        if let Some(next) = arrivals[0].launch.take() {
+            let text = self.resume_after_power(*next).unwrap_or_else(|why| format!("No se lanzó el trabajo: {why}"));
+            return Ok(TurnOutcome { reply: self.finish_turn(&text, true) });
+        }
         let turn = turn(&arrivals, last, self.context_limits().0);
         let result = self.say_locked_with_context(&turn.shown, &[], false, None, None, None, None, Some(&turn));
         self.benchmark_turn(&result);

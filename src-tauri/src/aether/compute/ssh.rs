@@ -15,6 +15,8 @@ use std::{
 };
 
 const MAX_MESSAGE: usize = 1024 * 1024;
+pub(super) const TRANSPORT_FAILED: &str = "remote outcome unknown: SSH transport failed";
+pub(super) const TRANSPORT_TIMEOUT: &str = "remote outcome unknown: SSH timed out or exited unexpectedly";
 const MAX_STDERR: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(35);
 const NODE: &str = "/usr/local/bin/aether-node";
@@ -289,11 +291,11 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let diagnostics=String::from_utf8_lossy(&stderr);
     if let Some(error) = classify_ssh_stderr(&diagnostics) {
         if error.starts_with("host_key_rejected:") { return Err(error.into()); }
-        let Some(_status) = status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
+        let Some(_status) = status else { return Err(TRANSPORT_TIMEOUT.into()); };
         return Err(error.into());
     }
-    let Some(status)=status else { return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into()); };
-    if !sent || !status.success() { return Err("remote outcome unknown: SSH transport failed".into()); }
+    let Some(status)=status else { return Err(TRANSPORT_TIMEOUT.into()); };
+    if !sent || !status.success() { return Err(TRANSPORT_FAILED.into()); }
     if op == "agent_steps" && stdout.len() >= 512 * 1024 {
         return Err("remote outcome unknown: activity response too large".into());
     }

@@ -213,12 +213,7 @@ pub(in crate::aether::compute) fn execute_restart(
         machines::relocate(&db.conn, &aliases, &fingerprint, vm.nat_ip.as_deref().unwrap_or_default(), new_ip)?;
     }
     for alias in &plan.aliases {
-        let current = machines::get(&db.conn, &alias.id)?.ok_or_else(|| format!("desapareció la cuenta «{}»", alias.id))?;
-        if current.host != new_ip || current.fingerprint != alias.fingerprint || current.user != alias.user
-            || current.trust != MachineTrust::Google || current.state != "active" {
-            return Err(format!("cambió el pin o la identidad de «{}» al arrancar; no se lanzó el trabajo", alias.id));
-        }
-        let checked = equipos::check(db, &current, (io.now)(), io.request)?;
+        let checked = check_after_boot(db, alias, new_ip, io)?;
         if checked.machine.fingerprint != alias.fingerprint || checked.machine.boot_id.is_none()
             || checked.machine.boot_id == alias.boot_id || machines::stops_ms(&db.conn, &alias.id)?.is_none() {
             return Err(format!("no se pudo verificar el nuevo arranque y su autoapagado en «{}»", alias.id));
@@ -230,4 +225,38 @@ pub(in crate::aether::compute) fn execute_restart(
     }
     let next = if plan.shortage.is_some() { " No se lanzó el trabajo. La propuesta de lanzamiento requiere otra confirmación." } else { "" };
     Ok(format!("La VM {} quedó iniciada; comprobé SSH, las identidades fijadas y el autoapagado de {}.{next}", started.name, plan.accounts()))
+}
+
+/// The admin account may be reachable before aether-node serves all linked users.
+/// Retry only a lost *read*, with a new clock sample. Never repeat a power action,
+/// a job, a denied request, a key mismatch, or a malformed node response.
+fn check_after_boot(db: &Store, alias: &AliasPin, ip: &str, io: &Io<'_>) -> Result<equipos::Checked, String> {
+    use crate::aether::compute::ssh::{TRANSPORT_FAILED, TRANSPORT_TIMEOUT};
+    let mut retries = 0;
+    loop {
+        let current = machines::get(&db.conn, &alias.id)?.ok_or_else(|| format!("desapareció la cuenta «{}»", alias.id))?;
+        if current.host != ip || current.fingerprint != alias.fingerprint || current.user != alias.user
+            || current.trust != MachineTrust::Google || current.state != "active" {
+            return Err(format!("cambió el pin o la identidad de «{}» al arrancar; no se lanzó el trabajo", alias.id));
+        }
+        let lost_read = std::cell::Cell::new(false);
+        let result = equipos::check(db, &current, (io.now)(), &|dir, machine, body| {
+            let reply = (io.request)(dir, machine, body);
+            if matches!(body["op"].as_str(), Some("hello" | "probe"))
+                && matches!(reply.as_ref().err().map(String::as_str), Some(TRANSPORT_FAILED | TRANSPORT_TIMEOUT)) {
+                lost_read.set(true);
+            }
+            reply
+        });
+        match result {
+            Ok(checked) => return Ok(checked),
+            Err(why) if !lost_read.get() || retries >= 4 => return Err(format!(
+                "la VM ya arrancó, pero no pude comprobar «{}»: {why}. Comprueba su estado sin reiniciarla de nuevo", alias.id)),
+            Err(_) => {
+                (io.say)(&format!("esperando a que la cuenta «{}» responda tras el arranque", alias.id));
+                if !(io.wait)(Duration::from_secs(4)) { return Err("la VM arrancó; se canceló la comprobación de sus cuentas".into()); }
+                retries += 1;
+            }
+        }
+    }
 }

@@ -7,7 +7,7 @@ fn a_machine_of_the_user_is_recognized_as_people_type_it() {
         "compila en la nube", "Compila esto en la NUBE porfa", "lanza un agente en la nuve que arregle el login", "manda a claude a la vm",
         "como va lo de la nube?", "quiero correr las pruebas en google cloud", "compila el proyecto en google", "usa mi máquina virtual",
         "usa mi maquina virtual para compilar", "un agente en mi maquina remota", "prepara el aether compute", "quiero usar el aether computer",
-        "run an agent in the cloud", "build it on my VM", "trae el resultado de gcp",
+        "run an agent in the cloud", "build it on my VM", "trae el resultado de gcp", "comprueba la instancia con gcloud",
         "todos esto, llevalo a compilar a la maquina virtual",
     ] {
         assert!(named(said), "{said}");
@@ -35,7 +35,8 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(tool["inputSchema"]["required"], serde_json::json!(["action"]));
     assert_eq!(props["action"]["enum"],
-        serde_json::json!(["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"]));
+        serde_json::json!(["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"]));
+    assert!(GUIDE.contains("`restart`") && GUIDE.contains("`run_operation`") && GUIDE.contains("gcloud"));
     assert!(GUIDE.contains("`deliver`") && GUIDE.contains("ONE confirmation card"));
     assert!(GUIDE.contains("`files`") && GUIDE.contains("offline"));
     assert!(GUIDE.contains("release-windows") && GUIDE.contains("Windows"));

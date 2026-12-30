@@ -49,6 +49,8 @@ impl Mark {
 }
 
 pub(in crate::aether::compute) struct Report {
+    /// A fresh launch proposal after a power cycle. Never publish the handoff as a status line.
+    pub resume: Option<Box<super::chat::ResumeLaunch>>,
     pub ok: bool,
     pub text: String,
     pub landed: Option<Landed>,
@@ -65,7 +67,7 @@ pub(in crate::aether::compute) struct Landed {
 }
 
 impl Report {
-    pub(super) fn new(ok: bool, text: String) -> Self { Self { ok, text, landed: None, output: Some(String::new()) } }
+    pub(super) fn new(ok: bool, text: String) -> Self { Self { ok, text, landed: None, resume: None, output: Some(String::new()) } }
 }
 
 /// `branch` is the one the folder had when the job was asked for. `lost` says that Aether closed the job because its
@@ -104,7 +106,7 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let how = if partial { format!("{who} agotó su cuota en la nube tras {}. Esto es lo que dejó a medias", took(r)) }
         else { format!("{who} terminó en la nube en {}", took(r)) };
     let (said, whole, _) = words(db, r, io).unwrap_or_default();
-    let done = |ok, text, landed| Report { ok, text, landed, output: Some(last_lines(&whole)) };
+    let done = |ok, text, landed| Report { ok, text, landed, resume: None, output: Some(last_lines(&whole)) };
     let Some(brought) = brought else {
         return Ok(done(!partial, format!("{how}: no cambió ningún archivo.{said}"), None));
     };
