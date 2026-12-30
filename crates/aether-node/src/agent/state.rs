@@ -235,6 +235,7 @@ impl AgentNode {
         Ok(Some(cancelled))
     }
 
+    #[cfg(test)]
     pub(super) fn unresolved_exists(&self) -> bool {
         let Ok(mut runs) = fs::read_dir(self.root.join("runs")) else { return true; };
         runs.any(|entry| {

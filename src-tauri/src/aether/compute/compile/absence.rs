@@ -109,6 +109,9 @@ fn classify(record: &Record, now: u64, report: bool) -> Option<(Group, String)> 
         if now >= record.plan.run.permit.deadline_ms {
             return Some((Group::Pending, "plazo vencido; falta confirmar si terminó".into()));
         }
+        if let Some(queued) = node::queue_label(record) {
+            return Some((Group::Accepted, format!("último estado observado: {queued}")));
+        }
         return Some((Group::Accepted, "aceptación guardada; estado actual del equipo desconocido".into()));
     }
     match github::Report::read(record) {

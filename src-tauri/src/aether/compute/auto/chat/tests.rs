@@ -157,7 +157,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 
     let view = proposed(&h, &cloud, "Falla con «comillas»\ny con dos líneas");
     assert!(view.cloud_available, "{:?}", view.cloud_note);
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap();
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap();
     assert!(question.contains("lanzar Claude con su handoff en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
     let shown = card(&h);
     assert!(shown.contains("Tarea para Claude: Arregla el parser") && shown.contains("Handoff que sale de este PC: "), "{shown}");
@@ -182,7 +182,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 #[test]
 fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
     let (h, cloud, _) = rig();
-    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap_err();
+    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap_err();
     let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
     assert!(why.contains("no recibe handoffs") && why.contains("no se envió nada") && !why.starts_with("refused"), "{why}");
 
@@ -196,6 +196,55 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
     h.aether.set_plan_mode(true);
     assert_eq!(refused(&view), PLAN_REFUSAL);
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
+    cloud.states.set(vec![(0, "completed")]);
+    let started = Arc::new(Mutex::new(None::<String>));
+    let (far, kept) = (cloud.clone(), started.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_start" { *kept.lock().unwrap() = body["spec"].as_str().map(str::to_owned); }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+
+    let view = proposed(&h, &cloud, "Usa el modelo elegido");
+    let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
+    let chosen_effort = view.efforts.first().and_then(|e| e.first()).cloned();
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), None).unwrap();
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    let shown = card(&h);
+    assert!(shown.contains(&chosen_model), "{shown}");
+    if let Some(effort) = &chosen_effort {
+        assert!(shown.contains(&format!("esfuerzo {effort}")), "{shown}");
+    }
+
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Claude en «nube»"), "{said}");
+    idle(&h);
+    let wire = started.lock().unwrap().take().expect("the agent started");
+    let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
+    assert_eq!(spec.model.as_deref(), Some(chosen_model.as_str()));
+    assert_eq!(spec.effort.as_deref(), chosen_effort.as_deref());
+}
+
+#[test]
+fn warm_cloud_launch_pre_surveys_vm_once_before_choose_cloud_launch() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
+    let view = proposed(&h, &cloud, "Calienta la VM antes de confirmar");
+    h.aether.warm_cloud_launch(&view.id, Some("claude"));
+    let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, None, None).unwrap();
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    assert_eq!(
+        *cloud.seen.borrow(),
+        ["hello nube", "probe nube", "sources nube"],
+        "warm + choose must not duplicate hello/probe/sources"
+    );
 }
 
 #[test]
@@ -702,6 +751,74 @@ fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
     assert!(h.aether.cloud_tabs().unwrap().is_empty());
     assert!(h.aether.open_cloud_tab(&tabs[0]).is_err());
     assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn open_view_surfaces_host_build_mismatch_and_matches_normalized_windows_paths() {
+    use crate::assistant::actions::Terminals;
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+
+    struct MismatchedHost;
+    impl Terminals for MismatchedHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![]) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local") }
+        fn cloud_view(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> {
+            Err(TermError::host_build_mismatch())
+        }
+    }
+
+    let (h, cloud, data) = rig();
+    h.aether.assistant.set_terminals(Arc::new(MismatchedHost));
+    let mut db = Store::open(&data).unwrap();
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let run = cloud.run(&mut db, &Work::agent(Some("codex"), "Revisa").unwrap());
+    let tabs = h.aether.cloud_tabs().unwrap();
+    assert_eq!(tabs.len(), 1);
+    let err = h.aether.open_cloud_tab(&tabs[0]).unwrap_err();
+    assert!(err.contains("misma compilación") && err.contains("sigue registrado"), "{err}");
+
+    // Launch-time open_view failure notifies the user without aborting the approved cloud job.
+    let (h2, cloud2, _) = rig();
+    h2.aether.assistant.set_terminals(Arc::new(MismatchedHost));
+    cloud2.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud2.states.set(vec![(0, "completed")]);
+    asked(&h2, &cloud2, json!({"action":"agent","agent":"codex","task":"Revisa"}));
+    let said = h2.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Codex en «nube»"), "{said}");
+    let warning = notice(&h2, "misma compilación");
+    assert!(warning.contains("sigue trabajando en la nube") && warning.contains("sigue registrado"), "{warning}");
+    idle(&h2);
+
+    // A host reporting a Windows verbatim prefix or different slash style still matches the approved repo root.
+    struct SlashHost(Mutex<Vec<SessionInfo>>);
+    impl Terminals for SlashHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local") }
+        fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+            let bare = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+            let alt = format!(r"\\?\{}", bare.replace('/', "\\"));
+            self.0.lock().unwrap().push(SessionInfo {
+                id: "v-1".into(), program: "cloud".into(), title: title.into(), cwd: alt,
+                linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+                alive: true, exit_code: None, idle_ms: None, agents: vec![],
+            });
+            Ok("v-1".into())
+        }
+    }
+    h.aether.assistant.set_terminals(Arc::new(SlashHost(Mutex::new(Vec::new()))));
+    let opened = h.aether.open_cloud_tab(&tabs[0]).unwrap();
+    assert_eq!(opened.id, "v-1");
+    assert_eq!(opened.linked_session_id, Some(format!("cloud-{}", run.id())));
 }
 
 #[test]
@@ -1407,4 +1524,36 @@ fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_c
     assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "instances".into(), "start".into()])));
     assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
     assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
+}
+
+#[test]
+fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct_missions() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    cloud.leaves(&[("src/parallel.rs", "pub fn parallel() -> bool { true }\n")]);
+
+    asked(&h, &cloud, json!({"action": "agent", "agent": "claude", "task": "Arregla el bug"}));
+    h.aether.say("sí").unwrap();
+    until("first agent running", || {
+        cloud.seen.borrow().iter().any(|op| op == "agent_status nube").then_some(())
+    });
+
+    asked(&h, &cloud, json!({"action": "agent", "agent": "codex", "task": "Arregla el bug"}));
+    h.aether.say("sí").unwrap();
+    until("two concurrent cloud threads", || {
+        let running = h.aether.background.running();
+        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:"))).then_some(())
+    });
+
+    let status = answered(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains("2 en marcha"), "{status}");
+    assert!(status.contains("Claude en «nube»") && status.contains("Codex en «nube»"), "{status}");
+
+    cloud.states.set(vec![(0, "completed")]);
+    idle(&h);
+
+    let missions = h.aether.missions.lock().unwrap();
+    assert_eq!(missions.len(), 2, "both concurrent agents must deliver distinct local missions");
+    assert_ne!(missions[0].request.plan.branch, missions[1].request.plan.branch);
+    assert_ne!(missions[0].request.plan.path, missions[1].request.plan.path);
 }

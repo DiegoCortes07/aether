@@ -2995,3 +2995,53 @@ fn a_diff_the_user_just_accepted_on_its_card_is_not_drawn_again() {
     log.push_diff("--- a/y.js\n+++ b/y.js\n-viejo\n+nuevo");
     assert_eq!(shown(&log), 2, "one that nobody was shown is drawn");
 }
+
+#[test]
+fn push_background_shifts_details_indices_and_aligns_reply_expansions() {
+    let mut log = Log::default();
+    log.push(Entry::User("pregunta".into()));
+    log.apply(&say("primera respuesta", true));
+    log.details.answer_meta.insert(1, details::AnswerMeta { model: Some("gpt-5".into()), ..Default::default() });
+    log.apply(&AetherEvent::Confirm {
+        title: "aether_dispatch_mission".into(),
+        what: "lanzar en nube".into(),
+        danger: vec![],
+        parts: vec![],
+        question: "¿Lo hago?".into(),
+        expires_at: 1,
+    });
+    log.details.picked = Some(2);
+    log.details.user_expanded.insert(2);
+
+    log.push_background_say("aviso en segundo plano");
+
+    assert_eq!(log.entries().count(), 4);
+    assert!(matches!(log.entries().nth(2), Some(Entry::Aether { text, is_final: true }) if text == "aviso en segundo plano"));
+    assert!(matches!(log.entries().nth(3), Some(Entry::Confirm { .. })));
+    assert_eq!(log.details.answer_meta.get(&1).and_then(|m| m.model.as_deref()), Some("gpt-5"));
+    assert_eq!(log.details.picked, Some(3));
+    assert!(log.details.user_expanded.contains(&3) && !log.details.user_expanded.contains(&2));
+    assert_eq!(log.details.replies.len(), 2);
+
+    // Also preserves shifted indices while a streaming draft sits at the back.
+    let mut streaming = Log::default();
+    streaming.push(Entry::User("hola".into()));
+    streaming.apply(&AetherEvent::SayDelta { text: "borrador".into() });
+    streaming.details.picked = Some(1);
+    streaming.push_background_say("nota de la nube");
+    assert_eq!(streaming.details.picked, Some(2));
+    assert!(matches!(streaming.entries().nth(1), Some(Entry::Aether { text, is_final: true }) if text == "nota de la nube"));
+    assert!(matches!(streaming.entries().nth(2), Some(Entry::Aether { text, is_final: false }) if text == "borrador"));
+    assert_eq!(streaming.details.replies.len(), 1);
+}
+
+#[test]
+fn recipient_rows_handles_multibyte_and_wide_glyphs_at_narrow_widths_without_panicking() {
+    let line = "✦ agente · 🚀órbita 日本 (t-9999)";
+    for room in 1..=40 {
+        let rows = recipient_rows(line, room, base());
+        assert!(!rows.is_empty(), "room={room}");
+        let joined: String = rows.iter().flat_map(|spans| spans.iter().map(|s| s.content.as_ref())).collect();
+        assert!(joined.contains("│ "), "room={room}: {joined}");
+    }
+}

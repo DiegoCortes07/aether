@@ -55,6 +55,12 @@ struct Route {
     /// Marks a non-interactive automated repair turn inside Cloud Delivery.
     #[serde(default, skip_serializing_if = "is_false")]
     repair: bool,
+    /// Optional model override for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Optional reasoning effort for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
@@ -69,7 +75,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
-        handoff: saved.handoff.clone(), repair: saved.repair,
+        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(),
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -116,11 +122,19 @@ pub(super) struct Task<'a> {
     pub handoff: Option<&'a str>,
     /// Non-interactive automated repair turn inside Cloud Delivery.
     pub repair: bool,
+    /// Optional model override chosen for this run.
+    pub model: Option<&'a str>,
+    /// Optional reasoning effort chosen for this run.
+    pub effort: Option<&'a str>,
 }
 
 /// The exact task the machine would receive. It writes nothing.
 pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<AgentSpec,String> {
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    spec_with_id(db, project, task, None, now)
+}
+
+pub(super) fn spec_with_id(db:&Store, project:&str, task:&Task<'_>, id:Option<&str>, now:u64) -> Result<AgentSpec,String> {
+    let id = id.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
     let latest = now.saturating_add(remote::EXPIRY).saturating_add(4 * 60 * 60 * 1000);
     let deadline = remote::deadline(&db.conn, task.machine, now, latest, 30)?;
     let mut spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
@@ -131,24 +145,40 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
     if task.repair {
         spec = spec.with_repair(true);
     }
+    if let Some(model) = task.model {
+        spec = spec.with_model(model).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+    }
+    if let Some(effort) = task.effort {
+        spec = spec.with_effort(effort).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+    }
     Ok(spec)
 }
 
 pub(super) fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, now:u64) -> Result<Record,String> {
-    record(db, repo, project, task, None, now)
+    record_with_id(db, repo, project, task, None, None, now)
+}
+
+pub(super) fn propose_with_id(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, id:Option<&str>, now:u64) -> Result<Record,String> {
+    record_with_id(db, repo, project, task, id, None, now)
 }
 
 fn record(
     db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, previous:Option<(Target, continuation::Binding)>, now:u64,
 ) -> Result<Record,String> {
+    record_with_id(db, repo, project, task, None, previous, now)
+}
+
+fn record_with_id(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, id:Option<&str>, previous:Option<(Target, continuation::Binding)>, now:u64,
+) -> Result<Record,String> {
     machines::initialize(&db.conn)?;
-    let spec = spec(db, project, task, now)?;
+    let spec = spec_with_id(db, project, task, id, now)?;
     let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
     let continuation = if let Some((old, binding)) = previous {
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -174,7 +204,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.

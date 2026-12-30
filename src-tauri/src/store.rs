@@ -102,16 +102,20 @@ impl EventStore {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn note_mirror(&self, progress: MirrorProgress) {
-        self.state.lock().unwrap().mirror = Some(progress);
+        self.lock_state().mirror = Some(progress);
     }
 
     pub(crate) fn mirror_progress(&self) -> Option<MirrorProgress> {
-        self.state.lock().unwrap().mirror
+        self.lock_state().mirror
     }
 
     pub fn push(&self, mut event: AgentEvent) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let key = (event.agent, event.session_id.clone());
         let project = event.project.as_ref().filter(|p| !p.trim().is_empty()).cloned()
             .or_else(|| state.projects.get(&key).map(|(p, _)| p.clone()));
@@ -142,7 +146,7 @@ impl EventStore {
 
     /// Timestamp of the oldest event kept for a Claude session, or None when it has none.
     pub fn earliest_ts(&self, session_id: &str) -> Option<u64> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         state.events.iter()
             .filter(|e| e.agent == crate::model::Agent::Claude && e.session_id == session_id)
             .map(|e| e.ts)
@@ -152,9 +156,16 @@ impl EventStore {
     /// The hidden set every reader of this store goes through; hand it to `Memory::attach_hidden`.
     pub fn hidden(&self) -> Hidden { self.hidden.clone() }
 
+    /// Cheap monotonic `(epoch_gen, sequence)` version covering every push, clear and epoch rebase
+    /// (including direct local pushes such as cloud live feeds that bypass the observer pipe).
+    pub fn version(&self) -> (u64, u64) {
+        let state = self.lock_state();
+        (state.epoch_gen, state.sequence)
+    }
+
     /// Shared oldest-first snapshot of visible events, rebuilt only when events or hidden flags change.
     pub fn snapshot_arc(&self) -> Arc<Vec<AgentEvent>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let hidden_ver = self.hidden.version();
         if let Some((epoch_gen, seq, ver, ref cached)) = state.snapshot {
             if epoch_gen == state.epoch_gen && seq == state.sequence && ver == hidden_ver {
@@ -170,7 +181,7 @@ impl EventStore {
     /// Oldest-first snapshot of what is listed: events of hidden sessions are left out (they stay in the ring, so
     /// showing the agent again restores them). `read_page` is the raw transport and is not filtered.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         let hidden_ver = self.hidden.version();
         if let Some((epoch_gen, seq, ver, ref cached)) = state.snapshot {
             if epoch_gen == state.epoch_gen && seq == state.sequence && ver == hidden_ver {
@@ -182,19 +193,19 @@ impl EventStore {
 
     /// Current high-water cursor without cloning any event records.
     pub fn highwater(&self) -> EventCursor {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         state.cursor(state.sequence)
     }
 
     #[cfg(test)]
     pub(crate) fn has_cached_snapshot(&self) -> bool {
-        self.state.lock().unwrap().snapshot.is_some()
+        self.lock_state().snapshot.is_some()
     }
 
     /// Who each session of `ids` is, hidden ones included: what its newest event says, for the lists that name what the
     /// user hid. No message, tool or path of its work: only the agent, its source, its project and when.
     pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, Identity> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         let mut found = HashMap::new();
         for event in state.events.iter().rev() {
             if found.len() == ids.len() { break; }
@@ -208,12 +219,12 @@ impl EventStore {
     }
 
     pub(crate) fn recent_visible_projects(&self, limit: usize) -> std::collections::BTreeSet<String> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         self.hidden.recent_visible_projects(&state.events, limit)
     }
 
     pub fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.events.clear();
         state.mirror = None;
         state.projects.clear();
@@ -235,7 +246,7 @@ impl EventStore {
         if !(1..=MAX_EVENT_PAGE_SIZE).contains(&limit) {
             return Err(PageLimitError);
         }
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         // Sequence just before the oldest retained event; avoids highwater + 1
         // overflow and makes a cursor at this exact boundary valid.
         let before_oldest = state.sequence - state.events.len() as u64;

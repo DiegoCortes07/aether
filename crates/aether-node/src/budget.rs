@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const FILE: &str = "budget.json";
+pub(crate) const EXECUTION_FILE: &str = "execution-budget.json";
 const CLOCK: &str = "permit clock unavailable or inconsistent";
 const EXPIRED: &str = "attempt permit expired";
 
@@ -47,6 +48,8 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn boot_ms(self) -> u64 { self.boot_ms }
+
     /// The caller already verified the gate's skew threshold. The timestamp
     /// from the controller can shorten the lease, never extend it.
     pub(crate) fn capture(sent_ms: Option<u64>) -> Result<Self, String> {
@@ -126,19 +129,36 @@ impl Budget {
     pub(crate) fn issue(
         origin: Option<Origin>, run: &Run, attempt: u32, digest: &str, boot: &str,
     ) -> Result<Self, String> {
+        Self::issue_with_deadline(origin, run, attempt, digest, boot, run.permit.deadline_ms)
+    }
+
+    pub(crate) fn issue_with_deadline(
+        origin: Option<Origin>, run: &Run, attempt: u32, digest: &str, boot: &str, deadline_ms: u64,
+    ) -> Result<Self, String> {
         let origin = match origin { Some(start) => start, None => Origin::capture(None)? };
         let seal = Seal::bind(origin, &run.id, attempt, digest, boot)?;
-        Self::from_seal(seal, run)
+        Self::from_seal_with_deadline(seal, run, deadline_ms)
     }
 
     fn from_seal(seal: Seal, run: &Run) -> Result<Self, String> {
+        Self::from_seal_with_deadline(seal, run, run.permit.deadline_ms)
+    }
+
+    fn from_seal_with_deadline(seal: Seal, run: &Run, deadline_ms: u64) -> Result<Self, String> {
         let ceiling = run.recipe.limits.time_secs.min(run.permit.limits.time_secs);
-        let window = Window::new(seal.origin, run.permit.deadline_ms, ceiling)?;
+        let window = Window::new(seal.origin, run.permit.deadline_ms.min(deadline_ms), ceiling)?;
         Ok(Self { seal, window })
     }
 
+    pub(crate) fn origin_wall_ms(&self) -> u64 { self.seal.origin.wall_ms }
+    pub(crate) fn origin_boot_ms(&self) -> u64 { self.seal.origin.boot_ms }
+
     pub(crate) fn publish(&self, dir: &Path) -> Result<(), String> {
         write_json_atomic(dir, FILE, &self.seal)
+    }
+
+    pub(crate) fn publish_execution(&self, dir: &Path) -> Result<(), String> {
+        write_json_atomic(dir, EXECUTION_FILE, &self.seal)
     }
 
     pub(crate) fn load(
@@ -147,6 +167,41 @@ impl Budget {
         let seal: Seal = read_json(&dir.join(FILE))?;
         if !seal.matches(&run.id, attempt, digest, boot) { return Err(CLOCK.into()); }
         Self::from_seal(seal, run)
+    }
+
+    /// Validates the admission boot seal without enforcing execution-window expiry
+    /// so queued builds can verify kernel boot continuity across queue waits.
+    pub(crate) fn load_admission(
+        dir: &Path, run: &Run, attempt: u32, digest: &str, boot: &str,
+    ) -> Result<Origin, String> {
+        let seal: Seal = read_json(&dir.join(FILE))?;
+        if !seal.matches(&run.id, attempt, digest, boot) { return Err(CLOCK.into()); }
+        Ok(seal.origin)
+    }
+
+    /// Loads the active execution budget: verifies the admission boot seal and,
+    /// when a promoted build has an immutable `execution-budget.json`, uses its
+    /// promotion clock domain clamped to any optional VM stop ceiling.
+    pub(crate) fn load_active(
+        dir: &Path, run: &Run, attempt: u32, digest: &str, boot: &str, stop_cap_ms: Option<u64>,
+    ) -> Result<Self, String> {
+        let admission_seal: Seal = read_json(&dir.join(FILE))?;
+        if !admission_seal.matches(&run.id, attempt, digest, boot) { return Err(CLOCK.into()); }
+        let exec_path = dir.join(EXECUTION_FILE);
+        let seal = if super::path_present_or_unavailable(&exec_path) {
+            let exec_seal: Seal = read_json(&exec_path)?;
+            if !exec_seal.matches(&run.id, attempt, digest, boot) { return Err(CLOCK.into()); }
+            exec_seal
+        } else {
+            admission_seal
+        };
+        let deadline = stop_cap_ms.map_or(run.permit.deadline_ms, |cap| run.permit.deadline_ms.min(cap));
+        Self::from_seal_with_deadline(seal, run, deadline)
+    }
+
+    /// Monotonic-backed current timestamp derived from a sealed admission origin.
+    pub(crate) fn current_ms(origin: Origin) -> Result<u64, String> {
+        origin.current(boot_ms()?, clock_ms().ok_or(CLOCK)?)
     }
 
     /// Use for admission, approval rechecks and supervision even when silent.

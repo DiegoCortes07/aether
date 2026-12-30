@@ -685,7 +685,7 @@ impl Attached {
         if bare {
             // At the right of the tabs, in the room they leave: what the status bar would say that one needs, then the
             // way back to AETHER's mark, which is the first to go; what still does not fit is cut at its end.
-            let room = area.width.saturating_sub(tabs_width + 1);
+            let room = area.width.saturating_sub(tabs_width.saturating_add(1));
             let tail = self.tail();
             let mut marked = tail.clone();
             marked.extend([Span::raw("   "), Span::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)), Span::raw(" ")]);

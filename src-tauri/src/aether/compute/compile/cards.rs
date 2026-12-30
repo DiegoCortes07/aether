@@ -1,24 +1,24 @@
 use super::*;
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
-fn phase(r: &Record, now: u64) -> &'static str {
+fn phase(r: &Record, now: u64) -> Cow<'static, str> {
     if let Some(done) = r.outcome {
-        return match done {
+        return Cow::Borrowed(match done {
             Outcome::Failed if node::permit_timeout(r) => "venció el plazo del permiso",
             Outcome::Failed if node::idle_timeout(r) => "detenida por inactividad",
             Outcome::Passed if r.plan.run.destination != github::DESTINATION => "receta finalizada con éxito",
             Outcome::Passed => "verificada", Outcome::Failed => "falló",
             Outcome::Incomplete if super::super::loss::closed_by_user(r) => "cierre local sin resultado",
             Outcome::Incomplete => "incompleta", Outcome::Refused => "rechazada", Outcome::Cancelled => "cancelada",
-        };
+        });
     }
-    if r.stop_requested { return "parada solicitada; final por confirmar"; }
+    if r.stop_requested { return Cow::Borrowed("parada solicitada; final por confirmar"); }
     match r.phase {
-        Phase::Proposed if r.plan.expires_ms <= now => "propuesta vencida",
-        Phase::Proposed => "espera tu confirmación",
-        Phase::Offered | Phase::Uncertain => "envío sin confirmar; no lo repitas",
-        Phase::Active => "enviada",
-        Phase::Ended => "sin veredicto",
+        Phase::Proposed if r.plan.expires_ms <= now => Cow::Borrowed("propuesta vencida"),
+        Phase::Proposed => Cow::Borrowed("espera tu confirmación"),
+        Phase::Offered | Phase::Uncertain => Cow::Borrowed("envío sin confirmar; no lo repitas"),
+        Phase::Active => node::queue_label(r).map_or(Cow::Borrowed("enviada"), Cow::Owned),
+        Phase::Ended => Cow::Borrowed("sin veredicto"),
     }
 }
 
@@ -52,10 +52,10 @@ pub(super) fn list(db: &Store, project: &str, now: u64) -> Result<String, String
     Ok(out)
 }
 
-fn list_phase(record: &Record, now: u64) -> Result<&'static str, String> {
+fn list_phase(record: &Record, now: u64) -> Result<Cow<'static, str>, String> {
     if record.plan.run.destination == github::DESTINATION && record.phase == Phase::Active && !record.stop_requested {
         if let Some(report) = github::Report::read(record)? {
-            return Ok(if report.state.complete() { "terminó · faltan resultados" } else { remote(Some(report.state)) });
+            return Ok(Cow::Borrowed(if report.state.complete() { "terminó · faltan resultados" } else { remote(Some(report.state)) }));
         }
     }
     Ok(phase(record, now))
@@ -255,6 +255,16 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             if node::idle_limited(run) {
                 out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
             }
+            if super::super::machines::has_cap(&db.conn, &run.destination, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false) {
+                let active = target.active_count(&db.conn)?;
+                if active >= aether_run::MAX_CONCURRENT_BUILDS {
+                    let _ = write!(
+                        out,
+                        "\nCola en la VM: {active} en curso/cola (máx. {} a la vez); al confirmar entrará en cola FIFO.",
+                        aether_run::MAX_CONCURRENT_BUILDS
+                    );
+                }
+            }
             let _ = write!(out, "\nOpcional: comprobar el commit, el entorno y la disponibilidad por SSH. Envía la receta y sus identificadores; no inicia la compilación.\n/compilar comprobar {id} {key} {} equipo", target.user);
             let description = match run.recipe.name.as_str() {
                 "release" => "solo binarios, no pruebas",
@@ -285,6 +295,7 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
             Some("project_not_allowed" | "recipe_not_allowed") => "El equipo no admite ese proyecto o receta. Revisa la política del nodo.",
             Some("permit_expired") => "El permiso venció antes de iniciar el trabajo. Para intentarlo de nuevo, prepara otra propuesta.",
             Some("worker_busy") => "El equipo ya tiene otro intento pendiente. No repitas esta propuesta ni asumas que está libre. Comprueba /compilar destinos y el estado de cualquier trabajo que conozcas; solo después prepara una propuesta local nueva y confírmala si sigue vigente.",
+            Some("build_queue_full") => "La cola de compilaciones del equipo está llena. Espera a que termine alguna compilación y vuelve a intentarlo.",
             Some("build_environment_unavailable") => "Revisa las herramientas y la caché sin conexión del proyecto. El trabajo no se inició.",
             Some("target_volume_below_safe_free_space") => "No se pudieron confirmar 40 GiB libres en el equipo. Revisa el disco; no se inició el trabajo.",
             Some("node_disallows_retries_effects_and_unsupported_limits") => "Este nodo no admite los límites solicitados. Revisa su versión. No se lanzó con menos protección.",

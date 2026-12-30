@@ -62,6 +62,11 @@ pub(super) fn bound_target(r: &Record) -> Result<Target, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Contents { pub sha256:String, pub bytes:u64, pub commits:usize }
 
+fn concurrent_uploads(db: &rusqlite::Connection, machine: &str) -> bool {
+    machines::has_cap(db, machine, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false)
+        || machines::has_cap(db, machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false)
+}
+
 /// Sends the code of a job whose card showed these contents. A cut is resumed with the same id; if it cannot be
 /// finished, it is closed here so it does not hold the machine: nothing runs from an upload.
 #[allow(clippy::too_many_arguments)]
@@ -75,9 +80,12 @@ pub(super) fn transfer(
     let saved = route(&r)?;
     // A pack has its own manifest and names the account's default agent, not
     // necessarily the requested one. Pin everything else, including the exact
-    // machine revision checked at launch. reserve checks it again at claim.
+    // machine revision checked at launch (except benign probe bumps on concurrent nodes).
     approved.wire_sha.clone_from(&saved.target.wire_sha);
     approved.profile.clone_from(&saved.target.profile);
+    if concurrent_uploads(&db.conn, &approved.machine) && approved.manual_window.is_none() {
+        approved.machine_revision = saved.target.machine_revision;
+    }
     if saved.target != approved {
         db.request_stop(&r,now())?;
         return Err(CHANGED.into());
@@ -108,15 +116,21 @@ pub(super) fn transfer(
 /// Keep the proposal's pinned account valid through confirmation or resumption.
 pub(super) fn before_probe(db:&mut Store, machine:&str, now:u64) -> Result<UploadLock,String> {
     let guard = probe_lock(db, machine)?;
+    let concurrent = concurrent_uploads(&db.conn, machine);
     for r in db.history(None,super::store::History::Transfer)? {
         if r.phase == Phase::Ended || r.plan.run.destination != machine { continue; }
-        let _lock = exclusive(db, &r)?;
+        let _lock = match exclusive(db, &r) {
+            Ok(lock) => lock,
+            Err(_) if concurrent => continue,
+            Err(err) => return Err(err),
+        };
         // A pending proposal could have been confirmed while we waited for the snapshot.
         let current = db.lookup(&r.plan.run.project, r.id())?;
         if current.phase == Phase::Ended { continue; }
         let deadline = current.plan.run.permit.deadline_ms;
         if current.phase == Phase::Proposed && now >= current.plan.expires_ms.min(deadline) { continue; }
         if now < deadline {
+            if concurrent { continue; }
             return Err(format!("«{machine}» tiene un envío pendiente. Revisa /equipos enviar lista en el proyecto del envío."));
         }
         // Only an expired, already admitted upload can leave a stale occupied slot.
@@ -137,8 +151,16 @@ fn probe_lock(db:&Store, machine:&str) -> Result<UploadLock,String> {
     let path = db.dir.join(format!(".upload-probe-{}.lock", sha256(machine.as_bytes())));
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(path).map_err(|_| "no se pudo bloquear el envío")?;
-    lock.try_lock().map_err(|_| "otra ventana está comprobando el equipo; inténtalo de nuevo")?;
-    Ok(UploadLock(lock))
+    let attempts = if concurrent_uploads(&db.conn, machine) { 60 } else { 1 };
+    for attempt in 0..attempts {
+        if lock.try_lock().is_ok() {
+            return Ok(UploadLock(lock));
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Err("otra ventana está comprobando el equipo; inténtalo de nuevo".into())
 }
 
 impl Drop for UploadLock {
@@ -282,7 +304,9 @@ fn transmit(db:&mut Store, mut r:Record, saved:Route, pack:pack::Package,
         let rid = r.revision;
         let message = frame(m,rid,offset,chunk);
         let machine = saved.target.for_upload(&db.conn,&r.plan.run)?;
-        if machine.revision!=saved.target.machine_revision || machine.state!="active"
+        let rev_changed = machine.revision != saved.target.machine_revision
+            && (!concurrent_uploads(&db.conn, &m.machine) || saved.target.manual_window.is_some());
+        if rev_changed || machine.state!="active"
             || now()>=m.expires_ms || db.lookup(&m.project,&m.run)?.revision!=rid { return Err(CHANGED.into()); }
         let reply = match request(&db.dir,&machine,&message) {
             Ok(v) => v,

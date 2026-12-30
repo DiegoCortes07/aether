@@ -315,14 +315,24 @@ impl Store {
         let digest = sha256(body.as_bytes());
         let run = &plan.run;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-        let previous: Option<String> = tx.query_row(
-            "SELECT r.run_id FROM runs r JOIN run_specs s USING(spec_sha) WHERE r.project_id=?1
-             AND r.commit_sha=?2 AND r.destination=?3 AND r.recipe=?4 AND r.state!='ended'
-             AND (r.state!='proposed' OR s.expires_ms>?5) LIMIT 1",
-            params![run.project, run.source_sha, run.destination, run.recipe.name, now], |r| r.get(0)
-        ).optional().map_err(error)?;
-        if let Some(id) = previous {
-            return Err(format!("ya hay una solicitud para ese destino y commit: {id}; consulta su estado antes de repetirla"));
+        let allow_concurrent = if aether_run::agent::recipe_profile(&run.recipe.name).is_some() {
+            super::machines::has_cap(&tx, &run.destination, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false)
+        } else if run.recipe.name == "source-pack" {
+            super::machines::has_cap(&tx, &run.destination, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false)
+                || super::machines::has_cap(&tx, &run.destination, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false)
+        } else {
+            false
+        };
+        if !allow_concurrent {
+            let previous: Option<String> = tx.query_row(
+                "SELECT r.run_id FROM runs r JOIN run_specs s USING(spec_sha) WHERE r.project_id=?1
+                 AND r.commit_sha=?2 AND r.destination=?3 AND r.recipe=?4 AND r.state!='ended'
+                 AND (r.state!='proposed' OR s.expires_ms>?5) LIMIT 1",
+                params![run.project, run.source_sha, run.destination, run.recipe.name, now], |r| r.get(0)
+            ).optional().map_err(error)?;
+            if let Some(id) = previous {
+                return Err(format!("ya hay una solicitud para ese destino y commit: {id}; consulta su estado antes de repetirla"));
+            }
         }
         tx.execute("INSERT INTO run_specs(spec_sha,body,expires_ms) VALUES(?1,?2,?3)", params![digest,body,expires]).map_err(error)?;
         tx.execute("INSERT INTO runs(run_id,project_id,spec_sha,destination,commit_sha,recipe,state,created_ms,changed_ms)

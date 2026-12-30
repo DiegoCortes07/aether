@@ -188,6 +188,9 @@ pub(super) struct Session {
     /// so an agent hidden from this client (`/hide`, `d` on the radar, AETHER's `hide_agent`) is in it before the
     /// database is read again: comparing with what the panels last saw is what tells them to read the events again.
     hidden_seen: Mutex<std::collections::HashSet<String>>,
+    /// Last `(epoch_gen, sequence)` returned by `mirror`, so direct `EventStore` pushes (e.g. cloud live feeds)
+    /// trigger an immediate sidebar rebuild even when the observer pipe counters have not moved.
+    events_seen: Mutex<(u64, u64)>,
     /// What the direct API keys spent, refreshed off the UI thread by `db_poller` (`SPEND_POLL`).
     spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>>,
     /// Background reader for read-only hidden-agents and direct-API spend queries so `mirror()` and `hud()` never touch SQLite on the UI thread.
@@ -337,7 +340,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>> = Arc::default();
     let db_poller = start_db_poller(root.memory_path(), events.clone(), spend.clone());
 
-    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, hidden_seen: Mutex::default(), spend, db_poller, clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, hidden_seen: Mutex::default(), events_seen: Mutex::new((0, 0)), spend, db_poller, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -398,9 +401,16 @@ impl Session {
         });
         let now = collector::now_ms();
         let coverage = coverage_from_report(report.as_ref(), now);
+        let version = self.events.version();
+        let events_changed = {
+            let mut seen = self.events_seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = *seen != version;
+            *seen = version;
+            changed
+        };
         // Whoever changed the set, another process through `db_poller` or this client through the shared set.
         let hidden_changed = self.events.hidden().sync_seen(&mut self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner));
-        let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
+        let events = (events_changed || hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
         Mirror { key, coverage, offset_min: local_offset_min(), events }
     }
 

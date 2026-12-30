@@ -167,7 +167,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
     let id = programs::session(&spec.profile, &dir.join("agent.log"))?;
     if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
     // Validate the mounts before interrupting the worker. Rebuild them at the launch fence.
-    programs::interactive(&spec.profile, &program, &node.root, &dir.join("checkout"), &id)?;
+    programs::interactive(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &dir.join("checkout"), &id)?;
     reserve(&node, run, digest, visit, Path::new(&home()))?;
     let previous = unit_name(run, 1);
     let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &previous], 10);
@@ -180,7 +180,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         let (latest, _) = fresh.checked_terminal(run, digest)?;
         if latest.state != "attended" || latest.visit != visit { return Err("visit stopped".into()); }
         programs::prepare_home(Path::new(&home()), &spec.profile, &program, true)?;
-        let command = programs::interactive(&spec.profile, &program, &node.root, &dir.join("checkout"), &id)?;
+        let command = programs::interactive(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &dir.join("checkout"), &id)?;
         pty::serve_guarded(command, &socket(run, visit), fence)
     })();
     finish(&node, run, digest, visit, result.as_ref().ok().copied())?;

@@ -3,7 +3,7 @@
 use super::{
     checkout::{OutputStamp, MAX_OUTPUT, release_outputs},
     private_state::{private_regular, read_tail, safe_directory_chain},
-    receipt_matches, owner_matches_policy, read_json, lock, Backend, Identity, Node, Receipt,
+    receipt_matches, owner_matches_policy, read_json, worker_lock, Backend, Identity, Node, Receipt,
 };
 use serde_json::{json, Value};
 use std::{
@@ -24,7 +24,7 @@ fn sealed<B: Backend>(
     if !super::valid_run_id(run) || attempt == 0 || epoch == 0 || !super::lower_hex(spec_sha, 64) {
         return Err("invalid_storage_identity");
     }
-    let guard = lock(&node.state_dir.join("serve.lock")).map_err(|_| "state_busy")?;
+    let guard = worker_lock(&node.state_dir.join("serve.lock")).map_err(|_| "state_busy")?;
     let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
     if !safe_directory_chain(&node.state_dir, &dir) { return Err("attempt_unavailable"); }
     let owner: Identity = read_json(&dir.join("owner.json")).map_err(|_| "attempt_unavailable")?;

@@ -56,10 +56,25 @@ pub(super) fn busy(db: &Connection, current: &Target) -> Result<bool, String> {
 }
 
 pub(super) fn capacity(db: &Connection, current: &Target, project: &str) -> Result<Capacity, String> {
+    let agent_concurrent = current.role == Role::Agent
+        && machines::has_cap(db, &current.machine, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false);
+    let build_queued = current.role == Role::Build
+        && machines::has_cap(db, &current.machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false);
     let mut result = Capacity::Clear;
     Store::visit_occupied(db, |record| {
+        if record.plan.run.recipe.name == "source-pack" && (agent_concurrent || build_queued) {
+            return Ok(());
+        }
         let blocked = match frozen_target(record)? {
-            Some(target) => frozen_blocks(current, &target),
+            Some(target) => {
+                if (agent_concurrent && target.role == Role::Agent)
+                    || (build_queued && target.role == Role::Build)
+                {
+                    false
+                } else {
+                    frozen_blocks(current, &target)
+                }
+            }
             None => record.plan.run.destination == current.machine || legacy_blocks(db, record.id(), current)?,
         };
         if blocked {
@@ -74,6 +89,25 @@ pub(super) fn capacity(db: &Connection, current: &Target, project: &str) -> Resu
         Ok(())
     }).map_err(|_| INVALID.to_string())?;
     Ok(result)
+}
+
+/// Count unresolved non-transfer runs currently tracked against the same physical target/role.
+pub(super) fn active_count(db: &Connection, current: &Target) -> Result<usize, String> {
+    let mut count = 0usize;
+    Store::visit_occupied(db, |record| {
+        if record.plan.run.recipe.name == "source-pack" {
+            return Ok(());
+        }
+        let matches = match frozen_target(record)? {
+            Some(target) => frozen_blocks(current, &target),
+            None => record.plan.run.destination == current.machine || legacy_blocks(db, record.id(), current)?,
+        };
+        if matches {
+            count += 1;
+        }
+        Ok(())
+    }).map_err(|_| INVALID.to_string())?;
+    Ok(count)
 }
 
 #[cfg(test)]

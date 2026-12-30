@@ -15,10 +15,11 @@ use std::{
 const MAX_PACK: u64 = 100 * 1024 * 1024;
 const MAX_CHUNK: usize = 512 * 1024;
 const MAX_COPY_ENTRIES: usize = 1_000_000;
-const MAX_ACTIVE_UPLOADS: usize = 2;
-const MAX_ACTIVE_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS: usize = 8;
+const MAX_ACTIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_STAGING_ENTRIES: usize = 4096;
 const MAX_GIT_SECONDS: u64 = 60;
+const LOCK_WAIT_SECS: u64 = 5;
 const MAX_EXPIRY_MS: u64 = 60 * 60 * 1000;
 const MAX_SOURCES: usize = 64;
 const UPLOAD_ERROR: &str = "incoming pack was rejected or could not be safely verified";
@@ -86,16 +87,19 @@ pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Up
     let project_dir = incoming.join(&upload.project);
     ensure_child_dir(&incoming, &project_dir)?;
     let guard_path = incoming.join("lock");
-    check_lock_file(&guard_path)?;
-    let _guard = super::lock(&guard_path)?;
+    let meta_guard = lock_wait(&guard_path, Duration::from_secs(LOCK_WAIT_SECS))?;
     prune_expired(&incoming, now_ms)?;
 
     let stage = project_dir.join(&upload.run);
     if !path_present(&stage)? {
         if upload.offset != 0 { return Err(UPLOAD_ERROR.into()); }
         ensure_quota(&incoming, &stage, upload.bytes)?;
+        ensure_child_dir(&project_dir, &stage)?;
+    } else {
+        safe_dir(&stage)?;
     }
-    ensure_child_dir(&project_dir, &stage)?;
+    ensure_child_dir(&incoming, &incoming.join(".import-locks"))?;
+    let _stage_guard = lock_wait(&stage.join(".upload.lock"), Duration::from_secs(LOCK_WAIT_SECS))?;
     clear_stale_atomic(&stage, ".upload.json.new")?;
     clear_stale_atomic(&stage, ".upload.json.update")?;
     let state_path = stage.join("upload.json");
@@ -114,9 +118,14 @@ pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Up
         }
         _ => return Err(UPLOAD_ERROR.into()),
     };
+    // Release global metadata lock before streaming chunks or running Git import.
+    drop(meta_guard);
 
     if state.complete {
-        if !verified_import(root, &imported_path(root, &state.project, &state.commit), &record_from(&state)) { return Err(UPLOAD_ERROR.into()); }
+        if !verified_existing_import(root, &imported_path(root, &state.project, &state.commit),
+            &state.machine, &state.role, &state.project, &state.commit) {
+            return Err(UPLOAD_ERROR.into());
+        }
         let pack_path = stage.join("pack.bin");
         if path_present(&pack_path)? { check_regular(&pack_path)?; fs::remove_file(&pack_path).map_err(|_| UPLOAD_ERROR)?; super::sync_dir(&stage)?; }
         return Ok(ack(&state));
@@ -260,18 +269,23 @@ fn probe(root: &Path, mirror: &Path, upload: &Upload) -> Result<Value, String> {
     if !path_present(&project)? { return Ok(probe_ack(upload, 0, false)); }
     safe_dir(&project)?;
     let guard_path = incoming.join("lock");
-    check_lock_file(&guard_path)?;
-    let _guard = super::lock(&guard_path)?;
+    let meta_guard = lock_wait(&guard_path, Duration::from_secs(LOCK_WAIT_SECS))?;
     let stage = project.join(&upload.run);
     if !path_present(&stage)? { return Ok(probe_ack(upload, 0, false)); }
     safe_dir_chain(root, &stage)?;
+    ensure_child_dir(&incoming, &incoming.join(".import-locks"))?;
+    let _stage_guard = lock_wait(&stage.join(".upload.lock"), Duration::from_secs(LOCK_WAIT_SECS))?;
+    drop(meta_guard);
     let state_path = stage.join("upload.json");
     let Some(mut state) = read_state(&state_path)? else {
         if path_present(&stage.join("pack.bin"))? { return Err(UPLOAD_ERROR.into()); }
         return Ok(probe_ack(upload, 0, false));
     };
     if !same_upload(&state, upload) { return Err(UPLOAD_ERROR.into()); }
-    if state.complete && !verified_import(root, &imported_path(root, &state.project, &state.commit), &record_from(&state)) { return Err(UPLOAD_ERROR.into()); }
+    if state.complete && !verified_existing_import(root, &imported_path(root, &state.project, &state.commit),
+        &state.machine, &state.role, &state.project, &state.commit) {
+        return Err(UPLOAD_ERROR.into());
+    }
     if !state.complete && state.offset == state.bytes {
         clear_stale_atomic(&stage, ".upload.json.update")?;
         let pack_path = stage.join("pack.bin");
@@ -282,18 +296,26 @@ fn probe(root: &Path, mirror: &Path, upload: &Upload) -> Result<Value, String> {
 }
 
 fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, state: &mut State) -> Result<(), String> {
-    let final_path = imported_path(root, &state.project, &state.commit);
-    if path_present(&final_path)? {
-        if !verified_import(root, &final_path, &record_from(state)) { return Err(UPLOAD_ERROR.into()); }
-        state.complete = true;
-        super::replace_json_atomic(stage, "upload.json", state)?;
-        if path_present(pack_path)? { check_regular(pack_path)?; fs::remove_file(pack_path).map_err(|_| UPLOAD_ERROR)?; super::sync_dir(stage)?; }
-        return Ok(());
-    }
     let bytes = crate::private_state::read_private(pack_path, MAX_PACK as usize)
         .map_err(|_| UPLOAD_ERROR)?;
     if bytes.len() as u64 != state.bytes || aether_run::sha256(&bytes) != state.sha256 || bytes.get(..4) != Some(&b"PACK"[..]) {
         return Err(UPLOAD_ERROR.into());
+    }
+    let incoming = root.join("incoming");
+    let locks_dir = incoming.join(".import-locks");
+    ensure_child_dir(&incoming, &locks_dir)?;
+    let commit_lock = locks_dir.join(format!("{}-{}.lock", state.project, state.commit));
+    let _commit_guard = lock_wait(&commit_lock, Duration::from_secs(MAX_GIT_SECONDS + LOCK_WAIT_SECS))?;
+
+    let final_path = imported_path(root, &state.project, &state.commit);
+    if path_present(&final_path)? {
+        if !verified_existing_import(root, &final_path, &state.machine, &state.role, &state.project, &state.commit) {
+            return Err(UPLOAD_ERROR.into());
+        }
+        state.complete = true;
+        super::replace_json_atomic(stage, "upload.json", state)?;
+        if path_present(pack_path)? { check_regular(pack_path)?; fs::remove_file(pack_path).map_err(|_| UPLOAD_ERROR)?; super::sync_dir(stage)?; }
+        return Ok(());
     }
     let repo = stage.join("repo");
     if path_present(&repo)? {
@@ -487,8 +509,30 @@ fn git_capture(repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn imported_path(root: &Path, project: &str, commit: &str) -> PathBuf { root.join("imports").join(project).join(format!("{commit}.git")) }
-fn verified_import(root: &Path, repo: &Path, expected: &ImportRecord) -> bool {
-    safe_dir_chain(root, repo).is_ok() && valid_import(repo, expected)
+fn verified_existing_import(
+    root: &Path, repo: &Path, machine: &str, role: &str, project: &str, commit: &str,
+) -> bool {
+    if safe_dir_chain(root, repo).is_err() { return false; }
+    let Ok(record) = super::read_json::<ImportRecord>(&repo.join(".aether-import.json")) else { return false; };
+    record.version == 1
+        && record.machine == machine
+        && record.role == role
+        && record.project == project
+        && record.commit == commit
+        && valid_import(repo, &record)
+}
+fn lock_wait(path: &Path, max_wait: Duration) -> Result<File, String> {
+    check_lock_file(path)?;
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match super::lock(path) {
+            Ok(file) => return Ok(file),
+            Err(reason) if reason == "state lock busy" && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return Err(UPLOAD_ERROR.into()),
+        }
+    }
 }
 fn record_from(state: &State) -> ImportRecord {
     ImportRecord { version: 1, machine: state.machine.clone(), role: state.role.clone(), project: state.project.clone(), commit: state.commit.clone(),
@@ -570,7 +614,8 @@ fn ensure_quota(incoming: &Path, current_stage: &Path, reserve: u64) -> Result<(
     let mut entries = if path_present(current_stage)? { 0usize } else { 1usize };
     for project in fs::read_dir(incoming).map_err(|_| UPLOAD_ERROR)? {
         let project = project.map_err(|_| UPLOAD_ERROR)?;
-        if project.file_name() == "lock" { continue; }
+        let name = project.file_name();
+        if name == "lock" || name == ".import-locks" { continue; }
         let project_path = project.path();
         safe_dir(&project_path)?;
         for run in fs::read_dir(&project_path).map_err(|_| UPLOAD_ERROR)? {
@@ -599,7 +644,8 @@ fn prune_expired(incoming: &Path, now_ms: u64) -> Result<(), String> {
     let mut entries = 0usize;
     for project in fs::read_dir(incoming).map_err(|_| UPLOAD_ERROR)? {
         let project = project.map_err(|_| UPLOAD_ERROR)?;
-        if project.file_name() == "lock" { continue; }
+        let name = project.file_name();
+        if name == "lock" || name == ".import-locks" { continue; }
         let project_path = project.path();
         safe_dir(&project_path)?;
         for run in fs::read_dir(&project_path).map_err(|_| UPLOAD_ERROR)? {
@@ -607,6 +653,16 @@ fn prune_expired(incoming: &Path, now_ms: u64) -> Result<(), String> {
             if entries > MAX_STAGING_ENTRIES { return Err(UPLOAD_ERROR.into()); }
             let stage = run.map_err(|_| UPLOAD_ERROR)?.path();
             safe_dir(&stage)?;
+            let stage_lock = stage.join(".upload.lock");
+            let _stage_guard = if path_present(&stage_lock)? {
+                if check_regular(&stage_lock).is_err() { continue; }
+                match super::lock(&stage_lock) {
+                    Ok(guard) => Some(guard),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
             if let Some(state) = read_state(&stage.join("upload.json"))? {
                 if !state.complete && state.expires_ms <= now_ms {
                     safe_owned_tree(&stage)?;

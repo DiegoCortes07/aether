@@ -14,10 +14,10 @@ use super::{
     upload::{self, Contents},
 };
 use crate::assistant::{clean, policy::{launch_danger, Danger}};
-use aether_run::agent::{profile_name, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{profile_name, validate_effort, validate_model, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, OPTIONS_CAPABILITY, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
+use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, time::{Duration, Instant}};
 
 pub(in crate::aether) mod chat;
 pub(in crate::aether) mod delivery;
@@ -61,7 +61,13 @@ pub(super) struct Io<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Work {
     /// `handoff` is the whole brief, what the agent receives; `task` is then only its short name.
-    Agent { profile: Option<&'static str>, task: String, handoff: Option<String> },
+    Agent {
+        profile: Option<&'static str>,
+        task: String,
+        handoff: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Build { level: &'static str },
 }
 
@@ -78,14 +84,31 @@ impl Work {
             return Err(format!("la tarea ocupa {} bytes y caben {MAX_SUMMARY_BYTES}; escríbela más corta", task.len()));
         }
         if let Danger::Deny(why) = launch_danger(&task) { return Err(format!("esa tarea no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: None })
+        Ok(Self::Agent { profile, task, handoff: None, model: None, effort: None })
     }
 
     /// The same task with its whole brief, already written for a machine that cannot open a path of this PC.
     pub fn with_handoff(self, brief: String) -> Result<Self, String> {
-        let Self::Agent { profile, task, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
+        let Self::Agent { profile, task, model, effort, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
         if let Danger::Deny(why) = launch_danger(&brief) { return Err(format!("ese handoff no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: Some(brief) })
+        Ok(Self::Agent { profile, task, handoff: Some(brief), model, effort })
+    }
+
+    /// Applies an optional per-run model and reasoning effort override.
+    pub fn with_launch(self, model: Option<String>, effort: Option<String>) -> Result<Self, String> {
+        let Self::Agent { profile, task, handoff, .. } = self else {
+            return Err("solo un agente admite elegir modelo o esfuerzo".into());
+        };
+        let model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+        let check_profile = profile.unwrap_or(PROFILE_CODEX);
+        if let Some(m) = &model {
+            validate_model(check_profile, m).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+        }
+        if let Some(e) = &effort {
+            validate_effort(check_profile, e).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+        }
+        Ok(Self::Agent { profile, task, handoff, model, effort })
     }
 
     fn role(&self) -> Role {
@@ -96,13 +119,39 @@ impl Work {
 /// The same with somebody to do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Job {
-    Agent { profile: &'static str, task: String, handoff: Option<String> },
+    Agent {
+        profile: &'static str,
+        task: String,
+        handoff: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Build { level: &'static str },
 }
 
 impl Job {
     fn role(&self) -> Role {
         match self { Self::Agent { .. } => Role::Agent, Self::Build { .. } => Role::Build }
+    }
+
+    /// Normalizes per-run model/effort against the remote node's capabilities and default policy model.
+    fn resolve_for_node(&mut self, name: &str, caps: &[String], agents: &machines::Agents) -> Result<(), String> {
+        if let Self::Agent { profile, model, effort, .. } = self {
+            if let Some(m) = model.as_deref() {
+                validate_model(profile, m).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+            }
+            if let Some(e) = effort.as_deref() {
+                validate_effort(profile, e).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+            }
+            let supports_options = caps.iter().any(|cap| cap == OPTIONS_CAPABILITY);
+            if !supports_options {
+                let default_model = agents.get(*profile).map(|a| a.model.as_str());
+                if effort.is_none() && model.as_deref().is_some_and(|m| Some(m) == default_model) {
+                    *model = None;
+                }
+            }
+        }
+        self.check_caps(name, caps)
     }
 
     /// What the program of the machine has to know, besides the job itself.
@@ -122,6 +171,10 @@ impl Job {
         // An older one would refuse the message, and its short name alone is not the task.
         if matches!(self, Self::Agent { handoff: Some(_), .. }) && !caps.iter().any(|cap| cap == HANDOFF_CAPABILITY) {
             return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no recibe handoffs; no se envió nada. {PREPARE} y {AGAIN}"));
+        }
+        if matches!(self, Self::Agent { model: Some(_), .. } | Self::Agent { effort: Some(_), .. })
+            && !caps.iter().any(|cap| cap == OPTIONS_CAPABILITY) {
+            return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no admite elegir modelo o esfuerzo por encargo; no se envió nada. {PREPARE} y {AGAIN}"));
         }
         Ok(())
     }
@@ -146,6 +199,8 @@ pub(super) struct Shipment { pub base: Option<String>, pub contents: Contents }
 /// Everything the card shows. The yes approves exactly this.
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
+    /// Pre-allocated run ID so concurrent launches hold distinct per-run background tickets.
+    pub run_id: String,
     pub source: Source,
     pub job: Job,
     pub target: Target,
@@ -155,6 +210,10 @@ pub(super) struct Plan {
     pub send: Option<Shipment>,
     /// The machine has another version of the program of Aether.
     pub outdated: bool,
+    /// True when the node advertises `agent_concurrency` (for agents) or `build_queue` (for builds).
+    pub concurrent: bool,
+    /// Locally observed open build count on the destination when `build_queue` is advertised.
+    pub build_queue_active: Option<usize>,
 }
 
 impl Plan {
@@ -232,16 +291,138 @@ impl Origin {
     }
 }
 
+/// Read-only VM pre-survey started once the user explicitly chooses "Máquina virtual" in the launch picker.
+/// Reused by `prepare_with_warm` only while fresh and matching `(project, commit, machine_id, machine_revision)`.
+/// It never uploads or starts anything, and `launch()` still re-verifies the machine before starting.
+pub(in crate::aether) struct WarmSurvey {
+    pub(in crate::aether) id: String,
+    state: Mutex<WarmState>,
+    done: Condvar,
+}
+
+enum WarmState {
+    Running,
+    Ready(Option<WarmedMachine>),
+}
+
+#[derive(Clone)]
+struct WarmedMachine {
+    project: String,
+    commit: String,
+    machine_id: String,
+    machine_revision: u64,
+    checked: equipos::Checked,
+    send: Option<Shipment>,
+    at: Instant,
+}
+
+const WARM_TTL: Duration = Duration::from_secs(60);
+const WARM_WAIT: Duration = Duration::from_secs(35);
+
+impl WarmSurvey {
+    pub(super) fn start(id: String) -> Arc<Self> {
+        Arc::new(Self { id, state: Mutex::new(WarmState::Running), done: Condvar::new() })
+    }
+
+    pub(super) fn finish(&self, value: Option<WarmedMachine>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = WarmState::Ready(value);
+        self.done.notify_all();
+    }
+
+    fn wait_for(&self, project: &str, commit: &str, machine_id: &str) -> Option<WarmedMachine> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + WARM_WAIT;
+        while matches!(*state, WarmState::Running) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return None; }
+            let (next, _) = self.done.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+        let WarmState::Ready(Some(warmed)) = &*state else { return None };
+        if warmed.at.elapsed() > WARM_TTL
+            || warmed.project != project
+            || warmed.commit != commit
+            || warmed.machine_id != machine_id
+        {
+            return None;
+        }
+        Some(warmed.clone())
+    }
+}
+
+/// Runs one read-only survey (`hello`, `probe`, `sources`, local git pack check) for the top candidate machine of
+/// `(project, preferred_agent)` and publishes the observation into `slot`.
+pub(super) fn warm_survey(
+    db: &mut Store,
+    repo: &Checkout<'_>,
+    project: &str,
+    preferred_agent: Option<&str>,
+    io: &Io<'_>,
+    slot: &WarmSurvey,
+) {
+    let warmed = (|| -> Option<WarmedMachine> {
+        db.writable().ok()?;
+        machines::initialize(&db.conn).ok()?;
+        let preferred_work = Work::Agent {
+            profile: preferred_agent.and_then(|name| continuity::agent_id(&name.to_lowercase().replace([' ', '_'], "-"))),
+            task: String::new(), handoff: None, model: None, effort: None,
+        };
+        let mut candidates = choices(db, project, &preferred_work, None).ok()?;
+        if candidates.is_empty() && matches!(preferred_work, Work::Agent { profile: Some(_), .. }) {
+            let fallback = Work::Agent { profile: None, task: String::new(), handoff: None, model: None, effort: None };
+            candidates = choices(db, project, &fallback, None).ok()?;
+        }
+        if open(db, project).ok()?.into_iter().any(|r| r.agent().is_some()) {
+            let can_parallel = candidates.iter().any(|(m, _)| {
+                machines::has_cap(&db.conn, &m.id, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false)
+            });
+            if !can_parallel { return None; }
+        }
+        let (commit, dirty) = repo.head().ok()?;
+        let source = Source {
+            project: project.into(), root: repo.root.into(), branch: repo.branch(), dirty,
+            subject: clean(&repo.subject(&commit), 72), commit,
+        };
+        let (machine, _) = candidates.into_iter().next()?;
+        let checked = check_available(db, &machine, &source.project, io).ok()?;
+        let commits = repo.ancestors(&source.commit);
+        let send = missing_with_commits(db, repo, &source, &checked.machine, &commits, io).ok()?;
+        Some(WarmedMachine {
+            project: source.project,
+            commit: source.commit,
+            machine_id: machine.id,
+            machine_revision: checked.machine.revision,
+            checked,
+            send,
+            at: Instant::now(),
+        })
+    })();
+    slot.finish(warmed);
+}
+
 /// Chooses who can do it, asks that machine how it is and finds out what code it lacks. It starts nothing.
 pub(super) fn prepare(
     db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>,
+) -> Result<Plan, String> {
+    prepare_with_warm(db, repo, project, work, wanted, io, None)
+}
+
+pub(super) fn prepare_with_warm(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>, warm: Option<&WarmSurvey>,
 ) -> Result<Plan, String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
     if work.role() == Role::Agent {
         if let Some(busy) = open(db, project)?.into_iter().find(|r| r.agent().is_some()) {
-            return Err(format!("{} ya trabaja en la nube en este proyecto (encargo {:.8}); hay que esperar a que termine, pedir su resultado o cancelarlo",
-                busy.agent_name(), busy.id()));
+            let can_parallel = choices(db, project, work, wanted)?.iter().any(|(m, _)| {
+                machines::has_cap(&db.conn, &m.id, aether_run::agent::CONCURRENCY_CAPABILITY)
+                    .unwrap_or(false)
+            });
+            if !can_parallel {
+                return Err(format!("{} ya trabaja en la nube en este proyecto (encargo {:.8}); hay que esperar a que termine, pedir su resultado o cancelarlo",
+                    busy.agent_name(), busy.id()));
+            }
         }
     }
     let (commit, dirty) = repo.head()?;
@@ -257,11 +438,12 @@ pub(super) fn prepare(
     };
     let mut refused = None;
     let mut silent: Vec<(String, u16)> = Vec::new();
+    let mut ancestors: Option<Vec<String>> = None;
     for (machine, job) in choices(db, project, work, wanted)? {
         // Every account of a VM that is off would take its own ten seconds.
         let place = (machine.host.clone(), machine.port);
         if silent.contains(&place) { continue; }
-        match survey(db, repo, &source, job, &machine, io) {
+        match survey_with_warm(db, repo, &source, job, &machine, io, warm, &mut ancestors) {
             Ok(plan) => return Ok(plan),
             Err(why) => {
                 if unreachable(&why) { silent.push(place); }
@@ -279,19 +461,30 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         if machine.state != "active" { continue; }
         match work {
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
-            Work::Agent { profile, task, handoff } => {
+            Work::Agent { profile, task, handoff, model, effort } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
                 // An explicit choice may name a supported agent outside the automatic order.
                 let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
                 for (rank, id) in preferred.iter().copied().enumerate() {
                     if ready.contains_key(id) {
-                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone(), handoff: handoff.clone() }));
+                        found.push((rank, machine.clone(), Job::Agent {
+                            profile: id, task: task.clone(), handoff: handoff.clone(), model: model.clone(), effort: effort.clone(),
+                        }));
                     }
                 }
             }
         }
     }
-    found.sort_by_key(|(rank, machine, _)| (*rank, Reverse(machine.seen_ms)));
+    let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if work.role() == Role::Agent {
+        Store::visit_occupied(&db.conn, |r| {
+            if r.plan.run.recipe.name != "source-pack" {
+                *load.entry(r.plan.run.destination.clone()).or_default() += 1;
+            }
+            Ok(())
+        })?;
+    }
+    found.sort_by_key(|(rank, machine, _)| (*rank, load.get(&machine.id).copied().unwrap_or(0), Reverse(machine.seen_ms)));
     Ok(found.into_iter().map(|(_, machine, job)| (machine, job)).collect())
 }
 
@@ -347,25 +540,89 @@ fn nobody(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resul
     Ok(format!("{wanted} no está listo en tus máquinas; {ready}. Para añadirlo, ejecuta otra vez el instalador en la VM e inicia sesión con él"))
 }
 
-fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, job: Job, machine: &Machine, io: &Io<'_>) -> Result<Plan, String> {
+fn survey_with_warm(
+    db: &mut Store,
+    repo: &Checkout<'_>,
+    source: &Source,
+    mut job: Job,
+    machine: &Machine,
+    io: &Io<'_>,
+    warm: Option<&WarmSurvey>,
+    ancestors: &mut Option<Vec<String>>,
+) -> Result<Plan, String> {
     let name = &machine.id;
-    let checked = check_available(db, machine, &source.project, io)?;
-    job.check_caps(name, &checked.caps)?;
+    let reused = warm
+        .and_then(|w| w.wait_for(&source.project, &source.commit, name))
+        .filter(|w| machines::get(&db.conn, name).ok().flatten().is_some_and(|m| m.revision == w.machine_revision));
+    let (checked, precomputed_send) = if let Some(warmed) = reused {
+        let _guard = upload::before_probe(db, name, (io.now)())?;
+        let supports_concurrency = match job.role() {
+            Role::Agent => warmed.checked.caps.iter().any(|c| c == aether_run::agent::CONCURRENCY_CAPABILITY),
+            Role::Build => warmed.checked.caps.iter().any(|c| c == aether_run::BUILD_QUEUE_CAPABILITY),
+        };
+        if !supports_concurrency {
+            if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
+        }
+        (warmed.checked, Some(warmed.send))
+    } else {
+        (check_available(db, machine, &source.project, io)?, None)
+    };
+    job.resolve_for_node(name, &checked.caps, &checked.agents)?;
+    if job.role() == Role::Agent && !checked.caps.iter().any(|c| c == aether_run::agent::CONCURRENCY_CAPABILITY) {
+        if let Some(busy) = open(db, &source.project)?.into_iter().find(|r| r.agent().is_some()) {
+            return Err(format!("{} ya trabaja en la nube en este proyecto (encargo {:.8}); hay que esperar a que termine, pedir su resultado o cancelarlo",
+                busy.agent_name(), busy.id()));
+        }
+    }
     let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
     match target.capacity(&db.conn, &source.project)? {
         Capacity::Clear => {}
         Capacity::SameProject(id) => return Err(busy(name, &source.project, (id, source.project.clone()))),
         Capacity::OtherProject => return Err(busy(name, &source.project, Default::default())),
     }
-    let send = missing(db, repo, source, &checked.machine, io)?;
-    Ok(Plan { source: source.clone(), job, target, ends_ms, cut_short, send, outdated: checked.outdated })
+    let concurrent = match &job {
+        Job::Agent { .. } => checked.caps.iter().any(|c| c == aether_run::agent::CONCURRENCY_CAPABILITY),
+        Job::Build { .. } => checked.caps.iter().any(|c| c == aether_run::BUILD_QUEUE_CAPABILITY),
+    };
+    let build_queue_active = if concurrent && matches!(job, Job::Build { .. }) {
+        Some(target.active_count(&db.conn)?)
+    } else {
+        None
+    };
+    let send = match precomputed_send {
+        Some(send) => send,
+        None => {
+            let commits = ancestors.get_or_insert_with(|| repo.ancestors(&source.commit));
+            missing_with_commits(db, repo, source, &checked.machine, commits, io)?
+        }
+    };
+    Ok(Plan {
+        run_id: uuid::Uuid::new_v4().simple().to_string(),
+        source: source.clone(),
+        job,
+        target,
+        ends_ms,
+        cut_short,
+        send,
+        outdated: checked.outdated,
+        concurrent,
+        build_queue_active,
+    })
 }
 
 /// A probe changes the account revision pinned by an upload, even if nothing is sent.
 fn check_available(db: &mut Store, machine: &Machine, project: &str, io: &Io<'_>) -> Result<equipos::Checked, String> {
     let name = &machine.id;
     let _guard = upload::before_probe(db, name, (io.now)())?;
-    if let Some(taken) = occupied(db, name)? { return Err(busy(name, project, taken)); }
+    let role = machines::role(&db.conn, name)?;
+    let supports_concurrency = match role {
+        Some(Role::Agent) => machines::has_cap(&db.conn, name, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false),
+        Some(Role::Build) => machines::has_cap(&db.conn, name, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false),
+        None => false,
+    };
+    if !supports_concurrency {
+        if let Some(taken) = occupied(db, name)? { return Err(busy(name, project, taken)); }
+    }
     equipos::check(db, machine, (io.now)(), io.request)
 }
 
@@ -387,8 +644,8 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 /// What a job would use now, when it has to be over, and whether that is before the usual.
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
-        Job::Agent { profile, task, handoff } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
+        Job::Agent { profile, task, handoff, model, effort } => {
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -400,14 +657,21 @@ fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Resu
         }
     };
     let ends_ms = run.permit.deadline_ms;
-    let usual = now.saturating_add(remote::EXPIRY).saturating_add(run.permit.limits.time_secs * 1000);
+    let queue_ms = if matches!(job, Job::Build { .. }) {
+        node::queue_wait_ms(&db.conn, machine)
+    } else {
+        0
+    };
+    let usual = now
+        .saturating_add(remote::EXPIRY)
+        .saturating_add(run.permit.limits.time_secs * 1000)
+        .saturating_add(queue_ms);
     Ok((Target::bind(&db.conn, &run, job.role(), &wire)?, ends_ms, ends_ms < usual))
 }
 
 /// The code the machine lacks, or `None` when it already has the commit.
-fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, io: &Io<'_>) -> Result<Option<Shipment>, String> {
+fn missing_with_commits(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, commits: &[String], io: &Io<'_>) -> Result<Option<Shipment>, String> {
     const RID: u64 = 3; // After the two questions of the check.
-    let commits = repo.ancestors(&source.commit);
     if commits.first() != Some(&source.commit) { return Err("no pude leer el historial de Git del proyecto".into()); }
     let reply = (io.request)(&db.dir, machine, &json!({
         "op":"sources", "v":1, "rid":RID, "project":source.project, "commits":commits,
@@ -418,7 +682,7 @@ fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, 
     }
     let has = |place: &str, commit: &String| result[place].as_array().is_some_and(|list| list.iter().any(|v| v == commit));
     if has("mirror", &source.commit) || has("sent", &source.commit) { return Ok(None); }
-    let base = commits.into_iter().find(|commit| has("mirror", commit) || has("sent", commit));
+    let base = commits.iter().find(|commit| has("mirror", commit) || has("sent", commit)).cloned();
     let pack = pack::prepare_detailed(repo.runner, repo.root, &source.commit, base.as_deref())
         .map_err(|err| unsendable(&err, base.is_some()))?;
     Ok(Some(Shipment { base, contents: Contents { sha256: pack.sha256, bytes: pack.bytes.len() as u64, commits: pack.commits } }))
@@ -468,6 +732,11 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     job.check_caps(name, &checked.caps)?;
     let (approved, deadline_ms, _) = bind(db, source, job, name, (io.now)())?;
     if !plan.approves(approved.clone(), deadline_ms) { return Err(CHANGED.into()); }
+    match approved.capacity(&db.conn, &source.project)? {
+        Capacity::Clear => {}
+        Capacity::SameProject(id) => return Err(busy(name, &source.project, (id, source.project.clone()))),
+        Capacity::OtherProject => return Err(busy(name, &source.project, Default::default())),
+    }
     if let Some(Shipment { base, contents }) = send {
         require_current()?;
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
@@ -478,14 +747,14 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {
-        Job::Agent { profile, task, handoff } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
-            let r = continuity::propose(db, repo, &source.project, &task, now)?;
+        Job::Agent { profile, task, handoff, model, effort } => {
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
+            let r = continuity::propose_with_id(db, repo, &source.project, &task, Some(&plan.run_id), now)?;
             let target = continuity::target(&r)?;
             (r, target)
         }
         Job::Build { level } => {
-            let r = node::propose(db, &source.project, &source.commit, level, name, now)?;
+            let r = node::propose_with_id(db, &source.project, &source.commit, level, name, Some(&plan.run_id), now)?;
             let target = node::target(&r)?;
             (r, target)
         }
@@ -558,8 +827,12 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
         let now = (io.now)();
         let since = |start: Option<u64>| start.map_or(0, |start| now.saturating_sub(start));
         if !asked && r.agent().is_some() {
-            live = io.events.filter(|_| Origin::of(db, r.id()).is_some_and(|o| o.steps))
-                .map(|events| live::Feed::new(events, repo.root));
+            let steps = Origin::of(db, r.id()).is_some_and(|o| o.steps);
+            live = io.events.map(|events| {
+                let mut feed = live::Feed::with_steps(events, repo.root, steps);
+                feed.announce(&r, io.now);
+                feed
+            });
         }
         let late = asked && now >= r.plan.run.permit.deadline_ms.saturating_add(LATE_MS);
         if late || since(quiet) >= SILENT_MS || since(lost) >= 3 * LOST_MS { return Ok(End::Silent(r)); }
@@ -614,7 +887,8 @@ pub(super) fn doing(r: &Record) -> String {
     match (r.phase, r.agent()) {
         (Phase::Uncertain | Phase::Offered, _) => "esperando respuesta de la máquina".into(),
         (_, Some(_)) => "el agente trabaja".into(),
-        (_, None) => node::step_label(r).unwrap_or("en marcha").to_lowercase(),
+        (_, None) => node::queue_label(r)
+            .unwrap_or_else(|| node::step_label(r).unwrap_or("en marcha").to_lowercase()),
     }
 }
 

@@ -1740,7 +1740,7 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
 }
 
 #[test]
-fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_picker() {
+fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and_effort_steps_as_local() {
     let mut view = tabbed_view();
     view.cloud_available = true;
     for tab in &mut view.tabs { tab.cloud_available = true; }
@@ -1759,14 +1759,48 @@ fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_pick
     assert_eq!(local.launch_enter().map(|launch| launch.location), None, "Este PC remains the default and proceeds to the existing model step");
     assert!(drawn(100, 30, &local).0.join("\n").contains("Modelo de inicio"));
 
-    let mut vm = Picker::for_launch(view);
+    // Máquina virtual enters the exact same model/effort/profile selection flow as Este PC.
+    let mut vm = Picker::for_launch(view.clone());
     vm.step(Dir::Down);
-    assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter pide permiso · Esc cancela"));
-    let launched = vm.launch_enter().expect("Máquina virtual should launch through its typed cloud approval path");
+    assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter elige el modelo · Esc cancela"));
+    assert_eq!(vm.launch_enter(), None, "selecting Máquina virtual immediately moves to the model step with zero blocking I/O");
+    assert_eq!(vm.chosen_location(), Location::VirtualMachine);
+    let vm_model_screen = drawn(100, 30, &vm).0.join("\n");
+    assert!(vm_model_screen.contains("Modelo de inicio · Claude Code"), "{vm_model_screen}");
+    assert!(vm_model_screen.contains("en la máquina virtual, desde tu último commit"), "{vm_model_screen}");
+    assert_eq!(vm.launch_accepts(), None, "a VM choice always confirms through its typed cloud card");
+    let launched = vm.launch_enter().expect("final step returns the selected model with VirtualMachine location");
     assert_eq!(launched.location, Location::VirtualMachine);
-    assert!(launched.model.is_empty(), "the VM supplies its prepared model instead of a local catalog choice");
+    assert_eq!(launched.model, "claude-sonnet-5-5");
     assert_eq!(launched.program.as_deref(), Some("claude"));
-    assert!(!vm.launch_accepts().is_some_and(|risks| !risks.is_empty()), "a local screen choice must not replace the cloud approval");
+
+    // Switching agents after choosing Máquina virtual preserves VirtualMachine and walks Gentle Shell's 3 steps.
+    let mut vm_gentle = Picker::for_launch(view);
+    vm_gentle.step(Dir::Down);
+    assert_eq!(vm_gentle.launch_enter(), None);
+    assert!(vm_gentle.switch_tab(true));
+    assert_eq!(vm_gentle.launch_program(), Some("gentle-shell"));
+    assert_eq!(vm_gentle.chosen_location(), Location::VirtualMachine);
+    assert!(drawn(100, 30, &vm_gentle).0.join("\n").contains("Perfil de inicio · Gentle Shell (1/3)"));
+    assert_eq!(vm_gentle.launch_enter(), None);
+    assert_eq!(vm_gentle.launch_enter(), None);
+    let gentle_launched = vm_gentle.launch_enter().expect("Gentle Shell finishes on the effort step");
+    assert_eq!(gentle_launched.location, Location::VirtualMachine);
+    assert_eq!(gentle_launched.program.as_deref(), Some("gentle-shell"));
+    assert_eq!(gentle_launched.model, "claude-bridge/claude-opus-5-5");
+
+    // Effort-capable programs (Claude/Codex) also walk both Model -> Effort for the VM identically to local.
+    let mut effort_vm_view = effort_view("codex", None);
+    effort_vm_view.cloud_available = true;
+    let mut vm_effort = Picker::for_launch(effort_vm_view);
+    vm_effort.step(Dir::Down);
+    assert_eq!(vm_effort.launch_enter(), None);
+    assert!(drawn(100, 30, &vm_effort).0.join("\n").contains("Modelo de inicio · Codex (1/2)"));
+    assert_eq!(vm_effort.launch_enter(), None);
+    assert!(drawn(100, 30, &vm_effort).0.join("\n").contains("Esfuerzo de inicio · Codex (2/2)"));
+    let codex_launched = vm_effort.launch_enter().expect("Codex effort step completes VM launch");
+    assert_eq!(codex_launched.location, Location::VirtualMachine);
+    assert!(codex_launched.rest.is_some());
 }
 
 /// A launch that the virtual machine can take too: Claude Code first, then Gentle Shell and Codex.
@@ -1809,8 +1843,8 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
         "         ⣀⣀⣀⣀",
         "       ⣰⠟⠉  ⠉⠻⣦       Máquina virtual",
         "      ⢰⡏      ⢸⣇⣀⡀",
-        "   ⢠⡶⠛⠛⠃      ⠘⠉⠉⠙⣧   Trabaja en la nube, con el modelo de allí.",
-        "   ⢺⡀             ⣼   Antes te enseño el encargo y te pido permiso.",
+        "   ⢠⡶⠛⠛⠃      ⠘⠉⠉⠙⣧   Trabaja en la nube, desde tu último commit.",
+        "   ⢺⡀             ⣼   Ahora eliges el modelo.",
         "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
     ]);
     assert_eq!(places(&on_the_vm()), [
@@ -1824,8 +1858,8 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
         "       ⣠⣤⣤⣤⣤⣤⣤⣄",
         "       ⣿⣿⠛⣿⣿⠛⣿⣿       Máquina virtual",
         " ❯    ⣿⣿⣿⣤⣿⣿⣤⣿⣿⣿⣀⡀",
-        "   ⢠⡶⠛⠛⣿⠛⣿⠛⠛⣿⠛⣿⠉⠉⠙⣧   Trabaja en la nube, con el modelo de allí.",
-        "   ⢺⡀             ⣼   Antes te enseño el encargo y te pido permiso.",
+        "   ⢠⡶⠛⠛⣿⠛⣿⠛⠛⣿⠛⣿⠉⠉⠙⣧   Trabaja en la nube, desde tu último commit.",
+        "   ⢺⡀             ⣼   Ahora eliges el modelo.",
         "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
     ]);
 }
@@ -1842,7 +1876,7 @@ fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agen
         assert!(other.fg == theme::NEUTRAL && !other.modifier.contains(Modifier::BOLD) && other.bg == theme::SURFACE, "{other:?}");
         assert_eq!([cell("Trabaja en la nube", "Trabaja").fg, cell("Trabaja aquí", "Trabaja").fg], [theme::NEUTRAL, theme::MUTED]);
         // The picture: the cloud is lit and the empty laptop is not.
-        assert_eq!([cell("Antes te enseño", "⣼").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
+        assert_eq!([cell("Trabaja en la nube", "⣧").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
         assert!(p.switch_tab(true));
     }
     // The selection goes from border to border on every line of the place.
@@ -1865,7 +1899,9 @@ fn the_window_says_where_the_agent_works_in_the_place_under_the_cursor_and_stays
         for _ in 0..3 {
             assert!(vm.switch_tab(true));
             assert_eq!(drawn(w, h, &vm).2, area, "{w}×{h}");
-            assert_eq!(vm.clone().launch_enter().map(|launch| launch.location), Some(Location::VirtualMachine));
+            let mut entered = vm.clone();
+            assert_eq!(entered.launch_enter(), None);
+            assert_eq!(entered.chosen_location(), Location::VirtualMachine);
         }
     }
 }
@@ -1892,7 +1928,7 @@ fn a_screen_without_room_for_the_pictures_lists_both_places_in_plain_rows() {
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
         assert!(rows[row_of(&rows, "Este PC")].contains("❯ Este PC           Aquí mismo. Ahora eliges el modelo."), "{text}");
-        assert!(rows[row_of(&rows, "Máquina virtual  ")].contains("  Máquina virtual   En la nube. Antes te pido permiso."), "{text}");
+        assert!(rows[row_of(&rows, "Máquina virtual  ")].contains("  Máquina virtual   En la nube. Ahora eliges el modelo."), "{text}");
         assert!(!text.contains('⣿'), "{text}");
         for said in ["Para qué: Arreglar el envío", "Dónde: rama y carpeta propias", "Claude Code ★", "Enter elige el modelo · Esc cancela"] { assert!(text.contains(said), "{said}\n{text}"); }
     }

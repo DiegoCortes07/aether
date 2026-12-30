@@ -45,19 +45,53 @@ pub(in crate::aether::compute) struct Feed<'a> {
     after: u64,
     due: u64,
     started: bool,
+    steps: bool,
     provider: Option<Agent>,
 }
 
 impl<'a> Feed<'a> {
+    #[allow(dead_code)]
     pub(in crate::aether::compute) fn new(events: &'a EventStore, root: &Path) -> Self {
+        Self::with_steps(events, root, true)
+    }
+
+    pub(in crate::aether::compute) fn with_steps(events: &'a EventStore, root: &Path, steps: bool) -> Self {
         Self { events, project: root.to_string_lossy().into_owned(), epoch: events.highwater().epoch,
-            after: 0, due: 0, started: false, provider: None }
+            after: 0, due: 0, started: false, steps, provider: None }
+    }
+
+    /// Emits `SessionStart` immediately once the cloud agent job is accepted/active so the sidebar lists it without
+    /// waiting for the first `Query::Steps` response (and even when the remote node does not support `agent_steps`).
+    pub(in crate::aether::compute) fn announce(&mut self, r: &Record, now: &dyn Fn() -> u64) {
+        if r.agent().is_none() || r.stop_requested || !matches!(r.phase, Phase::Active | Phase::Offered | Phase::Uncertain) {
+            return;
+        }
+        self.ensure_started(r, now);
+    }
+
+    fn ensure_started(&mut self, r: &Record, now: &dyn Fn() -> u64) {
+        let epoch = self.events.highwater().epoch;
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.after = 0;
+            self.started = false;
+        }
+        if !self.started {
+            if r.agent() == Some(PROFILE_GENTLE_SHELL) {
+                self.provider = continuity::bound_target(r).ok().and_then(|t| t.profile)
+                    .and_then(|p| crate::pi_session::agent_for_model(&p.model));
+            }
+            self.events.push(self.event(r, now(), Kind::SessionStart));
+            self.started = true;
+        }
     }
 
     pub(in crate::aether::compute) fn poll(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
         if r.phase != Phase::Active || r.stop_requested || r.agent().is_none() || now() < self.due { return; }
-        if r.receipt.as_ref().is_none_or(|v| v["state"] != "running") { return; }
-        self.read(db, r, now, request);
+        self.ensure_started(r, now);
+        if self.steps && r.receipt.as_ref().is_some_and(|v| v["state"] == "running") {
+            self.read(db, r, now, request);
+        }
         self.due = now().saturating_add(6000);
     }
 
@@ -65,7 +99,9 @@ impl<'a> Feed<'a> {
         if r.phase != Phase::Ended || r.agent().is_none() { return; }
         // At exit there is no more cancellation to service. Allow a final burst,
         // but cap both the page count and time spent on an untrusted 'more'.
-        self.read(db, r, now, request);
+        if self.steps {
+            self.read(db, r, now, request);
+        }
         if self.started {
             let mut end = self.event(r, now(), Kind::TurnEnd);
             end.status = Some(if r.outcome == Some(Outcome::Passed) { Status::Ok } else { Status::Error });
@@ -74,12 +110,7 @@ impl<'a> Feed<'a> {
     }
 
     fn read(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
-        let epoch = self.events.highwater().epoch;
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.after = 0;
-            self.started = false;
-        }
+        self.ensure_started(r, now);
         let started = std::time::Instant::now();
         let pages = if r.phase == Phase::Ended { 32 } else { 2 };
         for _ in 0..pages {
@@ -88,14 +119,6 @@ impl<'a> Feed<'a> {
             let Ok(value) = continuity::query(db, r, query, now, request) else { return };
             let Some(page) = Page::checked(value, self.after) else { return };
             if self.events.highwater().epoch != self.epoch { return; }
-            if !self.started {
-                if r.agent() == Some(PROFILE_GENTLE_SHELL) {
-                    self.provider = continuity::bound_target(r).ok().and_then(|t| t.profile)
-                        .and_then(|p| crate::pi_session::agent_for_model(&p.model));
-                }
-                self.events.push(self.event(r, now(), Kind::SessionStart));
-                self.started = true;
-            }
             for step in page.steps { self.push(r, now(), step); }
             self.after = page.next;
             if !page.more { break; }

@@ -91,7 +91,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
     let state = scratch("flags");
     let folder = scratch_in(&state, "checkout");
     let line = |profile: &str| {
-        let command = command(profile, &program(), &state, &folder).unwrap();
+        let command = command(profile, &program(), None, None, &state, &folder).unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         (command.get_program().to_string_lossy().into_owned(), args)
     };
@@ -121,7 +121,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         }
     }
     for profile in aether_run::agent::profiles() {
-        let args = arguments(profile, &program(), None, "/sessions").unwrap();
+        let args = arguments(profile, &program(), None, None, None, "/sessions").unwrap();
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
         let sent = String::from_utf8(input(profile, "Fix \"it\"", None, false)).unwrap();
@@ -183,12 +183,38 @@ fn the_longest_handoff_fits_in_the_input_of_every_agent() {
 #[test]
 fn opencode_uses_its_json_cli_protocol_and_never_confuses_session_alias_with_session_id() {
     let config = program();
-    let fresh = arguments(PROFILE_OPENCODE, &config, None, "").unwrap();
+    let fresh = arguments(PROFILE_OPENCODE, &config, None, None, None, "").unwrap();
     assert_eq!(fresh, ["run", "--model", "model-1", "--format", "json"]);
     let id = "ses_0123456789abcdef0123456789abcdef";
-    let resumed = arguments(PROFILE_OPENCODE, &config, Some(id), "").unwrap();
+    let resumed = arguments(PROFILE_OPENCODE, &config, None, None, Some(id), "").unwrap();
     assert_eq!(resumed, ["--session", id]);
-    assert!(arguments(PROFILE_OPENCODE, &config, Some("vm"), "").is_err());
+    assert!(arguments(PROFILE_OPENCODE, &config, None, None, Some("vm"), "").is_err());
+}
+
+#[test]
+fn per_run_model_and_effort_override_apply_exact_cli_flags_per_agent() {
+    let config = program();
+    let codex = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("xhigh"), None, "").unwrap();
+    assert_eq!(codex, ["exec", "--json", "--sandbox", "workspace-write", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=xhigh", "-"]);
+    let codex_resume = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("high"), Some("01900000-0000-7000-8000-000000000000"), "").unwrap();
+    assert!(codex_resume.windows(2).any(|w| w == ["--model", "gpt-6.3-astra"]));
+    assert!(codex_resume.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]));
+
+    let claude = arguments(PROFILE_CLAUDE, &config, Some("claude-opus-5-6"), Some("high"), None, "").unwrap();
+    assert!(claude.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
+    assert!(claude.windows(2).any(|w| w == ["--effort", "high"]));
+
+    let agy = arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), None, None, "").unwrap();
+    assert!(agy.windows(2).any(|w| w == ["--model", "gemini-4-neon-xhigh"]));
+    assert!(arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), Some("high"), None, "").is_err());
+
+    let opencode = arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), None, None, "").unwrap();
+    assert_eq!(opencode, ["run", "--model", "openai/gpt-6.3-astra", "--format", "json"]);
+    assert!(arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), Some("high"), None, "").is_err());
+
+    let gentle = arguments(PROFILE_GENTLE_SHELL, &config, Some("claude-bridge/claude-opus-5-6"), Some("medium"), None, "/sessions").unwrap();
+    assert!(gentle.windows(2).any(|w| w == ["--model", "claude-bridge/claude-opus-5-6"]));
+    assert!(gentle.windows(2).any(|w| w == ["--thinking", "medium"]));
 }
 
 #[test]
@@ -366,7 +392,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
     ] {
         let config = AgentProgram { model: model.into(), ..program() };
         let session = if profile == PROFILE_OPENCODE { OPENCODE_ID } else { id };
-        let build = |id: &str| interactive(profile, &config, &state, &checkout, id);
+        let build = |id: &str| interactive(profile, &config, None, None, &state, &checkout, id);
         assert!(build("--help").is_err());
         if !Path::new(BWRAP).is_file() {
             assert!(build(session).is_err());
@@ -380,7 +406,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
             else { format!("-- /usr/local/bin/agent {flags} --model model-1") };
         assert!(args.ends_with(&expected), "{args}");
         let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..config };
-        assert!(interactive(profile, &unsafe_home, &state, &checkout, session).is_err());
+        assert!(interactive(profile, &unsafe_home, None, None, &state, &checkout, session).is_err());
     }
     fs::remove_dir_all(state).unwrap();
 }
@@ -402,7 +428,7 @@ fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let full = checkout.join("full");
     fs::write(&full, b"1234").unwrap();
-    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, &state, &checkout,
+    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, None, None, &state, &checkout,
         "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
     unsafe {
         cmd.pre_exec(|| {

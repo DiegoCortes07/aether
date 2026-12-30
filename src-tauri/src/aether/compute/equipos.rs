@@ -184,6 +184,7 @@ mod tests {
         let result=command_with_transport(&mut store,Some(&"a".repeat(64)),&confirmed,10,&transport).unwrap();
         assert_eq!(calls.get(),2); assert!(result.contains("No se concedieron permisos"));
         assert_eq!(machines::role(&store.conn,id).unwrap(),Some(machines::Role::Build));
+        assert!(machines::has_cap(&store.conn, id, "probe").unwrap());
         let project = "a".repeat(64);
         assert_eq!(machines::get_grant(&store.conn,id,&project).unwrap(),machines::ProjectGrant::default());
         boot_id.set("c");
@@ -478,6 +479,7 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     ))
 }
 
+#[derive(Clone)]
 pub(super) struct Checked {
     pub machine: machines::Machine,
     pub facts: machines::Probe,
@@ -525,9 +527,11 @@ pub(super) fn check(s: &Store, machine: &machines::Machine, now: u64, t: &Transp
     }
     let facts = parse_probe(&answer, 2, &machine.id, &machine.pinned_host_key, &hello_state, probe_sent_ms)?;
     let agents = if facts.role == Some(machines::Role::Agent) { remote_agents(&answer["result"])? } else { machines::Agents::new() };
+    let hello_caps = caps(&hello);
     let updated = machines::record_verified_probe(&s.conn,&machine.id,&facts,&agents,Some(machine.revision),now)?;
+    machines::record_caps(&s.conn, &machine.id, &hello_caps)?;
     let outdated = answer["result"]["source"].as_str() != Some(super::vm::node_source().as_str());
-    Ok(Checked { machine: updated, facts, agents, outdated, caps: caps(&hello) })
+    Ok(Checked { machine: updated, facts, agents, outdated, caps: hello_caps })
 }
 fn permission(s:&mut Store,project:Option<&str>,w:&[String],now:u64)->Result<String,String>{
     if w.len() == 4 {

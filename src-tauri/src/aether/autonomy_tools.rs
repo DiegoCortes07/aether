@@ -115,13 +115,14 @@ impl Delegation {
 
     /// The same launch for `agent` in a machine of the user. Its handoff travels whole, written for where it will be read;
     /// `folder` is the one of the project, never the worktree this PC would create.
-    pub(super) fn errand(&self, folder: String, agent: &str) -> Result<Errand, String> {
+    pub(super) fn errand(&self, folder: String, agent: &str, model: Option<String>, effort: Option<String>, profile: Option<String>) -> Result<Errand, String> {
         let mut notes = Vec::new();
+        if let Some(profile) = profile { notes.push(("Perfil", profile)); }
         if self.with_history { notes.push(("Historial", "el handoff incluye mensajes de este chat".to_owned())); }
         if let Some(related) = self.related_note() { notes.push(("Otros agentes que mencionará el encargo", related)); }
         // The web tools of AETHER are only in this PC: whatever the program, the notice says that there is none.
         let handoff = self.handoff.for_cloud(self.mission.web_policy.notice(""))?;
-        Ok(Errand { folder, agent: agent.into(), purpose: self.mission.purpose().into(), handoff, base: self.mission.plan.commit_base.clone(), notes })
+        Ok(Errand { folder, agent: agent.into(), model, effort, purpose: self.mission.purpose().into(), handoff, base: self.mission.plan.commit_base.clone(), notes })
     }
 }
 use std::path::Path;

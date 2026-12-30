@@ -11,6 +11,11 @@ const MAX_TIME_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_LOG_MB: u32 = 1024;
 const MAX_RETRIES: u32 = 10;
 
+/// What a build node announces when it runs up to `MAX_CONCURRENT_BUILDS` builds and queues the rest FIFO.
+pub const BUILD_QUEUE_CAPABILITY: &str = "build_queue";
+/// Maximum total concurrent builds allowed on one VM build node.
+pub const MAX_CONCURRENT_BUILDS: usize = 2;
+
 /// SHA-256 of the exact bytes supplied by the caller, encoded as lowercase hexadecimal.
 pub fn sha256(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -250,7 +255,13 @@ impl Approval {
     }
 
     pub fn matches(&self, frozen_bytes: &[u8], binding: &ApprovalBinding, now_ms: u64) -> bool {
-        self.version == 1 && self.expires_ms > now_ms && self.binding == *binding
+        self.expires_ms > now_ms && self.matches_binding(frozen_bytes, binding)
+    }
+
+    /// Checks exact-byte and binding integrity without re-checking initial start expiry.
+    /// Intended only for already-admitted runs (e.g., queued builds at promotion).
+    pub fn matches_binding(&self, frozen_bytes: &[u8], binding: &ApprovalBinding) -> bool {
+        self.version == 1 && self.expires_ms > 0 && self.binding == *binding
             && self.frozen_sha == sha256(frozen_bytes) && binding.validate().is_ok()
     }
 }
@@ -408,4 +419,34 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 
 fn effects_rank(effects: Effects) -> u8 {
     match effects { Effects::None => 0, Effects::Idempotent => 1, Effects::External => 2 }
+}
+
+#[cfg(test)]
+mod capability_and_binding_tests {
+    use super::*;
+
+    #[test]
+    fn build_queue_capability_and_binding_check_preserve_fail_closed_invariants() {
+        assert_eq!(BUILD_QUEUE_CAPABILITY, "build_queue");
+        assert_eq!(MAX_CONCURRENT_BUILDS, 2);
+        let binding = ApprovalBinding {
+            project: "a".repeat(64),
+            source_sha: "b".repeat(40),
+            destination: "nube-compila".into(),
+            recipe_sha: "c".repeat(64),
+            limits: Limits { time_secs: 9000, idle_secs: None, log_mb: 64, recheck_secs: None },
+        };
+        let bytes = br#"{"example":true}"#;
+        let approval = Approval::bind(bytes, binding.clone(), 1_000).unwrap();
+        assert!(approval.matches(bytes, &binding, 999));
+        assert!(!approval.matches(bytes, &binding, 1_000));
+        assert!(approval.matches_binding(bytes, &binding));
+        assert!(!approval.matches_binding(br#"{"example":false}"#, &binding));
+        let mut zero_expiry = approval.clone();
+        zero_expiry.expires_ms = 0;
+        assert!(!zero_expiry.matches_binding(bytes, &binding));
+        let mut bad_version = approval;
+        bad_version.version = 2;
+        assert!(!bad_version.matches_binding(bytes, &binding));
+    }
 }

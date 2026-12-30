@@ -180,7 +180,9 @@ impl AgentNode {
         let mut caps = vec!["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel",
             "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
-            aether_run::agent::HANDOFF_CAPABILITY, aether_run::deliver::REPAIR_CAPABILITY];
+            aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
+            aether_run::agent::CONCURRENCY_CAPABILITY,
+            aether_run::deliver::REPAIR_CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -213,9 +215,17 @@ impl AgentNode {
             },
             Request::Probe { .. } => {
                 // An agent that does not answer, or is not the approved version, is not offered.
-                let installed: BTreeMap<&str, (AgentProgram, String)> = self.policy.programs()
-                    .filter_map(|(profile, program)| { let version = installed_version(profile, &program)?; Some((profile, (program, version))) })
-                    .collect();
+                // Probe every configured CLI concurrently so a slow tool (e.g. gentle-shell) does not serialize the rest.
+                let configured: Vec<(&'static str, AgentProgram)> = self.policy.programs().collect();
+                let installed: BTreeMap<&str, (AgentProgram, String)> = thread::scope(|scope| {
+                    let handles: Vec<_> = configured.into_iter().map(|(profile, program)| {
+                        scope.spawn(move || {
+                            let version = installed_version(profile, &program)?;
+                            Some((profile, (program, version)))
+                        })
+                    }).collect();
+                    handles.into_iter().filter_map(|handle| handle.join().ok().flatten()).collect()
+                });
                 if installed.is_empty() {
                     return failure(rid, "denied", "codex_version_mismatch");
                 }
@@ -441,7 +451,6 @@ impl AgentNode {
         };
         let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
         if let Some(result) = self.existing(rid, &run, &digest) { return result; }
-        if self.unresolved_exists() { return failure(rid, "refused", "agent_worker_busy"); }
         let now = match budget.effective_ms() { Ok(now) => now, Err(reason) => return failure(rid, "denied", crate::budget::denial(&reason)) };
         if !approval.matches(frozen.as_bytes(), &binding, now) {
             return failure(rid, "denied", "permit_expired");
@@ -731,7 +740,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
             .open(&log_path).map_err(|_| "agent log unavailable")?;
         // Validate the checkout and all mount paths before running the version probe.
-        programs::command(&spec.profile, &program, &node.root, &checkout)?;
+        programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
         Ok((log_path, log, program))
     })();
@@ -770,7 +779,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         }
     }
     let prepared = programs::prepare_home(Path::new(&home()), &spec.profile, &program, false)
-        .and_then(|()| programs::command(&spec.profile, &program, &node.root, &checkout));
+        .and_then(|()| programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout));
     let mut command = match prepared {
         Ok(command) => command,
         Err(_) => {

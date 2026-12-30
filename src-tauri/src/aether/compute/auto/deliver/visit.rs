@@ -78,8 +78,8 @@ pub(in crate::aether::compute) fn visit(
     };
     let root = root(db, r);
     // Each result, quarantine and export already includes the full run id.
-    // Repeating it here exceeds Git for Windows' path limit at index-pack.
-    let scratch = db.dir.join(format!("v{generation}"));
+    // Keep the outer prefix short for Git for Windows' path limit while isolating concurrent runs.
+    let scratch = db.dir.join(format!("v{generation}-{}", &r.id()[..4]));
     for dir in [&root, &scratch] {
         private_dir(dir)?;
         if !private::safe_dir(dir) { return Err(UNSAFE.into()); }
