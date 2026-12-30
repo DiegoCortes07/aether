@@ -396,3 +396,79 @@ fn live_repo_history_range_a607c5c1_to_16ca1ce5_passes_cleanly() {
         .expect("live history a607c5c1..16ca1ce5 (129 commits, 69.6 KiB name-only, 10 test-fixture/deletion commits) must pass");
     assert_eq!(count, 129);
 }
+
+#[test]
+fn diff_header_spoofing_in_hunk_cannot_bypass_secret_detection() {
+    // 1. A literal `++ /dev/null` line inside a hunk (emitted as `+++ /dev/null`) must not clear current_path.
+    let repo = new_repo();
+    let base = commit_files(&repo.0, &[("src/app.rs", b"fn a() {}\n")], "init");
+    let spoof_null = format!("fn a() {{}}\n// note\n++ /dev/null\nconst K: &str = \"{}\";\n", real_sk_secret());
+    let tip = commit_files(&repo.0, &[("src/app.rs", spoof_null.as_bytes())], "spoof dev null");
+    let err = inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip.clone()], &[base]).unwrap_err();
+    assert_eq!(
+        err,
+        OutgoingFailure::SecretMatch {
+            commit: tip[..8].to_owned(),
+            path: "src/app.rs".into(),
+            rule: "api-key-sk",
+        }
+    );
+
+    // 2. A literal `++ b/tests.rs` line inside a hunk must not spoof current_path into a test file.
+    let repo2 = new_repo();
+    let base2 = commit_files(&repo2.0, &[("src/prod.rs", b"fn p() {}\n")], "init");
+    let spoof_test = "fn p() {}\n++ b/tests.rs\nconst K: &str = \"sk-1234567890abcdefghijklmnop\";\n";
+    let tip2 = commit_files(&repo2.0, &[("src/prod.rs", spoof_test.as_bytes())], "spoof test path");
+    let err2 = inspect_outgoing_detailed(&SystemRunner, &repo2.0, &[tip2.clone()], &[base2]).unwrap_err();
+    assert_eq!(
+        err2,
+        OutgoingFailure::SecretMatch {
+            commit: tip2[..8].to_owned(),
+            path: "src/prod.rs".into(),
+            rule: "api-key-sk",
+        }
+    );
+}
+
+#[test]
+fn pem_literal_exemption_blocks_prod_files_same_line_concat_and_multiline_or_encrypted_arrays() {
+    let pem_hdr = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+    let pem_end = format!("-----END RSA {} KEY-----", "PRIVATE");
+    let b64 = "MIIEpAIBAAKCAQEA2mZ3k8vX9pL4qW7rT1yU6iO0aS5dF8gH2jK4lZ9xC3vB6nM1";
+
+    let cases: [(&str, &str, String); 4] = [
+        // (a) Non-test file even with single-line quoted header
+        ("prod-pem-literal", "src/prod.rs", format!("const P: &str = \"{pem_hdr}\";\n")),
+        // (b) Same-line concatenation after closing quote inside a test file
+        ("same-line-concat", "src/tests.rs", format!("const P: &str = \"{pem_hdr}\\n\" + \"{b64}\";\n")),
+        // (c) Encrypted multiline PEM array with Proc-Type before base64 body
+        (
+            "encrypted-pem-array",
+            "src/tests.rs",
+            format!("const LINES: &[&str] = &[\n    \"{pem_hdr}\",\n    \"Proc-Type: 4,ENCRYPTED\",\n    \"DEK-Info: AES-128-CBC,0123456789ABCDEF\",\n    \"\",\n    \"{b64}\",\n    \"{pem_end}\",\n];\n"),
+        ),
+        // (d) Multiline PEM array with comment/blank line before base64 body
+        (
+            "comment-separated-pem-array",
+            "src/tests.rs",
+            format!("const LINES: &[&str] = &[\n    \"{pem_hdr}\",\n    // key body follows\n    \"\",\n    \"{b64}\",\n];\n"),
+        ),
+    ];
+
+    for (label, path, body) in cases {
+        let repo = new_repo();
+        let base = commit_files(&repo.0, &[("README.md", b"init\n")], "init");
+        let tip = commit_files(&repo.0, &[(path, body.as_bytes())], label);
+        let err = inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip.clone()], &[base])
+            .expect_err(&format!("case {label} must be blocked"));
+        assert_eq!(
+            err,
+            OutgoingFailure::SecretMatch {
+                commit: tip[..8].to_owned(),
+                path: path.into(),
+                rule: "private-key-pem",
+            },
+            "case {label}"
+        );
+    }
+}

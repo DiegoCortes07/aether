@@ -379,10 +379,39 @@ fn inspect_commit_added_lines(
     let mut is_new_file = false;
     let mut hunk_start: usize = 0;
     let mut next_line: usize = 0;
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
     let mut hunk_added: Vec<(usize, &str)> = Vec::new();
 
     for raw_line in diff.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if old_rem > 0 || new_rem > 0 {
+            // Strictly inside a hunk body: never match diff headers (`diff --git`, `---`, `+++`, `@@`, `Binary files`).
+            if let Some(added) = line.strip_prefix('+') {
+                if new_rem > 0 {
+                    new_rem -= 1;
+                }
+                if current_path.is_some() && hunk_start > 0 {
+                    hunk_added.push((next_line, added));
+                    next_line += 1;
+                }
+            } else if line.starts_with('-') {
+                if old_rem > 0 {
+                    old_rem -= 1;
+                }
+            } else if line.starts_with(' ') {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                if hunk_start > 0 {
+                    next_line += 1;
+                }
+            } else if line.starts_with('\\') {
+                // `\ No newline at end of file`: does not consume old_rem/new_rem.
+            } else {
+                return Err(OutgoingFailure::InspectionFailed { step: "secret-diff" });
+            }
+            continue;
+        }
         if line.starts_with("diff --git ") {
             if let Some(path) = current_path.as_deref() {
                 check_hunk_added(runner, dir, commit, path, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
@@ -397,10 +426,18 @@ fn inspect_commit_added_lines(
         } else if line.starts_with("--- ") {
             is_new_file = false;
         } else if let Some(path) = line.strip_prefix("+++ b/") {
+            if let Some(prev) = current_path.as_deref() {
+                check_hunk_added(runner, dir, commit, prev, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
+            }
+            hunk_added.clear();
             let owned = path.to_owned();
             inspected_text_paths.insert(owned.clone());
             current_path = Some(owned);
         } else if line == "+++ /dev/null" {
+            if let Some(prev) = current_path.as_deref() {
+                check_hunk_added(runner, dir, commit, prev, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
+            }
+            hunk_added.clear();
             current_path = None;
         } else if let Some(bin_path) = parse_binary_added_path(line) {
             return Err(OutgoingFailure::SecretMatch {
@@ -413,17 +450,12 @@ fn inspect_commit_added_lines(
                 check_hunk_added(runner, dir, commit, path, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
             }
             hunk_added.clear();
-            hunk_start = parse_hunk_new_start(line).unwrap_or(1);
-            next_line = hunk_start;
-        } else if let Some(added) = line.strip_prefix('+') {
-            if current_path.is_some() && hunk_start > 0 {
-                hunk_added.push((next_line, added));
-                next_line += 1;
-            }
-        } else if line.starts_with('-') || line.starts_with('\\') {
-            // Deleted line (`-`) or `\ No newline at end of file`: never flagged and never advances new_line.
-        } else if line.starts_with(' ') && hunk_start > 0 {
-            next_line += 1;
+            let (old_count, new_start, new_count) = parse_hunk_header(line)
+                .ok_or(OutgoingFailure::InspectionFailed { step: "secret-diff" })?;
+            old_rem = old_count;
+            new_rem = new_count;
+            hunk_start = new_start;
+            next_line = new_start;
         }
     }
     if let Some(path) = current_path.as_deref() {
@@ -449,13 +481,24 @@ fn parse_binary_added_path(line: &str) -> Option<String> {
     rhs.strip_prefix("b/").map(str::to_owned)
 }
 
-fn parse_hunk_new_start(line: &str) -> Option<usize> {
+/// Parses `(old_count, new_start, new_count)` from `@@ -a[,b] +c[,d] @@`.
+/// Omitted counts default to `1` per unified diff specification.
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     let header = line.strip_prefix("@@ ")?;
     let end = header.find(" @@")?;
     let range = &header[..end];
-    let plus = range.find('+')?;
-    let digits: String = range[plus + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<usize>().ok()
+    let mut parts = range.split_ascii_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_count = match old_part.split_once(',') {
+        Some((_, count)) => count.parse::<usize>().ok()?,
+        None => 1,
+    };
+    let (new_start, new_count) = match new_part.split_once(',') {
+        Some((start, count)) => (start.parse::<usize>().ok()?, count.parse::<usize>().ok()?),
+        None => (new_part.parse::<usize>().ok()?, 1),
+    };
+    Some((old_count, new_start, new_count))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,12 +524,13 @@ fn check_hunk_added(
         if hits.is_empty() {
             continue;
         }
-        let next_added = hunk_added.get(idx + 1).map(|(_, next)| *next);
+        let subsequent = hunk_added.get(idx + 1..).unwrap_or(&[]);
         for hit in hits {
-            if hit.kind == HitKind::PemHeader && is_benign_pem_literal(text, hit.start, hit.end, next_added) {
-                continue;
-            }
-            if hit.kind != HitKind::PemHeader && is_synthetic_test_fixture(hit.token) {
+            let exempt_candidate = match hit.kind {
+                HitKind::PemHeader => is_benign_pem_literal(text, hit.start, hit.end, subsequent),
+                _ => is_synthetic_test_fixture(hit.token),
+            };
+            if exempt_candidate {
                 if test_file {
                     continue;
                 }
@@ -713,9 +757,15 @@ fn find_secret_matches(line: &str) -> Vec<SecretHit<'_>> {
 
 /// Returns `true` only when a PEM header appears inside a single-line quoted string literal
 /// (either header-only like `"-----BEGIN OPENSSH PRIVATE KEY-----"` or a short escaped fixture
-/// like `"-----BEGIN PRIVATE KEY-----\nabc"`) with NO real base64 key body on this line or the
-/// next added line.
-fn is_benign_pem_literal(line: &str, match_start: usize, match_end: usize, next_added_line: Option<&str>) -> bool {
+/// like `"-----BEGIN PRIVATE KEY-----\nabc"`) with NO real base64 key body, encrypted PEM headers,
+/// or multiline PEM block on this line (including after the closing quote) or the next 8 added lines.
+/// Caller gates this strictly to test files or `#[cfg(test)]` blocks.
+fn is_benign_pem_literal(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    subsequent_added: &[(usize, &str)],
+) -> bool {
     let bytes = line.as_bytes();
     if match_start == 0 {
         return false;
@@ -736,16 +786,28 @@ fn is_benign_pem_literal(line: &str, match_start: usize, match_end: usize, next_
         else {
             return false;
         };
-        if has_base64_key_segment(escaped_body) {
+        if has_pem_body_indicator(escaped_body) {
             return false;
         }
     }
-    if let Some(next) = next_added_line {
-        if has_base64_key_segment(next) {
+    let after_closing_quote = &after[close_rel + 1..];
+    if has_pem_body_indicator(after_closing_quote) {
+        return false;
+    }
+    for &(_, next) in subsequent_added.iter().take(8) {
+        if has_pem_body_indicator(next) {
             return false;
         }
     }
     true
+}
+
+fn has_pem_body_indicator(s: &str) -> bool {
+    if has_base64_key_segment(s) {
+        return true;
+    }
+    let upper = s.to_ascii_uppercase();
+    upper.contains("PROC-TYPE:") || upper.contains("DEK-INFO:") || upper.contains("-----END ")
 }
 
 fn find_closing_quote(s: &str, quote: u8) -> Option<usize> {

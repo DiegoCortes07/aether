@@ -302,7 +302,15 @@ pub(super) fn cleanup_absorbed_worktrees(
             continue;
         }
 
-        let entry = status::of_branch(repo.root, &base_info, &src.branch).ok().flatten();
+        let entry = match status::of_branch(repo.root, &base_info, &src.branch) {
+            Ok(found) => found,
+            Err(why) => {
+                outcome
+                    .kept
+                    .push(format!("{} (no se pudo comprobar el estado del worktree: {why})", src.branch));
+                continue;
+            }
+        };
         if let Some(entry) = entry {
             if let Some(wt_path) = &entry.worktree {
                 if entry.main_worktree {

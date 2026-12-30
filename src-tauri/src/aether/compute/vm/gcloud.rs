@@ -1081,10 +1081,7 @@ pub(super) fn surgical_upgrade_script(
     let _ = writeln!(s, "TAR_FILE='{tar_path}'");
     let _ = writeln!(s, "WORK=$(mktemp -d /var/tmp/aether-node-upd.XXXXXX)");
     let _ = writeln!(s, "chmod 755 \"$WORK\"");
-    let _ = writeln!(s, "trap 'rm -rf -- \"$WORK\" ${{{{TAR_FILE:+\"$TAR_FILE\"}}}}' EXIT");
-    // Fix exact trap expansion without rust brace escaping ambiguity:
-    s = s.replace("trap 'rm -rf -- \"$WORK\" ${{{{TAR_FILE:+\"$TAR_FILE\"}}}}' EXIT",
-        "trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"' EXIT");
+    s.push_str("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"' EXIT\n");
 
     s.push_str(
         r#"as_user() {
@@ -1920,6 +1917,8 @@ mod tests {
                 assert!(args.iter().any(|a| a == "--zone=us-central1-f"));
                 if let Some(script) = stdin {
                     let text = std::str::from_utf8(script).unwrap();
+                    assert!(!text.contains("${{"), "must never emit broken double-brace bash substitution: {text}");
+                    assert!(text.contains("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"' EXIT"));
                     assert!(text.contains("AETHER_NODE_SOURCE="));
                     assert!(text.contains("gcc-mingw-w64-x86-64"));
                 }

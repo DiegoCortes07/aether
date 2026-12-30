@@ -311,32 +311,10 @@ impl DeliveryPlan {
             "Si alguna plataforma falla o se agotan las reparaciones, la rama destino queda intacta con el diagnóstico.",
         ];
         if self.repair_agent.is_some() && self.max_repairs > 0 {
-            if let Some(preflight) = &self.vm_preflight {
-            if preflight.start_vm {
-                out.push("Se encenderá tu VM de Google Cloud vía gcloud antes de validar; Google cobra mientras esté encendida.");
-            }
-            if preflight.upgrade_node || preflight.install_windows {
-                out.push("Se actualizará aether-node/toolchain vía gcloud sin modificar claves SSH, state_id ni sesiones de agentes.");
-            }
-            if preflight.first_gcloud_ssh_bootstrap {
-                out.push("Primera conexión SSH de gcloud en este PC: creará ~/.ssh/google_compute_engine (--quiet) sin pedir contraseña.");
-            }
-        }
-        out.push("Las reparaciones automáticas usan la suscripción del agente configurado en la VM.");
+            out.push("Las reparaciones automáticas usan la suscripción del agente configurado en la VM.");
         }
         if self.install_binaries {
-            if let Some(preflight) = &self.vm_preflight {
-            if preflight.start_vm {
-                out.push("Se encenderá tu VM de Google Cloud vía gcloud antes de validar; Google cobra mientras esté encendida.");
-            }
-            if preflight.upgrade_node || preflight.install_windows {
-                out.push("Se actualizará aether-node/toolchain vía gcloud sin modificar claves SSH, state_id ni sesiones de agentes.");
-            }
-            if preflight.first_gcloud_ssh_bootstrap {
-                out.push("Primera conexión SSH de gcloud en este PC: creará ~/.ssh/google_compute_engine (--quiet) sin pedir contraseña.");
-            }
-        }
-        out.push("Si el binario .exe de Windows está abierto, lo rota a .old para actualizarlo sin cerrar Aether.");
+            out.push("Si el binario .exe de Windows está abierto, lo rota a .old para actualizarlo sin cerrar Aether.");
         }
         if let Some(preflight) = &self.vm_preflight {
             if preflight.start_vm {

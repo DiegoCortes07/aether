@@ -1157,3 +1157,75 @@ fn agent_repair_flag_is_set_only_when_vm_advertises_agent_repair_capability() {
         );
     }
 }
+
+#[test]
+fn conflict_resolution_rejects_leftover_conflict_markers_in_large_file_over_64kib() {
+    let (cloud, mut db) = DeliveryCloud::new();
+    // Create a file > 80 KiB (larger than the 64 KiB `OUTPUT_LIMIT` of `run_readonly_git`).
+    let padding = "pub const PAD: &str = \"0123456789abcdef0123456789abcdef0123456789abcdef\";\n".repeat(1200);
+    assert!(padding.len() > 80 * 1024);
+    cloud.commit_in(&cloud.pc, "src/large.rs", &format!("{padding}fn tail() -> u32 {{ 0 }}\n"), "Base large");
+    let main_before = git(&cloud.pc, &["rev-parse", "refs/heads/main"]);
+    cloud.add_worktree_branch("feat-large-x", "src/large.rs", &format!("{padding}fn tail() -> u32 {{ 1 }}\n"), "Large X");
+    cloud.add_worktree_branch("feat-large-y", "src/large.rs", &format!("{padding}fn tail() -> u32 {{ 2 }}\n"), "Large Y");
+
+    // Agent leaves unresolved conflict markers past the 64 KiB offset.
+    let bad_resolution = format!("{padding}<<<<<<< HEAD\nfn tail() -> u32 {{ 1 }}\n=======\nfn tail() -> u32 {{ 2 }}\n>>>>>>> feat-large-y\n");
+    cloud.agent_behavior.set(Some(Arc::new(move |_, _, _, _| {
+        vec![("src/large.rs".into(), bad_resolution.clone())]
+    })));
+
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let mut req = DeliveryRequest::new(cloud.pc.clone());
+    req.branches = Some(vec!["feat-large-x".into(), "feat-large-y".into()]);
+    req.target = Some("main".into());
+    req.repair_agent = Some("claude".into());
+    req.max_repairs = Some(2);
+
+    let plan = cloud
+        .with(|io| prepare_delivery(&mut db, &repo, &cloud.project, &req, io))
+        .unwrap();
+    let report = cloud
+        .with(|io| run_delivery(&mut db, &repo, &plan, io))
+        .unwrap();
+
+    assert!(!report.ok, "large file with leftover conflict markers must be rejected: {report:?}");
+    assert_eq!(report.phase, DeliveryPhase::Failed);
+    assert!(report.text.contains("marcadores"), "{}", report.text);
+    assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before);
+}
+
+#[test]
+fn delivery_plan_consequences_emit_vm_preflight_notices_only_once() {
+    let (cloud, mut db) = DeliveryCloud::new();
+    cloud.add_worktree_branch("feat-dedup", "src/d.rs", "pub fn d() {}\n", "D");
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let mut req = DeliveryRequest::new(cloud.pc.clone());
+    req.branches = Some(vec!["feat-dedup".into()]);
+    req.target = Some("main".into());
+    req.repair_agent = Some("claude".into());
+    req.install_binaries = true;
+    let mut plan = cloud
+        .with(|io| prepare_delivery(&mut db, &repo, &cloud.project, &req, io))
+        .unwrap();
+    plan.vm_preflight = Some(VmPreflight {
+        vm: crate::aether::compute::vm::gcloud::GceVm {
+            project: "proj-1".into(),
+            zone: "us-central1-f".into(),
+            name: "aether-lab".into(),
+            status: "TERMINATED".into(),
+            nat_ip: Some("35.188.1.2".into()),
+            machine_type: "e2-standard-8".into(),
+            last_start_ts: None,
+        },
+        start_vm: true,
+        upgrade_node: true,
+        install_windows: true,
+        first_gcloud_ssh_bootstrap: true,
+    });
+    let cons = plan.consequences();
+    let start_count = cons.iter().filter(|line| line.contains("Se encenderá tu VM")).count();
+    let upgrade_count = cons.iter().filter(|line| line.contains("Se actualizará aether-node")).count();
+    let bootstrap_count = cons.iter().filter(|line| line.contains("Primera conexión SSH de gcloud")).count();
+    assert_eq!((start_count, upgrade_count, bootstrap_count), (1, 1, 1), "{cons:?}");
+}

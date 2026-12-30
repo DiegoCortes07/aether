@@ -536,15 +536,28 @@ pub(super) fn finalize_conflict_resolution(
         }
     }
     for path in &to_scan {
-        if let Ok((0, content)) = repo.runner.run_readonly_git(
-            &["cat-file".into(), "-p".into(), format!("{resolved_tree}:{path}")],
-            repo.root,
-        ) {
-            if has_conflict_markers(&content) {
-                return Err(format!(
-                    "la resolución del conflicto conserva marcadores Git sin resolver en {path}"
-                ));
-            }
+        let spec = format!("{resolved_tree}:{path}");
+        // Only skip when the resolved tree intentionally deleted the path.
+        let exists = repo
+            .runner
+            .run_readonly_git(&["cat-file".into(), "-e".into(), spec.clone()], repo.root)
+            .map_err(|why| format!("no se pudo verificar la existencia de {path} tras resolver el conflicto: {why}"))?;
+        if exists.0 != 0 {
+            continue;
+        }
+        let (code, content) = repo
+            .runner
+            .run_readonly_git_long(&["cat-file".into(), "-p".into(), spec], repo.root)
+            .map_err(|why| format!("no se pudo inspeccionar {path} en busca de marcadores de conflicto: {why}"))?;
+        if code != 0 {
+            return Err(format!(
+                "no se pudo leer {path} en el árbol resuelto para verificar marcadores de conflicto"
+            ));
+        }
+        if has_conflict_markers(&content) {
+            return Err(format!(
+                "la resolución del conflicto conserva marcadores Git sin resolver en {path}"
+            ));
         }
     }
 
