@@ -684,6 +684,9 @@ fn long_wait_progress(elapsed: Duration, engine: Option<&str>) -> Option<String>
 #[derive(Debug)]
 struct Queued {
     text: String,
+    /// The option it picks among those on the screen when Enter sent it, word for word. A turn that opened by itself leaves
+    /// them there while it runs, and may end with others.
+    choice: Option<String>,
     view: Option<aether::visible_context::ChatView>,
     /// The paths of the images the message carries (`Engine::say_with_images`).
     images: Vec<String>,
@@ -743,6 +746,8 @@ struct Turn {
     resendable: bool,
     /// It only prepares the launch chosen on its screen, which stays open until it ends (`choosing_launch`).
     choosing: bool,
+    /// Nobody asked for it (`Panel::wake`): the note of the user's last command is not about it, and stays.
+    alone: bool,
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
@@ -1950,6 +1955,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The caller has already refused a second one.
     fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
         if !self.run_turn(engine, state, work) { return false; }
+        self.note = None;
         // The options the last answer left no longer wait (chat-decision-selector S2d). A message that chose one lights its
         // button right after (`send_now`).
         self.log.close_options(None);
@@ -1969,6 +1975,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(engine) = self.engine.clone().filter(|engine| engine.wake_due()) else { return false };
         let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
         self.run_turn(engine, "pensando", |engine| engine.wake().map(|()| Finished::default()));
+        if let Some(turn) = &mut self.turn { turn.alone = true; }
         self.keep_scrolled_rows(rows);
         true
     }
@@ -1985,7 +1992,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 return false;
             }
         };
-        self.note = None;
         self.state = state;
         self.origins.reset_turn();
         (self.frame, self.cancelling, self.running) = (0, false, Default::default());
@@ -1995,7 +2001,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.take();
         self.turn = Some(Turn {
             step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
-            resendable: false, choosing: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            resendable: false, choosing: false, alone: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
             model: self.view_cache.eyes.as_ref().map(|eyes| eyes.model.clone()), asked: None, heard: None,
             voice: false, call: RefCell::new(None),
         });
@@ -3118,7 +3124,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.long_told = None;
         let view = if voice || self.asking { None } else { self.chat_view_with_situation(text, situation) };
         self.recent_surface = None;
-        let message = Queued { text: text.to_owned(), view, images, session: session.map(str::to_owned), prompt_save, voice };
+        let message = Queued { text: text.to_owned(), choice: self.picked_label(text), view, images, session: session.map(str::to_owned), prompt_save, voice };
         if self.turn.is_some() {
             self.queue.push_back(message);
             return Submit::Queued;
@@ -3137,7 +3143,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
     fn send_now(&mut self, engine: Arc<dyn Engine>, message: Queued) -> bool {
-        let Queued { text, mut view, images, session: scope, prompt_save, voice } = message;
+        let Queued { text, choice, mut view, images, session: scope, prompt_save, voice } = message;
         if let Some(snapshot) = view.as_mut().filter(|snapshot| !snapshot.is_fresh()) {
             // Queued UI evidence is bound to the frame at Enter, not to whatever the UI
             // shows when the queue drains. Expire every captured detail before the engine
@@ -3161,11 +3167,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // The button of the open selector these words choose, typed or sent by the button itself (chat-decision-selector
         // S2c, S2d): it stays lit once the selector closes. If the user typed an unambiguous ordinal («la segunda opción»),
         // forward the matched option label to the engine just as pressing its digit key does.
-        let chosen = self.chosen_button(text, answer);
+        let picked = choice.filter(|_| self.question.is_none());
+        let meant = picked.as_deref().unwrap_or(text);
+        let chosen = self.chosen_button(meant, answer);
         let resolved_label = if self.question.is_none() {
             chosen.and_then(|idx| self.log.open_options().and_then(|labels| labels.get(idx).cloned()))
         } else { None };
-        let outgoing = resolved_label.as_deref().unwrap_or(text);
+        let outgoing = resolved_label.as_deref().unwrap_or(meant);
+        // The options it picked from are gone: the number alone would read as one of the new ones.
+        let text = if chosen.is_none() { meant } else { text };
         // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
         let length = outgoing.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
@@ -3233,6 +3243,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             None if self.question_waits() => None,
             None => self.log.open_options().and_then(|labels| crate::aether::protocol::resolve_option_choice(text, labels)),
         }
+    }
+
+    /// The label of the open options that `text` picks, if any. None while a card waits: what is typed answers it.
+    fn picked_label(&self, text: &str) -> Option<String> {
+        if self.question.is_some() { return None; }
+        let picked = self.chosen_button(text, crate::aether::protocol::parse_answer(text))?;
+        self.log.open_options()?.get(picked).cloned()
     }
 
     /// The oldest queued message, sent once no turn runs and no question waits for its answer (S14): a queued line never
@@ -3968,10 +3985,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let (mut resendable, mut spoken, mut call) = (false, false, None);
         if let Some(turn) = self.turn.take() {
             (resendable, spoken, call) = (turn.resendable, turn.voice, turn.call.take());
+            if !turn.alone { (self.note, self.note_expires) = (None, None); }
             let _ = turn.handle.join();
         }
-        self.note = None;
-        self.note_expires = None;
         self.cancelling = false;
         self.running.clear();
         self.log.follow_turn(false);
@@ -3985,7 +4001,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 }
                 let withdrawn = chosen.and_then(|(chosen, picked)| self.launch_was_chosen(chosen, picked));
                 self.requests.extend(request);
-                self.note = note.or(withdrawn);
+                if let Some(note) = note.or(withdrawn) { self.note = Some(note); }
                 match effect {
                     Some(Effect::Alternative(text, model)) => {
                         self.log.push(Entry::Notice("↻ Alternativa · solo texto · no se guardó en el historial".into()));

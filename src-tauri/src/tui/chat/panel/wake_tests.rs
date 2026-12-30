@@ -90,6 +90,15 @@ fn news_open_a_turn_while_nobody_types_and_show_no_message() {
 }
 
 #[test]
+fn it_does_not_wipe_what_a_command_has_just_answered() {
+    let (engine, _tx, mut panel) = setup();
+    panel.note = Some("Modelo: el de siempre.".into());
+    engine.news.store(1, Ordering::SeqCst);
+    rest(&mut panel);
+    assert_eq!((engine.turns().len(), panel.note.as_deref()), (1, Some("Modelo: el de siempre.")));
+}
+
+#[test]
 fn what_the_user_typed_meanwhile_goes_first() {
     let (engine, _tx, mut panel) = setup();
     engine.news.store(1, Ordering::SeqCst);
@@ -103,6 +112,25 @@ fn what_the_user_typed_meanwhile_goes_first() {
     rest(&mut panel);
     assert_eq!(engine.turns(), [ALONE, "¿cómo va?", ALONE]);
     assert_eq!(written(&panel), 1);
+}
+
+/// They pick what is on the screen when they press Enter. The turn that opened by itself may end with other options.
+#[test]
+fn an_option_picked_while_it_works_is_the_one_they_were_reading() {
+    let (engine, tx, mut panel) = setup();
+    let offers = |labels: [&str; 2]| tx.send(AetherEvent::Options { options: labels.map(str::to_owned).to_vec() }).unwrap();
+    offers(["Solo este chat", "Todos"]);
+    engine.news.store(1, Ordering::SeqCst);
+    engine.busy.store(true, Ordering::SeqCst);
+    panel.poll();
+    runs(&engine, 1);
+    assert_eq!(panel.submit("2"), Submit::Queued);
+    offers(["Borrarlo", "Rehacerlo"]);
+    engine.busy.store(false, Ordering::SeqCst);
+    rest(&mut panel);
+    assert_eq!(engine.turns(), [ALONE, "Todos"]);
+    let said = panel.log().entries().filter_map(|entry| match entry { Entry::User(said) => Some(said.text.clone()), _ => None }).last();
+    assert_eq!(said.as_deref(), Some("Todos"), "nor does it look like the second of the new ones");
 }
 
 #[test]
