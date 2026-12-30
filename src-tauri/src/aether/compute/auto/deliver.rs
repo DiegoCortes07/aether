@@ -206,6 +206,7 @@ fn refusal(reason: &str) -> String {
     if let Some(known) = controller::explanation(reason) { return known.trim_end_matches('.').into(); }
     match reason {
         "agent_worker_busy" | "worker_busy" => "la máquina ya tenía otro trabajo sin cerrar",
+        "build_queue_full" => "la cola de compilaciones de la máquina está llena; espera a que termine alguna",
         "agent_profile_changed" => "ese agente cambió de versión, cuenta o modelo en la máquina. Pídelo otra vez",
         "agent_unavailable" => "ese agente no está disponible en la máquina; puede que haya que iniciar sesión otra vez en ella",
         "commit_not_available_locally" => "la máquina no encontró el código que se le envió",
@@ -307,13 +308,18 @@ fn land(
     db: &Store, repo: &Checkout<'_>, r: &Record, brought: &Brought, task: &str, branch: Option<&str>,
 ) -> Result<worktree::Plan, String> {
     let short = &r.id()[..6];
-    let place = |name: String| worktree::plan(repo.runner, repo.root, &worktree::slugify(&name), short);
-    let mut plan = place(format!("nube {task}")).or_else(|why| {
-        if why.contains("ya existe la carpeta") { place(format!("nube {short} {task}")) } else { Err(why) }
-    })?;
-    plan.commit_base.clone_from(&brought.bundle.base);
-    if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
-    worktree::create(repo.runner, &plan)?;
+    let make = |name: String| -> Result<worktree::Plan, String> {
+        let mut plan = worktree::plan(repo.runner, repo.root, &worktree::slugify(&name), short)?;
+        plan.commit_base.clone_from(&brought.bundle.base);
+        if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
+        worktree::create(repo.runner, &plan)?;
+        Ok(plan)
+    };
+    let plan = match make(format!("nube {task}")) {
+        Ok(plan) => plan,
+        Err(why) if why.contains("ya existe la carpeta") => make(format!("nube {short} {task}"))?,
+        Err(why) => return Err(why),
+    };
     let done = commit(repo.runner, &plan, r, task, &brought.patch)
         .and_then(|tip| quarantine::reviewed_tree(db, repo, &brought.bundle, &brought.pack, &tip).map(|_| tip));
     let tip = done.map_err(|why| {

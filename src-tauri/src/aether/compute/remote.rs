@@ -227,10 +227,18 @@ impl Target {
     }
 
     pub(super) fn reserve(&self, db: &Connection, run: &Run, wire: &str) -> Result<(),String> {
-        if Self::bind(db,run,self.role,wire)? != *self { return Err(CHANGED.into()); }
+        let agent_concurrent = self.role == Role::Agent
+            && machines::has_cap(db, &self.machine, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false);
+        let build_queued = self.role == Role::Build
+            && machines::has_cap(db, &self.machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false);
+        let mut current = Self::bind(db, run, self.role, wire)?;
+        if (agent_concurrent || build_queued) && self.manual_window.is_none() {
+            current.machine_revision = self.machine_revision;
+        }
+        if current != *self { return Err(CHANGED.into()); }
         // A quota hold or an ambiguous acknowledgement is still a writer.
         // This is in the same IMMEDIATE transaction as the single offer.
-        if recipe_profile(&run.recipe.name).is_some() {
+        if recipe_profile(&run.recipe.name).is_some() && !agent_concurrent {
             let busy: bool = db.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM runs r WHERE r.project_id=?1 AND {}
                     AND r.state IN ('offered','active','uncertain'))", super::store::AGENT_FILTER),
@@ -254,6 +262,10 @@ impl Target {
 
     pub(super) fn capacity(&self, db: &Connection, project: &str) -> Result<Capacity, String> {
         capacity::capacity(db, self, project)
+    }
+
+    pub(super) fn active_count(&self, db: &Connection) -> Result<usize, String> {
+        capacity::active_count(db, self)
     }
 }
 
@@ -327,6 +339,11 @@ pub(super) fn send(
             message["spec_sha"] = json!(target.wire_sha);
             message["spec"] = json!(wire);
             message["approval"] = json!(approval(&old,wire)?);
+            if target.role == Role::Build
+                && machines::has_cap(&db.conn, &target.machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false)
+            {
+                message["queue"] = json!(true);
+            }
             if let Some(info) = &target.profile {
                 message["session_alias"] = json!(info.session_alias);
                 message["model"] = json!(info.model);

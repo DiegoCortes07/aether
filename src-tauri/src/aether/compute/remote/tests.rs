@@ -407,3 +407,87 @@ fn an_own_machine_with_a_timer_also_ends_its_jobs_before_it_stops() {
     let run = node::propose(&mut db, &project, &"a".repeat(40), "release", "lab", 10).unwrap().plan.run;
     assert_eq!(run.permit.deadline_ms, 6_000_000 - 5 * 60_000);
 }
+
+#[test]
+fn concurrent_agents_and_queued_builds_unlock_when_capabilities_are_recorded() {
+    use crate::aether::compute::{continuity::{self, Task}, source::Checkout};
+    use crate::aether::workspace::Runner;
+
+    struct FixedHead(&'static str);
+    impl Runner for FixedHead {
+        fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+            panic!("only read-only git expected")
+        }
+        fn run_readonly_git(&self, args: &[String], _: &Path) -> Result<(i32, String), String> {
+            if args.iter().any(|a| a == "--is-shallow-repository") {
+                return Ok((0, "false\n".into()));
+            }
+            if args.iter().any(|a| a == "cat-file") {
+                return Ok((0, "commit\n".into()));
+            }
+            Ok((0, format!("{}\n", self.0)))
+        }
+    }
+
+    // 1. Agent concurrency: two runs on the same project & same commit + one on another project.
+    let (tmp, mut db, project_a) = fixture(Role::Agent);
+    let project_b = db.project("aether-remote-other").unwrap();
+    let machine = machines::get(&db.conn, "lab").unwrap().unwrap();
+    machines::record_verified_probe(&db.conn, "lab", &Probe {
+        state_id: machine.state_id.unwrap(),
+        boot_id: "b".repeat(64),
+        stops_ms: None,
+        host_key: machine.pinned_host_key,
+        role: Some(Role::Agent),
+        projects: vec![project_a.clone(), project_b.clone()],
+        linux: true,
+        x64: true,
+        systemd_persistent: true,
+        memory_mib: 15_900,
+        tools: machine.tools,
+    }, &codex(), None, 4).unwrap();
+    machines::set_grant(&db.conn, "lab", &project_b, Role::Agent, true, 0, 5).unwrap();
+    machines::record_caps(&db.conn, "lab", &[aether_run::agent::CONCURRENCY_CAPABILITY.into()]).unwrap();
+
+    const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let runner = FixedHead(COMMIT);
+    let repo = Checkout::new(&runner, &tmp.0);
+    let t1 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "First agent task", handoff: None, repair: false };
+    let t2 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Second agent task", handoff: None, repair: false };
+    let t3 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Other project task", handoff: None, repair: false };
+    let r1 = continuity::propose(&mut db, &repo, &project_a, &t1, 10).unwrap();
+    let r2 = continuity::propose(&mut db, &repo, &project_a, &t2, 11).unwrap();
+    let r3 = continuity::propose(&mut db, &repo, &project_b, &t3, 12).unwrap();
+    let accept_agent = |_: &Path, _: &Machine, body: &Value| {
+        Ok(json!({"rid": body["rid"], "ok": true, "result": {
+            "run": body["run"], "attempt": 1, "epoch": 1, "spec_sha": body["spec_sha"],
+            "state": "accepted", "reason": null, "quota_until_ms": null, "exit_code": null
+        }}))
+    };
+    let s1 = continuity::execute(&mut db, &repo, &r1, Action::Start(r1.challenge()), &|| 13, &accept_agent).unwrap();
+    let s2 = continuity::execute(&mut db, &repo, &r2, Action::Start(r2.challenge()), &|| 14, &accept_agent).unwrap();
+    let s3 = continuity::execute(&mut db, &repo, &r3, Action::Start(r3.challenge()), &|| 15, &accept_agent).unwrap();
+    assert_eq!((s1.phase, s2.phase, s3.phase), (Phase::Active, Phase::Active, Phase::Active));
+    assert_eq!(continuity::target(&s1).unwrap().active_count(&db.conn).unwrap(), 3);
+
+    // 2. Build queue: build_queue cap sends `"queue": true` and allows multiple concurrent/queued builds.
+    let (_tmp_b, mut db_b, project) = fixture(Role::Build);
+    let legacy = node::propose(&mut db_b, &project, &"1".repeat(40), "full", "lab", 20).unwrap();
+    let saw_queue = Cell::new(false);
+    let legacy_res = node::execute(&mut db_b, &legacy, Action::Start(legacy.challenge()), || 21, |_, _, body| {
+        saw_queue.set(body.get("queue").is_some());
+        Ok(json!({"rid": body["rid"], "ok": true, "result": {"run": legacy.id(), "attempt": 1, "state": "accepted", "duplicate": false}}))
+    }).unwrap();
+    assert!(!saw_queue.get(), "legacy build node must not receive queue=true");
+    assert_eq!(legacy_res.phase, Phase::Active);
+
+    machines::record_caps(&db_b.conn, "lab", &[aether_run::BUILD_QUEUE_CAPABILITY.into()]).unwrap();
+    let second = node::propose(&mut db_b, &project, &"2".repeat(40), "release", "lab", 22).unwrap();
+    let second_res = node::execute(&mut db_b, &second, Action::Start(second.challenge()), || 23, |_, _, body| {
+        saw_queue.set(body["queue"] == true);
+        Ok(json!({"rid": body["rid"], "ok": true, "result": {"run": second.id(), "attempt": 1, "state": "accepted", "duplicate": false}}))
+    }).unwrap();
+    assert!(saw_queue.get(), "build_queue node must receive queue=true");
+    assert_eq!(second_res.phase, Phase::Active);
+    assert_eq!(node::target(&second_res).unwrap().active_count(&db_b.conn).unwrap(), 2);
+}

@@ -198,3 +198,47 @@ fn propose_surfaces_structured_safety_diagnostics_with_commit_and_path() {
     assert!(err.contains(&HEAD[..8]) && err.contains("secrets/.env"), "{err}");
     assert!(!err.contains("revisa la base, los límites"), "must surface exact cause instead of generic string: {err}");
 }
+
+#[test]
+fn concurrent_probe_revision_bump_does_not_abort_upload_on_concurrent_node() {
+    let (temp, mut db, project) = remote::tests::fixture(Role::Build);
+    machines::record_caps(&db.conn, "lab", &[aether_run::BUILD_QUEUE_CAPABILITY.into()]).unwrap();
+    let runner = Local(AtomicU8::new(55));
+    let repo = Checkout::new(&runner, &temp.0);
+    command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap();
+    let r = db.list(Some(&project)).unwrap().remove(0);
+    let confirm = format!("confirmar {} {} builder historial", r.id(), r.challenge());
+    let calls = RefCell::new(0usize);
+    let transport = |_: &Path, machine: &Machine, request: &Value| {
+        let mut n = calls.borrow_mut();
+        *n += 1;
+        if *n == 1 {
+            // Simulate a concurrent probe incrementing machine.revision mid-upload.
+            let other = Store::open(&temp.0).unwrap();
+            machines::record_verified_probe(&other.conn, "lab", &machines::Probe {
+                state_id: machine.state_id.clone().unwrap(),
+                boot_id: "b".repeat(64),
+                stops_ms: None,
+                host_key: machine.pinned_host_key.clone(),
+                role: Some(Role::Build),
+                projects: vec![project.clone()],
+                linux: true,
+                x64: true,
+                systemd_persistent: true,
+                memory_mib: 15_900,
+                tools: machine.tools.clone(),
+            }, &machines::Agents::new(), None, 11).unwrap();
+            // Concurrent before_probe on another handle must not reject while this upload is active.
+            let mut probe_db = Store::open(&temp.0).unwrap();
+            assert!(before_probe(&mut probe_db, "lab", 12).is_ok());
+            return Ok(ack(request, 0));
+        }
+        let offset = request["upload"]["offset"].as_u64().unwrap() as usize;
+        let data = request["upload"]["data"].as_str().unwrap();
+        let bytes = if data.is_empty() { vec![] } else { machines::b64_decode(data).unwrap() };
+        Ok(ack(request, offset + bytes.len()))
+    };
+    let done = command(&mut db, &repo, &project, &confirm, || 13, &transport).unwrap();
+    assert!(done.contains("recibido"), "{done}");
+    assert_eq!(db.lookup(&project, r.id()).unwrap().outcome, Some(Outcome::Passed));
+}
