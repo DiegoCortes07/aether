@@ -850,7 +850,7 @@ fn the_chat_hears_that_the_model_gives_signs_and_not_the_steps_of_aether() {
 #[test]
 fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
     use super::super::{ConsoleMessage, EngineStep};
-    for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {
+    for (max, limit) in [(NATIVE_MAX_TURNS, super::NATIVE_MAX_TOOL_CALLS), (2, 6)] {
         let r = rig(true);
         let events = r.aether.console_events();
         let fake = Fake::new(|mcp, _, _| {
@@ -946,7 +946,7 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
     let seen = fake.seen();
     assert_eq!((seen.max_turns, seen.idle_timeout), (NATIVE_MAX_TURNS, IDLE_TIMEOUT));
-    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (64, Duration::from_secs(90)));
+    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (96, Duration::from_secs(90)));
     assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
     let events = r.events();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
@@ -2585,7 +2585,7 @@ fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
     assert!(calls[1].0.is_some(), "the second message reused a clean cursor");
     for (index, (_, prompt)) in calls.iter().enumerate() {
         let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
-        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=64"] {
+        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=96"] {
             assert!(info.contains(field), "missing {field}: {info}");
         }
         let names = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("active catalog");
@@ -3695,8 +3695,8 @@ fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
         answer("Saw the pages.")
     });
     let answer = r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
-    assert_eq!(tool_starts(&r), n.min(63));
-    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= 63, "{answer}");
+    assert_eq!(tool_starts(&r), n.min(super::NATIVE_MAX_TOOL_CALLS));
+    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= super::NATIVE_MAX_TOOL_CALLS, "{answer}");
     assert!(answer.contains("Saw the pages.") && answer.contains("Fuentes consultadas"));
     let out = out.lock().unwrap().clone();
     out
@@ -3704,11 +3704,14 @@ fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
 
 #[test]
 fn native_soft_checkpoint_reserves_a_final_step_and_executes_no_further_calls() {
-    let budget = 63;
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    assert_eq!(budget, 191);
     let out = answers_of_calls("openai", budget + 1);
     assert!(out[budget].contains("not run"));
-    assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
-    assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
+    assert!(out[..budget - 7].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 7 or more are left");
+    assert!(out[budget - 7].ends_with("[AETHER: 6 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 7]);
+    assert!(out[budget - 6].contains("[AETHER: 5 calls left this turn"), "{}", out[budget - 6]);
+    assert!(out[budget - 4].contains("[AETHER: 3 calls left this turn"), "{}", out[budget - 4]);
     assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
     assert!(out[budget - 2].contains("[AETHER: 1 call left this turn"), "{}", out[budget - 2]);
     assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
@@ -4166,4 +4169,144 @@ fn the_startup_copy_serves_the_relay_only_when_the_running_executable_is_gone() 
     assert_eq!(pick_bridge_exe(exe.clone(), Some(&copy)), exe, "with neither, the error names the one that is missing");
     assert_eq!(pick_bridge_exe(exe.clone(), None), exe);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_substantive_calls_do_not_burn_substantive_budget_up_to_overhead_cap() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(budget + 2)).unwrap();
+    let events = r.aether.console_events();
+    let results = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = results.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        // Substantive #1
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)).0);
+        // Guard-skipped repeated read (free overhead #1)
+        let (skipped, failed) = mcp.call("read_file", page(&folder, 1));
+        assert!(!failed && skipped.contains("not run: that page was already read"), "{skipped}");
+        // Effect-free presentation tool (free overhead #2)
+        let (tasks_out, failed) = mcp.call("propose_tasks", json!({"tasks": ["Leer las líneas restantes"]}));
+        assert!(!failed, "{tasks_out}");
+        // Local refusal on missing file (free overhead #3)
+        let (missing_out, _) = mcp.call("read_file", json!({"folder": folder, "path": "missing-a.md"}));
+        assert!(missing_out.contains("\nrefused: "), "{missing_out}");
+        // Direct invalid-argument refusal with failed == true (free overhead #4)
+        let (bad_tool, failed) = mcp.call("unknown_helper_tool", json!({}));
+        assert!(failed && bad_tool.starts_with("refused: "), "{bad_tool}");
+        // Ranged read_file invalid range refusal (free overhead #5)
+        let (bad_range, _) = mcp.call("read_file", json!({"folder": folder, "path": "notes.md", "startLine": 1, "endLine": 300}));
+        assert!(bad_range.starts_with(r#"{"state":"refused""#), "{bad_range}");
+
+        // Substantive #2..#190 (leaves 1 substantive call remaining)
+        for k in 2..budget {
+            sink.lock().unwrap().push(mcp.call("read_file", page(&folder, k as u32)).0);
+        }
+        // Presentation calls with 1 substantive call left must NOT trigger Brake::Checkpoint (free overhead #6, #7)
+        let (opts_out, failed) = mcp.call("offer_options", json!({"options": ["Seguir con A", "Seguir con B"]}));
+        assert!(!failed && opts_out.contains("[AETHER: 1 call left this turn") && !opts_out.contains("No more tools"), "{opts_out}");
+        let (sugg_out, failed) = mcp.call("suggest_replies", json!({"replies": ["Ver la última línea"]}));
+        assert!(!failed && sugg_out.contains("[AETHER: 1 call left this turn") && !sugg_out.contains("No more tools"), "{sugg_out}");
+
+        // Substantive #191 hits left == 0 and closes the budget cleanly; #192 is rejected.
+        let (last_ok, _) = mcp.call("read_file", page(&folder, budget as u32));
+        assert!(last_ok.contains("[AETHER: no calls left this turn") && last_ok.contains("No more tools"), "{last_ok}");
+        sink.lock().unwrap().push(last_ok);
+        let (over, _) = mcp.call("read_file", page(&folder, (budget + 1) as u32));
+        assert!(over.contains("not run"), "{over}");
+        answer("All substantive calls succeeded.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("mira", "") }, &fake).unwrap();
+    assert!(reply.contains("All substantive calls succeeded.") && reply.contains("¿Quieres que continúe?"), "{reply}");
+    assert_eq!(results.lock().unwrap().len(), budget);
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    let expected: Vec<_> = (0..=budget).map(|n| EngineStep::Calls(n, budget)).collect();
+    assert_eq!(steps, expected, "non-substantive calls must not advance EngineStep::Calls");
+}
+
+#[test]
+fn varied_non_substantive_calls_still_respect_the_bounded_overhead_cap() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let free_cap = super::MAX_FREE_OVERHEAD_CALLS;
+    let extra_refusals = 3;
+    let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(budget + 5)).unwrap();
+    let events = r.aether.console_events();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        // First MAX_FREE_OVERHEAD_CALLS distinct local refusals are exempt; the next 3 charge budget_calls.
+        for i in 0..(free_cap + extra_refusals) {
+            let (text, failed) = mcp.call(&format!("bogus_tool_{i}"), json!({}));
+            assert!(failed && text.starts_with("refused: "), "{i}: {text}");
+        }
+        // Remaining budget_calls = budget - extra_refusals; total calls will reach budget + free_cap.
+        for k in 1..=(budget - extra_refusals) {
+            let (text, _) = mcp.call("read_file", page(&folder, k as u32));
+            if k < budget - extra_refusals {
+                assert!(!text.contains("No more tools"), "call {k} closed too early: {text}");
+            } else {
+                assert!(text.contains("No more tools") && text.contains("no calls left this turn"), "{text}");
+            }
+        }
+        let (over, _) = mcp.call("read_file", page(&folder, (budget + 1) as u32));
+        assert!(over.contains("not run"), "must stop once total calls reach tool_steps + MAX_FREE_OVERHEAD_CALLS: {over}");
+        answer("Reached cap cleanly.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("mira", "") }, &fake).unwrap();
+    assert!(reply.contains("Reached cap cleanly.") && reply.contains("¿Quieres que continúe?"), "{reply}");
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    let expected: Vec<_> = (0..=budget).map(|n| EngineStep::Calls(n, budget)).collect();
+    assert_eq!(steps, expected);
+}
+
+#[test]
+fn repeated_non_substantive_calls_still_trip_progress_loop_brake() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let r = rig(true);
+    let events = r.aether.console_events();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        for i in 0..4 {
+            let (text, _) = mcp.call("offer_options", json!({"options": ["Opción A", "Opción B"]}));
+            if i == 2 { assert!(text.contains("change approach or synthesize"), "{text}"); }
+            if i == 3 { assert!(text.contains("not run"), "{text}"); }
+        }
+        answer("Repeated options.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("elige", "") }, &fake).unwrap();
+    assert!(reply.contains("sin progreso") && reply.contains("Pendiente"), "{reply}");
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    assert_eq!(steps, [EngineStep::Calls(0, super::NATIVE_MAX_TOOL_CALLS)], "free presentation calls stay at 0 substantive calls");
+}
+
+#[test]
+fn raised_budgets_work_across_call_based_and_turn_based_engines_with_six_call_wrapup() {
+    assert_eq!(MAX_STEPS, 96);
+    assert_eq!(NATIVE_MAX_TURNS, 96);
+    assert_eq!(super::NATIVE_MAX_TOOL_CALLS, 191);
+    let cli_calls = super::calls_budget("openai").unwrap();
+    assert_eq!(cli_calls, 288);
+    assert!(super::NATIVE_MAX_TOOL_CALLS + super::MAX_FREE_OVERHEAD_CALLS < cli_calls,
+        "host soft checkpoint + free overhead must stay strictly below CLI hard calls_budget");
+
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let out = answers_of_calls("claude", budget + 1);
+    assert!(out[budget].contains("not run"));
+    assert!(out[..budget - 7].iter().all(|text| !text.contains("[AETHER: ")), "no wrap-up note while 7+ calls remain");
+    assert!(out[budget - 7].ends_with("[AETHER: 6 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 7]);
+    assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
 }

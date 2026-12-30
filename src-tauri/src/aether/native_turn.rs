@@ -15,6 +15,11 @@ use super::turn_progress::{self, BeforeAsk, Brake, Draft, IdleClock, IDLE_TIMEOU
 use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
+/// Substantive native tool calls allowed per turn before the host soft checkpoint reserves a final answer step.
+/// Stays strictly below `calls_budget` (`MAX_STEPS * 3`) so the host checkpoint always fires cleanly before CLI `max_turns`.
+pub(crate) const NATIVE_MAX_TOOL_CALLS: usize = MAX_STEPS * 2 - 1;
+/// Hard ceiling on non-substantive (effect-free presentation, guard-skipped, or locally refused) calls excluded from `budget_calls`.
+const MAX_FREE_OVERHEAD_CALLS: usize = 32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
@@ -33,6 +38,14 @@ const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read wh
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
+
+/// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
+fn is_local_refusal(text: &str) -> bool {
+    text.starts_with("refused: ")
+        || text.starts_with(r#"{"state":"refused""#)
+        || text.starts_with("### lookup 1 (")
+            && text.trim_end().split_once('\n').is_some_and(|(_, body)| body.starts_with("refused: ") && !body.contains('\n'))
+}
 
 /// Whether `name` is an effect-free presentation tool (`offer_options` / `propose_tasks` / `suggest_replies`), with or
 /// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
@@ -385,6 +398,10 @@ struct TurnTools {
     asked_flag: AtomicBool,
     /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
     calls: AtomicUsize,
+    /// Substantive tool calls charged against `tool_steps` (excluding up to `MAX_FREE_OVERHEAD_CALLS` non-substantive calls).
+    budget_calls: AtomicUsize,
+    /// Non-substantive (presentation, guard-skipped, or locally refused) calls exempted from `budget_calls` so far.
+    overhead_calls: AtomicUsize,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
     listed: Arc<AtomicBool>,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
@@ -583,7 +600,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
-        let before = self.calls.fetch_add(1, Ordering::SeqCst);
+        let total_calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if self.asked_flag.load(Ordering::Acquire) {
@@ -621,18 +638,37 @@ impl mcp_rpc::ToolHost for TurnTools {
             self.cancel.store(true, Ordering::SeqCst);
             return (STOPPED_RESULT.to_owned(), true);
         }
-        if let Some(limit) = self.call_limit {
-            self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(before + 1, limit)));
-        }
         let mut observation = None;
-        let (mut text, failed) = self.dispatch(name, args, &mut observation);
+        let mut skipped = false;
+        let (mut text, failed) = self.dispatch(name, args, &mut observation, &mut skipped);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
         }
+        let non_substantive = is_presentation_tool(name) || skipped || failed || is_local_refusal(&text);
+        let free_overhead = non_substantive && {
+            let mut cur = self.overhead_calls.load(Ordering::SeqCst);
+            loop {
+                if cur >= MAX_FREE_OVERHEAD_CALLS { break false; }
+                match self.overhead_calls.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break true,
+                    Err(observed) => cur = observed,
+                }
+            }
+        };
+        let used = if free_overhead {
+            self.budget_calls.load(Ordering::SeqCst)
+        } else {
+            let next = self.budget_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(limit) = self.call_limit {
+                self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(next, limit)));
+            }
+            next
+        };
         if !self.cancel.load(Ordering::SeqCst) {
-            let left = self.tool_steps.saturating_sub(before + 1);
+            let left = self.tool_steps.saturating_sub(used);
+            let overhead_exhausted = total_calls >= self.tool_steps.saturating_add(MAX_FREE_OVERHEAD_CALLS);
             let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-            if left == 0 {
+            if left == 0 || overhead_exhausted {
                 progress.closing = Some(Brake::Checkpoint);
                 text.push_str(&format!(" {}", turn_progress::CLOSE));
             } else if match observation {
@@ -641,7 +677,8 @@ impl mcp_rpc::ToolHost for TurnTools {
             } {
                 text.push_str(&format!(" {}", turn_progress::WARNING));
             }
-            if let Some(note) = page_brake::left_note(left, "calls") { text.push_str(&format!(" {note}")); }
+            let effective_left = if overhead_exhausted { 0 } else { left };
+            if let Some(note) = page_brake::left_note(effective_left, "calls") { text.push_str(&format!(" {note}")); }
         }
         (text, failed)
     }
@@ -654,7 +691,7 @@ impl TurnTools {
         if !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
     }
 
-    fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>) -> (String, bool) {
+    fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>, skipped: &mut bool) -> (String, bool) {
         if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
             return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
         }
@@ -713,9 +750,10 @@ impl TurnTools {
             && self.guards.lock().unwrap_or_else(|e| e.into_inner()).reads.plain_candidate(&call);
         // Do not hold the guard lock across file validation; check against the records still held after it returns.
         let validation = plain_candidate.then(|| read_progress::ReadProgress::revalidate_plain(&call, &self.aether));
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
+        if let Some(skip_text) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
             .skip(&call, &self.aether, validation.as_ref().map(Option::as_ref), observation) {
-            return (skipped, false);
+            *skipped = true;
+            return (skip_text, false);
         }
         if !non_mutating {
             // The user can only answer once the turn ends: ask when the message is whole.
@@ -885,7 +923,7 @@ impl Aether {
         };
         let max_turns = if input.max_turns == 0 { NATIVE_MAX_TURNS } else { input.max_turns };
         let budget = calls_budget(input.engine);
-        let tool_steps = budget.unwrap_or(usize::MAX).min(MAX_STEPS - 1);
+        let tool_steps = budget.unwrap_or(usize::MAX).min(NATIVE_MAX_TOOL_CALLS);
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
@@ -912,6 +950,8 @@ impl Aether {
             asked: Mutex::new(None),
             asked_flag: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            budget_calls: AtomicUsize::new(0),
+            overhead_calls: AtomicUsize::new(0),
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),

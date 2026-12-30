@@ -7457,7 +7457,7 @@ fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine(
     let prompt = &r.prompts()[0];
     assert!(prompt.starts_with(stable_prompt_prefix()));
     let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
-    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
+    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=96"), "{info}");
     let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
     assert_eq!(tools, "catalog above");
     let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes in the envelope");
