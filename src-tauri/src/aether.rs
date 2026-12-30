@@ -3879,6 +3879,7 @@ impl Aether {
                     *ran = true;
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
                     let mut msg = format!("Hecho. {}", out.message);
+                    if let Some(awaited) = self.await_reply(&proposal.action, &proposal.target_session, now) { msg.push_str(&format!(" {awaited}")); }
                     // A restarted mission agent runs in a new terminal: the mission follows it.
                     if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
                         if let Err(warning) = self.mission_restarted(&proposal.target_session, new) {
@@ -6362,6 +6363,7 @@ impl Aether {
     fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool,
         note: Option<&str>, shared: &[shared_images::Shared], recovery: Option<&crate::terminal::protocol::SessionInfo>) -> ToolOutcome {
         self.state("actuando");
+        let sent_ms = crate::collector::now_ms();
         // Autonomy covers what the user asks for in their own turn, never one that opened alone (`waits.rs`).
         let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || recovery.is_some() || batch::collecting() || self.waits.waking());
         if let (Some(prior), Some(offer)) = (recovery, &pending) {
@@ -6373,6 +6375,7 @@ impl Aether {
         if let Some(done) = auto {
             self.emit_console(AetherEvent::Tool { tool: raw.action.clone(), ok: done.status == "ok", summary: clean(&done.target_label, 120) }, stages::opens(&raw.action, &raw.payload), None);
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);
+            if let Some(awaited) = (done.status == "ok").then(|| self.await_reply(&raw.action, &raw.target_session, sent_ms)).flatten() { text.push_str(&format!(" {awaited}")); }
             if raw.launch.profile.is_some() { text.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
             if let (Some(then), Some(id)) = (then, done.spawned) {
                 match self.deliver_followup(id, then, Some(true)) {

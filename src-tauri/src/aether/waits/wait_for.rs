@@ -8,7 +8,7 @@ use crate::aether::deferred_integrate::awaiting;
 use crate::aether::dispatch::watch::{self, Settle, Settled, Watch};
 use crate::aether::processes::{self, Running};
 use crate::aether::{background, clean, read_progress, Aether, AetherEvent};
-use crate::assistant::actions::{launch, targets};
+use crate::assistant::actions::{launch, targets, ACTION_WRITE};
 use crate::assistant::{self, redact, short_session, waits as left_running, SessionRow};
 use crate::collector::now_ms;
 use crate::model::{self, AgentEvent, Kind};
@@ -418,6 +418,21 @@ impl Aether {
             self.waits.world_text(self.conversation_key().as_ref(), now)))
     }
 
+    /// A message of the chat `origin` reached the agent of the terminal `hosted` at `sent_ms`: what it answers brings the
+    /// model back. The words that say so, or nothing where no such turn would come, and then nothing is promised.
+    pub(in crate::aether) fn await_answer(&self, origin: Origin, hosted: &str, sent_ms: u64) -> Option<String> {
+        if !self.goes_on_alone() { return None; }
+        let agent = Agent::in_terminal(&terminals(self)?, hosted.strip_prefix("t-").unwrap_or(hosted))?;
+        let id = self.leave_wait(origin, Some(agent), AGENT_MINUTES, "", Some(sent_ms)).ok()?;
+        Some(format!("Espero su respuesta ({id}) y sigo aquí en cuanto llegue."))
+    }
+
+    /// `await_answer` for an action of this chat that was carried out on the terminal `target`: only a message has an answer.
+    pub(in crate::aether) fn await_reply(&self, action: &str, target: &str, sent_ms: u64) -> Option<String> {
+        if action != ACTION_WRITE { return None; }
+        self.await_answer(self.origin(), target, sent_ms)
+    }
+
     /// The chat closes, and with it every wait. Its conversation keeps a line that says so: it had said it would come back.
     pub(in crate::aether) fn close_waits(&self) {
         let engine = self.me.get().cloned().unwrap_or_default();
@@ -446,6 +461,16 @@ impl Aether {
         let waited = |wait: &Arc<Wait>| wait.origin.chat == origin.chat
             && wait.agent.as_ref().is_some_and(|agent| [&agent.session, &agent.hosted].into_iter().flatten().any(|id| id == who));
         !self.waits.open_waits().iter().any(waited) && self.first_to_tell(origin, who, 0)
+    }
+
+    /// The user stopped the agent of the terminal `hosted`: nobody waits for it any more.
+    pub(in crate::aether) fn leave_agent(&self, hosted: &str) {
+        let hosted = hosted.strip_prefix("t-").unwrap_or(hosted);
+        for wait in self.waits.open_waits() {
+            if wait.agent.as_ref().is_some_and(|agent| agent.hosted.as_deref() == Some(hosted)) && wait.end() {
+                wait.task.stop.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     /// The last words of a session, masked, for the model alone; empty when nobody recorded them.

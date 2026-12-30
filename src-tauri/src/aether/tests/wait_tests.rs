@@ -144,6 +144,19 @@ fn an_end_the_chat_already_knows_is_only_a_line_and_the_next_one_is_news() {
     assert!(wait_for(|| r.aether.wake_due()) && r.aether.heard_of(&r.aether.origin(), "radar-1"));
 }
 
+#[test]
+fn an_agent_the_user_stops_is_not_waited_for_any_more() {
+    let (r, console) = chat(&[QUIET, &call("stop_agent", r#"{"target":"t-gs1"}"#)], none());
+    r.aether.say(ASK).unwrap();
+    waits_for(&r, json!({"agent": "t-gs1"}));
+    r.aether.say("detén ese agente").unwrap();
+    assert!(r.aether.comes_back(), "it has not said yes");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(r.host.log.lock().unwrap().iter().any(|line| line == "kill gs1"), "{reply}");
+    ended_silently(&r, &console, "the user stopped it");
+    assert!(wait_for(|| !r.aether.comes_back()));
+}
+
 fn ended_once(console: &console_queue::Receiver) {
     let lines: Vec<_> = console.try_iter().filter_map(|m| if let ConsoleMessage::BackgroundSay(text) = m { Some(text) } else { None }).collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -176,6 +189,47 @@ fn what_cannot_be_waited_for_says_why_and_promises_nothing() {
     // Where no turn opens alone there is nothing to wait with.
     let r = rig(&[QUIET], none());
     assert!(r.aether.wait_for(&json!({"agent": "t-gs1"})).unwrap_err().contains("ningún turno se abre solo"));
+}
+
+#[test]
+fn a_message_that_reaches_an_agent_is_followed_by_its_answer() {
+    const AWAITED: &str = "Mensaje enviado. Espero su respuesta (p1) y sigo aquí en cuanto llegue.";
+    // With the user's yes, or alone when they allow it: then the model reads it.
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    for settings in [none(), on] {
+        let (r, _console) = chat(&[&msg_call("continúa"), r#"{"say":"Listo, se lo dije."}"#], settings);
+        let mut reply = r.aether.say("dile que continúe").unwrap().reply;
+        if settings.auto_message {
+            assert!(r.prompts()[1].contains(&format!("message_agent -> done: {AWAITED}")), "{}", r.prompts()[1]);
+        } else {
+            reply = r.aether.say("sí").unwrap().reply;
+            assert!(reply.contains(AWAITED), "{reply}");
+        }
+        assert!(r.aether.comes_back(), "{reply}");
+        answers(&r, "Hecho, sin errores");
+        assert!(wait_for(|| r.aether.wake_due()));
+        r.aether.wake().unwrap();
+        let prompt = r.prompts().pop().unwrap();
+        assert!(prompt.contains("dile que continúe") && prompt.contains("  | Hecho, sin errores"), "{prompt}");
+    }
+    // Without a terminal chat the answer opens no turn, and nothing says it will.
+    let r = rig(&[&msg_call("continúa"), QUIET], on);
+    r.aether.say("dile que continúe").unwrap();
+    assert!(r.prompts()[1].contains("done: Mensaje enviado.") && !r.prompts()[1].contains("Espero su respuesta"));
+}
+
+/// The turn that runs when the message arrives ends before the agent reads it: what counts is what it does next.
+#[test]
+fn the_turn_a_message_interrupts_is_not_its_answer() {
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let (r, _console) = chat(&[&msg_call("continúa"), QUIET], on);
+    r.aether.say("dile que continúe").unwrap();
+    r.store.push(ev(Agent::Claude, "radar-1", Kind::TurnEnd, now_ms(), None, None));
+    r.store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now_ms(), None, None));
+    std::thread::sleep(Duration::from_millis(4 * S.active_ms));
+    assert!(!r.aether.wake_due());
+    answers(&r, "Ahora sí");
+    assert!(wait_for(|| r.aether.wake_due()));
 }
 
 #[test]

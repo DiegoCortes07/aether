@@ -212,12 +212,14 @@ impl Aether {
         let Some(p) = pending else {
             return Some(self.refuse("message_agent", &rejected.unwrap_or_else(|| "no se pudo validar la instrucción".into())));
         };
+        let sent_ms = crate::collector::now_ms();
         let result = self.assistant.execute_action(&p.token, &p.proposal, None);
         Some(match result {
             Ok(done) => {
                 self.drop_pending();
+                let awaited = self.await_reply(&raw.action, &raw.target_session, sent_ms).map(|awaited| format!(" {awaited}")).unwrap_or_default();
                 self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
-                ToolOutcome::Result(format!("done: {}", done.message))
+                ToolOutcome::Result(format!("done: {}{awaited}", done.message))
             }
             Err(e) => self.refuse("message_agent", &e.message),
         })
@@ -244,7 +246,11 @@ impl Aether {
     /// before executing: the host can already list the terminal as ended by the time the kill returns. The watch
     /// takes the same lock before settling, so it sees either a successful stop or the rolled-back state.
     pub(in crate::aether) fn execute_pending_action(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>) -> Result<ActionOutcome, crate::assistant::AssistantError> {
-        let execute = || self.assistant.execute_user_approved(token, proposal, confirmation);
+        let execute = || {
+            let done = self.assistant.execute_user_approved(token, proposal, confirmation);
+            if done.is_ok() && proposal.action == ACTION_KILL { self.leave_agent(&proposal.target_session); }
+            done
+        };
         let Some(hosted) = proposal.target_session.strip_prefix("t-").filter(|_| proposal.action == ACTION_KILL) else { return execute() };
         if !self.missions.lock().unwrap().iter().any(|m| m.hosted == hosted) { return execute(); }
         let mut stops = self.mission_stops.lock().unwrap();
