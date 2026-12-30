@@ -41,6 +41,8 @@ use std::{
 const MAX_AGENT_BYTES: usize = 128 * 1024;
 // LimitFSIZE applies to the worker's staging writes as well as the CLI log.
 pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// The error output of the agent, next to its log. One that falls before its first event says why only here (`answer`).
+const ERRORS: &str = "agent.err";
 const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -716,7 +718,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
     let direct = programs::writes_directly(&spec.profile);
-    let prepared = (|| -> Result<(PathBuf, fs::File, AgentProgram), String> {
+    let prepared = (|| -> Result<(PathBuf, fs::File, fs::File, AgentProgram), String> {
         let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
         let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
@@ -730,12 +732,14 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         let log_path = dir.join("agent.log");
         let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
             .open(&log_path).map_err(|_| "agent log unavailable")?;
+        let errors = OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(dir.join(ERRORS)).map_err(|_| "agent log unavailable")?;
         // Validate the checkout and all mount paths before running the version probe.
         programs::command(&spec.profile, &program, &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
-        Ok((log_path, log, program))
+        Ok((log_path, log, errors, program))
     })();
-    let (log_path, log, program) = match prepared {
+    let (log_path, log, errors, program) = match prepared {
         Ok(values) => values,
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
@@ -778,7 +782,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    command.stdin(Stdio::piped()).stderr(Stdio::null());
+    command.stdin(Stdio::piped()).stderr(Stdio::from(errors));
     let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
     let mut child = match command.spawn() {
         Ok(child) => child,
