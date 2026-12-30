@@ -167,10 +167,10 @@ fn topic_code_files(user: &str, folder: &Path) -> Vec<String> {
     topics.dedup();
     if topics.is_empty() { return Vec::new(); }
     let mut hits: Vec<(usize, usize, u64, String)> = Vec::new();
-    source_files(folder, |file_name, rel, modified| {
-        if !is_code(&rel) { return; }
-        let low_rel = rel.to_ascii_lowercase();
-        let low_name = file_name.to_ascii_lowercase();
+    walk_source_entries(folder, |entry| {
+        if !is_code(entry.rel) { return; }
+        let low_rel = entry.rel.to_ascii_lowercase();
+        let low_name = entry.file_name.to_ascii_lowercase();
         let stem = low_name.rsplit_once('.').map_or(low_name.as_str(), |(s, _)| s);
         if stem == "tests" || stem.ends_with("_tests") || stem.ends_with("_test") || stem.ends_with(".test")
             || low_rel.contains("/tests/") || low_rel.starts_with("tests/")
@@ -182,8 +182,9 @@ fn topic_code_files(user: &str, folder: &Path) -> Vec<String> {
             tokens.iter().any(|tok| *tok == **t || (tok.len() >= 5 && t.starts_with(tok)))
         }).count();
         if score > 0 {
-            let depth = rel.matches('/').count();
-            hits.push((score, depth, modified, rel));
+            let Some(modified) = (entry.resolve)() else { return };
+            let depth = entry.rel.matches('/').count();
+            hits.push((score, depth, modified, entry.rel.to_owned()));
         }
     });
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
@@ -376,10 +377,283 @@ const CHANGED_WINDOW_MS: u64 = 6 * 3_600_000;
 const NOT_SOURCE: [&str; 9] = ["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "coverage", "bin"];
 /// Entries a search for a file by its name looks at, at most: a large tree is cut rather than walked whole.
 const MAX_WALK: usize = 20_000;
+/// Short wall-clock cap for the `git ls-files` fast-path before seamlessly falling back to the directory walk.
+const GIT_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Raw stdout byte cap for `git ls-files -z` (comfortably fits `MAX_WALK` paths while bounding memory).
+const GIT_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Walks source entries of `folder` (skipping hidden and [`NOT_SOURCE`] dirs, capped at [`MAX_WALK`]) without calling
-/// `metadata()` on non-matching files unless the caller asks for it.
-fn walk_source_entries(folder: &Path, mut each: impl FnMut(&str, &std::fs::DirEntry)) {
+struct SourceEntry<'a> {
+    file_name: &'a str,
+    rel: &'a str,
+    /// Confirms regularity/confinement on disk and returns the file's modified timestamp (epoch ms).
+    resolve: &'a mut dyn FnMut() -> Option<u64>,
+}
+
+/// Fast ancestor probe for `.git` (directory or linked worktree file) to avoid spawning `git` on non-Git folders.
+fn inside_git_repo(folder: &Path) -> bool {
+    let mut cur = Some(folder);
+    for _ in 0..32 {
+        let Some(dir) = cur else { break };
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Pure-string safety filter for a relative path under `folder`: enforces relative confinement, skips hidden and
+/// [`NOT_SOURCE`] directories, and excludes secret directories/filenames matching `assistant::lookups`.
+fn is_safe_source_rel(folder: &Path, rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with(['/', '\\']) || rel.chars().any(char::is_control) {
+        return false;
+    }
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') || part.contains('\\') {
+            return false;
+        }
+        let is_leaf = parts.peek().is_none();
+        if !is_leaf {
+            if part.starts_with('.')
+                || NOT_SOURCE.contains(&part.to_ascii_lowercase().as_str())
+                || crate::assistant::lookups::secret_dir(part)
+                || crate::assistant::lookups::secretish(part)
+            {
+                return false;
+            }
+        } else if crate::assistant::lookups::secret_dir(part)
+            || crate::assistant::lookups::secretish_component(part, || true)
+        {
+            return false;
+        }
+    }
+    !crate::assistant::lookups::agent_data_path(&folder.join(rel))
+}
+
+/// Bounded `git -C <folder> ls-files --cached --others --exclude-standard -z` fast-path.
+/// Returns `None` if `folder` is not inside a Git repo, if `git` is unavailable/errors/times out, or if cancelled.
+fn git_source_paths(folder: &Path) -> Option<Vec<String>> {
+    git_source_paths_bounded(folder, MAX_WALK, GIT_LIST_TIMEOUT)
+}
+
+fn git_source_paths_bounded(folder: &Path, max_entries: usize, timeout: std::time::Duration) -> Option<Vec<String>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    if max_entries == 0 { return Some(Vec::new()); }
+    if !inside_git_repo(folder) || crate::tool_time::cancelled() { return None; }
+    let remaining_budget = crate::tool_time::remaining(timeout);
+    if remaining_budget.is_zero() { return None; }
+
+    let mut cmd = Command::new("git");
+    super::workspace::pin_git_env(&mut cmd);
+    cmd.env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c", "core.quotepath=false",
+            "-c", "core.fsmonitor=false",
+            "-C",
+        ])
+        .arg(folder)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let root_owned = folder.to_path_buf();
+    let state = Arc::new((Mutex::new((Vec::<String>::new(), false, false, false)), Condvar::new()));
+    let reader_state = Arc::clone(&state);
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut cur = Vec::<u8>::new();
+        let mut oversized = false;
+        let mut total_bytes = 0usize;
+        let mut seen = std::collections::HashSet::<String>::new();
+        let mut entries = Vec::<String>::new();
+        let mut capped = false;
+        let mut failed = false;
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n);
+                    for &b in &buf[..n] {
+                        if b == 0 {
+                            if !cur.is_empty() && !oversized {
+                                if let Ok(path) = std::str::from_utf8(&cur) {
+                                    let clean = path.trim_start_matches("./");
+                                    if is_safe_source_rel(&root_owned, clean) && seen.insert(clean.to_owned()) {
+                                        entries.push(clean.to_owned());
+                                        if entries.len() >= max_entries {
+                                            capped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            cur.clear();
+                            oversized = false;
+                        } else if !oversized {
+                            if cur.len() < 4096 {
+                                cur.push(b);
+                            } else {
+                                oversized = true;
+                            }
+                        }
+                    }
+                    if capped || total_bytes >= GIT_LIST_MAX_BYTES {
+                        capped = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        drop(stdout);
+        let (lock, cv) = &*reader_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = entries;
+        guard.1 = capped;
+        guard.2 = failed;
+        guard.3 = true;
+        cv.notify_all();
+    });
+
+    let deadline = Instant::now() + remaining_budget;
+    let mut killed_early = false;
+    let status = loop {
+        let (capped, reader_done) = {
+            let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.1, guard.3)
+        };
+        if capped && !killed_early {
+            super::workspace::kill_tree(&mut child);
+            killed_early = true;
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline || crate::tool_time::cancelled() {
+                    super::workspace::kill_tree(&mut child);
+                    let _ = reader.join();
+                    return None;
+                }
+                let left = deadline.saturating_duration_since(now);
+                let (lock, cv) = &*state;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.3 {
+                    let _ = cv.wait_timeout(guard, left.min(std::time::Duration::from_millis(20)));
+                } else if reader_done {
+                    drop(guard);
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(2)));
+                }
+            }
+            Err(_) => {
+                super::workspace::kill_tree(&mut child);
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    if reader.join().is_err() {
+        return None;
+    }
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.2 {
+        return None;
+    }
+    if killed_early || guard.1 {
+        return (!guard.0.is_empty()).then(|| std::mem::take(&mut guard.0));
+    }
+    status.filter(|s| s.success()).map(|_| std::mem::take(&mut guard.0))
+}
+
+fn verify_safe_dir(
+    folder: &Path,
+    folder_canon: &Path,
+    parent_rel: &Path,
+    dir_cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
+    if let Some(&ok) = dir_cache.get(parent_rel) {
+        return ok;
+    }
+    if let Some(grand) = parent_rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !verify_safe_dir(folder, folder_canon, grand, dir_cache) {
+            dir_cache.insert(parent_rel.to_path_buf(), false);
+            return false;
+        }
+    }
+    let full_dir = folder.join(parent_rel);
+    let ok = std::fs::symlink_metadata(&full_dir)
+        .ok()
+        .is_some_and(|m| m.is_dir() && crate::pi_transcript::meta_is_regular(&m))
+        && full_dir.canonicalize().ok().is_some_and(|real| real.starts_with(folder_canon));
+    dir_cache.insert(parent_rel.to_path_buf(), ok);
+    ok
+}
+
+fn verify_safe_file(
+    folder: &Path,
+    folder_canon: &Path,
+    rel: &str,
+    dir_cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> Option<u64> {
+    let full = folder.join(rel);
+    let leaf_meta = std::fs::symlink_metadata(&full).ok()?;
+    if !leaf_meta.is_file() || !crate::pi_transcript::meta_is_regular(&leaf_meta) {
+        return None;
+    }
+    if let Some(parent_rel) = Path::new(rel).parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !verify_safe_dir(folder, folder_canon, parent_rel, dir_cache) {
+            return None;
+        }
+    }
+    Some(crate::pi_transcript::modified_ms(&leaf_meta))
+}
+
+/// Walks source entries of `folder` (skipping hidden, [`NOT_SOURCE`], secret, and symlink/reparse paths, capped at
+/// [`MAX_WALK`]) without calling `metadata()` on non-matching files unless the caller asks for it.
+/// Uses a bounded `git ls-files` fast-path inside Git repositories and falls back seamlessly to a directory walk.
+fn walk_source_entries(folder: &Path, mut each: impl FnMut(&mut SourceEntry<'_>)) {
+    if let Some(paths) = git_source_paths(folder) {
+        if let Ok(folder_canon) = folder.canonicalize() {
+            let mut dir_cache = std::collections::HashMap::<PathBuf, bool>::new();
+            for rel in &paths {
+                let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+                let mut resolve = || verify_safe_file(folder, &folder_canon, rel, &mut dir_cache);
+                let mut entry = SourceEntry { file_name, rel: rel.as_str(), resolve: &mut resolve };
+                each(&mut entry);
+            }
+            return;
+        }
+    }
+    walk_source_entries_fs(folder, each);
+}
+
+fn walk_source_entries_fs(folder: &Path, mut each: impl FnMut(&mut SourceEntry<'_>)) {
+    let Ok(folder_canon) = folder.canonicalize() else { return };
     let mut stack = vec![folder.to_path_buf()];
     let mut walked = 0usize;
     while let Some(dir) = stack.pop() {
@@ -389,52 +663,55 @@ fn walk_source_entries(folder: &Path, mut each: impl FnMut(&str, &std::fs::DirEn
             if walked > MAX_WALK { return; }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else { continue };
+            if crate::pi_transcript::entry_is_link(&kind) { continue; }
             if kind.is_dir() {
-                if file_name.starts_with('.') || NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str()) { continue; }
+                if file_name.starts_with('.')
+                    || NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str())
+                    || crate::assistant::lookups::secret_dir(&file_name)
+                    || crate::assistant::lookups::secretish(&file_name)
+                {
+                    continue;
+                }
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;
                     if !entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0) { continue; }
                 }
-                stack.push(entry.path());
+                let path = entry.path();
+                if crate::assistant::lookups::agent_data_path(&path) { continue; }
+                stack.push(path);
             } else if kind.is_file() {
-                each(&file_name, &entry);
+                let Some(rel) = entry_rel(folder, &entry) else { continue };
+                if !is_safe_source_rel(folder, &rel) { continue; }
+                let full = entry.path();
+                let mut resolve = || {
+                    let meta = std::fs::symlink_metadata(&full).ok()?;
+                    if !meta.is_file() || !crate::pi_transcript::meta_is_regular(&meta) { return None; }
+                    let real = full.canonicalize().ok()?;
+                    real.starts_with(&folder_canon).then(|| crate::pi_transcript::modified_ms(&meta))
+                };
+                let mut item = SourceEntry { file_name: &file_name, rel: &rel, resolve: &mut resolve };
+                each(&mut item);
             }
         }
     }
-}
-
-fn entry_modified_ms(entry: &std::fs::DirEntry) -> u64 {
-    entry.metadata().and_then(|m| m.modified()).ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn entry_rel(folder: &Path, entry: &std::fs::DirEntry) -> Option<String> {
     entry.path().strip_prefix(folder).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
 }
 
-/// Each source file of the project (hidden folders and those of [`NOT_SOURCE`] skipped, at most [`MAX_WALK`] entries)
-/// with its path relative to `folder` and when it last changed, in epoch milliseconds.
-fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
-    walk_source_entries(folder, |file_name, entry| {
-        let Some(rel) = entry_rel(folder, entry) else { return };
-        each(file_name, rel, entry_modified_ms(entry));
-    });
-}
-
-/// Resolves one or more bare filenames in a single directory walk, calling `metadata()` only on matching filenames.
+/// Resolves one or more bare filenames in a single pass, calling `metadata()` only on matching filenames.
 fn find_by_names(folder: &Path, names: &[String]) -> Vec<Option<String>> {
     if names.is_empty() { return Vec::new(); }
     let mut best: Vec<Option<(u64, String)>> = vec![None; names.len()];
-    walk_source_entries(folder, |file_name, entry| {
-        let mut modified_cached: Option<u64> = None;
-        let mut rel_cached: Option<String> = None;
+    walk_source_entries(folder, |entry| {
+        let mut modified_cached: Option<Option<u64>> = None;
         for (idx, target) in names.iter().enumerate() {
-            if file_name.eq_ignore_ascii_case(target) {
-                let modified = *modified_cached.get_or_insert_with(|| entry_modified_ms(entry));
+            if entry.file_name.eq_ignore_ascii_case(target) {
+                let Some(modified) = *modified_cached.get_or_insert_with(|| (entry.resolve)()) else { return };
                 if best[idx].as_ref().is_none_or(|(at, _)| modified > *at) {
-                    let rel = rel_cached.get_or_insert_with(|| entry_rel(folder, entry).unwrap_or_default());
-                    if !rel.is_empty() { best[idx] = Some((modified, rel.clone())); }
+                    best[idx] = Some((modified, entry.rel.to_owned()));
                 }
             }
         }
@@ -451,7 +728,11 @@ pub(super) fn find_by_name(folder: &Path, name: &str) -> Option<String> {
 /// The files of the project, by a name a question could give, changed at or after `since` (epoch milliseconds).
 fn changed_since(folder: &Path, since: u64) -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    source_files(folder, |_, rel, modified| if modified >= since && file_word(&rel).is_some() { out.push((rel, modified)); });
+    walk_source_entries(folder, |entry| {
+        if file_word(entry.rel).is_none() { return; }
+        let Some(modified) = (entry.resolve)() else { return };
+        if modified >= since { out.push((entry.rel.to_owned(), modified)); }
+    });
     out
 }
 
@@ -1354,6 +1635,117 @@ mod tests {
         std::fs::write(dir.join("src").join("terminal_host.rs"), "pub fn run() {}\n").unwrap();
         let term_seeds = shape(&seeds_in("como mantiene aether los terminales abiertos cuando cierro la app", &dir));
         assert!(term_seeds.contains(&r#"read_file "src/terminal_host.rs""#.to_owned()), "{term_seeds:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn git_repo_fast_path_respects_gitignore_secret_paths_and_symlinks_and_falls_back_for_non_git() {
+        let dir = std::env::temp_dir().join(format!("aether-prefetch-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules").join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\nignored.rs\n").unwrap();
+        std::fs::write(dir.join("src").join("alpha.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(dir.join("src").join("deleted.rs"), "pub fn gone() {}\n").unwrap();
+        std::fs::write(dir.join("ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        std::fs::write(dir.join("ignored_dir").join("skip.rs"), "pub fn skip() {}\n").unwrap();
+        std::fs::write(dir.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(dir.join("secrets.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("auth.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("node_modules").join("pkg").join("vendored.rs"), "// v\n").unwrap();
+        std::fs::write(dir.join(".hidden").join("hid.rs"), "// h\n").unwrap();
+        run_git(&["add", "-f", ".gitignore", "src/alpha.rs", "src/deleted.rs", ".env", "secrets.json", "auth.json", "node_modules/pkg/vendored.rs", ".hidden/hid.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        // Untracked non-ignored file + deleted-from-worktree tracked file.
+        std::fs::write(dir.join("src").join("beta.rs"), "pub fn beta() {}\n").unwrap();
+        std::fs::remove_file(dir.join("src").join("deleted.rs")).unwrap();
+
+        // Create an outside directory and link it inside `src/linked_out` via a symlink/junction to verify confinement.
+        let outside = std::env::temp_dir().join(format!("aether-prefetch-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside_leak.rs"), "pub fn leak() {}\n").unwrap();
+        let linked_dir = dir.join("src").join("linked_out");
+        #[cfg(windows)]
+        let linked_ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_dir)
+            .arg(&outside)
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(unix)]
+        let linked_ok = std::os::unix::fs::symlink(&outside, &linked_dir).is_ok();
+
+        // Confirm the Git fast-path itself succeeds and respects the entry cap.
+        let fast_paths = git_source_paths(&dir).expect("Git fast-path must activate inside a Git repo");
+        assert!(fast_paths.iter().any(|p| p == "src/alpha.rs"), "{fast_paths:?}");
+        assert!(fast_paths.iter().any(|p| p == "src/beta.rs"), "{fast_paths:?}");
+        assert!(!fast_paths.iter().any(|p| p == "ignored.rs" || p == ".env" || p == "secrets.json"), "{fast_paths:?}");
+        let capped = git_source_paths_bounded(&dir, 1, GIT_LIST_TIMEOUT).expect("bounded fast-path");
+        assert_eq!(capped.len(), 1, "entry cap must bound git ls-files output");
+
+        assert_eq!(find_by_name(&dir, "alpha.rs").as_deref(), Some("src/alpha.rs"));
+        assert_eq!(find_by_name(&dir, "beta.rs").as_deref(), Some("src/beta.rs"));
+        assert_eq!(find_by_name(&dir, "deleted.rs"), None, "tracked-but-deleted file must not resolve");
+        assert_eq!(find_by_name(&dir, "ignored.rs"), None, "gitignored file must be excluded");
+        assert_eq!(find_by_name(&dir, "skip.rs"), None, "gitignored dir must be excluded");
+        assert_eq!(find_by_name(&dir, ".env"), None, "secret file .env must be excluded");
+        assert_eq!(find_by_name(&dir, "secrets.json"), None, "secret file secrets.json must be excluded");
+        assert_eq!(find_by_name(&dir, "auth.json"), None, "secret file auth.json must be excluded");
+        assert_eq!(find_by_name(&dir, "vendored.rs"), None, "NOT_SOURCE dir must be excluded even when tracked");
+        assert_eq!(find_by_name(&dir, "hid.rs"), None, "hidden dir must be excluded even when tracked");
+        if linked_ok {
+            let dir_canon = dir.canonicalize().unwrap();
+            let mut dir_cache = std::collections::HashMap::new();
+            assert_eq!(
+                verify_safe_file(&dir, &dir_canon, "src/linked_out/outside_leak.rs", &mut dir_cache),
+                None,
+                "verify_safe_file must reject files reached through a symlink/junction"
+            );
+            assert_eq!(find_by_name(&dir, "outside_leak.rs"), None, "symlink/junction target outside repo must be excluded");
+            let recent = changed_since(&dir, 0);
+            assert!(!recent.iter().any(|(p, _)| p.contains("outside_leak.rs")), "{recent:?}");
+        }
+
+        // topic_code_files & changed_since work cleanly via the Git fast-path.
+        let topics = topic_code_files("como funciona alpha en este proyecto", &dir);
+        assert_eq!(topics, ["src/alpha.rs"]);
+        let recent = changed_since(&dir, 0);
+        assert!(recent.iter().any(|(p, _)| p == "src/alpha.rs") && recent.iter().any(|(p, _)| p == "src/beta.rs"), "{recent:?}");
+        assert!(!recent.iter().any(|(p, _)| p == ".env" || p == "secrets.json" || p == "ignored.rs" || p == "src/deleted.rs"), "{recent:?}");
+
+        // Non-Git folder falls back cleanly to directory walk while enforcing the same secret & symlink rules.
+        let non_git = std::env::temp_dir().join(format!("aether-prefetch-nongit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(non_git.join("src")).unwrap();
+        std::fs::write(non_git.join("src").join("plain.rs"), "pub fn plain() {}\n").unwrap();
+        std::fs::write(non_git.join(".env"), "TOKEN=x\n").unwrap();
+        std::fs::write(non_git.join("secrets.json"), "{}\n").unwrap();
+        assert!(git_source_paths(&non_git).is_none(), "non-Git folder must skip git fast-path");
+        assert_eq!(find_by_name(&non_git, "plain.rs").as_deref(), Some("src/plain.rs"));
+        assert_eq!(find_by_name(&non_git, ".env"), None, "FS fallback must also exclude .env");
+        assert_eq!(find_by_name(&non_git, "secrets.json"), None, "FS fallback must also exclude secrets.json");
+
+        // Corrupt/invalid `.git` pointer causes git ls-files to fail and seamlessly fall back to directory walk.
+        std::fs::write(non_git.join(".git"), "gitdir: /nonexistent/corrupt/path\n").unwrap();
+        assert!(git_source_paths(&non_git).is_none(), "corrupt .git must trigger fallback");
+        assert_eq!(find_by_name(&non_git, "plain.rs").as_deref(), Some("src/plain.rs"), "fallback must still find plain.rs");
+
+        if linked_ok {
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&linked_dir);
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&linked_dir);
+        }
+        let _ = std::fs::remove_dir_all(outside);
+        let _ = std::fs::remove_dir_all(non_git);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

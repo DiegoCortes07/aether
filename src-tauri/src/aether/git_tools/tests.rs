@@ -294,3 +294,169 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
     assert!(!has_network_remote("/tmp/remote.git"));
     assert!(!has_network_remote("file:///tmp/remote.git"));
 }
+
+struct CountingPrRunner {
+    gh_calls: std::sync::atomic::AtomicUsize,
+    gh_reply: std::sync::Mutex<Result<(i32, String), String>>,
+}
+
+impl CountingPrRunner {
+    fn new(reply: Result<(i32, String), String>) -> Self {
+        Self {
+            gh_calls: std::sync::atomic::AtomicUsize::new(0),
+            gh_reply: std::sync::Mutex::new(reply),
+        }
+    }
+    fn set_reply(&self, reply: Result<(i32, String), String>) {
+        *self.gh_reply.lock().unwrap() = reply;
+    }
+    fn calls(&self) -> usize {
+        self.gh_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Runner for CountingPrRunner {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        if program == "gh" {
+            self.gh_calls.fetch_add(1, Ordering::SeqCst);
+            return self.gh_reply.lock().unwrap().clone();
+        }
+        // Avoid network fetch in tests while letting local git probes run against the real temp repo.
+        if program == "git" && args.first().map(String::as_str) == Some("fetch") {
+            return Ok((0, String::new()));
+        }
+        SystemRunner.run(program, args, cwd)
+    }
+}
+
+#[test]
+fn status_caches_gh_pr_list_per_repo_and_head_ref_and_bypasses_on_fetch() {
+    let repo = temp_repo();
+    let dir = &repo.repo;
+    git(dir, &["remote", "add", "origin", "https://github.com/example/aether.git"]);
+    let pr1 = r#"[{"number":1,"title":"PR one","headRefName":"feat/1","baseRefName":"main","url":"https://github.com/example/aether/pull/1","isDraft":false}]"#;
+    let pr2 = r#"[{"number":2,"title":"PR two","headRefName":"feat/2","baseRefName":"main","url":"https://github.com/example/aether/pull/2","isDraft":false}]"#;
+    let runner = CountingPrRunner::new(Ok((0, pr1.to_owned())));
+    let stop = AtomicBool::new(false);
+
+    let first = status(&runner, dir, false, &stop);
+    assert_eq!(first["pullRequests"]["state"], "available");
+    assert_eq!(first["pullRequests"]["rows"][0]["number"], 1);
+    assert_eq!(runner.calls(), 1);
+
+    // Second status on same repo + same HEAD hits cache without spawning gh again.
+    let second = status(&runner, dir, false, &stop);
+    assert_eq!(second["pullRequests"]["rows"][0]["number"], 1);
+    assert_eq!(runner.calls(), 1, "second git_status must hit the gh pr list cache");
+
+    // Explicit fetch:true bypasses and refreshes the cache.
+    runner.set_reply(Ok((0, pr2.to_owned())));
+    let refreshed = status(&runner, dir, true, &stop);
+    assert_eq!(refreshed["pullRequests"]["rows"][0]["number"], 2);
+    assert_eq!(runner.calls(), 2, "fetch:true must bypass the cache and fetch live");
+
+    let after_refresh = status(&runner, dir, false, &stop);
+    assert_eq!(after_refresh["pullRequests"]["rows"][0]["number"], 2);
+    assert_eq!(runner.calls(), 2, "cache must retain the refreshed PR result");
+
+    // Moving HEAD (new commit) invalidates the cache key.
+    commit(dir, "extra.txt", "hello\n");
+    let after_commit = status(&runner, dir, false, &stop);
+    assert_eq!(after_commit["pullRequests"]["rows"][0]["number"], 2);
+    assert_eq!(runner.calls(), 3, "new commit on HEAD must invalidate cached PRs");
+
+    // Switching branches invalidates the cache key.
+    git(dir, &["checkout", "-q", "-b", "feat/other"]);
+    let after_branch = status(&runner, dir, false, &stop);
+    assert_eq!(after_branch["pullRequests"]["rows"][0]["number"], 2);
+    assert_eq!(runner.calls(), 4, "branch switch must invalidate cached PRs");
+}
+
+#[test]
+fn status_caches_gh_error_briefly_isolates_runners_and_never_caches_cancelled_probe() {
+    let repo = temp_repo();
+    let dir = &repo.repo;
+    git(dir, &["remote", "add", "origin", "https://github.com/example/aether.git"]);
+    let pr1 = r#"[{"number":7,"title":"Recovered","headRefName":"feat/r","baseRefName":"main","url":"https://github.com/example/aether/pull/7","isDraft":false}]"#;
+
+    let runner_a = CountingPrRunner::new(Ok((1, "not logged in to any GitHub hosts".into())));
+    // Cancelled probe must never populate the cache.
+    let cancelled = status(&runner_a, dir, false, &AtomicBool::new(true));
+    assert_ne!(cancelled["state"], "available");
+    assert_eq!(runner_a.calls(), 0);
+
+    // Offline/missing/failing gh result is cached briefly so repeated calls do not stall...
+    let stop = AtomicBool::new(false);
+    let err1 = status(&runner_a, dir, false, &stop);
+    assert_eq!(err1["pullRequests"]["state"], "unavailable");
+    assert_eq!(runner_a.calls(), 1);
+    let err2 = status(&runner_a, dir, false, &stop);
+    assert_eq!(err2["pullRequests"]["state"], "unavailable");
+    assert_eq!(runner_a.calls(), 1, "error should hit short negative cache on immediate repeat");
+
+    // ...and fetch:true always bypasses the negative cache to recover immediately.
+    runner_a.set_reply(Ok((0, pr1.to_owned())));
+    let recovered = status(&runner_a, dir, true, &stop);
+    assert_eq!(recovered["pullRequests"]["state"], "available");
+    assert_eq!(recovered["pullRequests"]["rows"][0]["number"], 7);
+    assert_eq!(runner_a.calls(), 2);
+
+    // A separate test runner instance does not share runner_a's cache entries.
+    let runner_b = CountingPrRunner::new(Ok((0, "[]".into())));
+    let separate = status(&runner_b, dir, false, &stop);
+    assert_eq!(separate["pullRequests"]["state"], "available");
+    assert_eq!(separate["pullRequests"]["count"], 0);
+    assert_eq!(runner_b.calls(), 1, "distinct mock runner must not reuse another runner's cache");
+}
+
+#[test]
+fn pr_cache_respects_positive_and_negative_ttls_and_key_dimensions() {
+    let mut cache = PrCache::default();
+    let t0 = Instant::now();
+    let base_key = PrCacheKey {
+        runner_tag: 1,
+        repo: PathBuf::from("/repo/a"),
+        head_ref: "refs/heads/main@1111".into(),
+        remotes: vec!["origin=https://github.com/o/r.git".into()],
+    };
+    let ok_val = json!({ "state": "available", "count": 1, "rows": [] });
+    let err_val = json!({ "state": "unavailable", "note": "offline" });
+
+    cache.put_at(base_key.clone(), ok_val.clone(), t0, PR_CACHE_TTL);
+    assert_eq!(cache.get_at(&base_key, t0 + Duration::from_secs(44)), Some(ok_val));
+    assert_eq!(cache.get_at(&base_key, t0 + PR_CACHE_TTL), None, "positive entry must expire at 45s");
+
+    let mut diff_head = base_key.clone();
+    diff_head.head_ref = "refs/heads/feat@2222".into();
+    assert_eq!(cache.get_at(&diff_head, t0 + Duration::from_secs(1)), None);
+
+    let mut diff_repo = base_key.clone();
+    diff_repo.repo = PathBuf::from("/repo/b");
+    assert_eq!(cache.get_at(&diff_repo, t0 + Duration::from_secs(1)), None);
+
+    let mut diff_runner = base_key.clone();
+    diff_runner.runner_tag = 2;
+    assert_eq!(cache.get_at(&diff_runner, t0 + Duration::from_secs(1)), None);
+
+    // Negative entries expire after PR_ERROR_TTL (10s), never cached indefinitely.
+    cache.put_at(diff_head.clone(), err_val.clone(), t0, PR_ERROR_TTL);
+    assert_eq!(cache.get_at(&diff_head, t0 + Duration::from_secs(9)), Some(err_val));
+    assert_eq!(cache.get_at(&diff_head, t0 + PR_ERROR_TTL), None, "negative entry must expire at 10s");
+
+    // Linked worktree head_ref_stamp resolves and changes when switching branch.
+    let wt = WorktreeScratch::new("pr-cache-wt");
+    let before_wt = head_ref_stamp(&wt.linked);
+    assert!(before_wt.starts_with("refs/heads/feature@"), "{before_wt}");
+    git(&wt.linked, &["checkout", "-q", "-b", "feature-2"]);
+    let after_wt = head_ref_stamp(&wt.linked);
+    assert!(after_wt.starts_with("refs/heads/feature-2@"), "{after_wt}");
+    assert_ne!(before_wt, after_wt);
+
+    // Capacity bound evicts oldest entries.
+    for i in 0..(PR_CACHE_CAP + 5) {
+        let mut k = base_key.clone();
+        k.runner_tag = 100 + i;
+        cache.put_at(k, json!({ "state": "available", "count": i }), t0 + Duration::from_millis(i as u64), PR_CACHE_TTL);
+    }
+    assert!(cache.entries.len() <= PR_CACHE_CAP);
+}
