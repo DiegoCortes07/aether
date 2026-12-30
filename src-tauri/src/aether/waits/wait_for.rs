@@ -393,19 +393,25 @@ impl Aether {
         // What a web page says must not come back later as the model's own plan.
         let note = if self.web_tainted() { String::new() } else { clean(&text(args, "then"), NOTE_CHARS) };
         let agent = if named.is_empty() { None } else { Some(self.waited_agent(&named)?) };
-        let minutes = match (&agent, minutes) {
-            (None, None) => return Err("di a qué agente esperas (agent), cuántos minutos (minutes) o las dos cosas".into()),
-            // Nothing new would come from one that already finished, unless a message is on its way.
-            (Some(agent), None) if !self.awaited(agent) => match self.at_rest(agent) { Some(rest) => return Ok(rest), None => AGENT_MINUTES },
-            (_, minutes) => minutes.unwrap_or(AGENT_MINUTES),
+        // What one that already finished said is there to read now, unless a message is on its way to it.
+        let rest = agent.as_ref().filter(|agent| !self.awaited(agent)).and_then(|agent| self.at_rest(agent));
+        let minutes = match (&agent, minutes, &rest) {
+            (None, None, _) => return Err("di a qué agente esperas (agent), cuántos minutos (minutes) o las dos cosas".into()),
+            (Some(agent), None, Some(rest)) => return Ok(format!(
+                "No dejé ninguna espera, porque ahora no trabaja. {rest}\nEs {}. Si va a recibir más trabajo por otra vía, repite la llamada con «minutes».", agent.references())),
+            (_, minutes, _) => minutes.unwrap_or(AGENT_MINUTES),
         };
         let whom = agent.as_ref().map(|agent| agent.label.clone());
         let id = self.leave_wait(self.origin(), agent, minutes, &note, None)?;
         let about = whom.clone().unwrap_or_else(|| format!("{minutes} min"));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: format!("{id} · {about}") });
-        Ok(match whom {
+        let left = match whom {
             Some(whom) => format!("Espero a {whom} ({id}). Cuando cierre su turno, pregunte, falle o termine, y a los {minutes} min como tarde, este chat te abre un turno solo con lo que diga. Cuéntale al usuario en una frase qué esperas y termina tu respuesta: no consultes mientras tanto."),
             None => format!("Dejé un aviso a los {minutes} min ({id}): entonces este chat te abre un turno solo. Cuéntaselo al usuario en una frase y termina tu respuesta."),
+        };
+        Ok(match rest {
+            Some(rest) => format!("{left}\nAhora no trabaja, así que espero lo próximo que haga. {rest}"),
+            None => left,
         })
     }
 
@@ -547,15 +553,14 @@ impl Aether {
         }
     }
 
-    /// What to answer instead of waiting for an agent that already finished: its last words are there to read now.
+    /// How an agent that already finished stands, with its last words: they are there to read now.
     fn at_rest(&self, agent: &Agent) -> Option<String> {
         let (session, events, now) = (agent.session.as_deref()?, self.assistant.events_arc(), now_ms());
         let rows = assistant::session_rows(&events);
         let row = rows.iter().find(|row| row.id == session)?;
         let news = News::at_rest(row, &events, now)?;
         let said = said(&events, session, 0).map_or_else(|| "No tengo su texto: léelo con session_read o terminal_agents.".to_owned(), |said| format!("Su último mensaje:\n{said}"));
-        Some(format!("No dejé ninguna espera, porque ahora no trabaja. {}: {} (hace {}). {said}\nEs {}. Si va a recibir más trabajo por otra vía, repite la llamada con «minutes».",
-            agent.label, news.says(), background::elapsed(now.saturating_sub(row.last_ts)), agent.references()))
+        Some(format!("{}: {} (hace {}). {said}", agent.label, news.says(), background::elapsed(now.saturating_sub(row.last_ts))))
     }
 }
 

@@ -66,8 +66,9 @@ fn an_agent_that_already_finished_is_read_now_and_only_its_next_turn_is_waited_f
     let now = waits_for(&r, json!({"agent": "t-gs1"}));
     assert!(now.starts_with("No dejé ninguna espera") && now.contains("cerró su turno") && now.contains("Terminé el informe"), "{now}");
     assert!(r.aether.process_indicator().is_none() && !r.aether.comes_back());
-    // More work is on its way to it.
-    waits_for(&r, json!({"agent": "t-gs1", "minutes": 30}));
+    // More work is on its way to it. What it said until now is still there to read.
+    let left = waits_for(&r, json!({"agent": "t-gs1", "minutes": 30}));
+    assert!(left.starts_with("Espero a ") && left.contains("cerró su turno") && left.contains("Terminé el informe"), "{left}");
     std::thread::sleep(Duration::from_millis(4 * S.active_ms));
     assert!(!r.aether.wake_due() && r.aether.process_indicator().is_some(), "that end was read already");
     r.store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now_ms(), None, None));
