@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 mod resolver;
-pub(super) use resolver::Target;
+pub(in crate::aether) use resolver::{Conflict, Target};
 mod run;
 mod scope;
 pub(crate) mod worker;

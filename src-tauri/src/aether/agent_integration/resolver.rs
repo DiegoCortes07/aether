@@ -33,7 +33,7 @@ impl Target {
         Self::selected(&aether.assistant.chat_snapshot(false, models))
     }
 
-    pub(super) fn consent(target: Option<&Self>) -> String {
+    pub(in crate::aether) fn consent(target: Option<&Self>) -> String {
         match target {
             Some(target) => format!(
                 "Si hay conflictos de texto, autorizas a un subagente de {} ({}) a recibir el nombre de archivo, cada bloque y hasta tres líneas de contexto por lado. Sin herramientas: solo propone el texto. AETHER resolverá en la copia aislada y continuará el lote solo si puede hacerlo con seguridad.",
@@ -41,16 +41,25 @@ impl Target {
             None => "No hay motor para el subagente: si hay conflictos, ese proyecto se detendrá sin avanzar main.".into(),
         }
     }
+
+    pub(in crate::aether) fn process_merge_consent(target: Option<&Self>) -> String {
+        match target {
+            Some(target) => format!(
+                "Si hay conflictos de texto seguros, un subagente de {} ({}) recibirá el nombre del archivo, cada bloque y hasta tres líneas de contexto por lado. No tendrá herramientas; solo propondrá texto. Aether verificará la propuesta y preparará la fusión sin tocar tu checkout hasta que ambos padres y las rutas cambiadas sean correctos.",
+                visible(target.engine), visible(&target.model)),
+            None => "No hay un motor autorizado para resolver conflictos. Si el merge encuentra alguno, se detendrá sin modificar el checkout.".into(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Conflict {
-    pub branch: String,
-    pub file: String,
-    pub hunk: String,
-    pub before: String,
-    pub after: String,
+pub(in crate::aether) struct Conflict {
+    pub(in crate::aether) branch: String,
+    pub(in crate::aether) file: String,
+    pub(in crate::aether) hunk: String,
+    pub(in crate::aether) before: String,
+    pub(in crate::aether) after: String,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +116,39 @@ impl Conflict {
 }
 
 impl Aether {
+    /// One bounded, tool-free proposal for a local process merge. The caller owns
+    /// the Git object transaction and rechecks its pinned plan around this call.
+    pub(in crate::aether) fn resolve_process_merge_conflict(
+        &self,
+        target: Option<&Target>,
+        conversation: &str,
+        epoch: u64,
+        repo: &Path,
+        conflict: Conflict,
+    ) -> Result<String, String> {
+        let target = target.ok_or("no hay subagente autorizado para resolver este conflicto")?;
+        let guard = || -> Result<(), String> {
+            if self.mission_epoch.load(Ordering::SeqCst) != epoch || self.read_only_host()
+                || self.stop.load(Ordering::SeqCst)
+                || self.conversation_key().as_deref() != Some(conversation)
+                || self.git_folder_allowed(&repo.to_string_lossy())? != repo {
+                return Err("la fusión local se detuvo o cambió el alcance autorizado".into());
+            }
+            Ok(())
+        };
+        guard()?;
+        let snapshot = self.assistant.chat_snapshot(false, self.thread.chat_models(Some(&conversation.to_owned())));
+        if Target::selected(&snapshot).as_ref() != Some(target) { return Err(CHANGED.into()); }
+        let provider = snapshot.provider_for(target.engine).ok_or(CHANGED)?;
+        let limits = snapshot.limits_for(target.engine);
+        let prompt = conflict.prompt()?;
+        if prompt.len() > limits.input_bytes { return Err("el conflicto no cabe en el contexto del subagente".into()); }
+        let reply = provider.run(&prompt, &self.stop, &limits)
+            .map_err(|_| "el subagente no pudo resolver el conflicto con el motor autorizado")?;
+        guard()?;
+        conflict.replacement(&reply.response)
+    }
+
     pub(super) fn resolve_agent_conflict(
         &self, target: Option<&Target>, conversation: Option<&String>, epoch: u64,
         work: &crate::aether::worktree_tools::IntegrateOp, conflict: Conflict,

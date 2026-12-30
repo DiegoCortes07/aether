@@ -51,6 +51,48 @@ fn process_merge_call(repo: &TempRepo) -> String {
 }
 
 #[test]
+fn a_single_merge_approval_automatically_delegates_text_conflicts_and_keeps_both_tips() {
+    for (reply, success) in [
+        (r#"{"replacement":"local=1\nremote=1\n"}"#, true),
+        (r#"{"replacement":"local=1\n"}"#, false),
+    ] {
+        let f = temp_repo();
+        conflicting_branches(&f);
+        let prior = fixture_git(&f.repo, &["rev-parse", "main"]);
+        let incoming = fixture_git(&f.repo, &["rev-parse", "topic"]);
+        let r = chat_with_project_merge(&f);
+        r.aether.attach();
+        r.seq.replies.lock().unwrap().extend([reply.to_owned(), r#"{"say":"Consulta el resultado de la integración local."}"#.into()]);
+        let ask = r.aether.say("Fusiona la rama topic en main").unwrap().reply;
+        assert!(ask.contains("subagente") && ask.contains("seq"), "{ask}");
+        assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { parts, .. }
+            if parts.iter().any(|part| part.text.contains("subagente") && part.text.contains("seq")))));
+        assert_eq!(r.prompts().len(), 1);
+        assert_eq!(fixture_git(&f.repo, &["rev-parse", "HEAD"]), prior);
+        let result = r.aether.say("sí").unwrap().reply;
+        let requests: Vec<_> = r.prompts().into_iter().filter(|p| p.starts_with("You are a merge-conflict resolution subagent.")).collect();
+        assert_eq!(requests.len(), 1, "{result}; received {} provider calls", r.prompts().len());
+        assert!(requests[0].contains("settings.ini") && requests[0].contains("local=1") && requests[0].contains("remote=1"));
+        assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+        assert!(r.aether.question_expires().is_none());
+        if success {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while r.aether.process_indicator().is_some() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(r.aether.process_indicator().is_none(), "Git did not finish: {result}");
+            assert_eq!(fixture_git(&f.repo, &["show", "-s", "--format=%P", "HEAD"]), format!("{prior} {incoming}"), "{result}");
+            assert_eq!(fixture_git(&f.repo, &["show", "HEAD:settings.ini"]), "mode=shared\nlocal=1\nremote=1");
+        } else {
+            assert_eq!(fixture_git(&f.repo, &["rev-parse", "HEAD"]), prior);
+        }
+        assert_eq!(fixture_git(&f.repo, &["rev-parse", "topic"]), incoming);
+        assert_eq!(fixture_git(&f.repo, &["status", "--porcelain"]), "");
+        assert!(!f.repo.join(".git/MERGE_HEAD").exists());
+    }
+}
+
+#[test]
 fn a_confirmed_conflicting_project_merge_returns_its_path_evidence_to_the_model_without_mutating_git() {
     let repo = temp_repo();
     conflicting_branches(&repo);

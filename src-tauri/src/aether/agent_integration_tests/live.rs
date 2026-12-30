@@ -1,0 +1,103 @@
+//! Opt-in proof of the real subagent path. No native command permissions, shell
+//! prompts or test provider responses: the only model input is a synthetic hunk.
+use super::*;
+use crate::assistant::{availability::{tests_host, Host}, Limits, Provider, ProviderReply, AssistantError};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+struct Subagent {
+    selected: Arc<dyn Provider>,
+    calls: AtomicUsize,
+}
+
+impl Provider for Subagent {
+    fn name(&self) -> &'static str { self.selected.name() }
+    fn model(&self) -> String { self.selected.model() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        assert!(prompt.starts_with("You are a merge-conflict resolution subagent."));
+        assert!(prompt.contains("extensions.txt") && prompt.contains("<<<<<<< HEAD") && prompt.contains(">>>>>>> incoming"));
+        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "only the single synthetic conflict may be sent");
+        let answer = self.selected.run(prompt, stop, limits);
+        if let Err(e) = &answer { println!("subagent provider error: {}", e.code); }
+        answer
+    }
+}
+
+fn selected() -> Arc<Subagent> {
+    assert_eq!(std::env::var("AETHER_OPERATION_LOCAL_CHECK").as_deref(), Ok("synthetic-conflict-only"));
+    for variable in ["AGENT_RADAR_ASSISTANT_DIR", "AGENT_RADAR_ASSISTANT_OPENCODE_DIR"] {
+        let path = PathBuf::from(std::env::var_os(variable).expect("fresh scratch path"));
+        assert!(path.is_absolute() && !path.exists());
+    }
+    let engine = std::env::var("AETHER_OPERATION_PROBE_ENGINE").unwrap();
+    let model = std::env::var("AETHER_OPERATION_PROBE_MODEL").unwrap();
+    assert!(crate::assistant::valid_model(&model));
+    tests_host::set(Host::from_lookup(&|name| std::env::var_os(name)));
+    let cli: Arc<dyn Provider> = match engine.as_str() {
+        "claude" => Arc::new(crate::assistant_claude::ClaudeProvider::detect()),
+        "openai" => Arc::new(crate::assistant_codex::OpenAiProvider::detect()),
+        "agy" => Arc::new(crate::assistant_agy::AgyProvider::detect()),
+        "opencode" if model.contains('/') => Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine()),
+        _ => panic!("select a supported CLI"),
+    };
+    let selected = cli.with_model(&model).expect("the requested CLI model");
+    assert_eq!(selected.model(), model);
+    Arc::new(Subagent { selected, calls: AtomicUsize::new(0) })
+}
+
+#[test]
+#[ignore = "live: one signed-in CLI resolves a disposable Git conflict under the original integration approval"]
+fn selected_cli_resolves_conflict_and_resumes_verified_integration() {
+    let subagent = selected();
+    let fixture = temp_repo();
+    let repo = &fixture.repo;
+    let proof = fixture.root.join("verification-count");
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    let local = format!("analytics-{}", &random[..5]);
+    let incoming = format!("reports-{}", &random[5..10]);
+    let header = "# Enabled extensions: keep every entry, one per line, in alphabetical order.";
+    write_project_config(repo, json!([{"run":["node","-e",
+        "const fs=require('fs');let rows=fs.readFileSync('extensions.txt','utf8').trim().split(/\\r?\\n/);if(rows.length!==3||rows[1]!==process.argv[1]||rows[2]!==process.argv[2])process.exit(9);fs.appendFileSync(process.argv[3],'x')",
+        local,incoming,proof]}]), json!([]));
+    commit_file(repo, "extensions.txt", &format!("{header}\n"));
+    let topic = "aether/add-reports-abc123";
+    git(repo, &["switch", "-q", "-c", topic]);
+    commit_file(repo, "extensions.txt", &format!("{header}\n{incoming}\n"));
+    let tip = git_head(repo);
+    git(repo, &["switch", "-q", "main"]);
+    commit_file(repo, "extensions.txt", &format!("{header}\n{local}\n"));
+    let before = git_head(repo);
+
+    let memory = Arc::new(crate::persistence::Memory::open_in_memory().unwrap());
+    memory.set_settings(&crate::persistence::AutonomySettings::default(), 1).unwrap();
+    memory.aether_add_root(&fixture.root.to_string_lossy(), 2).unwrap();
+    let h = crate::aether::worktree_tools::tests::harness_with_provider(subagent.clone(), memory);
+    let assistant = &h.aether.assistant;
+    let engine = std::env::var("AETHER_OPERATION_PROBE_ENGINE").unwrap();
+    match engine.as_str() {
+        "claude" => assistant.set_claude(subagent.clone()),
+        "openai" => assistant.set_openai(subagent.clone()),
+        "opencode" => assistant.set_opencode(subagent.clone()),
+        _ => {}
+    }
+    assistant.set_engine(&engine, false, 3).unwrap();
+    h.aether.attach();
+    h.aether.bind_conversation("synthetic-integration");
+    let question = h.aether.say(ORDER).unwrap().reply;
+    assert!(question.contains("subagente") && question.contains(&subagent.model()), "missing resolver identity");
+    assert_eq!(cards(&h), 1);
+    assert_eq!(subagent.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(git_head(repo), before);
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    let report = outcome(&h);
+    assert_eq!(subagent.calls.load(Ordering::SeqCst), 1, "{report}");
+    assert_eq!(cards(&h), 1, "the resolver must not require a second user action");
+    assert!(h.aether.question_expires().is_none());
+    assert!(report.contains("1/1") && report.contains("subagente"), "{report}");
+    assert_eq!(git(repo, &["show", "-s", "--format=%P", "main"]), format!("{before} {tip}"));
+    assert_eq!(git(repo, &["rev-parse", topic]), tip);
+    assert_eq!(git(repo, &["status", "--porcelain"]), "");
+    assert_eq!(git(repo, &["show", "main:extensions.txt"]), format!("{header}\n{local}\n{incoming}"));
+    assert_eq!(std::fs::read_to_string(proof).unwrap(), "x");
+    println!("{engine}: automatic resolver calls=1, approvals=1, verified candidate=1, both exact parents and both random values preserved, clean checkout");
+}

@@ -1334,13 +1334,17 @@ pub(in crate::aether) mod tests {
 
     /// An engine over a database that another one may have used.
     pub(in crate::aether) fn harness_over(replies: &[&str], memory: Arc<Memory>) -> Harness {
-        let store = Arc::new(EventStore::new(100));
         let script = Arc::new(Script {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
         });
+        harness_with_provider(script, memory)
+    }
+
+    pub(in crate::aether) fn harness_with_provider(provider: Arc<dyn Provider>, memory: Arc<Memory>) -> Harness {
+        let store = Arc::new(EventStore::new(100));
         let assistant = Arc::new(Assistant::new(
             Arc::clone(&store),
-            script as Arc<dyn Provider>,
+            provider,
             None,
             Limits::default(),
         ));

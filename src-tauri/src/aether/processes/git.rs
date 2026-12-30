@@ -176,9 +176,19 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
 }
 
 impl Snapshot {
-    /// Only after typed approval and admission: merge-tree can write Git objects.
-    pub(super) fn check_merge(&self, runner: &dyn Runner, root: &Path) -> Result<(), String> {
-        merge::preflight(runner, root, &self.head, self.target_oid.as_deref().ok_or(INVALID)?, self.external_lfs)
+    /// After approval, use one pinned merge preview. Only a well-formed text
+    /// conflict is recoverable; operational errors never trigger a second try.
+    pub(super) fn prepare_merge(
+        &self, runner: &dyn Runner, executable: &Path, root: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+        resolver: &mut aether_worktrees::integrate::ConflictResolver<'_>,
+    ) -> Result<Option<String>, String> {
+        let Action::Merge(source) = &self.action else { return Err(INVALID.into()); };
+        let tip = self.target_oid.as_deref().ok_or(INVALID)?;
+        let Some(conflicts) = merge::preflight(runner, root, &self.head, tip, self.external_lfs)? else { return Ok(None); };
+        merge::resolve_commit(&conflicts, executable, root, &self.head, tip, source, stop, resolver)
+            .map(Some)
+            .map_err(|why| format!("{} {}", conflicts.summary(), why))
     }
 
     pub(super) fn details(&self, root: &Path) -> Vec<(String, String)> {
@@ -206,6 +216,13 @@ impl Snapshot {
 
     /// Only pull can contact a remote, using the approved GitHub URL directly.
     pub(super) fn command(&self, executable: &Path, root: &Path) -> Result<Command, String> {
+        self.command_with_resolution(executable, root, None)
+    }
+
+    pub(super) fn command_with_resolution(&self, executable: &Path, root: &Path, resolution: Option<&str>) -> Result<Command, String> {
+        if resolution.is_some_and(|commit| !matches!(self.action, Action::Merge(_)) || self.external_lfs || !oid(commit)) {
+            return Err(INVALID.into());
+        }
         let mut command = Command::new(executable);
         command.current_dir(root).stdin(Stdio::null());
         if matches!(&self.action, Action::Files(_) | Action::Merge(_)) {
@@ -213,6 +230,7 @@ impl Snapshot {
         }
         match &self.action {
             Action::Files(selection) => selection.configure(&mut command),
+            Action::Merge(_) if resolution.is_some() => merge::configure_resolved(&mut command, resolution.ok_or(INVALID)?, false),
             Action::Merge(source) => {
                 merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?, self.external_lfs);
             }
