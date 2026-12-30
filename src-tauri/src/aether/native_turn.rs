@@ -1886,16 +1886,7 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let plan_mode = self.plan.load(Ordering::SeqCst);
-        let rule_caps = native_tools::RuleCapabilities {
-            plan: plan_mode,
-            engram: self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
-            web: !plan_mode
-                && !crate::offline::enabled()
-                && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Local,
-            purposes: self.thread.portable.has_purpose_access(),
-            ui: self.ui_bridge.is_active(),
-        };
+        let rule_caps = self.rule_capabilities();
         let system = format!(
             "{}\n{}",
             crate::assistant::INFERENCE_MARKER,
