@@ -275,6 +275,8 @@ pub(super) struct NativeInput<'a> {
     pub gate: backlog::OwnedToolGate,
     /// Whether this turn is already a continuation (disables automatic post-tool nudge loops).
     pub continuing: bool,
+    /// It is the step to keep a promise or take it back (`Again::Promise`): the user has the answer that made it.
+    pub mending: bool,
     /// How many agents of the request were left when the model was last sent on with them.
     pub sent_on: Option<usize>,
     /// Turn cap passed to the provider (`NATIVE_MAX_TURNS` normally, smaller for bounded continuations).
@@ -385,6 +387,8 @@ struct TurnTools {
     window: Option<super::computer::Access>,
     ticket: Option<super::lease::Ticket>,
     aether: Arc<Aether>,
+    /// Nobody asked for what the turn does (`waits::State::unasked`), whenever each of its calls ends.
+    unasked: bool,
     user: String,
     original: Option<String>,
     profile: Option<String>,
@@ -684,6 +688,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
+        let _call = self.unasked.then(|| self.aether.nobodys_call());
         let total_calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
@@ -1035,6 +1040,7 @@ impl Aether {
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
+            unasked: self.waits.unasked(),
             user: questionnaire::chosen(input.user),
             original: original.map(str::to_owned),
             profile: input.profile.map(str::to_owned),
@@ -1388,6 +1394,10 @@ impl Aether {
         };
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
+        // The user has their answer. The failure of a step added to it says nothing of its own: its caller sees what is left.
+        if input.mending && !stopped_by_user {
+            if let Err(e) = result { return NativeOutcome::Done(Err(e)); }
+        }
         // After bridge shutdown, confirmations and cancellation take priority.
         // Never replay the native turn after a tool; only synthesize from its reads.
         let synthesis = match &result {
@@ -2065,6 +2075,8 @@ impl Aether {
         let unrun = Arc::new(Mutex::new(Vec::new()));
         let mut allow_nudge = !t.continuing;
         let mut web_nudged = false;
+        // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
+        let mut mending = false;
         let mut sent_on = None;
         let mut retried = false;
         let mut reduced_history = None;
@@ -2152,6 +2164,7 @@ impl Aether {
                 remaining_steps: remaining_steps.clone(),
                 gate: gate.clone(),
                 continuing,
+                mending,
                 sent_on,
                 max_turns,
             };
@@ -2166,6 +2179,13 @@ impl Aether {
                     if let Err(e) = &result { self.record_engine_failure(native.id, &native.model, e); }
                     // Its provider refused the images and answered without them: it is blind from now on.
                     else if refused_images { crate::assistant::vision::refused(native.id, &native.model); }
+                    if mending && result.is_err() {
+                        // That answer stands. What it promised is as true as what the step left running before it failed.
+                        if prior_committed.last().is_some_and(|answer| !self.keeps_word(answer)) {
+                            prior_committed.push(self.finish_turn(super::promises::NOTE, save_transcript));
+                        }
+                        return Some(Ok(prior_committed.join("\n\n")));
+                    }
                     return Some(result.map(|reply| {
                         if prior_committed.is_empty() { reply }
                         else if reply.is_empty() { prior_committed.join("\n\n") }
@@ -2206,6 +2226,7 @@ impl Aether {
                     continuing = true;
                     allow_nudge = false;
                     web_nudged |= why == Again::Search;
+                    mending = why == Again::Promise;
                     retried = false;
                     retry_note = None;
                     attempt += 1;

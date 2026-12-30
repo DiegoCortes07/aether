@@ -62,7 +62,8 @@ impl Aether {
     }
 
     fn start_operation(&self, op: &Op, plan: &Plan) -> Result<String, String> {
-        let ticket = self.background.start(op.kind(), &plan.project().to_string_lossy(), &plan.target(), crate::collector::now_ms())?;
+        let origin = self.origin();
+        let ticket = self.background.start(op.kind(), &plan.project().to_string_lossy(), &plan.target(), crate::collector::now_ms(), origin.chat_id())?;
         let (memory, audit) = self.admit_op(op, true)?;
         let launch = || -> Result<String, String> {
             let task = self.processes.register_for(processes::Kind::Operation, plan.target(), None, self.conversation_key())?;
@@ -73,7 +74,7 @@ impl Aether {
             ticket.step(task.id());
             let (memory, audit) = (memory.clone(), audit.clone());
             let engine = self.me.get().cloned().unwrap_or_default();
-            let (sink, origin, plan) = (self.sink.clone(), self.origin(), plan.clone());
+            let (sink, plan) = (self.sink.clone(), plan.clone());
             std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
                 let result = plan.execute(&task.stop, &mut None);
                 let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });

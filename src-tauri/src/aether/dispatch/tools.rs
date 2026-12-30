@@ -990,8 +990,8 @@ impl Aether {
         };
         request.task = task;
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
-        // In a turn nobody wrote (`waits.rs`) no switch decides for the user.
-        let settings_allow = !self.waits.waking() && self.assistant.memory().is_some_and(|m| {
+        // Where nobody asked for it (`waits.rs`) no switch decides for the user.
+        let settings_allow = !self.waits.unasked() && self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
         });
         // A folder mission has no isolated branch to fall back on: it is never routine, whatever the switches say.
@@ -1215,8 +1215,10 @@ impl Aether {
         let console = self.console_events.lock().unwrap().clone();
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        let conversation = self.conversation_key();
+        // Its news go to the chat that launched it. Only while its agent works are they something to wait for: held at
+        // rest, they would make a false «te aviso» of the model's look true (`waits::State::following`).
         let awake = self.origin();
+        let rest = awake.resting();
         let missions = self.missions.clone();
         let user_stops = self.mission_stops.clone();
         let settle = *self.settle.lock().unwrap();
@@ -1230,7 +1232,7 @@ impl Aether {
             started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
             doing: has_task.then_some(Doing::Opening),
         };
-        self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
+        if self.is_open(&rest) { self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true }); }
         let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
             let delivery = has_task.then_some(&launch);
@@ -1248,7 +1250,7 @@ impl Aether {
                             });
                         }
                     }
-                    let same_chat = engine.upgrade().is_none_or(|a| a.conversation_key() == conversation);
+                    let same_chat = engine.upgrade().is_none_or(|a| a.is_open(&rest));
                     if same_chat {
                         if let Some(console) = &console { let _ = console.send(ConsoleMessage::MissionCard { card: card.clone(), launch: false }); }
                     }
@@ -1257,9 +1259,7 @@ impl Aether {
             };
             let mut last_card = card.clone();
             let mut running: Option<effective::Observed> = None;
-            // Its news go to the chat that launched it. Only while its agent works are they something to wait for: held at
-            // rest, they would make a false «te aviso» of the model's look true (`waits::State::following`).
-            let (rest, awake) = (awake.resting(), std::cell::RefCell::new(Some(awake)));
+            let awake = std::cell::RefCell::new(Some(awake));
             // `output` is what the model reads with the line, to go on from there; with `None` the line is all.
             let tell = |text: String, output: Option<&str>| {
                 // No mission starts without a store (`launch_mission_in_worktree`).

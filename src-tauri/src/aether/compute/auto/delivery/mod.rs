@@ -306,7 +306,7 @@ impl DeliveryPlan {
 
     pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
         let mut out = vec![
-            "Corre en segundo plano y puedes seguir trabajando; te aviso con cada etapa y al terminar.",
+            "Corre en segundo plano y puedes seguir trabajando; te aviso cuando termine.",
             "Nunca ejecuta git push ni descarta cambios sin commitear.",
             "Si alguna plataforma falla o se agotan las reparaciones, la rama destino queda intacta con el diagnóstico.",
         ];

@@ -735,7 +735,7 @@ fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     assert_eq!(h.aether.cloud_machine_prompt("con claude"), guide::GUIDE);
     h.memory.aether_add_turn("aether", "Listo, cambié el título.", now + 1).unwrap();
     assert_eq!(h.aether.cloud_machine_prompt("con claude"), "");
-    let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now).unwrap();
+    let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now, 1).unwrap();
     assert_eq!(h.aether.cloud_machine_prompt("para eso"), guide::GUIDE);
     drop(ticket);
 }
@@ -864,6 +864,20 @@ fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
     assert!(h.aether.cloud_tabs().unwrap().is_empty());
     assert!(h.aether.open_cloud_tab(&tabs[0]).is_err());
     assert!(cloud.seen.borrow().is_empty());
+}
+
+/// What opens, or is written, without a card waits until the user asks for it.
+#[test]
+fn a_turn_nobody_wrote_opens_no_terminal_and_writes_no_installer() {
+    let (h, cloud, _) = rig();
+    for args in [json!({"action":"terminal"}), json!({"action":"prepare","mode":"script"})] {
+        match h.aether.as_nobodys(|| direct(&h, &cloud, args.clone())) {
+            Direct::Refused(why) => assert!(why.contains(UNASKED_REFUSAL), "{args}: {why}"),
+            other => panic!("{args}: {other:?}"),
+        }
+    }
+    assert!(!sent(&cloud));
+    assert!(!h.aether.as_nobodys(|| answered(&h, &cloud, json!({"action":"status"}))).is_empty(), "it may look");
 }
 
 #[test]
@@ -1251,8 +1265,13 @@ fn cloud_delivery_status_result_files_cancel_and_restart_resumption() {
     let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
     assert!(status.contains(&deliv_id[..8]) && status.contains("compilando y pasando pruebas en la nube"), "{status}");
 
-    let pending = answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    let look = || answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    let pending = look();
     assert!(pending.contains("Todavía no: sigo con la entrega") && pending.contains(&deliv_id[..8]), "{pending}");
+    assert!(pending.ends_with(" Te aviso cuando termine."), "{pending}");
+    // Another chat may ask how it goes, and nothing will come back there.
+    let elsewhere = Aether::acting_for(Some(h.aether.waits.origin(Some(&"otra".into()))), look);
+    assert!(elsewhere.ends_with(" El aviso llegará al chat que lo pidió."), "{elsewhere}");
 
     let cancel_q = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &deliv_id[..8]}));
     assert!(cancel_q.contains("parar la entrega") && cancel_q.contains(&deliv_id[..8]), "{cancel_q}");

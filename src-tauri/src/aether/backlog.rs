@@ -1968,7 +1968,8 @@ impl Aether {
     /// expiry, so `take_backlog_on_expiry` still recognizes it) to its approval card, an action its single-use token,
     /// an operation what it would do.
     pub(super) fn question_identity(&self) -> Option<String> {
-        let slot = self.pending.lock().unwrap();
+        // Also read while a turn that panicked unwinds (`waits::Unasked`).
+        let slot = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(match slot.as_ref()? {
             Pending::LaunchApproval(approval, _) => format!("launch:{}", approval.id),
             Pending::Selection(s) => format!("launch:{}", s.id()),
@@ -1981,7 +1982,8 @@ impl Aether {
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
     /// held is noted for the model instead.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
-        let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&b.request); b.listed.clear(); b });
+        // The user's own words say what they are after; around them a turn may carry some of AETHER's (`Answered::brief`).
+        let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&questionnaire::chosen(&b.request)); b.listed.clear(); b });
         let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished() || b.means) else {
             // A launch of the batch that did not start stays in sight while one of its questions is open.
             let asking = self.question_identity().is_some();

@@ -160,24 +160,149 @@ fn native_operation_retries_on_its_own_turn_but_waits_for_a_new_exact_approval()
     rests(&r, "a receipt cannot be replayed");
 }
 
-/// Autonomy covers what the user asks for in a turn of their own, never what one that opened alone thinks of.
-#[test]
-fn it_asks_even_for_what_autonomy_lets_pass() {
-    let place = Arc::new(OnceLock::new());
+/// `chat` whose user lets projects be created without a card. The script gets the folder they go in.
+fn autonomous(script: impl Fn(usize, &mut Mcp, &str) + Send + Sync + 'static) -> (Rig, Arc<super::ask_user::Chat>) {
+    let place = Arc::new(OnceLock::<String>::new());
     let root = place.clone();
-    let (r, _) = chat(move |turn, mcp| {
-        let root: &String = root.get().unwrap();
-        mcp.call("create_project", json!({"name": format!("p{turn}"), "description": "prueba", "root": root, "git": false}));
+    let (r, chat) = chat(move |turn, mcp| {
+        script(turn, mcp, root.get().unwrap());
         answer("Hay doce chats guardados.")
     });
     place.set(r.folder()).unwrap();
     add_root(&r);
     r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    (r, chat)
+}
+
+fn creates(mcp: &mut Mcp, root: &str, name: &str) {
+    mcp.call("create_project", json!({"name": name, "description": "prueba", "root": root, "git": false}));
+}
+
+/// The user asks for something, what it left running ends, and the turn that opens alone runs.
+fn wakes(r: &Rig) {
+    r.aether.say(ASK).unwrap();
+    ends(r, &r.aether.origin(), DONE, Some(""));
+    r.aether.wake().unwrap();
+}
+
+/// Autonomy covers what the user asks for in a turn of their own, never what one that opened alone thinks of.
+#[test]
+fn it_asks_even_for_what_autonomy_lets_pass() {
+    let (r, _) = autonomous(|turn, mcp, root| creates(mcp, root, &format!("p{turn}")));
     r.aether.say("crea el proyecto p1").unwrap();
     assert!(project(&r, "p1").is_dir() && cards(&r) == 0, "the user asked for it");
     ends(&r, &r.aether.origin(), DONE, Some(""));
     r.aether.wake().unwrap();
     assert!(!project(&r, "p2").exists() && pending_op(&r) == Some("aether_create_project"), "nobody asked for this one");
+}
+
+/// What waits behind the card it left is nobody's order either, whatever they answer to that card.
+#[test]
+fn what_waits_behind_the_card_it_left_asks_too() {
+    for said in ["no", "sí"] {
+        let (r, _) = autonomous(|turn, mcp, root| if turn == 2 {
+            mcp.call("delete_agent", json!({"session": "radar-1"}));
+            creates(mcp, root, "p2");
+        });
+        wakes(&r);
+        assert_eq!(pending_op(&r), Some("aether_delete_agent"));
+        r.aether.say(said).unwrap();
+        assert!(!project(&r, "p2").exists() && pending_op(&r) == Some("aether_create_project"), "after «{said}»");
+        r.aether.say("sí").unwrap();
+        assert!(project(&r, "p2").is_dir(), "that one they did want");
+    }
+}
+
+#[test]
+fn what_the_model_goes_on_with_after_that_card_asks_until_the_user_speaks() {
+    let (r, chat) = autonomous(|turn, mcp, root| match turn {
+        1 => {}
+        // A folder it needs first: its yes goes back to the model, which goes on with the request.
+        2 => { mcp.call("add_root", json!({"path": format!("{root}/otra")})); }
+        _ => creates(mcp, root, &format!("p{turn}")),
+    });
+    let other = subfolder(&r, "otra");
+    wakes(&r);
+    r.aether.say("AUTORIZO PELIGRO").unwrap();
+    assert!(r.aether.roots().contains(&other) && chat.turns().len() == 3, "what the card said was done, and the model went on");
+    assert!(!project(&r, "p3").exists() && pending_op(&r) == Some("aether_create_project"));
+    r.aether.say("no").unwrap();
+    let (asked, next) = (cards(&r), format!("p{}", chat.turns().len() + 1));
+    r.aether.say("crea otro proyecto").unwrap();
+    assert!(project(&r, &next).is_dir() && cards(&r) == asked, "now it is their own order");
+}
+
+/// Antigravity leaves a call halfway when its turn ends, or when the user stops it.
+#[test]
+fn a_call_that_outlives_its_turn_asks_and_so_does_what_follows_its_card() {
+    let (r, _) = autonomous(|_, _, _| {});
+    r.aether.say(ASK).unwrap();
+    let creates = |name: &str| {
+        let call = Call { tool: "create_project".into(), args: json!({"name": name, "description": "prueba", "root": r.folder(), "git": false}) };
+        r.aether.run_tool(&call, 4_000);
+    };
+    // The guard of the turn is gone by now, and only the call knows whose it is.
+    let call = r.aether.nobodys_call();
+    creates("p1");
+    drop(call);
+    assert!(!project(&r, "p1").exists() && pending_op(&r) == Some("aether_create_project"));
+    let card = r.aether.question_identity();
+    assert!(r.aether.answers_unasked(card.as_deref()).is_some(), "its card is known for what it is");
+    creates("p2");
+    assert!(project(&r, "p2").is_dir(), "the next one is of a turn the user opened");
+}
+
+/// What it notes then is its own reading, unless it says whose words they are.
+#[test]
+fn what_it_notes_is_not_put_down_to_the_user() {
+    let (r, _) = chat(|turn, mcp| {
+        for (tier, args) in [("", json!({})), (" dicha", json!({"epistemic": "user_confirmed"}))] {
+            let mut entry = json!({"op": "add_entry", "entry_type": "decision", "summary": format!("Nota {turn}{tier}")});
+            entry.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            let (text, failed) = mcp.call("purpose_record", entry);
+            assert!(!failed, "{text}");
+        }
+        answer("Hay doce chats guardados.")
+    });
+    wakes(&r);
+    let scope = crate::persistence::purposes::Scope { family: "tui".into(), chat: "tui".into(), project: None, overview: true };
+    let book = r.memory.purpose_book(&scope).unwrap().unwrap();
+    let tiers: Vec<_> = ["Nota 1", "Nota 1 dicha", "Nota 2", "Nota 2 dicha"].map(|text| book.items.iter().flat_map(|item| &item.entries)
+        .find(|entry| entry.summary == text).map(|entry| entry.epistemic.as_str())).into();
+    assert_eq!(tiers, [Some("user_direct"), Some("user_confirmed"), Some("assistant_suggestion"), Some("user_confirmed")]);
+}
+
+/// One added later is refused in such a turn until this list, or the one of those that ask first, says what it does.
+#[test]
+fn every_tool_only_looks_or_asks_first_or_is_known_to_act_at_once() {
+    let known = [&crate::aether::READ_ONLY_TOOLS[..], crate::aether::ASK_FIRST, &crate::aether::native_turn::TURN_TOOLS];
+    let mut at_once = crate::aether::native_tools::names_for(false, "");
+    at_once.retain(|name| !known.iter().any(|tools| tools.contains(&name.as_str())));
+    at_once.sort();
+    assert_eq!(at_once, ["cancel_scheduled_integration", "hide_agent", "unhide_agent"]);
+}
+
+/// What changes something at once, without a card, waits for the user to ask for it.
+#[test]
+fn what_takes_no_card_is_left_for_the_user_to_ask_for() {
+    const AT_ONCE: [&str; 6] = ["hide_agent", "unhide_agent", "workbench_pause", "workbench_cancel", "workbench_return", "cancel_scheduled_integration"];
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let seen = given.clone();
+    let (r, _) = chat(move |turn, mcp| {
+        match turn {
+            2 => for tool in AT_ONCE { seen.lock().unwrap().push((tool, mcp.call(tool, json!({"session": "radar-1", "id": "x"})))); },
+            3 => { mcp.call("hide_agent", json!({"session": "radar-1"})); }
+            _ => {}
+        }
+        answer("Hay doce chats guardados.")
+    });
+    wakes(&r);
+    assert!(!r.memory.is_agent_hidden("radar-1"));
+    let given = given.lock().unwrap().clone();
+    assert_eq!(given.len(), 6);
+    for (tool, (text, failed)) in given { assert!(failed && text.contains(crate::aether::UNASKED_REFUSAL), "{tool}: {text}"); }
+    r.aether.say("oculta ese agente").unwrap();
+    assert!(r.memory.is_agent_hidden("radar-1"), "their words are enough");
 }
 
 #[test]

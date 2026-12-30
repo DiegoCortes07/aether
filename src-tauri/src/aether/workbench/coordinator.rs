@@ -21,7 +21,7 @@ use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motiv
 use crate::aether::dispatch::worktree;
 use crate::aether::pipeline::{KNOWN_PROGRAMS, TASK_CHARS};
 use crate::aether::waits::Origin;
-use crate::aether::{record_turn, Aether};
+use crate::aether::Aether;
 use crate::assistant::actions::launch;
 use crate::assistant::clean;
 use crate::model::Agent;
@@ -534,7 +534,11 @@ impl Aether {
         });
         let launched = match audited {
             Err(_) => Err("no se pudo escribir el registro de auditoría; no se lanzó nada".to_owned()),
-            Ok(_) => self.run_dispatch(&request),
+            Ok(_) => {
+                // For the chat that started the encargo, whichever one is open by now.
+                let asked = self.workbenches.origins().get(&w.id).cloned();
+                Aether::acting_for(asked, || self.run_dispatch(&request))
+            }
         };
         let _ = memory.audit_update_status(&audit_id, if launched.is_ok() { "ok" } else { "failed" });
         if let Err(why) = launched {
@@ -651,16 +655,16 @@ impl Aether {
 
     /// `notice` for an encargo that goes no further by itself: the model goes on from there in its chat.
     fn end_notice(&self, memory: &Memory, w: &Workbench, text: String) {
-        let origin = self.workbenches.origins().remove(&w.id);
         self.notice(memory, w, text.clone());
+        let origin = self.workbenches.origins().remove(&w.id);
         if let Some(origin) = origin { Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, ""); }
     }
 
     /// A line for the user: kept in the encargo's conversation and shown now when that conversation is the one open.
     pub(in crate::aether) fn notice(&self, memory: &Memory, w: &Workbench, text: String) {
-        let _ = record_turn(memory, w.conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-        let weak = self.me.get().cloned().unwrap_or_default();
-        Aether::emit_background_notice(&weak, &self.sink, w.conversation.as_deref(), text);
+        let known = self.workbenches.origins().get(&w.id).cloned();
+        let chat = known.unwrap_or_else(|| self.waits.origin_named(w.conversation.as_ref()));
+        Aether::tell(&self.me.get().cloned().unwrap_or_default(), Some(&self.sink), Some(memory), &chat, text, None);
     }
 }
 

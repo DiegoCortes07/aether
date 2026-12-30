@@ -17,7 +17,7 @@ use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motiv
 use crate::aether::dispatch::worktree::{self, Plan};
 use crate::aether::waits::Origin;
 use crate::aether::workspace::Runner;
-use crate::aether::{record_turn, Aether};
+use crate::aether::Aether;
 use crate::assistant::actions::launch;
 use crate::assistant::{clean, norm};
 use crate::persistence::{AuditEntry, Memory};
@@ -299,7 +299,9 @@ impl Aether {
                 Ok(false) | Err(_) => return,
             }
             let step = p.step(&id).cloned().expect("ready step exists");
-            match self.launch_step(memory, p, &step, &mission_id, missions) {
+            // For the chat that confirmed the pipeline, whichever one is open by now.
+            let asked = self.pipelines.chats().get(&p.id).and_then(|(_, origin)| origin.clone());
+            match Aether::acting_for(asked, || self.launch_step(memory, p, &step, &mission_id, missions)) {
                 Ok(()) => self.say_pipeline(&p.id, format!("Pipeline {}: lancé el paso «{id}» con {}. No haré push ni merge.", p.id, step.program)),
                 Err(why) => {
                     if pl::mark_failed(p, &id, &why).is_ok() && self.save(memory, p) {
@@ -422,17 +424,16 @@ impl Aether {
     /// A line for the user: kept in the chat that confirmed the pipeline and shown now when that chat is the one open. One
     /// that AETHER found when it started speaks in the chat that is open.
     fn say_pipeline(&self, id: &str, text: String) {
-        let known = self.pipelines.chats().get(id).map(|(conversation, _)| conversation.clone());
-        let conversation = known.unwrap_or_else(|| self.conversation_key());
-        if let Some(mem) = self.assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, crate::collector::now_ms()); }
-        Aether::emit_background_notice(&self.me.get().cloned().unwrap_or_default(), &self.sink, conversation.as_deref(), text);
+        let known = self.pipelines.chats().get(id).cloned();
+        let chat = known.map_or_else(|| self.origin(), |(conversation, origin)| origin.unwrap_or_else(|| self.waits.origin_named(conversation.as_ref())));
+        Aether::tell(&self.me.get().cloned().unwrap_or_default(), Some(&self.sink), self.assistant.memory().as_deref(), &chat, text, None);
     }
 
     /// `say_pipeline` for one that goes no further by itself: the model goes on from there, once, unless the end is the
     /// user's own (`theirs`: they stopped or discarded the mission of the step).
     fn end_pipeline(&self, id: &str, text: String, theirs: bool) {
-        let origin = self.pipelines.chats().get_mut(id).and_then(|(_, origin)| origin.take());
         self.say_pipeline(id, text.clone());
+        let origin = self.pipelines.chats().get_mut(id).and_then(|(_, origin)| origin.take());
         if let Some(origin) = origin.filter(|_| !theirs) { Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, ""); }
     }
 }

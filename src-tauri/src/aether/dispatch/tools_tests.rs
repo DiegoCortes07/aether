@@ -6713,3 +6713,128 @@ fn a_mission_of_an_encargo_is_only_a_line_while_the_encargo_goes_on_from_it() {
         assert!(wait_for(|| !following(&r)), "nothing else is to come: paused {paused}");
     }
 }
+
+// A pipeline and an encargo go on for long. By then another chat may be open, or their own may have another name.
+
+/// `rig_with_temp_handoffs` in a conversation the user can leave, with what the terminal reads.
+fn in_a_chat() -> (Rig, crate::aether::console_queue::Receiver) {
+    let r = rig_with_temp_handoffs();
+    // Not `attach`: its look-out takes the turn of a bound chat now and then, and another chat would not open.
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    r.aether.bind_conversation("tui");
+    let console = r.aether.console_events();
+    (r, console)
+}
+
+/// What the open chat showed by itself since the last look: lines, and the cards of new missions.
+fn shown(console: &crate::aether::console_queue::Receiver) -> Vec<String> {
+    use crate::aether::ConsoleMessage;
+    console.try_iter().filter_map(|message| match message {
+        ConsoleMessage::BackgroundSay(text) => Some(text),
+        ConsoleMessage::MissionCard { card, launch: true } => Some(format!("card of {}", card.name)),
+        _ => None,
+    }).collect()
+}
+
+/// The lines of the conversation `id` that start with `start` and contain `part`.
+fn kept(r: &Rig, id: &str, start: &str, part: &str) -> usize {
+    r.memory.conversation_turns(id, 60).iter().filter(|turn| turn.text.starts_with(start) && turn.text.contains(part)).count()
+}
+
+/// A pipeline the user confirmed, one step after another, whose first agent has already committed its work.
+fn pipeline(r: &Rig, ids: &[&str]) {
+    let steps: Vec<_> = ids.iter().enumerate().map(|(at, id)| serde_json::json!({
+        "step_id": id, "depends_on": at.checked_sub(1).map(|before| vec![ids[before]]).unwrap_or_default(), "program": "claude",
+        "objective": "arregla el CSS", "gate": "on_clean_commit", "worktree_mode": "fresh_worktree",
+    })).collect();
+    ask(r, "dispatch_pipeline", serde_json::json!({"repo": r.repo(), "base_branch": "main", "steps": steps}));
+    r.aether.say("sí").unwrap();
+    wait_for_delivered_task(r);
+    let worktree = r.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    std::fs::write(worktree.join("menu.css"), "nav{}\n").unwrap();
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "menu"]);
+}
+
+/// An encargo the user confirmed: its model launches one mission once `go` is set, and then takes it for done.
+fn encargo(r: &Rig, go: &Arc<AtomicBool>) {
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 90.0%\n".into()));
+    let decisions = Mutex::new(VecDeque::from([
+        serde_json::json!({"next": {"action": "launch", "program": "claude", "objective": "mide la caché", "area": "rendimiento"}}),
+        serde_json::json!({"next": {"action": "finish", "summary": "La caché quedó medida"}}),
+    ]));
+    let go = go.clone();
+    r.aether.workbenches.set_decide(Arc::new(move |_| {
+        assert!(wait_for(|| go.load(Ordering::SeqCst)));
+        Ok(decisions.lock().unwrap().pop_front().expect("nothing else to decide").to_string())
+    }));
+    ask(r, "workbench_start", serde_json::json!({"repo": r.repo(), "base_branch": "main", "objective": "Mejora la caché", "kind": "mejora", "plan": ["medir la caché"]}));
+    r.aether.say("sí").unwrap();
+}
+
+#[test]
+fn a_later_step_of_a_pipeline_belongs_to_the_chat_that_confirmed_it() {
+    let (r, console) = in_a_chat();
+    pipeline(&r, &["uno", "dos"]);
+    r.aether.new_conversation().unwrap();
+    shown(&console);
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| kept(&r, "tui", "Pipeline ", " en pausa: ") == 1), "{:?}", r.memory.conversation_turns("tui", 60));
+    assert!(["Misión «uno-", "Misión «dos-"].iter().all(|its| kept(&r, "tui", its, "") > 0), "{:?}", r.memory.conversation_turns("tui", 60));
+    assert_eq!((shown(&console), r.aether.wake_due()), (vec![], false), "another chat is open");
+    r.aether.resume_conversation("tui").unwrap();
+    assert!(r.aether.wake_due());
+}
+
+#[test]
+fn a_later_mission_of_an_encargo_belongs_to_the_chat_that_started_it() {
+    let (r, console) = in_a_chat();
+    let go = Arc::new(AtomicBool::new(false));
+    encargo(&r, &go);
+    r.aether.new_conversation().unwrap();
+    shown(&console);
+    go.store(true, Ordering::SeqCst);
+    assert!(wait_for(|| !r.host.spawned.lock().unwrap().is_empty()));
+    wait_for_delivered_task(&r);
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| kept(&r, "tui", "Encargo ", " terminado tras 1 ") == 1), "{:?}", r.memory.conversation_turns("tui", 60));
+    assert!(kept(&r, "tui", "Misión «", "") > 0, "{:?}", r.memory.conversation_turns("tui", 60));
+    assert_eq!((shown(&console), r.aether.wake_due()), (vec![], false), "another chat is open");
+    r.aether.resume_conversation("tui").unwrap();
+    assert!(r.aether.wake_due());
+}
+
+#[test]
+fn what_goes_on_after_compacting_the_chat_speaks_in_the_new_one() {
+    let compact = |r: &Rig| {
+        r.model(&[r#"{"say":"Arreglamos el CSS."}"#.into()]);
+        r.aether.compact_conversation().unwrap().new.id
+    };
+    let (r, console) = in_a_chat();
+    pipeline(&r, &["uno"]);
+    let id = compact(&r);
+    shown(&console);
+    r.host.alive.store(false, Ordering::SeqCst);
+    let lines = std::cell::RefCell::new(Vec::new());
+    let shows = |start: &str, part: &str| {
+        lines.borrow_mut().extend(shown(&console));
+        lines.borrow().iter().filter(|line| line.starts_with(start) && line.contains(part)).count()
+    };
+    assert!(wait_for(|| shows("Pipeline ", " completado: ") == 1) && shows("Misión «uno-", "") > 0, "{lines:?}");
+    assert!(kept(&r, &id, "Pipeline ", " completado: ") == 1 && kept(&r, &id, "Misión «uno-", "") > 0, "{:?}", r.memory.conversation_turns(&id, 60));
+    let known = |line: &String| ["Misión «uno-", "Pipeline ", "Ya le pasé la tarea"].iter().any(|its| line.starts_with(its));
+    assert!(lines.borrow().iter().all(known), "{lines:?}");
+    assert!(wait_for(|| r.aether.wake_due()));
+
+    // An encargo may also be taken up again there.
+    let (r, _console) = in_a_chat();
+    encargo(&r, &Arc::new(AtomicBool::new(true)));
+    wait_for_delivered_task(&r);
+    let id = compact(&r);
+    assert!(outcome(&r, "workbench_pause", serde_json::json!({})).contains("en pausa"));
+    ask(&r, "workbench_resume", serde_json::json!({}));
+    r.aether.say("sí").unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| kept(&r, &id, "Encargo ", " terminado tras 1 ") == 1), "{:?}", r.memory.conversation_turns("tui", 60));
+    assert!(wait_for(|| r.aether.wake_due()));
+}

@@ -166,7 +166,7 @@ impl Aether {
     }
 
     pub(in crate::aether) fn start_project_process(&self, op: &Op, plan: &Plan, receipt: &mut Option<String>) -> Result<String, String> {
-        let ticket = self.background.start(op.kind(), &plan.project.to_string_lossy(), &plan.summary(), crate::collector::now_ms())?;
+        let ticket = self.background.start(op.kind(), &plan.project.to_string_lossy(), &plan.summary(), crate::collector::now_ms(), self.origin().chat_id())?;
         let (memory, audit) = self.admit_op(op, true)?;
         let result = self.launch_project_process(plan, ticket, memory.clone(), audit.clone(), receipt);
         if result.is_err() { let _ = memory.audit_update_status(&audit, "failed"); }

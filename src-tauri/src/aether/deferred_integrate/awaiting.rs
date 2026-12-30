@@ -403,7 +403,7 @@ impl Aether {
     pub(super) fn tell_holding(&self, item: &DeferredIntegration, holding: &[Holding]) {
         let long_ms = self.settle.lock().unwrap().idle_ms.saturating_mul(LONG_SILENCES);
         for (key, said) in holding.iter().filter_map(|held| held.notice(long_ms)) {
-            if self.scheduled.first_time(&item.id, key) { self.say_deferred(format!("Integración diferida {}: {said}", item.id)); }
+            if self.scheduled.first_time(&item.id, key) { self.say_deferred(item.origin.as_ref(), format!("Integración diferida {}: {said}", item.id)); }
         }
     }
 }

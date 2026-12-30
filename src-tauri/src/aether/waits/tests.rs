@@ -1,5 +1,24 @@
 use super::*;
 
+/// `/compact` may come more than once. A conversation the user goes back to is its own again.
+#[test]
+fn a_compacted_conversation_is_found_by_the_names_it_had() {
+    let name = |id: &str| Some(id.to_owned());
+    let state = State::default();
+    state.heard(name("a").as_ref(), Some("exporta el historial"), None);
+    let before = state.origin(name("a").as_ref());
+    state.moved("a", "b");
+    state.moved("b", "c");
+    for old in ["a", "b", "c"] {
+        let origin = state.origin_named(name(old).as_ref());
+        assert_eq!((origin.chat_id(), state.home(&origin)), (before.chat_id(), name("c")), "{old}");
+    }
+    // What starts there now is of the open chat, before they write anything.
+    let back = state.origin(name("a").as_ref());
+    assert_eq!((back.chat_id() == before.chat_id(), state.home(&back), state.home(&before)), (false, name("a"), name("c")));
+    assert_eq!(state.origin_named(name("a").as_ref()).chat_id(), back.chat_id());
+}
+
 const ASK: &str = "exporta el historial y dime si falla";
 
 fn chat() -> Option<String> { Some("tui".to_owned()) }
@@ -249,10 +268,10 @@ fn only_a_turn_that_opened_alone_reads_past_the_users_last_line() {
     let state = State::default();
     state.read_up_to(Some(7));
     assert_eq!((state.waking(), state.boundary()), (false, None));
-    let awake = state.begin();
+    state.waking.store(true, Ordering::SeqCst);
     assert_eq!((state.waking(), state.boundary()), (true, None));
     state.read_up_to(Some(7));
     assert_eq!(state.boundary(), Some(8));
-    drop(awake);
+    state.ended(None);
     assert_eq!((state.waking(), state.boundary()), (false, None));
 }

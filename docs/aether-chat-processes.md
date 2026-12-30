@@ -62,15 +62,15 @@ Lo mismo pasa con todo lo que el chat deja en marcha:
 | «Avísame cuando termine #etiqueta» | el agente declara que terminó. |
 | Una espera del modelo | llegan noticias del agente o se cumple el tiempo, hasta 12 horas. |
 
-**La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Si promete avisarte sin nada en marcha, Aether se lo devuelve una vez para que deje la espera o se corrija; si insiste, la respuesta lo aclara. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice.
+**La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Si promete avisarte sin nada en marcha, Aether se lo devuelve una vez para que deje la espera o se corrija; si insiste, la respuesta lo aclara. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice. Un trabajo en la nube sigue en su máquina: al volver, pregunta por él y el modelo lo retoma.
 
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
-- **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet.
+- **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet. Lo que sigue a tu «sí» a una de esas tarjetas también la pide. Lo que normalmente se hace sin tarjeta, como ocultar un agente o pausar un encargo, solo te lo propone.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
 - **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
-- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada.
+- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés.
 
-El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía. Los turnos propios se abren en la terminal; la ventana de escritorio muestra solo las líneas de estado.
+El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
 
 ## Elegir archivos y crear un commit
 

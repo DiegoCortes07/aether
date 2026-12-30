@@ -1517,6 +1517,23 @@ pub(super) fn is_local_memory_write(name: &str) -> bool {
 /// reads and the summary of its `Tool` event.
 pub(crate) const PLAN_REFUSAL: &str = "modo plan activo: AETHER solo puede leer, así que esta herramienta no se ejecutó (el usuario lo desactiva con Shift+Tab o /plan)";
 
+/// The tools that do what they are for only after the user answers a card of theirs, and two that leave no more than a note
+/// (`purpose_record`, `schedule_worktree_integration`). Any other name that is not in `READ_ONLY_TOOLS`, a tool added later
+/// included, acts at once: it waits until the user asks for it (`waits::State::unasked`). `cloud_machine` looks at each
+/// action by itself.
+pub(crate) const ASK_FIRST: &[&str] = &[
+    batch::TOOL, "message_agent", "stop_agent", "start_agent", resume::TOOL, "delete_agent", "dispatch_mission", mission_question::ASK,
+    "dispatch_pipeline", "pipeline_resume", "pipeline_cancel", "workbench_start", "workbench_limits", "workbench_resume",
+    "create_project", "create_github_repo", "push_initial", "add_root", "edit_file", "run_command", processes::TOOL, "publish_branches",
+    operation::TOOL, processes::STOP_TOOL,
+    "worktrees_integrate_apply", "integrate_agent_projects", "resolve_worktree_conflicts", "schedule_worktree_integration",
+    "cloud_integration", compute::auto::chat::TOOL, mcp_tools::CALL_TOOL, "memory_save", purpose::RECORD_TOOL, live_test_tools::PLAN_TOOL,
+    pilot::TOOL, "computer_observe", "computer_act", research::TOOL, research::FETCH,
+];
+
+/// What a tool that acts at once gets when nobody asked for it. The user may read it too.
+pub(crate) const UNASKED_REFUSAL: &str = "se haría sin pedir confirmación y el usuario no lo ha pedido; hay que proponérselo antes";
+
 /// The active list already applies the plan gate and can be narrower still.
 /// Repeating READ_ONLY_TOOLS here would offer sources unavailable this turn.
 const PLAN_RULES: &str = "\nPLAN MODE IS ON (the user's choice for this session): call only read-only tools marked active. Never call a tool that writes, starts, messages, stops, hides, deletes, saves or dispatches: Radar refuses it before the user is asked. Investigate what you need, then answer with a concrete plan: the steps you would take, with which tool and arguments, and what the user would have to confirm. The user leaves plan mode with Shift+Tab or /plan.\n";
@@ -3641,6 +3658,8 @@ impl Aether {
         let now = crate::collector::now_ms();
         // Which question this is, read before it leaves the slot: the backlog kept behind it goes on only with its answer.
         let question = self.question_identity();
+        // Before the slot is taken, so that it is dropped after it.
+        let _unasked = self.answers_unasked(question.as_deref());
         let mut slot = self.pending.lock().unwrap();
         if picked.is_some_and(|choice| !choice.covers(slot.as_ref(), now)) { return None; }
         let mut pending = slot.take()?;
@@ -5186,6 +5205,10 @@ impl Aether {
         if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !self.mcp_plan_allows(call) {
             return self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL);
         }
+        // Nobody asked for what runs now, so nothing changes without a card. A batch has one for all it holds.
+        if self.waits.unasked() && !batch::collecting() && ![&READ_ONLY_TOOLS[..], ASK_FIRST].iter().any(|tools| tools.contains(&call.tool.as_str())) {
+            return self.refuse_before_dispatch(&call.tool, UNASKED_REFUSAL);
+        }
         if call.tool == "computer_act" && call.args["kind"] == "set_value" {
             let value = call.args["value"].as_str().unwrap_or_default();
             if value.is_empty() || !questionnaire::chosen(original.unwrap_or(user)).contains(value) {
@@ -5376,7 +5399,7 @@ impl Aether {
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
         let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
-        format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now, self.goes_on_alone()),
+        format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background_text(now),
             self.waits.world_text(self.conversation_key().as_ref(), now), self.integrator_world_missions(), budget,
             world::world_with_waits_and_rows(&input, &waits, precomputed_rows, scope))
     }
@@ -6425,8 +6448,8 @@ impl Aether {
         note: Option<&str>, shared: &[shared_images::Shared], recovery: Option<&crate::terminal::protocol::SessionInfo>) -> ToolOutcome {
         self.state("actuando");
         let sent_ms = crate::collector::now_ms();
-        // Autonomy covers what the user asks for in their own turn, never one that opened alone (`waits.rs`).
-        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || recovery.is_some() || batch::collecting() || self.waits.waking());
+        // Autonomy covers what the user asks for in their own turn, never what goes on in one that opened alone (`waits.rs`).
+        let (pending, rejected, auto) = self.assistant.propose_for_chat(&raw, confirm_only || recovery.is_some() || batch::collecting() || self.waits.unasked());
         if let (Some(prior), Some(offer)) = (recovery, &pending) {
             if !self.assistant.resumes_terminal(&offer.token, prior) {
                 self.assistant.withdraw_unshown_action(&offer.token);
@@ -6835,7 +6858,7 @@ impl Aether {
         let allowed = self.assistant.memory().is_some_and(|m| m.effective_autonomy_for(Some(&root)).auto_create);
         let git = call.args.get("git").and_then(|v| v.as_bool()) != Some(false);
         let op = Op::CreateProject { root, name, description, git };
-        let alone = allowed && !batch::collecting() && !self.waits.waking() && self.take_create_slot();
+        let alone = allowed && !batch::collecting() && !self.waits.unasked() && self.take_create_slot();
         if alone {
             self.state("actuando");
             return match self.run_op(&op, false) {
@@ -6940,7 +6963,7 @@ impl Aether {
             Op::Publish(p) => p.folder.to_string_lossy().into_owned(),
             _ => op.target(),
         };
-        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms()) {
+        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms(), self.origin().chat_id()) {
             Ok(ticket) => ticket,
             Err(why) => return format!("No pude hacerlo: {why}"),
         };
@@ -7020,8 +7043,9 @@ impl Aether {
             };
             // One the user stopped leaves nothing to go on with.
             let stopped = publication.as_ref().is_some_and(|task| task.stopping());
-            // An integration already says how it ended on its own card.
-            let shown = !publishes && feed.as_ref().is_some_and(|f| f.summary(&text));
+            // An integration already says how it ended on its own card, in the chat that has it.
+            let here = engine.upgrade().is_none_or(|aether| aether.is_open(&origin));
+            let shown = !publishes && here && feed.as_ref().is_some_and(|f| f.summary(&text));
             Aether::tell(&engine, (!shown).then_some(&sink), Some(&*memory), &origin, text, (!stopped).then_some(""));
         });
         if spawned.is_err() {
