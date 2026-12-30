@@ -5701,13 +5701,27 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("user: una\naether: dos\n"), "the seeded history reached the prompt");
-    // The clock of the world has seconds, and the two turns may fall on either side of one: only that line may differ.
-    let without_clock = |prompt: &str| {
+    // Saved goals belong to a named conversation, so only the TUI is offered the two tools that read and write them.
+    let goals = ["purpose_read", "purpose_record"];
+    let inactive = |prompt: &str| -> Vec<String> {
+        let line = prompt.lines().find_map(|line| line.strip_prefix("Inactive this turn: ")).expect("the turn lists its inactive tools");
+        line.split(',').map(str::to_owned).collect()
+    };
+    let (unbound, bound) = (inactive(&prompts[0]), inactive(&prompts[1]));
+    assert!(goals.iter().all(|tool| unbound.iter().any(|t| t == tool)), "{unbound:?}");
+    assert!(goals.iter().all(|tool| !bound.iter().any(|t| t == tool)), "{bound:?}");
+    // The clock of the world has seconds, and the two turns may fall on either side of one: only that line and where the
+    // turn names those two tools may differ.
+    let comparable = |prompt: &str| -> String {
         let (before, rest) = prompt.split_once("## Now\n").expect("the world says what time it is");
         let (_, after) = rest.split_once('\n').expect("the time is a line of its own");
-        format!("{before}## Now\n{after}")
+        let after: Vec<String> = after.split('\n').map(|line| match line.strip_prefix("Inactive this turn: ") {
+            Some(tools) => tools.split(',').filter(|tool| !goals.contains(tool)).collect::<Vec<_>>().join(","),
+            None => line.replace("decisions across saved chats: purpose_read(query; cursor=nextCursor); ", ""),
+        }).collect();
+        format!("{before}## Now\n{}", after.join("\n"))
     };
-    assert_eq!(without_clock(&prompts[0]), without_clock(&prompts[1]), "S12: no alternative system prompt for the TUI");
+    assert_eq!(comparable(&prompts[0]), comparable(&prompts[1]), "S12: no alternative system prompt for the TUI");
 }
 
 // Designed by the independent verifier.
