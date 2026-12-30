@@ -1172,7 +1172,7 @@ impl AgyNativeRunner {
             session.loading_history = false;
             if response.get("error").is_none() && response["result"].is_object() {
                 if let Some(state) = resumable { state.observe(saved_id); }
-                Some(saved_id.to_owned())
+                Some((saved_id.to_owned(), response))
             } else {
                 eprintln!("{}", load_fallback_diagnostic(response["error"]["code"].as_i64() != Some(-32601)));
                 None
@@ -1181,8 +1181,8 @@ impl AgyNativeRunner {
             None
         };
         let recovered = loaded.is_some() && session.replayed_answer;
-        let sid = if let Some(sid) = loaded {
-            sid
+        let (sid, session_resp) = if let Some((sid, resp)) = loaded {
+            (sid, resp)
         } else {
             let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
             let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
@@ -1193,18 +1193,26 @@ impl AgyNativeRunner {
                 return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
             };
             if let Some(state) = resumable { state.observe_created(&sid); }
-            sid
+            (sid, new_resp)
         };
 
         let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
-        let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
-        let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
-        if let Some(err) = set_resp.get("error") {
-            return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
+        let already_model = session_resp["result"]["models"]["currentModelId"].as_str() == Some(model);
+        if !already_model {
+            let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
+            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            if let Some(err) = set_resp.get("error") {
+                return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
+            }
         }
 
         let short = resumable.filter(|_| recovered).and_then(|s| s.after_replay.lock().unwrap().take());
-        let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, short.as_deref().unwrap_or(req.prompt));
+        let body = short.as_deref().unwrap_or(req.prompt);
+        let combined = if recovered {
+            body.to_owned()
+        } else {
+            format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, body)
+        };
         // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
         // model reads that it cannot see the images.
         let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
@@ -1618,7 +1626,8 @@ rl.on("line", (line) => {
   } else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
   else if (m === "session/prompt") {
     if (msg.params.sessionId !== "saved-session-1") process.exit(4);
-    if (!msg.params.prompt[0].text.includes("AFTER-REPLAY") || msg.params.prompt[0].text.includes("USER")) process.exit(5);
+    const promptText = msg.params.prompt[0].text;
+    if (!promptText.includes("AFTER-REPLAY") || promptText.includes("USER") || promptText.includes("SYS") || promptText.includes("call_mcp_tool")) process.exit(5);
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "resumed" } } } });
     out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
   } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
@@ -1653,7 +1662,8 @@ rl.on("line", (line) => {
   else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "fresh-session-2" } });
   else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
   else if (m === "session/prompt") {
-    if (msg.params.sessionId !== "fresh-session-2" || !msg.params.prompt[0].text.includes("USER")) process.exit(4);
+    const promptText = msg.params.prompt[0].text;
+    if (msg.params.sessionId !== "fresh-session-2" || !promptText.includes("USER") || !promptText.includes("SYS")) process.exit(4);
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fresh" } } } });
     out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
   }
@@ -2570,6 +2580,8 @@ rl.on("line", (line) => {
     pendingPromptId = i;
     pendingSid = msg.params.sessionId;
     if (promptCount === 1) {
+      const promptText = msg.params.prompt[0].text;
+      if (!promptText.includes("SYS") || !promptText.includes("call_mcp_tool") || !promptText.includes("FULL-HISTORY-1")) process.exit(6);
       // Dirty every per-turn AcpSession counter on turn 1:
       // 1) rejected named foreign call ("reuse-id")
       // 2) rejected anonymous foreign call
@@ -2581,7 +2593,7 @@ rl.on("line", (line) => {
       } });
     } else if (promptCount === 2) {
       const promptText = msg.params.prompt[0].text;
-      if (!promptText.includes("DELTA-2") || promptText.includes("FULL-HISTORY-2")) process.exit(7);
+      if (!promptText.includes("DELTA-2") || promptText.includes("FULL-HISTORY-2") || promptText.includes("SYS") || promptText.includes("call_mcp_tool")) process.exit(7);
       // Reuse "reuse-id" as a legitimate Aether call plus two more calls (3 total with max_turns=1 => max_calls=3).
       // Any leaked rejected_calls, rejected_anonymous, or anonymous_permissions from turn 1 will break turn 2.
       out({ jsonrpc: "2.0", id: "p-t2-1", method: "session/request_permission", params: {
@@ -2828,6 +2840,106 @@ rl.on("line", (line) => {
             "when loadSession is false and session/close fails, the worker must not be parked");
 
         clear_warm_pool();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn skips_redundant_set_model_when_current_model_matches_and_omits_system_only_when_recovered() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-opt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_opt.mjs", r#"
+import fs from "node:fs";
+import readline from "node:readline";
+
+const [, , mode, logPath] = process.argv;
+const note = (v) => fs.appendFileSync(logPath, JSON.stringify(v) + "\n");
+const out = (v) => console.log(JSON.stringify(v));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m) note({ method: m, params: msg.params });
+  if (m === "initialize") {
+    out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (m === "session/new") {
+    const currentModelId = mode === "match-new" ? "gemini-4-hydrogen-medium" : "gemini-4-neon-high";
+    out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-opt-new", models: { currentModelId } } });
+  } else if (m === "session/load") {
+    if (mode === "match-load-replay") {
+      out({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "previous reply" } }
+      } });
+    }
+    out({ jsonrpc: "2.0", id: i, result: { models: { currentModelId: "gemini-4-hydrogen-medium" } } });
+  } else if (m === "session/set_model") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+  } else if (m === "session/prompt") {
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: msg.params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }
+    } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+    process.exit(0);
+  }
+});
+"#);
+
+        let run_case = |mode: &str, chat: Option<&NativeSession>| -> (Vec<String>, String) {
+            let log_path = ws.join(format!("{mode}.log"));
+            let runner = AgyNativeRunner::new(
+                PathBuf::from("node"),
+                vec![script.as_os_str().to_owned(), mode.into(), log_path.as_os_str().to_owned()],
+                ws.clone(),
+                "gemini-4-hydrogen-medium".into(),
+            )
+            .with_gemini_source(ws.join("no-gemini"));
+            let req = NativeRequest {
+                on_step: &|_| {},
+                system: "SYS-RULES-46K",
+                prompt: "FULL-PROMPT",
+                mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+                max_turns: 4,
+                idle: Duration::from_secs(10).into(),
+                model: Some("gemini-4-hydrogen-medium"),
+                effort: None,
+                images: &[],
+            };
+            let ans = match chat {
+                Some(s) => runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, s).unwrap(),
+                None => runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap(),
+            };
+            assert_eq!(ans.text, "ok");
+            let entries: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let methods: Vec<String> = entries.iter().filter_map(|v| v["method"].as_str().map(str::to_owned)).collect();
+            let prompt_text = entries.iter().find(|v| v["method"] == "session/prompt").unwrap()["params"]["prompt"][0]["text"].as_str().unwrap().to_owned();
+            (methods, prompt_text)
+        };
+
+        // 1. Fresh session with matching currentModelId skips session/set_model but sends system + AGY_MCP_NOTE.
+        let (methods, prompt_text) = run_case("match-new", None);
+        assert!(!methods.iter().any(|m| m == "session/set_model"), "matching currentModelId must skip set_model: {methods:?}");
+        assert!(prompt_text.contains("SYS-RULES-46K") && prompt_text.contains("call_mcp_tool") && prompt_text.contains("FULL-PROMPT"));
+
+        // 2. Fresh session with different currentModelId still sends session/set_model.
+        let (methods, _) = run_case("mismatch-new", None);
+        assert!(methods.iter().any(|m| m == "session/set_model"), "mismatched currentModelId must call set_model: {methods:?}");
+
+        // 3. Resumed session with replay + matching currentModelId skips BOTH set_model and system/AGY_MCP_NOTE duplication.
+        let resumed = NativeSession::new(Some("saved-session-99".into()));
+        *resumed.after_replay.lock().unwrap() = Some("DELTA-ONLY".into());
+        let (methods, prompt_text) = run_case("match-load-replay", Some(&resumed));
+        assert!(!methods.iter().any(|m| m == "session/set_model"), "matching currentModelId on load must skip set_model: {methods:?}");
+        assert_eq!(prompt_text, "DELTA-ONLY", "recovered resumed turn must omit duplicated system rules and AGY_MCP_NOTE");
+
+        // 4. Resumed session WITHOUT replay (!recovered) keeps full system + AGY_MCP_NOTE + prompt.
+        let unrecovered = NativeSession::new(Some("saved-session-99".into()));
+        *unrecovered.after_replay.lock().unwrap() = Some("DELTA-ONLY".into());
+        let (methods, prompt_text) = run_case("match-load-no-replay", Some(&unrecovered));
+        assert!(!methods.iter().any(|m| m == "session/set_model"));
+        assert!(prompt_text.contains("SYS-RULES-46K") && prompt_text.contains("call_mcp_tool") && prompt_text.contains("FULL-PROMPT"));
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 

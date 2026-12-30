@@ -125,6 +125,17 @@ fn selector_case_filter_usage_export_and_host_runner_detection_work_cleanly() {
         "cacheWrite": 200,
     }));
 
+    // errorDetail preserves sanitized sub-codes and stays None on Ok or detail-less errors.
+    let ok_res: Result<NativeAnswer, AssistantError> = Ok(NativeAnswer::default());
+    assert_eq!(error_detail(&ok_res), None);
+    let plain_err: Result<NativeAnswer, AssistantError> = Err(AssistantError::new("provider", "msg"));
+    assert_eq!(error_detail(&plain_err), None);
+    let detailed_err: Result<NativeAnswer, AssistantError> = Err(AssistantError {
+        detail: Some("provider.invalid-request".into()),
+        ..AssistantError::new("provider", "msg")
+    });
+    assert_eq!(error_detail(&detailed_err), Some("provider.invalid-request"));
+
     // runner(host, engine) honors synthetic host paths for agy and opencode without touching the real machine.
     let empty = Host::default();
     for engine in ENGINES {
@@ -265,6 +276,10 @@ fn status(requested: &str, connected: bool, result: &Result<NativeAnswer, Assist
     }
 }
 
+fn error_detail(result: &Result<NativeAnswer, AssistantError>) -> Option<&str> {
+    result.as_ref().err().and_then(|e| e.detail.as_deref())
+}
+
 fn usage_json(usage: Option<crate::assistant::usage::Usage>) -> Option<Value> {
     usage.map(|u| json!({
         "inputTokens": u.input,
@@ -377,6 +392,7 @@ fn measure(out: &mut File, exe: &Path, runner: &dyn NativeRunner, engine: &str, 
         record(out, json!({
             "type":"case", "engine":engine, "model":model, "case":format!("{case:?}"),
             "status":state, "score":score, "errorCode":result.as_ref().err().map(|e| e.code),
+            "errorDetail":error_detail(&result),
             "runnerModel":answer.map(|a| a.model.as_str()).filter(|m| valid_model(m)),
             "usage":usage_json(answer.and_then(|a| a.usage)),
             "listed":listed, "inlineSchemas":inline, "catalogSize":lab.tools.len(),
