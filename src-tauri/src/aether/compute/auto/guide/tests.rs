@@ -49,9 +49,10 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     assert_eq!(props["repair_agent"]["enum"],
         serde_json::json!(["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"]));
     assert_eq!(props["max_repairs"]["type"], "integer");
-    for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees"] {
+    for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees", "windows"] {
         assert_eq!(props[flag]["type"], "boolean", "{flag} must be boolean");
     }
+    assert_eq!(props["mode"]["enum"], serde_json::json!(["auto", "script"]));
     assert!(GUIDE.contains("`repair`") && GUIDE.contains("never choose a profile"));
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
     // A plan only reads: there it does not exist at all.

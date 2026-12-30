@@ -1495,6 +1495,7 @@ fn the_encargo_cards_read_as_words_never_as_their_kind() {
     assert_eq!(card_title("aether_pipeline"), "Iniciar un pipeline", "the pipeline titles are unchanged");
     assert_eq!(card_title("aether_cloud_machine"), "Máquina en la nube");
     assert_eq!(card_title("aether_cloud_delivery"), "Entrega verificada en la nube");
+    assert_eq!(card_title("aether_cloud_vm"), "Máquina virtual (gcloud)");
 
     let mut log = Log::default();
     log.apply(&AetherEvent::Confirm {
@@ -1509,6 +1510,20 @@ fn the_encargo_cards_read_as_words_never_as_their_kind() {
     assert!(text.contains("Entrega verificada en la nube"), "{text}");
     assert!(text.contains("«sí» para aprobar el plan completo · «no» para cancelar"), "{text}");
     assert!(!text.contains("aether_cloud_delivery"), "{text}");
+
+    let mut vm_log = Log::default();
+    vm_log.apply(&AetherEvent::Confirm {
+        title: "aether_cloud_vm".into(),
+        what: "Actualizar aether-node en aether-lab".into(),
+        danger: vec![],
+        parts: vec![crate::aether::ConfirmPart::action("Actualizar aether-node y MinGW en «aether-lab» vía gcloud")],
+        question: String::new(),
+        expires_at: 1,
+    });
+    let vm_text = plain(&rows(&vm_log, 100, 20)).join("\n");
+    assert!(vm_text.contains("Máquina virtual (gcloud)"), "{vm_text}");
+    assert!(vm_text.contains("«sí» para aprobar el plan completo · «no» para cancelar"), "{vm_text}");
+    assert!(!vm_text.contains("aether_cloud_vm"), "{vm_text}");
 }
 
 #[test]

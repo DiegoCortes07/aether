@@ -17,7 +17,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
 | Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
 | Parar | «para lo de la nube» |
-| Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
+| Preparar, encender, reconectar o actualizar la máquina (automático con `gcloud` o script) | «prepara la máquina de la nube» / «actualiza la VM con gcloud» |
 
 Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
 
@@ -92,7 +92,7 @@ Para integrar **1 o varias ramas/worktrees** sobre una rama destino elegida (por
 - **Una sola rama:** «Integra feat/login en main pasando pruebas y compilación Windows y Linux en la VM, sin limpiar el worktree».
 - **Descubrimiento automático:** si no nombras ramas, Aether detecta los worktrees listos y muestra en la tarjeta exactamente qué ramas y commits entran (y cuáles se omiten por estar sucios o en curso).
 
-La tarjeta fija el commit actual de la rama destino, cada rama incluida, las plataformas (`windows`, `linux`), el agente y límite de reparaciones, y si se descargan binarios (`deliver_binaries`), se reemplazan ejecutables locales (`install_binaries`), se integra el commit verificado en `target` (`integrate_target`) y se limpian los worktrees absorbidos (`cleanup_worktrees`). Nunca hace `git push` ni descarta trabajo sin commitear. Si la rama destino cambió localmente mientras corría la VM, el commit verificado se conserva en una rama aparte sin sobrescribir nada.
+La tarjeta fija el commit actual de la rama destino, cada rama incluida, las plataformas (`windows`, `linux`), el agente y límite de reparaciones, y si se descargan binarios (`deliver_binaries`), se reemplazan ejecutables locales (`install_binaries`), se integra el commit verificado en `target` (`integrate_target`) y se limpian los worktrees absorbidos (`cleanup_worktrees`). Si tu VM de Google está detenida o con un `aether-node` anterior y `gcloud` CLI está autenticado, la misma tarjeta incluye encenderla y actualizarla quirúrgicamente antes de validar (sin tocar claves SSH ni sesiones). Nunca hace `git push` ni descarta trabajo sin commitear. Si la rama destino cambió localmente mientras corría la VM, el commit verificado se conserva en una rama aparte sin sobrescribir nada.
 
 ## Límites
 

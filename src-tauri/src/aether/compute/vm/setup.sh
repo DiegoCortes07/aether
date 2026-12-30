@@ -124,11 +124,21 @@ install_aether_node() {
 }
 
 administrator() {
-  local uid groups
+  local uid groups sudo_out
   uid=$(id -u "$1") && groups=$(id -nG "$1") || return 0
   [ "$uid" != 0 ] || return 0
   [[ " $groups " =~ ' '(root|sudo|google-sudoers|wheel|admin|docker|lxd)' ' ]] && return 0
-  command -v sudo >/dev/null && sudo -n -l -U "$1" >/dev/null 2>&1
+  if command -v sudo >/dev/null; then
+    # Debian 13 (sudo 1.9.16+) exits 0 even when a user has no sudoers rules.
+    # Parse English output under LC_ALL=C and fail closed on any unexpected result.
+    sudo_out=$(LC_ALL=C sudo -n -l -U "$1" 2>&1) || true
+    case "$sudo_out" in
+      *"may run the following commands"*) return 0 ;;
+      *"is not allowed to run sudo"*|*"may not run sudo"*) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  return 1
 }
 
 require_unprivileged() {
@@ -189,22 +199,64 @@ name_of() { case $1 in codex) echo Codex ;; claude) echo Claude ;; agy) echo Ant
 
 # Every account without administrator rights where someone already uses an agent, or one new account.
 AGENT_USERS=()
+AGENT_SLOT_INDEX=()
 OPENCODE_MODEL=''
 OPENCODE_USER=''
+
+account_matches_agent_key() {
+  local user=$1 tag=$2 home; home=$(home_of "$user")
+  [ -n "$home" ] || return 1
+  as "$user" "$home" bash -c '
+    [ -f .ssh/authorized_keys ] && [ ! -L .ssh/authorized_keys ] &&
+      grep -Fq -- "$1" .ssh/authorized_keys
+  ' _ "command=\"$NODE_BIN gate --client $tag --role agent\"" 2>/dev/null
+}
+
 choose_agent_accounts() {
-  local home user
+  local home user candidates=() slot_user=() unassigned=() k tag key
   for home in /home/*; do
     user=${home##*/}
     id "$user" >/dev/null 2>&1 && [ "$(home_of "$user")" = "$home" ] || continue
     [ "$user" != "$BUILD_USER" ] && [ ! -e "$(policy_of build "$user")" ] || continue
     [ "$user" = "$AGENT_USER" ] || [ -e "$home/.config/aether-node-agent" ] || [ -d "$home/.codex" ] || [ -d "$home/.claude" ] || [ -d "$home/.gemini" ] || [ -d "$home/.gentle-shell" ] || [ -d "$home/.config/opencode" ] || continue
     if administrator "$user"; then note "La cuenta $user administra la máquina: ningún agente trabajará con ella."; continue; fi
-    AGENT_USERS+=("$user")
+    candidates+=("$user")
   done
-  [ ${#AGENT_USERS[@]} -gt 0 ] || AGENT_USERS=("$AGENT_USER")
-  if [ ${#AGENT_USERS[@]} -gt ${#AGENT_KEYS[@]} ]; then
-    note "Solo se usan ${#AGENT_KEYS[@]} cuentas de agentes: ${AGENT_USERS[*]:0:${#AGENT_KEYS[@]}}"
-    AGENT_USERS=("${AGENT_USERS[@]:0:${#AGENT_KEYS[@]}}")
+  [ ${#candidates[@]} -gt 0 ] || candidates=("$AGENT_USER")
+  # Preserve existing key-slot assignments for accounts already holding one of AGENT_KEYS.
+  for user in "${candidates[@]}"; do
+    local matched=false
+    for k in "${!AGENT_KEYS[@]}"; do
+      [ -z "${slot_user[$k]:-}" ] || continue
+      read -r tag key <<<"${AGENT_KEYS[$k]}"
+      if account_matches_agent_key "$user" "$tag"; then
+        slot_user[$k]=$user
+        matched=true
+        break
+      fi
+    done
+    $matched || unassigned+=("$user")
+  done
+  if [ ${#unassigned[@]} -gt 0 ]; then
+    for user in "${unassigned[@]}"; do
+      for k in "${!AGENT_KEYS[@]}"; do
+        if [ -z "${slot_user[$k]:-}" ]; then
+          slot_user[$k]=$user
+          break
+        fi
+      done
+    done
+  fi
+  AGENT_USERS=()
+  AGENT_SLOT_INDEX=()
+  for k in "${!AGENT_KEYS[@]}"; do
+    if [ -n "${slot_user[$k]:-}" ]; then
+      AGENT_USERS+=("${slot_user[$k]}")
+      AGENT_SLOT_INDEX+=("$k")
+    fi
+  done
+  if [ ${#candidates[@]} -gt ${#AGENT_KEYS[@]} ]; then
+    note "Solo se usan ${#AGENT_KEYS[@]} cuentas de agentes: ${AGENT_USERS[*]}"
   fi
 }
 
@@ -464,11 +516,17 @@ NODE
 }
 
 main() {
-  if [ "${1:-}" = --refresh ]; then
-    WORK=$(mktemp -d /var/tmp/aether-setup.XXXXXX); chmod 755 "$WORK"
-    refresh
-    return 0
-  fi
+  local auto_windows=false arg
+  for arg in "$@"; do
+    case "$arg" in
+      --refresh)
+        WORK=$(mktemp -d /var/tmp/aether-setup.XXXXXX); chmod 755 "$WORK"
+        refresh
+        return 0
+        ;;
+      --windows) auto_windows=true ;;
+    esac
+  done
   check_machine
   # Check both reserved names before system changes, even if discovery would skip the account.
   local reserved
@@ -484,12 +542,13 @@ main() {
   install_aether_node
   choose_agent_accounts
 
-  local user agent path found ready=() index=0 tag key machine id google=false host builds=false
+  local user agent path found ready=() i slot_num tag key machine id google=false host builds=false
   for user in "${AGENT_USERS[@]}"; do create_account "$user"; done
   agents
-  for user in "${AGENT_USERS[@]}"; do
-    read -r tag key <<<"${AGENT_KEYS[$index]}"
-    index=$((index + 1))
+  for i in "${!AGENT_USERS[@]}"; do
+    user=${AGENT_USERS[$i]}
+    slot_num=$((AGENT_SLOT_INDEX[i] + 1))
+    read -r tag key <<<"${AGENT_KEYS[${AGENT_SLOT_INDEX[$i]}]}"
     found=()
     for agent in codex claude agy gentle-shell opencode; do
       path=$(program "$user" "$agent")
@@ -502,10 +561,10 @@ main() {
     if [ ${#found[@]} = 0 ] && [ ! -e "$(policy_of agent "$user")" ]; then note "La cuenta $user no tiene ningún agente con sesión; Aether no la usará."; continue; fi
     say "Preparando la cuenta $user"
     mirror "$user" "$PROJECT" "$PROJECT_URL"
-    id=$SET; [ "$index" = 1 ] || id="$SET-$index"
+    id=$SET; [ "$slot_num" = 1 ] || id="$SET-$slot_num"
     machine=$(policy agent "$user" "$id" "${found[@]}")
     allow_key agent "$user" "$tag" "$key"
-    ready+=("agent $user agent-$index ${tag:0:12} $machine")
+    ready+=("agent $user agent-$slot_num ${tag:0:12} $machine")
   done
 
   if can_build; then
@@ -514,10 +573,14 @@ main() {
     mirror "$BUILD_USER" "$PROJECT" "$PROJECT_URL"
     if has_recipe "$BUILD_USER" "$PROJECT"; then
       local windows='' answer=''
-      if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64 (instala MinGW y el target de Rust)? [s/N] ' answer; then
-        case $answer in
-          [sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows ;;
-        esac
+      if $auto_windows; then
+        install_windows_target; windows=release-windows
+      else
+        if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64 (instala MinGW y el target de Rust)? [s/N] ' answer; then
+          case $answer in
+            [sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows ;;
+          esac
+        fi
       fi
       cache "$BUILD_USER" "$PROJECT"
       read -r tag key <<<"$BUILD_KEY"

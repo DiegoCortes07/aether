@@ -12,7 +12,7 @@ For the user's Linux VM ("en la nube", "en la VM", "en Google") use `cloud_machi
 - Single-commit compile/test → `build`: omit level for this PC, `release-windows` for Windows .exe, `release` for Linux, `full` for tests. Uses HEAD; never silently switch platform.
 - Cloud agent terminal → `terminal` (folder, optional id; only user types). Manual: `/llevar actividad <id> actualizar`. No local shell.
 - Offline check on this PC → `files`: folder lists recent chat jobs; add id for worktree/downloads. Never use status/result offline.
-- State → `status`. Bring/resume → `result`. Stop → `cancel`. Setup/update VM → `prepare` (steps verbatim).
+- State → `status`. Bring/resume → `result`. Stop → `cancel`. Setup/start/upgrade VM via gcloud (or script fallback) → `prepare` (optional `mode: "auto"|"script"`, `windows`).
 Call directly: agent, repair, build, deliver and cancel ask confirmation. Only commits travel. Results arrive automatically; standalone agent work stays on a separate branch. Never poll, claim early, or run locally instead.
 {"tool":"cloud_machine","args":{"action":"agent","folder":"C:\\src\\app","task":"the whole task"}}
 {"tool":"cloud_machine","args":{"action":"build","folder":"C:\\src\\app","level":"release-windows"}}

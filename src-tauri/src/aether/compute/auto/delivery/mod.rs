@@ -9,6 +9,7 @@ use crate::aether::{
     compute::{
         remote::Target,
         store::{Record, Store},
+        vm::gcloud::VmPreflight,
     },
     ConfirmPart,
 };
@@ -170,6 +171,8 @@ pub(in crate::aether) struct DeliveryPlan {
     pub estimated_bytes: u64,
     pub deadline_ms: u64,
     pub cut_short: bool,
+    /// Optional automatic `gcloud` start/upgrade step performed before validation under the same card.
+    pub vm_preflight: Option<VmPreflight>,
 }
 
 impl DeliveryPlan {
@@ -274,7 +277,9 @@ impl DeliveryPlan {
                 format!("hasta las {until}")
             },
         ));
-        if self.build_outdated {
+        if let Some(preflight) = &self.vm_preflight {
+            facts.push(("Preparación previa (gcloud)", preflight.describe_es()));
+        } else if self.build_outdated {
             facts.push((
                 "Aviso",
                 "la máquina tiene otra versión del programa de Aether; conviene ejecutar otra vez el instalador".into(),
@@ -306,10 +311,43 @@ impl DeliveryPlan {
             "Si alguna plataforma falla o se agotan las reparaciones, la rama destino queda intacta con el diagnóstico.",
         ];
         if self.repair_agent.is_some() && self.max_repairs > 0 {
-            out.push("Las reparaciones automáticas usan la suscripción del agente configurado en la VM.");
+            if let Some(preflight) = &self.vm_preflight {
+            if preflight.start_vm {
+                out.push("Se encenderá tu VM de Google Cloud vía gcloud antes de validar; Google cobra mientras esté encendida.");
+            }
+            if preflight.upgrade_node || preflight.install_windows {
+                out.push("Se actualizará aether-node/toolchain vía gcloud sin modificar claves SSH, state_id ni sesiones de agentes.");
+            }
+            if preflight.first_gcloud_ssh_bootstrap {
+                out.push("Primera conexión SSH de gcloud en este PC: creará ~/.ssh/google_compute_engine (--quiet) sin pedir contraseña.");
+            }
+        }
+        out.push("Las reparaciones automáticas usan la suscripción del agente configurado en la VM.");
         }
         if self.install_binaries {
-            out.push("Si el binario .exe de Windows está abierto, lo rota a .old para actualizarlo sin cerrar Aether.");
+            if let Some(preflight) = &self.vm_preflight {
+            if preflight.start_vm {
+                out.push("Se encenderá tu VM de Google Cloud vía gcloud antes de validar; Google cobra mientras esté encendida.");
+            }
+            if preflight.upgrade_node || preflight.install_windows {
+                out.push("Se actualizará aether-node/toolchain vía gcloud sin modificar claves SSH, state_id ni sesiones de agentes.");
+            }
+            if preflight.first_gcloud_ssh_bootstrap {
+                out.push("Primera conexión SSH de gcloud en este PC: creará ~/.ssh/google_compute_engine (--quiet) sin pedir contraseña.");
+            }
+        }
+        out.push("Si el binario .exe de Windows está abierto, lo rota a .old para actualizarlo sin cerrar Aether.");
+        }
+        if let Some(preflight) = &self.vm_preflight {
+            if preflight.start_vm {
+                out.push("Se encenderá tu VM de Google Cloud vía gcloud antes de validar; Google cobra mientras esté encendida.");
+            }
+            if preflight.upgrade_node || preflight.install_windows {
+                out.push("Se actualizará aether-node/toolchain vía gcloud sin modificar claves SSH, state_id ni sesiones de agentes.");
+            }
+            if preflight.first_gcloud_ssh_bootstrap {
+                out.push("Primera conexión SSH de gcloud en este PC: creará ~/.ssh/google_compute_engine (--quiet) sin pedir contraseña.");
+            }
         }
         out
     }
@@ -321,24 +359,32 @@ impl DeliveryPlan {
         agent_now: Option<Target>,
         deadline_ms: u64,
     ) -> bool {
-        if self.cut_short && deadline_ms > self.deadline_ms {
+        let started_vm = self.vm_preflight.as_ref().is_some_and(|p| p.start_vm);
+        if !started_vm && self.cut_short && deadline_ms > self.deadline_ms {
             return false;
         }
-        if !same_approved_target(&self.build_target, build_now) {
+        if !same_approved_target_with_host(&self.build_target, build_now, started_vm) {
             return false;
         }
         match (&self.agent_target, agent_now) {
             (None, None) => true,
-            (Some(shown), Some(now)) => same_approved_target(shown, now),
+            (Some(shown), Some(now)) => same_approved_target_with_host(shown, now, started_vm),
             _ => false,
         }
     }
 }
 
-pub(super) fn same_approved_target(shown: &Target, mut now: Target) -> bool {
+pub(super) fn same_approved_target(shown: &Target, now: Target) -> bool {
+    same_approved_target_with_host(shown, now, false)
+}
+
+fn same_approved_target_with_host(shown: &Target, mut now: Target, allow_restarted_host: bool) -> bool {
     now.wire_sha.clone_from(&shown.wire_sha);
     now.machine_revision = shown.machine_revision;
     now.stops_ms = shown.stops_ms;
+    if allow_restarted_host && shown.registry.is_some() {
+        now.host.clone_from(&shown.host);
+    }
     if let (Some(shown_profile), Some(now_profile)) = (&shown.profile, &mut now.profile) {
         now_profile.codex_version.clone_from(&shown_profile.codex_version);
     }

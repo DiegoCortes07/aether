@@ -184,8 +184,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
-        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver and cancel show a confirmation card.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: write the VM installer")),
+        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver, cancel and auto prepare show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: auto-start/upgrade/setup VM via gcloud or write aether-vm.sh")),
             ("folder", text("Absolute path of the project; only status may omit it")),
             ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
@@ -201,6 +201,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("install_binaries", flag("With deliver: safely replace local release executables on this PC; false by default")),
             ("integrate_target", flag("With deliver: integrate the final verified commit into local target via CAS; true by default")),
             ("cleanup_worktrees", flag("With deliver: remove clean absorbed linked worktrees and branches after integration; false by default")),
+            ("mode", one_of(&["auto", "script"], "With prepare: auto (default if gcloud is ready) starts/upgrades VM via gcloud; script writes aether-vm.sh")),
+            ("windows", flag("With prepare: install MinGW + rust-std Windows x64 toolchain; true by default on Windows")),
         ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),
@@ -495,8 +497,9 @@ mod tests {
             json!(["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"])
         );
         assert_eq!(cm.properties["max_repairs"]["type"], "integer");
-        for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees"] {
+        for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees", "windows"] {
             assert_eq!(cm.properties[flag]["type"], "boolean", "{flag}");
         }
+        assert_eq!(cm.properties["mode"]["enum"], json!(["auto", "script"]));
     }
 }

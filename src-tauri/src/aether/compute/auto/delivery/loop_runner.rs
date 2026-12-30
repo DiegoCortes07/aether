@@ -22,8 +22,8 @@ use crate::aether::compute::{
     },
     compile::storage,
     continuity::{self, Query, Task},
-    local_files,
-    machines::{self, Role},
+    controller, local_files,
+    machines::{self, Machine, MachineTrust, Role},
     node, pack,
     remote::{self, Action, Capacity, Target},
     results,
@@ -31,6 +31,7 @@ use crate::aether::compute::{
     store::{Outcome, Phase, Record, Store},
     transfers::{self, ArtifactPlatform, Copy},
     upload::{self, Contents},
+    vm::gcloud::{self, Discovery, VmPreflight},
 };
 use aether_run::{
     agent::{profile_name, HANDOFF_CAPABILITY},
@@ -133,28 +134,40 @@ pub(in crate::aether::compute) fn prepare_delivery(
 
     let wanted_machine = req.machine.as_deref().map(str::trim).filter(|m| !m.is_empty());
 
-    // 1. Survey Role::Build machine.
-    let (build_machine, build_target, build_ends_ms, build_cut, build_outdated, validation_mode, build_host) =
-        survey_build_machine(
-            db,
-            repo,
-            project,
-            &resolved.target_base_sha,
-            &platforms,
-            wanted_machine,
-            io,
-        )?;
-
-    // 2. Estimate outgoing commits & bytes read-only (best-effort against build mirror).
-    let (estimated_commits, estimated_bytes) = estimate_transfer(
+    // 1. Survey Role::Build machine (with optional automatic gcloud preflight when a Google VM is stopped/outdated).
+    let (
+        build_machine,
+        build_target,
+        build_ends_ms,
+        build_cut,
+        build_outdated,
+        validation_mode,
+        build_host,
+        vm_preflight,
+    ) = survey_build_machine(
         db,
         repo,
         project,
-        &build_machine,
         &resolved.target_base_sha,
-        &resolved.included_branches,
+        &platforms,
+        wanted_machine,
         io,
-    );
+    )?;
+
+    // 2. Estimate outgoing commits & bytes read-only (skip live probe if VM is currently stopped).
+    let (estimated_commits, estimated_bytes) = if vm_preflight.as_ref().is_some_and(|p| p.start_vm) {
+        (resolved.included_branches.iter().map(|s| s.ahead as usize).sum(), 0)
+    } else {
+        estimate_transfer(
+            db,
+            repo,
+            project,
+            &build_machine,
+            &resolved.target_base_sha,
+            &resolved.included_branches,
+            io,
+        )
+    };
 
     // 3. Survey Role::Agent machine when auto-repair is enabled.
     let (agent_machine, agent_target, repair_agent, agent_ends_ms, agent_cut) = if max_repairs > 0 {
@@ -165,6 +178,10 @@ pub(in crate::aether::compute) fn prepare_delivery(
                 busy.id()
             ));
         }
+        let stopped_host = vm_preflight
+            .as_ref()
+            .filter(|p| p.start_vm)
+            .map(|_| build_host.as_str());
         let (machine, target, profile, ends_ms, cut) = survey_agent_machine(
             db,
             project,
@@ -172,6 +189,7 @@ pub(in crate::aether::compute) fn prepare_delivery(
             wanted_agent,
             wanted_machine,
             Some(&build_host),
+            stopped_host,
             io,
         )?;
         (Some(machine), Some(target), Some(profile), Some(ends_ms), cut)
@@ -210,9 +228,73 @@ pub(in crate::aether::compute) fn prepare_delivery(
         estimated_bytes,
         deadline_ms,
         cut_short,
+        vm_preflight,
     })
 }
 
+fn offline_preview_target(
+    db: &Store,
+    machine: &Machine,
+    project: &str,
+    role: Role,
+    profile: Option<&str>,
+) -> Result<Target, String> {
+    let grant = machines::get_grant(&db.conn, &machine.id, project)?;
+    let identity = machine
+        .identity_file
+        .as_ref()
+        .filter(|p| machines::identity_ok(p))
+        .ok_or("no hay clave SSH registrada para esta máquina")?
+        .clone();
+    let agent_profile = match (role, profile) {
+        (Role::Agent, Some(wanted)) => {
+            let agents = machines::agents(&db.conn, &machine.id)?;
+            Some(
+                agents
+                    .get(wanted)
+                    .cloned()
+                    .ok_or_else(|| format!("el equipo no confirmó {wanted}"))?,
+            )
+        }
+        _ => None,
+    };
+    Ok(Target {
+        role,
+        machine: machine.id.clone(),
+        user: machine.user.clone(),
+        host: machine.host.clone(),
+        port: machine.port,
+        trust: machine.trust,
+        fingerprint: machine.fingerprint.clone(),
+        identity,
+        machine_revision: machine.revision,
+        grant_revision: grant.revision,
+        wire_sha: String::new(),
+        profile: agent_profile,
+        manual_window: None,
+        stops_ms: None,
+        registry: Some(controller::for_db(&db.conn, machine)?),
+        state_id: machine.state_id.clone(),
+    })
+}
+
+fn discover_matching_gce(
+    db: &Store,
+    machine: &Machine,
+    wanted: Option<&str>,
+) -> Option<gcloud::GceVm> {
+    if machine.trust != MachineTrust::Google {
+        return None;
+    }
+    let runner = gcloud::runner_for(&db.dir);
+    let Discovery::Found { vms, .. } = gcloud::discover(&*runner) else {
+        return None;
+    };
+    let all = machines::list(&db.conn).ok()?;
+    gcloud::match_vm(&vms, &all, wanted).or_else(|| gcloud::match_vm(&vms, &[machine.clone()], None))
+}
+
+#[allow(clippy::type_complexity)]
 fn survey_build_machine(
     db: &mut Store,
     repo: &Checkout<'_>,
@@ -221,11 +303,12 @@ fn survey_build_machine(
     platforms: &[DeliveryPlatform],
     wanted: Option<&str>,
     io: &Io<'_>,
-) -> Result<(String, Target, u64, bool, bool, ValidationMode, String), String> {
+) -> Result<(String, Target, u64, bool, bool, ValidationMode, String, Option<VmPreflight>), String> {
     let build_work = Work::Build { level: "full" };
     let candidates = choices(db, project, &build_work, wanted)?;
     let mut refused = None;
     let mut silent: Vec<(String, u16)> = Vec::new();
+    let mut unreachable_google: Vec<Machine> = Vec::new();
     let wants_windows = platforms.contains(&DeliveryPlatform::Windows);
     let wants_both =
         platforms.contains(&DeliveryPlatform::Windows) && platforms.contains(&DeliveryPlatform::Linux);
@@ -249,28 +332,59 @@ fn survey_build_machine(
             let has_core = ["sources", "log"]
                 .iter()
                 .all(|need| checked.caps.iter().any(|c| c == need));
-            if !has_core {
-                return Err(format!(
-                    "«{}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}",
-                    machine.id
-                ));
-            }
             let has_dual = checked.caps.iter().any(|c| c == CAPABILITY);
             let has_windows = checked
                 .caps
                 .iter()
                 .any(|c| c == windows_release::CAPABILITY);
+            let has_mingw = checked
+                .facts
+                .tools
+                .iter()
+                .any(|t| t == "x86_64-w64-mingw32-gcc");
 
-            let (mode, level) = if wants_both && has_dual {
-                (ValidationMode::AtomicDual, RECIPE)
+            let needs_node_upgrade = !has_core
+                || checked.outdated
+                || (wants_both && !has_dual)
+                || (wants_windows && !has_windows);
+            let needs_windows_setup = wants_windows && (!has_windows || !has_mingw);
+
+            let preflight = if needs_node_upgrade || needs_windows_setup {
+                discover_matching_gce(db, &machine, wanted).map(|vm| VmPreflight {
+                    start_vm: !vm.is_running(),
+                    upgrade_node: needs_node_upgrade,
+                    install_windows: needs_windows_setup,
+                    first_gcloud_ssh_bootstrap: !gcloud::gcloud_ssh_key_exists(),
+                    vm,
+                })
             } else {
-                if wants_windows && !has_windows {
+                None
+            };
+
+            let (mode, level) = if preflight.is_some() {
+                if wants_both {
+                    (ValidationMode::AtomicDual, RECIPE)
+                } else {
+                    (ValidationMode::FallbackChain, "full")
+                }
+            } else {
+                if !has_core {
                     return Err(format!(
-                        "«{}» no anuncia compilación para Windows x64. {PREPARE} y {AGAIN}",
+                        "«{}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}",
                         machine.id
                     ));
                 }
-                (ValidationMode::FallbackChain, "full")
+                if wants_both && has_dual {
+                    (ValidationMode::AtomicDual, RECIPE)
+                } else {
+                    if wants_windows && !has_windows {
+                        return Err(format!(
+                            "«{}» no anuncia compilación para Windows x64. {PREPARE} y {AGAIN}",
+                            machine.id
+                        ));
+                    }
+                    (ValidationMode::FallbackChain, "full")
+                }
             };
 
             let job = Job::Build { level };
@@ -298,6 +412,7 @@ fn survey_build_machine(
                 checked.outdated,
                 mode,
                 machine.host.clone(),
+                preflight,
             ))
         })();
 
@@ -306,8 +421,46 @@ fn survey_build_machine(
             Err(why) => {
                 if unreachable(&why) {
                     silent.push(place);
+                    if machine.trust == MachineTrust::Google {
+                        unreachable_google.push(machine.clone());
+                    }
                 }
                 refused.get_or_insert_with(|| explain(&machine.id, why));
+            }
+        }
+    }
+
+    // If a registered Google VM was unreachable because it is TERMINATED, offer 1-step auto-start + upgrade via gcloud!
+    for machine in unreachable_google {
+        if let Some(vm) = discover_matching_gce(db, &machine, wanted) {
+            if !vm.is_running() {
+                if let Ok(target) = offline_preview_target(db, &machine, project, Role::Build, None) {
+                    if matches!(target.capacity(&db.conn, project), Ok(Capacity::Clear)) {
+                        let mode = if wants_both {
+                            ValidationMode::AtomicDual
+                        } else {
+                            ValidationMode::FallbackChain
+                        };
+                        let deadline_ms = (io.now)().saturating_add(150 * 60 * 1000);
+                        let preflight = VmPreflight {
+                            vm,
+                            start_vm: true,
+                            upgrade_node: true,
+                            install_windows: wants_windows,
+                            first_gcloud_ssh_bootstrap: !gcloud::gcloud_ssh_key_exists(),
+                        };
+                        return Ok((
+                            machine.id.clone(),
+                            target,
+                            deadline_ms,
+                            false,
+                            false,
+                            mode,
+                            machine.host.clone(),
+                            Some(preflight),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -318,6 +471,7 @@ fn survey_build_machine(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn survey_agent_machine(
     db: &mut Store,
     project: &str,
@@ -325,6 +479,7 @@ fn survey_agent_machine(
     wanted_agent: Option<&'static str>,
     wanted_machine: Option<&str>,
     preferred_host: Option<&str>,
+    stopped_host: Option<&str>,
     io: &Io<'_>,
 ) -> Result<(String, Target, &'static str, u64, bool), String> {
     let probe_work = Work::Agent {
@@ -335,6 +490,23 @@ fn survey_agent_machine(
     let mut candidates = choices(db, project, &probe_work, wanted_machine)?;
     if let Some(host) = preferred_host {
         candidates.sort_by_key(|(m, _)| m.host != host);
+    }
+
+    // When the build VM is currently TERMINATED and will be started by `vm_preflight`, preview the
+    // agent account on that same stopped VM from `runs.db`; live `recheck_agent_machine` verifies it after boot.
+    if let Some(host) = stopped_host {
+        for (machine, job) in &candidates {
+            if machine.host != host {
+                continue;
+            }
+            let Job::Agent { profile, .. } = *job else { continue };
+            if let Ok(target) = offline_preview_target(db, machine, project, Role::Agent, Some(profile)) {
+                if matches!(target.capacity(&db.conn, project), Ok(Capacity::Clear)) {
+                    let deadline_ms = (io.now)().saturating_add(240 * 60 * 1000);
+                    return Ok((machine.id.clone(), target, profile, deadline_ms, false));
+                }
+            }
+        }
     }
 
     let mut refused = None;
@@ -480,8 +652,14 @@ pub(in crate::aether::compute) fn run_delivery(
         &plan.included_branches,
     )?;
 
+    // Optional approved `gcloud` preflight: start stopped VM and/or surgically upgrade aether-node + MinGW.
+    if let Some(preflight) = &plan.vm_preflight {
+        let runner = gcloud::runner_for(&db.dir);
+        gcloud::execute_preflight(db, &plan.project, preflight, io, &*runner)?;
+    }
+
     // TOCTOU recheck 2: build + optional agent targets still match what the card showed.
-    let (build_now, build_deadline) = recheck_build_machine(db, plan, io)?;
+    let (build_now, build_deadline, upgraded_has_dual) = recheck_build_machine(db, plan, io)?;
     let (agent_now, agent_deadline) = if plan.max_repairs > 0 {
         let (t, d) = recheck_agent_machine(db, plan, io)?;
         (Some(t), Some(d))
@@ -489,12 +667,22 @@ pub(in crate::aether::compute) fn run_delivery(
         (None, None)
     };
     let effective_deadline = agent_deadline.map_or(build_deadline, |a| build_deadline.min(a));
-    if !plan.approves(build_now, agent_now, effective_deadline) {
+    if !plan.approves(build_now.clone(), agent_now.clone(), effective_deadline) {
         return Err(CHANGED.into());
     }
 
     let delivery_id = uuid::Uuid::new_v4().simple().to_string();
-    let contract = DeliveryContract::from(plan);
+    let mut contract = DeliveryContract::from(plan);
+    if plan.vm_preflight.is_some() {
+        contract.build_target = build_now;
+        contract.agent_target = agent_now;
+        contract.deadline_ms = effective_deadline;
+        let wants_both = plan.platforms.contains(&DeliveryPlatform::Windows)
+            && plan.platforms.contains(&DeliveryPlatform::Linux);
+        if wants_both && upgraded_has_dual {
+            contract.validation_mode = ValidationMode::AtomicDual;
+        }
+    }
     let initial = DeliveryState::initial(plan.target_base_sha.clone());
     delivery_store::create(db, &delivery_id, &plan.project, &contract, &initial, (io.now)())?;
 
@@ -1530,10 +1718,11 @@ fn recheck_build_machine(
     db: &mut Store,
     plan: &DeliveryPlan,
     io: &Io<'_>,
-) -> Result<(Target, u64), String> {
+) -> Result<(Target, u64, bool), String> {
     let machine = machines::get(&db.conn, &plan.build_machine)?.ok_or(CHANGED)?;
-    let _checked = check_available(db, &machine, &plan.project, io)
+    let checked = check_available(db, &machine, &plan.project, io)
         .map_err(|why| explain(&plan.build_machine, why))?;
+    let has_dual = checked.caps.iter().any(|c| c == CAPABILITY);
     let level = match plan.validation_mode {
         ValidationMode::AtomicDual => RECIPE,
         ValidationMode::FallbackChain => "full",
@@ -1541,7 +1730,7 @@ fn recheck_build_machine(
     let run = node::plan(&db.conn, &plan.project, &plan.target_base_sha, level, &plan.build_machine, (io.now)())?;
     let wire = remote::encode(&run)?;
     let target = Target::bind(&db.conn, &run, Role::Build, &wire)?;
-    Ok((target, run.permit.deadline_ms))
+    Ok((target, run.permit.deadline_ms, has_dual))
 }
 
 fn recheck_agent_machine(
