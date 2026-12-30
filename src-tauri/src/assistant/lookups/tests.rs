@@ -452,17 +452,29 @@ impl U2 {
     fn put(&self, name: &str, bytes: impl AsRef<[u8]>) { std::fs::write(self.root.join(name), bytes).unwrap(); }
     fn known(&self) -> Vec<String> { vec![self.root.to_string_lossy().into_owned()] }
     fn raw(&self, args: Value, budget: usize) -> String { local::run_ranged(&args, &self.known(), budget, &self.cursors, Some(&self.memory)).json }
+    fn raw_with_scan_limit(&self, args: Value, budget: usize, max_scan_bytes: usize) -> String {
+        local::run_ranged_with_scan_limit(&args, &self.known(), budget, &self.cursors, Some(&self.memory), max_scan_bytes).json
+    }
     fn call(&self, args: Value) -> Value { serde_json::from_str(&self.raw(args, 8192)).expect("valid JSON") }
     fn range(&self, path: &str, start: u32, end: u32) -> Value {
         self.call(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}))
     }
+    fn range_with_scan_limit(&self, path: &str, start: u32, end: u32, max_scan_bytes: usize) -> Value {
+        serde_json::from_str(&self.raw_with_scan_limit(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}), 8192, max_scan_bytes)).expect("valid JSON")
+    }
     fn next(&self, path: &str, cursor: &str) -> Value { self.call(json!({"folder": self.root, "path": path, "cursor": cursor})) }
+    fn next_with_scan_limit(&self, path: &str, cursor: &str, max_scan_bytes: usize) -> Value {
+        serde_json::from_str(&self.raw_with_scan_limit(json!({"folder": self.root, "path": path, "cursor": cursor}), 8192, max_scan_bytes)).expect("valid JSON")
+    }
     /// Every page of one range, following `next` until it is null.
     fn pages(&self, path: &str, start: u32, end: u32, budget: usize) -> Vec<Value> {
-        let mut out = vec![serde_json::from_str::<Value>(&self.raw(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}), budget)).unwrap()];
+        self.pages_with_scan_limit(path, start, end, budget, local::MAX_SCAN_BYTES)
+    }
+    fn pages_with_scan_limit(&self, path: &str, start: u32, end: u32, budget: usize, max_scan_bytes: usize) -> Vec<Value> {
+        let mut out = vec![serde_json::from_str::<Value>(&self.raw_with_scan_limit(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}), budget, max_scan_bytes)).unwrap()];
         while let Some(cursor) = out.last().unwrap()["next"].as_str().map(str::to_owned) {
             assert!(out.len() < 400, "pagination does not end");
-            out.push(serde_json::from_str(&self.raw(json!({"folder": self.root, "path": path, "cursor": cursor}), budget)).unwrap());
+            out.push(serde_json::from_str(&self.raw_with_scan_limit(json!({"folder": self.root, "path": path, "cursor": cursor}), budget, max_scan_bytes)).unwrap());
         }
         out
     }
@@ -571,26 +583,40 @@ fn u2_an_unbroken_line_is_never_cut_into_pieces_that_hide_a_credential() {
 }
 
 #[test]
-fn u2_a_range_after_32_kib_reports_scan_budget_and_the_cursor_reaches_it() {
+fn u2_a_range_after_32_kib_succeeds_in_one_call_without_scan_budget() {
     let u = U2::new();
     u.put("big.txt", (1..=1000).map(|n| format!("line {n:04} {}\n", "w".repeat(88))).collect::<String>());
-    let first = u.range("big.txt", 700, 701);
-    assert_eq!((&first["covered"], first["text"].as_str(), &first["eof"], first["coverage"].as_str(), first["reason"].as_str()), (&Value::Null, Some(""), &json!(false), Some("partial"), Some("scan_budget")), "{first}");
-    assert!(first["next"].as_str().is_some_and(|c| !c.is_empty()));
-    assert_eq!(first["requested"], json!({"startLine":700,"endLine":701}));
-    let mut page = first;
-    let mut calls = 1;
-    while page["covered"].is_null() {
-        let cursor = page["next"].as_str().expect("a cursor while scanning").to_owned();
-        assert_eq!(page["reason"], "scan_budget");
-        page = u.next("big.txt", &cursor);
-        calls += 1;
-        assert!(calls <= 5, "no forward progress");
-    }
-    assert!(calls >= 2);
-    assert_eq!(page["text"].as_str().unwrap(), format!("line 0700 {}\nline 0701 {}\n", "w".repeat(88), "w".repeat(88)));
-    assert_eq!((page["covered"]["startLine"].as_u64(), page["covered"]["endLine"].as_u64(), page["covered"]["startsMidLine"].as_bool()), (Some(700), Some(701), Some(false)));
-    assert_eq!((&page["next"], &page["eof"], page["coverage"].as_str()), (&Value::Null, &json!(false), Some("complete")));
+    let page = u.range("big.txt", 700, 701);
+    assert_eq!(page["text"].as_str().unwrap(), format!("line 0700 {}\nline 0701 {}\n", "w".repeat(88), "w".repeat(88)), "{page}");
+    assert_eq!((page["covered"]["startLine"].as_u64(), page["covered"]["endLine"].as_u64(), page["covered"]["startsMidLine"].as_bool(), page["covered"]["endsMidLine"].as_bool()), (Some(700), Some(701), Some(false), Some(false)));
+    assert_eq!((&page["next"], &page["eof"], page["coverage"].as_str(), &page["reason"]), (&Value::Null, &json!(false), Some("complete"), &Value::Null), "{page}");
+
+    // A range whose startLine falls just before a 31 KiB chunk boundary still returns the full range in one call.
+    let boundary = u.range("big.txt", 318, 322);
+    let expected_boundary: String = (318..=322).map(|n| format!("line {n:04} {}\n", "w".repeat(88))).collect();
+    assert_eq!(boundary["text"].as_str().unwrap(), expected_boundary, "{boundary}");
+    assert_eq!((&boundary["next"], boundary["coverage"].as_str(), &boundary["reason"]), (&Value::Null, Some("complete"), &Value::Null), "{boundary}");
+
+    // Redaction context (BEHIND = 512 bytes) before startLine is preserved across streamed chunks.
+    let mut with_secret: String = (1..=698).map(|n| format!("line {n:04} {}\n", "w".repeat(88))).collect();
+    with_secret.push_str("password:\nSUPERSECRET_LINE_700\nafter\n");
+    u.put("cred_late.txt", &with_secret);
+    let late = u.range("cred_late.txt", 700, 700);
+    assert!(!late["text"].as_str().unwrap().contains("SUPERSECRET_LINE_700"), "{late}");
+    assert!(late["text"].as_str().unwrap().contains("[redacted]"), "{late}");
+    assert_eq!((late["coverage"].as_str(), late["reason"].as_str(), &late["next"]), (Some("partial"), Some("redacted"), &Value::Null), "{late}");
+
+    // A >32 KiB unbroken run on line 1 must not falsely mask line 2 after the newline delimiter.
+    u.put("long_line1.txt", format!("{}\nplain line two\n", "a1".repeat(20_000)));
+    let line2 = u.range("long_line1.txt", 2, 2);
+    assert_eq!(line2["text"].as_str(), Some("plain line two\n"), "{line2}");
+    assert_eq!((line2["coverage"].as_str(), &line2["reason"], &line2["next"]), (Some("complete"), &Value::Null, &Value::Null), "{line2}");
+
+    // Binary NUL bytes in a later chunk still reject the file as not_text during stream-scanning.
+    let mut bad = vec![b'a'; 35 * 1024];
+    bad[33 * 1024] = 0;
+    u.put("late_nul.txt", &bad);
+    assert_eq!(u.raw(json!({"folder": u.root, "path": "late_nul.txt", "startLine": 2, "endLine": 2}), 8192), r#"{"state":"refused","reason":"not_text"}"#);
 }
 
 #[test]
@@ -734,12 +760,57 @@ fn u2_the_json_always_fits_the_caller_budget_and_a_tiny_budget_fails_boundedly()
 }
 
 #[test]
-fn u2_pem_private_key_longer_than_context_window_is_never_leaked_across_pages() {
+fn u2_pem_private_key_longer_than_context_window_is_never_leaked_in_single_streamed_call() {
     let u = U2::new();
     let body = (0..40).map(|n| format!("{}{n:02}\n", "MIIEowIBAAKCAQEA".repeat(4))).collect::<String>();
     let filler = format!("{}\n", "lorem ipsum ".repeat(21)).repeat(119);
     u.put("notes.txt", format!("start\n{filler}-----BEGIN RSA PRIVATE KEY-----\n{body}SHORT_PEM_TAIL\n-----END RSA PRIVATE KEY-----\nafter_pem_marker\n"));
     let pages = u.pages("notes.txt", 150, 200, 8192);
+    assert_eq!(pages.len(), 1, "reading past 32 KiB within 2 MiB completes in one call: {pages:?}");
+    let text = u2_text(&pages);
+    assert!(!text.contains("SHORT_PEM_TAIL") && !text.contains("MIIEow") && !text.contains("END RSA PRIVATE KEY"), "{text}");
+    assert!(text.contains("after_pem_marker"));
+    let last = pages.last().unwrap();
+    assert_eq!((last["coverage"].as_str(), last["reason"].as_str()), (Some("partial"), Some("redacted")));
+}
+
+#[test]
+fn u2_crossing_max_scan_bytes_emits_scan_budget_cursor_and_redacts_pem_across_pages() {
+    let u = U2::new();
+    u.put("big.txt", (1..=1000).map(|n| format!("line {n:04} {}\n", "w".repeat(88))).collect::<String>());
+    for limit in [local::SCAN_BYTES, 64 * 1024] {
+        let first = u.range_with_scan_limit("big.txt", 700, 701, limit);
+        assert_eq!((&first["covered"], first["text"].as_str(), &first["eof"], first["coverage"].as_str(), first["reason"].as_str()), (&Value::Null, Some(""), &json!(false), Some("partial"), Some("scan_budget")), "limit {limit}: {first}");
+        assert!(first["next"].as_str().is_some_and(|c| !c.is_empty()));
+        assert_eq!(first["requested"], json!({"startLine":700,"endLine":701}));
+        let mut page = first;
+        let mut calls = 1;
+        while page["covered"].is_null() {
+            let cursor = page["next"].as_str().expect("a cursor while scanning").to_owned();
+            assert_eq!(page["reason"], "scan_budget");
+            page = u.next_with_scan_limit("big.txt", &cursor, limit);
+            calls += 1;
+            assert!(calls <= 5, "no forward progress for limit {limit}");
+        }
+        assert!(calls >= 2);
+        assert_eq!(page["text"].as_str().unwrap(), format!("line 0700 {}\nline 0701 {}\n", "w".repeat(88), "w".repeat(88)));
+        assert_eq!((page["covered"]["startLine"].as_u64(), page["covered"]["endLine"].as_u64(), page["covered"]["startsMidLine"].as_bool()), (Some(700), Some(701), Some(false)));
+        assert_eq!((&page["next"], &page["eof"], page["coverage"].as_str()), (&Value::Null, &json!(false), Some("complete")));
+    }
+
+    // Crossing max_scan_bytes with a tiny JSON budget must fail boundedly without leaking a cursor.
+    let held_before = u.cursors.len();
+    assert_eq!(
+        u.raw_with_scan_limit(json!({"folder": u.root, "path": "big.txt", "startLine": 700, "endLine": 701}), 60, local::SCAN_BYTES),
+        r#"{"state":"unavailable","reason":"page_budget"}"#,
+    );
+    assert_eq!(u.cursors.len(), held_before, "failed page_budget must not leak a cursor");
+
+    // Crossing max_scan_bytes inside a PEM private key still redacts the key across cursor pages.
+    let body = (0..40).map(|n| format!("{}{n:02}\n", "MIIEowIBAAKCAQEA".repeat(4))).collect::<String>();
+    let filler = format!("{}\n", "lorem ipsum ".repeat(21)).repeat(119);
+    u.put("notes.txt", format!("start\n{filler}-----BEGIN RSA PRIVATE KEY-----\n{body}SHORT_PEM_TAIL\n-----END RSA PRIVATE KEY-----\nafter_pem_marker\n"));
+    let pages = u.pages_with_scan_limit("notes.txt", 150, 200, 8192, local::SCAN_BYTES);
     assert_eq!(pages[0]["reason"], "scan_budget", "the key must start inside the first 31 KiB window and end after it");
     let text = u2_text(&pages);
     assert!(!text.contains("SHORT_PEM_TAIL") && !text.contains("MIIEow") && !text.contains("END RSA PRIVATE KEY"), "{text}");
