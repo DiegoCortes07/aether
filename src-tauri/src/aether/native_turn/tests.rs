@@ -12,6 +12,7 @@ mod message_calls;
 mod several_agents;
 mod opencode;
 mod source_eval;
+mod wakes;
 
 struct Quiet;
 

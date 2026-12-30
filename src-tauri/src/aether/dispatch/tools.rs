@@ -983,7 +983,8 @@ impl Aether {
         };
         request.task = task;
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
-        let settings_allow = self.assistant.memory().is_some_and(|m| {
+        // In a turn nobody wrote (`waits.rs`) no switch decides for the user.
+        let settings_allow = !self.waits.waking() && self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
         });
         // A folder mission has no isolated branch to fall back on: it is never routine, whatever the switches say.

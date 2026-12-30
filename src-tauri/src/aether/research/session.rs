@@ -277,9 +277,11 @@ impl Aether {
                 }
             }
         }
+        // A turn nobody wrote leaves the search the user was offered where it was.
+        let keeps_offer = followup || self.waits.waking();
         self.web_session(|s| {
             s.note(blocked.as_deref().unwrap_or("Respuesta local: no se solicitó una búsqueda web."));
-            if !followup {
+            if !keeps_offer {
                 s.pending = None;
                 s.switch_ready = false;
                 s.offer = request.as_ref()

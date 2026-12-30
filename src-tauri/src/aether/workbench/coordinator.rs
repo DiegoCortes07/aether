@@ -313,7 +313,7 @@ impl Aether {
                 // A resume that came while this wake was still deciding found its marker and started nothing: ask the
                 // stored state again, with the lock held until the marker is gone so no resume falls in between.
                 let guard = engine.workbenches.hold();
-                if round + 1 < WAKE_ROUNDS && engine.wake_due(&thread_id) { continue; }
+                if round + 1 < WAKE_ROUNDS && engine.workbench_due(&thread_id) { continue; }
                 drop(marker);
                 drop(guard);
                 return;
@@ -323,7 +323,7 @@ impl Aether {
     }
 
     /// Whether the stored encargo is due a wake now.
-    fn wake_due(&self, id: &str) -> bool {
+    fn workbench_due(&self, id: &str) -> bool {
         self.assistant.memory().and_then(|m| m.workbench_load(id).ok().flatten()).is_some_and(|w| w.wants_wake())
     }
 

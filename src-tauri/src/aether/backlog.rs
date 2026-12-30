@@ -2043,6 +2043,13 @@ impl Aether {
         self.publish_tasks(Vec::new());
     }
 
+    /// A turn nobody wrote begins (`waits.rs`), so no question is open: what still waits behind one that expired is set
+    /// aside, as the next message would. What was already aside stays for the user.
+    pub(super) fn close_expired_backlog(&self) {
+        let closed = self.backlog.lock().unwrap().as_ref().map(|backlog| backlog.question.clone());
+        if closed.is_some() { self.set_backlog_aside(closed.as_deref()); }
+    }
+
     /// The plan of a new message: what it asks for, after what the ones before it left for when the same is asked again.
     pub(super) fn plan_for(&self, user: &str) -> Vec<PlanStep> {
         // Its question went without an answer (the minute of the model picker ran out): closed like any other.
