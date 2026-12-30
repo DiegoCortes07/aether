@@ -3,7 +3,7 @@
 use super::{native_turn::NativeSession, Aether};
 use crate::persistence::Memory;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::borrow::Cow;
 
 pub(super) struct ChatBinding {
@@ -51,14 +51,15 @@ impl Aether {
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
         (profile, destination, std::env::current_dir().ok()?,
-            self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen()).hash(&mut fingerprint);
+            self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen(),
+            shared_rules_hash()).hash(&mut fingerprint);
         // A model switch keeps other compatible cursors. A changed authority
         // invalidates every parked variant, including a model we just left.
         let scope = fingerprint.finish() as i64;
-        model.hash(&mut fingerprint);
-        // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
-        if provider == "opencode" { "acp".hash(&mut fingerprint); }
-        let slot = format!("{provider}:{:016x}", fingerprint.finish());
+        // Include a deterministic hash of the active engine's `turn_rules_str` in the slot
+        // fingerprint so any rule change forces a fresh CLI thread instead of reusing a stale one,
+        // while keeping `scope` identical across providers so parked cross-provider cursors survive switches.
+        let (slot, mut fingerprint) = slot_for(fingerprint, provider, model, engine_rules_hash(provider));
         let previous = memory.take_chat_session_delta(
             &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
@@ -88,6 +89,63 @@ impl Aether {
             session: Arc::new(session),
         })
     }
+}
+
+/// Deterministic 64-bit FNV-1a hash so rule fingerprints stay stable across builds.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn shared_rules_hash() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let mut hash = fnv1a_64(crate::assistant::INFERENCE_MARKER.as_bytes());
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for &byte in super::RULES.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    })
+}
+
+fn engine_rules_hash(provider: &str) -> u64 {
+    match provider {
+        "claude" => {
+            static H: OnceLock<u64> = OnceLock::new();
+            *H.get_or_init(|| fnv1a_64(super::native_tools::turn_rules_str("claude").as_bytes()))
+        }
+        "openai" => {
+            static H: OnceLock<u64> = OnceLock::new();
+            *H.get_or_init(|| fnv1a_64(super::native_tools::turn_rules_str("openai").as_bytes()))
+        }
+        "agy" => {
+            static H: OnceLock<u64> = OnceLock::new();
+            *H.get_or_init(|| fnv1a_64(super::native_tools::turn_rules_str("agy").as_bytes()))
+        }
+        "opencode" => {
+            static H: OnceLock<u64> = OnceLock::new();
+            *H.get_or_init(|| fnv1a_64(super::native_tools::turn_rules_str("opencode").as_bytes()))
+        }
+        other => fnv1a_64(super::native_tools::turn_rules_str(other).as_bytes()),
+    }
+}
+
+fn slot_for(
+    mut fingerprint: DefaultHasher, provider: &str, model: &str, rules_hash: u64,
+) -> (String, DefaultHasher) {
+    model.hash(&mut fingerprint);
+    rules_hash.hash(&mut fingerprint);
+    // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
+    if provider == "opencode" { "acp".hash(&mut fingerprint); }
+    let slot = format!("{provider}:{:016x}", fingerprint.finish());
+    (slot, fingerprint)
 }
 
 fn scoped_memory(value: Option<&std::ffi::OsStr>) -> bool {
@@ -289,6 +347,75 @@ mod tests {
         assert_eq!(b_back.delta()[0], ("user".into(), "Switch a Codex".into()));
         assert_eq!(b_back.delta()[5], ("aether".into(), "OpenCode respondió.".into()));
         drop(b_back);
+    }
+
+    #[test]
+    fn rules_fingerprint_changes_invalidate_cached_provider_slot() {
+        let base_rules = crate::aether::native_tools::turn_rules_str("openai");
+        let h1 = super::fnv1a_64(base_rules.as_bytes());
+        let h2 = super::fnv1a_64(base_rules.as_bytes());
+        assert_eq!(h1, h2, "FNV-1a rule hash must be deterministic");
+        assert_eq!(h1, super::engine_rules_hash("openai"));
+
+        let mut modified = base_rules.to_owned();
+        modified.push('!');
+        let h_changed = super::fnv1a_64(modified.as_bytes());
+        assert_ne!(h1, h_changed, "any rule edit must change the fingerprint");
+
+        let mut base_fp = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&42u64, &mut base_fp);
+        let (slot_a, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
+        let (slot_b, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
+        let (slot_changed, _) = super::slot_for(base_fp, "openai", "gpt-5.4", h_changed);
+        assert_eq!(slot_a, slot_b);
+        assert_ne!(slot_a, slot_changed, "changed turn_rules_str must produce a distinct slot");
+
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::monitor::Monitor;
+        use crate::persistence::Memory;
+        use crate::store::EventStore;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "openai" }
+            fn model(&self) -> String { "gpt-5.4".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        let aether = Aether::with(
+            assistant,
+            Arc::new(Monitor::new(Arc::new(|_| {}))),
+            Arc::new(|_: &AetherEvent| {}),
+            Arc::new(SystemRunner),
+            Duration::from_secs(1),
+        );
+        aether.bind_conversation("tui");
+
+        let t1 = memory.insert_chat_turn("tui", "user", "hola", 10).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t1);
+        let current = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        let scope = current.scope;
+        let current_slot = current.slot.clone();
+        drop(current);
+        memory.insert_chat_turn("tui", "aether", "respuesta", 11).unwrap();
+
+        let stale_slot = format!("openai:{:016x}", h_changed);
+        assert_ne!(stale_slot, current_slot);
+        let stale_id = uuid::Uuid::new_v4().to_string();
+        assert!(memory.save_chat_session("tui", &stale_slot, scope, t1, &stale_id).unwrap());
+
+        let t2 = memory.insert_chat_turn("tui", "user", "sigue", 20).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t2);
+        let next = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert!(next.session.resume.is_none(), "stale rules slot must force a fresh CLI thread");
     }
 
 }
