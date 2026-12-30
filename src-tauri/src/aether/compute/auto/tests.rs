@@ -906,3 +906,26 @@ fn per_run_model_and_effort_require_node_capability_and_travel_in_agent_spec() {
     let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
     assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("gpt-6.3-astra"), Some("xhigh")));
 }
+
+#[test]
+fn warm_survey_reuses_fresh_probe_and_sources_and_invalidates_on_commit_change() {
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(OPTIONS_CAPABILITY);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let slot = WarmSurvey::start("sel-1".into());
+    cloud.with(|io| warm_survey(&mut db, &repo, &cloud.project, Some("codex"), io, &slot));
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+
+    // Subsequent prepare on the same commit reuses the warmed survey with zero extra SSH calls, even for another agent/model.
+    cloud.seen.take();
+    let work = Work::agent(Some("claude"), "Revisa").unwrap()
+        .with_launch(Some("claude-opus-5-6".into()), Some("high".into())).unwrap();
+    let plan = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &work, None, io, Some(&slot))).unwrap();
+    assert!(cloud.seen.borrow().is_empty(), "warmed survey should avoid duplicate SSH roundtrips: {:?}", *cloud.seen.borrow());
+    assert_eq!(plan.machine(), "nube");
+
+    // A new local commit invalidates the warmed survey and runs a fresh probe+sources check.
+    cloud.commit("extra.txt", "nuevo\n", "Nuevo commit");
+    let _plan2 = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &work, None, io, Some(&slot))).unwrap();
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+}

@@ -4389,12 +4389,15 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
         // Enter chooses on the last step: the local model at once, or for Gentle Shell after its profile and model;
         // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
         Action::ModalChoose => {
+            let was_location = picker.in_location_step();
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
                 match chosen.location {
                     provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest),
                     provider::Location::Local => panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts()),
                 }
+            } else if was_location && picker.chosen_location() == provider::Location::VirtualMachine {
+                panel.warm_cloud_launch(id, picker.launch_program());
             }
         }
         Action::ModalClose => {
@@ -4413,7 +4416,7 @@ fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, roo
         // The worker can store the choice before it finishes: Esc stays with the picker until it has. Once the launch
         // itself starts, the picker goes and the chat shows it.
         if panel.choosing_launch() { return false; }
-        if selection.as_ref().is_none_or(|s| s.id != open) {
+        if panel.busy() || selection.as_ref().is_none_or(|s| s.id != open) {
             state.close_modal();
             *picker = Picker::default();
             return true;

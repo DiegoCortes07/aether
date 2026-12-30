@@ -232,6 +232,22 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
 }
 
 #[test]
+fn warm_cloud_launch_pre_surveys_vm_once_before_choose_cloud_launch() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
+    let view = proposed(&h, &cloud, "Calienta la VM antes de confirmar");
+    h.aether.warm_cloud_launch(&view.id, Some("claude"));
+    let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, None, None).unwrap();
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    assert_eq!(
+        *cloud.seen.borrow(),
+        ["hello nube", "probe nube", "sources nube"],
+        "warm + choose must not duplicate hello/probe/sources"
+    );
+}
+
+#[test]
 fn a_task_that_points_to_a_handoff_of_this_pc_takes_its_text_along() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().push(HANDOFFS);

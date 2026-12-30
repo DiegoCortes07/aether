@@ -478,6 +478,7 @@ fn probe(s:&mut Store,w:&[String],now:u64,t:&Transport<'_>)->Result<String,Strin
     ))
 }
 
+#[derive(Clone)]
 pub(super) struct Checked {
     pub machine: machines::Machine,
     pub facts: machines::Probe,

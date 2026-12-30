@@ -3,7 +3,8 @@
 use super::{
     deliver::{self, Landed, Report},
     delivery,
-    doing, follow, guide, jobs, launch, nobody, open, prepare, registered, size, step, End, Io, Job, Origin, Plan, Work,
+    doing, follow, guide, jobs, launch, nobody, open, prepare, prepare_with_warm, registered, size, step, warm_survey,
+    End, Io, Job, Origin, Plan, WarmSurvey, Work,
 };
 use crate::{
     aether::{
@@ -543,6 +544,10 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
+        self.cloud_machine_tool_with_warm(call, None)
+    }
+
+    pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
@@ -566,7 +571,7 @@ impl Aether {
         }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
-            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask_with_warm(&req, warm).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Deliver => return self.cloud_deliver(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
@@ -583,13 +588,43 @@ impl Aether {
         }
     }
 
-    /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
-    pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
-        self.cloud_errand_card(errand).unwrap_or_else(|why| self.refuse(TOOL, &why))
+    /// Spawns a read-only background VM pre-survey for the launch picker once the user picks "Máquina virtual".
+    pub(in crate::aether) fn warm_cloud_survey(&self, id: &str, folder: &str, agent: Option<&str>) -> Option<Arc<WarmSurvey>> {
+        if self.plan_mode() { return None; }
+        let engine = self.me.get()?.clone();
+        let data = self.assistant.memory().and_then(|m| m.live_data_dir())?;
+        let link = self.cloud_link();
+        let runner = self.runner.clone();
+        let folder = folder.to_owned();
+        let agent = agent.map(str::to_owned);
+        let slot = WarmSurvey::start(id.to_owned());
+        let slot_bg = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new().name("aether-cloud-warm".into()).spawn(move || {
+            let Some(engine) = engine.upgrade() else { slot_bg.finish(None); return; };
+            let Ok(mut db) = Store::open(&data) else { slot_bg.finish(None); return; };
+            let Ok((root, project)) = engine.cloud_project_of(&mut db, Some(&folder)) else { slot_bg.finish(None); return; };
+            let repo = Checkout::new(runner.as_ref(), &root);
+            let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+            warm_survey(&mut db, &repo, &project, agent.as_deref(), &io, &slot_bg);
+        });
+        if spawned.is_err() {
+            slot.finish(None);
+            return None;
+        }
+        Some(slot)
     }
 
-    fn cloud_errand_card(&self, errand: Errand) -> Result<ToolOutcome, String> {
+    /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
+    pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
+        self.cloud_errand_with_warm(errand, None)
+    }
+
+    pub(in crate::aether) fn cloud_errand_with_warm(&self, errand: Errand, warm: Option<&WarmSurvey>) -> ToolOutcome {
+        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        self.cloud_errand_card(errand, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
+    }
+
+    fn cloud_errand_card(&self, errand: Errand, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
         let Errand { folder, agent, model, effort, purpose, handoff, base, notes } = errand;
         let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort)?;
         let mut db = self.cloud_store()?;
@@ -602,7 +637,7 @@ impl Aether {
         }
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
-        let plan = prepare(&mut db, &repo, &project, &work, None, &io)?;
+        let plan = prepare_with_warm(&mut db, &repo, &project, &work, None, &io, warm)?;
         Ok(self.cloud_card(&db, plan, None, notes))
     }
 
@@ -626,7 +661,7 @@ impl Aether {
         self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes }))), danger)
     }
 
-    fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
+    fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
             Action::Agent => {
@@ -675,7 +710,7 @@ impl Aether {
                 (work, Some(failure))
             }
         };
-        let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
+        let plan = prepare_with_warm(&mut db, &repo, &project, &work, given(&req.machine), &io, warm)?;
         if let Some(failure) = &repair { failure.plan(&plan)?; }
         Ok(self.cloud_card(&db, plan, repair, Vec::new()))
     }

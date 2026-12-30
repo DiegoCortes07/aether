@@ -433,6 +433,7 @@ impl Aether {
         }
         let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, asked: asked.clone(), catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
+        *self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(old) = &old {
             self.discard_prepared(old);
             self.note_closed("se reemplazó por otra propuesta", old);
@@ -640,6 +641,7 @@ impl Aether {
         if !matches { return false; }
         let taken = slot.take();
         drop(slot);
+        *self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(pending) = &taken { pending.release_shared_images(); }
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(pending) = &taken { self.note_closed("el usuario canceló con Esc", pending); }
@@ -755,6 +757,28 @@ impl Aether {
         Ok(launch)
     }
 
+    /// Starts a non-blocking, read-only VM pre-survey once the user explicitly selects "Máquina virtual" in the
+    /// launch picker, so SSH checks run in the background while they pick model and effort.
+    pub(crate) fn warm_cloud_launch(&self, id: &str, program: Option<&str>) {
+        if self.plan_mode() { return; }
+        let info = {
+            let slot = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(Pending::Selection(s)) if s.view.id == id && s.view.cloud_available => {
+                    s.request.cloud_source().ok().map(|(folder, _)| {
+                        let agent = program.unwrap_or(&s.view.program).trim().to_owned();
+                        (folder, agent)
+                    })
+                }
+                _ => None,
+            }
+        };
+        let Some((folder, agent)) = info else { return };
+        let mut warm = self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warm.as_ref().is_some_and(|w| w.id == id) { return; }
+        *warm = self.warm_cloud_survey(id, &folder, (!agent.is_empty()).then_some(agent.as_str()));
+    }
+
     /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
     /// folder and task (or whole handoff) AND the user's chosen model, effort and profile are validated and carried to the
     /// VM confirmation card; no local launch approval or fallback is created for this route.
@@ -785,9 +809,12 @@ impl Aether {
             if !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id) { return Err(STALE.into()); }
             slot.take();
         }
+        let warm = self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .filter(|w| w.id == id);
         let outcome = match launch {
-            CloudLaunch::Task(call) => self.cloud_machine_tool(&call),
-            CloudLaunch::Handoff(errand) => self.cloud_errand(errand),
+            CloudLaunch::Task(call) => self.cloud_machine_tool_with_warm(&call, warm.as_deref()),
+            CloudLaunch::Handoff(errand) => self.cloud_errand_with_warm(errand, warm.as_deref()),
         };
         match outcome {
             ToolOutcome::Ask(question) => Ok(question),

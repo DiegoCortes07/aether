@@ -17,7 +17,7 @@ use crate::assistant::{clean, policy::{launch_danger, Danger}};
 use aether_run::agent::{profile_name, validate_effort, validate_model, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, OPTIONS_CAPABILITY, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
+use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, time::{Duration, Instant}};
 
 pub(in crate::aether) mod chat;
 pub(in crate::aether) mod delivery;
@@ -285,9 +285,120 @@ impl Origin {
     }
 }
 
+/// Read-only VM pre-survey started once the user explicitly chooses "Máquina virtual" in the launch picker.
+/// Reused by `prepare_with_warm` only while fresh and matching `(project, commit, machine_id, machine_revision)`.
+/// It never uploads or starts anything, and `launch()` still re-verifies the machine before starting.
+pub(in crate::aether) struct WarmSurvey {
+    pub(in crate::aether) id: String,
+    state: Mutex<WarmState>,
+    done: Condvar,
+}
+
+enum WarmState {
+    Running,
+    Ready(Option<WarmedMachine>),
+}
+
+#[derive(Clone)]
+struct WarmedMachine {
+    project: String,
+    commit: String,
+    machine_id: String,
+    machine_revision: u64,
+    checked: equipos::Checked,
+    send: Option<Shipment>,
+    at: Instant,
+}
+
+const WARM_TTL: Duration = Duration::from_secs(60);
+const WARM_WAIT: Duration = Duration::from_secs(35);
+
+impl WarmSurvey {
+    pub(super) fn start(id: String) -> Arc<Self> {
+        Arc::new(Self { id, state: Mutex::new(WarmState::Running), done: Condvar::new() })
+    }
+
+    pub(super) fn finish(&self, value: Option<WarmedMachine>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = WarmState::Ready(value);
+        self.done.notify_all();
+    }
+
+    fn wait_for(&self, project: &str, commit: &str, machine_id: &str) -> Option<WarmedMachine> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + WARM_WAIT;
+        while matches!(*state, WarmState::Running) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return None; }
+            let (next, _) = self.done.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+        let WarmState::Ready(Some(warmed)) = &*state else { return None };
+        if warmed.at.elapsed() > WARM_TTL
+            || warmed.project != project
+            || warmed.commit != commit
+            || warmed.machine_id != machine_id
+        {
+            return None;
+        }
+        Some(warmed.clone())
+    }
+}
+
+/// Runs one read-only survey (`hello`, `probe`, `sources`, local git pack check) for the top candidate machine of
+/// `(project, preferred_agent)` and publishes the observation into `slot`.
+pub(super) fn warm_survey(
+    db: &mut Store,
+    repo: &Checkout<'_>,
+    project: &str,
+    preferred_agent: Option<&str>,
+    io: &Io<'_>,
+    slot: &WarmSurvey,
+) {
+    let warmed = (|| -> Option<WarmedMachine> {
+        db.writable().ok()?;
+        machines::initialize(&db.conn).ok()?;
+        if open(db, project).ok()?.into_iter().any(|r| r.agent().is_some()) { return None; }
+        let (commit, dirty) = repo.head().ok()?;
+        let source = Source {
+            project: project.into(), root: repo.root.into(), branch: repo.branch(), dirty,
+            subject: clean(&repo.subject(&commit), 72), commit,
+        };
+        let preferred_work = Work::Agent {
+            profile: preferred_agent.and_then(|name| continuity::agent_id(&name.to_lowercase().replace([' ', '_'], "-"))),
+            task: String::new(), handoff: None, model: None, effort: None,
+        };
+        let mut candidates = choices(db, project, &preferred_work, None).ok()?;
+        if candidates.is_empty() && matches!(preferred_work, Work::Agent { profile: Some(_), .. }) {
+            let fallback = Work::Agent { profile: None, task: String::new(), handoff: None, model: None, effort: None };
+            candidates = choices(db, project, &fallback, None).ok()?;
+        }
+        let (machine, _) = candidates.into_iter().next()?;
+        let checked = check_available(db, &machine, &source.project, io).ok()?;
+        let commits = repo.ancestors(&source.commit);
+        let send = missing_with_commits(db, repo, &source, &checked.machine, &commits, io).ok()?;
+        Some(WarmedMachine {
+            project: source.project,
+            commit: source.commit,
+            machine_id: machine.id,
+            machine_revision: checked.machine.revision,
+            checked,
+            send,
+            at: Instant::now(),
+        })
+    })();
+    slot.finish(warmed);
+}
+
 /// Chooses who can do it, asks that machine how it is and finds out what code it lacks. It starts nothing.
 pub(super) fn prepare(
     db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>,
+) -> Result<Plan, String> {
+    prepare_with_warm(db, repo, project, work, wanted, io, None)
+}
+
+pub(super) fn prepare_with_warm(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>, warm: Option<&WarmSurvey>,
 ) -> Result<Plan, String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
@@ -310,11 +421,12 @@ pub(super) fn prepare(
     };
     let mut refused = None;
     let mut silent: Vec<(String, u16)> = Vec::new();
+    let mut ancestors: Option<Vec<String>> = None;
     for (machine, job) in choices(db, project, work, wanted)? {
         // Every account of a VM that is off would take its own ten seconds.
         let place = (machine.host.clone(), machine.port);
         if silent.contains(&place) { continue; }
-        match survey(db, repo, &source, job, &machine, io) {
+        match survey_with_warm(db, repo, &source, job, &machine, io, warm, &mut ancestors) {
             Ok(plan) => return Ok(plan),
             Err(why) => {
                 if unreachable(&why) { silent.push(place); }
@@ -402,9 +514,27 @@ fn nobody(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resul
     Ok(format!("{wanted} no está listo en tus máquinas; {ready}. Para añadirlo, ejecuta otra vez el instalador en la VM e inicia sesión con él"))
 }
 
-fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, mut job: Job, machine: &Machine, io: &Io<'_>) -> Result<Plan, String> {
+fn survey_with_warm(
+    db: &mut Store,
+    repo: &Checkout<'_>,
+    source: &Source,
+    mut job: Job,
+    machine: &Machine,
+    io: &Io<'_>,
+    warm: Option<&WarmSurvey>,
+    ancestors: &mut Option<Vec<String>>,
+) -> Result<Plan, String> {
     let name = &machine.id;
-    let checked = check_available(db, machine, &source.project, io)?;
+    let reused = warm
+        .and_then(|w| w.wait_for(&source.project, &source.commit, name))
+        .filter(|w| machines::get(&db.conn, name).ok().flatten().is_some_and(|m| m.revision == w.machine_revision));
+    let (checked, precomputed_send) = if let Some(warmed) = reused {
+        let _guard = upload::before_probe(db, name, (io.now)())?;
+        if let Some(taken) = occupied(db, name)? { return Err(busy(name, &source.project, taken)); }
+        (warmed.checked, Some(warmed.send))
+    } else {
+        (check_available(db, machine, &source.project, io)?, None)
+    };
     job.resolve_for_node(name, &checked.caps, &checked.agents)?;
     let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
     match target.capacity(&db.conn, &source.project)? {
@@ -412,7 +542,13 @@ fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, mut job: Job, ma
         Capacity::SameProject(id) => return Err(busy(name, &source.project, (id, source.project.clone()))),
         Capacity::OtherProject => return Err(busy(name, &source.project, Default::default())),
     }
-    let send = missing(db, repo, source, &checked.machine, io)?;
+    let send = match precomputed_send {
+        Some(send) => send,
+        None => {
+            let commits = ancestors.get_or_insert_with(|| repo.ancestors(&source.commit));
+            missing_with_commits(db, repo, source, &checked.machine, commits, io)?
+        }
+    };
     Ok(Plan { source: source.clone(), job, target, ends_ms, cut_short, send, outdated: checked.outdated })
 }
 
@@ -460,9 +596,8 @@ fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Resu
 }
 
 /// The code the machine lacks, or `None` when it already has the commit.
-fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, io: &Io<'_>) -> Result<Option<Shipment>, String> {
+fn missing_with_commits(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, commits: &[String], io: &Io<'_>) -> Result<Option<Shipment>, String> {
     const RID: u64 = 3; // After the two questions of the check.
-    let commits = repo.ancestors(&source.commit);
     if commits.first() != Some(&source.commit) { return Err("no pude leer el historial de Git del proyecto".into()); }
     let reply = (io.request)(&db.dir, machine, &json!({
         "op":"sources", "v":1, "rid":RID, "project":source.project, "commits":commits,
@@ -473,7 +608,7 @@ fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, 
     }
     let has = |place: &str, commit: &String| result[place].as_array().is_some_and(|list| list.iter().any(|v| v == commit));
     if has("mirror", &source.commit) || has("sent", &source.commit) { return Ok(None); }
-    let base = commits.into_iter().find(|commit| has("mirror", commit) || has("sent", commit));
+    let base = commits.iter().find(|commit| has("mirror", commit) || has("sent", commit)).cloned();
     let pack = pack::prepare_detailed(repo.runner, repo.root, &source.commit, base.as_deref())
         .map_err(|err| unsendable(&err, base.is_some()))?;
     Ok(Some(Shipment { base, contents: Contents { sha256: pack.sha256, bytes: pack.bytes.len() as u64, commits: pack.commits } }))
