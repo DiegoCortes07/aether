@@ -21,6 +21,8 @@ Text about credentials is not a credential, so this passes:
 
 A private key is also recognized by how it starts, so it is stopped when it arrives in a later commit than its header, or before it.
 
+A test applies these rules to every tracked file of this repository, so text that would stop a send is noticed before it reaches the history. Write such fixtures in pieces, with `concat!` or `format!`.
+
 ## Transfer
 
 The [separate transfer command](equipos.md#enviar-código-sin-publicar-ramas) regenerates this package after consent and checks its digest, length and commit count before contacting a pinned account. The node must opt into [isolated imports](incoming.md); no build or agent starts as a consequence of receipt.

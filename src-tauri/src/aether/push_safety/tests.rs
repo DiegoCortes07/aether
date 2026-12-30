@@ -582,6 +582,50 @@ fn text_about_credentials_is_not_a_credential() {
     assert_eq!(inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]), Ok(1));
 }
 
+/// What is already in the repository travels with any commit that edits or moves it, and a commit cannot be corrected
+/// once it is in the history. This notices it before that.
+#[test]
+fn every_tracked_file_of_this_repository_could_be_sent() {
+    let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else { return };
+    // Without Git, or outside a checkout, there is nothing to list. `git grep` answers 1 when nothing matches.
+    let listed = |args: &[&str]| -> Option<Vec<String>> {
+        let out = Command::new("git").args(args).current_dir(root).output().ok()?;
+        matches!(out.status.code(), Some(0 | 1))
+            .then(|| String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+    };
+    let pattern = format!("{}|{KEY_START}", secret_pattern());
+    let (Some(tracked), Some(matching)) = (listed(&["ls-files", "-z"]), listed(&["grep", "-z", "-l", "-E", "-e", &pattern])) else {
+        return;
+    };
+    let mut stopped: Vec<String> = tracked.into_iter().filter(|path| sensitive(path)).collect();
+    for path in matching {
+        let Ok(bytes) = fs::read(root.join(&path)) else { continue };
+        if bytes.contains(&0) {
+            stopped.push(format!("{path} (binary)"));
+            continue;
+        }
+        let source: Rc<str> = String::from_utf8_lossy(&bytes).into();
+        for (i, line) in source.lines().enumerate() {
+            if let Some(rule) = finding(&path, line, i + 1, &mut || Ok(source.clone())).unwrap() {
+                stopped.push(format!("{path}:{} ({rule})", i + 1));
+            }
+        }
+    }
+    assert!(stopped.is_empty(), "this would stop every later send; write it in pieces, with `concat!` or `format!`:\n{}", stopped.join("\n"));
+}
+
+#[test]
+fn a_file_name_with_spaces_is_inspected_like_any_other() {
+    let path = "docs/mis notas/guía de claves.md";
+    let quoted = format!("Una clave empieza por `{}`.\n", key_header());
+    let more = format!("{quoted}\nY acaba con `{}`.\n", key_header());
+    let leak = format!("{more}\n    {}\n", real_sk_secret());
+    let said = inspect_history(&[&[(path, quoted.as_str())], &[(path, more.as_str())], &[(path, leak.as_str())]]);
+    assert_eq!((&said[0], &said[1]), (&Ok(1), &Ok(1)));
+    let Err(OutgoingFailure::SecretMatch { path: named, line, rule, .. }) = &said[2] else { panic!("{:?}", said[2]) };
+    assert_eq!((named.as_str(), *line, *rule), (path, Some(5), "api-key-sk"));
+}
+
 #[test]
 fn a_private_key_is_blocked_however_it_is_written() {
     let (header, body, short) = (key_header(), rsa_body(), ed25519_body());

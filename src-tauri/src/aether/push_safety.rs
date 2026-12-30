@@ -451,7 +451,8 @@ fn inspect_commit_added_lines(
                 check_hunk_added(runner, dir, commit, prev, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
             }
             hunk_added.clear();
-            let owned = path.to_owned();
+            // Git closes a name that has spaces with a tab.
+            let owned = path.strip_suffix('\t').unwrap_or(path).to_owned();
             inspected_text_paths.insert(owned.clone());
             current_path = Some(owned);
         } else if line == "+++ /dev/null" {
