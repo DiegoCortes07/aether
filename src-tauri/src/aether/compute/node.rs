@@ -15,7 +15,21 @@ mod tests;
 
 const INVALID: &str = "la solicitud no corresponde a una compilación Linux confirmada";
 /// Extra permit window covering up to 6 hours of FIFO build queue wait on `build_queue` nodes.
-pub(super) const MAX_QUEUE_WAIT_MS: u64 = 6 * 60 * 60 * 1000;
+const MAX_QUEUE_WAIT_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// Additional queue wait window granted to builds on `build_queue` nodes (preserving shorter
+/// operator-declared Google manual windows when `stops_ms` is absent).
+pub(super) fn queue_wait_ms(db: &rusqlite::Connection, machine: &str) -> u64 {
+    if !machines::has_cap(db, machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false) {
+        return 0;
+    }
+    let manual_google = machines::get(db, machine)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.trust == machines::MachineTrust::Google)
+        && machines::stops_ms(db, machine).ok().flatten().is_none();
+    if manual_google { 0 } else { MAX_QUEUE_WAIT_MS }
+}
 
 pub(super) fn propose(
     db: &mut Store, project: &str, commit: &str, level: &str, machine: &str, now: u64,
@@ -48,11 +62,7 @@ pub(super) fn plan_with_id(
     let expires = now.saturating_add(remote::EXPIRY);
     let id = id.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
     let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
-    let queue_ms = if machines::has_cap(db, machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false) {
-        MAX_QUEUE_WAIT_MS
-    } else {
-        0
-    };
+    let queue_ms = queue_wait_ms(db, machine);
     let usual = expires.saturating_add(limits.time_secs * 1000).saturating_add(queue_ms);
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),

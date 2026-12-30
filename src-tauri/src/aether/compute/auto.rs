@@ -455,10 +455,8 @@ fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Resu
         }
     };
     let ends_ms = run.permit.deadline_ms;
-    let queue_ms = if matches!(job, Job::Build { .. })
-        && machines::has_cap(&db.conn, machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false)
-    {
-        node::MAX_QUEUE_WAIT_MS
+    let queue_ms = if matches!(job, Job::Build { .. }) {
+        node::queue_wait_ms(&db.conn, machine)
     } else {
         0
     };

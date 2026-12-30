@@ -98,6 +98,7 @@ pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Up
     } else {
         safe_dir(&stage)?;
     }
+    ensure_child_dir(&incoming, &incoming.join(".import-locks"))?;
     let _stage_guard = lock_wait(&stage.join(".upload.lock"), Duration::from_secs(LOCK_WAIT_SECS))?;
     clear_stale_atomic(&stage, ".upload.json.new")?;
     clear_stale_atomic(&stage, ".upload.json.update")?;
@@ -272,6 +273,7 @@ fn probe(root: &Path, mirror: &Path, upload: &Upload) -> Result<Value, String> {
     let stage = project.join(&upload.run);
     if !path_present(&stage)? { return Ok(probe_ack(upload, 0, false)); }
     safe_dir_chain(root, &stage)?;
+    ensure_child_dir(&incoming, &incoming.join(".import-locks"))?;
     let _stage_guard = lock_wait(&stage.join(".upload.lock"), Duration::from_secs(LOCK_WAIT_SECS))?;
     drop(meta_guard);
     let state_path = stage.join("upload.json");

@@ -48,6 +48,8 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn boot_ms(self) -> u64 { self.boot_ms }
+
     /// The caller already verified the gate's skew threshold. The timestamp
     /// from the controller can shorten the lease, never extend it.
     pub(crate) fn capture(sent_ms: Option<u64>) -> Result<Self, String> {

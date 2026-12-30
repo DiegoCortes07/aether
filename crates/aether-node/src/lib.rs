@@ -975,15 +975,16 @@ impl<B: Backend> Node<B> {
     }
 
     fn promote_queued(&self) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|_| "node_executable_unavailable".to_owned())?;
         for _ in 0..queue::MAX_ACTIVE_BUILDS {
-            let Some(pending) = self.claim_next_queued()? else { break; };
-            let exe = std::env::current_exe().map_err(|_| "node_executable_unavailable".to_owned())?;
+            let stops_ms = clock_ms().and_then(power::stops_ms);
+            let Some(pending) = self.claim_next_queued(stops_ms)? else { break; };
             let _ = self.backend.start(&pending.unit, pending.seconds, &exe, &pending.run, pending.attempt, &pending.checkout);
         }
         Ok(())
     }
 
-    fn claim_next_queued(&self) -> Result<Option<PendingLaunch>, String> {
+    fn claim_next_queued(&self, stops_ms: Option<u64>) -> Result<Option<PendingLaunch>, String> {
         let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
         let mut q = queue::BuildQueue::load(&self.state_dir)?;
         loop {
@@ -1062,6 +1063,10 @@ impl<B: Backend> Node<B> {
                 drop_and_fail(&mut q, Some(&identity), "lost")?;
                 continue;
             };
+            if admission_origin.boot_ms() != entry.enqueued_boot_ms {
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            }
             let Ok(recipe_bytes) = serde_json::to_vec(&run_spec.recipe) else {
                 drop_and_fail(&mut q, Some(&identity), "refused")?;
                 continue;
@@ -1081,7 +1086,7 @@ impl<B: Backend> Node<B> {
                 drop_and_fail(&mut q, Some(&identity), "lost")?;
                 continue;
             };
-            let stops_cap = power::stops_ms(now_effective).map(|at| at.saturating_sub(queue::STOP_MARGIN_MS));
+            let stops_cap = stops_ms.map(|at| at.saturating_sub(queue::STOP_MARGIN_MS));
             let wait_ceiling = stops_cap.map_or(
                 entry.queue_deadline_ms.min(run_spec.permit.deadline_ms),
                 |cap| entry.queue_deadline_ms.min(run_spec.permit.deadline_ms).min(cap),
@@ -1113,7 +1118,11 @@ impl<B: Backend> Node<B> {
                 continue;
             }
             let exec_deadline = stops_cap.map_or(run_spec.permit.deadline_ms, |cap| run_spec.permit.deadline_ms.min(cap));
-            let Ok(exec_budget) = budget::Budget::issue_with_deadline(None, &run_spec, entry.attempt, &entry.spec_sha, &boot, exec_deadline) else {
+            let Ok(exec_origin) = budget::Origin::capture(Some(now_effective)) else {
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            };
+            let Ok(exec_budget) = budget::Budget::issue_with_deadline(Some(exec_origin), &run_spec, entry.attempt, &entry.spec_sha, &boot, exec_deadline) else {
                 drop_and_fail(&mut q, Some(&identity), "permit_elapsed")?;
                 continue;
             };
