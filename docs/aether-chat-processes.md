@@ -17,7 +17,7 @@ El chat usa el motor que ya elegiste. Para leer un archivo o revisar un reposito
 
 1. Escribe «Levanta el servidor de mi tienda con npm run dev» o «Compila el proyecto con cargo build --release». Si hay varios proyectos, indica el nombre o la carpeta.
 2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado, fuera del modo plan y permitir ediciones y ejecución local.
-3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: mira `/processes p1` para ver la salida. Al terminar, el chat informa del resultado.
+3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: mira `/processes p1` para ver la salida. Al terminar, el chat informa del resultado y [el modelo sigue solo](#cuando-algo-termina-el-modelo-sigue-solo) con lo que pediste.
 
 | Proyecto | Servidor | Compilación |
 |---|---|---|
@@ -30,7 +30,19 @@ El chat usa el motor que ya elegiste. Para leer un archivo o revisar un reposito
 
 No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutables. Los scripts del proyecto **sí ejecutan código con tus permisos** y deciden qué puertos abrir. Usa solo proyectos de confianza. El servidor estático comparte el contenido de la carpeta: elige una carpeta pública sin secretos.
 
-Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida ni la envía automáticamente al modelo.
+Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida.
+
+## Cuando algo termina, el modelo sigue solo
+
+La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
+
+- **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
+- **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet.
+- **Lo que detienes no vuelve.** `/kill`, «parar todo» y «olvida lo que hablamos» cierran también la espera: queda la línea del resultado, sin turno.
+- **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
+- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada.
+
+El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. La salida de Git nunca se le envía. Los turnos propios se abren en la terminal; la ventana de escritorio muestra solo la línea del resultado.
 
 ## Elegir archivos y crear un commit
 
@@ -40,7 +52,7 @@ Puedes pedirlo en el chat, también en un proyecto `git-only`:
 2. «Prepara solo README.md, src/app.rs y docs/guía.md». Revisa los archivos de la tarjeta y confirma por escrito. Este paso (`git add`) es necesario para archivos nuevos y opcional para archivos ya registrados.
 3. «Haz un commit solo de esos tres archivos con el mensaje “fix: corrige el inicio”». Comprueba el mensaje y la lista antes de confirmar de nuevo. El commit usa el contenido de esos archivos y deja fuera los demás, aunque ya estuvieran preparados.
 
-Espera el resultado de cada paso. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
+Al terminar un paso, AETHER propone el siguiente y cada uno pide su propia confirmación. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
 
 Selecciona hasta 32 archivos por operación y usa un mensaje de una línea. El chat no ejecuta hooks ni programas de firma. Si Git exige firmar los commits, AETHER no ofrece crear un commit ni fusionar ramas por esta vía.
 
@@ -60,7 +72,7 @@ Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación
 
 Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, confirma primero el cambio a `main`. El árbol debe estar limpio.
 
-Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez y espera su resultado antes de continuar. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos en la comprobación previa, AETHER no inicia la fusión.
+Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez: cuando termina, AETHER propone la siguiente. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos en la comprobación previa, AETHER no inicia la fusión.
 
 La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 

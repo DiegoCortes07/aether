@@ -1,7 +1,7 @@
 //! Processes owned by this chat backend. Only the user-facing control path may request
 //! termination. A displayed PID is metadata, never an argument to a system kill command.
 use super::{background, clean, Aether};
-use crate::opencode_process::ManagedChild;
+use crate::opencode_process::{ManagedChild, TAIL_BYTES};
 use std::{
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -19,10 +19,26 @@ mod routing;
 pub(super) use launch::Plan;
 pub(super) use routing::{direct_tool, routine_hint, NUDGE};
 pub(super) const TOOL: &str = "project_process";
+/// The last lines of a process the model reads, and the characters of each.
+const OUTPUT_LINES: usize = 40;
+const OUTPUT_LINE_CHARS: usize = 300;
 
 /// Use the execution grammar itself so every supported build spelling gets the same destination check.
 pub(super) fn is_build_command(line: &str) -> bool {
     command::Recipe::parse(line).is_ok_and(|recipe| recipe.kind == Kind::Build)
+}
+
+/// The end of `tail` (`ManagedChild::tail`) in whole lines, with what looks like a credential masked.
+fn last_lines(tail: &str) -> String {
+    // The colours go first: a secret with one inside would not look like a secret.
+    let mut lines = crate::terminal::protocol::strip_ansi(tail.as_bytes());
+    // A full tail begins anywhere, maybe in the middle of a line.
+    if tail.len() >= TAIL_BYTES && !lines.is_empty() { lines.remove(0); }
+    let masked = crate::assistant::redact(&lines.join("\n"));
+    let mut last = masked.lines().rev().filter(|line| !line.trim().is_empty()).take(OUTPUT_LINES)
+        .map(|line| clean(line, OUTPUT_LINE_CHARS)).collect::<Vec<_>>();
+    last.reverse();
+    last.join("\n")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +87,23 @@ impl Running {
         format!("{} · {phase} · {}{pid} · {elapsed} · /kill {}", self.id, self.title, self.id)
     }
 
-    // Only used by local /processes detail. No tail enters a tool result, audit or model prompt.
+    /// The end of what it wrote, for the model of the chat that started it. Never of Git, which can name private remotes. The
+    /// card says so before it starts (`Plan::consequences`).
+    fn output(&self) -> String {
+        if self.kind == Kind::Git { return String::new(); }
+        last_lines(&self.child.lock().unwrap().as_ref().map(ManagedChild::tail).unwrap_or_default())
+    }
+
+    /// `output` once it ended: its last lines may still be on their way for a moment.
+    fn last_words(&self) -> String {
+        for _ in 0..40 {
+            if self.child.lock().unwrap().as_ref().is_none_or(ManagedChild::drained) { break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.output()
+    }
+
+    // Only used by local /processes detail: this one never enters a tool result, audit or model prompt.
     fn detail(&self) -> String {
         let row = self.row();
         if self.kind == Kind::Git { return row; }

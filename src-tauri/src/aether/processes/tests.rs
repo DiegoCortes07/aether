@@ -77,6 +77,20 @@ fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[test]
+fn the_model_reads_the_last_whole_lines_without_colours_or_keys() {
+    assert_eq!(last_lines("vite v5\r\n\r\n\u{1b}[31merror\u{1b}[0m: \"falta\" index.html\r\n"), "vite v5\nerror: 'falta' index.html");
+    // A colour in the middle does not hide a key.
+    let shown = last_lines("token ghp_abcdefghij\u{1b}[1mklmnopqrstuvwxyz0123\nlisto\n");
+    assert!(!shown.contains("abcdefghij") && !shown.contains("klmnopqrst") && shown.ends_with("\nlisto"), "{shown}");
+    // A full tail starts anywhere: what is left of its first line may be half a key, which nothing would recognise.
+    let full = format!("mitad-de-una-clave\n{}", "0123456\n".repeat(TAIL_BYTES / 8));
+    let kept = last_lines(&full);
+    assert_eq!(kept.lines().count(), OUTPUT_LINES);
+    assert!(!last_lines(&format!("mitad-de-una-clave\nfin{}", " ".repeat(TAIL_BYTES))).contains("mitad"));
+    assert_eq!(last_lines("  \n\n"), "");
+}
+
 fn running(registry: &Registry, kind: Kind, label: &str) -> Arc<Running> {
     registry.register(kind, label.to_owned(), None).unwrap()
 }

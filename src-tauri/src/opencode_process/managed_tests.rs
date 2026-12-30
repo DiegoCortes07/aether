@@ -48,8 +48,13 @@ fn managed_child_drains_both_streams_into_a_bounded_tail_and_scrubs_tavily_envir
     };
     assert!(status.success());
     assert_eq!(child.try_wait().unwrap(), Some(status));
+    // Its last bytes may still be in the pipes when it ends, but never for long.
+    while !child.drained() {
+        assert!(Instant::now() < until, "the pipes of an ended child stayed open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let tail = child.tail();
-    assert_eq!(tail.len(), 8 * 1024);
+    assert_eq!(tail.len(), TAIL_BYTES);
     assert!(tail.contains("xxxxxxxx") || tail.contains("yyyyyyyy"));
 }
 

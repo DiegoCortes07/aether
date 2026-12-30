@@ -1,6 +1,6 @@
 //! Bind the user's approval to the actual project, executable and script.
 use super::{command::Recipe, git::Action, Kind, TOOL};
-use crate::aether::{background, clean, cloud_policy, record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
+use crate::aether::{background, clean, cloud_policy, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
 use crate::opencode_process::ManagedChild;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -13,6 +13,8 @@ pub(in crate::aether) struct Plan {
     executable: PathBuf,
     fingerprint: Vec<u8>,
     git: Option<super::git::Snapshot>,
+    /// Whether the model goes on with the request when it ends (`waits.rs`).
+    follows: bool,
 }
 
 impl Plan {
@@ -38,7 +40,7 @@ impl Plan {
         let executable = recipe.resolve(&project)?;
         let fingerprint = recipe.fingerprint(&folder)?;
         let git = recipe.git.as_ref().map(|action| super::git::inspect(chat.runner.as_ref(), &project, action)).transpose()?;
-        Ok(Self { project, folder, conversation, recipe, executable, fingerprint, git })
+        Ok(Self { project, folder, conversation, recipe, executable, fingerprint, git, follows: chat.goes_on_alone() })
     }
 
     pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
@@ -97,6 +99,9 @@ impl Plan {
         } else { vec!["Ejecuta código del proyecto con tu usuario. Puede escribir archivos o usar la red. Detenerlo no deshace sus cambios."] };
         if self.recipe.kind == Kind::Server {
             notes.push("El servidor puede exponer archivos o puertos según su configuración. Usa /processes para verlo y /kill para detenerlo.");
+        }
+        if self.follows && self.recipe.kind != Kind::Git {
+            notes.push("Cuando termine, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste.");
         }
         notes
     }
@@ -186,16 +191,17 @@ impl Aether {
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: started.clone() });
         let engine = self.me.get().cloned().unwrap_or_default();
         let sink = self.sink.clone();
-        let owner = plan.conversation.clone();
+        let (origin, follows) = (self.origin(), plan.follows);
         std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
             let result = task.wait();
             let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
+            // One the user stopped leaves nothing to go on with.
+            let output = (follows && !task.stopping()).then(|| task.last_words());
             let reason = result.unwrap_or_else(|why| why);
             let text = format!("{} · {}: {reason}.", task.id(), task.title);
             drop(task);
             drop(ticket);
-            let _ = record_turn(&memory, Some(&owner), "aether", &text, crate::collector::now_ms());
-            Aether::emit_background_notice(&engine, &sink, Some(&owner), text);
+            Aether::arrive(&engine, &sink, &memory, &origin, text, output.as_deref());
         }).map_err(|_| format!("Detuve el proceso recién creado (PID {pid}): no pude supervisarlo."))?;
         Ok(started)
     }
