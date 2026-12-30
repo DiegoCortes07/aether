@@ -7,7 +7,7 @@ use crate::aether::changes::in_turn;
 use crate::aether::deferred_integrate::awaiting;
 use crate::aether::dispatch::watch::{self, Settle, Settled, Watch};
 use crate::aether::processes::{self, Running};
-use crate::aether::{background, clean, read_progress, Aether, AetherEvent};
+use crate::aether::{background, clean, read_progress, record_turn, Aether, AetherEvent};
 use crate::assistant::actions::{launch, targets, ACTION_WRITE};
 use crate::assistant::{self, redact, short_session, waits as left_running, SessionRow};
 use crate::collector::now_ms;
@@ -37,6 +37,8 @@ const SCREEN_ROW_CHARS: usize = 300;
 const PATIENCE: u64 = 6;
 /// How many times `Settle::idle_ms` a terminal is silent, with the agent's turn still open, before it is news.
 const SILENT: u64 = 15;
+/// What a conversation keeps when the chat closes while other jobs would still have brought the model back.
+const JOBS_LEFT: &str = "Se cerró Aether con trabajo en marcha y dejé de esperarlo. Pregúntame cómo quedó.";
 
 /// Whom a wait looks at. A terminal may change of session, and a session may have no terminal here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -356,6 +358,18 @@ impl State {
         waits.iter().filter_map(Weak::upgrade).filter(|wait| wait.open()).collect()
     }
 
+    /// The chat closes: the conversations where something would still have brought the model back, besides its waits and
+    /// what goes on once AETHER opens again (`kept`, a chat for each). Each is given once.
+    fn left_with_jobs(&self, kept: &[u64]) -> Vec<Option<String>> {
+        let waits: Vec<u64> = self.waits.lock().unwrap_or_else(PoisonError::into_inner).iter()
+            .filter_map(Weak::upgrade).map(|wait| wait.origin.chat).collect();
+        self.book().chats.iter_mut().filter_map(|(conversation, chat)| {
+            let held = Arc::strong_count(&std::mem::take(&mut chat.live));
+            let known = waits.iter().chain(kept).filter(|id| **id == chat.id).count();
+            (held > 1 + known).then(|| conversation.clone())
+        }).collect()
+    }
+
     /// The part of the model's world that says what this conversation waits for, empty when it waits for nothing.
     pub(in crate::aether) fn world_text(&self, conversation: Option<&String>, now: u64) -> String {
         let Some(chat) = self.book().chats.get(&conversation.cloned()).map(|chat| chat.id) else { return String::new() };
@@ -442,6 +456,13 @@ impl Aether {
     /// The chat closes, and with it every wait. Its conversation keeps a line that says so: it had said it would come back.
     pub(in crate::aether) fn close_waits(&self) {
         let engine = self.me.get().cloned().unwrap_or_default();
+        // A job in the cloud goes on without anybody following it, and others end here: their promise is over too.
+        let kept: Vec<u64> = self.scheduled.waiting().iter().filter(|item| item.kept.is_some())
+            .filter_map(|item| item.origin.as_ref()).map(Origin::chat_id).collect();
+        for conversation in self.waits.left_with_jobs(&kept) {
+            let Some(memory) = self.assistant.memory() else { break };
+            let _ = record_turn(&memory, conversation.as_ref(), "aether", JOBS_LEFT, now_ms());
+        }
         for wait in self.waits.open_waits().into_iter().filter(|wait| wait.end()) {
             let what = wait.agent.as_ref().map_or_else(|| format!("corté la espera de {} min", wait.minutes()), |agent| format!("dejé de esperar a {}", agent.label));
             let text = format!("{} · Se cerró Aether y {what}.", wait.task.id());
@@ -548,7 +569,7 @@ impl Aether {
             && !row.project.as_deref().is_some_and(|folder| self.assistant.internal_folder(folder)));
         match rows.as_slice() {
             [row] => Ok(Agent::of_session(row, &list)),
-            [] => Err(format!("{unknown}. Los procesos, las operaciones y los trabajos en la nube de este chat ya vuelven solos: no necesitan una espera")),
+            [] => Err(format!("{unknown}. Los procesos, las operaciones y los trabajos en la nube de este chat ya vuelven solos, menos un proceso con after: leave: no necesitan una espera")),
             _ => Err("hay varias sesiones con esa referencia; usa la de su terminal (t-...)".into()),
         }
     }

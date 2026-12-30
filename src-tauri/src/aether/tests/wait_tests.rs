@@ -29,6 +29,8 @@ fn waits_for(r: &Rig, args: serde_json::Value) -> String { r.aether.wait_for(&ar
 /// Nothing runs any more, and nothing arrived: no line and no turn.
 fn ended_silently(r: &Rig, console: &console_queue::Receiver, why: &str) {
     assert!(wait_for(|| r.aether.process_indicator().is_none()), "{why}: it still waits");
+    // Its line, if it had one, would come right after it leaves the list.
+    std::thread::sleep(Duration::from_millis(50));
     let lines: Vec<_> = console.try_iter().filter(|m| matches!(m, ConsoleMessage::BackgroundSay(_))).collect();
     assert!(lines.is_empty() && !r.aether.wake_due(), "{why}");
 }
@@ -98,15 +100,20 @@ fn the_user_stops_a_wait_and_nothing_comes_of_it() {
 
 #[test]
 fn a_chat_that_closes_keeps_a_line_of_what_it_no_longer_waits_for() {
-    let (r, console) = chat(&[QUIET], none());
-    r.aether.say(ASK).unwrap();
-    waits_for(&r, json!({"agent": "t-gs1"}));
-    waits_for(&r, json!({"minutes": 1}));
-    for _ in 0..2 { r.aether.shutdown_processes(); }
-    ended_silently(&r, &console, "the chat closed");
-    let kept: Vec<_> = r.aether.history().into_iter().map(|t| t.text).filter(|text| text.contains("Se cerró Aether")).collect();
-    assert_eq!(kept.len(), 2, "{kept:?}");
-    assert!(kept[0].starts_with("p1 · Se cerró Aether y dejé de esperar a ") && kept[1] == "p2 · Se cerró Aether y corté la espera de 1 min.", "{kept:?}");
+    for jobs in [false, true] {
+        let (r, console) = chat(&[QUIET], none());
+        r.aether.say(ASK).unwrap();
+        waits_for(&r, json!({"agent": "t-gs1"}));
+        waits_for(&r, json!({"minutes": 1}));
+        // What a job in the cloud holds while it runs.
+        let _job = jobs.then(|| r.aether.origin());
+        for _ in 0..2 { r.aether.shutdown_processes(); }
+        ended_silently(&r, &console, "the chat closed");
+        let mut kept: Vec<_> = r.aether.history().into_iter().map(|t| t.text).filter(|text| text.contains("Se cerró Aether")).collect();
+        if jobs { assert_eq!(kept.remove(0), "Se cerró Aether con trabajo en marcha y dejé de esperarlo. Pregúntame cómo quedó."); }
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0].starts_with("p1 · Se cerró Aether y dejé de esperar a ") && kept[1] == "p2 · Se cerró Aether y corté la espera de 1 min.", "{kept:?}");
+    }
 }
 
 #[test]
@@ -158,9 +165,17 @@ fn an_agent_the_user_stops_is_not_waited_for_any_more() {
     assert!(wait_for(|| !r.aether.comes_back()));
 }
 
+/// One line, and no more. It comes right after the wait leaves the list.
 fn ended_once(console: &console_queue::Receiver) {
-    let lines: Vec<_> = console.try_iter().filter_map(|m| if let ConsoleMessage::BackgroundSay(text) = m { Some(text) } else { None }).collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    let lines = std::cell::RefCell::new(Vec::new());
+    let read = || {
+        lines.borrow_mut().extend(console.try_iter().filter_map(|m| if let ConsoleMessage::BackgroundSay(text) = m { Some(text) } else { None }));
+        !lines.borrow().is_empty()
+    };
+    assert!(wait_for(read), "it said nothing");
+    std::thread::sleep(Duration::from_millis(50));
+    read();
+    assert_eq!(lines.borrow().len(), 1, "{lines:?}");
 }
 
 #[test]
@@ -182,7 +197,8 @@ fn what_cannot_be_waited_for_says_why_and_promises_nothing() {
     let refused = |args: serde_json::Value| r.aether.wait_for(&args).unwrap_err();
     assert!(refused(json!({})).contains("di a qué agente esperas"));
     assert!(refused(json!({"agent": "t-nadie"})).contains("no veo ninguna terminal activa «t-nadie»"));
-    assert!(refused(json!({"agent": "lab-agente"})).contains("los trabajos en la nube de este chat ya vuelven solos"));
+    let known = refused(json!({"agent": "lab-agente"}));
+    assert!(known.contains("los trabajos en la nube de este chat ya vuelven solos") && known.contains("menos un proceso con after: leave"), "{known}");
     assert!(refused(json!({"agent": "t-gs1", "minutes": 100_000})).contains("va de 1 a 720"));
     assert!(r.aether.process_indicator().is_none());
     for _ in 0..8 { waits_for(&r, json!({"minutes": 60})); }

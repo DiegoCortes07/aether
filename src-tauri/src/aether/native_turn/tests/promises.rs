@@ -78,6 +78,22 @@ fn a_model_that_insists_is_corrected_by_its_own_answer() {
     assert_eq!(chat.turns().len(), 2, "it is asked once");
 }
 
+/// The engine may fail right then. The answer stands, and the user still reads whether something will come of it.
+#[test]
+fn a_step_that_fails_leaves_no_promise_uncorrected() {
+    for waits in [false, true] {
+        let (r, _) = chat(move |turn, mcp| {
+            if turn == 1 { return answer(PROMISE); }
+            if waits { leaves_a_wait(mcp); }
+            Err(AssistantError::new("provider", "sin conexión"))
+        });
+        let console = r.aether.console_events();
+        let reply = r.aether.say(ASK).unwrap().reply;
+        let expected = if waits { vec![PROMISE] } else { vec![PROMISE, NOTE] };
+        assert_eq!((said(&console), reply), (expected.iter().map(|text| text.to_string()).collect(), expected.join("\n\n")), "waits: {waits}");
+    }
+}
+
 #[test]
 fn where_no_turn_opens_alone_the_answer_says_so_at_once() {
     let (r, chat) = chat(|_, mcp| {
