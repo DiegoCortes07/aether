@@ -161,6 +161,18 @@ fn every_spawn_error_says_the_cause_and_what_to_do() {
 }
 
 #[test]
+fn host_adaptations_are_said_before_choosing_and_keep_the_model_and_effort() {
+    use crate::terminal::protocol::LaunchAdaptation;
+    let note = launch::adaptation_note(&[LaunchAdaptation::SharedCargoTarget, LaunchAdaptation::MissionWeb]);
+    assert!(note.contains("otra compilación") && note.contains("su propio target") && note.contains("política web"), "{note}");
+    assert!(note.contains("modelo y el esfuerzo elegidos sí se aplican") && note.contains("no se cerraron"), "{note}");
+    let one = launch::adaptation_note(&[LaunchAdaptation::MissionWeb]);
+    assert!(one.contains("política web") && !one.contains("Cargo compartido"), "{one}");
+    let incompatible = launch::host_incompatibility_note("opencode", &TermError::host_build_mismatch());
+    assert!(incompatible.contains("no se cerraron") && incompatible.contains("elegir otro agente"), "{incompatible}");
+}
+
+#[test]
 fn a_spawn_the_host_refuses_reports_the_cause_not_a_generic_failure() {
     let w = world();
     let reg = Registry::new();

@@ -29,6 +29,25 @@ pub const MIN_HOST_PROTOCOL: u32 = 1;
 /// A host of an earlier protocol this client still understands (`MIN_HOST_PROTOCOL`).
 pub fn older_host(version: u32) -> bool { (MIN_HOST_PROTOCOL..PROTOCOL_VERSION).contains(&version) }
 
+/// Optional launch capabilities a host advertises in `hello` (`result.features`). The field is additive in protocol v2:
+/// an older client ignores it, and an older host omits it. A client then decides by capabilities instead of requiring
+/// the exact same `HOST_BUILD_ID`, so a newer or older Aether host can still launch agents.
+pub const HOST_FEATURE_MISSION_WEB: &str = "missionWeb";
+pub const HOST_FEATURE_PERMISSIONS: &str = "permissions";
+pub const HOST_FEATURE_SHARED_CARGO: &str = "sharedCargoTarget";
+pub const HOST_FEATURE_GENTLE_CHOICES: &str = "gentleChoices";
+pub const HOST_FEATURE_OPENCODE: &str = "opencodeModel";
+pub const HOST_FEATURE_CLOUD: &str = "cloudView";
+/// Everything this host applies beyond the v2 launch baseline (model and effort flags on argv).
+pub const HOST_FEATURES: &[&str] = &[
+    HOST_FEATURE_MISSION_WEB,
+    HOST_FEATURE_PERMISSIONS,
+    HOST_FEATURE_SHARED_CARGO,
+    HOST_FEATURE_GENTLE_CHOICES,
+    HOST_FEATURE_OPENCODE,
+    HOST_FEATURE_CLOUD,
+];
+
 /// A protocol error with a short, fixed message (never raw OS or child output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermError {
@@ -708,6 +727,23 @@ pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
         out.push(ProgramInfo { id: PROGRAM_TEST_SHELL.into(), label: "Test shell".into(), available: true, can_resume: false });
     }
     out
+}
+
+/// What a client leaves out of a launch on a busy host that cannot apply it, instead of refusing to launch at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAdaptation {
+    /// The host does not share the Cargo target directory between worktrees; the agent compiles in its own target.
+    SharedCargoTarget,
+    /// The host cannot apply the mission's CLI web policy; the task still carries the policy instruction.
+    MissionWeb,
+}
+
+/// Result of the read-only compatibility check before a launch: `blocker` is why the launch cannot happen on the open
+/// busy host (also when it cannot be confirmed idle); `adaptations` is what the launch will leave out on it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchCompatibility {
+    pub blocker: Option<TermError>,
+    pub adaptations: Vec<LaunchAdaptation>,
 }
 
 /// Internal capability. The public wrapper keeps LaunchOptions usable via

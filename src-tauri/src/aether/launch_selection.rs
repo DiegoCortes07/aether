@@ -220,6 +220,34 @@ impl Request {
         }
     }
 
+    /// The options a read-only host compatibility check needs for `program` before the model selector: whether this
+    /// launch will carry the mission's `missionWeb` and worktree's shared Cargo flag, and for Gentle Shell whether a
+    /// profile or model will need the host handoff. Another agent tab drops this request's own model and effort.
+    fn host_check_options(&self, program: &str, own: bool) -> LaunchOptions {
+        let mut options = match self {
+            Self::Agent { raw, .. } => {
+                let shared = raw.launch.shared_cargo_target
+                    && crate::terminal::worktree_target::for_checkout(std::path::Path::new(&raw.target_session)).is_some();
+                if own { LaunchOptions { shared_cargo_target: shared, ..raw.launch.clone() } }
+                else { LaunchOptions { shared_cargo_target: shared, ..LaunchOptions::default() } }
+            }
+            Self::Mission(m) => m.host_check_options_for(program, own),
+            Self::Delegation(d) => d.mission.host_check_options_for(program, own),
+        };
+        if !own {
+            options.model = None;
+            options.effort = None;
+            options.profile = None;
+            options.permissions = None;
+        }
+        if program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL
+            && options.model.is_none() && options.effort.is_none() && options.profile.is_none()
+        {
+            options.profile = Some("probe".into());
+        }
+        options
+    }
+
     fn cloud_source(&self) -> Result<(String, String), &'static str> {
         let (folder, task) = match self {
             Self::Agent { raw, then, no_task, .. } => {
@@ -480,12 +508,22 @@ impl Aether {
         }
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
         let mut note = if own { request.note() } else { None };
-        if gentle_shell && note.is_none() {
-            let probe = LaunchOptions { profile: Some("probe".into()), ..LaunchOptions::default() };
-            if let Some(err) = self.assistant.terminals().and_then(|t| t.preflight_launch(program, &probe).err()) {
-                if matches!(err.code.as_str(), "host_stale" | "host_outdated") {
-                    note = Some("El host de terminales no confirma compatibilidad con las opciones elegidas para Gentle Shell. No se inició otra terminal ni se cerraron las que ya estaban activas; puedes elegir otro agente.".into());
-                }
+        if let Some(term) = self.assistant.terminals() {
+            let check = request.host_check_options(program, own);
+            let compat = term.launch_compatibility(program, &check);
+            let host_note = if let Some(err) = &compat.blocker {
+                matches!(err.code.as_str(), "host_stale" | "host_outdated" | "host_build_mismatch")
+                    .then(|| launch::host_incompatibility_note(program, err))
+            } else if !compat.adaptations.is_empty() {
+                Some(launch::adaptation_note(&compat.adaptations))
+            } else {
+                None
+            };
+            if let Some(host_note) = host_note {
+                note = Some(match note {
+                    Some(existing) if !existing.is_empty() => format!("{existing} · {host_note}"),
+                    _ => host_note,
+                });
             }
         }
         let routed = request.routed();

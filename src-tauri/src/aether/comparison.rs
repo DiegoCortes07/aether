@@ -106,7 +106,7 @@ impl Aether {
         let host = self.assistant.terminals().ok_or("No hay conexión con el host de terminales")?;
         for op in &pair.candidates {
             let m = &op.mission;
-            host.preflight_launch(&m.program, &m.launch).map_err(|e| crate::assistant::actions::launch::spawn_error(&m.program, &e))?;
+            host.preflight_launch(&m.program, &m.host_check_options()).map_err(|e| crate::assistant::actions::launch::spawn_error(&m.program, &e))?;
             if worktree::plan(&*self.runner, &m.plan.repo, &m.plan.slug, &m.id)? != m.plan {
                 return Err("La base cambió desde la propuesta; vuelve a comparar.".into());
             }
