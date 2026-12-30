@@ -621,7 +621,7 @@ const PLAN_MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Managed worktree integration, not a manual git merge:",
     "- Manual base conflicts: offer resolve_worktree_conflicts.",
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
-    "- A plan with managedRestriction is not permission to integrate.",
+    "- A plan with managedRestriction is not permission to integrate",
     "- To run a server or build use project_process directly.",
     "- Never prepare a server, build, branch switch or pull with git_status",
     "- Requested local Git changes, git-only projects included:",

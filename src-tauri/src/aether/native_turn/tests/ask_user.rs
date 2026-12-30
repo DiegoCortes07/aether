@@ -58,6 +58,7 @@ fn asking() -> (Rig, Arc<Chat>) {
 #[test]
 fn the_form_comes_after_the_answer_and_the_conversation_keeps_its_questions() {
     let (r, _) = asking();
+    let audit_before = r.memory.audit_list(50).iter().filter(|e| e.action_kind != "mcp_bridge_session").count();
     assert_eq!(r.aether.say("exporta el historial").unwrap().reply, "Hay doce chats guardados.");
     let events = r.events();
     let say = events.iter().position(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).unwrap();
@@ -67,7 +68,11 @@ fn the_form_comes_after_the_answer_and_the_conversation_keeps_its_questions() {
     assert_eq!(r.final_says(), ["Hay doce chats guardados."], "the form shows the questions: the answer does not repeat them");
     let kept = r.aether.history().pop().unwrap().text;
     assert!(kept.starts_with("Hay doce chats guardados.") && kept.contains("¿Qué chats exporto? Solo este chat / Todos"), "{kept}");
-    assert!(r.memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"), "asking acts on nothing");
+    assert_eq!(
+        r.memory.audit_list(50).iter().filter(|e| e.action_kind != "mcp_bridge_session").count(),
+        audit_before,
+        "asking acts on nothing"
+    );
 }
 
 #[test]

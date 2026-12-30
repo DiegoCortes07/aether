@@ -160,7 +160,7 @@ fn everything_it_shows_can_be_clicked_and_a_click_gives_it_the_keys() {
     click(&mut ask, "Enviar");
     assert_eq!(click(&mut ask, "Enviar respuestas"), Some(Step::Send));
     assert_eq!(ask.replies(), [Reply::Picked(vec![1]), Reply::Picked(vec![1]), Reply::Leave]);
-    click(&mut ask, "Esc");
+    click(&mut ask, " Esc ");
     assert_eq!(ask.keys(), Keys::Hidden, "«ahora no» gives the keys back");
     click(&mut ask, "retomar");
     assert_eq!(ask.keys(), Keys::Taken);
