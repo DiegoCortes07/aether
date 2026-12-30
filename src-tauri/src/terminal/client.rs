@@ -17,6 +17,9 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+mod views;
+use views::Views;
+
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long to keep trying to reach a host (starting one if needed) before giving up.
@@ -25,6 +28,8 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 const RELAUNCH_AFTER: Duration = Duration::from_secs(3);
 /// Host frames can exceed the 1 MiB request limit: a full snapshot is ~1.4 MiB of base64.
 const MAX_HOST_FRAME: usize = 4 * protocol::MAX_FRAME;
+/// How the name of every host copy starts (`host_copy_name`).
+const HOST_COPY: &str = "agent-radar-host-";
 
 /// Where the host executable comes from and where its state lives.
 #[derive(Debug, Clone)]
@@ -157,8 +162,12 @@ struct Inner {
 }
 
 /// Connects to the terminal host on first use. Cheap to create; never kills sessions.
+///
+/// Terminals run in the shared host and cloud views in hosts of their own (`views`). Callers see one list, and a request
+/// about a terminal goes to the host that runs it.
 pub struct TerminalClient {
     inner: Arc<Inner>,
+    views: Views,
 }
 
 impl TerminalClient {
@@ -172,25 +181,56 @@ impl TerminalClient {
     }
 
     fn configured(cfg: ClientConfig, sink: EventSink, existing_only: bool) -> Self {
-        TerminalClient {
-            inner: Arc::new(Inner {
-                cfg,
-                sink,
-                conn: Mutex::new(None),
-                connecting: Mutex::new(()),
-                attached: Mutex::new(HashSet::new()),
-                closed: AtomicBool::new(false),
-                existing_only,
-            }),
-        }
+        let views = Views::new(cfg.clone(), sink.clone(), existing_only);
+        TerminalClient { inner: Inner::new(cfg, sink, existing_only), views }
+    }
+
+    /// Whether any terminal host is up. Never starts one.
+    pub fn running(&self) -> bool {
+        self.shared_running() || self.views.running()
+    }
+
+    fn shared_running(&self) -> bool {
+        self.host_pid().is_some()
+            || protocol::read_host_info(&super::host_file(&self.inner.cfg.base_dir)).is_some_and(|info| probe_host(&info))
+    }
+
+    fn shared_list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        let sessions: Vec<SessionInfo> = parse(self.inner.request("list", json!({}), REQUEST_TIMEOUT)?)?;
+        self.views.remember(&sessions, None);
+        Ok(sessions)
+    }
+
+    /// The host that runs terminal `id`: the shared one unless a view host lists it.
+    fn host_of(&self, id: &str) -> Result<Arc<Inner>, TermError> {
+        let silent = match self.views.home(id) {
+            Ok(home) => return Ok(home.unwrap_or_else(|| self.inner.clone())),
+            Err(err) => err,
+        };
+        // A view host that does not answer may run it, unless the shared one says that it does.
+        let shared = self.shared_running() && self.shared_list()?.iter().any(|s| s.id == id);
+        if shared { Ok(self.inner.clone()) } else { Err(silent) }
     }
 
     pub fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
         parse(self.inner.request("programs", json!({}), REQUEST_TIMEOUT)?)
     }
 
+    /// Every terminal: the shared host's, then the cloud views. Views alone never start a shared host.
     pub fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
-        parse(self.inner.request("list", json!({}), REQUEST_TIMEOUT)?)
+        let views = match self.views.list() {
+            Some(views) if !self.shared_running() => return Ok(views),
+            views => views.unwrap_or_default(),
+        };
+        let mut sessions = self.shared_list()?;
+        sessions.extend(views);
+        Ok(sessions)
+    }
+
+    /// Terminal `id` as its own host reports it now: another host that is slow or gone has no say in it.
+    pub fn session(&self, id: &str) -> Result<SessionInfo, TermError> {
+        let sessions: Vec<SessionInfo> = parse(self.host_of(id)?.request("list", json!({}), REQUEST_TIMEOUT)?)?;
+        sessions.into_iter().find(|s| s.id == id).ok_or_else(TermError::not_found)
     }
 
     pub fn spawn(&self, program: &str, cwd: &str, title: Option<&str>, cols: u16, rows: u16) -> Result<Spawned, TermError> {
@@ -207,10 +247,29 @@ impl TerminalClient {
             return parse(self.inner.request_feature_launch("spawn", fields, protocol::HOST_FEATURE_OPENCODE)?);
         }
         if program == protocol::PROGRAM_CLOUD {
-            return parse(self.inner.request_feature_launch("spawn", fields, protocol::HOST_FEATURE_CLOUD)?);
+            return self.spawn_view(cwd, resume.ok_or_else(TermError::bad_resume)?, fields);
         }
         self.inner.leave_older_host()?;
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
+    }
+
+    /// Opens the cloud view of `run` in the view host of this executable, whatever the shared host is and runs. A run
+    /// has one view: a live one is reused wherever it is, also in a host left by another build.
+    fn spawn_view(&self, cwd: &str, run: &str, fields: Value) -> Result<Spawned, TermError> {
+        let (link, folder) = (format!("cloud-{run}"), crate::assistant::norm_workspace(cwd));
+        // A shared host that does not answer has nothing to reuse, and is no reason to refuse the view.
+        let mut open = self.views.list().unwrap_or_default();
+        if self.shared_running() {
+            open.extend(self.shared_list().unwrap_or_default());
+        }
+        let view = open.into_iter().find(|s| {
+            s.alive && s.program == protocol::PROGRAM_CLOUD && s.linked_session_id.as_ref() == Some(&link)
+                && crate::assistant::norm_workspace(&s.cwd) == folder
+        });
+        match view {
+            Some(view) => Ok(Spawned { id: view.id, linked_session_id: view.linked_session_id }),
+            None => self.views.spawn(fields),
+        }
     }
 
     /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects incompatible hosts
@@ -337,7 +396,7 @@ impl TerminalClient {
         if base64::decode(data).is_none() {
             return Err(TermError::bad_request());
         }
-        self.inner.request("write", json!({ "id": id, "data": data }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("write", json!({ "id": id, "data": data }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// A separate operation makes older hosts reject rather than ignore the guard.
@@ -345,14 +404,14 @@ impl TerminalClient {
         if base64::decode(data).is_none() {
             return Err(TermError::bad_request());
         }
-        self.inner.request("write_guarded", json!({ "id": id, "data": data, "expectedOwner": owner }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("write_guarded", json!({ "id": id, "data": data, "expectedOwner": owner }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// Writes `data` only while session `id`'s screen is exactly `screen` (rows as [`Self::screen`] returns them): the
     /// host checks and writes under one lock (bandeja S5). A changed screen is refused with `screen_changed`; a host
     /// built before this operation answers `bad_request`. Either way nothing reaches the program.
     pub fn write_if_screen(&self, id: &str, data: &[u8], screen: &[String]) -> Result<(), TermError> {
-        self.inner.request("write_if_screen", json!({ "id": id, "data": base64::encode(data), "screen": screen }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("write_if_screen", json!({ "id": id, "data": base64::encode(data), "screen": screen }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<(), TermError> {
@@ -360,67 +419,68 @@ impl TerminalClient {
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), TermError> {
-        self.inner.request("resize", json!({ "id": id, "cols": cols, "rows": rows }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("resize", json!({ "id": id, "cols": cols, "rows": rows }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// Ties the agent now running in console `id` to the Radar session `session_id` (once per run).
     pub fn link(&self, id: &str, session_id: &str) -> Result<(), TermError> {
-        self.inner.request("link", json!({ "id": id, "sessionId": session_id }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("link", json!({ "id": id, "sessionId": session_id }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// Ends the session's whole process tree. The session stays listed as exited.
     pub fn kill(&self, id: &str) -> Result<(), TermError> {
-        self.inner.request("kill", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+        self.host_of(id)?.request("kill", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// Drops an exited session and its scrollback.
     pub fn forget(&self, id: &str) -> Result<(), TermError> {
-        self.inner.attached.lock().unwrap().remove(id);
-        self.inner.request("forget", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+        let host = self.host_of(id)?;
+        host.attached.lock().unwrap().remove(id);
+        host.request("forget", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// Starts streaming a session: a snapshot event with the scrollback, then live output.
     pub fn attach(&self, id: &str) -> Result<(), TermError> {
-        self.inner.request("attach", json!({ "id": id }), REQUEST_TIMEOUT)?;
-        self.inner.attached.lock().unwrap().insert(id.to_string());
+        let host = self.host_of(id)?;
+        host.request("attach", json!({ "id": id }), REQUEST_TIMEOUT)?;
+        host.attached.lock().unwrap().insert(id.to_string());
         Ok(())
     }
 
     pub fn detach(&self, id: &str) -> Result<(), TermError> {
-        self.inner.attached.lock().unwrap().remove(id);
-        self.inner.request("detach", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+        let host = self.host_of(id)?;
+        host.attached.lock().unwrap().remove(id);
+        host.request("detach", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     /// The last `lines` (at most 400) lines of a session as plain text.
     pub fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> {
         let lines = lines.min(protocol::MAX_TAIL_LINES);
-        let reply = self.inner.request("tail", json!({ "id": id, "lines": lines }), REQUEST_TIMEOUT)?;
+        let reply = self.host_of(id)?.request("tail", json!({ "id": id, "lines": lines }), REQUEST_TIMEOUT)?;
         parse(reply.get("lines").cloned().unwrap_or(Value::Null))
     }
 
     /// The rows the session's screen shows now, as the host's own terminal emulator draws them. A host older than this
     /// request refuses it with `bad_request`.
     pub fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
-        let reply = self.inner.request("screen", json!({ "id": id }), REQUEST_TIMEOUT)?;
+        let reply = self.host_of(id)?.request("screen", json!({ "id": id }), REQUEST_TIMEOUT)?;
         parse(reply.get("lines").cloned().unwrap_or(Value::Null))
     }
 
-    /// Asks the host to exit; refused with `busy` while any session runs.
+    /// Asks the shared host to exit; refused with `busy` while any session runs.
     pub fn shutdown_host(&self) -> Result<(), TermError> {
         self.inner.request("shutdown", json!({}), REQUEST_TIMEOUT).map(|_| ())
     }
 
-    /// Pid of the host this client is connected to, if connected.
+    /// Pid of the shared host this client is connected to, if connected.
     pub fn host_pid(&self) -> Option<u32> {
         self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).map(|c| c.host_pid)
     }
 
-    /// Disconnects for good (Radar is closing). Sessions and the host keep running.
+    /// Disconnects for good (Radar is closing). Sessions and their hosts keep running.
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        if let Some(conn) = self.inner.conn.lock().unwrap().take() {
-            conn.mark_dead();
-        }
+        self.views.close();
+        self.inner.close();
     }
 }
 
@@ -466,12 +526,9 @@ fn features_from(result: &Value) -> Option<Vec<String>> {
     })
 }
 
-/// Why this host cannot take a launch that must not be degraded: OpenCode/Cloud need an advertised feature, Gentle Shell
+/// Why this host cannot take a launch that must not be degraded: OpenCode needs an advertised feature, Gentle Shell
 /// choices need its handoff, and a resume with a permission mode cannot run on a host that would ignore it.
 fn hard_launch_blocker(program: &str, options: &protocol::LaunchOptions, caps: &Capabilities) -> Option<TermError> {
-    if program == protocol::PROGRAM_CLOUD && !caps.supports(protocol::HOST_FEATURE_CLOUD) {
-        return Some(TermError::host_build_mismatch());
-    }
     if program == protocol::PROGRAM_OPENCODE && !caps.supports(protocol::HOST_FEATURE_OPENCODE) {
         return Some(TermError::host_build_mismatch());
     }
@@ -572,6 +629,25 @@ fn live_terminals(conn: &Conn) -> Option<usize> {
 }
 
 impl Inner {
+    fn new(cfg: ClientConfig, sink: EventSink, existing_only: bool) -> Arc<Self> {
+        Arc::new(Inner {
+            cfg,
+            sink,
+            conn: Mutex::new(None),
+            connecting: Mutex::new(()),
+            attached: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+            existing_only,
+        })
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(conn) = self.conn.lock().unwrap().take() {
+            conn.mark_dead();
+        }
+    }
+
     fn request(self: &Arc<Self>, op: &str, fields: Value, timeout: Duration) -> Result<Value, TermError> {
         let conn = self.connection()?;
         match conn.call(op, fields.clone(), timeout) {
@@ -901,17 +977,22 @@ pub fn host_copy_name(size: u64, modified_nanos: u128) -> String {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("agent-radar-host-{:012x}{}", hash & 0xffff_ffff_ffff, crate::platform_paths::exe(""))
+    format!("{HOST_COPY}{:012x}{}", hash & 0xffff_ffff_ffff, crate::platform_paths::exe(""))
+}
+
+/// The name `launch_host` gives the copy of `exe` as it is now.
+fn host_copy(exe: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(exe)?;
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    Ok(host_copy_name(meta.len(), modified))
 }
 
 /// Copies the executable into `<base>\bin` (once per build) and starts the copy, so
 /// rebuilding or replacing Radar never fails because a host is running from it.
 fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
-    let meta = std::fs::metadata(&cfg.exe)?;
-    let modified = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = host_copy(&cfg.exe)?;
     let bin = cfg.base_dir.join("bin");
     std::fs::create_dir_all(&bin)?;
-    let name = host_copy_name(meta.len(), modified);
     let target = bin.join(&name);
     if !target.is_file() {
         let tmp = bin.join(format!("{name}.{}.tmp", std::process::id()));
@@ -966,7 +1047,7 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         // Without an `.exe` suffix (Unix) the suffix test is empty, so a racing launch's `<copy>.<pid>.tmp` is excluded here.
-        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(crate::platform_paths::exe("").as_str()) && !name.ends_with(".tmp") {
+        if name != keep && name.starts_with(HOST_COPY) && name.ends_with(crate::platform_paths::exe("").as_str()) && !name.ends_with(".tmp") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1282,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_never_sends_a_launch_to_a_busy_host_from_another_build() {
+    fn a_cloud_view_asks_nothing_of_a_busy_host_from_another_build() {
         let host = FakeHost::start(None, true);
         let client = host.client();
         let run = Some("0123456789abcdef0123456789abcdef");
@@ -1291,10 +1372,10 @@ mod tests {
             assert_eq!(err.code, "launch_unsupported");
         }
         assert!(host.ops().is_empty());
-        let err = client.preflight_launch("cloud", &Default::default()).unwrap_err();
-        assert_eq!(err.code, "host_build_mismatch");
-        assert_eq!(client.spawn_resume("cloud", "C:\\w", None, run, 80, 24).unwrap_err(), err);
-        assert_eq!(host.ops(), ["hello", "list", "hello", "shutdown"]);
+        // Its own host cannot start here (the executable is missing), and the shared one does not stand in for it.
+        assert_eq!(client.spawn_resume("cloud", "C:\\w", None, run, 80, 24).unwrap_err(), TermError::unavailable());
+        assert_eq!(client.spawn("cloud", "C:\\w", None, 80, 24).unwrap_err(), TermError::bad_resume());
+        assert!(host.ops().iter().all(|op| op == "hello" || op == "list"), "{:?}", host.ops());
     }
 
     #[test]

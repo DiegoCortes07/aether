@@ -49,6 +49,7 @@ Desde una consola puedes consultar/instalar/desinstalar/actualizar la lectura op
 |---|---|---|
 | Estado del host | Windows: `%LOCALAPPDATA%\agent-radar\terminal-host`; Linux: `$XDG_STATE_HOME/aether/terminal-host` (por defecto `~/.local/state/aether/terminal-host`). | `host.json` contiene PID, puerto, protocolo y token aleatorio. Trátalo como secreto local: no lo copies, publiques ni borres para “reiniciar”. |
 | Copia del ejecutable | `bin/agent-radar-host-*` bajo el directorio anterior. | Permite que el host sobreviva al cierre de la TUI; la TUI puede reemplazarlo cuando no tiene procesos activos. |
+| Hosts de vistas de la nube | `views/agent-radar-host-*` bajo el mismo directorio, uno por ejecutable. | Cada carpeta tiene su `host.json` y su copia. Al abrir una vista se borran las de ejecutables anteriores cuyo host ya no existe. |
 | `AGENT_RADAR_TERMINAL_DIR` | Ruta base alternativa para `host.json`, bloqueo y copias del host. | Configúrala antes de abrir la TUI; cliente y host deben usar la misma ruta. No apuntes dos usuarios/equipos a una carpeta compartida. |
 | `AGENT_RADAR_TERMINAL_IDLE_MS` | Milisegundos; predeterminado `60000`. | Ajusta espera para que un host sin clientes ni procesos salga. No mata terminales activas. |
 | `AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE=1` | Solo entorno del host. | Arranca el shell sin perfiles del usuario (PowerShell profile, `.bashrc` o archivos Zsh aplicables); puede cambiar `PATH` o comportamiento esperado. |
@@ -74,11 +75,13 @@ Si el cliente o la TUI se cierran, el host y las terminales alojadas pueden cont
 
 ### Entrar en la terminal de un encargo de Compute
 
-Abre la terminal asociada al encargo desde su fila. No es una consola remota de uso general. El programa interno `cloud` no aparece en el selector. Solo admite `spawn` con `resume` igual al identificador del encargo (32 dígitos hexadecimales en minúsculas). El host ejecuta su propio binario con `--aether-cloud-terminal <run>`, sin opciones de lanzamiento ni variables adicionales del solicitante.
+Abre la terminal asociada al encargo desde su fila. No es una consola remota de uso general. El programa interno `cloud` no aparece en el selector. Solo admite `spawn` con `resume` igual al identificador del encargo (32 dígitos hexadecimales en minúsculas). La vista se abre en un host propio del ejecutable en uso, no en el compartido: ese host ejecuta su binario con `--aether-cloud-terminal <run>`, sin opciones de lanzamiento. Así, la vista entiende el registro que escribió la ventana aunque el host compartido venga de otra compilación.
 
 Dos aperturas del mismo encargo desde la misma carpeta reutilizan la terminal activa. El host comprueba el enlace y la carpeta antes de crear el proceso, incluso si dos clientes lo solicitan a la vez. Si la carpeta no coincide, rechaza la apertura.
 
-El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Si hay terminales abiertas en un host de otra compilación que no anuncie la vista de nube, se rechaza abrir esta vista sin interrumpir esas terminales ni el encargo remoto.
+El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Las terminales abiertas en un host de otra compilación no impiden abrir esta vista, y no hace falta cerrarlas.
+
+Si la vista no puede abrirse, muestra el motivo y termina con un código propio (10 a 17, en `aether/compute/attach.rs`). El chat espera hasta 5 segundos a que aparezca el agente: solo entonces dice que la terminal está en la lista. Si la vista se cierra antes, da el motivo; si sigue conectando, lo avisa después.
 
 ### Reanudar una sesión desde el chat
 
@@ -121,7 +124,7 @@ El registro no contiene pantalla, tarea ni credenciales adicionales; se borra ju
 
 **Un host de otra compilación sigue sirviendo para iniciar agentes.** El `hello` de un host v2 informa además `features` (por ejemplo `missionWeb`, `permissions`, `sharedCargoTarget`, `gentleChoices`, `opencodeModel`, `cloudView`), un campo aditivo que los clientes anteriores ignoran. El cliente decide por capacidades y no por igualdad de `HOST_BUILD_ID`: un host de una compilación más nueva que anuncie la capacidad se usa tal cual, y uno de otra compilación solo se sustituye si está inactivo. Nunca se cierran terminales activas.
 
-**El modelo y el esfuerzo elegidos se aplican en cualquier host v2**, también en uno ocupado de otra compilación. La comprobación previa (`preflight_launch`) usa la misma matriz de capacidades que el inicio real: las incompatibilidades que no se pueden degradar (OpenCode, la vista de nube, Gentle Shell sin su handoff y los modos de permisos al reanudar) se detectan antes de mostrar el selector de modelo o de confirmar, no después de crear y deshacer un worktree.
+**El modelo y el esfuerzo elegidos se aplican en cualquier host v2**, también en uno ocupado de otra compilación. La comprobación previa (`preflight_launch`) usa la misma matriz de capacidades que el inicio real: las incompatibilidades que no se pueden degradar (OpenCode, Gentle Shell sin su handoff y los modos de permisos al reanudar) se detectan antes de mostrar el selector de modelo o de confirmar, no después de crear y deshacer un worktree.
 
 Si el host ocupado no anuncia una capacidad degradable, el inicio se adapta sin cerrar sus terminales y el selector lo avisa antes de elegir: sin el directorio de Cargo compartido el agente compila en su propio target, y sin `missionWeb` la CLI no recibe la política web (la tarea sí conserva la instrucción de la política web y el resultado de la misión lo avisa). En ambos reintentos se conservan el modelo, el esfuerzo y el perfil elegidos. Gentle Shell conserva además el perfil, el modelo y el esfuerzo elegidos por su handoff en hosts v2 etiquetados, enviándolos por la misma conexión sin reiniciar el host ni reenviar el inicio si se desconecta.
 

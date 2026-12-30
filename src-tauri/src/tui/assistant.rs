@@ -182,7 +182,7 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
 }
 
 
-/// What `HostTerminals` needs from the shared terminal host. The real one is `ClientLink` (a `TerminalClient`); a test
+/// What `HostTerminals` needs from the terminal hosts. The real one is `ClientLink` (a `TerminalClient`); a test
 /// injects a fake, because a unit test never starts a host process.
 pub(super) trait HostLink: Send + Sync {
     /// True when a host is already up. Never starts one.
@@ -219,22 +219,16 @@ pub(super) trait HostLink: Send + Sync {
 /// `aether-tui` too), with its state in `host.json` under `terminal::base_dir()`.
 struct ClientLink {
     client: TerminalClient,
-    base: PathBuf,
 }
 
 impl ClientLink {
     fn system() -> Self {
-        let client = TerminalClient::new(ClientConfig::for_app(), Arc::new(|_| {}));
-        Self { client, base: terminal::base_dir() }
+        Self { client: TerminalClient::new(ClientConfig::for_app(), Arc::new(|_| {})) }
     }
 }
 
 impl HostLink for ClientLink {
-    fn running(&self) -> bool {
-        if self.client.host_pid().is_some() { return true; }
-        let Some(info) = protocol::read_host_info(&terminal::host_file(&self.base)) else { return false };
-        terminal::client::probe_host(&info)
-    }
+    fn running(&self) -> bool { self.client.running() }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.client.list() }
     fn link(&self, host: &str, session: &str) -> Result<(), TermError> { self.client.link(host, session) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {

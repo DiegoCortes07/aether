@@ -53,8 +53,8 @@ impl Watch {
                         break;
                     }
                     let next = (|| {
-                        let session = client.list().ok()?.into_iter().find(|s| {
-                            s.id == id && s.started_ms == started && visible(s, &hidden)
+                        let session = client.session(&id).ok().filter(|s| {
+                            s.started_ms == started && visible(s, &hidden)
                         })?;
                         if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                             return None;
