@@ -754,7 +754,16 @@ fn a_job_is_followed_until_its_machine_closes_it() {
     let repo = Checkout::new(&SystemRunner, &cloud.pc);
     let end = cloud.with(|io| follow(&mut db, &repo, &cloud.project, r.id(), &Io { events: Some(&events), ..*io })).unwrap();
     let End::Done(r) = end else { panic!("it ended") };
-    assert!(events.snapshot().is_empty(), "an older node is not asked for steps");
+    let kinds: Vec<_> = events.snapshot().into_iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [crate::model::Kind::SessionStart, crate::model::Kind::TurnEnd],
+        "an older node still shows up in the sidebar without step events"
+    );
+    assert!(
+        !cloud.seen.borrow().iter().any(|op| op.starts_with("agent_steps")),
+        "an older node is not asked for steps"
+    );
     assert_eq!(r.outcome, Some(Outcome::Passed));
     assert!(cloud.now.get() - begun >= 40 * MINUTES);
     let said = cloud.said.borrow();

@@ -1771,7 +1771,7 @@ fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and
     assert_eq!(vm.launch_accepts(), None, "a VM choice always confirms through its typed cloud card");
     let launched = vm.launch_enter().expect("final step returns the selected model with VirtualMachine location");
     assert_eq!(launched.location, Location::VirtualMachine);
-    assert_eq!(launched.model, "claude-opus-5-6");
+    assert_eq!(launched.model, "claude-sonnet-5-5");
     assert_eq!(launched.program.as_deref(), Some("claude"));
 
     // Switching agents after choosing Máquina virtual preserves VirtualMachine and walks Gentle Shell's 3 steps.
