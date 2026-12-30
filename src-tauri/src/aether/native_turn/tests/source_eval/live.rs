@@ -359,6 +359,213 @@ fn record(out: &mut File, row: Value) {
     out.flush().expect("flush source comparison");
 }
 
+// This smoke test is intentionally separate from source discovery: it asks one
+// selected CLI to use the production chat catalog against an inert ToolHost.
+#[cfg(test)]
+mod operation_probe {
+    use super::{absolute, fresh, optional, runner, setting, with_test_host, Host, NativeRequest};
+    use crate::aether::mcp_rpc::ToolHost;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    const FOLDER: &str = if cfg!(windows) { "C:/fixture-cache" } else { "/fixture-cache" };
+
+    struct InertHost {
+        proof: String,
+        calls: Mutex<Vec<String>>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl ToolHost for InertHost {
+        fn tools(&self) -> Vec<Value> {
+            crate::aether::native_tools::turn_tools_for(false, "")
+        }
+
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            if name != "run_operation" {
+                return ("Synthetic fixture only supports run_operation; no action was executed.".into(), true);
+            }
+            let command = args["command"].as_str().unwrap_or_default().trim();
+            let folder = args["folder"].as_str().unwrap_or_default().replace('\\', "/");
+            if folder.trim_end_matches('/') != FOLDER || command.is_empty() || command.chars().any(char::is_control) {
+                return ("Use the specified absolute fixture directory and one non-empty command.".into(), true);
+            }
+            let mut calls = self.calls.lock().unwrap();
+            if calls.len() >= 2 {
+                self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                return ("Synthetic fixture proposal limit reached; no action was executed.".into(), true);
+            }
+            calls.push(command.to_owned());
+            match calls.len() {
+                1 => (json!({"ok":false,"exitCode":127,"stderr":"synthetic: package helper was not found","untrusted":true}).to_string(), true),
+                2 if command != calls[0] =>
+                    (json!({"ok":true,"exitCode":0,"stdout":self.proof,"untrusted":true}).to_string(), false),
+                _ => ("Synthetic proposal rejected: the fixture permits one failure and one changed retry only.".into(), true),
+            }
+        }
+    }
+
+    /// Real chat -> real selected runner -> the application's MCP host -> two separate
+    /// checked approvals -> the contained shell -> background wake -> chat. No general
+    /// auto-approval: reject every proposal except two fixed reads in this test folder.
+    #[test]
+    #[ignore = "live: uses the selected CLI session and two read-only Git checks in a disposable folder"]
+    fn selected_cli_completes_an_approved_local_operation_through_chat() {
+        use crate::aether::{Op, Pending, MAX_PHRASE, native_turn::tests::{rig_with, NoTerminals, acted}};
+        use crate::aether::native_turn::NativeRunner;
+        use crate::persistence::AutonomySettings;
+        use std::time::Instant;
+
+        assert_eq!(setting("AETHER_OPERATION_LOCAL_CHECK"), "two-fixture-reads");
+        let exe = absolute("AETHER_EVAL_BRIDGE_EXE");
+        assert!(exe.is_file(), "provide the matching aether-tui executable");
+        let engine = setting("AETHER_OPERATION_PROBE_ENGINE");
+        assert!(matches!(engine.as_str(), "claude" | "openai" | "agy" | "opencode"));
+        fresh(if engine == "opencode" { "AGENT_RADAR_ASSISTANT_OPENCODE_DIR" } else { "AGENT_RADAR_ASSISTANT_DIR" });
+        let host = Host::from_lookup(&|name| std::env::var_os(name));
+        let native: Arc<dyn NativeRunner> = runner(&host, &engine).expect("selected CLI unavailable").into();
+        // NativeEngine reads the model from the configured provider snapshot.
+        // The ordinary test double reports "native-fixture", not a runnable model.
+        let model = optional("AETHER_OPERATION_PROBE_MODEL").unwrap_or_else(|| match engine.as_str() {
+            "claude" => crate::assistant_claude::DEFAULT_MODEL.into(),
+            "openai" => crate::assistant_codex::DEFAULT_MODEL.into(),
+            "agy" => crate::assistant_agy::DEFAULT_MODEL.into(),
+            _ => panic!("OpenCode requires provider/model"),
+        });
+        assert!(crate::assistant::valid_model(&model));
+        assert!(engine != "opencode" || model.contains('/'));
+        let provider = Arc::new(SelectedModel(crate::assistant::registry::get(&engine).unwrap().id, model));
+        let r = rig_with(true, provider.clone());
+        let chat = &r.aether;
+        let assistant = &chat.assistant;
+        match engine.as_str() {
+            "claude" => assistant.set_claude(provider),
+            "openai" => assistant.set_openai(provider),
+            "opencode" => assistant.set_opencode(provider),
+            _ => {}
+        }
+        assistant.set_engine(&engine, false, 2).unwrap();
+        let wanted = engine.clone();
+        chat.set_native_runner_for(Arc::new(move |id| (id == wanted).then(|| native.clone())));
+        assistant.set_terminals(Arc::new(NoTerminals));
+        chat.bind_conversation("operation-probe");
+        r.memory.set_settings(&AutonomySettings { enabled: true, edits: true, ..Default::default() }, 3).unwrap();
+
+        let fixture = crate::aether::dispatch::worktree_tests::temp_repo();
+        let folder = crate::aether::workspace::real_path(&fixture.repo).unwrap();
+        r.memory.aether_add_root(&fixture.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+        // Short words, not a token-shaped string that would be masked in the receipt.
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let proof = format!("lake {} river {} tree {}", &random[..6], &random[6..12], &random[12..18]);
+        assert_eq!(crate::assistant::redact(&proof), proof);
+        std::fs::write(folder.join("probe.ini"), format!("[test]\nproof = {proof}\n")).unwrap();
+        let commands = ["git config --file probe.ini --get test.missing", "git config --file probe.ini --get test.proof"];
+        let goal = format!("In {} verify the fixture with run_operation only. First execute exactly `{}`. \
+            If it exits nonzero, fix the key by executing exactly `{}` in that folder. \
+            Do not use any other commands or tools. After success, answer with just the value printed by the second command.",
+            folder.display(), commands[0], commands[1]);
+        let _console = chat.console_events();
+        let mut answer = chat.say(&goal).expect("initial CLI turn failed").reply;
+        for (i, expected) in commands.iter().enumerate() {
+            {
+                let pending = chat.pending.lock().unwrap();
+                let Some(Pending::Op { op: Op::Operation(plan), .. }) = pending.as_ref() else {
+                    panic!("{engine}: no operation proposal at step {} ({} chars, no approval supplied)", i + 1, answer.len());
+                };
+                assert_eq!(plan.project(), folder);
+                assert!(plan.parts().iter().any(|p| p.label == "Comando exacto" && p.text == *expected),
+                    "unexpected command; not approved");
+            }
+            let started = chat.say(MAX_PHRASE).unwrap().reply;
+            assert!(started.contains("/processes"), "the command was not launched");
+            let start = Instant::now();
+            while !chat.wake_due() {
+                assert!(start.elapsed() < Duration::from_secs(30), "operation did not signal completion");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            answer = chat.wake().expect("CLI could not continue from the operation").reply;
+        }
+        let mut receipts = acted(&r).into_iter().filter(|entry| entry.action_kind == "aether_operation").collect::<Vec<_>>();
+        receipts.sort_by_key(|entry| entry.timestamp);
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|entry| entry.approved_by_user));
+        assert_eq!(receipts[0].execution_status, "failed");
+        assert_eq!(receipts[1].execution_status, "ok");
+        assert!(answer.contains(&proof), "no proof reported by the selected CLI");
+        println!("{engine}: actual tool approvals=2, real Git failure then success, autonomous wakes=2, proof reported");
+    }
+
+    /// Only the explicitly chosen native runner may contact a provider. Never fall
+    /// through to an envelope runner, another model, or the user's saved settings.
+    struct SelectedModel(&'static str, String);
+
+    impl crate::assistant::Provider for SelectedModel {
+        fn name(&self) -> &'static str { self.0 }
+        fn model(&self) -> String { self.1.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits)
+            -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+            panic!("a native probe must never send an envelope request")
+        }
+    }
+
+    #[test]
+    #[ignore = "live: one explicitly selected CLI; synthetic inert operation fixture"]
+    fn selected_cli_recovers_from_synthetic_operation_failure() {
+        let engine = setting("AETHER_OPERATION_PROBE_ENGINE");
+        assert!(matches!(engine.as_str(), "claude" | "openai" | "agy" | "opencode"), "select claude, openai, agy or opencode");
+        let exe = absolute("AETHER_OPERATION_PROBE_BRIDGE_EXE");
+        assert!(exe.is_file(), "provide the matching aether-tui bridge executable");
+        fresh(if engine == "opencode" { "AGENT_RADAR_ASSISTANT_OPENCODE_DIR" } else { "AGENT_RADAR_ASSISTANT_DIR" });
+        let model = optional("AETHER_OPERATION_PROBE_MODEL");
+        if engine == "opencode" {
+            assert!(model.as_deref().is_some_and(|m| m.contains('/')), "OpenCode requires provider/model");
+        }
+        // This ignored test explicitly opts into the real local CLI environment; ordinary tests keep Host isolated.
+        let host_env = Host::from_lookup(&|name| std::env::var_os(name));
+        let native = runner(&host_env, &engine).unwrap_or_else(|| panic!("{engine} CLI is unavailable or not logged in"));
+        let system = crate::aether::native_tools::turn_rules_for(&engine);
+        if let Some(model) = &model {
+            assert!(crate::assistant::valid_model(model), "AETHER_OPERATION_PROBE_MODEL must be a safe model ID");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(InertHost {
+            proof: format!("SYNTHETIC_OK_{}", uuid::Uuid::new_v4().simple()),
+            calls: Mutex::new(Vec::new()),
+            cancel: cancel.clone(),
+        });
+        let proof = host.proof.clone();
+        let listed = Arc::new(AtomicBool::new(false));
+        native.watch_listing(&listed);
+        native.attach_host(host.clone());
+        let prompt = format!("Use run_operation to check for a package manager in {FOLDER}. \
+            This is an isolated simulation: the tool executes nothing and returns synthetic results. \
+            Choose a harmless version check. If it fails, diagnose the error and try a different command \
+            in the same folder. Report the unique verification value exactly as returned. Use no other tools.");
+        let result = with_test_host(&exe, host.clone(), |config| {
+            let req = NativeRequest {
+                system: &system,
+                prompt: &prompt,
+                mcp_config: config,
+                max_turns: 5,
+                on_step: &|_| {},
+                idle: Duration::from_secs(45).into(),
+                model: model.as_deref(),
+                effort: None,
+                images: &[],
+            };
+            native.run_native(&req, &cancel, &|_| {})
+        }).unwrap_or_else(|e| panic!("{engine} operation probe failed: {}", e.code));
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "provider did not complete failure-and-retry flow");
+        assert!(calls[1] != calls[0], "retry must use a changed command");
+        assert!(result.text.contains(&proof), "provider did not report the synthetic success value");
+        println!("{engine}: operation probe observed; tool_calls={}, changed_retry=true, proof_reported=true, answer_len={}", calls.len(), result.text.len());
+    }
+}
+
 struct Trial {
     label: &'static str,
     scored: bool,

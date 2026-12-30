@@ -68,4 +68,40 @@ cargo test --lib eval_live_answers_a_battery_with_one_claude_model -- --ignored 
 
 No compartas archivos en bruto. Al interpretar los resultados, identifica la ruta que se ejecutó, datos disponibles y herramientas llamadas; contrasta las respuestas con los criterios sin saber qué lado las generó. Si faltan métricas, anota «sin datos». Un recuento alto de palabras o una latencia baja no equivale a una respuesta correcta.
 
+## Prueba optativa de herramientas con una CLI real
+
+`selected_cli_recovers_from_synthetic_operation_failure` comprueba, con **una sola CLI seleccionada**, que el modelo ve las herramientas y reglas de chat de Aether y puede adaptar una operación después de un error sintético. Está ignorada en la suite ordinaria; puede consumir cuota y usa la sesión configurada de esa CLI. No es una prueba de los demás proveedores ni una comparación de modelos.
+
+La herramienta visible es `run_operation`, pero el host de prueba es inerte: no ejecuta comandos, no ofrece un proyecto, una sesión ni contexto real, y rechaza cualquier otra herramienta. Devuelve una falla de ejemplo y, solo ante un comando distinto en el segundo intento, un resultado sintético con un valor de verificación único. Ese valor no aparece en el prompt. El informe de consola guarda solo motor, cantidad de llamadas, si hubo reintento distinto, si se informó el valor y longitud de respuesta; no guarda argumentos ni texto del modelo.
+
+Desde `src-tauri/`, y solo después de revisar el caso y decidir el presupuesto de la cuenta:
+
+```powershell
+$env:AETHER_OPERATION_PROBE_ENGINE = 'claude' # uno: claude, openai, agy u opencode
+$env:AETHER_OPERATION_PROBE_BRIDGE_EXE = 'C:\ruta\a\aether-tui.exe' # binario local compatible
+# Rutas absolutas nuevas y distintas en cada ejecución, fuera de tu proyecto:
+$env:AGENT_RADAR_ASSISTANT_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+$env:AGENT_RADAR_ASSISTANT_OPENCODE_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+# En OpenCode es obligatorio «proveedor/modelo». En los demás es opcional.
+Remove-Item Env:AETHER_OPERATION_PROBE_MODEL -ErrorAction SilentlyContinue
+# $env:AETHER_OPERATION_PROBE_MODEL = 'identificador-de-modelo'
+cargo test --lib selected_cli_recovers_from_synthetic_operation_failure -- --ignored --nocapture --test-threads=1
+```
+
+`openai` selecciona Codex. El binario debe corresponder al checkout probado y existir; la CLI seleccionada debe estar instalada, disponible en `PATH` y autenticada en su entorno local. El caso no instala nada ni inspecciona catálogos de modelos. Hay un límite de cinco turnos del proveedor y el fixture solo acepta un primer fallo y un reintento cambiado. Repite el comando cambiando **un** motor cada vez para la cobertura real de las cuatro CLI; la omisión, falta de sesión o error de cuota no acredita cobertura.
+
+### Recorrido completo: confirmaciones, Git y reanudación
+
+`selected_cli_completes_an_approved_local_operation_through_chat` usa el chat de Aether y la sesión de **una** CLI. A diferencia de la prueba inerte, ejecuta dos lecturas locales de Git. En un repositorio temporal genera un valor desconocido por el modelo. El primer comando busca una clave inexistente; el segundo lee la clave correcta. Comprueba las dos aprobaciones independientes, los registros de fallo y éxito, la reanudación del chat después de cada proceso y que el modelo devuelva el valor real. Rechaza cualquier otro comando o carpeta. No actives esta prueba sin permiso para usar la sesión y su cuota.
+
+Usa la misma selección de motor y binario que arriba. Elige carpetas nuevas para cada ejecución y una raíz temporal local permitida por Aether (en Windows, fuera de `AppData`):
+
+```powershell
+$env:AETHER_OPERATION_LOCAL_CHECK = 'two-fixture-reads'
+$env:AETHER_EVAL_BRIDGE_EXE = $env:AETHER_OPERATION_PROBE_BRIDGE_EXE
+$env:AGENT_RADAR_ASSISTANT_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+$env:AGENT_RADAR_ASSISTANT_OPENCODE_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+cargo test --lib selected_cli_completes_an_approved_local_operation_through_chat -- --ignored --nocapture --test-threads=1
+```
+
 [Desarrollo](../development.md) · [Verificación focalizada](../focused-verification.md) · [Índice](../README.md)
