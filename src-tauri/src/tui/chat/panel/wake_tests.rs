@@ -1,6 +1,11 @@
 //! The turns nobody wrote (`Panel::wake`): the model goes on by itself once nothing of the user's waits.
 use super::*;
 use crate::aether::questionnaire::{Choice as Answer, Form, Question as Asked};
+use crate::aether::{dispatch::worktree_tests::temp_repo, workspace::SystemRunner, Aether};
+use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+use crate::monitor::Monitor;
+use crate::persistence::{AutonomySettings, Memory};
+use crate::store::EventStore;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
@@ -150,4 +155,71 @@ fn one_that_fails_says_so_once() {
     assert_eq!(engine.turns(), [ALONE]);
     let errors = panel.log().entries().filter(|entry| matches!(entry, Entry::Error(why) if why.contains("sin conexión"))).count();
     assert_eq!(errors, 1);
+}
+
+/// A model that answers from a script. It is asked no more than the script says.
+struct Script { answers: Mutex<VecDeque<String>>, read: Mutex<Vec<String>> }
+
+impl Provider for Script {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "script".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.read.lock().unwrap().push(prompt.to_owned());
+        let response = self.answers.lock().unwrap().pop_front().ok_or_else(|| AssistantError::new("script", "nothing else to say"))?;
+        Ok(ProviderReply { response, model: "script".into(), usage: None })
+    }
+}
+
+/// Everything the user is promised, with the app's own engine and panel and a real process; only the model is a script. Its
+/// answer does not end the work, the user goes on talking, and when the process falls the chat says why by itself.
+#[test]
+fn the_whole_chat_goes_on_by_itself_when_the_process_it_left_running_falls() {
+    const WHY: &str = "Se cayó: al chat 12 le falta la fecha.";
+    let tree = temp_repo();
+    let project = &tree.repo;
+    // It works until somebody leaves a file next to it.
+    std::fs::write(project.join("server.js"), "const fs = require('fs'); console.log('exportando');
+setInterval(() => { if (fs.existsSync('fall')) { console.error('chat 12: sin fecha'); process.exit(3); } }, 50);").unwrap();
+    let says = |text: &str| serde_json::json!({ "say": text }).to_string();
+    let call = serde_json::json!({"calls": [{"tool": "project_process", "args": {"folder": project, "command": "node server.js"}}]}).to_string();
+    let model = Arc::new(Script { answers: Mutex::new(VecDeque::from([call, says("Sigue en marcha."), says(WHY)])), read: Mutex::default() });
+
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    memory.set_settings(&AutonomySettings { enabled: true, edits: true, ..Default::default() }, 1).unwrap();
+    memory.aether_add_root(&tree.root.to_string_lossy(), 1).unwrap();
+    let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(100)), model.clone(), None, Limits::default()));
+    assistant.set_memory(memory);
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let sink = Arc::new(move |e: &AetherEvent| { let _ = tx.lock().unwrap().send(e.clone()); });
+    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), sink, Arc::new(SystemRunner), Duration::from_secs(60));
+    aether.attach();
+    aether.bind_last_conversation("tui");
+    let mut panel = Panel::new(aether.clone(), rx);
+    panel.set_console_events(aether.console_events());
+    let until = |panel: &mut Panel, what: &str, done: &dyn Fn(&Panel) -> bool| {
+        let start = Instant::now();
+        loop {
+            panel.poll();
+            if done(panel) { return; }
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}: {:?}", panel.log().entries().collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let answered = |panel: &Panel, text: &str| panel.log().entries().any(|entry| matches!(entry, Entry::Aether { text: said, .. } if said.contains(text)));
+
+    panel.submit("Levanta el servidor de este proyecto con node server.js y dime si falla");
+    until(&mut panel, "no card", &|panel| !panel.busy() && panel.asking());
+    panel.submit("sí");
+    until(&mut panel, "it did not start", &|panel| !panel.busy() && !panel.asking() && aether.process_indicator().is_some());
+    panel.submit("¿cómo va?");
+    until(&mut panel, "no answer while it runs", &|panel| !panel.busy() && answered(panel, "Sigue en marcha."));
+    assert_eq!((written(&panel), model.read.lock().unwrap().len()), (3, 2));
+    std::fs::write(project.join("fall"), "").unwrap();
+    until(&mut panel, "the model never came back", &|panel| !panel.busy() && answered(panel, WHY));
+    assert_eq!(written(&panel), 3, "the user wrote nothing else");
+    let read = model.read.lock().unwrap().pop().unwrap();
+    for part in ["Levanta el servidor de este proyecto", ": terminó con código 3.", "  | chat 12: sin fecha"] { assert!(read.contains(part), "{part}: {read}"); }
+    aether.shutdown_processes();
 }
