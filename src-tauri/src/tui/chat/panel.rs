@@ -114,6 +114,8 @@ mod mcp_tests;
 mod pipelines_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake_tests;
 mod watch;
 
 /// How long the header's engine label and the model hint may go without being read again when nothing in the panel changed them.
@@ -225,6 +227,7 @@ const PLAN_LINE_OFF: &str = "Modo plan: desactivado";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
+const NOT_STARTED: &str = "no se pudo iniciar el turno";
 const STATE_IDLE: &str = "reposo";
 /// The state a turn starts in, before the engine reports one: the message was taken.
 const STATE_HEARD: &str = "escuchando";
@@ -321,6 +324,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn waiting_form(&self) -> Option<aether::questionnaire::Form> { None }
     /// One whole turn that goes on with the answers to the form `id`; `session` as in `say`. They authorize nothing.
     fn answer_form(&self, _id: u64, _replies: &[aether::questionnaire::Reply], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
+    /// Whether something the chat left running has news and nothing holds the model back (`Aether::wake_due`). Reads slots.
+    fn wake_due(&self) -> bool { false }
+    /// One whole turn that goes on with those news, with no message of the user's.
+    fn wake(&self) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn reopen_launch_selection(&self, _id: &str) -> bool { false }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
@@ -483,6 +490,8 @@ impl Engine for aether::Aether {
     fn answer_form(&self, id: u64, replies: &[aether::questionnaire::Reply], session: Option<&str>) -> Result<(), String> {
         aether::Aether::answer_form(self, id, replies, session, None).map(drop).map_err(|e| e.message)
     }
+    fn wake_due(&self) -> bool { aether::Aether::wake_due(self) }
+    fn wake(&self) -> Result<(), String> { aether::Aether::wake(self).map(drop).map_err(|e| e.message) }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn reopen_launch_selection(&self, id: &str) -> bool { aether::Aether::reopen_launch_selection(self, id) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
@@ -1937,16 +1946,41 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         !said.is_empty()
     }
 
-    /// Starts `work` on the one background thread (`aether-turn`). False when the thread could not be started (said in
-    /// the log). The caller has already refused a second one.
+    /// Starts what the user asked for on the one background thread. False when it could not be started (said in the log).
+    /// The caller has already refused a second one.
     fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
+        if !self.run_turn(engine, state, work) { return false; }
+        // The options the last answer left no longer wait (chat-decision-selector S2d). A message that chose one lights its
+        // button right after (`send_now`).
+        self.log.close_options(None);
+        self.rendered.take();
+        self.scroll.set(0);
+        true
+    }
+
+    /// What the model goes on with alone (`Engine::wake`), once nothing of the user's waits: no turn, no queued message, no
+    /// question and no form. It is nobody's message, so none is shown, the options of the last answer stay open and a view
+    /// that is scrolled up stays where it was.
+    fn wake(&mut self) -> bool {
+        if self.turn.is_some() || !self.queue.is_empty() || self.question_waits() || self.form.is_some() { return false; }
+        // A thread that could not start is tried again when something else happened, not on every tick.
+        if matches!(self.log.entries.back(), Some(Entry::Error(why)) if why == NOT_STARTED) { return false; }
+        let Some(engine) = self.engine.clone().filter(|engine| engine.wake_due()) else { return false };
+        let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
+        self.run_turn(engine, "pensando", |engine| engine.wake().map(|()| Finished::default()));
+        self.keep_scrolled_rows(rows);
+        true
+    }
+
+    /// Runs `work` as a turn on the one background thread (`aether-turn`).
+    fn run_turn(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
         let (tx, done) = channel();
         let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
             let _ = tx.send(work(&*engine));
         }) {
             Ok(handle) => handle,
             Err(_) => {
-                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
+                self.log.push(Entry::Error(NOT_STARTED.into()));
                 return false;
             }
         };
@@ -1954,14 +1988,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.state = state;
         self.origins.reset_turn();
         (self.frame, self.cancelling, self.running) = (0, false, Default::default());
-        // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
-        // chose one lights its button right after (`send_now`).
-        self.log.close_options(None);
-        // ...nor do the replies it suggested (chat-suggested-replies): the user already said something.
+        // The replies the last answer suggested (chat-suggested-replies) are about what was said before this turn.
         self.log.close_suggestions();
         self.log.follow_turn(true);
         self.rendered.take();
-        self.scroll.set(0);
         self.turn = Some(Turn {
             step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
             resendable: false, choosing: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
@@ -3647,6 +3677,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= self.sync_question();
         changed |= self.sync_form();
         changed |= self.send_queued();
+        // What the user wrote goes first.
+        changed |= self.wake();
         // Its countdown is drawn under the conversation: the frame redraws with it, the laid out rows stay.
         let waiting = self.question.filter(|_| self.asking && self.turn.is_none()).map(|asked| Waiting::at(asked.asked_at, asked.expires_at, crate::collector::now_ms()));
         changed |= std::mem::replace(&mut self.waiting, waiting) != waiting;
