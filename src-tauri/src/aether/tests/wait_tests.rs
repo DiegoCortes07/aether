@@ -79,6 +79,24 @@ fn an_agent_that_already_finished_is_read_now_and_only_its_next_turn_is_waited_f
     assert_eq!(console.try_iter().filter(|m| matches!(m, ConsoleMessage::BackgroundSay(_))).count(), 1);
 }
 
+/// Nobody records the end of what an agent leaves in the background: a server it started may stay on for good.
+#[test]
+fn an_agent_that_left_something_running_is_read_now_too() {
+    const DONE: &str = "Terminé el informe.\n\nRAMA LISTA PARA INTEGRAR: sí";
+    for (said, minutes, waits) in [("Terminé el informe", Some(30), true), ("Terminé el informe", None, true), (DONE, Some(30), true), (DONE, None, false)] {
+        let (r, _console) = chat(&[QUIET], none());
+        r.aether.say(ASK).unwrap();
+        r.store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now_ms(), None, None));
+        r.store.push(ev(Agent::Claude, "radar-1", Kind::ToolStart, now_ms(), None, Some(r#"{"command":"npm run dev","run_in_background":true}"#)));
+        answers(&r, said);
+        let left = waits_for(&r, json!({"agent": "t-gs1", "minutes": minutes}));
+        assert!(left.contains("cerró su turno") && left.contains("Terminé el informe"), "{left}");
+        // What it left may still give it work, unless it said that it is done.
+        assert_eq!(left.contains("1 proceso en segundo plano"), said != DONE, "{left}");
+        assert_eq!((left.starts_with("Espero a "), r.aether.comes_back()), (waits, waits), "{minutes:?}: {left}");
+    }
+}
+
 #[test]
 fn the_user_stops_a_wait_and_nothing_comes_of_it() {
     let stops: [(&str, fn(&Aether)); 4] = [

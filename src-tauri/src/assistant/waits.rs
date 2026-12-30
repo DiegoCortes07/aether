@@ -38,6 +38,21 @@ pub(crate) fn pending(events: &[AgentEvent], session: &str, now: u64) -> Waits {
     pending_sorted(&own, now)
 }
 
+/// `pending` for an agent whose turn closed: what may still give it work. `last_ts`: when its session last did something.
+/// Nothing records the end of a background process, so it stops counting once its agent declares the work done, or a good
+/// while later.
+pub(crate) fn unfinished(events: &[AgentEvent], session: &str, last_ts: u64, now: u64) -> Waits {
+    let mut left = pending(events, session, now);
+    let recent = now.saturating_sub(last_ts) <= LIVE_WINDOW_MS;
+    if !recent || closing(events, session).is_some_and(AgentEvent::declares_task_done) { left.processes = 0; }
+    left
+}
+
+/// The last thing the agent of `session` said.
+pub(crate) fn closing<'a>(events: &'a [AgentEvent], session: &str) -> Option<&'a AgentEvent> {
+    events.iter().filter(|e| e.session_id == session && e.kind == Kind::Message && e.actor_id.is_none()).max_by_key(|e| e.ts)
+}
+
 /// The mission roster already groups and sorts root events; avoid rescanning the whole board per row.
 pub(crate) fn pending_sorted(own: &[&AgentEvent], now: u64) -> Waits {
     let mut open: Vec<(String, u64)> = Vec::new();

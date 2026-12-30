@@ -79,6 +79,21 @@ fn what_it_left_running_has_some_time_to_give_it_another_turn() {
     assert_eq!(heard.says(), "cerró su turno y espera 1 subagente");
 }
 
+/// A process it launched for the background in that turn.
+fn left_on() -> AgentEvent { with(Kind::ToolStart, 1_500, |e| e.text = Some(r#"{"command":"npm run dev","run_in_background":true}"#.into())) }
+
+/// Its last words: that the work is done.
+fn declares() -> AgentEvent { with(Kind::Message, 1_900, |e| e.text = Some("Listo.\n\nRAMA LISTA PARA INTEGRAR: sí".into())) }
+
+#[test]
+fn a_server_left_on_by_an_agent_that_is_done_holds_nobody_back() {
+    let left = worked(vec![left_on(), event(Kind::TurnEnd, 2_000)]);
+    assert_eq!(news(&left, 2_999), None);
+    assert_eq!(news(&left, 3_000), Some(News::Rested { asks: false, left: left_running::Waits { subagents: 0, processes: 1 } }));
+    let done = worked(vec![left_on(), declares(), event(Kind::TurnEnd, 2_000)]);
+    assert_eq!((news(&done, 2_099), news(&done, 2_100)), (None, Some(RESTED)));
+}
+
 #[test]
 fn a_question_an_interruption_and_an_error_are_news_and_a_permission_is_not() {
     let asks = worked(vec![with(Kind::ToolStart, 2_000, |e| e.tool = Some("request_user_input".into()))]);
@@ -147,12 +162,17 @@ fn an_agent_at_rest_says_how_it_stands_and_one_at_work_does_not() {
     let rest = |events: Vec<AgentEvent>| News::at_rest(&assistant::session_rows(&events)[0], &events, 5_000);
     assert_eq!(rest(worked(vec![])), None);
     assert_eq!(rest(worked(vec![event(Kind::PermissionRequest, 2_000)])), None);
-    assert_eq!(rest(worked(vec![event(Kind::TurnEnd, 2_000)])), Some(RESTED));
-    assert_eq!(rest(worked(vec![event(Kind::Error, 2_000)])), Some(News::Failed));
-    assert_eq!(rest(worked(vec![event(Kind::SessionEnd, 2_000)])), Some(News::Ended));
-    assert_eq!(rest(worked(vec![with(Kind::ToolStart, 2_000, |e| e.tool = Some("AskUserQuestion".into()))])), Some(News::Asking));
-    let left = vec![with(Kind::SubagentStart, 1_500, |e| e.call_id = Some("a1".into())), event(Kind::TurnEnd, 2_000)];
-    assert_eq!(rest(worked(left)), None, "its sub-agents still work");
+    assert_eq!(rest(worked(vec![event(Kind::TurnEnd, 2_000)])), Some((RESTED, false)));
+    assert_eq!(rest(worked(vec![event(Kind::Error, 2_000)])), Some((News::Failed, false)));
+    assert_eq!(rest(worked(vec![event(Kind::SessionEnd, 2_000)])), Some((News::Ended, false)));
+    assert_eq!(rest(worked(vec![with(Kind::ToolStart, 2_000, |e| e.tool = Some("AskUserQuestion".into()))])), Some((News::Asking, false)));
+    // What it left running may give it another turn.
+    let sub_agent = with(Kind::SubagentStart, 1_500, |e| e.call_id = Some("a1".into()));
+    for (left, words) in [(sub_agent, "cerró su turno y espera 1 subagente"), (left_on(), "cerró su turno y espera 1 proceso en segundo plano")] {
+        let (news, goes_on) = rest(worked(vec![left, event(Kind::TurnEnd, 2_000)])).unwrap();
+        assert_eq!((news.says().as_str(), goes_on), (words, true));
+    }
+    assert_eq!(rest(worked(vec![left_on(), declares(), event(Kind::TurnEnd, 2_000)])), Some((RESTED, false)));
 }
 
 #[test]
