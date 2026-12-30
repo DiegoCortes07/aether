@@ -5344,7 +5344,7 @@ impl Aether {
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
         let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
-        format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now, self.goes_on_alone()),
+        format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background_text(now),
             self.waits.world_text(self.conversation_key().as_ref(), now), self.integrator_world_missions(), budget,
             world::world_with_waits_and_rows(&input, &waits, precomputed_rows, scope))
     }
@@ -6902,7 +6902,7 @@ impl Aether {
             Op::Publish(p) => p.folder.to_string_lossy().into_owned(),
             _ => op.target(),
         };
-        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms()) {
+        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms(), self.origin().chat_id()) {
             Ok(ticket) => ticket,
             Err(why) => return format!("No pude hacerlo: {why}"),
         };
@@ -6982,8 +6982,9 @@ impl Aether {
             };
             // One the user stopped leaves nothing to go on with.
             let stopped = publication.as_ref().is_some_and(|task| task.stopping());
-            // An integration already says how it ended on its own card.
-            let shown = !publishes && feed.as_ref().is_some_and(|f| f.summary(&text));
+            // An integration already says how it ended on its own card, in the chat that has it.
+            let here = engine.upgrade().is_none_or(|aether| aether.is_open(&origin));
+            let shown = !publishes && here && feed.as_ref().is_some_and(|f| f.summary(&text));
             Aether::tell(&engine, (!shown).then_some(&sink), Some(&*memory), &origin, text, (!stopped).then_some(""));
         });
         if spawned.is_err() {

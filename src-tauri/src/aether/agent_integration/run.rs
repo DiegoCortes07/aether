@@ -127,11 +127,12 @@ impl Aether {
             }
         }
         let engine = self.me.get().and_then(|weak| weak.upgrade()).ok_or("el chat no está conectado al ejecutor")?;
+        let (conversation, origin) = (self.conversation_key(), self.origin());
         let mut tickets = Vec::new();
         for p in &plan.projects {
             let Some(work) = &p.operation else { continue };
             let target = work.repo.to_string_lossy();
-            let ticket = self.background.start(op.kind(), &target, &work.summary(), crate::collector::now_ms())?;
+            let ticket = self.background.start(op.kind(), &target, &work.summary(), crate::collector::now_ms(), origin.chat_id())?;
             ticket.step("pendiente de verificación");
             tickets.push(ticket);
         }
@@ -139,7 +140,6 @@ impl Aether {
         if count == 0 { return Err("no hay proyectos listos".into()); }
         let active = self.background.integrations.begin(self.integration_chat_key(), plan)?;
         let (memory, id) = self.admit_op(&op, true)?;
-        let (conversation, origin) = (self.conversation_key(), self.origin());
         let epoch = self.mission_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let audit = (memory.clone(), id.clone());
         let Op::AgentIntegration(plan) = op else { unreachable!() };

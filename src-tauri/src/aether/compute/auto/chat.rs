@@ -960,7 +960,7 @@ impl Aether {
         let target = row(&r.plan.run.destination);
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == target) {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
-            return Ok(format!("Todavía no: sigo con {}.{step} {}", what(&r), self.where_it_ends()));
+            return Ok(format!("Todavía no: sigo con {}.{step} {}", what(&r), self.where_it_ends(&job)));
         }
         self.cloud_resume(&r, &root, None, self.origin())?;
         Ok(match r.phase {
@@ -969,9 +969,9 @@ impl Aether {
         })
     }
 
-    /// Where the end of a job that already runs is told: in the chat that asked for it, which may be another one.
-    fn where_it_ends(&self) -> &'static str {
-        if self.comes_back() { "Te aviso cuando termine." } else { "El aviso llegará al chat que lo pidió." }
+    /// Where the end of a `job` that already runs is told: in the chat that asked for it, which may be another one.
+    fn where_it_ends(&self, job: &crate::aether::background::Job) -> &'static str {
+        if job.chat == self.origin().chat_id() { "Te aviso cuando termine." } else { "El aviso llegará al chat que lo pidió." }
     }
 
     fn cloud_delivery_result(
@@ -987,7 +987,7 @@ impl Aether {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
             return Ok(format!(
                 "Todavía no: sigo con la entrega {:.8} ({} -> {}).{step} {}",
-                d.delivery_id, d.branches.join(", "), d.target_branch, self.where_it_ends()
+                d.delivery_id, d.branches.join(", "), d.target_branch, self.where_it_ends(&job)
             ));
         }
         if d.phase.is_terminal() {
@@ -1091,7 +1091,7 @@ impl Aether {
         match started {
             Ok(()) => {
                 *ran = true;
-                format!("Empecé la entrega en la nube: {summary}. Te aviso aquí con cada etapa y al terminar; mientras, puedes seguir hablándome.")
+                format!("Empecé la entrega en la nube: {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.")
             }
             Err(why) => format!("No pude hacerlo: {why}"),
         }
@@ -1144,7 +1144,7 @@ impl Aether {
             engine: self.me.get().cloned().unwrap_or_default(), link: self.cloud_link(), runner: self.runner.clone(), root: root.into(), chat,
             data: memory.live_data_dir().ok_or("no hay una carpeta de datos donde llevar el registro")?,
         };
-        let ticket = self.background.start(kind, target, summary, now_ms())?;
+        let ticket = self.background.start(kind, target, summary, now_ms(), line.chat.chat_id())?;
         let audit = admit()?;
         let failed = audit.clone();
         let (sink, missions) = (self.sink.clone(), self.missions.clone());

@@ -141,7 +141,7 @@ impl Aether {
         let weak = self.me.get().cloned().unwrap_or_default();
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
         // One local listener per hosted terminal, even when it was opened twice.
-        let Ok(ticket) = self.background.start("cloud_terminal", &format!("cloud:{host}"), "terminal de la nube", now_ms()) else { return };
+        let Ok(ticket) = self.background.start("cloud_terminal", &format!("cloud:{host}"), "terminal de la nube", now_ms(), chat.chat_id()) else { return };
         // The list this goes to says that every row opens a turn when it ends (`background::Jobs::world_text`).
         ticket.step("abierta para el usuario: solo te abre un turno si trabaja en ella");
         let _ = std::thread::Builder::new().name("aether-cloud-terminal".into()).spawn(move || {

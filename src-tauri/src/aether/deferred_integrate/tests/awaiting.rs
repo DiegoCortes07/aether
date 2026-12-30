@@ -525,7 +525,7 @@ fn a_batch_waits_for_the_operation_that_runs_in_its_repository() {
     c.terminal("uno", |t| t.idle_ms = Some(500));
     c.ask("confirm_when_ready");
     c.terminal("uno", |t| t.idle_ms = Some(QUIET));
-    let other = c.h.aether.background.start("aether_publish", &c.repo.repo.to_string_lossy(), "publicar", crate::collector::now_ms()).unwrap();
+    let other = c.h.aether.background.start("aether_publish", &c.repo.repo.to_string_lossy(), "publicar", crate::collector::now_ms(), 1).unwrap();
     assert_eq!(c.look(), "waiting");
     assert_eq!(c.waiting_on(), ["la operación en curso en el repositorio"]);
     drop(other);

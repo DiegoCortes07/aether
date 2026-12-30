@@ -68,7 +68,7 @@ Lo mismo pasa con todo lo que el chat deja en marcha:
 - **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet. Lo que sigue a tu «sí» a una de esas tarjetas también la pide. Lo que normalmente se hace sin tarjeta, como ocultar un agente o pausar un encargo, solo te lo propone.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
 - **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
-- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada.
+- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés.
 
 El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía. Los turnos propios se abren en la terminal; la ventana de escritorio muestra solo las líneas de estado.
 

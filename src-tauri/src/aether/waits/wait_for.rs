@@ -420,7 +420,7 @@ impl Aether {
         let id = text(args, "id");
         if !id.is_empty() { return self.processes.report(Some(&id)); }
         let now = now_ms();
-        Ok(format!("{}\n{}{}", self.processes.report(None)?, self.background.world_text(now, self.goes_on_alone()),
+        Ok(format!("{}\n{}{}", self.processes.report(None)?, self.background_text(now),
             self.waits.world_text(self.conversation_key().as_ref(), now)))
     }
 

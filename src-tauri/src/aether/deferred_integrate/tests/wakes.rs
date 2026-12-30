@@ -38,6 +38,80 @@ fn a_blocked_batch_brings_the_model_back_with_its_reason() {
     assert!(said.contains("bloqueada") && said.contains("sin commitear"), "{said}");
 }
 
+/// `followed`, in a conversation the user can leave and come back to, with what the terminal reads.
+fn in_a_chat() -> (Case, crate::aether::console_queue::Receiver) {
+    let c = followed();
+    c.h.aether.bind_conversation("tui");
+    let console = c.h.aether.console_events();
+    (c, console)
+}
+
+/// Whether the open chat showed a line by itself, or how an integration ended.
+fn shows(console: &crate::aether::console_queue::Receiver) -> bool {
+    use crate::aether::ConsoleMessage;
+    console.try_iter().any(|message| match message {
+        ConsoleMessage::BackgroundSay(_) => true,
+        ConsoleMessage::Event(told) => matches!(told.event, AetherEvent::IntegratorResult { .. }),
+        _ => false,
+    })
+}
+
+fn lines(c: &Case) -> Vec<String> {
+    c.h.aether.history().into_iter().filter(|turn| turn.role == "aether" && turn.text.contains("ntegración")).map(|turn| turn.text).collect()
+}
+
+/// By then the user may be in another conversation, which asked for nothing.
+#[test]
+fn a_blocked_batch_is_told_to_the_chat_that_asked_for_it() {
+    let (c, _console) = in_a_chat();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.ask("confirm_when_ready");
+    assert!(c.h.aether.comes_back(), "it may say that it will be back");
+    c.h.aether.new_conversation().unwrap();
+    assert!(!c.h.aether.comes_back(), "nothing of this one is on its way");
+    std::fs::write(c.tree("uno").join("a medias.txt"), "x").unwrap();
+    c.terminal("uno", |t| t.alive = false);
+    assert_eq!((c.look(), c.h.aether.wake_due()), ("blocked".into(), false));
+    assert_eq!(lines(&c), Vec::<String>::new());
+    c.h.aether.resume_conversation("tui").unwrap();
+    assert!(c.h.aether.wake_due() && lines(&c).last().is_some_and(|text| text.contains("bloqueada")), "{:?}", lines(&c));
+}
+
+#[test]
+fn a_batch_that_goes_in_by_itself_ends_in_the_chat_that_asked_for_it() {
+    let (c, console) = in_a_chat();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.preauthorize();
+    c.h.aether.new_conversation().unwrap();
+    shows(&console);
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "started");
+    let start = std::time::Instant::now();
+    while !c.h.aether.background.running().is_empty() && start.elapsed() < std::time::Duration::from_secs(120) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!shows(&console), "the open chat asked for nothing");
+    c.h.aether.resume_conversation("tui").unwrap();
+    while !c.h.aether.wake_due() && start.elapsed() < std::time::Duration::from_secs(120) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert!(c.h.aether.wake_due(), "the chat that asked never knew how it ended");
+    let said = lines(&c);
+    assert!(said.iter().any(|text| text.contains("iniciada")) && said.last().unwrap().starts_with("Terminó la integración"), "{said:?}");
+}
+
+/// Its card is where the user is. The chat that asked for it keeps that it was asked.
+#[test]
+fn a_batch_that_is_ready_asks_where_the_user_is_and_says_so_where_it_was_asked_for() {
+    let (c, _console) = in_a_chat();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.ask("confirm_when_ready");
+    c.h.aether.new_conversation().unwrap();
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "ready");
+    assert!(c.h.aether.question_expires().is_some() && lines(&c).len() == 1 && lines(&c)[0].contains(" lista."), "{:?}", lines(&c));
+    c.h.aether.say("no").unwrap();
+    c.h.aether.resume_conversation("tui").unwrap();
+    assert!(lines(&c).last().is_some_and(|text| text.ends_with(" lista: te la pregunté en la conversación que tenías abierta.")), "{:?}", lines(&c));
+}
+
 #[test]
 fn a_batch_that_waits_for_the_user_opens_no_turn() {
     let c = followed();

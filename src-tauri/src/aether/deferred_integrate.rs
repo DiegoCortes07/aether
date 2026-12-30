@@ -5,8 +5,9 @@
 use super::dispatch::tools::Mission;
 use super::dispatch::watch;
 use super::workspace::{self, Runner};
+use super::waits::Origin;
 use super::worktree_tools::{self, IntegrateOp};
-use super::{record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
+use super::{Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::{base_name, clean, norm, redact};
 use crate::persistence::Memory;
 use aether_worktrees::{base, config, integrate, status};
@@ -126,6 +127,9 @@ pub(in crate::aether) struct DeferredIntegration {
     pub renew: bool,
     /// That it is on disk too, and that this window is the one that attends it.
     pub kept: Option<Arc<kept::Attended>>,
+    /// The chat that asked for it, for as long as it waits: its news are told there. None for one taken over, whose chat
+    /// is not known here: they go to the open one.
+    pub origin: Option<Origin>,
     pub status: Status,
     pub created_ms: u64,
 }
@@ -161,6 +165,7 @@ impl DeferredIntegration {
             mode: Mode::default(),
             renew: false,
             kept: None,
+            origin: None,
             status: Status::Waiting,
             created_ms,
         }
@@ -349,8 +354,8 @@ impl Schedules {
     }
 
     /// Takes charge of what waits on disk and no open window attends, and lets go of what ended. Returns the ids of what
-    /// another window did.
-    fn catch_up(&self) -> Vec<String> {
+    /// another window did, each with the chat that asked for it.
+    fn catch_up(&self) -> Vec<(String, Option<Origin>)> {
         let Some(disk) = self.disk.get() else { return Vec::new() };
         let mut items = self.items.lock().unwrap();
         let Ok(rows) = disk.deferred_all() else { return Vec::new() };
@@ -359,7 +364,7 @@ impl Schedules {
             if item.status.is_waiting() {
                 if rows.iter().any(|(id, _)| *id == item.id) { continue; }
                 item.status = Status::Cancelled(TAKEN.into());
-                gone.push(item.id.clone());
+                gone.push((item.id.clone(), item.origin.take()));
             }
             // What ended here while the database failed is still on it.
             if kept::forget(disk, &item.id).is_ok() { item.kept = None; }
@@ -417,6 +422,8 @@ impl Schedules {
         // One that stays on disk because the database failed stays attended: nobody else may take it up.
         if !matches!(forgotten, Some(Err(_))) { item.kept = None; }
         let ours = forgotten.is_none_or(|kept| kept.unwrap_or(true));
+        // It has nothing more to come back with. Whoever acts on it keeps its own copy of where to tell so.
+        item.origin = None;
         item.status = if ours { next } else { Status::Cancelled(TAKEN.into()) };
         ours
     }
@@ -1038,7 +1045,7 @@ impl Aether {
         if self.scheduled.waiting().iter().filter(|x| x.id != item.id).count() >= MAX_KEPT {
             return Err(format!("ya hay {MAX_KEPT} integraciones diferidas en espera; cancela alguna antes de programar otra"));
         }
-        let kept = self.scheduled.add(item.clone());
+        let kept = self.scheduled.add(DeferredIntegration { origin: Some(self.origin()), ..item.clone() });
         if item.waiting_on.is_empty() {
             self.spawn_scheduled_tick();
         }
@@ -1172,22 +1179,18 @@ impl Aether {
         ToolOutcome::Result(msg)
     }
 
-    pub(super) fn say_deferred(&self, text: String) {
-        let conversation = self.conversation_key();
-        if let Some(mem) = self.assistant.memory() {
-            let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-        }
-        // The open chat reads a channel of its own, not the sink.
-        let engine = self.me.get().cloned().unwrap_or_default();
-        Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
-    }
+    /// Says something of a deferred integration in the chat of `origin`, or in the open one when there is none: a question
+    /// goes there too, because its card is there.
+    pub(super) fn say_deferred(&self, origin: Option<&Origin>, text: String) { self.tell_deferred(origin, text, None); }
 
     /// `say_deferred` for an end the model goes on from in a turn of its own (`waits.rs`). Not for what the user did, nor
     /// for what waits for their answer.
-    fn arrive_deferred(&self, text: String) {
-        let origin = self.origin();
-        self.say_deferred(text.clone());
-        Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, "");
+    fn arrive_deferred(&self, origin: Option<&Origin>, text: String) { self.tell_deferred(origin, text, Some("")); }
+
+    fn tell_deferred(&self, origin: Option<&Origin>, text: String, output: Option<&str>) {
+        let origin = origin.cloned().unwrap_or_else(|| self.origin());
+        let engine = self.me.get().cloned().unwrap_or_default();
+        Aether::tell(&engine, Some(&self.sink), self.assistant.memory().as_deref(), &origin, text, output);
     }
 
     /// Advances everything that waits for a mission to settle. Must never be called while holding `self.turn`.
@@ -1201,8 +1204,8 @@ impl Aether {
     /// Looks at every waiting deferred integration. Must never be called while holding `self.turn`.
     fn integrations_tick(&self) {
         let _guard = self.scheduled.tick_lock.lock().unwrap();
-        for id in self.scheduled.catch_up() {
-            self.say_deferred(format!("Integración diferida {id}: {TAKEN}."));
+        for (id, origin) in self.scheduled.catch_up() {
+            self.say_deferred(origin.as_ref(), format!("Integración diferida {id}: {TAKEN}."));
         }
         let waiting = self.scheduled.waiting();
         if waiting.is_empty() {
@@ -1216,7 +1219,7 @@ impl Aether {
             match decide(&item, &missions) {
                 Decision::Cancel(why) => {
                     if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
-                        self.say_deferred(format!(
+                        self.say_deferred(item.origin.as_ref(), format!(
                             "Integración diferida {} cancelada: {why}. No toqué Git.",
                             item.id
                         ));
@@ -1242,7 +1245,7 @@ impl Aether {
 
     fn block_deferred(&self, item: &DeferredIntegration, why: &str) {
         if self.scheduled.transition(&item.id, Status::Blocked(why.to_owned())) {
-            self.arrive_deferred(format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
+            self.arrive_deferred(item.origin.as_ref(), format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
         }
     }
 
@@ -1259,7 +1262,7 @@ impl Aether {
         let item = DeferredIntegration { mode: Mode::Preauthorized, renew: false, kept: None, ..item.clone() };
         let danger = item.danger();
         if let ToolOutcome::Ask(question) = self.ask_op_noted(Op::ScheduleIntegration(Box::new(item)), danger, Some(RENEWAL.into())) {
-            self.say_deferred(question);
+            self.say_deferred(None, question);
         }
     }
 
@@ -1287,7 +1290,7 @@ impl Aether {
                     item.missions.iter().all(|m| !tips.contains_key(&m.branch)
                         || missions.iter().any(|x| x.request.id == m.mission && x.merged.is_some()))
                 };
-                if merged { self.say_deferred(text); } else { self.arrive_deferred(text); }
+                if merged { self.say_deferred(item.origin.as_ref(), text); } else { self.arrive_deferred(item.origin.as_ref(), text); }
             }
             return;
         }
@@ -1318,7 +1321,11 @@ impl Aether {
                 (!notes.is_empty()).then(|| notes.join("\n")),
             );
             let (ToolOutcome::Ask(question) | ToolOutcome::Result(question)) = outcome;
-            self.say_deferred(format!("Integración diferida {} lista.{conflict_note}\n{question}", item.id));
+            self.say_deferred(None, format!("Integración diferida {} lista.{conflict_note}\n{question}", item.id));
+            // It is asked where the user is. The chat that asked for it keeps that it was.
+            if let Some(origin) = item.origin.as_ref().filter(|origin| !self.is_open(origin)) {
+                self.say_deferred(Some(origin), format!("Integración diferida {} lista: te la pregunté en la conversación que tenías abierta.", item.id));
+            }
             return;
         }
 
@@ -1328,17 +1335,17 @@ impl Aether {
             return;
         }
         let mut ran = false;
-        let msg = self.start_background(Op::IntegrateWorktrees(Box::new(prepared.op)), &mut ran);
+        let msg = Aether::acting_for(item.origin.clone(), || self.start_background(Op::IntegrateWorktrees(Box::new(prepared.op)), &mut ran));
         if ran {
             self.scheduled.revise(&item.id, Status::Started(msg.clone()));
             let out = out.map(|out| format!(" {out}")).unwrap_or_default();
-            self.say_deferred(format!(
+            self.say_deferred(item.origin.as_ref(), format!(
                 "Integración preautorizada {} iniciada. {msg}{out} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
                 item.id
             ));
         } else {
             self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
-            self.arrive_deferred(format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
+            self.arrive_deferred(item.origin.as_ref(), format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
         }
     }
 }
