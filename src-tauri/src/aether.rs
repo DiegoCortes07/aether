@@ -3052,13 +3052,14 @@ impl Aether {
         self.stop.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
-        self.waits.stop();
         self.pause_pipelines_for_stop();
         self.pause_workbenches_for_stop();
         drop(workbenches);
         drop(pipelines);
         let _ = self.scheduled.cancel_all("detenido por «parar todo»");
         self.stop_integrators();
+        // After everything that may still leave news on its way to stopping.
+        self.waits.stop();
         self.drop_pending();
         self.close_form(questionnaire::DISCARDED);
         self.drop_backlog();

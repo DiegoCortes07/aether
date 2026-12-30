@@ -2,11 +2,11 @@
 use super::{state::oid, Delivery, Profile, Project};
 use crate::aether::{
     deferred_integrate::{folder_key, targets::tips, Expected}, dispatch::tools::Mission,
-    workspace::Runner, worktree_tools::projects::is_agent_branch, Aether,
+    waits::Origin, workspace::Runner, worktree_tools::projects::is_agent_branch, Aether,
 };
 use crate::assistant::clean;
 use aether_worktrees::git;
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}};
 
 fn capture(runner: &dyn Runner, root: &Path, profile: &Profile, name: &str, sha: &str) -> Result<Delivery, String> {
     if !profile.source(name) || !oid(sha) { return Err("Choose a topic branch at a full GitHub commit ID.".into()); }
@@ -31,11 +31,15 @@ fn capture(runner: &dyn Runner, root: &Path, profile: &Profile, name: &str, sha:
 impl Aether {
     /// Wait only for the explicitly frozen set. A restart may finish the local queue,
     /// never publish the resulting (previously unknown) commits or start a remote run.
-    pub(in crate::aether) fn cloud_waiting_tick(&self) {
+    /// `chats` keeps whom each wait was for since it was first seen: «parar todo» leaves the wait alone, and then its
+    /// end must not open a turn.
+    pub(in crate::aether) fn cloud_waiting_tick(&self, chats: &mut HashMap<PathBuf, Origin>) {
         let Some(db) = self.assistant.memory() else { return };
         let Ok(projects) = db.cloud_projects() else { return };
+        chats.retain(|root, _| projects.iter().any(|p| p.root == *root && p.enabled && !p.waiting.is_empty()));
         for mut p in projects {
             if !p.enabled || p.pending.is_some() || p.waiting.is_empty() { continue; }
+            let chat = chats.entry(p.root.clone()).or_insert_with(|| self.origin()).clone();
             if self.agent_repository(&p.root.to_string_lossy()).as_deref() != Ok(p.root.as_path()) { continue; }
             // Nobody reads a card here, so an agent that closed saying its branch is not ready keeps the wait open.
             let result = self.cloud_rows(&p, &p.waiting).and_then(|rows| match self.cloud_doubts(&p, &p.waiting)?.as_slice() {
@@ -52,7 +56,10 @@ impl Aether {
             };
             if p.notice.as_ref() == Some(&text) && !ready { continue; }
             p.notice = Some(text.clone());
-            if db.cloud_store(&mut p).is_ok() && ready { self.say_deferred(text); }
+            if db.cloud_store(&mut p).is_ok() && ready {
+                chats.remove(&p.root);
+                Aether::arrive(&self.me.get().cloned().unwrap_or_default(), &self.sink, &db, &chat, text, Some(""));
+            }
         }
     }
 

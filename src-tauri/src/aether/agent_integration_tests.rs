@@ -342,6 +342,47 @@ fn assert_ordered_integration(order: &str) {
 }
 
 #[test]
+fn the_report_brings_the_model_back_whether_everything_went_in_or_not() {
+    for (check, result) in [(success(), "1/1"), (json!(["node", "-e", "process.exit(19)"]), "0/1")] {
+        let f = temp_repo();
+        project(&f, "news", check);
+        let h = harness(&[r#"{"say":"Sigo con lo que pediste."}"#], &f.root);
+        h.aether.attach();
+        h.aether.say(ORDER).unwrap();
+        h.aether.say("sí").unwrap();
+        let report = outcome(&h);
+        assert!(report.contains(result), "{report}");
+        // Its thread leaves the news right after the line.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !h.aether.wake_due() {
+            assert!(Instant::now() < end, "the report woke nobody: {report}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown = h.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Say { text, .. } if *text == report)).count();
+        let kept = h.aether.history().iter().filter(|turn| turn.text == report).count();
+        assert_eq!((shown, kept), (1, 1), "{report}");
+        assert_eq!(h.aether.wake().unwrap().reply, "Sigo con lo que pediste.");
+        assert!(!h.aether.wake_due(), "one turn takes it");
+    }
+}
+
+#[test]
+fn after_a_full_stop_the_report_is_only_a_line() {
+    let f = temp_repo();
+    let gate = f.root.join("continue-check");
+    project(&f, "stopped", json!(["node", "-e", WAIT_FOR_FILE, gate]));
+    let h = harness(&[r#"{"say":"Sigo con lo que pediste."}"#], &f.root);
+    h.aether.attach();
+    h.aether.say(ORDER).unwrap();
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    h.aether.stop_all();
+    std::fs::write(&gate, "").unwrap();
+    let report = outcome(&h);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!h.aether.wake_due(), "{report}");
+}
+
+#[test]
 fn refusal_does_not_change_either_main_or_consume_another_yes() {
     let f = temp_repo();
     let a = project(&f, "uno", success());

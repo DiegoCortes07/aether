@@ -132,7 +132,7 @@ impl Aether {
             if self.cloud_git_only(&req.mission.plan.repo) { return Err(super::cloud_policy::CLOUD_ALTERNATIVE.to_owned()); }
             let ticket = self.background.start(AUDIT, &req.mission.plan.repo.to_string_lossy(), &format!("integrador de «{}»", req.slug), now_ms())?;
             let (memory, audit) = self.admit_op(&Op::ResolveMission(Box::new(req.clone())), true)?;
-            let conversation = self.conversation_key();
+            let (conversation, origin) = (self.conversation_key(), self.origin());
             let row = (memory.clone(), audit.clone());
             let active = Active::new(&req);
             self.integrators.add(&active);
@@ -159,10 +159,16 @@ impl Aether {
                 engine.update_integrator(&active, phase, None, &ticket);
                 engine.integrators.remove(&active.id);
                 drop(ticket);
-                let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
-                if engine.conversation_key() == conversation {
-                    engine.emit(AetherEvent::IntegratorResult { text });
+                let me = std::sync::Arc::downgrade(&engine);
+                // One the user asked to stop leaves nothing to go on with, also when its terminal did not obey.
+                let output = (!active.unwanted()).then_some("");
+                if engine.conversation_key() != conversation {
+                    // Another chat is open, or `/compact` gave this one a new name.
+                    return Aether::arrive(&me, &engine.sink, &memory, &origin, text, output);
                 }
+                let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
+                engine.emit(AetherEvent::IntegratorResult { text: text.clone() });
+                if let Some(output) = output { Aether::follow(&me, &origin, &text, output); }
             }).map_err(|_| {
                 self.integrators.remove(&id);
                 let _ = row.0.audit_update_status(&row.1, "failed");
@@ -456,3 +462,6 @@ fn check_markers(r: &dyn Runner, req: &Request, commit: &str) -> Result<(), Stri
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -936,12 +936,13 @@ impl Aether {
         // Six looks per silence that counts as quiet: one every 20 s.
         let pause = Duration::from_millis((self.settle.lock().unwrap().idle_ms / 6).clamp(10, 20_000));
         let mut followups = super::attention::Lookout::default();
+        let mut cloud_chats = std::collections::HashMap::new();
         let lookout_stop = Arc::default();
         let _ = std::thread::Builder::new().name("aether-lookout".into()).spawn(move || loop {
             std::thread::sleep(pause);
             let Some(me) = me.upgrade() else { return };
             me.integrations_tick();
-            crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || me.cloud_waiting_tick());
+            crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || me.cloud_waiting_tick(&mut cloud_chats));
             // Do not let a slow worktree consume the next integration check.
             crate::tool_time::bounded(Duration::from_secs(6), &lookout_stop, || {
                 followups.check(&me, crate::collector::now_ms());
@@ -1181,6 +1182,14 @@ impl Aether {
         Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
     }
 
+    /// `say_deferred` for an end the model goes on from in a turn of its own (`waits.rs`). Not for what the user did, nor
+    /// for what waits for their answer.
+    fn arrive_deferred(&self, text: String) {
+        let origin = self.origin();
+        self.say_deferred(text.clone());
+        Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, "");
+    }
+
     /// Advances everything that waits for a mission to settle. Must never be called while holding `self.turn`.
     pub(in crate::aether) fn scheduled_tick(&self) {
         // C4: the pipelines advance on the same settle signal, whether or not an integration waits.
@@ -1233,7 +1242,7 @@ impl Aether {
 
     fn block_deferred(&self, item: &DeferredIntegration, why: &str) {
         if self.scheduled.transition(&item.id, Status::Blocked(why.to_owned())) {
-            self.say_deferred(format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
+            self.arrive_deferred(format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
         }
     }
 
@@ -1271,7 +1280,14 @@ impl Aether {
             let why = format!("no queda nada por integrar: {}", out.join("; "));
             if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
                 let rebuild = if item.rebuild { " ni recompilé" } else { "" };
-                self.say_deferred(format!("Integración diferida {}: {why}. No toqué Git{rebuild}.", item.id));
+                let text = format!("Integración diferida {}: {why}. No toqué Git{rebuild}.", item.id);
+                // What went in meanwhile did with the user's yes; an agent that ended without commits is news to them.
+                let merged = {
+                    let missions = self.missions.lock().unwrap();
+                    item.missions.iter().all(|m| !tips.contains_key(&m.branch)
+                        || missions.iter().any(|x| x.request.id == m.mission && x.merged.is_some()))
+                };
+                if merged { self.say_deferred(text); } else { self.arrive_deferred(text); }
             }
             return;
         }
@@ -1322,7 +1338,7 @@ impl Aether {
             ));
         } else {
             self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
-            self.say_deferred(format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
+            self.arrive_deferred(format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
         }
     }
 }

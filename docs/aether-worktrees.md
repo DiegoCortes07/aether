@@ -816,6 +816,11 @@ integraciones programadas y a quién esperan; `cancel_scheduled_integration` las
 | `cancel_scheduled_integration` | No toca Git | Cancela las que siguen en espera, por `id` o por `repo`. |
 | `resolve_worktree_conflicts` | Mutante (siempre con confirmación de Radar) | Verifica en memoria que existen conflictos reales (`git merge-tree`) entre una rama y la base; tras confirmación crea un worktree aislado (`aether/resolve-<slug>-<id>`) partiendo de la rama, deja los marcadores de conflicto solo ahí y lanza un agente aislado con handoff para resolverlos y verificar sin tocar la base ni la rama original. |
 
+Cuando una integración pedida desde el chat termina, falla o queda bloqueada,
+[el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo): abre un turno
+propio con el resultado y continúa con lo que pediste, sin que escribas. Si la detuviste tú con
+`/stop-integrator`, no abre ninguno.
+
 ## Códigos de salida
 
 | Código | Cuándo |
