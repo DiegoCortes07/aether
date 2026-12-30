@@ -29,7 +29,7 @@ const OUTPUT_CHARS: usize = 4_000;
 
 /// What stands where the user's message would be: they wrote none. It orders nothing, and it is no blank, so that no trim
 /// takes the separator after it away.
-const SILENCE: &str = "[AETHER]";
+pub(super) const SILENCE: &str = "[AETHER]";
 const ASKED: &str = "- Lo que había pedido";
 /// Without the mark of an answer (`BETWEEN`), so nobody reads it as the user's words.
 const NOT_KNOWN: &str = "- No consta una petición suya: mira la conversación.";
@@ -125,7 +125,7 @@ impl State {
         match (choice, said) {
             (Some(label), _) => chat.asked = line(&format!("{} {label}", chat.asked), REQUEST_CHARS),
             (None, Some(said)) if matches!(protocol::parse_answer(said), protocol::Answer::Other) => {
-                chat.asked = line(&words(said), REQUEST_CHARS);
+                chat.asked = line(&questionnaire::chosen(said), REQUEST_CHARS);
             }
             _ => {}
         }
@@ -282,12 +282,6 @@ fn line(text: &str, max: usize) -> String {
     if size <= max { return flat; }
     let tail = max / 3;
     flat.chars().take(max.saturating_sub(tail + 3)).chain(" … ".chars()).chain(flat.chars().skip(size - tail)).collect()
-}
-
-/// The user's words in the request of a turn nobody wrote, without the marks around them; empty when none is known.
-pub(super) fn words(request: &str) -> String {
-    let words = questionnaire::chosen(request);
-    words.strip_prefix(SILENCE).unwrap_or(&words).trim().to_owned()
 }
 
 /// Text that is not the user's, without the blank that marks their answers (`BETWEEN`) and without control characters.

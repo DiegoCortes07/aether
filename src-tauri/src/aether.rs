@@ -3195,7 +3195,7 @@ impl Aether {
         // Nobody wrote: what the user has on screen to answer stays as it is.
         let woken = answers.is_some_and(|a| a.woken);
         let _local_request = self.local_checks.enter(request_text.trim(), voice);
-        let _night_source = if woken { self.workbenches.bind_original(&waits::words(request_text)) } else { self.workbenches.bind_original(request_text) };
+        let _night_source = if woken { self.workbenches.bind_original(&questionnaire::chosen(request_text)) } else { self.workbenches.bind_original(request_text) };
         let profile_offer = if woken { None } else { self.take_profile_offer() };
         let mut attached = images::attach(paths);
         // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.

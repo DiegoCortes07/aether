@@ -165,11 +165,12 @@ fn own_words(text: &str) -> String {
 /// lines of a form carry the model's words: what it asks («¿lo busco en internet?») is no order of the user's.
 pub(super) fn asked_for(request: &str) -> &str { request.split_once(DECIDED).map_or(request, |(own, _)| own) }
 
-/// The same with the answers the user chose or wrote, without the questions and without what they left to AETHER.
+/// The same with the answers the user chose or wrote, without the questions and without what they left to AETHER. Of a turn
+/// nobody wrote (`waits.rs`), what they had asked for: its mark is no word of theirs, and it names no project.
 pub(super) fn chosen(request: &str) -> String {
     let Some((own, decided)) = request.split_once(DECIDED) else { return request.to_owned() };
     let answers = decided.lines().filter_map(|line| line.split_once(BETWEEN)).map(|(_, answer)| answer).filter(|answer| !answer.ends_with(LEFT));
-    std::iter::once(own).chain(answers).collect::<Vec<_>>().join("\n")
+    std::iter::once(own).filter(|own| *own != super::waits::SILENCE).chain(answers).collect::<Vec<_>>().join("\n")
 }
 
 /// Whether `text` is AETHER's own wording of a turn (`Answered::brief`): the answers of a form, or news with no message.
