@@ -53,6 +53,8 @@ pub const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 pub const MAX_SPEC_BYTES: usize = MAX_SUMMARY_BYTES + 64 * 1024 + 2 * MAX_HANDOFF_BYTES;
 /// What a node announces when it takes the brief of a task (`AgentSpec::handoff`).
 pub const HANDOFF_CAPABILITY: &str = "agent_handoff";
+/// What an agent node announces when it supports multiple concurrent agent runs on the same account.
+pub const CONCURRENCY_CAPABILITY: &str = "agent_concurrency";
 const ACTIVE_SECS: u64 = 4 * 60 * 60;
 const LOG_MB: u32 = 64;
 
@@ -401,5 +403,11 @@ mod tests {
         let approval = repair.approval(&repair_bytes, 8_000_000).unwrap();
         assert!(approval.matches(&repair_bytes, &repair.approval_binding().unwrap(), 7_000_000));
         assert!(!approval.matches(&base_bytes, &repair.approval_binding().unwrap(), 7_000_000));
+    }
+
+    #[test]
+    fn concurrency_capability_name_is_distinct_from_handoff() {
+        assert_eq!(CONCURRENCY_CAPABILITY, "agent_concurrency");
+        assert_ne!(CONCURRENCY_CAPABILITY, HANDOFF_CAPABILITY);
     }
 }
