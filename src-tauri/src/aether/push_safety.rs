@@ -12,7 +12,11 @@ const ERROR: &str = "no se pudo comprobar de forma segura todo el historial; no 
 const SECRET: &str = "el historial contiene posibles credenciales o rutas sensibles; no se subió nada";
 const MAX_OBJECTS: usize = 512;
 const MAX_COMMITS: usize = 256;
+/// A send to the VM carries a whole branch, with everything merged into it, and nobody reads it commit by commit.
+pub(super) const COMPUTE_COMMITS: usize = 1024;
+/// What one Git call may answer; all those of an outgoing inspection may add up to `MAX_TOTAL`.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL: usize = 2 * MAX_BYTES;
 const MORE_PREFIXES: [(&str, usize); 3] = [("npm_", 36), ("GOCSPX-", 28), ("glsa_", 32)];
 const PRIVATE_KEY_RULE: &str = "private-key-pem";
 /// How a private key starts in base64: its DER, a sequence that opens with version 0 or 1 (one form for each way of
@@ -136,7 +140,7 @@ fn git_outgoing(
         return Err(OutgoingFailure::OutputLimitExceeded { step, bytes: out.len() });
     }
     let next = budget.saturating_add(out.len());
-    if next > MAX_BYTES {
+    if next > MAX_TOTAL {
         return Err(OutgoingFailure::OutputLimitExceeded { step, bytes: next });
     }
     *budget = next;
@@ -235,7 +239,7 @@ fn secret_pattern() -> String {
 
 /// What a push of `tips` would send to a remote whose branches point at `known` (odd/tasks/aether-self-sufficient.md
 /// S3): the commits reachable from the tips and from none of `known` (ids this clone lacks are ignored, so an empty or
-/// unknown remote means the whole history). Fail closed: at most 256 commits leave; none adds or changes a sensitive
+/// unknown remote means the whole history). Fail closed: at most `MAX_COMMITS` leave; none adds or changes a sensitive
 /// path (.env, keys, credential files); no added (`+`) line and no commit message carries a credential. The pattern
 /// only says where to look: `finding` tells a credential from the text of code that detects them, quotes them in a
 /// comment or makes them up in a test. The history cannot be edited, so a false alarm here would stop every later send.
@@ -245,7 +249,27 @@ pub(super) fn inspect_outgoing(runner: &dyn Runner, dir: &Path, tips: &[String],
 }
 
 /// Structured version of `inspect_outgoing` returning typed `OutgoingFailure` diagnostics.
-pub(super) fn inspect_outgoing_detailed(
+fn inspect_outgoing_detailed(
+    runner: &dyn Runner,
+    dir: &Path,
+    tips: &[String],
+    known: &[String],
+) -> Result<usize, OutgoingFailure> {
+    inspect_up_to(MAX_COMMITS, runner, dir, tips, known)
+}
+
+/// The same inspection for what leaves for the VM, up to `COMPUTE_COMMITS`.
+pub(super) fn inspect_for_compute(
+    runner: &dyn Runner,
+    dir: &Path,
+    tips: &[String],
+    known: &[String],
+) -> Result<usize, OutgoingFailure> {
+    inspect_up_to(COMPUTE_COMMITS, runner, dir, tips, known)
+}
+
+fn inspect_up_to(
+    limit: usize,
     runner: &dyn Runner,
     dir: &Path,
     tips: &[String],
@@ -269,10 +293,11 @@ pub(super) fn inspect_outgoing_detailed(
         }
         git_outgoing(runner, dir, step, &args, budget)
     };
-    let commits_raw = run("rev-list", &["rev-list", "--max-count=257"], &mut budget)?;
+    let max_count = format!("--max-count={}", limit + 1);
+    let commits_raw = run("rev-list", &["rev-list", &max_count], &mut budget)?;
     let commits: Vec<&str> = commits_raw.lines().filter(|l| !l.is_empty()).collect();
-    if commits.len() > MAX_COMMITS {
-        return Err(OutgoingFailure::TooManyCommits { limit: MAX_COMMITS });
+    if commits.len() > limit {
+        return Err(OutgoingFailure::TooManyCommits { limit });
     }
     if commits.iter().any(|c| !oid(c)) {
         return Err(OutgoingFailure::InspectionFailed { step: "rev-list" });

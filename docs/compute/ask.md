@@ -96,6 +96,6 @@ La tarjeta fija el commit actual de la rama destino, cada rama incluida, las pla
 
 ## Límites
 
-Se envían como mucho 256 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
+Se envían como mucho 1024 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
 
 [`/compilar`](chat.md), [`/equipos`](equipos.md) y [`/llevar`](continuity.md) siguen sirviendo para hacer cada paso por separado.

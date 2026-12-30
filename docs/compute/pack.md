@@ -2,7 +2,7 @@
 
 `compute::pack::prepare` creates an offline Git pack for one exact, already-present committed SHA. It does not send the pack, update refs, stage files, or read the worktree as package input. The destination and transfer authorization remain the caller's responsibility.
 
-The first package includes the commit's full reachable history. An incremental package is allowed only when the supplied full base SHA is present locally and is an ancestor of the exact tip. Both requests fail closed if the outgoing commit history cannot pass the existing push-safety inspection, is shallow or exceeds its commit bound, contains sensitive paths/content, contains a Git LFS pointer, or cannot be inspected. Git submodules are rejected by that same history inspection. No remote, credential, hook, replacement ref, lazy object fetch, submodule, or LFS expansion is used.
+The first package includes the commit's full reachable history. An incremental package is allowed only when the supplied full base SHA is present locally and is an ancestor of the exact tip. Both requests fail closed if the outgoing commit history cannot pass the existing push-safety inspection, is shallow or exceeds 1024 commits, contains sensitive paths/content, contains a Git LFS pointer, or cannot be inspected. Git submodules are rejected by that same history inspection. No remote, credential, hook, replacement ref, lazy object fetch, submodule, or LFS expansion is used.
 
 Git is invoked without a shell through a fixed local operation. The pack is generated from the requested commit and optional negative base only, with deterministic single-threaded settings and no thin-pack dependency. The capture is binary-safe, time-bounded, and limited to 100 MiB; malformed, empty, incomplete, or oversized output is rejected. Its SHA-256 is computed over the exact returned bytes. A failed or interrupted capture returns no partial package. If required objects are not already local, callers must provision them through a separately authorized mechanism before packaging.
 
@@ -22,6 +22,8 @@ Text about credentials is not a credential, so this passes:
 A private key is also recognized by how it starts, so it is stopped when it arrives in a later commit than its header, or before it.
 
 A test applies these rules to every tracked file of this repository, so text that would stop a send is noticed before it reaches the history. Write such fixtures in pieces, with `concat!` or `format!`.
+
+No outgoing commit may hold a Git LFS pointer either, whether it adds it or only inherits it. The trees are read one by one only when an outgoing commit adds the line of a pointer, or when a commit already there, where what leaves begins, holds one.
 
 ## Transfer
 

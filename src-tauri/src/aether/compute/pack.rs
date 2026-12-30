@@ -1,7 +1,7 @@
 //! Deterministic, bounded Git-pack creation for one already committed tip.
 //! The caller still owns destination authorization and all transfer decisions.
 
-use crate::aether::{push_safety::OutgoingFailure, workspace::Runner};
+use crate::aether::{push_safety::{inspect_for_compute, OutgoingFailure, COMPUTE_COMMITS}, workspace::Runner};
 use std::{fmt, path::Path};
 
 // Even legacy safety helpers that use Runner::run must go through the
@@ -27,6 +27,10 @@ impl Runner for Inspect<'_> {
 }
 
 pub const MAX_PACKAGE_BYTES: usize = 100 * 1024 * 1024;
+/// The line that makes a file a Git LFS pointer.
+const LFS_POINTER: &str = r"^version https://git-lfs\.github\.com/spec/v1[[:space:]]*$";
+/// Trees per `git grep`: each is an argument, and Windows limits how long a command can be.
+const GREP_TREES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
@@ -87,10 +91,9 @@ pub(super) fn prepare_detailed(
 
     let tips = vec![commit.to_owned()];
     let known = base.map_or_else(Vec::new, |value| vec![value.to_owned()]);
-    let commits = crate::aether::push_safety::inspect_outgoing_detailed(&Inspect(runner), checkout, &tips, &known)
-        .map_err(PackError::Safety)?;
+    let commits = inspect_for_compute(&Inspect(runner), checkout, &tips, &known).map_err(PackError::Safety)?;
     if commits == 0 { return Err(PackError::NoNewCommits); }
-    reject_lfs_pointers(runner, checkout, commit, base, commits)?;
+    reject_lfs_pointers(&Inspect(runner), checkout, commit, base, commits)?;
 
     let bytes = runner.local_compute_pack(checkout, commit, base).map_err(|why| {
         if why.contains("100 MiB") { PackError::TooLarge } else { PackError::Git(why) }
@@ -108,6 +111,9 @@ fn verify_commit(runner: &dyn Runner, checkout: &Path, commit: &str) -> Result<(
     }
 }
 
+/// No commit that leaves may hold a Git LFS pointer, whether it adds it or only inherits it. Reading the tree of every
+/// commit takes a tenth of a second each, so that is left for when there is something to find: a pointer reaches a tree
+/// because a commit adds its line, or from the trees where what leaves begins.
 fn reject_lfs_pointers(
     runner: &dyn Runner,
     checkout: &Path,
@@ -115,24 +121,49 @@ fn reject_lfs_pointers(
     base: Option<&str>,
     expected: usize,
 ) -> Result<(), PackError> {
-    let mut args = vec!["rev-list".to_owned(), "--max-count=257".into(), commit.into()];
-    if let Some(base) = base { args.push(format!("^{base}")); }
-    let (code, out) = runner.run_readonly_git(&args, checkout)
-        .map_err(|_| PackError::Git("outgoing commit list is unavailable".into()))?;
-    let values: Vec<_> = out.lines().filter(|line| !line.is_empty()).collect();
-    if code != 0 || values.len() != expected || values.len() > 256 || values.iter().any(|value| !valid_oid(value)) {
+    let outgoing = |head: &[&str]| -> Result<String, PackError> {
+        let args: Vec<String> = head.iter().map(|arg| (*arg).to_owned())
+            .chain([commit.to_owned()]).chain(base.map(|base| format!("^{base}"))).collect();
+        match runner.run_readonly_git_long(&args, checkout) {
+            Ok((0, out)) => Ok(out),
+            _ => Err(lfs_unknown()),
+        }
+    };
+    // `--boundary` adds, with a `-`, the commits already there that the first ones to leave come from.
+    let max_count = format!("--max-count={}", COMPUTE_COMMITS + 1);
+    let listed = outgoing(&["rev-list", "--boundary", &max_count])?;
+    let (mut before, mut leaving) = (Vec::new(), Vec::new());
+    for line in listed.lines().filter(|line| !line.is_empty()) {
+        match line.strip_prefix('-') {
+            Some(value) => before.push(value),
+            None => leaving.push(line),
+        }
+    }
+    if leaving.len() != expected || before.iter().chain(&leaving).any(|value| !valid_oid(value)) {
         return Err(PackError::Git("outgoing commit list was incomplete or exceeded its limit".into()));
     }
-    let mut grep = vec!["grep".to_owned(), "-I".into(), "-l".into(), "-E".into(), "-e".into(),
-        r"^version https://git-lfs\.github\.com/spec/v1[[:space:]]*$".into()];
-    grep.extend(values.into_iter().map(str::to_owned));
-    grep.push("--".into());
-    match runner.run_readonly_git_long(&grep, checkout) {
-        Ok((1, out)) if out.is_empty() => Ok(()),
-        Ok((0, _)) => Err(PackError::Lfs),
-        _ => Err(PackError::Git("Git LFS inspection failed closed".into())),
-    }
+    let added = format!("-G{LFS_POINTER}");
+    let adds = outgoing(&["log", "--format=%H", "--text", "-m", "--root", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--diff-filter=d", &added])?;
+    if adds.trim().is_empty() && !any_lfs_pointer(runner, checkout, &before)? { return Ok(()); }
+    if any_lfs_pointer(runner, checkout, &leaving)? { Err(PackError::Lfs) } else { Ok(()) }
 }
+
+/// Whether the tree of any of these commits holds a Git LFS pointer.
+fn any_lfs_pointer(runner: &dyn Runner, checkout: &Path, commits: &[&str]) -> Result<bool, PackError> {
+    for trees in commits.chunks(GREP_TREES) {
+        let args: Vec<String> = ["grep", "-I", "-l", "-E", "-e", LFS_POINTER].into_iter()
+            .chain(trees.iter().copied()).chain(["--"]).map(str::to_owned).collect();
+        match runner.run_readonly_git_long(&args, checkout) {
+            Ok((1, out)) if out.is_empty() => {}
+            Ok((0, _)) => return Ok(true),
+            _ => return Err(lfs_unknown()),
+        }
+    }
+    Ok(false)
+}
+
+fn lfs_unknown() -> PackError { PackError::Git("Git LFS inspection failed closed".into()) }
 
 fn validate_pack(bytes: &[u8]) -> Result<(), PackError> {
     if bytes.len() > MAX_PACKAGE_BYTES {
