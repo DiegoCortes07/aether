@@ -93,18 +93,18 @@ impl ActiveTools<'_> {
         let mut routes: Vec<String> = Vec::new();
         let all_active = |tools: &[&str]| tools.iter().all(|name| self.contains(name));
         if all_active(&[chat_history::TOOL]) {
-            routes.push("this chat, not logs: chat_history (optional query; repeat with before=nextBefore even if empty; open by id without query, offset=matchOffset or nextOffset)".into());
+            routes.push("this chat (not logs): chat_history (query; repeat before=nextBefore even if empty; id without query, offset=matchOffset|nextOffset)".into());
         }
         if all_active(&["conversation_recall"]) {
             routes.push("requested originals: conversation_recall (offset=nextOffset)".into());
         }
         if all_active(&[purpose::TOOL]) {
-            routes.push("decisions across saved chats: purpose_read(query; before=nextBefore or cursor=nextCursor)".into());
+            routes.push("decisions across chats: purpose_read(query; before=nextBefore|cursor=nextCursor)".into());
         }
         if self.contains("memory_search") && self.contains("memory_observation") {
             let mut engram = String::from("Engram: ");
             if self.contains("memory_projects") {
-                engram.push_str("memory_projects if key unknown; ");
+                engram.push_str("memory_projects if unknown; ");
             }
             engram.push_str("exact project for ");
             if self.contains("memory_context") {
@@ -128,12 +128,12 @@ impl ActiveTools<'_> {
             routes.push("receipts: verification_status".into());
         }
         if all_active(&["list_projects", "project_card"]) {
-            routes.push("project: list_projects → project_card(path)".into());
+            routes.push("disk repos: list_projects → project_card(path)".into());
         }
         let git_tools: Vec<&str> = ["git_status", "git"]
             .into_iter().filter(|name| self.contains(name)).collect();
         if !git_tools.is_empty() {
-            routes.push(format!("repo state/diffs: {}", git_tools.join(", ")));
+            routes.push(format!("repo: {}", git_tools.join(", ")));
         }
         if all_active(&["search"]) {
             routes.push("files: search".into());
@@ -206,7 +206,7 @@ mod tests {
         let line = sources_line(&[purpose::TOOL]);
         assert_eq!(
             line,
-            "Sources: decisions across saved chats: purpose_read(query; before=nextBefore or cursor=nextCursor)."
+            "Sources: decisions across chats: purpose_read(query; before=nextBefore|cursor=nextCursor)."
         );
     }
 
@@ -215,7 +215,7 @@ mod tests {
         let full = sources_line(&["memory_projects", "memory_context", "memory_search", "memory_observation"]);
         assert_eq!(
             full,
-            "Sources: Engram: memory_projects if key unknown; exact project for memory_context → memory_search → memory_observation(id)."
+            "Sources: Engram: memory_projects if unknown; exact project for memory_context → memory_search → memory_observation(id)."
         );
 
         let no_projects = sources_line(&["memory_context", "memory_search", "memory_observation"]);
@@ -223,7 +223,7 @@ mod tests {
         assert!(!no_projects.contains("memory_projects"), "{no_projects}");
 
         let no_context = sources_line(&["memory_projects", "memory_search", "memory_observation"]);
-        assert!(no_context.contains("Engram: memory_projects if key unknown") && no_context.contains("memory_search → memory_observation(id)"), "{no_context}");
+        assert!(no_context.contains("Engram: memory_projects if unknown") && no_context.contains("memory_search → memory_observation(id)"), "{no_context}");
         assert!(!no_context.contains("memory_context"), "{no_context}");
 
         let minimal = sources_line(&["memory_search", "memory_observation"]);
@@ -237,9 +237,17 @@ mod tests {
     #[test]
     fn git_and_agent_routes_only_advertise_active_tools_without_altering_single_source_reads() {
         assert_eq!(sources_line(&["read_file"]), "Sources: read_file.");
-        assert_eq!(sources_line(&["git_status", "git"]), "Sources: repo state/diffs: git_status, git.");
-        assert_eq!(sources_line(&["git_status"]), "Sources: repo state/diffs: git_status.");
-        assert_eq!(sources_line(&["git"]), "Sources: repo state/diffs: git.");
+        assert_eq!(sources_line(&["git_status", "git"]), "Sources: repo: git_status, git.");
+        assert_eq!(sources_line(&["git_status"]), "Sources: repo: git_status.");
+        assert_eq!(sources_line(&["git"]), "Sources: repo: git.");
+        assert_eq!(
+            sources_line(&["list_projects", "project_card"]),
+            "Sources: disk repos: list_projects → project_card(path)."
+        );
+        assert_eq!(
+            sources_line(&[chat_history::TOOL]),
+            "Sources: this chat (not logs): chat_history (query; repeat before=nextBefore even if empty; id without query, offset=matchOffset|nextOffset)."
+        );
         assert_eq!(
             sources_line(&["agent_tree", "agent_status", "terminal_agents"]),
             "Sources: agents: agent_tree, agent_status, terminal_agents."
