@@ -153,6 +153,64 @@ fn a_stop_and_a_forget_close_what_started_before_and_nothing_after() {
 }
 
 #[test]
+fn it_will_be_back_only_while_a_job_may_bring_it() {
+    let (state, origin) = working();
+    let here = chat();
+    assert!(state.following(here.as_ref()) && !state.following(None));
+    // The watch of an agent that rests keeps its place in the chat, and makes no promise true.
+    let resting = origin.resting();
+    drop(origin);
+    assert!(!state.following(here.as_ref()));
+    assert!(state.push(&resting, "p1: terminó.", "") && state.following(here.as_ref()), "its news wait for their turn");
+    state.take(here.as_ref()).unwrap();
+    assert!(!state.following(here.as_ref()));
+    for forget in [false, true] {
+        let _running = state.origin(here.as_ref());
+        assert!(state.following(here.as_ref()));
+        if forget { state.forget(here.as_ref()) } else { state.stop() }
+        assert!(!state.following(here.as_ref()), "forget: {forget}");
+    }
+}
+
+/// It may stay up all day, so it does not make any promise true: only one about its fall (`Aether::keeps_word`).
+#[test]
+fn a_server_that_is_up_counts_apart_from_what_will_end() {
+    let (state, origin) = working();
+    let here = chat();
+    let up = Origin { _live: state.book().chat(here.as_ref()).up.clone(), ..origin.clone() };
+    drop(origin);
+    assert!(state.serving(here.as_ref()) && !state.following(here.as_ref()) && !state.serving(None));
+    state.stop();
+    assert!(!state.serving(here.as_ref()), "its fall opens no turn any more");
+    drop(up);
+}
+
+#[test]
+fn a_job_that_is_stopped_takes_its_own_news_back_and_no_others() {
+    let (state, origin) = working();
+    for text in ["p1 · node server.js: ya responde.", "p11 · npm run build: terminó con código 1.", "Terminó la publicación de p1 · x."] {
+        state.push(&origin, text, "");
+    }
+    state.withdraw("p1");
+    let (left, _) = state.take(chat().as_ref()).unwrap();
+    assert_eq!(left.iter().map(|arrival| &arrival.text[..3]).collect::<Vec<_>>(), ["p11", "Ter"]);
+}
+
+#[test]
+fn it_promises_nothing_once_it_opened_every_turn_it_may() {
+    let (state, origin) = working();
+    let here = chat();
+    for _ in 0..MAX_ALONE {
+        assert!(state.following(here.as_ref()));
+        state.push(&origin, "p1: terminó.", "");
+        state.take(here.as_ref()).unwrap();
+    }
+    assert!(!state.following(here.as_ref()));
+    state.heard(here.as_ref(), Some("sigue"), None);
+    assert!(state.following(here.as_ref()));
+}
+
+#[test]
 fn an_undone_request_is_not_quoted_any_more() {
     let (state, origin) = working();
     let here = chat();

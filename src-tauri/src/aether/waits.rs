@@ -13,7 +13,7 @@ use super::{protocol, record_turn, Aether, AssistantError, EventSink, TurnOutcom
 use crate::persistence::Memory;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Turns opened here in a row while the user writes nothing. Past them only the lines of text go on arriving.
 const MAX_ALONE: u32 = 12;
@@ -50,6 +50,28 @@ pub(super) struct Origin {
     stopped: u64,
     forgotten: u64,
     undone: u64,
+    /// Held for as long as the job may come back (`State::following`).
+    _live: Arc<()>,
+}
+
+impl Origin {
+    /// The same place, for something the user asked for in other words than their last ones.
+    pub(super) fn about(self, request: &str) -> Self { Self { request: line(request, REQUEST_CHARS), ..self } }
+
+    /// The same place for a job that has nothing to come back with for now, like the watch of an agent that rests: it
+    /// makes no promise of the model's true (`State::following`).
+    pub(super) fn resting(&self) -> Self { Self { _live: Arc::default(), ..self.clone() } }
+
+    /// `resting`, once the job goes on.
+    pub(super) fn awake(&self, engine: &Weak<Aether>) -> Self { self.holding(engine, |chat| &chat.live) }
+
+    /// `resting` for a server that is up: all it has left to tell is its fall, and it may run all day (`State::serving`).
+    pub(super) fn up(&self, engine: &Weak<Aether>) -> Self { self.holding(engine, |chat| &chat.up) }
+
+    fn holding(&self, engine: &Weak<Aether>, what: impl Fn(&Chat) -> &Arc<()>) -> Self {
+        let live = engine.upgrade().and_then(|aether| aether.waits.book().open(self).map(|chat| what(chat).clone()));
+        Self { _live: live.unwrap_or_default(), ..self.clone() }
+    }
 }
 
 /// News of a job, until a turn takes them.
@@ -74,6 +96,10 @@ struct Chat {
     forgotten: u64,
     /// Bumped by `/undo`: what started before still opens a turn, without quoting a request that is gone.
     undone: u64,
+    /// The jobs that may come back hold it too (`Origin::_live`).
+    live: Arc<()>,
+    /// The servers that are up hold this one instead (`Origin::up`).
+    up: Arc<()>,
 }
 
 #[derive(Default)]
@@ -91,6 +117,13 @@ impl Book {
             *next += 1;
             Chat { id: *next, ..Default::default() }
         })
+    }
+
+    /// The conversation where the news of `origin` may still open a turn: none once the user stopped everything, or had
+    /// it forgotten.
+    fn open(&mut self, origin: &Origin) -> Option<&mut Chat> {
+        if self.stopped != origin.stopped { return None; }
+        self.chats.values_mut().find(|chat| chat.id == origin.chat && chat.forgotten == origin.forgotten)
     }
 }
 
@@ -138,8 +171,22 @@ impl State {
         let chat = book.chat(conversation);
         Origin {
             conversation: conversation.cloned(), request: chat.asked.clone(),
-            chat: chat.id, stopped, forgotten: chat.forgotten, undone: chat.undone,
+            chat: chat.id, stopped, forgotten: chat.forgotten, undone: chat.undone, _live: chat.live.clone(),
         }
+    }
+
+    /// Whether the news of `origin` may still open a turn.
+    fn stands(&self, origin: &Origin) -> bool { self.book().open(origin).is_some() }
+
+    /// Whether the model will be back in this conversation by itself: a job of it still runs, or its news wait for their turn.
+    pub(super) fn following(&self, conversation: Option<&String>) -> bool {
+        self.book().chats.get(&conversation.cloned())
+            .is_some_and(|chat| chat.alone < MAX_ALONE && (!chat.arrived.is_empty() || Arc::strong_count(&chat.live) > 1))
+    }
+
+    /// Whether a server of this conversation is up, whose fall would open a turn.
+    fn serving(&self, conversation: Option<&String>) -> bool {
+        self.book().chats.get(&conversation.cloned()).is_some_and(|chat| chat.alone < MAX_ALONE && Arc::strong_count(&chat.up) > 1)
     }
 
     /// The conversation the news of `origin` belong to now.
@@ -151,13 +198,18 @@ impl State {
     /// False when no turn may come of it: the user stopped everything, or had the conversation forgotten.
     fn push(&self, origin: &Origin, text: &str, output: &str) -> bool {
         let mut book = self.book();
-        if book.stopped != origin.stopped { return false; }
-        let Some(chat) = book.chats.values_mut().find(|chat| chat.id == origin.chat && chat.forgotten == origin.forgotten) else { return false };
+        let Some(chat) = book.open(origin) else { return false };
         let request = if chat.undone == origin.undone { origin.request.clone() } else { String::new() };
         chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request });
         let extra = chat.arrived.len().saturating_sub(KEPT);
         chat.arrived.drain(..extra);
         true
+    }
+
+    /// `/kill`: what the job `id` had already told opens no turn either.
+    pub(super) fn withdraw(&self, id: &str) {
+        let its = format!("{id} · ");
+        for chat in self.book().chats.values_mut() { chat.arrived.retain(|arrival| !arrival.text.starts_with(&its)); }
     }
 
     fn due(&self, conversation: Option<&String>) -> bool {
@@ -183,7 +235,11 @@ impl State {
     pub(super) fn stop(&self) {
         let mut book = self.book();
         book.stopped += 1;
-        for chat in book.chats.values_mut() { chat.arrived.clear(); }
+        for chat in book.chats.values_mut() {
+            chat.arrived.clear();
+            chat.live = Arc::default();
+            chat.up = Arc::default();
+        }
     }
 
     /// «Olvida lo que hablamos».
@@ -295,6 +351,23 @@ impl Aether {
     /// shows the line, and the model reads it with the user's next message.
     pub(super) fn goes_on_alone(&self) -> bool { self.console_events.lock().unwrap().is_some() }
 
+    /// Whether something will bring this conversation back without the user: what the model says about coming back is true
+    /// then. An integration that waits for its agents counts too, and what the user asked to be told of (`attention::goals`).
+    pub(super) fn comes_back(&self) -> bool {
+        let here = self.conversation_key();
+        self.waits.following(here.as_ref()) || !self.scheduled.waiting().is_empty() || here.zip(self.assistant.memory())
+            .is_some_and(|(chat, memory)| memory.goal_watches(&chat).is_ok_and(|watches| !watches.is_empty()))
+    }
+
+    /// `comes_back`, for an `answer` that promises it. A server that is up keeps only the word of one that speaks of it.
+    pub(super) fn keeps_word(&self, answer: &str) -> bool {
+        const OF_IT: [&str; 6] = ["servidor", "server", "proceso", "se cae", "se caiga", "localhost"];
+        self.comes_back() || self.waits.serving(self.conversation_key().as_ref()) && {
+            let answer = answer.to_lowercase();
+            OF_IT.iter().any(|words| answer.contains(words))
+        }
+    }
+
     /// What something that starts now in this chat keeps, to come back with (`arrive`).
     pub(super) fn origin(&self) -> Origin { self.waits.origin(self.conversation_key().as_ref()) }
 
@@ -302,10 +375,16 @@ impl Aether {
     /// open. `output`, the end of what it wrote (it may be empty), is for the model, which goes on from there in a turn of
     /// its own. With `None` there is nothing to go on with, because the user stopped it: the line is all.
     pub(super) fn arrive(engine: &Weak<Aether>, sink: &EventSink, memory: &Memory, origin: &Origin, text: String, output: Option<&str>) {
+        Aether::tell(engine, Some(sink), Some(memory), origin, text, output);
+    }
+
+    /// `arrive` for a job that may have no `memory`, whose line then lasts as long as the open chat, or no `sink`, because
+    /// something else in the chat already shows how it ended.
+    pub(super) fn tell(engine: &Weak<Aether>, sink: Option<&EventSink>, memory: Option<&Memory>, origin: &Origin, text: String, output: Option<&str>) {
         let aether = engine.upgrade();
         let home = aether.as_ref().map_or_else(|| origin.conversation.clone(), |aether| aether.waits.home(origin));
-        let _ = record_turn(memory, home.as_ref(), "aether", &text, crate::collector::now_ms());
-        Aether::emit_background_notice(engine, sink, home.as_deref(), text.clone());
+        if let Some(memory) = memory { let _ = record_turn(memory, home.as_ref(), "aether", &text, crate::collector::now_ms()); }
+        if let Some(sink) = sink { Aether::emit_background_notice(engine, sink, home.as_deref(), text.clone()); }
         // Last, so that the line never shows after the turn it opens.
         if let Some(output) = output { Aether::follow(engine, origin, &text, output); }
     }

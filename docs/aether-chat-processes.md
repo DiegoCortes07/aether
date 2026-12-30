@@ -17,7 +17,19 @@ El chat usa el motor que ya elegiste. Para leer un archivo o revisar un reposito
 
 1. Escribe «Levanta el servidor de mi tienda con npm run dev» o «Compila el proyecto con cargo build --release». Si hay varios proyectos, indica el nombre o la carpeta.
 2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado, fuera del modo plan y permitir ediciones y ejecución local.
-3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: mira `/processes p1` para ver la salida. Al terminar, el chat informa del resultado y [el modelo sigue solo](#cuando-algo-termina-el-modelo-sigue-solo) con lo que pediste.
+3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: el chat avisa cuando el servidor lo anuncia en su salida («ya responde en http://localhost:3000»). Si no lo anuncia, mírala con `/processes p1`.
+4. Al terminar, el chat informa del resultado.
+
+### Seguir con la tarea o dejarlo en marcha
+
+El modelo elige según lo que pides, y la tarjeta lo dice antes de que confirmes.
+
+| | Ejemplo | Qué pasa después |
+|---|---|---|
+| **Seguir con la tarea** | «Levanta el servidor y dime si falla» | [El modelo sigue solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando el servidor empieza a responder o se cae, o cuando termina la compilación. |
+| **Dejarlo en marcha** | «Levanta el servidor y déjalo ahí» | El chat solo muestra su estado: cuándo responde y cómo termina. El modelo no abre ningún turno por él. |
+
+### Comandos admitidos
 
 | Proyecto | Servidor | Compilación |
 |---|---|---|
@@ -36,13 +48,15 @@ Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo
 
 La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
+Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
+
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
 - **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet.
-- **Lo que detienes no vuelve.** `/kill`, «parar todo» y «olvida lo que hablamos» cierran también la espera: queda la línea del resultado, sin turno.
+- **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
 - **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
 - **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada.
 
-El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. La salida de Git nunca se le envía. Los turnos propios se abren en la terminal; la ventana de escritorio muestra solo la línea del resultado.
+El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía. Los turnos propios se abren en la terminal; la ventana de escritorio muestra solo las líneas de estado.
 
 ## Elegir archivos y crear un commit
 
