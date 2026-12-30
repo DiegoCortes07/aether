@@ -542,6 +542,21 @@ fn ed25519_body() -> String {
     key_body(&[0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20], 48)
 }
 
+/// The other ways a private key is written: longer, locked with a password, in DER of another kind, or not in DER.
+fn other_bodies() -> [(&'static str, String); 9] {
+    [
+        ("PKCS#8 of RSA", key_body(&[0x30, 0x82, 0x04, 0xbd, 2, 1, 0, 0x30, 0x0d, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1], 1217)),
+        ("PKCS#1 of 8192 bits", key_body(&[0x30, 0x82, 0x12, 0x27, 2, 1, 0, 2, 0x82, 4, 1, 0], 4651)),
+        ("SEC1 of P-256", key_body(&[0x30, 0x77, 2, 1, 1, 4, 0x20], 121)),
+        ("SEC1 of P-384", key_body(&[0x30, 0x81, 0xa4, 2, 1, 1, 4, 0x30], 167)),
+        ("locked PKCS#8", key_body(&[0x30, 0x82, 0x05, 0x0e, 0x30, 0x40, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0d], 1298)),
+        ("locked PKCS#8, short", key_body(&[0x30, 0x81, 0x9b, 0x30, 0x57, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0d], 158)),
+        ("OpenSSH", key_body(b"openssh-key-v1\0\0\0\0\x04none", 260)),
+        ("OpenPGP of RSA", key_body(&[0x95, 0x05, 0x86, 4, 0x65, 0x1f, 0x2e, 0x3d, 1, 0x0c, 0], 1415)),
+        ("OpenPGP of Ed25519", key_body(&[0x94, 0x58, 4, 0x65, 0x1f, 0x2e, 0x3d, 22, 9, 0x2b], 420)),
+    ]
+}
+
 fn wrapped(body: &str) -> String {
     body.as_bytes().chunks(64).map(|line| format!("{}\n", String::from_utf8_lossy(line))).collect()
 }
@@ -557,16 +572,28 @@ fn text_about_credentials_is_not_a_credential() {
         "password", "npm"
     );
     let readme = format!("Una clave empieza por `{header}`.\n\n    DATABASE_URL=postgres://postgres:{}@localhost:5432/app\n", "postgres");
+    // A sample, closed with no key inside; and what goes with a private key and is public.
+    let guide = format!(
+        "```\n{header}\n...\n-----END RSA {} KEY-----\n```\n\nEmpieza por `{header}`. La pública es otra:\n\n    ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{} yo@pc\n    SHA256:{}\n",
+        "PRIVATE",
+        &body[70..113],
+        &body[120..163]
+    );
     let template = format!("pub fn pem(body: &str) -> String {{\n    format!(\"{header}\\n{{body}}\\n-----END RSA {} KEY-----\")\n}}\n", "PRIVATE");
-    // A test may carry one line of a long key next to a header: a line opens nothing.
-    let window_test = format!("let body = \"{first_line}\";\n{}let out = \"{header}\";\n", "let _ = 0;\n".repeat(20));
+    // A test may carry one line of a long key next to a header: a line opens nothing. Nor does the name of a type.
+    let window_test = format!(
+        "let body = \"{first_line}\";\n{}let out = \"{header}\";\nlet key: Ed25519PrivateKey = Ed25519PrivateKey::new(X509Name::new());\n",
+        "let _ = 0;\n".repeat(20)
+    );
+    // Made up in plain sight, whatever the machine.
     let net_test = format!(
-        "let cases = [\n    \"postgres://admin:{0}@db/app\",\n    \"https://a:{0}@cluster.example.net/x\",\n    \"{1}-syntheticCredential987654321\",\n    \"{1}-my-own-test-key-value\",\n];\n",
+        "let cases = [\n    \"postgres://admin:{0}-fake@db/app\",\n    \"https://bot:{0}-dummy@github.com/o/r.git\",\n    \"https://a:{0}@cluster.example.net/x\",\n    \"{1}-syntheticCredential987654321\",\n];\n",
         "s3cretpw9", "sk"
     );
     let files = [
         ("src/guard.rs", own_code.as_str()),
         ("README.md", readme.as_str()),
+        ("docs/claves.md", guide.as_str()),
         ("src/pem.rs", template.as_str()),
         ("src/window/tests.rs", window_test.as_str()),
         ("src/net/tests.rs", net_test.as_str()),
@@ -578,7 +605,8 @@ fn text_about_credentials_is_not_a_credential() {
     // The same goes for the message of a commit.
     let repo = new_repo();
     let base = commit_text(&repo.0, &[("README.md", "init\n")], "init");
-    let tip = commit_text(&repo.0, &[("a.txt", "a\n")], &format!("fix: look for \"{header}\" in the middle of a line"));
+    let message = format!("fix: look for \"{header}\" and scheme://user:{}@host in the middle of a line", "password");
+    let tip = commit_text(&repo.0, &[("a.txt", "a\n")], &message);
     assert_eq!(inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]), Ok(1));
 }
 
@@ -631,22 +659,48 @@ fn a_private_key_is_blocked_however_it_is_written() {
     let (header, body, short) = (key_header(), rsa_body(), ed25519_body());
     let lines = wrapped(&body);
     let far = "// nothing here\n".repeat(40);
-    let cases: [(&str, &str, String, usize); 9] = [
+    let cases: [(&str, &str, String, usize); 10] = [
         ("key file", "docs/key.txt", format!("{header}\n{lines}"), 1),
-        // How a key file starts, whatever comes after it.
+        // How a key file starts, unless its block closes with too little inside to be a key.
         ("header on its own line", "docs/template.md", format!("Pega tu clave:\n\n  {header}\n  ...\n"), 3),
+        (
+            "a block with something inside",
+            "docs/template.md",
+            format!("{header}\n{}\n-----END RSA {} KEY-----\n", "Zk8v Q2mT 7xW4 ".repeat(4), "PRIVATE"),
+            1,
+        ),
         ("commented out", "src/prod.rs", format!("// {header}\n// {}\n", lines.replace('\n', "\n// ")), 1),
         ("one line in a document", "docs/a.md", format!("Usa `{header}\\n{}`.\n", lines.replace('\n', "\\n")), 1),
         ("in a test", "src/tests.rs", format!("let k = \"{header}\\n{}\";\n", lines.replace('\n', "\\n")), 1),
         // The key in a constant and the header somewhere else in the file.
         ("apart, on one line", "src/prod.rs", format!("const BODY: &str = \"{body}\";\n{far}const HEADER: &str = \"{header}\";\n"), 1),
-        ("apart, in lines", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"\n{lines}\";\n"), 1),
-        ("apart, in a test", "src/tests.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{body}\";\n"), 1),
-        ("apart, the shortest key", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{short}\";\n"), 1),
+        ("apart, in lines", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"\n{lines}\";\n"), 43),
+        ("apart, in a test", "src/tests.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{body}\";\n"), 42),
+        ("apart, the shortest key", "src/prod.rs", format!("const HEADER: &str = \"{header}\";\n{far}const BODY: &str = \"{short}\";\n"), 42),
     ];
     for (label, path, text, line) in cases {
         assert_eq!(stopped(path, &text), Some((Some(line), "private-key-pem")), "{label}");
     }
+}
+
+/// The header may stay in the code that reads the key, in another file or in a commit already sent.
+#[test]
+fn a_private_key_is_blocked_without_its_header() {
+    let key = Some((Some(2), "private-key-pem"));
+    for (label, body) in other_bodies().into_iter().chain([("PKCS#1", rsa_body()), ("PKCS#8 of Ed25519", ed25519_body())]) {
+        assert_eq!(stopped("config/app.yml", &format!("jwt:\n  private-key: {body}\n")), key, "{label}");
+        let lines = wrapped(&body).replace('\n', "\n    ");
+        assert_eq!(stopped("config/app.yml", &format!("private-key: |\n    {lines}\n")), key, "{label}, in lines");
+    }
+    // An old locked key starts with its fields, and nothing in its bytes says what it is.
+    let locked = wrapped(&key_body(&[0x5a], 600));
+    let text = format!("Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{}\n\n{locked}", "0F".repeat(16));
+    assert_eq!(stopped("keys/old.txt", &text), key, "locked PEM");
+
+    // What is public starts otherwise: a public key and a certificate.
+    let public = key_body(&[0x30, 0x82, 1, 0x22, 0x30, 0x0d, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1, 5, 0], 294);
+    let certificate = key_body(&[0x30, 0x82, 3, 0x4d, 0x30, 0x82, 2, 0x35, 0xa0, 3, 2, 1, 2, 2], 849);
+    assert_eq!(stopped("config/app.yml", &format!("jwt:\n  public-key: {public}\n  certificate: {certificate}\n")), None);
 }
 
 #[test]
@@ -659,7 +713,9 @@ fn a_key_is_blocked_when_it_arrives_after_its_header_or_before_it() {
     assert!(matches!(&said[1], Err(OutgoingFailure::SecretMatch { line: Some(3), rule: "private-key-pem", .. })), "{:?}", said[1]);
 
     let said = inspect_history(&[&[("src/pem.rs", body.as_str())], &[("src/pem.rs", both.as_str())]]);
-    assert!(matches!(&said[1], Err(OutgoingFailure::SecretMatch { line: Some(1), rule: "private-key-pem", .. })), "{:?}", said[1]);
+    for said in &said {
+        assert!(matches!(said, Err(OutgoingFailure::SecretMatch { line: Some(1), rule: "private-key-pem", .. })), "{said:?}");
+    }
 }
 
 #[test]
@@ -670,14 +726,32 @@ fn an_address_with_a_password_only_passes_as_an_example() {
         ("comment, a real host", "src/db.rs", format!("// {}\n", address(real, "db.corp.internal"))),
         ("comment, a host that only starts like this PC", "src/db.rs", format!("// {}\n", address(real, "localhost.corp.internal"))),
         ("comment, a machine of the local network", "src/db.rs", format!("// {}\n", address(real, "nas"))),
+        // The password holds an `@`, and what comes before it looks like a placeholder.
+        ("comment, a password with an at sign", "src/db.rs", format!("// {}\n", address("Password@123", "db.corp.internal"))),
         ("document, a real host", "docs/db.md", format!("{}\n", address(real, "db.corp.internal"))),
         ("test, a real host", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "db.corp.internal"))),
+        ("test, a machine of the local network", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "buildbox"))),
         ("code, this PC", "src/db.rs", format!("const U: &str = \"{}\";\n", address(real, "localhost"))),
+        // A tunnel to the real one ends on this PC too.
+        ("comment, this PC", "src/db.rs", format!("// {}\n", address(real, "localhost"))),
+        ("document, this PC", "docs/db.md", format!("{}\n", address(real, "127.0.0.1"))),
+        ("test, this PC", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "localhost"))),
         ("code, a placeholder", "src/db.rs", format!("const U: &str = \"{}\";\n", address("password", "db.corp.internal"))),
+        // Code that starts like a comment.
+        ("an option of a script", "deploy.sh", format!("  --env URL={} \\\n", address("password", "db.corp.internal"))),
+        ("a constant of C", "src/db.h", format!("#define URL \"{}\"\n", address("password", "db.corp.internal"))),
+        ("a pointer of C", "src/db.c", format!("*url = \"{}\";\n", address("password", "db.corp.internal"))),
     ];
     for (label, path, text) in cases {
         assert_eq!(stopped(path, &text), Some((Some(1), "url-with-password")), "{label}");
     }
+}
+
+/// The key of one's own server may be plain words, so in a test only one made up in plain sight passes.
+#[test]
+fn a_key_chosen_by_hand_is_blocked_in_a_test_too() {
+    let text = format!("let key = \"{}-acme-gateway-main-key\";\n", "sk");
+    assert_eq!(stopped("src/net/tests.rs", &text), Some((Some(1), "api-key-sk")));
 }
 
 #[test]

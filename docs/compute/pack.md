@@ -14,12 +14,14 @@ Every outgoing commit is inspected, because history cannot be edited afterwards:
 
 Text about credentials is not a credential, so this passes:
 
-- a private-key header quoted in code, a comment or a document, when no key comes with it: nothing that reads as key material on that line or the sixteen below, and no private key anywhere else in the file. A header that takes its whole line is how a key file starts, and never leaves;
-- in test code, a token that is visibly made up: counts, alphabets, or words such as `fake` or `fixture`;
+- a private-key header quoted in code, a comment or a document, when nothing on that line or the sixteen below reads as key material. A header that takes its whole line is how a key file starts, so it only leaves as a sample: closed, with no key inside;
+- in test code, a token or a password that is visibly made up: counts, alphabets, or words such as `fake` or `fixture`;
 - a name that only starts like a token, such as a function called `npm_…`;
-- in comments, documents and test code, an address with a placeholder password, or one for this PC or for a name reserved for examples.
+- in comments, documents and test code, an address with a placeholder password, or one for a name reserved for examples. For this PC the password has to be the user's own name or visibly made up, because a tunnel may end there.
 
-A private key is also recognized by how it starts, so it is stopped when it arrives in a later commit than its header, or before it.
+A commit message is read like a document.
+
+A private key is also recognized by its first bytes, in the forms OpenSSL, OpenSSH and OpenPGP write it, locked with a password or not. So it is stopped without its header too: when that is in another file, or in an earlier or later commit.
 
 A test applies these rules to every tracked file of this repository, so text that would stop a send is noticed before it reaches the history. Write such fixtures in pieces, with `concat!` or `format!`.
 

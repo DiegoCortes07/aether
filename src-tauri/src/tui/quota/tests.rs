@@ -640,7 +640,7 @@ fn a_failed_reading_gives_one_of_the_fixed_reasons_and_never_the_raw_word() {
         ("rate_limited", "demasiadas consultas"),
         ("store", "credenciales no disponibles"),
         ("unexpected", "respuesta inesperada"),
-        ("sk-whatever-a-server-sent", "respuesta inesperada"),
+        (concat!("sk-", "whatever-a-server-sent"), "respuesta inesperada"),
         ("", "respuesta inesperada"),
     ] {
         assert_eq!(deepseek(Some(&failed(reason))), Some(format!("DeepSeek Saldo {words}")), "{reason:?}");
