@@ -1761,12 +1761,157 @@ fn launch_location_is_an_explicit_first_choice_and_vm_skips_the_local_model_pick
 
     let mut vm = Picker::for_launch(view);
     vm.step(Dir::Down);
-    assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter pide aprobación de nube · Esc cancela"));
+    assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter pide permiso · Esc cancela"));
     let launched = vm.launch_enter().expect("Máquina virtual should launch through its typed cloud approval path");
     assert_eq!(launched.location, Location::VirtualMachine);
     assert!(launched.model.is_empty(), "the VM supplies its prepared model instead of a local catalog choice");
     assert_eq!(launched.program.as_deref(), Some("claude"));
     assert!(!vm.launch_accepts().is_some_and(|risks| !risks.is_empty()), "a local screen choice must not replace the cloud approval");
+}
+
+/// A launch that the virtual machine can take too: Claude Code first, then Gentle Shell and Codex.
+fn placed_view() -> crate::aether::LaunchSelection {
+    let mut view = tabbed_view();
+    view.task = "Arreglar el envío y probarlo de verdad, con todas las pruebas y la compilación final".into();
+    view.facts.place = "rama y carpeta propias (aether/envio-1a2b3c) desde dc986e9 de C:/app; tus cambios sin commitear no entran".into();
+    view.cloud_available = true;
+    for tab in &mut view.tabs { tab.cloud_available = true; }
+    view
+}
+
+/// `placed_view` with the cursor on the virtual machine.
+fn on_the_vm() -> Picker {
+    let mut p = Picker::for_launch(placed_view());
+    p.step(Dir::Down);
+    p
+}
+
+/// `docs/prototipos/lugar-de-inicio.html`, which the user approved on 2026-12-30.
+#[test]
+fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
+    // What is between the borders, from the first line of the first place to the last one of the second.
+    let places = |p: &Picker| {
+        let (rows, _, area) = drawn(156, 41, p);
+        assert_only_inside(&rows, area);
+        let from = row_of(&rows, "Este PC") - 1;
+        rows[from..from + place::HEIGHT].iter()
+            .map(|row| row.chars().skip(usize::from(area.x) + 1).take(usize::from(area.width) - 2).collect::<String>().trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(&Picker::for_launch(placed_view())), [
+        "    ⣴⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⣦",
+        "    ⣿  ⣠⣤⣤⣤⣤⣤⣤⣄  ⣿    Este PC",
+        " ❯  ⣿  ⣿⣿⠛⣿⣿⠛⣿⣿  ⣿",
+        "    ⣿ ⣿⣿⣿⣤⣿⣿⣤⣿⣿⣿ ⣿    Trabaja aquí, en este equipo.",
+        "    ⣿  ⣿⠛⣿⠛⠛⣿⠛⣿  ⣿    Ahora eliges el modelo.",
+        "   ⢤⣿⣶⣶⣶⣶⣖⣒⣒⣲⣶⣶⣶⣶⣿⡤",
+        "",
+        "         ⣀⣀⣀⣀",
+        "       ⣰⠟⠉  ⠉⠻⣦       Máquina virtual",
+        "      ⢰⡏      ⢸⣇⣀⡀",
+        "   ⢠⡶⠛⠛⠃      ⠘⠉⠉⠙⣧   Trabaja en la nube, con el modelo de allí.",
+        "   ⢺⡀             ⣼   Antes te enseño el encargo y te pido permiso.",
+        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
+    ]);
+    assert_eq!(places(&on_the_vm()), [
+        "    ⣴⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⣦",
+        "    ⣿            ⣿    Este PC",
+        "    ⣿            ⣿",
+        "    ⣿            ⣿    Trabaja aquí, en este equipo.",
+        "    ⣿            ⣿    Ahora eliges el modelo.",
+        "   ⢤⣿⣶⣶⣶⣶⣖⣒⣒⣲⣶⣶⣶⣶⣿⡤",
+        "",
+        "       ⣠⣤⣤⣤⣤⣤⣤⣄",
+        "       ⣿⣿⠛⣿⣿⠛⣿⣿       Máquina virtual",
+        " ❯    ⣿⣿⣿⣤⣿⣿⣤⣿⣿⣿⣀⡀",
+        "   ⢠⡶⠛⠛⣿⠛⣿⠛⠛⣿⠛⣿⠉⠉⠙⣧   Trabaja en la nube, con el modelo de allí.",
+        "   ⢺⡀             ⣼   Antes te enseño el encargo y te pido permiso.",
+        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
+    ]);
+}
+
+#[test]
+fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agent() {
+    let mut p = on_the_vm();
+    for agent in ["claude", "gentle-shell", "codex"] {
+        assert_eq!(p.launch_program(), Some(agent));
+        assert_eq!(accents(&p), [own(agent); 3], "{agent}");
+        let cell = |row: &str, needle: &str| cell_of(&p, 156, 41, row, needle);
+        let (chosen, other) = (cell("Máquina virtual  ", "Máquina"), cell("Este PC", "Este"));
+        assert!(chosen.fg == theme::TEXT && chosen.modifier.contains(Modifier::BOLD) && chosen.bg == theme::SELECTED_BG, "{chosen:?}");
+        assert!(other.fg == theme::NEUTRAL && !other.modifier.contains(Modifier::BOLD) && other.bg == theme::SURFACE, "{other:?}");
+        assert_eq!([cell("Trabaja en la nube", "Trabaja").fg, cell("Trabaja aquí", "Trabaja").fg], [theme::NEUTRAL, theme::MUTED]);
+        // The picture: the cloud is lit and the empty laptop is not.
+        assert_eq!([cell("Antes te enseño", "⣼").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
+        assert!(p.switch_tab(true));
+    }
+    // The selection goes from border to border on every line of the place.
+    let (area, buf) = drawn_buf(156, 41, &p);
+    let lit: Vec<u16> = (area.y + 1..area.bottom() - 1).filter(|&y| (area.x + 1..area.right() - 1).all(|x| buf[(x, y)].bg == theme::SELECTED_BG)).collect();
+    assert_eq!((lit.len(), usize::from(lit[5] - lit[0])), (place::ROWS, place::ROWS - 1), "{lit:?}");
+}
+
+#[test]
+fn the_window_says_where_the_agent_works_in_the_place_under_the_cursor_and_stays_still() {
+    for (w, h) in [(156, 41), (100, 30), (80, 24), (60, 30)] {
+        let (local, mut vm) = (Picker::for_launch(placed_view()), on_the_vm());
+        let (here, _, area) = drawn(w, h, &local);
+        let (there, _, same) = drawn(w, h, &vm);
+        assert_eq!(area, same, "{w}×{h}");
+        assert_eq!(row_of(&here, "Claude Code ★"), row_of(&there, "Claude Code ★"), "{w}×{h}");
+        assert!(words(&here).contains("Dónde: rama y carpeta propias (aether/envio-1a2b3c)") && !words(&here).contains("en la máquina virtual, desde"), "{}", here.join("\n"));
+        assert!(words(&there).contains("Dónde: en la máquina virtual, desde tu último commit; aquí no se crea rama ni carpeta") && !words(&there).contains("aether/envio-1a2b3c"), "{}", there.join("\n"));
+        // Neither does it move with the agent, nor does the agent change the place.
+        for _ in 0..3 {
+            assert!(vm.switch_tab(true));
+            assert_eq!(drawn(w, h, &vm).2, area, "{w}×{h}");
+            assert_eq!(vm.clone().launch_enter().map(|launch| launch.location), Some(Location::VirtualMachine));
+        }
+    }
+}
+
+#[test]
+fn a_click_on_any_line_of_a_place_is_on_it_and_the_free_line_between_them_is_on_none() {
+    let p = Picker::for_launch(placed_view());
+    for (w, h, lines) in [(156, 41, place::ROWS), (80, 24, 1)] {
+        let (_, _, area) = drawn(w, h, &p);
+        let hits: Vec<Option<usize>> = (area.y..area.bottom()).map(|y| row_at(&p, area, ratatui::layout::Position::new(area.right() - 2, y))).collect();
+        let from = hits.iter().position(Option::is_some).expect("a place");
+        let places: Vec<Option<usize>> = [vec![Some(0); lines], vec![None; usize::from(lines > 1)], vec![Some(1); lines]].concat();
+        assert_eq!(hits[from..from + places.len()], places, "{w}×{h}");
+        assert_eq!(hits.iter().flatten().count(), 2 * lines, "{w}×{h}: {hits:?}");
+    }
+}
+
+/// The pictures are the first thing to go: a window without room for them says all the rest.
+#[test]
+fn a_screen_without_room_for_the_pictures_lists_both_places_in_plain_rows() {
+    let p = Picker::for_launch(placed_view());
+    for (w, h) in [(80, 24), (72, 60), (60, 30)] {
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        assert!(rows[row_of(&rows, "Este PC")].contains("❯ Este PC           Aquí mismo. Ahora eliges el modelo."), "{text}");
+        assert!(rows[row_of(&rows, "Máquina virtual  ")].contains("  Máquina virtual   En la nube. Antes te pido permiso."), "{text}");
+        assert!(!text.contains('⣿'), "{text}");
+        for said in ["Para qué: Arreglar el envío", "Dónde: rama y carpeta propias", "Claude Code ★", "Enter elige el modelo · Esc cancela"] { assert!(text.contains(said), "{said}\n{text}"); }
+    }
+    // As soon as there is room for them they are there, with a free line above the window and another one under it.
+    let first = (20..=41).find(|&h| drawn(100, h, &p).0.join("\n").contains('⣿')).expect("the pictures");
+    let (_, body, area) = drawn(100, first, &p);
+    assert_eq!((area.y - body.y, body.bottom() - area.bottom()), (1, 1));
+}
+
+#[test]
+fn two_places_are_neither_searched_nor_marked_as_asked_for() {
+    let mut p = Picker::for_launch(placed_view());
+    let before = p.clone();
+    assert!(!p.set_filter(Some("nube")) && p == before);
+    let text = drawn(156, 41, &p).0.join("\n");
+    assert!(text.contains("←/→ agente · Enter elige el modelo · Esc cancela") && !text.contains("/ busca") && !text.contains("solicitado"), "{text}");
+    // The models that come next are searched as always.
+    assert_eq!(p.launch_enter(), None);
+    assert!(p.set_filter(Some("opus")) && drawn(156, 41, &p).0.join("\n").contains("/ busca"));
 }
 
 #[test]

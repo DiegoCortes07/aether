@@ -2,6 +2,8 @@
 
 Al iniciar un agente desde la pantalla de elección, elige primero **Este PC** o **Máquina virtual**.
 
+La ventana muestra los dos lugares, uno debajo del otro, y el agente aparece dentro del que tienes elegido. `↑` y `↓` cambian de lugar, `←` y `→` cambian de agente sin perder el lugar, y un clic sobre un lugar lo elige. La línea **Dónde** dice en cada momento dónde trabajaría el agente, y el borde inferior, qué hace `Enter` en ese lugar. En una terminal baja o estrecha los dibujos dejan paso a dos filas con las mismas opciones. El [prototipo](../prototipos/lugar-de-inicio.html) enseña ambas formas con cada agente.
+
 ## Este PC
 
 **Este PC** sigue el flujo existente: elige el agente, el modelo disponible localmente y, cuando corresponda, su esfuerzo o perfil. La selección local sigue siendo la opción inicial.
