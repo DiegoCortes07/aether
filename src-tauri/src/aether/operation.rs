@@ -1,0 +1,193 @@
+//! A general, local command proposal. Nothing in this module makes the command safe or sandboxed:
+//! the exact command is shown and requires the host's dangerous confirmation before it can run.
+use super::{Aether, Call, ConfirmPart};
+use crate::verify::exec::{self, Outcome, Spec};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const TOOL: &str = "run_operation";
+const MAX_COMMAND_CHARS: usize = 8_192;
+const MAX_FOLDER_CHARS: usize = 4_096;
+const MAX_PURPOSE_CHARS: usize = 300;
+const TIMEOUT: Duration = exec::MAX_TIMEOUT;
+
+#[derive(Clone)]
+pub(super) struct Plan {
+    folder: PathBuf,
+    command: String,
+    purpose: String,
+    conversation: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    folder: String,
+    command: String,
+    purpose: String,
+}
+
+impl Request {
+    fn parse(args: &serde_json::Value) -> Result<Self, String> {
+        let object = args.as_object().ok_or("run_operation requiere un objeto de argumentos")?;
+        if object.keys().any(|key| !matches!(key.as_str(), "folder" | "command" | "purpose")) {
+            return Err("run_operation recibió argumentos desconocidos".into());
+        }
+        let field = |name: &str| object.get(name).and_then(serde_json::Value::as_str).ok_or_else(|| format!("falta «{name}» o no es texto"));
+        let folder = field("folder")?.to_owned();
+        let command = field("command")?.to_owned();
+        let purpose = object.get("purpose").map(|v| v.as_str().ok_or("«purpose» debe ser texto"))
+            .transpose()?.unwrap_or_default().to_owned();
+        validate_text(&folder, MAX_FOLDER_CHARS, "folder")?;
+        validate_text(&command, MAX_COMMAND_CHARS, "command")?;
+        validate_text(&purpose, MAX_PURPOSE_CHARS, "purpose")?;
+        if folder.trim().is_empty() { return Err("falta «folder»: la ruta absoluta de una carpeta local".into()); }
+        if !Path::new(&folder).is_absolute() { return Err("«folder» debe ser una ruta absoluta".into()); }
+        if command.trim().is_empty() { return Err("falta «command»: el comando de una línea".into()); }
+        // A written high-risk approval is never an override for a hard host denial.
+        if let crate::assistant::policy::Danger::Deny(why) = crate::assistant::policy::danger(&command) {
+            return Err(format!("No se puede proponer ese comando: {why}."));
+        }
+        for (name, value) in [("folder", folder.as_str()), ("command", command.as_str()), ("purpose", purpose.as_str())] {
+            if crate::assistant::redact(value) != value { return Err(format!("«{name}» parece contener un secreto; quítalo antes de pedir confirmación")); }
+        }
+        Ok(Self { folder, command, purpose })
+    }
+}
+
+fn validate_text(value: &str, max: usize, field: &str) -> Result<(), String> {
+    if value.chars().count() > max { return Err(format!("«{field}» es demasiado largo para mostrarlo completo")); }
+    // Bidi overrides, isolates, zero-width formatting and all controls can make an approval card lie.
+    if value.chars().any(|c| c.is_control() || matches!(c,
+        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')) {
+        return Err(format!("«{field}» contiene caracteres que no se pueden mostrar con seguridad"));
+    }
+    Ok(())
+}
+
+impl Plan {
+    pub(super) fn prepare(chat: &Aether, call: &Call) -> Result<Self, String> {
+        if call.tool != TOOL { return Err("herramienta incorrecta".into()); }
+        let request = Request::parse(&call.args)?;
+        let folder = checked_folder(chat, &request.folder)?;
+        check_permission(chat, &folder)?;
+        let conversation = chat.conversation_key().ok_or("No hay una conversación guardada para autorizar esta operación.")?;
+        Ok(Self { folder, command: request.command, purpose: request.purpose, conversation })
+    }
+
+    /// Re-check the current turn, the exact folder and the user's current scoped permission. Approval is
+    /// deliberately separate: every operation always reaches the host's exact dangerous phrase gate.
+    pub(super) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
+        if !approved { return Err("La operación necesita confirmación explícita.".into()); }
+        if chat.plan_mode() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o el modo plan está activo.".into()); }
+        // The typed confirmation has its own user row. The pending card, not a row id shared
+        // between two different turns, binds the immutable command to this conversation.
+        if chat.conversation_key().as_ref() != Some(&self.conversation) {
+            return Err("Cambió la conversación; vuelve a proponer la operación.".into());
+        }
+        let folder = checked_folder(chat, &self.folder.to_string_lossy())?;
+        if folder != self.folder { return Err("Cambió la carpeta aprobada; vuelve a proponer la operación.".into()); }
+        check_permission(chat, &folder)
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let purpose = if self.purpose.is_empty() { String::new() } else { format!(" ({})", self.purpose) };
+        let shell = if cfg!(windows) { "Windows PowerShell" } else { "/bin/sh" };
+        format!("ejecutar con {shell} en {}{purpose}:\n«{}»", self.folder.display(), self.command)
+    }
+
+    /// Short non-sensitive audit identity; never includes command text or a user-supplied purpose.
+    pub(super) fn target(&self) -> String {
+        let leaf = self.folder.file_name().and_then(|n| n.to_str()).unwrap_or("carpeta local");
+        format!("carpeta local: {}", crate::assistant::clean(leaf, 80))
+    }
+
+    pub(super) fn project(&self) -> &Path { &self.folder }
+
+    pub(super) fn parts(&self) -> Vec<ConfirmPart> {
+        let interpreter = if cfg!(windows) { "Windows PowerShell (no interactivo)" } else { "/bin/sh (no interactivo)" };
+        let mut parts = vec![ConfirmPart::action(format!("ejecutar una operación local confirmada en {}", self.folder.display())),
+            ConfirmPart::data("Intérprete", interpreter),
+            ConfirmPart::data("Carpeta de trabajo", self.folder.to_string_lossy()),
+            ConfirmPart::data("Comando exacto", self.command.clone())];
+        if !self.purpose.is_empty() { parts.push(ConfirmPart::data("Motivo", self.purpose.clone())); }
+        parts
+    }
+
+    pub(super) fn execute(&self, stop: &AtomicBool, duration: &mut Option<u128>) -> Result<String, String> {
+        let spec = shell_spec(&self.folder, &self.command);
+        if std::fs::create_dir(&spec.scratch).is_err() {
+            return Err("No se inició la operación: no pude crear su carpeta temporal.".into());
+        }
+        let containment = || exec::job_containment();
+        let result = exec::run(&spec, &containment, stop);
+        crate::verify::snapshot::remove_tree(&spec.scratch);
+        *duration = Some(u128::from(result.duration_ms));
+        outcome_text(&result)
+    }
+}
+
+fn checked_folder(chat: &Aether, raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if !path.is_absolute() { return Err("«folder» debe ser una carpeta local absoluta existente".into()); }
+    let allowed = chat.git_folder_allowed(raw)?;
+    if !path.is_dir() { return Err("«folder» debe ser una carpeta local absoluta existente".into()); }
+    let real = crate::aether::workspace::real_path(path)?;
+    if real != allowed { return Err("No pude comprobar la ruta local exacta de la carpeta.".into()); }
+    if crate::verify::exec::real_location_problem(&real).is_some() { return Err("No se permiten carpetas de red o dispositivos.".into()); }
+    Ok(real)
+}
+
+fn check_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
+    if !chat.turn_edits_frozen() || !chat.edits_enabled() { return Err("Las operaciones locales necesitan la autorización activa de ediciones de este turno.".into()); }
+    let memory = chat.assistant.memory().ok_or("No hay memoria guardada para comprobar los permisos de esta carpeta.")?;
+    if !memory.effective_autonomy_for(Some(&folder.to_string_lossy())).edits { return Err("Las operaciones locales están desactivadas para esta carpeta.".into()); }
+    if let Some(why) = super::cloud_policy::local_execution_refusal(chat, folder, "ejecutar comandos") { return Err(why); }
+    let terminals = chat.assistant.terminals().ok_or("No se puede comprobar si hay agentes activos en esta carpeta.")?;
+    let (sessions, connected) = terminals.list_observed().map_err(|_| "No se pudo comprobar el host de terminales; no se ejecutó nada".to_owned())?;
+    if connected == Some(false) { return Err("El host de terminales no está conectado; no se puede comprobar si hay agentes activos.".into()); }
+    if !super::edit::live_agents_in_project(folder, &sessions).is_empty() {
+        return Err("Hay un agente activo en esta carpeta; detén o espera ese agente antes de ejecutar una operación local.".into());
+    }
+    Ok(())
+}
+
+fn shell_spec(folder: &Path, command: &str) -> Spec {
+    #[cfg(windows)]
+    let (program, args) = {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        (root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"), vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), command.to_owned()])
+    };
+    #[cfg(unix)]
+    let (program, args) = (PathBuf::from("/bin/sh"), vec!["-c".into(), command.to_owned()]);
+    Spec {
+        program, args, cwd: folder.to_owned(),
+        scratch: std::env::temp_dir().join(format!("aether-operation-{}", uuid::Uuid::new_v4())),
+        target_dir: None,
+        host_env: std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect(),
+        timeout: TIMEOUT,
+        forbidden: vec![folder.to_owned()],
+    }
+}
+
+fn outcome_text(result: &exec::Run) -> Result<String, String> {
+    let status = match &result.outcome {
+        Outcome::Exited(0) => "código 0".to_owned(),
+        Outcome::Exited(code) => format!("código {code}"),
+        Outcome::TimedOut => "tiempo agotado".to_owned(),
+        Outcome::Stopped => "detenida".to_owned(),
+        Outcome::NotRun(_) => "no se inició".to_owned(),
+        Outcome::Failed(_) => "falló la ejecución".to_owned(),
+    };
+    let mut receipt = format!("Operación local: {status}; duración {} ms; salida {} bytes{}.",
+        result.duration_ms, result.total_bytes, if result.truncated { " (truncada)" } else { "" });
+    if !result.output.is_empty() { receipt.push('\n'); receipt.push_str(&result.output); }
+    if let Outcome::NotRun(why) | Outcome::Failed(why) = &result.outcome {
+        receipt.push_str("\n");
+        receipt.push_str(&crate::assistant::clean(&crate::assistant::redact(why), 400));
+    }
+    if matches!(&result.outcome, Outcome::Exited(0)) { Ok(receipt) } else { Err(receipt) }
+}
