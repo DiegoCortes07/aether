@@ -4,7 +4,7 @@
 //! Running it, auditing it and saying how it ended are `Aether::start_background`'s.
 
 use super::clean;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Most characters of the step a job says it is at.
 const STEP_CHARS: usize = 200;
@@ -34,7 +34,7 @@ impl Jobs {
     /// Lists a new job, or says why not: something already runs on the same target (the same folder, however it is
     /// spelled: `same_folder`).
     pub(super) fn start(&self, kind: &'static str, target: &str, summary: &str, now: u64) -> Result<Ticket, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         available(&inner.1, target, now)?;
         inner.0 += 1;
         let id = inner.0;
@@ -43,21 +43,21 @@ impl Jobs {
     }
 
     pub(super) fn available(&self, target: &str, now: u64) -> Result<(), String> {
-        available(&self.inner.lock().unwrap().1, target, now)
+        available(&self.inner.lock().unwrap_or_else(PoisonError::into_inner).1, target, now)
     }
 
     pub(super) fn running(&self) -> Vec<Job> {
-        self.inner.lock().unwrap().1.clone()
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).1.clone()
     }
 
     fn set_step(&self, id: u64, step: &str) {
-        if let Some(job) = self.inner.lock().unwrap().1.iter_mut().find(|job| job.id == id) {
+        if let Some(job) = self.inner.lock().unwrap_or_else(PoisonError::into_inner).1.iter_mut().find(|job| job.id == id) {
             job.step = clean(step, STEP_CHARS);
         }
     }
 
     fn end(&self, id: u64) {
-        self.inner.lock().unwrap().1.retain(|job| job.id != id);
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).1.retain(|job| job.id != id);
     }
 
     /// The section of the model's world that says what runs in the background, empty when nothing does.

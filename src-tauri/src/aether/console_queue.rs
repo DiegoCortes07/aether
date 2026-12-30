@@ -8,7 +8,7 @@ use super::{AetherEvent, ConsoleMessage};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Messages the queue holds before it starts discarding progress. Only progress counts against it: when every queued
 /// message is content, the queue goes over the cap rather than lose one.
@@ -49,7 +49,7 @@ impl Sender {
     /// Queues `message` at the back; never blocks. A full queue first discards its oldest progress message.
     pub(crate) fn send(&self, message: ConsoleMessage) -> Result<(), Closed> {
         if self.0.closed.load(Ordering::Acquire) { return Err(Closed); }
-        let mut queue = self.0.queue.lock().unwrap();
+        let mut queue = self.0.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.messages.len() >= CONSOLE_QUEUE_CAP && is_progress(&message) {
             if let Some(oldest) = queue.messages.iter().position(is_progress) {
                 queue.messages.remove(oldest);
@@ -63,7 +63,7 @@ impl Sender {
 
 impl Receiver {
     pub(crate) fn try_recv(&self) -> Result<ConsoleMessage, TryRecvError> {
-        self.0.queue.lock().unwrap().messages.pop_front().ok_or(TryRecvError::Empty)
+        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).messages.pop_front().ok_or(TryRecvError::Empty)
     }
 
     pub(crate) fn try_iter(&self) -> impl Iterator<Item = ConsoleMessage> + '_ {
@@ -72,17 +72,17 @@ impl Receiver {
 
     /// The messages discarded since the last call, which resets the count.
     pub(crate) fn take_omitted(&self) -> usize {
-        std::mem::take(&mut self.0.queue.lock().unwrap().omitted)
+        std::mem::take(&mut self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).omitted)
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize { self.0.queue.lock().unwrap().messages.len() }
+    pub(crate) fn len(&self) -> usize { self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).messages.len() }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.0.closed.store(true, Ordering::Release);
-        self.0.queue.lock().unwrap().messages.clear();
+        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).messages.clear();
     }
 }
 

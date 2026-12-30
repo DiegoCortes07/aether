@@ -4,10 +4,52 @@
 
 use std::io::{self, Write};
 use std::panic::{self, PanicHookInfo};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
+
+/// Maximum crash log size before rotating (truncating) so fatal diagnostics stay bounded.
+const CRASH_LOG_MAX: u64 = 256 * 1024;
+
+/// Default path for fatal TUI diagnostics (`<data_dir>/logs/tui-crash.log`).
+pub(crate) fn default_crash_log(data_root: &Path) -> PathBuf {
+    data_root.join("logs").join("tui-crash.log")
+}
+
+/// Best-effort append of a timestamped fatal diagnostic entry to `path`. Never blocks or panics.
+pub(crate) fn write_crash_log(path: &Path, kind: &str, message: &str) {
+    let Some(parent) = path.parent() else { return };
+    let _ = std::fs::create_dir_all(parent);
+    let truncate = std::fs::metadata(path).is_ok_and(|m| m.len() >= CRASH_LOG_MAX);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate { opts.truncate(true); } else { opts.append(true); }
+    let Ok(mut file) = opts.open(path) else { return };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let thread = thread::current();
+    let name = thread.name().unwrap_or("unnamed");
+    let _ = writeln!(file, "[{ms}] {kind} (thread={name}): {message}");
+}
+
+/// Keeps a standalone Windows console window open on fatal exit until the user presses Enter so errors can be read.
+/// No-op in tests, non-Windows terminals, or non-interactive redirected streams.
+pub(crate) fn wait_for_error_ack() {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal() && io::stderr().is_terminal() {
+            eprintln!("\nPulsa Intro para cerrar…");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -186,19 +228,25 @@ pub(crate) struct Guard<T: Term + Send + 'static> {
 impl<T: Term + Send + 'static> Guard<T> {
     /// Installs the panic hook, then enables raw mode → alternate screen → hidden cursor → mouse capture.
     /// A failing step rolls back what was already enabled and uninstalls the hook.
+    #[allow(dead_code)]
     pub(crate) fn enter(term: T) -> io::Result<Self> {
-        Self::enter_with(term, true)
+        Self::enter_with(term, true, None)
+    }
+
+    /// Same as [`enter`](Self::enter), also recording panics to `crash_log`.
+    pub(crate) fn enter_logged(term: T, crash_log: PathBuf) -> io::Result<Self> {
+        Self::enter_with(term, true, Some(crash_log))
     }
 
     /// Same as [`enter`](Self::enter) without touching the process-wide panic hook.
     #[cfg(test)]
     pub(crate) fn enter_unhooked(term: T) -> io::Result<Self> {
-        Self::enter_with(term, false)
+        Self::enter_with(term, false, None)
     }
 
-    fn enter_with(term: T, hooked: bool) -> io::Result<Self> {
+    fn enter_with(term: T, hooked: bool, crash_log: Option<PathBuf>) -> io::Result<Self> {
         let inner = Arc::new(Mutex::new(Inner { term, raw: false, alt: false, hidden: false, mouse: false }));
-        let hook = hooked.then(|| install_hook(&inner));
+        let hook = hooked.then(|| install_hook(&inner, crash_log));
         let mut guard = Guard { inner, hook };
         let enabled = guard.lock().enable();
         if let Err(e) = enabled {
@@ -234,17 +282,34 @@ impl<T: Term + Send + 'static> Drop for Guard<T> {
     }
 }
 
-fn install_hook<T: Term + Send + 'static>(inner: &Arc<Mutex<Inner<T>>>) -> HookState {
+fn panic_summary(info: &PanicHookInfo<'_>) -> String {
+    let payload = info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic");
+    match info.location() {
+        Some(loc) => format!("{payload} at {}:{}:{}", loc.file(), loc.line(), loc.column()),
+        None => payload.to_owned(),
+    }
+}
+
+fn install_hook<T: Term + Send + 'static>(inner: &Arc<Mutex<Inner<T>>>, crash_log: Option<PathBuf>) -> HookState {
     let previous: Hook = Arc::from(panic::take_hook());
     let chained = Arc::clone(&previous);
     let inner = Arc::clone(inner);
     let owner: ThreadId = thread::current().id();
     panic::set_hook(Box::new(move |info| {
+        let is_owner = thread::current().id() == owner;
+        if let Some(path) = &crash_log {
+            write_crash_log(path, if is_owner { "panic" } else { "worker-panic" }, &panic_summary(info));
+        }
         // Only a panic on the thread that drives the TUI is taking the terminal down. A worker thread that panics
         // while the loop keeps running (a chat turn worker, a terminal worker, the observer) used to restore the
         // shared terminal: it left the alternate screen, disabled raw mode and turned mouse capture off under the
         // live UI, so typing kept working but every click and wheel notch stopped reaching the app.
-        if thread::current().id() == owner {
+        if is_owner {
             // Never block inside a panic hook: skip if the lock is held (the panic came from within a
             // terminal operation itself).
             let mut state = match inner.try_lock() {
@@ -258,6 +323,12 @@ fn install_hook<T: Term + Send + 'static>(inner: &Arc<Mutex<Inner<T>>>) -> HookS
             drop(state);
         }
         chained(info);
+        if is_owner {
+            if let Some(path) = &crash_log {
+                eprintln!("aether-tui: registro del fallo en {}", path.display());
+            }
+            wait_for_error_ack();
+        }
     }));
     HookState { previous }
 }

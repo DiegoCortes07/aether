@@ -484,7 +484,10 @@ pub(super) fn run_target() -> i32 {
             eprintln!("aether-tui: {error}");
             1
         }
-        super::Exit::RestoreFailed => {
+        super::Exit::RestoreFailed(body_err) => {
+            if let Some(error) = body_err {
+                eprintln!("aether-tui: {error}");
+            }
             eprintln!("{}", super::RESTORE_FAILED);
             1
         }

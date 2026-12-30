@@ -219,6 +219,32 @@ fn a_panic_in_a_worker_thread_keeps_the_terminal_raw_and_mouse_capture_on() {
 }
 
 #[test]
+fn logged_panic_hook_records_owner_and_worker_panics_to_crash_log() {
+    let _serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _saved = HookSaver::new();
+    let log = Log::new();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    let dir = std::env::temp_dir().join(format!("aether-guard-crash-{}", uuid::Uuid::new_v4()));
+    let crash = default_crash_log(&dir);
+    let guard = Guard::enter_logged(Fake::new(&log), crash.clone()).unwrap();
+    log.take();
+
+    let worker = std::thread::Builder::new().name("test-cloud-worker".into()).spawn(|| panic!("worker boom")).unwrap();
+    assert!(worker.join().is_err());
+    assert!(log.take().is_empty(), "worker panic must not restore owner terminal");
+
+    assert!(catch_unwind(AssertUnwindSafe(|| panic!("owner boom"))).is_err());
+    assert_eq!(log.take(), LEAVE, "owner panic restores terminal");
+    drop(guard);
+
+    let recorded = std::fs::read_to_string(&crash).expect("crash log written");
+    assert!(recorded.contains("worker-panic (thread=test-cloud-worker): worker boom"), "{recorded}");
+    assert!(recorded.contains("panic (thread=" ) && recorded.contains("owner boom"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn normal_exit_puts_the_previous_hook_back() {
     let _serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _saved = HookSaver::new();

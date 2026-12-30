@@ -174,12 +174,16 @@ pub(crate) fn run() -> i32 {
     });
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
     away::install(crate::observer::cli::label(&data_root));
+    let crash_log = guard::default_crash_log(data_root.as_path());
     // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
     std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(data_root.as_path()));
-    let guard = match Guard::enter(Console) {
+    let guard = match Guard::enter_logged(Console, crash_log.clone()) {
         Ok(g) => g,
         Err(e) => {
+            guard::write_crash_log(&crash_log, "enter-failed", &e.to_string());
             eprintln!("aether-tui: {e}");
+            eprintln!("aether-tui: registro del fallo en {}", crash_log.display());
+            guard::wait_for_error_ack();
             return 1; // the session drops here and joins its workers
         }
     };
@@ -201,11 +205,22 @@ pub(crate) fn run() -> i32 {
     match shutdown(session, guard, body) {
         Exit::Quit => 0,
         Exit::Failed(e) => {
+            guard::write_crash_log(&crash_log, "fatal-error", &e.to_string());
             eprintln!("aether-tui: {e}");
+            eprintln!("aether-tui: registro del fallo en {}", crash_log.display());
+            guard::wait_for_error_ack();
             1
         }
-        Exit::RestoreFailed => {
+        Exit::RestoreFailed(body_err) => {
+            if let Some(e) = &body_err {
+                guard::write_crash_log(&crash_log, "fatal-error-and-restore-failed", &format!("{e}; {RESTORE_FAILED}"));
+                eprintln!("aether-tui: {e}");
+            } else {
+                guard::write_crash_log(&crash_log, "restore-failed", RESTORE_FAILED);
+            }
             eprintln!("{RESTORE_FAILED}");
+            eprintln!("aether-tui: registro del fallo en {}", crash_log.display());
+            guard::wait_for_error_ack();
             1
         }
     }
@@ -308,8 +323,8 @@ fn shutdown<S: Stop, T: guard::Term + Send + 'static>(
 pub(crate) enum Exit {
     Quit,
     Failed(io::Error),
-    /// The body may have succeeded, but the terminal could not be put back.
-    RestoreFailed,
+    /// The terminal could not be put back; retains the root body error when `body` also failed.
+    RestoreFailed(Option<io::Error>),
 }
 
 /// Runs `body`, then restores the terminal explicitly so a failed restore is reported instead of
@@ -317,7 +332,7 @@ pub(crate) enum Exit {
 fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnce() -> io::Result<()>) -> Exit {
     let result = body();
     if guard.restore().is_err() {
-        return Exit::RestoreFailed;
+        return Exit::RestoreFailed(result.err());
     }
     match result {
         Ok(()) => Exit::Quit,
@@ -2153,9 +2168,13 @@ where
                 board.sync_missions(Some(&*panel), crate::collector::now_ms());
                 match board.hosted.iter().find(|session| session.id == id) {
                     Some(target) => {
-                        open_pane(terminal, target, attached, leaving, host)?;
-                        *selection = None;
-                        state.focus = Focus::Navigation;
+                        match open_pane(terminal, target, attached, leaving, host) {
+                            Ok(()) => {
+                                *selection = None;
+                                state.focus = Focus::Navigation;
+                            }
+                            Err(e) => panel.tell(format!("No se pudo abrir la terminal: {e}")),
+                        }
                     }
                     None => panel.tell(format!("La terminal t-{id} ya no está en el radar; no se abrió nada.")),
                 }
@@ -2163,9 +2182,13 @@ where
             }
             // It was hidden until this very command: the radar lists it from the next host listing on.
             chat::Request::OpenShown(target) => {
-                open_pane(terminal, &target, attached, leaving, host)?;
-                *selection = None;
-                state.focus = Focus::Navigation;
+                match open_pane(terminal, &target, attached, leaving, host) {
+                    Ok(()) => {
+                        *selection = None;
+                        state.focus = Focus::Navigation;
+                    }
+                    Err(e) => panel.tell(format!("No se pudo abrir la terminal: {e}")),
+                }
                 changed = true;
             }
             chat::Request::ObserveTerminal(id) => {
@@ -2185,9 +2208,13 @@ where
             }
             chat::Request::OpenIntegratorPrompt(target) => {
                 // Only the typed command's observed permission gate can build this request. Never add it to radar.
-                open_pane(terminal, &target, attached, leaving, host)?;
-                *selection = None;
-                state.focus = Focus::Navigation;
+                match open_pane(terminal, &target, attached, leaving, host) {
+                    Ok(()) => {
+                        *selection = None;
+                        state.focus = Focus::Navigation;
+                    }
+                    Err(e) => panel.tell(format!("No se pudo abrir la terminal: {e}")),
+                }
                 changed = true;
             }
             // A bell the terminal does not take is not worth stopping for: the next frame reports a broken terminal.
@@ -2212,9 +2239,13 @@ where
                     // Neither replace a pane opened in the meantime nor wait
                     // for the radar's next snapshot to resolve an ambiguous row.
                     if attached.is_none() {
-                        open_pane(terminal, &target, attached, leaving, host)?;
-                        *selection = None;
-                        state.focus = Focus::Navigation;
+                        match open_pane(terminal, &target, attached, leaving, host) {
+                            Ok(()) => {
+                                *selection = None;
+                                state.focus = Focus::Navigation;
+                            }
+                            Err(e) => panel.tell(format!("No se pudo abrir la terminal de la nube: {e}")),
+                        }
                     } else {
                         panel.tell("La terminal de la nube está en el radar.".into());
                     }
@@ -4105,8 +4136,10 @@ where
             Action::OpenTerminal => match board.selected_terminal() {
                 // A pane of the screen (S9): the loop keeps running while it is attached.
                 Some(target) => {
-                    open_pane(terminal, target, &mut attached, &mut leaving, &host)?;
-                    selection = None;
+                    match open_pane(terminal, target, &mut attached, &mut leaving, &host) {
+                        Ok(()) => selection = None,
+                        Err(e) => if let Some(panel) = panel.as_mut() { panel.tell(format!("No se pudo abrir la terminal: {e}")); }
+                    }
                 }
                 None => {
                     if let Some(panel) = panel.as_mut() { panel.tell(no_terminal()); }
@@ -4115,11 +4148,16 @@ where
             // The raw fallback (`O`): the native full-screen passthrough, which blocks the loop until Ctrl+].
             Action::OpenRawTerminal => {
                 let note = match board.selected_terminal() {
-                    Some(target) => {
-                        let note = terminal_view::run_raw(&target.id)?;
-                        terminal.clear().map_err(io::Error::other)?;
-                        note
-                    }
+                    Some(target) => match terminal_view::run_raw(&target.id) {
+                        Ok(note) => {
+                            terminal.clear().map_err(io::Error::other)?;
+                            note
+                        }
+                        Err(e) => {
+                            let _ = terminal.clear();
+                            format!("No se pudo abrir la terminal en modo directo: {e}")
+                        }
+                    },
                     None => no_terminal(),
                 };
                 if let Some(panel) = panel.as_mut() { panel.tell(note); }

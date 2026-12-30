@@ -646,12 +646,12 @@ impl Aether {
     fn cloud_task(&self, agent: Option<&str>, task: &str) -> Result<Work, String> {
         let Some((mission, said)) = handoff_pointer(task_without_closing_instruction(task)) else { return Work::agent(agent, task) };
         // Only the handoff of a mission AETHER launched is read, as `mission_handoff` does.
-        let known = self.missions.lock().unwrap().iter().any(|m| m.request.id == mission)
+        let known = self.missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|m| m.request.id == mission)
             || self.assistant.memory().is_some_and(|memory| memory.mission_briefs().iter().any(|saved| saved.id == mission));
         if !known {
             return Err(format!("la tarea apunta al handoff {mission}, que no está entre las misiones de AETHER, y la máquina virtual no puede abrir una ruta de este PC; escribe la tarea completa"));
         }
-        let store = self.handoff_store.lock().unwrap().clone().ok_or("no hay una carpeta de handoffs en este PC; escribe la tarea completa")?;
+        let store = self.handoff_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().ok_or("no hay una carpeta de handoffs en este PC; escribe la tarea completa")?;
         let (purpose, handoff) = store.for_cloud(mission, said)?;
         Work::agent(agent, &named(&purpose))?.with_handoff(handoff)
     }
@@ -1224,7 +1224,9 @@ impl Aether {
             let text = match done {
                 Ok(None) => return,
                 Ok(Some(report)) => {
-                    if let Some(landed) = report.landed { settle(&mut missions.lock().unwrap(), landed); }
+                    if let Some(landed) = report.landed {
+                        settle(&mut missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner), landed);
+                    }
                     report.text
                 }
                 Err(why) => format!("No pude seguir con {summary}: {why}"),
