@@ -7,8 +7,11 @@ use crate::aether::{
     mission_web::Policy,
     workspace::SystemRunner,
     worktree_tools::tests::{harness_over, Harness},
+    ConsoleEvent, ConsoleMessage,
 };
+use crate::assistant::actions::Terminals;
 use crate::persistence::{AutonomySettings, MissionBrief};
+use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use serde_json::json;
 use std::{fs, sync::Mutex};
 
@@ -79,6 +82,9 @@ fn notice(h: &Harness, words: &str) -> String {
 
 fn idle(h: &Harness) { until("the job ends", || h.aether.background.running().is_empty().then_some(())) }
 
+/// The news of a job open a turn of the model's own; they arrive right after its line.
+fn wakes(h: &Harness) { until("the job wakes the model", || h.aether.wake_due().then_some(())) }
+
 fn sent(cloud: &Cloud) -> bool { cloud.seen.borrow().iter().any(|op| op.starts_with("put") || op.contains("start")) }
 
 fn audited(h: &Harness) -> Vec<(String, bool)> {
@@ -106,6 +112,7 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)") && said.contains("Te aviso aquí"), "{said}");
     let text = notice(&h, "sin unir a nada");
     idle(&h);
+    wakes(&h);
     let missions = h.aether.missions.lock().unwrap();
     let [mission] = &missions[..] else { panic!("one mission") };
     let plan = &mission.request.plan;
@@ -117,6 +124,76 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert_eq!(audited(&h), [("ok".to_owned(), true)]);
     // The conversation keeps it too, for whoever was not looking.
     assert!(h.aether.history().iter().any(|turn| turn.role == "aether" && turn.text.contains("sin unir a nada")));
+}
+
+/// 2026-12-30: an agent failed in the machine, the chat promised to bring its error and never came back.
+#[test]
+fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
+    use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+    use std::sync::atomic::AtomicBool;
+
+    /// A model that keeps what it was given to read.
+    #[derive(Default)]
+    struct Reader(Mutex<Vec<String>>);
+    impl Provider for Reader {
+        fn name(&self) -> &'static str { "claude" }
+        fn model(&self) -> String { "reader".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.0.lock().unwrap().push(prompt.to_owned());
+            Ok(ProviderReply { response: r#"{"say":"La cuenta de Codex no pudo entrar."}"#.into(), model: "reader".into(), usage: None })
+        }
+    }
+
+    const ASK: &str = "Quiero saber si el parser está bien";
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "failed")]);
+    cloud.answer.set(concat!("unexpected status 401 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz"));
+    h.aether.say(ASK).unwrap();
+    asked(&h, &cloud, json!({"action":"agent","agent":"codex","task":"Revisa el parser"}));
+    h.aether.say("sí").unwrap();
+    wakes(&h);
+    let told = notice(&h, "Codex no terminó en la nube: falló tras");
+    let shown = h.events.lock().unwrap().iter().filter(|event| matches!(event, AetherEvent::Say { text, .. } if *text == told)).count();
+    let kept = h.aether.history().iter().filter(|turn| turn.text == told).count();
+    assert_eq!((shown, kept), (1, 1), "{told}");
+
+    let reader = Arc::new(Reader::default());
+    h.aether.assistant.set_claude(reader.clone());
+    h.aether.assistant.set_engine("claude", false, 1).unwrap();
+    h.aether.wake().unwrap();
+    let prompt = reader.0.lock().unwrap()[0].clone();
+    assert!(prompt.lines().any(|line| line.contains("Lo que había pedido") && line.contains(ASK)), "{prompt}");
+    for text in ["- Codex no terminó en la nube: falló tras", "Error que dio: «unexpected status 401", "  | unexpected status 401"] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    assert!(!prompt.contains("sk-proj-abc"), "{prompt}");
+    assert!(!h.aether.wake_due(), "one turn takes it");
+}
+
+/// Only a terminal chat opens turns by itself, so nowhere else does the card promise one.
+#[test]
+fn the_card_says_who_reads_the_output_where_the_model_goes_on_by_itself() {
+    const READS: &str = "el modelo de este chat lee las últimas líneas de su salida";
+    let (h, cloud, _) = rig();
+    cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    let jobs = [json!({"action":"agent","agent":"claude","task":"Revisa"}), json!({"action":"build","level":"full"})];
+    for job in &jobs {
+        asked(&h, &cloud, job.clone());
+        let card = card(&h);
+        assert!(card.contains("te aviso al terminar") && !card.contains(READS), "{card}");
+        h.aether.say("no").unwrap();
+    }
+    let console = h.aether.console_events();
+    for job in jobs {
+        asked(&h, &cloud, job);
+        let card = console.try_iter().find_map(|message| match message {
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Confirm { parts, .. }, .. }) => Some(parts),
+            _ => None,
+        }).unwrap();
+        assert!(card.iter().any(|part| part.text.contains(READS)), "{card:?}");
+        h.aether.say("no").unwrap();
+    }
 }
 
 const ERRAND: &str = "29108f";
@@ -285,6 +362,7 @@ fn a_job_is_stopped_from_the_chat_and_said_only_once() {
     let told = h.events.lock().unwrap().iter().filter(|event| matches!(event, AetherEvent::Say { text, .. } if text.contains("canceló"))).count();
     assert_eq!((told, h.aether.missions.lock().unwrap().len()), (0, 0));
     assert!(answered(&h, &cloud, json!({"action":"status"})).contains("Codex en «nube» («Revisa») · se canceló"));
+    assert!(!h.aether.wake_due(), "nothing goes on from what the person stopped");
 }
 
 #[test]
@@ -300,6 +378,7 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     assert!(text.contains("cannot find value") && text.contains("FALLÓ rust"), "{text}");
     assert!(text.contains("Codex, Claude, Antigravity, OpenCode o Gentle Shell") && text.contains("elige"), "{text}");
     idle(&h);
+    wakes(&h);
     assert_eq!(audited(&h), [("failed".to_owned(), true)]);
 
     cloud.states.set(vec![(0, "completed")]);
@@ -555,6 +634,8 @@ fn a_job_that_was_left_open_is_taken_up_again_when_someone_asks() {
     assert!(status.contains(&format!("Sigo pendiente de {:.8}", r.id())), "{status}");
     let text = notice(&h, "sin unir a nada");
     idle(&h);
+    // Its record names no conversation: the chat that asked goes on with it.
+    wakes(&h);
     let branch = h.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
     assert!(text.starts_with("Antigravity terminó en la nube") && text.contains(&branch), "{text}");
     let status = answered(&h, &cloud, json!({"action":"status"}));
@@ -610,37 +691,69 @@ fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     drop(ticket);
 }
 
+/// The host of the terminals, which only shows those of the agents in a machine.
+#[derive(Default)]
+struct Views(Mutex<Vec<SessionInfo>>);
+impl Terminals for Views {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output inspection") }
+    fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local launch") }
+    fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+        let mut hosts = self.0.lock().unwrap();
+        if let Some(host) = hosts.iter().find(|s| s.alive && s.linked_session_id == Some(format!("cloud-{run}"))) {
+            return Ok(host.id.clone());
+        }
+        let id = format!("view-{}", hosts.len());
+        hosts.push(SessionInfo {
+            id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
+            linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+            alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        });
+        Ok(id)
+    }
+}
+
+/// The person went on in the agent's terminal, and by the time they leave it another conversation is open.
+#[test]
+fn what_is_done_in_a_terminal_comes_back_to_the_chat_that_sent_the_agent() {
+    let (h, cloud, _) = rig();
+    h.aether.bind_conversation("tui");
+    let (host, visit) = (Arc::new(Views::default()), Arc::new(Mutex::new("running")));
+    h.aether.assistant.set_terminals(host.clone());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let (far, state) = (cloud.clone(), visit.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            return Ok(json!({"rid":body["rid"], "ok":true, "result":{"visit":1, "state":*state.lock().unwrap()}}));
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa"}));
+    h.aether.say("sí").unwrap();
+    notice(&h, "La terminal sigue abierta");
+    // They may do nothing there: until there is work to bring, nobody may promise to come back with it.
+    until("the job is let go", || (!h.aether.comes_back()).then_some(()));
+    assert!(!h.aether.wake_due(), "that is no outcome");
+
+    let sender = h.aether.conversation_id().unwrap();
+    h.aether.new_conversation().unwrap();
+    *visit.lock().unwrap() = "completed";
+    host.0.lock().unwrap()[0].alive = false;
+    until("the work of the visit", || h.memory.conversation_turns(&sender, 20).iter()
+        .any(|turn| turn.text.contains("Visita 1 a la terminal de Claude")).then_some(()));
+    assert!(h.aether.history().is_empty() && !h.aether.wake_due(), "the open chat asked for nothing");
+    h.aether.resume_conversation(&sender).unwrap();
+    wakes(&h);
+}
+
 // A real registry and Git project, with only the terminal transport substituted.
 #[test]
 fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
-    use crate::assistant::actions::Terminals;
-    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct Views(Mutex<Vec<SessionInfo>>);
-    impl Terminals for Views {
-        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
-        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
-        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
-        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output inspection") }
-        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
-        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local launch") }
-        fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
-            let mut hosts = self.0.lock().unwrap();
-            if let Some(host) = hosts.iter().find(|s| s.alive && s.linked_session_id == Some(format!("cloud-{run}"))) {
-                return Ok(host.id.clone());
-            }
-            let id = format!("view-{}", hosts.len());
-            hosts.push(SessionInfo {
-                id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
-                linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
-                alive: true, exit_code: None, idle_ms: None, agents: vec![],
-            });
-            Ok(id)
-        }
-    }
-
     let (h, cloud, data) = rig();
     let host = Arc::new(Views::default());
     h.aether.assistant.set_terminals(host.clone());

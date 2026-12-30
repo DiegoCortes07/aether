@@ -5,6 +5,8 @@ use crate::aether::compute::{attach, continuity::Query, loss, store::History, Cl
 use crate::terminal::protocol::{SessionInfo, PROGRAM_CLOUD};
 use crate::assistant::actions::Terminals;
 
+/// No outcome yet: the listener of the terminal (`after_view`) brings the work once the person leaves it.
+pub(super) const OPEN: &str = "La terminal sigue abierta. Cuando salgas del agente traeré el resultado.";
 const UNKNOWN: &str = "sin contacto: no se sabe si terminó la visita a la terminal";
 const NO_HOST: &str = "no pude abrir la terminal. Si hay terminales de otra versión, ciérralas y vuelve a pedirla. El encargo sigue registrado";
 
@@ -40,7 +42,7 @@ pub(super) fn delivery(db: &Store, r: &Record, io: &Io<'_>) -> Result<Option<u64
     if !enabled(db, r) || r.outcome != Some(Outcome::Passed) { return Ok(None); }
     let visit = query(db, r, io.now, io.request)?;
     match visit.state {
-        State::Running => Err("La terminal sigue abierta. Cuando salgas del agente traeré el resultado.".into()),
+        State::Running => Err(OPEN.into()),
         State::Unavailable => Err("La visita no terminó correctamente; no se trae su contenido.".into()),
         State::Completed => Ok(visit.complete()),
     }
@@ -93,8 +95,9 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, tab.root.to_str())?;
         let r = db.lookup(&project, &tab.run)?;
         if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
-        let view = self.open_view(&db, &root, &r)?;
-        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None); }
+        let chat = self.origin();
+        let view = self.open_view(&db, &root, &r, &chat)?;
+        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None, chat); }
         Ok(view)
     }
 
@@ -105,12 +108,14 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let r = pick(&db, &project, given(&req.id), can_open, "no hay un agente con una terminal disponible en este proyecto")?;
-        self.open_view(&db, &root, &r)?;
-        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None); }
+        let chat = self.origin();
+        self.open_view(&db, &root, &r, &chat)?;
+        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None, chat); }
         Ok(format!("La terminal de {} @{} está en la lista del proyecto. Selecciona su fila y pulsa Intro.", r.agent_name(), r.plan.run.destination))
     }
 
-    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<SessionInfo, String> {
+    /// What the person does in the terminal comes back to `chat`, whatever conversation is open by then.
+    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record, chat: &waits::Origin) -> Result<SessionInfo, String> {
         let tab = approved_tab(db, root, r)?;
         let term = self.assistant.terminals().ok_or(NO_HOST)?;
         let title = format!("{} @{}", tab.agent, tab.machine);
@@ -127,15 +132,18 @@ impl Aether {
         if memory.hidden_agents().iter().any(|h| keys.contains(&h.session_id)) {
             return Err("Esa terminal está oculta. Vuelve a mostrarla antes de abrirla.".into());
         }
-        self.after_view(term, id, r);
+        // At rest until there is work to bring: they may do nothing there.
+        self.after_view(term, id, r, chat.resting());
         Ok(view)
     }
 
-    fn after_view(&self, term: Arc<dyn Terminals>, host: String, r: &Record) {
+    fn after_view(&self, term: Arc<dyn Terminals>, host: String, r: &Record, chat: waits::Origin) {
         let weak = self.me.get().cloned().unwrap_or_default();
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
         // One local listener per hosted terminal, even when it was opened twice.
         let Ok(ticket) = self.background.start("cloud_terminal", &format!("cloud:{host}"), "terminal de la nube", now_ms()) else { return };
+        // The list this goes to says that every row opens a turn when it ends (`background::Jobs::world_text`).
+        ticket.step("abierta para el usuario: solo te abre un turno si trabaja en ella");
         let _ = std::thread::Builder::new().name("aether-cloud-terminal".into()).spawn(move || {
             let _ticket = ticket;
             let mut closed = false;
@@ -156,7 +164,7 @@ impl Aether {
                     Ok(v) => {
                         if v.complete().is_none_or(|n| n <= deliver::visited(&db, &r)) { break; }
                         if let Some(origin) = Origin::of(&db, &id) {
-                            if engine.cloud_resume(&r, &origin.root, origin.branch).is_ok() { break; }
+                            if engine.cloud_resume(&r, &origin.root, origin.branch, chat.awake(&weak)).is_ok() { break; }
                         }
                     }
                     Err(_) => {}

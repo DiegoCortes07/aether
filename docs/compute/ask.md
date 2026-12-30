@@ -65,6 +65,8 @@ Una versión anterior del nodo permite seguir trabajando sin esta vista. Para ac
 
 ## Al terminar
 
+El resultado aparece en el chat que pidió el trabajo y el modelo [sigue solo](../aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas. Si falló, lee también el final de lo que dejó el trabajo, sin claves reconocibles, y te explica el motivo; si no se pudo leer, te lo dice. Un trabajo que cancelas no abre ningún turno.
+
 - **Un agente** deja su trabajo en una rama nueva con carpeta propia: un primer commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
 - **Un agente sin cuota** entrega lo que dejó a medias.
 - **Una compilación** deja cinco programas de la plataforma elegida en la carpeta de datos de Aether. Para Windows son cinco archivos `.exe` sin firmar, con `aether-tui.exe` como programa principal. El aviso indica la ruta. No se instalan ni ejecutan. Para compilar el trabajo de un agente, pide la compilación desde la carpeta de su rama devuelta: no se mezclan ramas automáticamente.
