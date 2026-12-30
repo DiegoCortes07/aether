@@ -2,6 +2,12 @@
 
 Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aislada en un worktree Git. En la [pantalla de inicio](launch-picker.md) eliges agente, modelo, esfuerzo y perfil, y ves la tarea, la carpeta y la rama: su **Enter** final lanza el agente, sin otra pregunta en el chat. Un agente lanzado no equivale a un resultado terminado; supervisa la sesión y examina el estado del worktree antes de integrar o descartar.
 
+## Enrutamiento desde el chat
+
+Una petición positiva y explícita para crear, iniciar o despachar un agente o una misión se conserva aunque sea pequeña. También se despacha el desarrollo claramente extenso; preguntas, menciones, negaciones y alcance ambiguo no se convierten por sí solos en una misión. En esos casos el modelo decide según la tarea completa.
+
+Las operaciones cotidianas y la reparación de fallos siguen en el chat: para una instalación, configuración, comando general o reparación de un comando se usa la herramienta de operación con sus confirmaciones y límites vigentes, no se crea una misión solo porque algo falló. Las rutas ya dedicadas —por ejemplo Git, servidores y compilación— siguen usando sus herramientas propias; una compilación de destino no especificado no se manda silenciosamente a esta PC.
+
 ## Flujo recomendado
 
 1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
