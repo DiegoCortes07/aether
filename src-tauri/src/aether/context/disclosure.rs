@@ -28,6 +28,16 @@ pub(in crate::aether) struct ActiveTools<'a> {
 impl Aether {
     pub(in crate::aether) fn active_tools<'a>(&self, catalog: &'a [String], gate: &OwnedToolGate, image_guide: bool) -> ActiveTools<'a> {
         if catalog.is_empty() { return ActiveTools { names: Vec::new(), hidden: Vec::new() }; }
+        let allow = self.active_tool_filter(gate, image_guide);
+        let (names, hidden) = catalog.iter().map(String::as_str)
+            .filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+            .partition(|&name| allow(name));
+        ActiveTools { names, hidden }
+    }
+
+    /// Single source of truth for whether a tool name is active for this turn (shared by `active_tools` disclosure
+    /// and MCP `TurnTools::tools()` filtering). Purely in-memory configuration/state; never performs I/O.
+    pub(in crate::aether) fn active_tool_filter<'a>(&self, gate: &'a OwnedToolGate, image_guide: bool) -> impl Fn(&str) -> bool + 'a {
         let web = self.web_tool_filter();
         let purposes = self.thread.portable.has_purpose_access();
         let recall = self.thread.portable.has_recall_page();
@@ -35,24 +45,21 @@ impl Aether {
         let history = self.assistant.memory().is_some() && !self.is_chat_excluded();
         // Configuration only. A health check would introduce I/O and a live
         // client can still report unavailable; memory_status is diagnostic.
-        let engram = self.memory_client.lock().unwrap().is_some();
-        let (names, hidden) = catalog.iter().map(String::as_str)
-            .filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
-            .partition(|&name| gate.advertises(name) && web(name) && match name {
-                chat_history::TOOL => history,
-                "conversation_recall" => recall,
-                purpose::TOOL | purpose::RECORD_TOOL => purposes,
-                "memory_projects" | "memory_context" | "memory_search" | "memory_observation" | "memory_save" => engram,
-                visible_context::TOOL => ui,
-                image_reading::TOOL => image_guide,
-                _ => true,
-            });
-        ActiveTools { names, hidden }
+        let engram = self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        move |name| gate.advertises(name) && web(name) && match name {
+            chat_history::TOOL => history,
+            "conversation_recall" => recall,
+            purpose::TOOL | purpose::RECORD_TOOL => purposes,
+            "memory_projects" | "memory_context" | "memory_search" | "memory_observation" | "memory_save" => engram,
+            visible_context::TOOL => ui,
+            image_reading::TOOL => image_guide,
+            _ => true,
+        }
     }
 }
 
 impl ActiveTools<'_> {
-    fn contains(&self, name: &str) -> bool { self.names.contains(&name) }
+    pub(in crate::aether) fn contains(&self, name: &str) -> bool { self.names.contains(&name) }
 
     /// Native turns and the comparison fixture use one reference. Only a
     /// client with lazy schema loading pays to build the entire JSON catalog.

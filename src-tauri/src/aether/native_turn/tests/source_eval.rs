@@ -205,8 +205,15 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
 
     let names = TurnTools::catalog_names(false, "", None, &[]);
     let active = app.active_tools(&names, &backlog::OwnedToolGate::Normal, false);
-    let tools = TurnTools::catalog(false, "", None, vec![]);
-    let system = format!("{INFERENCE_MARKER}\n{}", native_tools::turn_rules_str(engine));
+    let mut tools = TurnTools::catalog(false, "", None, vec![]);
+    tools.retain(|t| t["name"].as_str().is_some_and(|name| active.contains(name)));
+    let system = format!(
+        "{INFERENCE_MARKER}\n{}",
+        native_tools::turn_rules_for_capabilities(
+            engine,
+            native_tools::RuleCapabilities { plan: false, engram: true, web: false, purposes: true, ui: false },
+        ),
+    );
     let mut history = Vec::new();
     if challenge == Deep {
         history.push(("memory".into(), "Estamos hablando del faro. Faltan los primeros turnos.".into()));
@@ -228,6 +235,15 @@ fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
                 let tools = lab.tools();
                 assert!(tools.iter().any(|t| t["name"] == challenge.tool()));
                 assert!(tools.iter().any(|t| t["name"] == "start_agent"));
+                for inactive in ["ui_read", "web_search", "web_fetch", "look_at_image", "pipeline_status", "pr_status", "mcp_list"] {
+                    assert!(!tools.iter().any(|t| t["name"] == inactive), "source_eval must omit inactive tool {inactive}");
+                }
+                assert_eq!(tools.iter().any(|t| t["name"] == "conversation_recall"), challenge == Challenge::Original,
+                    "conversation_recall should only be advertised on Challenge::Original");
+                assert!(!system.contains("Never simulate a web search") && !system.contains("UI state: <ui_hint>"),
+                    "source_eval system prompt must omit disabled web/ui sections");
+                assert!(system.contains("Architectural memory:") && system.contains("purpose_read"),
+                    "source_eval system prompt must preserve active engram and purpose rules");
                 assert!(!prompt.contains("PLAN MODE IS ON"));
                 assert!(prompt.contains("input_bytes=262144"), "{engine} must report its large-context input_bytes limit in turn_header");
                 assert!(prompt.contains("Sources: ") && prompt.contains(challenge.tool()), "{engine}: {challenge:?}");

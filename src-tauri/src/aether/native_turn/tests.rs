@@ -672,7 +672,7 @@ fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
         draft: Default::default(),
         unrun: Default::default(),
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
-        system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
+        system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
         continuing: false, sent_on: None, max_turns: NATIVE_MAX_TURNS,
     }
@@ -1003,34 +1003,65 @@ fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_foll
 
 #[test]
 fn turn_catalog_removes_only_policy_lines_already_in_every_engine_system() {
+    fn assert_gemini_safe(schema: &Value, path: &str, is_root: bool) {
+        let obj = schema.as_object().unwrap_or_else(|| panic!("{path}: expected object schema"));
+        assert!(!obj.contains_key("additionalProperties"), "{path}: turn catalog must strip additionalProperties");
+        if !is_root && obj.get("type").and_then(Value::as_str) == Some("object") {
+            assert!(
+                obj.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty()),
+                "{path}: nested object must have non-empty properties for Gemini compatibility: {schema}"
+            );
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props { assert_gemini_safe(v, &format!("{path}.{k}"), false); }
+        }
+        if let Some(items) = obj.get("items") { assert_gemini_safe(items, &format!("{path}[]"), false); }
+    }
+
     let systems = ["claude", "openai", "agy", "opencode", "openai-api", "deepseek"].map(native_tools::turn_rules_str);
     let extra = r#"{"tool":"verification_status","args":{"limit":2}}   (only this turn)"#;
     for plan in [false, true] {
         let full = native_tools::tools_for(plan, extra);
         let turn = super::TurnTools::catalog(plan, extra, None, vec![]);
-        let mut saved = 0;
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        let turn_bytes = serde_json::to_vec(&turn).unwrap().len();
+        let mut desc_saved: isize = 0;
         for original in &full {
-            let item = turn.iter().find(|t| t["name"] == original["name"]).unwrap();
+            let name = original["name"].as_str().unwrap();
+            if native_tools::EXTRA_ONLY_READ_ONLY_TOOLS.contains(&name) {
+                assert!(!turn.iter().any(|t| t["name"] == name), "bare extra-only stub {name} must be omitted when not in extra");
+                continue;
+            }
+            let item = turn.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name} in turn catalog"));
             let before = original["description"].as_str().unwrap();
             let after = item["description"].as_str().unwrap();
-            assert!(!after.is_empty() && before.starts_with(after));
-            let mut expected = original.clone();
-            expected["description"] = json!(after);
-            assert_eq!(item, &expected, "tool shape and permissions must not change");
-            for removed in before[after.len()..].trim().lines() {
-                let bullet = format!("- {removed}");
-                assert!(systems.iter().all(|s| s.lines().any(|line| line == bullet)), "lost policy: {removed}");
+            assert!(!after.is_empty(), "{name}: empty turn description");
+            assert_eq!(item["annotations"], original["annotations"], "{name}: permissions must not change");
+            assert_eq!(item["inputSchema"]["required"], original["inputSchema"]["required"], "{name}: required fields must not change");
+            let orig_keys: std::collections::BTreeSet<&str> = original["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+            let turn_keys: std::collections::BTreeSet<&str> = item["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(turn_keys, orig_keys, "{name}: property keys must not change");
+            assert_gemini_safe(&item["inputSchema"], name, true);
+
+            // Every non-example policy line removed from `before` must already exist verbatim in every engine's system rules.
+            for line in before.lines() {
+                if line.starts_with("Ejemplo: ") { continue; }
+                if !after.contains(line) {
+                    let bullet = format!("- {line}");
+                    assert!(systems.iter().all(|s| s.lines().any(|l| l == bullet)), "{name} lost policy: {line}");
+                }
             }
-            if original["name"] == "verification_status" {
-                assert!(after.contains("only this turn"));
-                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"));
+            if name == "verification_status" {
+                assert!(after.contains("only this turn"), "{after}");
+                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"), "{after}");
             }
-            saved += before.len() - after.len();
+            desc_saved += before.len() as isize - after.len() as isize;
         }
-        assert!(saved > 0);
+        assert!(desc_saved > 0, "plan={plan}: expected net description savings, got {desc_saved}");
+        assert!(turn_bytes < full_bytes, "plan={plan}: expected smaller catalog ({turn_bytes} < {full_bytes})");
         assert_eq!(turn.iter().any(|t| t["name"] == "purpose_record"), !plan);
         assert_eq!(native_tools::tools_for(plan, extra), full, "standalone catalog must stay complete");
-        println!("repeated policy bytes removed: plan={plan} bytes={saved}");
+        println!("turn catalog slimming: plan={plan} desc_saved={desc_saved} full_bytes={full_bytes} turn_bytes={turn_bytes}");
     }
 }
 
@@ -1140,13 +1171,99 @@ fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_
     let [normal, plan] = <[Vec<String>; 2]>::try_from(listed.lock().unwrap().clone()).unwrap();
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
-    assert!(READ_ONLY_TOOLS.iter().all(|t| normal.iter().any(|n| n == t)));
-    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["offer_options".into(), "propose_tasks".into(), "suggest_replies".into()]).collect();
+
+    // Inactive subsystems (Engram/purposes/ui/recall/web/image) and bare extra-only stubs are excluded in both modes.
+    let inactive_in_rig: &[&str] = &[
+        "memory_projects", "memory_context", "memory_search", "memory_observation", "memory_save",
+        "purpose_read", "purpose_record", "ui_read", "conversation_recall", "web_search", "web_fetch",
+        "pipeline_status", "workbench_status", "workbench_report", "pr_status", "ci_failure_log",
+        "mcp_list", "mcp_describe_tool", "look_at_image",
+    ];
+    for &hidden in inactive_in_rig {
+        assert!(!normal.iter().any(|n| n == hidden), "inactive tool {hidden} leaked into normal tools/list");
+        assert!(!plan.iter().any(|n| n == hidden), "inactive tool {hidden} leaked into plan tools/list");
+    }
+    let expected_read_only: Vec<String> = READ_ONLY_TOOLS.iter().copied()
+        .filter(|t| !inactive_in_rig.contains(t))
+        .map(str::to_owned)
+        .collect();
+    assert!(expected_read_only.iter().all(|t| normal.iter().any(|n| n == t)));
+    let mut expected: Vec<String> = expected_read_only.into_iter()
+        .chain(["offer_options".into(), "propose_tasks".into(), "suggest_replies".into()])
+        .collect();
     let mut got = plan.clone();
     expected.sort();
     got.sort();
-    assert_eq!(got, expected, "plan mode: the model never sees a tool that acts");
+    assert_eq!(got, expected, "plan mode: only active read-only and effect-free tools are exposed");
     assert!(!plan.iter().any(|n| n == "zz_extra_tool"));
+}
+
+#[test]
+fn tools_list_filters_inactive_subsystems_and_preserves_prefix_when_volatile_or_extra_tools_activate() {
+    let r = rig(true);
+    let listed = Arc::new(Mutex::new(Vec::<Vec<Value>>::new()));
+    let sink = listed.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let resp = mcp.list();
+        sink.lock().unwrap().push(resp.last().unwrap()["result"]["tools"].as_array().unwrap().clone());
+        answer("listo")
+    });
+
+    // 1. Baseline: no recall, no image, no extra catalogs.
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    // 2. Activate conversation_recall (volatile suffix).
+    r.aether.thread.portable.offer_original(Some("Texto original citado."));
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    // 3. Also activate extra-only read-only tools (`pr_status`, `ci_failure_log`) + `look_at_image`.
+    let extra = "{\"tool\":\"pr_status\",\"args\":{\"folder\":\"/repo\",\"pr\":7}}   (estado PR)\n{\"tool\":\"look_at_image\",\"args\":{\"image\":1,\"question\":\"color\"}}   (ver imagen)\n";
+    let mut req = input("revisa el PR", extra);
+    req.has_image_guide = true;
+    r.aether.native_turn(&req, &fake).unwrap();
+    // 4. Plan mode with `pr_status` in extra keeps `pr_status` with real schema and omits mutating tools.
+    r.aether.set_plan_mode(true);
+    r.aether.native_turn(&req, &fake).unwrap();
+
+    let lists = listed.lock().unwrap();
+    let [base, with_recall, with_extra, plan_extra] = lists.as_slice() else { panic!("expected 4 snapshots") };
+    fn names(v: &[Value]) -> Vec<&str> { v.iter().map(|t| t["name"].as_str().unwrap()).collect() }
+    assert!(!names(base).contains(&"conversation_recall"));
+    assert!(!names(base).contains(&"pr_status") && !names(base).contains(&"look_at_image"));
+    assert!(with_recall.starts_with(base), "activating volatile conversation_recall must not shift fixed prefix");
+    assert_eq!(with_recall.len(), base.len() + 1);
+    assert_eq!(with_recall.last().unwrap()["name"], "conversation_recall");
+
+    assert!(with_extra.starts_with(with_recall), "activating extra read-only tools must append in suffix");
+    assert!(names(with_extra).contains(&"pr_status") && names(with_extra).contains(&"look_at_image"));
+    assert!(names(plan_extra).contains(&"pr_status") && names(plan_extra).contains(&"look_at_image"));
+    assert!(names(plan_extra).iter().all(|n| !is_mutating(n)));
+
+    // 5. Declining web search on a full chat turn omits `web_search` and `web_fetch` from `tools/list`.
+    let web_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let web_sink = web_seen.clone();
+    let web_fake = Arc::new(Fake::new(move |mcp, _, _| {
+        web_sink.lock().unwrap().push(mcp.names());
+        answer("ok")
+    }));
+    let (br, _) = branch_rig(&[ENVELOPE_SAY], true, &web_fake);
+    br.aether.say("hola").unwrap();
+    br.aether.say("sin internet, dime hola").unwrap();
+    let web_lists = web_seen.lock().unwrap();
+    assert!(web_lists[0].iter().any(|n| n == "web_search") && web_lists[0].iter().any(|n| n == "web_fetch"));
+    assert!(!web_lists[1].iter().any(|n| n == "web_search") && !web_lists[1].iter().any(|n| n == "web_fetch"));
+
+    // Print observed before/after byte counts for TurnTools::tools().
+    let mut old_full = native_tools::tools_for(false, "");
+    old_full.extend(super::TurnTools::effect_free_tools());
+    let mut old_plan = native_tools::tools_for(true, "");
+    old_plan.extend(super::TurnTools::effect_free_tools());
+    let json_len = |v: &[Value]| serde_json::to_vec(v).unwrap().len();
+    println!(
+        "turn_tools_list_bytes: old_full={} ({} tools) new_normal_rig={} ({} tools) old_plan={} ({} tools) new_plan_extra={} ({} tools)",
+        json_len(&old_full), old_full.len(),
+        json_len(base), base.len(),
+        json_len(&old_plan), old_plan.len(),
+        json_len(plan_extra), plan_extra.len(),
+    );
 }
 
 #[test]
@@ -2607,7 +2724,11 @@ fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let user = "¿qué dicen las notas de zorro-azul?";
     r.aether.say(user).unwrap();
     let system = fake.seen().system;
-    assert_eq!(system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules()));
+    let expected = native_tools::turn_rules_for_capabilities(
+        "claude",
+        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+    );
+    assert_eq!(system, format!("{}\n{expected}", crate::assistant::INFERENCE_MARKER));
     assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
 }
 
@@ -2625,7 +2746,11 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let (r, _) = engine_rig("agy", Arc::new(move |id| (id == "agy").then(|| wrapped.clone())));
     r.aether.say("revisa el repo").unwrap();
     let normal = fake.seen();
-    assert_eq!(normal.system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for("agy")));
+    let expected_normal = native_tools::turn_rules_for_capabilities(
+        "agy",
+        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+    );
+    assert_eq!(normal.system, format!("{}\n{expected_normal}", crate::assistant::INFERENCE_MARKER));
     assert!(normal.prompt.contains("Active tools: "), "keeps disclosure header");
     assert!(normal.prompt.contains("Sources: ") && normal.prompt.contains("chat_history"), "routes survive lazy schema loading");
     assert!(!normal.prompt.lines().find(|l| l.starts_with("Active tools: ")).unwrap().contains("stop_agent"),
@@ -2636,6 +2761,12 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     r.aether.set_plan_mode(true);
     r.aether.say("describe el plan").unwrap();
     let plan = fake.seen();
+    let expected_plan = native_tools::turn_rules_for_capabilities(
+        "agy",
+        native_tools::RuleCapabilities { plan: true, engram: false, web: false, purposes: false, ui: false },
+    );
+    assert_eq!(plan.system, format!("{}\n{expected_plan}", crate::assistant::INFERENCE_MARKER));
+    assert!(plan.system.len() + 11_500 < normal.system.len(), "plan mode must substantially shrink system rules: {} -> {}", normal.system.len(), plan.system.len());
     assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "plan mode removes mutating schemas");
     assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
     assert!(plan.prompt.contains("PLAN MODE IS ON") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));

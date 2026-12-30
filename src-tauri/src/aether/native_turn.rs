@@ -249,6 +249,8 @@ pub(super) struct NativeInput<'a> {
     pub images: &'a [super::images::ImageInput],
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
+    /// Whether `image_prompt` activated `look_at_image` for this turn.
+    pub has_image_guide: bool,
     pub save_transcript: bool,
     /// The turn's metered provider when its engine is a CLI (`claude`, `openai`): where the envelope counts its calls, and so
     /// where the turn counts its own, once. `None` for the API engines, whose runner counts each request.
@@ -379,6 +381,7 @@ struct TurnTools {
     save_transcript: bool,
     budget: usize,
     extra_catalogs: String,
+    has_image_guide: bool,
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
@@ -540,9 +543,9 @@ impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
     fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
         let mut tools = native_tools::turn_tools_for(plan, extra);
-        // build_tools adds new names at the end. Keep presentation schemas in
-        // the common prefix, but retain any per-turn changes to base schemas.
-        let split = native_tools::base_tools(plan).len();
+        // Keep session-stable schemas + presentation tools in the common prefix, ahead of
+        // per-turn volatile tools (`web_*`, `conversation_recall`) and turn-only `extra` tools.
+        let split = native_tools::turn_stable_prefix_len(plan).min(tools.len());
         tools.splice(split..split, Self::effect_free_tools());
         if !plan {
             if let Some(access) = window { tools.extend(super::computer::tools(access)); }
@@ -553,8 +556,8 @@ impl TurnTools {
 
     /// Names of the active catalog without materializing every JSON schema.
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
-        let mut names = native_tools::names_for(plan, extra);
-        let split = native_tools::base_tools(plan).len().min(names.len());
+        let mut names = native_tools::turn_names_for(plan, extra);
+        let split = native_tools::turn_stable_prefix_len(plan).min(names.len());
         names.splice(split..split, [OFFER_OPTIONS.to_owned(), SUGGEST_REPLIES.to_owned(), PROPOSE_TASKS.to_owned()]);
         if !plan {
             if let Some(access) = window {
@@ -574,9 +577,8 @@ impl mcp_rpc::ToolHost for TurnTools {
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
         let mut tools = Self::catalog(plan, &self.extra_catalogs, window, desktop);
-        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) {
-            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
-        }
+        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
+        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
         tools
     }
 
@@ -940,6 +942,7 @@ impl Aether {
             save_transcript: input.save_transcript,
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
+            has_image_guide: input.has_image_guide,
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             suggestions: Mutex::new(Vec::new()),
@@ -1883,7 +1886,21 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_str(native.id));
+        let plan_mode = self.plan.load(Ordering::SeqCst);
+        let rule_caps = native_tools::RuleCapabilities {
+            plan: plan_mode,
+            engram: self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            web: !plan_mode
+                && !crate::offline::enabled()
+                && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Local,
+            purposes: self.thread.portable.has_purpose_access(),
+            ui: self.ui_bridge.is_active(),
+        };
+        let system = format!(
+            "{}\n{}",
+            crate::assistant::INFERENCE_MARKER,
+            native_tools::turn_rules_for_capabilities(native.id, rule_caps),
+        );
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
@@ -1982,6 +1999,7 @@ impl Aether {
                 unrun: unrun.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
                 system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
+                has_image_guide: !image_guide.is_empty(),
                 save_transcript, meter: native.meter.clone(),
                 sources: Mutex::new(sources),
                 remaining_steps: remaining_steps.clone(),
