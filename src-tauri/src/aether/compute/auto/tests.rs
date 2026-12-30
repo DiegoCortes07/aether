@@ -400,11 +400,14 @@ fn only_the_code_the_machine_lacks_is_sent() {
     let second = cloud.commit("a.txt", "a\n", "Dos");
     let third = cloud.commit("b.txt", "b\n", "Tres");
     let work = Work::agent(None, "Revisa").unwrap();
-    // A commit that was only sent works as a start, never as a base: the machine keeps it apart from its mirror.
+    // With only the mirror having `first`, both `second` and `third` are sent from `first`.
     *cloud.mirror.borrow_mut() = vec![first.clone()];
-    *cloud.sent.borrow_mut() = vec![second.clone()];
     let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
     assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&first), 2));
+    // A verified prior `sent` import also serves as an incremental base (matching `aether-node`'s `resolve_base`).
+    *cloud.sent.borrow_mut() = vec![second.clone()];
+    let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
+    assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&second), 1));
     cloud.mirror.borrow_mut().push(second.clone());
     let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
     assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&second), 1));
@@ -414,6 +417,28 @@ fn only_the_code_the_machine_lacks_is_sent() {
     cloud.seen.take();
     start(&cloud, &mut db, &plan).unwrap();
     assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "agent_start nube"]);
+}
+
+#[test]
+fn unsendable_history_reports_exact_actionable_diagnostics_without_leaking_secrets() {
+    let (cloud, mut db) = lab(VM);
+    let base = git(&cloud.pc, &["rev-parse", "HEAD"]);
+    *cloud.mirror.borrow_mut() = vec![base];
+    let secret = format!("ghp{}{}", '_', "8aK3mP9xQ2vL7nR4tW6yB1cD5eF0gH2j");
+    let bad = cloud.commit("src/config.rs", &format!("const TOKEN: &str = \"{secret}\";\n"), "leak");
+    let work = Work::agent(None, "Revisa").unwrap();
+    let err = ask(&cloud, &mut db, &work, None).unwrap_err();
+    assert!(err.starts_with("no puedo enviar el código: "), "{err}");
+    assert!(err.contains(&bad[..8]) && err.contains("src/config.rs") && err.contains("github-token"), "{err}");
+    assert!(!err.contains(&secret), "error must never leak secret value: {err}");
+    assert!(!err.contains("hay más de 256"), "must not report generic lumped message: {err}");
+
+    let (cloud2, mut db2) = lab(VM);
+    let base2 = git(&cloud2.pc, &["rev-parse", "HEAD"]);
+    *cloud2.mirror.borrow_mut() = vec![base2];
+    let bad_env = cloud2.commit(".env", "A=1\n", "env file");
+    let err_env = ask(&cloud2, &mut db2, &work, None).unwrap_err();
+    assert!(err_env.contains(&bad_env[..8]) && err_env.contains(".env"), "{err_env}");
 }
 
 #[test]

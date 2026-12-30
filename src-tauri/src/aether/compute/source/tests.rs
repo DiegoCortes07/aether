@@ -124,3 +124,52 @@ fn a_default_branch_that_moved_during_selection_is_not_a_coherent_proposal() {
     assert!(repo.github_from(SHA, Some("main")).is_err());
     assert!(repo.github(SHA).is_err());
 }
+
+#[test]
+fn ancestors_samples_densely_through_48_caps_at_64_and_falls_back_to_origin_main_and_master() {
+    struct History {
+        commits: Vec<String>,
+        present_ref: &'static str,
+        merge_base: String,
+    }
+    impl Runner for History {
+        fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+            panic!("only read-only git is allowed")
+        }
+        fn run_readonly_git(&self, args: &[String], _: &Path) -> Result<(i32, String), String> {
+            let line = args.join(" ");
+            if line.contains("rev-list --first-parent") {
+                return Ok((0, self.commits.join("\n")));
+            }
+            if line.contains("rev-parse --verify") {
+                let wanted = format!("{}^{{commit}}", self.present_ref);
+                if args.iter().any(|a| a == &wanted) {
+                    return Ok((0, self.merge_base.clone()));
+                }
+                return Ok((128, String::new()));
+            }
+            if line.contains("merge-base ") {
+                return Ok((0, self.merge_base.clone()));
+            }
+            panic!("unexpected git command: {line}")
+        }
+    }
+
+    let commits: Vec<String> = (0..257).map(|i| format!("{i:040x}")).collect();
+    let published = "f".repeat(40);
+    for present_ref in ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        let runner = History { commits: commits.clone(), present_ref, merge_base: published.clone() };
+        let sampled = Checkout::new(&runner, Path::new(".")).ancestors(&commits[0]);
+        assert_eq!(sampled.len(), 64, "{present_ref}: must respect node MAX_SOURCES = 64");
+        assert_eq!(sampled[0], commits[0]);
+        // Every commit in 0..48 (including 33..47) must be densely sampled.
+        for idx in 0..48 {
+            assert_eq!(sampled[idx], commits[idx], "{present_ref}: missing dense commit {idx}");
+        }
+        // Stride 8 after 48.
+        assert_eq!(sampled[48], commits[48], "{present_ref}");
+        assert_eq!(sampled[49], commits[56], "{present_ref}");
+        // Fallback merge-base is always retained within the 64-entry cap.
+        assert_eq!(sampled.last(), Some(&published), "{present_ref}: merge-base missing");
+    }
+}
