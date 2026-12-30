@@ -257,7 +257,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 }
 
 #[test]
-fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
+fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_read_only_host() {
     let (h, cloud, _) = rig();
     let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap_err();
     let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
@@ -270,8 +270,8 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
     assert!(why.contains("parte del commit") && why.contains("en este PC"), "{why}");
 
     let view = proposed(&h, &cloud, "Falla con tildes");
-    h.aether.set_plan_mode(true);
-    assert_eq!(refused(&view), PLAN_REFUSAL);
+    h.aether.restrict_fixture(true);
+    assert_eq!(refused(&view), READ_ONLY_REFUSAL);
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
 }
 
@@ -350,7 +350,7 @@ fn a_task_that_points_to_a_handoff_of_this_pc_takes_its_text_along() {
 }
 
 #[test]
-fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
+fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_read_only_host() {
     let (h, cloud, _) = rig();
     let task = json!({"action":"agent","task":"Revisa"});
     asked(&h, &cloud, task.clone());
@@ -360,11 +360,11 @@ fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
     h.aether.say_with("sí", true).unwrap();
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
 
-    h.aether.set_plan_mode(true);
+    h.aether.restrict_fixture(true);
     cloud.seen.take();
     for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"}), json!({"action":"terminal"}),
         json!({"action":"repair","agent":"claude","id":"1234abcd"}), json!({"action":"files"})] {
-        assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+        assert_eq!(direct(&h, &cloud, args), Direct::Refused(READ_ONLY_REFUSAL.into()));
     }
     let status = answered(&h, &cloud, json!({"action":"status"}));
     assert!(status.contains("- nube · ") && !status.contains("responde"), "{status}");
@@ -1072,7 +1072,7 @@ fn last_confirm_event(h: &Harness) -> (String, Vec<ConfirmPart>, Vec<String>) {
 }
 
 #[test]
-fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() {
+fn cloud_delivery_confirmation_card_gates_read_only_host_voice_and_git_only_policy() {
     let (h, cloud) = delivery_rig();
     h.memory.cloud_enable_for_test(&cloud.pc);
     assert!(h.memory.cloud_git_only(&cloud.pc));
@@ -1122,10 +1122,10 @@ fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() 
     h.aether.say("no").unwrap();
     assert!(delivery_audited(&h).is_empty());
 
-    // Plan mode refuses `deliver` without touching the VM.
-    h.aether.set_plan_mode(true);
+    // Read-only access refuses `deliver` without touching the VM.
+    h.aether.restrict_fixture(true);
     cloud.seen.take();
-    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(READ_ONLY_REFUSAL.into()));
     assert!(cloud.seen.borrow().is_empty());
 }
 

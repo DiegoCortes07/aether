@@ -27,7 +27,7 @@ fn reasons_have_exact_codes_and_messages() {
         (Reason::VerificationFailed, "verification_failed"),
         (Reason::UserAsked, "user_asked"),
         (Reason::SwitchOff, "switch_off"),
-        (Reason::PlanMode, "plan_mode"),
+        (Reason::ReadOnlyHost, "read_only_host"),
         (Reason::ProjectNotAllowed, "project_not_allowed"),
         (Reason::NotGit, "not_git"),
         (Reason::NoConversation, "no_conversation"),
@@ -56,7 +56,7 @@ fn evaluate_ceiling_all_five_t0_reasons_and_in_place() {
     );
     assert_eq!(
         evaluate_ceiling(true, true, true, true, true),
-        (Tier::ReadOnly, Some(Reason::PlanMode))
+        (Tier::ReadOnly, Some(Reason::ReadOnlyHost))
     );
     assert_eq!(
         evaluate_ceiling(true, false, false, true, true),
@@ -130,10 +130,10 @@ fn gate_escalates_on_second_file_and_recalculates_same_file_without_double_count
 #[test]
 fn gate_respects_ceiling_and_never_downgrades_tier() {
     let ro = GateContext::new("C:/work/demo", Tier::ReadOnly)
-        .with_ceiling_reason(Reason::PlanMode);
+        .with_ceiling_reason(Reason::ReadOnlyHost);
     assert_eq!(
         check(&ro, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 1)),
-        Verdict::Refuse(Reason::PlanMode)
+        Verdict::Refuse(Reason::ReadOnlyHost)
     );
 
     let ro_default = GateContext::new("C:/work/demo", Tier::ReadOnly);

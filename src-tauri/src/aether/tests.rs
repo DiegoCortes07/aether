@@ -3976,9 +3976,9 @@ fn a_publication_in_the_background_shows_each_part_and_leaves_only_its_report() 
 }
 
 /// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the
-/// investigate switch and in plan mode, and refuse folders it does not accept and commands that are not read-only.
+/// investigate switch and in read-only access, and refuse folders it does not accept and commands that are not read-only.
 #[test]
-fn git_status_and_git_read_a_seen_repository_even_in_plan_mode_and_refuse_the_rest() {
+fn git_status_and_git_read_a_seen_repository_even_in_read_only_host_and_refuse_the_rest() {
     use crate::aether::dispatch::worktree_tests::git;
     let r = rig(&[r#"{"say":"ok"}"#], none());
     git(&r.folder, &["init", "-q", "-b", "main"]);
@@ -3986,7 +3986,7 @@ fn git_status_and_git_read_a_seen_repository_even_in_plan_mode_and_refuse_the_re
     git(&r.folder, &["config", "user.email", "aether@example.invalid"]);
     git(&r.folder, &["add", "-A"]);
     git(&r.folder, &["commit", "-q", "-m", "first commit of the rig"]);
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let state = evidence(&r, "git_status", serde_json::json!({ "folder": r.folder }));
     assert_eq!(state["state"], "available", "{state}");
     assert_eq!(state["branch"], "main");
@@ -4005,12 +4005,12 @@ fn git_status_and_git_read_a_seen_repository_even_in_plan_mode_and_refuse_the_re
     assert!(unseen.starts_with("refused: carpeta no permitida"), "a folder outside the roots and never seen: {unseen}");
     assert!(refused("git", serde_json::json!({ "folder": r.folder, "args": ["push", "origin", "main"] })).starts_with("refused: «git push» no es de solo lectura"));
     assert!(refused("git", serde_json::json!({ "folder": r.folder })).starts_with("refused: falta «args»"));
-    // Through the model in plan mode: nothing is refused for being a write.
+    // Through the model in read-only access: nothing is refused for being a write.
     let call = one_call("git_status", serde_json::json!({ "folder": r.folder }));
     let m = rig(&[call.as_str(), r#"{"say":"Estado leído."}"#], none());
-    m.aether.set_plan_mode(true);
+    m.aether.restrict_fixture(true);
     m.aether.say("¿cómo está el repo?").unwrap();
-    assert!(!m.prompts()[1].contains(PLAN_REFUSAL), "git_status is read-only");
+    assert!(!m.prompts()[1].contains(READ_ONLY_REFUSAL), "git_status is read-only");
 }
 
 #[test]
@@ -4198,7 +4198,7 @@ fn a_native_attempt_becomes_a_call_only_for_an_exact_catalogue_name_with_object_
 }
 
 #[test]
-fn a_native_attempt_of_an_acting_tool_still_asks_and_plan_mode_still_refuses_it() {
+fn a_native_attempt_of_an_acting_tool_still_asks_and_read_only_host_still_refuses_it() {
     let acting = serde_json::from_str::<serde_json::Value>(&msg_call("continúa")).unwrap()["calls"][0].clone();
     let (tool, args) = (acting["tool"].as_str().unwrap().to_owned(), acting["args"].clone());
     // Switches off: the call asks for the user's yes and nothing is typed.
@@ -4208,15 +4208,15 @@ fn a_native_attempt_of_an_acting_tool_still_asks_and_plan_mode_still_refuses_it(
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })), "the user is asked");
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing was sent before the yes");
     assert_eq!(p.prompts.lock().unwrap().len(), 1, "the turn ends on the question, as an envelope call would");
-    // Plan mode: refused before any question or audit row, and the model reads why.
+    // Read-only access: refused before any question or audit row, and the model reads why.
     let (r, p) = scripted_rig(every_switch());
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     *p.steps.lock().unwrap() = [attempt(&tool, args), Ok(r#"{"say":"Este es el plan."}"#.to_owned())].into_iter().collect();
     let reply = r.aether.say("envía el mensaje").unwrap().reply;
     assert!(reply.starts_with("Este es el plan."), "{reply}");
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::ToolStart { .. })));
-    assert!(p.prompts.lock().unwrap()[1].contains(&format!("refused: {PLAN_REFUSAL}")));
+    assert!(p.prompts.lock().unwrap()[1].contains(&format!("refused: {READ_ONLY_REFUSAL}")));
 }
 
 #[test]
@@ -6212,9 +6212,9 @@ fn the_tool_start_is_an_additive_event_with_a_type_of_its_own() {
     assert_eq!(serde_json::to_value(&done).unwrap(), serde_json::json!({"type": "tool", "tool": "read_file", "ok": true, "summary": "leído"}));
 }
 
-// ---------- aether-tui-terminal-manager S14: plan mode ----------
+// ---------- aether-tui-terminal-manager S14: read-only access ----------
 
-/// Every autonomy switch on: without plan mode these writes would run with no question at all.
+/// Every autonomy switch on: without read-only access these writes would run with no question at all.
 fn every_switch() -> AutonomySettings {
     AutonomySettings { enabled: true, auto_message: true, auto_kill: true, auto_spawn: true, ..AutonomySettings::default() }
 }
@@ -6224,7 +6224,7 @@ fn one_call(tool: &str, args: serde_json::Value) -> String {
 }
 
 #[test]
-fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_audit_row_even_with_every_switch_on() {
+fn in_read_only_host_every_write_tool_of_the_model_is_refused_before_any_question_or_audit_row_even_with_every_switch_on() {
     let writes = [
         ("message_agent", serde_json::json!({"target": "t-gs1", "text": "corre los tests"})),
         ("stop_agent", serde_json::json!({"target": "t-gs1"})),
@@ -6245,8 +6245,8 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
     for (tool, args) in writes {
         let call = one_call(tool, args);
         let r = rig(&[call.as_str(), r#"{"say":"Este es el plan."}"#], every_switch());
-        r.aether.set_plan_mode(true);
-        assert!(r.aether.plan_mode());
+        r.aether.restrict_fixture(true);
+        assert!(r.aether.read_only_host());
         let audit = r.memory.audit_list(100);
         let roots = r.aether.roots();
         let reply = r.aether.say("hazlo").unwrap().reply;
@@ -6256,11 +6256,11 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
         assert!(r.aether.question_expires().is_none(), "{tool}: nothing waits for a yes");
         assert_eq!(r.memory.audit_list(100), audit, "{tool}: no audit row");
         assert!(r.memory.hidden_agents().is_empty() && r.aether.roots() == roots, "{tool}: nothing hidden, no root added");
-        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { ok: false, summary, .. } if summary.starts_with("modo plan activo"))), "{tool}: the screen is told why");
-        // The model reads why, and every prompt of the turn says plan mode is on.
+        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { ok: false, summary, .. } if summary.starts_with("servicio de solo lectura"))), "{tool}: the screen is told why");
+        // The model reads why, and every prompt of the turn says read-only access is on.
         let prompts = r.prompts();
-        assert!(prompts[1].contains(&format!("refused: {PLAN_REFUSAL}")), "{tool}: {}", prompts[1]);
-        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("only read-only tools marked active")), "{tool}");
+        assert!(prompts[1].contains(&format!("refused: {READ_ONLY_REFUSAL}")), "{tool}: {}", prompts[1]);
+        assert!(prompts.iter().all(|p| p.contains(INSPECTION_RULES.trim())), "{tool}");
         let names = prompts[0].lines().find_map(|s| s.strip_prefix("Active tools: ")).unwrap();
         assert!(names.contains("session_list") && !names.split(',').any(|name| name == tool), "{names}");
         assert!(!prompts[0].contains(&READ_ONLY_TOOLS.join(", ")), "do not offer a second, unfiltered list");
@@ -6268,57 +6268,57 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
 }
 
 #[test]
-fn in_plan_mode_the_read_tools_still_run_and_switched_off_the_model_acts_as_before() {
+fn in_read_only_host_the_read_tools_still_run_and_switched_off_the_model_acts_as_before() {
     let read = one_call("terminal_agents", serde_json::json!({"target": "t-gs1", "lines": 5}));
     let r = rig(&[read.as_str(), r#"{"say":"Plan: primero lo reviso."}"#], every_switch());
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     r.aether.say("¿cómo va?").unwrap();
     // The read tool ran: the screen of gs1 is read for the lines asked, and (S9) for a question waiting on the user.
     assert_eq!(r.host.tail_calls(), ["gs1", "gs1"], "the read tool ran");
     assert!(event_at(&r, |e| matches!(e, AetherEvent::Tool { tool, ok: true, .. } if tool == "terminal_agents")).is_some());
-    assert!(!r.prompts()[1].contains(PLAN_REFUSAL), "nothing was refused");
-    // Off again: the very write it refused runs as the switches say, and the prompt no longer mentions plan mode.
+    assert!(!r.prompts()[1].contains(READ_ONLY_REFUSAL), "nothing was refused");
+    // Off again: the very write it refused runs as the switches say, and the prompt no longer mentions read-only access.
     let r = rig(&[msg_call("continúa").as_str(), r#"{"say":"Listo."}"#], every_switch());
-    r.aether.set_plan_mode(true);
-    r.aether.set_plan_mode(false);
-    assert!(!r.aether.plan_mode());
+    r.aether.restrict_fixture(true);
+    r.aether.restrict_fixture(false);
+    assert!(!r.aether.read_only_host());
     r.aether.say("envía el mensaje").unwrap();
     assert_eq!(*r.host.log.lock().unwrap(), ["gs1:continúa", "gs1:\r"]);
-    assert!(r.prompts().iter().all(|p| !p.contains("PLAN MODE IS ON")));
+    assert!(r.prompts().iter().all(|p| !p.contains("Read-only service:")));
 }
 
 #[test]
-fn in_plan_mode_the_users_typed_commands_still_ask_and_run_after_the_yes_without_the_model() {
+fn in_read_only_host_the_users_typed_commands_still_ask_and_run_after_the_yes_without_the_model() {
     let r = rig(&[r#"{"say":"respuesta del modelo"}"#], none());
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "corre los tests"}) }).unwrap();
     assert!(matches!(&asked, direct::Direct::Asked(q) if q.contains("corre los tests")), "{asked:?}");
     assert!(r.aether.question_expires().is_some(), "the typed write waits for the user's yes, as always");
     let reply = r.aether.say("sí").unwrap().reply;
     assert!(reply.starts_with("Hecho."), "{reply}");
     assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r"]);
-    // A typed mission goes through the same tool table as the model's calls; plan mode does not refuse it there.
+    // A typed mission goes through the same tool table as the model's calls; read-only access does not refuse it there.
     let mission = r.aether.run_direct(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo": r.folder.to_string_lossy(), "task": "agrega un test"}) }).unwrap();
-    assert!(!format!("{mission:?}").contains("modo plan"), "{mission:?}");
+    assert!(!format!("{mission:?}").contains("servicio de solo lectura"), "{mission:?}");
     assert!(r.prompts().is_empty(), "neither the commands nor the yes reached the model");
 }
 
 #[test]
-fn turning_plan_mode_on_withdraws_a_question_that_still_waits_so_a_later_yes_runs_nothing() {
-    // Verifier T5a A1: a write asked before plan mode came on must not run on one «sí» after it.
+fn turning_read_only_host_on_withdraws_a_question_that_still_waits_so_a_later_yes_runs_nothing() {
+    // Verifier T5a A1: a write asked before read-only access came on must not run on one «sí» after it.
     let r = rig(&[r#"{"say":"respuesta del modelo"}"#], none());
     let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "corre los tests"}) }).unwrap();
     assert!(matches!(&asked, direct::Direct::Asked(_)), "{asked:?}");
     assert!(r.aether.question_expires().is_some());
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     assert!(r.aether.question_expires().is_none(), "the question is withdrawn");
     let _ = r.aether.say("sí");
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing was typed into the agent");
-    // Switching plan mode off withdraws nothing: a typed write asked then still waits for its yes.
-    r.aether.set_plan_mode(false);
+    // Switching read-only access off withdraws nothing: a typed write asked then still waits for its yes.
+    r.aether.restrict_fixture(false);
     let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "otra vez"}) }).unwrap();
     assert!(matches!(&asked, direct::Direct::Asked(_)), "{asked:?}");
-    r.aether.set_plan_mode(false);
+    r.aether.restrict_fixture(false);
     assert!(r.aether.question_expires().is_some());
 }
 
@@ -6468,11 +6468,11 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     assert!(line_no_proj.contains("motivo: project_not_allowed"), "{line_no_proj}");
     assert!(line_no_proj.contains("vincula un proyecto"), "{line_no_proj}");
 
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let line_plan = r.aether.autonomy_status_line(None, &[]).unwrap();
     assert!(line_plan.contains("T0 · solo lectura"), "{line_plan}");
-    assert!(line_plan.contains("motivo: plan_mode"), "{line_plan}");
-    assert!(line_plan.contains("/plan off"), "{line_plan}");
+    assert!(line_plan.contains("motivo: read_only_host"), "{line_plan}");
+    assert!(line_plan.contains("se necesita un chat con permiso para actuar"), "{line_plan}");
 }
 
 // ---- deep-session-audit S1, S4: session_read navigates a long session ------------------------------------------
@@ -8546,7 +8546,7 @@ fn t8_plan_turn_reloads_the_written_handoff_without_exposing_credentials() {
     let (r, path) = t8_fixture();
     // Simulate an older handoff on disk that had not masked this credential at write time.
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "api_key={T8_SECRET}").unwrap();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     u1_script(&r, vec![serde_json::json!({"tool":"mission_handoff","args":{"mission":"abc123"}})], "Listo.");
     let reply = r.aether.say("¿Qué instrucciones envié en esa misión?").unwrap().reply;
     let prompts = r.prompts();
@@ -8709,7 +8709,7 @@ fn t8_plan_turn_hides_the_argument_and_writes_nothing() {
     let audit = r.memory.audit_list(100);
     let hostile = "../hostile-argument-marker";
     let slug = "moon-inventory";
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     u1_script(&r, [hostile, slug].into_iter().map(|mission| json!({"tool":"mission_handoff","args":{"mission":mission}})).collect(), "Listo.");
     let reply = r.aether.say("¿Qué envié en esa misión?").unwrap().reply;
     let (_, footer) = reply.split_once("### Fuentes consultadas (este turno)").unwrap();

@@ -26,7 +26,7 @@ Cuando el usuario envía un mensaje en Aether, el modelo no recibe únicamente e
 1. **Bloque de sistema (`req.system`)**:
    - `INFERENCE_MARKER` (34 B): marca interna de contexto de inferencia.
    - `RULES` / `turn_rules_for_capabilities(provider, caps)` ([`native_tools.rs`](../../src-tauri/src/aether/native_tools.rs)): cuerpo principal de instrucciones operativas de Aether, adaptado al motor (`claude`, `openai`, `agy`, `opencode`) y, a partir de `3b3f945f`, filtrado por capacidades activas (`plan`, `engram`, `web`, `purposes`, `ui`).
-   - En **modo plan**, se omiten las reglas de mutación/edición y se mantiene `PLAN_RULES` (442 B).
+   - En el banco de pruebas sin permisos de escritura se omiten las reglas de mutación y edición.
    - En **turnos reanudados** (`Turn 2+`) sobre motores con sesión persistente (`openai` Codex con `resume`, `agy` con `session/load`), `req.system` deja de reinyectarse (**0 B**) siempre que la huella de capacidades y reglas no haya cambiado.
 2. **Catálogo de herramientas**:
    - En motores **MCP nativos** (`claude`, `openai`, `opencode`), el catálogo viaja fuera del prompt de texto a través de `tools/list` (`TurnTools::tools()` en [`native_turn.rs`](../../src-tauri/src/aether/native_turn.rs)), compuesto por el conjunto base filtrado por subsistemas activos + 3 herramientas de presentación (`offer_options`, `suggest_replies`, `propose_tasks`) + herramientas de edición (`edit_file`, `run_command`) en modo normal.
@@ -60,7 +60,7 @@ Estimación de tokens a ~4 bytes/token (`bytes / 4`). Los valores de reglas excl
 | `turn_rules_for_capabilities` — todas las capacidades activas | 46,506–46,730 B (~11.6k tok) | 46,506–46,730 B (~11.6k tok) | 0 B (paridad completa) |
 | `turn_rules_for_capabilities` — normal típico (`web` ON, sin Engram/Purposes/UI) | 46,506–46,730 B (~11.6k tok) | **42,370–42,588 B** (~10.6k tok) | **-4,142 B (-8.9%)** |
 | `turn_rules_for_capabilities` — normal sin subsistemas opcionales | 46,506–46,730 B (~11.6k tok) | **41,217–41,441 B** (~10.3k tok) | **-5,289 B (-11.4%)** |
-| `turn_rules_for_capabilities` — modo plan (solo RO / sin opcionales) | 46,506–46,730 B (~11.6k tok) | **33,465–33,683 B** / **30,300–30,524 B** | **-28.0% / -34.8%** |
+| `turn_rules_for_capabilities` — medición histórica de solo lectura (con / sin opcionales) | 46,506–46,730 B (~11.6k tok) | **33,465–33,683 B** / **30,300–30,524 B** | **-28.0% / -34.8%** |
 | `req.system` en turno reanudado (`Turn 2+`, Codex y AGY) | 46,637–46,764 B (~11.7k tok) | **0 B (0 tok)** | **-100% (-46.6 KB/turno)** |
 | `systemBytes` en `source_eval` (Engram + Purposes ON, Web/UI OFF) | 46,540–46,764 B | **45,122–45,346 B** | **-1,418 B (-3.0%)** |
 | Catálogo base `turn_tools_for(normal, "")` | 71 tools / 52,493 B (~13.1k tok) | **63 tools / 48,298 B** (~12.1k tok) | **-4,195 B (-8.0%)** |

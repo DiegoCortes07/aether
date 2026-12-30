@@ -114,7 +114,7 @@ impl Aether {
         let target = target.ok_or("no hay subagente autorizado para resolver este conflicto")?;
         let guard = || -> Result<(), String> {
             let (_, plan) = work.approved_batch.as_ref().ok_or(INVALID)?;
-            if self.mission_epoch.load(Ordering::SeqCst) != epoch || self.plan_mode()
+            if self.mission_epoch.load(Ordering::SeqCst) != epoch || self.read_only_host()
                 || !work.to_integrate.contains(&conflict.branch)
                 || self.agent_repository(&work.repo.to_string_lossy())? != work.repo
                 || !self.busy_agent_branches(plan).is_empty() {

@@ -17,7 +17,7 @@ Estos controles no inician una conversación con el modelo, no responden a una c
 El chat usa el motor que ya elegiste. Para leer un archivo o revisar un repositorio, pide la lectura directamente; no necesitas habilitar ediciones ni abrir una terminal. Las lecturas conservan sus límites de acceso. Para desarrollo complejo o si pides expresamente otro agente, sigue disponible la delegación.
 
 1. Escribe «Levanta el servidor de mi tienda con npm run dev» o «Compila el proyecto con cargo build --release». Si hay varios proyectos, indica el nombre o la carpeta.
-2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado, fuera del modo plan y permitir ediciones y ejecución local.
+2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado y permitir ediciones y ejecución local.
 3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: el chat avisa cuando el servidor lo anuncia en su salida («ya responde en http://localhost:3000»). Si no lo anuncia, mírala con `/processes p1`.
 4. Al terminar, el chat informa del resultado.
 

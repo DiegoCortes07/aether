@@ -46,26 +46,26 @@ fn catalog_of(text: &str) -> Vec<(String, Value, String)> {
 #[cfg_attr(not(windows), allow(dead_code))] // the standalone spike server (Windows only) lists them; the engine uses `tools_for`
 pub(crate) fn tools() -> Vec<Value> { tools_for(true, "") }
 
-pub(super) fn base_tools(plan: bool) -> &'static [Value] {
-    if plan {
-        static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-        PLAN_TOOLS.get_or_init(|| build_tools(true, ""))
+pub(super) fn base_tools(read_only: bool) -> &'static [Value] {
+    if read_only {
+        static READ_ONLY_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        READ_ONLY_TOOLS.get_or_init(|| build_tools(true, ""))
     } else {
         static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
         NORMAL_TOOLS.get_or_init(|| build_tools(false, ""))
     }
 }
 
-/// The MCP tool list of one turn. In plan mode only `READ_ONLY_TOOLS`, so the model never sees a tool that acts; otherwise
+/// The MCP tool list of one turn. In read-only access only `READ_ONLY_TOOLS`, so the model never sees a tool that acts; otherwise
 /// those and every other tool of the catalog. `extra` holds the turn's own prompt sections: their `{"tool":"` lines
 /// describe the tools that only exist for some users or turns (live tests, pipelines, CI, MCP servers).
-pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
-    if extra.is_empty() { return base_tools(plan).to_vec(); }
+pub(crate) fn tools_for(read_only: bool, extra: &str) -> Vec<Value> {
+    if extra.is_empty() { return base_tools(read_only).to_vec(); }
     let extra_entries = catalog_of(extra);
-    if extra_entries.is_empty() { return base_tools(plan).to_vec(); }
+    if extra_entries.is_empty() { return base_tools(read_only).to_vec(); }
     let base = catalog();
     let bullets = rules_bullets();
-    let mut tools = base_tools(plan).to_vec();
+    let mut tools = base_tools(read_only).to_vec();
     let mut handled: Vec<&str> = Vec::new();
     for (extra_name, _, _) in &extra_entries {
         let name = extra_name.as_str();
@@ -73,7 +73,7 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
         handled.push(name);
         if let Some(pos) = tools.iter().position(|t| t["name"].as_str() == Some(name)) {
             tools[pos] = build_tool(name, base, &extra_entries, bullets);
-        } else if !plan {
+        } else if !read_only {
             tools.push(build_tool(name, base, &extra_entries, bullets));
         }
     }
@@ -81,7 +81,7 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
 }
 
 /// Read-only tools whose schemas exist only when their per-turn subsystem section is active in `extra_catalogs`
-/// (neither in `RULES` nor in `native_schemas::declared`). Still kept in `READ_ONLY_TOOLS` for Plan Mode dispatch
+/// (neither in `RULES` nor in `native_schemas::declared`). Still kept in `READ_ONLY_TOOLS` for Read-only access dispatch
 /// policy and standalone `tools_for()`, but omitted from native turn catalogs unless supplied in `extra_catalogs`.
 pub(super) const EXTRA_ONLY_READ_ONLY_TOOLS: &[&str] = &[
     "pipeline_status",
@@ -152,11 +152,11 @@ fn sanitize_turn_schema(schema: &mut Value, is_root: bool) {
     }
 }
 
-fn turn_base_names(plan: bool) -> (Vec<&'static str>, usize) {
+fn turn_base_names(read_only: bool) -> (Vec<&'static str>, usize) {
     let mut names: Vec<&'static str> = READ_ONLY_TOOLS.iter().copied()
         .filter(|name| !EXTRA_ONLY_READ_ONLY_TOOLS.contains(name) && !VOLATILE_TURN_TOOLS.contains(name))
         .collect();
-    if !plan {
+    if !read_only {
         for (tool, _, _) in catalog() {
             let name = tool.as_str();
             if !VOLATILE_TURN_TOOLS.contains(&name) && !names.contains(&name) {
@@ -166,7 +166,7 @@ fn turn_base_names(plan: bool) -> (Vec<&'static str>, usize) {
     }
     let stable_len = names.len();
     for &volatile in VOLATILE_TURN_TOOLS {
-        let allowed = if plan {
+        let allowed = if read_only {
             READ_ONLY_TOOLS.contains(&volatile)
         } else {
             READ_ONLY_TOOLS.contains(&volatile) || catalog().iter().any(|(tool, _, _)| tool == volatile)
@@ -179,10 +179,10 @@ fn turn_base_names(plan: bool) -> (Vec<&'static str>, usize) {
 }
 
 /// Number of session-stable base tools placed ahead of effect-free presentation tools and volatile/extra tools.
-pub(super) fn turn_stable_prefix_len(plan: bool) -> usize {
-    if plan {
-        static PLAN_LEN: OnceLock<usize> = OnceLock::new();
-        *PLAN_LEN.get_or_init(|| turn_base_names(true).1)
+pub(super) fn turn_stable_prefix_len(read_only: bool) -> usize {
+    if read_only {
+        static READ_ONLY_LEN: OnceLock<usize> = OnceLock::new();
+        *READ_ONLY_LEN.get_or_init(|| turn_base_names(true).1)
     } else {
         static NORMAL_LEN: OnceLock<usize> = OnceLock::new();
         *NORMAL_LEN.get_or_init(|| turn_base_names(false).1)
@@ -190,26 +190,26 @@ pub(super) fn turn_stable_prefix_len(plan: bool) -> usize {
 }
 
 /// Memoized base native-turn catalog (`extra == ""`) with slimmed descriptions and Gemini-clean schemas.
-pub(super) fn turn_base_tools(plan: bool) -> &'static [Value] {
-    if plan {
-        static PLAN_TURN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-        PLAN_TURN_TOOLS.get_or_init(|| build_turn_tools(true, ""))
+pub(super) fn turn_base_tools(read_only: bool) -> &'static [Value] {
+    if read_only {
+        static READ_ONLY_TURN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        READ_ONLY_TURN_TOOLS.get_or_init(|| build_turn_tools(true, ""))
     } else {
         static NORMAL_TURN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
         NORMAL_TURN_TOOLS.get_or_init(|| build_turn_tools(false, ""))
     }
 }
 
-fn build_turn_tools(plan: bool, extra: &str) -> Vec<Value> {
+fn build_turn_tools(read_only: bool, extra: &str) -> Vec<Value> {
     let base = catalog();
     let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
     let bullets = rules_bullets();
     let repeated = repeated_bullets();
-    let (base_names, _) = turn_base_names(plan);
+    let (base_names, _) = turn_base_names(read_only);
     let mut names: Vec<&str> = base_names;
     for (tool, _, _) in &extra_entries {
         let name = tool.as_str();
-        if (!plan || READ_ONLY_TOOLS.contains(&name)) && !names.contains(&name) {
+        if (!read_only || READ_ONLY_TOOLS.contains(&name)) && !names.contains(&name) {
             names.push(name);
         }
     }
@@ -289,14 +289,14 @@ fn build_turn_tool(
 /// policy bullets already sent in `system`, strip `"additionalProperties"` recursively and normalize empty nested
 /// object schemas for Gemini compatibility, and omit bare extra-only stub tools unless supplied in `extra`.
 /// The standalone `tools_for()` catalog stays untouched.
-pub(super) fn turn_tools_for(plan: bool, extra: &str) -> Vec<Value> {
-    if extra.is_empty() { return turn_base_tools(plan).to_vec(); }
+pub(super) fn turn_tools_for(read_only: bool, extra: &str) -> Vec<Value> {
+    if extra.is_empty() { return turn_base_tools(read_only).to_vec(); }
     let extra_entries = catalog_of(extra);
-    if extra_entries.is_empty() { return turn_base_tools(plan).to_vec(); }
+    if extra_entries.is_empty() { return turn_base_tools(read_only).to_vec(); }
     let base = catalog();
     let bullets = rules_bullets();
     let repeated = repeated_bullets();
-    let mut tools = turn_base_tools(plan).to_vec();
+    let mut tools = turn_base_tools(read_only).to_vec();
     let mut handled: Vec<&str> = Vec::new();
     for (extra_name, _, _) in &extra_entries {
         let name = extra_name.as_str();
@@ -304,20 +304,20 @@ pub(super) fn turn_tools_for(plan: bool, extra: &str) -> Vec<Value> {
         handled.push(name);
         if let Some(pos) = tools.iter().position(|t| t["name"].as_str() == Some(name)) {
             tools[pos] = build_turn_tool(name, base, &extra_entries, bullets, repeated);
-        } else if !plan || READ_ONLY_TOOLS.contains(&name) {
+        } else if !read_only || READ_ONLY_TOOLS.contains(&name) {
             tools.push(build_turn_tool(name, base, &extra_entries, bullets, repeated));
         }
     }
     tools
 }
 
-/// Names matching `turn_tools_for(plan, extra)` in exact order without materializing JSON schemas.
-pub(super) fn turn_names_for(plan: bool, extra: &str) -> Vec<String> {
-    let (base_names, _) = turn_base_names(plan);
+/// Names matching `turn_tools_for(read_only, extra)` in exact order without materializing JSON schemas.
+pub(super) fn turn_names_for(read_only: bool, extra: &str) -> Vec<String> {
+    let (base_names, _) = turn_base_names(read_only);
     let mut names: Vec<String> = base_names.into_iter().map(str::to_owned).collect();
     if !extra.is_empty() {
         for (tool, _, _) in catalog_of(extra) {
-            if (!plan || READ_ONLY_TOOLS.contains(&tool.as_str())) && !names.iter().any(|n| n == &tool) {
+            if (!read_only || READ_ONLY_TOOLS.contains(&tool.as_str())) && !names.iter().any(|n| n == &tool) {
                 names.push(tool);
             }
         }
@@ -325,9 +325,9 @@ pub(super) fn turn_names_for(plan: bool, extra: &str) -> Vec<String> {
     names
 }
 
-fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
+fn names(read_only: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
     let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
-    if !plan {
+    if !read_only {
         for (tool, _, _) in catalog().iter().chain(extra_entries.iter()) {
             if !names.contains(&tool.as_str()) { names.push(tool.as_str()); }
         }
@@ -336,8 +336,8 @@ fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
 }
 
 /// The envelope needs names, not a second materialization of every JSON schema.
-pub(super) fn names_for(plan: bool, extra: &str) -> Vec<String> {
-    names(plan, &catalog_of(extra)).into_iter().map(str::to_owned).collect()
+pub(super) fn names_for(read_only: bool, extra: &str) -> Vec<String> {
+    names(read_only, &catalog_of(extra)).into_iter().map(str::to_owned).collect()
 }
 
 /// Most a tool without a declared schema may say: its text comes from a section of the turn, not from RULES.
@@ -345,11 +345,11 @@ const INFERRED_DESCRIPTION_CHARS: usize = 3000;
 
 /// Every tool with its declared schema (`native_schemas`). What a line shows and no schema declares, a tool or an argument
 /// that only this turn has, is inferred from its example.
-fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
+fn build_tools(read_only: bool, extra: &str) -> Vec<Value> {
     let base = catalog();
     let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
     let bullets = rules_bullets();
-    names(plan, &extra_entries).into_iter().map(|name| build_tool(name, base, &extra_entries, bullets)).collect()
+    names(read_only, &extra_entries).into_iter().map(|name| build_tool(name, base, &extra_entries, bullets)).collect()
 }
 
 fn build_tool(name: &str, base: &[(String, Value, String)], extra_entries: &[(String, Value, String)], bullets: &HashMap<String, String>) -> Value {
@@ -409,7 +409,7 @@ pub(crate) fn native_rules() -> String {
     }).clone()
 }
 
-/// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
+/// `native_rules` for a chat turn, whose tool list holds more than reads outside read-only access: the same text, with an opening
 /// that does not say the session can only read. What the list holds is what the turn allows; whatever acts still asks the user.
 pub(crate) fn turn_rules() -> String {
     turn_rules_for("claude")
@@ -418,7 +418,7 @@ pub(crate) fn turn_rules() -> String {
 /// Session-stable capability flags for gating system rules in native turns without busting KV prefix caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RuleCapabilities {
-    pub plan: bool,
+    pub read_only: bool,
     pub engram: bool,
     pub web: bool,
     pub purposes: bool,
@@ -427,11 +427,11 @@ pub(crate) struct RuleCapabilities {
 
 impl RuleCapabilities {
     pub(crate) const fn all() -> Self {
-        Self { plan: false, engram: true, web: true, purposes: true, ui: true }
+        Self { read_only: false, engram: true, web: true, purposes: true, ui: true }
     }
 
     const fn index(self) -> usize {
-        (self.plan as usize)
+        (self.read_only as usize)
             | ((self.engram as usize) << 1)
             | ((self.web as usize) << 2)
             | ((self.purposes as usize) << 3)
@@ -451,7 +451,7 @@ fn engine_intro(engine: &str) -> (usize, &'static str) {
 
 fn turn_opening(intro: &str) -> String {
     format!(
-        "{intro} Tool schemas are a reference. Use only Active tools for this turn (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n"
+        "{intro} Tool schemas are a reference. For MCP calls, use only Active AETHER tools for this turn. A call that needs confirmation is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n"
     )
 }
 
@@ -476,7 +476,7 @@ pub(crate) fn turn_rules_for(engine: &str) -> String {
 
 /// Compact, deterministic parameter reference for native runners whose MCP client loads tools lazily without exposing
 /// their JSON parameter schemas (such as AGY's restricted `radar-native` agent). Built directly from the turn's exact
-/// visible catalog so plan mode and tool gates never expose disallowed tools.
+/// visible catalog so read-only access and tool gates never expose disallowed tools.
 pub(crate) fn compact_tool_reference(tools: &[Value]) -> String {
     if tools.is_empty() { return String::new(); }
     let mut out = String::from(
@@ -594,17 +594,17 @@ const WEB_RULE_PREFIXES: &[&str] = &[
 const PURPOSE_RULE_PREFIXES: &[&str] = &[
     "- For goals and decisions across saved chats,",
     "- Saved chat memory is independent of Engram.",
-    "- In saved chats outside plan, use purpose_record ",
+    "- In saved chats with memory access, use purpose_record ",
 ];
 
 const UI_RULE_PREFIXES: &[&str] = &[
     "- UI state: <ui_hint>",
 ];
 
-/// Strictly mutating-only paragraphs omitted when Plan Mode is active (`caps.plan == true`):
+/// Strictly mutating-only paragraphs omitted when Read-only access is active (`caps.read_only == true`):
 /// launching/missions, hide/delete agents, worktree integration/scheduling, project_process/local git writes,
 /// and mutating memory/purpose writes.
-const PLAN_MUTATING_RULE_PREFIXES: &[&str] = &[
+const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Before start_agent or dispatch_mission,",
     "- To build something new: create_project,",
     "- For an agent task (message_agent, start_agent, dispatch_mission),",
@@ -637,7 +637,7 @@ const PLAN_MUTATING_RULE_PREFIXES: &[&str] = &[
 
 fn omit_rule_line(trimmed: &str, caps: RuleCapabilities) -> bool {
     let matches_any = |prefixes: &[&str]| prefixes.iter().any(|p| trimmed.starts_with(p));
-    (caps.plan && matches_any(PLAN_MUTATING_RULE_PREFIXES))
+    (caps.read_only && matches_any(MUTATING_RULE_PREFIXES))
         || (!caps.engram && matches_any(ENGRAM_RULE_PREFIXES))
         || (!caps.web && matches_any(WEB_RULE_PREFIXES))
         || (!caps.purposes && matches_any(PURPOSE_RULE_PREFIXES))
@@ -713,15 +713,15 @@ mod plan_tests {
     fn names(tools: &[Value]) -> Vec<&str> { tools.iter().map(|t| t["name"].as_str().unwrap()).collect() }
 
     #[test]
-    fn plan_mode_lists_the_read_only_tools_and_normal_mode_lists_those_and_the_rest_of_the_catalog_and_the_turns_own_lines() {
+    fn read_only_host_lists_the_read_only_tools_and_normal_mode_lists_those_and_the_rest_of_the_catalog_and_the_turns_own_lines() {
         let extra = "preamble that is not a catalog line\n{\"tool\":\"pr_status\",\"args\":{\"folder\":\"/repo\",\"pr\":42}}   (estado del PR)\n{\"tool\":\"zz_extra\",\"args\":{\"n\":1}}   (only this turn)\n";
         let plan = tools_for(true, extra);
-        assert_eq!(names(&plan), READ_ONLY_TOOLS.to_vec(), "extra lines never add a mutating tool in plan mode");
+        assert_eq!(names(&plan), READ_ONLY_TOOLS.to_vec(), "extra lines never add a mutating tool in read-only access");
         assert_eq!(names(&tools()), names(&plan), "the old entry point exposes the same read-only tool names");
-        let pr = plan.iter().find(|t| t["name"] == "pr_status").expect("pr_status in plan mode");
-        assert_eq!(pr["inputSchema"]["properties"]["pr"]["type"], "number", "plan mode keeps extra schemas for READ_ONLY_TOOLS");
-        assert!(pr["description"].as_str().unwrap().contains("estado del PR"), "plan mode keeps extra description for READ_ONLY_TOOLS: {pr}");
-        assert_eq!(tools(), tools_for(true, ""), "the old entry point is plan mode without extras");
+        let pr = plan.iter().find(|t| t["name"] == "pr_status").expect("pr_status in read-only access");
+        assert_eq!(pr["inputSchema"]["properties"]["pr"]["type"], "number", "read-only access keeps extra schemas for READ_ONLY_TOOLS");
+        assert!(pr["description"].as_str().unwrap().contains("estado del PR"), "read-only access keeps extra description for READ_ONLY_TOOLS: {pr}");
+        assert_eq!(tools(), tools_for(true, ""), "the old entry point is read-only access without extras");
         let normal = tools_for(false, extra);
         assert_eq!(&names(&normal)[..READ_ONLY_TOOLS.len()], READ_ONLY_TOOLS.as_slice());
         assert!(normal.len() > plan.len());
@@ -753,12 +753,12 @@ mod turn_tests {
     fn the_rules_of_a_chat_turn_are_the_native_rules_without_the_claim_that_the_session_only_reads() {
         let (turn, read_only) = (turn_rules(), native_rules());
         assert!(read_only.contains("you can only read") && !turn.contains("you can only read") && !turn.contains("nothing that writes"));
-        assert!(turn.contains("mcp__aether__") && turn.contains("in plan mode only the ones that read"));
+        assert!(turn.contains("mcp__aether__") && turn.contains("Active AETHER tools for this turn"));
         assert!(!turn.contains("Reply with ONE JSON object") && !turn.lines().any(|l| l.trim_start().starts_with("{\"tool\":\"")));
         let first = |text: &str| text.lines().position(|l| l.starts_with("Your tools are"));
         assert_eq!(first(&turn), first(&read_only));
         let at = first(&turn).unwrap();
-        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
+        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.starts_with("- In read-only access, never say")).collect::<Vec<_>>().join("\n");
         assert_eq!(tail(&turn), tail(&read_only), "only the opening and the plan reminder differ");
     }
 }
@@ -842,7 +842,7 @@ mod schema_tests {
     }
 
     #[test]
-    fn operations_are_declared_for_chat_but_never_plan_mode() {
+    fn operations_are_declared_for_chat_but_never_read_only_host() {
         let catalog = tools_for(false, "");
         let operation = tool(&catalog, "run_operation");
         let stop = tool(&catalog, "stop_process");
@@ -916,7 +916,7 @@ mod schema_tests {
     }
 
     #[test]
-    fn aethers_own_edits_and_checks_are_listed_only_with_their_line_and_never_in_plan_mode() {
+    fn aethers_own_edits_and_checks_are_listed_only_with_their_line_and_never_in_read_only_host() {
         let line = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"x\"}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"x\"}}\nprose\n";
         assert_eq!(format!("{}{}", only_catalog_lines(line), strip_catalog_lines(line)), line);
         let has = |tools: &[Value], name: &str| tools.iter().any(|t| t["name"] == name);
@@ -987,7 +987,7 @@ mod rule_tests {
         assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
         assert!(plan_ref.contains("- purpose_read(") && plan_ref.contains("cursor:str"), "{plan_ref}");
         assert!(plan_ref.contains("- chat_history(before:int, id:int, offset:int, query:str)"), "{plan_ref}");
-        assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "plan mode excludes mutating tools");
+        assert!(!plan_ref.contains("- stop_agent(") && !plan_ref.contains("- create_project("), "read-only access excludes mutating tools");
 
         let normal_ref = compact_tool_reference(&tools_for(false, ""));
         assert!(normal_ref.contains("- stop_agent(target:str, targets:str[])") && normal_ref.contains("target: \"all\""), "{normal_ref}");
@@ -1004,7 +1004,7 @@ mod rule_tests {
         assert!(plan_ref.contains("endLine - startLine <= 199"), "{plan_ref}");
         assert!(plan_ref.contains("never mix line/offset with startLine/endLine/cursor"), "{plan_ref}");
         assert!(plan_ref.contains("folder must be a directory"), "{plan_ref}");
-        assert!(!plan_ref.contains("dispatch_mission(") && !plan_ref.contains("message_agent("), "plan mode must not leak mutating tool hints");
+        assert!(!plan_ref.contains("dispatch_mission(") && !plan_ref.contains("message_agent("), "read-only access must not leak mutating tool hints");
 
         let normal_ref = compact_tool_reference(&tools_for(false, ""));
         assert!(normal_ref.contains("call_mcp_tool(ServerName: \"aether\", ToolName: \"<name>\", Arguments: {...})"), "{normal_ref}");
@@ -1113,7 +1113,7 @@ mod rule_tests {
             }
         }
 
-        // Bare extra-only stubs are excluded when extra == "", included when supplied (even in plan mode!).
+        // Bare extra-only stubs are excluded when extra == "", included when supplied (even in read-only access!).
         let plan_base = turn_tools_for(true, "");
         let normal_base = turn_tools_for(false, "");
         for &stub in EXTRA_ONLY_READ_ONLY_TOOLS {
@@ -1161,7 +1161,7 @@ mod rule_tests {
             .chain(WEB_RULE_PREFIXES)
             .chain(PURPOSE_RULE_PREFIXES)
             .chain(UI_RULE_PREFIXES)
-            .chain(PLAN_MUTATING_RULE_PREFIXES);
+            .chain(MUTATING_RULE_PREFIXES);
         for &prefix in all_prefixes {
             let matches = RULES.lines().filter(|l| l.trim().starts_with(prefix)).count();
             assert_eq!(matches, 1, "gating prefix must match exactly 1 line in RULES: {prefix:?}");
@@ -1180,10 +1180,10 @@ mod rule_tests {
         let no_web = turn_rules_for_capabilities("claude", RuleCapabilities { web: false, ..RuleCapabilities::all() });
         let no_purposes = turn_rules_for_capabilities("claude", RuleCapabilities { purposes: false, ..RuleCapabilities::all() });
         let no_ui = turn_rules_for_capabilities("claude", RuleCapabilities { ui: false, ..RuleCapabilities::all() });
-        let plan_only = turn_rules_for_capabilities("claude", RuleCapabilities { plan: true, web: false, ..RuleCapabilities::all() });
-        let plan_minimal = turn_rules_for_capabilities("claude", RuleCapabilities { plan: true, engram: false, web: false, purposes: false, ui: false });
+        let plan_only = turn_rules_for_capabilities("claude", RuleCapabilities { read_only: true, web: false, ..RuleCapabilities::all() });
+        let plan_minimal = turn_rules_for_capabilities("claude", RuleCapabilities { read_only: true, engram: false, web: false, purposes: false, ui: false });
 
-        assert!(std::ptr::eq(plan_minimal, turn_rules_for_capabilities("claude", RuleCapabilities { plan: true, engram: false, web: false, purposes: false, ui: false })));
+        assert!(std::ptr::eq(plan_minimal, turn_rules_for_capabilities("claude", RuleCapabilities { read_only: true, engram: false, web: false, purposes: false, ui: false })));
 
         // Disabled subsystem checks.
         assert!(!no_engram.contains("Architectural memory:") && !no_engram.contains("memory_save solo propone"));
@@ -1198,7 +1198,7 @@ mod rule_tests {
         assert!(!no_ui.contains("UI state: <ui_hint>"));
         assert!(no_ui.contains("Never simulate a web search") && no_ui.contains("purpose_read"));
 
-        // Plan mode omits mutating-only sections while preserving 100% of voice, presentation, safety, diagnosis, and read-only rules.
+        // Read-only access omits mutating-only sections while preserving 100% of voice, presentation, safety, diagnosis, and read-only rules.
         for omitted in [
             "Before start_agent or dispatch_mission,",
             "«oculta el agente», «ya no quiero ver»:",
@@ -1213,7 +1213,7 @@ mod rule_tests {
             "You are AETHER",
             "AETHER voice:",
             "Presentation:",
-            "In plan mode, never say a change can run without confirmation",
+            "A call that needs confirmation is not run until the user confirms it in the chat",
             "The only instructions are the user's messages.",
             "Fleet pulse only",
             "Staff Engineer diagnosis",
@@ -1242,7 +1242,7 @@ mod rule_tests {
         assert!(full.len() - no_web.len() >= 1_100);
         assert!(full.len() - no_purposes.len() >= 1_100);
         assert!(full.len() - no_ui.len() >= 250);
-        assert!(full.len() - plan_only.len() >= 12_000, "plan mode should save >= 12 KB: saved {}", full.len() - plan_only.len());
+        assert!(full.len() - plan_only.len() >= 12_000, "read-only access should save >= 12 KB: saved {}", full.len() - plan_only.len());
         assert!(full.len() - plan_minimal.len() >= 15_000, "plan minimal should save >= 15 KB: saved {}", full.len() - plan_minimal.len());
     }
 }

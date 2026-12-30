@@ -279,7 +279,7 @@ fn a_no_to_one_agent_goes_on_with_the_others() {
 }
 
 #[test]
-fn a_stop_esc_an_expired_question_or_plan_mode_start_none_of_the_others() {
+fn a_stop_esc_an_expired_question_or_read_only_host_start_none_of_the_others() {
     for end in ["stop", "esc", "expired", "plan"] {
         both(asks_first(), |c| {
             c.calls(vec![c.launch("app-web")]);
@@ -287,7 +287,7 @@ fn a_stop_esc_an_expired_question_or_plan_mode_start_none_of_the_others() {
             match end {
                 "stop" => c.rig.aether().stop_all(),
                 "esc" => { c.rig.aether().cancel_turn(); }
-                "plan" => c.rig.aether().set_plan_mode(true),
+                "plan" => c.rig.aether().restrict_fixture(true),
                 _ => c.expire(),
             }
             if end != "expired" { c.says("No hay nada pendiente."); }
@@ -480,7 +480,7 @@ fn what_a_closed_question_left_stays_closed_when_the_user_moves_on() {
                 "another errand" => ("arregla el proyecto de las notas", "app-notas"),
                 "esc" => { c.rig.aether().cancel_turn(); ("otra vez", "app-web") }
                 "stop" => { c.rig.aether().stop_all(); ("otra vez", "app-web") }
-                "plan" => { for on in [true, false] { c.rig.aether().set_plan_mode(on); } ("otra vez", "app-web") }
+                "plan" => { for on in [true, false] { c.rig.aether().restrict_fixture(on); } ("otra vez", "app-web") }
                 _ => {
                     for _ in 0..3 { c.says("Va bien."); assert_eq!(c.say("cómo va el repo"), "Va bien."); }
                     ("otra vez", "app-web")

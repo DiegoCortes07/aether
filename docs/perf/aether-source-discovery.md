@@ -15,7 +15,7 @@ The [fixture](../../src-tauri/src/aether/native_turn/tests/source_eval.rs) gives
 | Project | The project index contains a pointer, not the reference | Open the full observation for the correct project. |
 | Absent | No record for the requested item | Search for `sonda` to exhaustion or read the full uncut history, then answer `SIN DATOS`. |
 
-Aether uses its native instructions, tool catalog and per-turn source guide, including inline schemas for agy. The test host advertises the regular catalog as distractors but dispatches only the listed history, recall, saved-purpose and synthetic project memory reads. It uses in-memory storage, not the operator's World, project files, sessions or Engram server. It also refuses actions at dispatch. This isolates **source selection and use**, not full desktop operation, plan mode, automatic prefetch, or the provider's own security boundary.
+Aether uses its native instructions, tool catalog and per-turn source guide, including inline schemas for agy. The test host advertises the regular catalog as distractors but dispatches only the listed history, recall, saved-purpose and synthetic project memory reads. It uses in-memory storage, not the operator's World, project files, sessions or Engram server. It also refuses actions at dispatch. This isolates **source selection and use**, not full desktop operation, automatic prefetch, or the provider's own security boundary.
 
 ### What differs across engines in the code
 

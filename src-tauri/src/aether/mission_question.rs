@@ -1,5 +1,5 @@
 //! A mission follow-up is a confirmed one-agent operation, not a general delegation.
-use super::{Aether, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL};
+use super::{Aether, ConfirmPart, Op, ToolOutcome, READ_ONLY_REFUSAL};
 use super::dispatch::tools::Mission;
 use super::protocol::Call;
 use crate::assistant::{actions::{clean_message, targets, Target}, clean, norm, policy::{danger, Danger}};
@@ -104,7 +104,7 @@ impl Aether {
     }
 
     pub(super) fn ask_mission_agent(&self, call: &Call) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(ASK, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(ASK, READ_ONLY_REFUSAL); }
         let valid = call.args.as_object().is_some_and(|o| o.len() == 2 && o.values().all(|v| v.is_string()));
         let name = call.text("mission");
         let text = clean_message(&call.text("question"));
@@ -159,7 +159,7 @@ impl Aether {
 
     pub(super) fn send_mission_question(&self, q: &Question) -> Result<String, String> {
         self.mission_question_ready(q)?;
-        if self.stop.load(Ordering::SeqCst) || self.plan_mode() { return Err("confirmación de la pregunta cancelada".into()); }
+        if self.stop.load(Ordering::SeqCst) || self.read_only_host() { return Err("confirmación de la pregunta cancelada".into()); }
         let owner = q.target.owner.as_ref().expect("identified owner");
         let term = self.assistant.terminals().ok_or("host no disponible")?;
         let id = &q.target.hosted_id;
@@ -172,7 +172,7 @@ impl Aether {
         }
         let at = crate::collector::now_ms();
         term.write_guarded(id, q.message.as_bytes(), owner).map_err(|_| "el agente no acepta la pregunta")?;
-        let cancelled = || self.stop.load(Ordering::SeqCst) || self.plan_mode() || self.question_waiting(&owner.session_id);
+        let cancelled = || self.stop.load(Ordering::SeqCst) || self.read_only_host() || self.question_waiting(&owner.session_id);
         let exact = || term.screen(id).or_else(|_| term.tail(id, super::first_task::SCREEN_LINES))
             .is_ok_and(|rows| composer_matches(&rows, &q.message));
         let delivery = super::first_task::submit_checked(term.as_ref(), &self.assistant, id, &launch, owner.clone(), &q.message,

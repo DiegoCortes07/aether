@@ -3,6 +3,15 @@ use dispatch::worktree_tests::temp_repo;
 
 mod merge;
 
+#[test]
+fn auto_is_the_only_aether_chat_mode_in_the_active_prompt() {
+    for engine in ["claude", "openai", "agy", "opencode", "deepseek"] {
+        let rules = native_tools::turn_rules_str(engine).to_lowercase();
+        assert!(!rules.contains("plan mode") && !rules.contains("modo plan"), "{engine}");
+        assert!(rules.contains("run_operation") && rules.contains("confirm"), "{engine}");
+    }
+}
+
 fn operation(folder: &std::path::Path, command: &str) -> String {
     serde_json::json!({"calls":[{"tool":"run_operation","args":{
         "folder":folder, "command":command, "purpose":"Comprobar la configuración local"
@@ -66,7 +75,7 @@ fn an_operation_rechecks_local_authority_at_confirmation_including_nested_git_on
         assert!(r.aether.question_expires().is_some(), "{restriction}: {proposal}");
         match restriction {
             "edits" => { r.aether.set_edits_enabled(false).unwrap(); }
-            "plan" => { r.aether.set_plan_mode(true); }
+            "plan" => { r.aether.restrict_fixture(true); }
             _ => { r.memory.cloud_enable_for_test(&repo.repo); }
         }
         r.aether.say(MAX_PHRASE).unwrap();

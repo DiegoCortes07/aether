@@ -150,11 +150,11 @@ fn revoking_the_saved_root_after_the_question_blocks_the_worker() {
 }
 
 #[test]
-fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
+fn neither_read_only_host_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
     let f = temp_repo();
     let repo = project(&f, "restricted", success());
     let before = git_head(&repo);
-    for (plan_mode, args) in [
+    for (read_only_host, args) in [
         (true, json!({"all_projects":true})),
         (false, json!({"folders":[]})),
         (false, json!({"all_projects":true, "folders":[repo]})),
@@ -165,8 +165,8 @@ fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
     ] {
         let tool = one_call("integrate_agent_projects", args);
         let h = harness(&[&tool, r#"{"say":"No integrado."}"#], &f.root);
-        h.aether.set_plan_mode(plan_mode);
-        let order = if plan_mode { "deja todo en main en los repositorios" } else { "Trabaja en el proyecto indicado" };
+        h.aether.restrict_fixture(read_only_host);
+        let order = if read_only_host { "deja todo en main en los repositorios" } else { "Trabaja en el proyecto indicado" };
         h.aether.say(order).unwrap();
         assert_eq!(cards(&h), 0);
         assert!(h.aether.question_expires().is_none());

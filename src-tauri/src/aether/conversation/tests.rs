@@ -489,14 +489,14 @@ fn universal_history_never_substitutes_an_unsupported_chat_override() {
 }
 
 #[test]
-fn universal_history_tool_pages_only_the_requested_original_in_plan_mode() {
+fn universal_history_tool_pages_only_the_requested_original_in_read_only_host() {
     let r = rig(&[
         r#"{"say":"","calls":[{"tool":"conversation_recall","args":{"offset":0}}]}"#,
         r#"{"say":"Entendido."}"#,
     ]);
     let original = format!("Folio coral: {} / final", "detalle ".repeat(120));
     r.memory.conversation_add_turn("tui", "aether", &original, 1).unwrap();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     r.aether.say("Recupera el mensaje original con «Folio coral»").unwrap();
     let prompts = r.prompts();
     let routes = prompts[0].lines().find(|l| l.starts_with("Sources: ")).unwrap();
@@ -737,11 +737,11 @@ fn chat_history(aether: &Aether, args: serde_json::Value, budget: usize) -> Stri
 fn history_page(aether: &Aether, args: serde_json::Value, budget: usize) -> serde_json::Value { serde_json::from_str(&chat_history(aether, args, budget)).unwrap() }
 
 #[test]
-fn chat_history_pages_this_chat_back_to_its_first_turn_in_plan_mode() {
+fn chat_history_pages_this_chat_back_to_its_first_turn_in_read_only_host() {
     let r = rig(&[]);
     for n in 0..70 { r.memory.conversation_add_turn("tui", if n % 2 == 0 { "user" } else { "aether" }, &format!("turno {n}"), 1).unwrap(); }
     r.memory.conversation_add_turn("otro", "user", "CHAT_AJENO", 1).unwrap();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let (mut before, mut seen, mut pages) = (0, Vec::new(), 0);
     loop {
         let page = history_page(&r.aether, serde_json::json!({"before": before, "id": 0}), 12_000);
@@ -795,7 +795,7 @@ fn chat_history_keeps_the_newest_turns_when_the_page_does_not_fit() {
 #[test]
 fn chat_history_query_finds_a_buried_match_after_an_empty_window_and_opens_the_original() {
     let r = rig(&[]);
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     // Lowercasing İ produces two scalars. Offsets must still refer to the original.
     let prefix = "İ 🐚 ".repeat(240);
     let tail = "VÁLVULA azul: usar la caja 37.";

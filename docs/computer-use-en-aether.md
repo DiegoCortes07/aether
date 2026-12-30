@@ -63,7 +63,7 @@ Debe ser visible, top-level sin dueño, no elevada (integridad no mayor que Aeth
 - Máximo **5 acciones confirmadas**.
 - Máximo **2 imágenes distintas**.
 - No se persiste.
-- Se revoca al cambiar de proveedor/modelo/conversación, entrar en `/plan`, cancelar o pulsar el atajo de emergencia.
+- Se revoca al cambiar de proveedor/modelo/conversación, cancelar o pulsar el atajo de emergencia.
 
 ### 2.4 Herramientas que ve el modelo
 

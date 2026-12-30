@@ -284,13 +284,13 @@ fn opened(fake: &Fake) -> Build2 {
 }
 
 #[test]
-fn only_the_user_opens_it_never_in_plan_mode_and_only_once() {
+fn only_the_user_opens_it_never_in_read_only_host_and_only_once() {
     let b = build(vec![], AutonomySettings::default());
     assert!(b.aether().run_op(&Op::Pilot(Box::new(Request { goal: None, minutes: 5, voice: false, guessed: None })), false).is_err(), "never without the user's yes");
     assert!(!b.aether().pilot_live());
-    b.aether().set_plan_mode(true);
+    b.aether().restrict_fixture(true);
     assert_eq!(b.aether().pilot_command("on").as_deref(), Some(PLAN));
-    b.aether().set_plan_mode(false);
+    b.aether().restrict_fixture(false);
     // No model that sees: a task cannot start, and says what to do about it.
     assert!(b.aether().pilot_command("abre el correo de ayer").unwrap().contains("/computer connect"));
     assert!(!b.aether().pilot_live() && b.aether().pilot_tools().is_empty());
@@ -329,7 +329,7 @@ fn every_stop_of_the_user_closes_it() {
     let stops: [(&str, fn(&Aether)); 4] = [
         ("off", |a| assert!(a.pilot_command("off").unwrap().contains("cerrado"))),
         ("parar todo", |a| { a.stop_all(); }),
-        ("plan mode", |a| { a.set_plan_mode(true); }),
+        ("read-only access", |a| { a.restrict_fixture(true); }),
         ("the keys", |a| a.pilot.live().unwrap().control().signal(Signal::Kill)),
     ];
     for (name, stop) in stops {

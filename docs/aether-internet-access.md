@@ -24,7 +24,7 @@ De ahí salen los síntomas que se vieron en uso real:
 | 2. Alternativa | Aether ejecuta Tavily o Exa | Cualquier otro proveedor del chat (OpenCode, Agy, DeepSeek, Compat, Local: `assistant.rs:1619` no declara búsqueda nativa) | `web_research/fallback.rs` |
 | 3. Agente | El propio agente | Misión delegada cuyo encargo pide búsqueda con un prefijo concreto | `aether/edit/handoff.rs:35-51,177-178` |
 
-Las rutas 1 y 2 comparten una puerta única en el chat: `aether.rs:3172-3210` decide si el turno es una entrada independiente de conversación (sin voz, adjuntos, rutas, trabajo en curso, continuación ni agente seleccionado, y fuera de modo plan) y llama a `research::topic()` (`research.rs:112-141`); si ese filtro no reconoce la intención, `web_chat` devuelve `None` y el turno sigue como chat local ordinario (`research.rs:513-545`).
+Las rutas 1 y 2 comparten una puerta única en el chat: `aether.rs:3172-3210` decide si el turno es una entrada independiente de conversación (sin voz, adjuntos, rutas, trabajo en curso, continuación ni agente seleccionado) y llama a `research::topic()` (`research.rs:112-141`); si ese filtro no reconoce la intención, `web_chat` devuelve `None` y el turno sigue como chat local ordinario (`research.rs:513-545`).
 
 Configuración actual, toda por entorno:
 
@@ -46,7 +46,7 @@ Configuración actual, toda por entorno:
 | Y que no caiga en los rechazos de `local_or_mixed`: posesivos `mi`/`my`, palabras de segunda tarea (`luego`, `despues`, `entonces`, `tambien`, `ademas`, `then`, `afterwards`, `also`, `separately`), imperativos de trabajo al inicio (`crea`, `corrige`, `revisa`, `edita`…), `y`/`and` seguido de verbo de acción, fragmentos de repositorio (`este repositorio`, `this project`…), o los signos `?`, `;`, `. `, `:` (salvo `internet:`) | `research.rs:296-330` | **Cualquier pregunta con signos de interrogación**, mensajes con dos frases, párrafos |
 | Y que no contenga los tokens vetados de `public_subject`: `codigo`, `repo`, `proyecto`, `git`, `rama`, `commit`, `archivo`, `carpeta`, `ruta`, `local`, `log`, `diff`, `funcion`, `clase`, `dependencia`, `config`, `env`, `agente`, `sesion`, `chat`, `mensaje`, `clave`, `token`, `secreto`, `adjunto`, `terminal`, `memoria`, `historial`, `engram`, `encargo`, `mision`, `pruebas`, `servidor`, `login`, `file`, `code`, `project`, `agent`, `session`, `branch`, `private`, `secret`, `offline`, `localhost`… | `research.rs:230-245` | Consultas públicas que usan esas palabras |
 | Y que no sea una negación de búsqueda: `sin`, `no`, `nunca`, `without`, `not`, `never`, `don't` seguido —en cualquier punto posterior de la frase— de `internet`, `web`, `online`, `conexion`, `red`, `network`, `look`, `afuera` o de una palabra que empiece por `busc`, `busqu`, `naveg`, `brows`, `search`, `investig`, `averigu`, `consult`, `research`, `detall` | `research.rs:285-293` | Frases que mencionan una negación y después piden buscar, por ejemplo «no sé, investiga…» |
-| Y que no sea voz, adjunto, ruta, continuación, backlog ni modo plan | `aether.rs:3172-3174` | Todo lo anterior en esos estados |
+| Y que no sea voz, adjunto, ruta, continuación, backlog | `aether.rs:3172-3174` | Todo lo anterior en esos estados |
 
 Detalles de la comparación que agravan la fragilidad:
 
@@ -104,7 +104,7 @@ Consecuencia: el modelo no puede pedir internet aunque entienda que la pregunta 
 
 ### 3.6 Nada explica por qué no hubo internet
 
-`research.rs` no tiene ninguna línea de registro (ni `log`, ni `trace`, ni `eprintln`) y no hay mensaje al usuario cuando el filtro descarta la petición: el turno sigue como chat local con la respuesta de siempre. Tampoco se distingue «el modo plan lo apagó», «faltaba proveedor», «el turno no era independiente» o «el proveedor falló», salvo por los cuatro textos que sí existen (`OFFLINE`, `CANCELLED`, cambio de proveedor, sin proveedor; `research.rs:13-15,570-574`). El usuario no puede saber si Aether no quiso, no pudo o no entendió.
+`research.rs` no tiene ninguna línea de registro (ni `log`, ni `trace`, ni `eprintln`) y no hay mensaje al usuario cuando el filtro descarta la petición: el turno sigue como chat local con la respuesta de siempre. Tampoco se distingue «faltaba proveedor», «el turno no era independiente» o «el proveedor falló», salvo por los cuatro textos que sí existen (`OFFLINE`, `CANCELLED`, cambio de proveedor, sin proveedor; `research.rs:13-15,570-574`). El usuario no puede saber si Aether no quiso, no pudo o no entendió.
 
 ### 3.7 Lo que este diagnóstico no puede afirmar
 
@@ -161,7 +161,7 @@ Ninguna comprobación se ejecutó (política del proyecto y alcance de documenta
 
 - Cada respuesta del asistente ofrece la acción **«Buscar en internet»** para ejecutar la misma pregunta por la vía web, aunque el filtro no la hubiera reconocido.
 - Si se respondió con documentos locales y existe una vía web disponible, el chat lo dice en una línea y ofrece el botón: «Respondí con documentos locales. ¿Lo busco en internet?». Hoy responde desde lo local sin decirlo.
-- Se registra localmente el motivo de cada decisión (política, modo plan, sin conexión, sin proveedor, espera de agente, fallo del proveedor) y se puede mostrar en el chat o en el diagnóstico; es la trazabilidad que hoy no existe (§3.6).
+- Se registra localmente el motivo de cada decisión (política, sin conexión, sin proveedor, espera de agente, fallo del proveedor) y se puede mostrar en el chat o en el diagnóstico; es la trazabilidad que hoy no existe (§3.6).
 - La salida a internet es una preferencia explícita («siempre», «preguntar», «solo local») y no el efecto colateral de variables de entorno y del estado del turno.
 - Ninguna consulta se repite en otro modelo o proveedor a escondidas; si cambia porque el principal falló, se indica.
 
@@ -169,7 +169,7 @@ Ninguna comprobación se ejecutó (política del proyecto y alcance de documenta
 
 Arreglar la salida a internet no es abrirla sin control. Se conservan:
 
-- `AETHER_OFFLINE=1` y el modo plan como decisiones del usuario.
+- `AETHER_OFFLINE=1` como decisión del usuario.
 - El rechazo de secretos, rutas de archivos, IP y localhost en las consultas antes de cualquier proveedor.
 - La política de salida de `egress.rs` para cualquier lectura web: solo https, puerto 443, sin hosts numéricos, sin secretos en la URL, redirecciones acotadas.
 - Las claves fuera del entorno de los procesos hijos; el agente nunca ve `TAVILY_API_KEY`.
@@ -188,7 +188,7 @@ Arreglar la salida a internet no es abrirla sin control. Se conservan:
 | «búscalo en Exa» / «cambia de proveedor» | Reintenta con el siguiente proveedor configurado |
 | Modelo sin búsqueda nativa con solo Exa configurado | Responde con fuentes; si Exa falla, mensaje accionable y botón de reintento |
 | Proveedor nativo con búsqueda disponible | Se usa la búsqueda nativa y se muestran las citas que devuelve |
-| `AETHER_OFFLINE=1` o modo plan | Mensaje explícito; ninguna petición de red |
+| `AETHER_OFFLINE=1` | Mensaje explícito; ninguna petición de red |
 | Misión con «investiga sobre la Hackmas de fly.io» en el encargo | El agente recibe autorización y una herramienta web utilizable; el resultado trae fuentes |
 | Misión o sesión en modo «solo local» | No sale; el chat lo dice |
 | Cualquier mensaje que no salga a internet y pudiera haberlo hecho | El chat explica el motivo y ofrece «Buscar en internet» |
@@ -205,7 +205,7 @@ Pruebas que hoy fijan el comportamiento restrictivo y que el cambio tendrá que 
 
 | Archivo:línea | Qué demuestra |
 | --- | --- |
-| `src-tauri/src/aether.rs:3172-3210` | Puerta del chat: entrada independiente, modo plan y punto único de llamada a `web_chat` |
+| `src-tauri/src/aether.rs:3172-3210` | Puerta del chat: entrada independiente, punto único de llamada a `web_chat` |
 | `src-tauri/src/aether/research.rs:10-16` | Herramientas web retiradas del catálogo y textos `OFFLINE`, `CANCELLED`, `INVALID_QUERY` |
 | `research.rs:37-49` | Normalización (tilde sí, eñe no; palabras vs subcadena) |
 | `research.rs:61-64,78-86,96-105` | Señales de lugar, palabras y frases clave, temas de trabajo |

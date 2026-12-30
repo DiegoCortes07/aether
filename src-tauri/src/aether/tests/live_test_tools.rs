@@ -70,11 +70,11 @@ fn live_test_proposes_one_exact_ordered_card_and_voice_or_denial_does_not_start_
 }
 
 #[test]
-fn live_test_status_stays_read_only_and_plan_mode_refuses_the_start() {
+fn live_test_status_stays_read_only_and_read_only_host_refuses_the_start() {
     let (aether, memory, events) = rig(vec![]);
-    aether.set_plan_mode(true);
+    aether.restrict_fixture(true);
     let plan = Call { tool: "live_test_plan".into(), args: serde_json::json!({"target":"tui", "steps":[{"label":"menú", "action":"expect", "value":"AETHER"}]}) };
-    assert!(matches!(aether.dispatch_call(&plan, "prueba el menú", None, None, 8000, None), ToolOutcome::Result(text) if text.contains(PLAN_REFUSAL)));
+    assert!(matches!(aether.dispatch_call(&plan, "prueba el menú", None, None, 8000, None), ToolOutcome::Result(text) if text.contains(READ_ONLY_REFUSAL)));
     let status = Call { tool: "live_test_status".into(), args: serde_json::json!({}) };
     let ToolOutcome::Result(result) = aether.dispatch_call(&status, "cómo va", None, None, 8000, None) else { panic!("status must not ask") };
     let evidence: serde_json::Value = serde_json::from_str(&result).expect("typed live test evidence");

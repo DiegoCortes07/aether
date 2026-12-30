@@ -62,7 +62,7 @@ fn selected_view_facts_are_untrusted_bounded_and_not_authority() {
 }
 
 #[test]
-fn ui_read_returns_latest_semantic_state_without_keyword_gate_and_works_in_plan_mode() {
+fn ui_read_returns_latest_semantic_state_without_keyword_gate_and_works_in_read_only_host() {
     use crate::aether::visible_context::{ChatDiag, FocusPane, UiLayout, UiSnapshot, ViewKind};
     use std::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ fn ui_read_returns_latest_semantic_state_without_keyword_gate_and_works_in_plan_
         &read_call,
         r#"{"say":"Veo el bloqueo de Changes."}"#,
         &read_call,
-        r#"{"say":"En modo plan también leo la vista."}"#,
+        r#"{"say":"En servicio de solo lectura también leo la vista."}"#,
         r#"{"say":"Ok."}"#,
     ], none());
     let chat = r.aether.conversation_key();
@@ -124,16 +124,16 @@ fn ui_read_returns_latest_semantic_state_without_keyword_gate_and_works_in_plan_
     assert!(!tool_prompt.contains("secret-ui-val"), "secrets must be redacted from ui_read");
     assert!(!tool_prompt.contains("</world> token="), "angle brackets must be escaped");
 
-    // Works in Plan Mode too (`READ_ONLY_TOOLS` includes `ui_read`).
-    r.aether.set_plan_mode(true);
+    // Works in Read-only access too (`READ_ONLY_TOOLS` includes `ui_read`).
+    r.aether.restrict_fixture(true);
     let plan_reply = r.aether.say("Revisa cómo está ahora").unwrap().reply;
-    assert!(plan_reply.contains("modo plan") || plan_reply.contains("Estado visible de Aether"), "{plan_reply}");
+    assert!(plan_reply.contains("servicio de solo lectura") || plan_reply.contains("Estado visible de Aether"), "{plan_reply}");
     let plan_tool_prompt = r.prompts().pop().unwrap();
-    assert!(plan_tool_prompt.contains("\"view\":\"Changes\""), "ui_read must succeed in Plan Mode: {plan_tool_prompt}");
-    assert!(!plan_tool_prompt.contains(crate::aether::PLAN_REFUSAL));
+    assert!(plan_tool_prompt.contains("\"view\":\"Changes\""), "ui_read must succeed in Read-only access: {plan_tool_prompt}");
+    assert!(!plan_tool_prompt.contains(crate::aether::READ_ONLY_REFUSAL));
 
     // Next turn must NOT replay ui_read in Past reads.
-    r.aether.set_plan_mode(false);
+    r.aether.restrict_fixture(false);
     r.aether.say("Gracias").unwrap();
     let follow = r.prompts().pop().unwrap();
     assert!(!follow.contains("call=ui_read"), "ui_read must never persist into Past reads: {follow}");
@@ -373,7 +373,7 @@ fn ui_read_visual_refuses_unnamed_volatile_and_unscoped_vision_off() {
     assert!(snap.is_direct_api());
     let scope = crate::aether::portable::Scope {
         roots: vec![],
-        plan: false,
+        read_only: false,
         permissions: (false, false, false, false, false, false, false, false, false),
     };
     let _volatile_turn = r.aether.thread.portable.begin(chat.as_ref(), scope, &snap, false, false, None, None);

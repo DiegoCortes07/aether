@@ -1,7 +1,7 @@
 //! Status and provider-neutral drafts are local reads. Nothing here contacts an agent.
 use super::{Action, Project, Request, Stage};
 use crate::aether::{
-    block, workspace, worktree_tools::fit_json, Aether, AetherEvent, Call, Op, ToolOutcome, PLAN_REFUSAL,
+    block, workspace, worktree_tools::fit_json, Aether, AetherEvent, Call, Op, ToolOutcome, READ_ONLY_REFUSAL,
 };
 use crate::assistant::{clean, redact};
 use serde_json::{json, Value};
@@ -107,7 +107,7 @@ impl Aether {
             return self.refuse(TOOL, "Invalid cloud request. Specify an action and only its supported parameters.");
         };
         let action = req.action;
-        if !self.plan_mode() && !req.folder.is_empty() && req.branches.is_empty() && req.platform.is_none()
+        if !self.read_only_host() && !req.folder.is_empty() && req.branches.is_empty() && req.platform.is_none()
             && matches!(action, Action::Enable | Action::Draft)
         {
             if let Some(outcome) = self.profile_onboarding(&req.folder, action == Action::Draft) {
@@ -115,13 +115,13 @@ impl Aether {
             }
         }
         if action == Action::Draft {
-            return self.refuse(TOOL, if self.plan_mode() { PLAN_REFUSAL } else { "Draft requires only the project folder." });
+            return self.refuse(TOOL, if self.read_only_host() { READ_ONLY_REFUSAL } else { "Draft requires only the project folder." });
         }
         if matches!(action, Action::Status | Action::Brief) {
             let data = match self.cloud_read(req.clone()) {
                 Ok(data) => data,
                 Err(why) => {
-                    if action == Action::Status && !self.plan_mode() && !req.folder.is_empty()
+                    if action == Action::Status && !self.read_only_host() && !req.folder.is_empty()
                         && req.branches.is_empty() && req.platform.is_none()
                     {
                         if let Some(outcome) = self.profile_onboarding(&req.folder, false) { return outcome; }
@@ -135,7 +135,7 @@ impl Aether {
             self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: action.label().into() });
             return ToolOutcome::Result(fit_json(data, budget));
         }
-        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         match self.cloud_plan(req) {
             Ok(plan) => {
                 let danger = plan.danger();

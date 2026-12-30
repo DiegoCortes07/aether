@@ -38,7 +38,7 @@ const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read wh
 pub(crate) const ASK_USER: &str = "ask_user";
 
 /// The tools that change nothing: the answer's choices, the plan the user sees (S5) and the replies the user could write
-/// next. They exist in plan mode too.
+/// next. They exist in read-only access too.
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
@@ -271,7 +271,7 @@ pub(super) struct NativeInput<'a> {
     pub sources: Mutex<response::Sources>,
     /// Initial ordered steps for this turn (empty -> derived from `user` when multi-part).
     pub remaining_steps: Vec<backlog::PlanStep>,
-    /// Tool gate for continuations (`Normal`, `ReadOnlyOnly`, `Pair`).
+    /// Tool gate for continuations (`Normal`, `ReadOnly`, `Pair`).
     pub gate: backlog::OwnedToolGate,
     /// Whether this turn is already a continuation (disables automatic post-tool nudge loops).
     pub continuing: bool,
@@ -406,8 +406,8 @@ struct TurnTools {
     questions: Mutex<Vec<questionnaire::Question>>,
     /// What `suggest_replies` collected: shown after the answer (and its options), never before.
     suggestions: Mutex<Vec<String>>,
-    /// The plan mode the last `tools/list` (or notification) was built for.
-    listed_plan: AtomicBool,
+    /// The read-only access the last `tools/list` (or notification) was built for.
+    listed_read_only: AtomicBool,
     /// The turn's cancel flag, shared with the runner: set when a call asks, so the provider stops the CLI.
     cancel: Arc<AtomicBool>,
     /// Serialize the decision to stop after a refusal with starting the next tool.
@@ -440,7 +440,7 @@ struct TurnTools {
     committed_answers: Mutex<Vec<String>>,
     /// At most one order refusal when the model tries to jump to an action before answering an explicit preceding question.
     order_nudged: AtomicBool,
-    /// Continuation gate (`Normal`, `ReadOnlyOnly`, `Pair`).
+    /// Continuation gate (`Normal`, `ReadOnly`, `Pair`).
     gate: backlog::OwnedToolGate,
     /// Non-security action refusals, for the backlog and the final launch status.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
@@ -534,7 +534,7 @@ impl TurnTools {
     /// Records the questions the turn ends on. Several calls of one turn add up to one form.
     fn ask_user(&self, args: &Value) -> (String, bool) {
         // A turn that only finishes something already decided (a second agent, a search, a failed check) asks nothing new.
-        if self.delegation_only.is_some() || !matches!(self.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnlyOnly | backlog::OwnedToolGate::PairNoMoreLaunches) {
+        if self.delegation_only.is_some() || !matches!(self.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnly | backlog::OwnedToolGate::PairNoMoreLaunches) {
             return (format!("refused: {ASK_USER} no se usa en este paso: termina con lo que tienes."), true);
         }
         // What a web page says must not come back as the user's own words.
@@ -628,13 +628,13 @@ impl TurnTools {
 
 impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
-    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
-        let mut tools = native_tools::turn_tools_for(plan, extra);
+    fn catalog(read_only: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
+        let mut tools = native_tools::turn_tools_for(read_only, extra);
         // Keep session-stable schemas + presentation tools in the common prefix, ahead of
         // per-turn volatile tools (`web_*`, `conversation_recall`) and turn-only `extra` tools.
-        let split = native_tools::turn_stable_prefix_len(plan).min(tools.len());
+        let split = native_tools::turn_stable_prefix_len(read_only).min(tools.len());
         tools.splice(split..split, Self::effect_free_tools());
-        if !plan {
+        if !read_only {
             if let Some(access) = window { tools.extend(super::computer::tools(access)); }
             tools.extend(desktop);
         }
@@ -642,11 +642,11 @@ impl TurnTools {
     }
 
     /// Names of the active catalog without materializing every JSON schema.
-    fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
-        let mut names = native_tools::turn_names_for(plan, extra);
-        let split = native_tools::turn_stable_prefix_len(plan).min(names.len());
+    fn catalog_names(read_only: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
+        let mut names = native_tools::turn_names_for(read_only, extra);
+        let split = native_tools::turn_stable_prefix_len(read_only).min(names.len());
         names.splice(split..split, TURN_TOOLS.map(str::to_owned));
-        if !plan {
+        if !read_only {
             if let Some(access) = window {
                 names.extend(super::computer::tools(access).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
             }
@@ -659,19 +659,19 @@ impl TurnTools {
 impl mcp_rpc::ToolHost for TurnTools {
     fn tools(&self) -> Vec<Value> {
         if !self.listed.swap(true, Ordering::SeqCst) { self.idle.renew(); }
-        let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
-        self.listed_plan.store(plan, Ordering::SeqCst);
+        let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
+        self.listed_read_only.store(read_only, Ordering::SeqCst);
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        let mut tools = Self::catalog(plan, &self.extra_catalogs, window, desktop);
+        let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
         let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
         tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
         tools
     }
 
     fn take_list_changed(&self) -> bool {
-        let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
-        self.listed_plan.swap(plan, Ordering::SeqCst) != plan
+        let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
+        self.listed_read_only.swap(read_only, Ordering::SeqCst) != read_only
     }
 
     fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
@@ -804,7 +804,7 @@ impl TurnTools {
             }
             _ => {}
         }
-        // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
+        // `dispatch_call` is the only gate (S8): read-only access, the delegation rule, mediation, the policy and the question.
         let call = Call { tool: name.to_owned(), args };
         if let Some(why) = self.gate.block_reason(&call) {
             return (format!("refused: {why}"), true);
@@ -1054,7 +1054,7 @@ impl Aether {
             options: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
             suggestions: Mutex::new(Vec::new()),
-            listed_plan: AtomicBool::new(input.gate.is_read_only_only() || self.plan.load(Ordering::SeqCst)),
+            listed_read_only: AtomicBool::new(input.gate.requires_read_only() || self.read_only_host()),
             cancel: cancel.clone(),
             dispatch_wait: Mutex::default(),
             dispatch_wait_active: AtomicBool::new(false),
@@ -1513,7 +1513,7 @@ impl Aether {
                     && closing.is_none()
                     && !ran_out
                     && !stopped_by_user
-                    && !self.plan.load(Ordering::SeqCst)
+                    && !self.read_only_host()
                     && self.can_nudge_web_search()
                     && super::research::requires_explicit_web_call(web_user)
                 {
@@ -1535,7 +1535,7 @@ impl Aether {
                     && closing.is_none()
                     && !ran_out
                     && !stopped_by_user
-                    && !self.plan.load(Ordering::SeqCst)
+                    && !self.read_only_host()
                     && self.can_nudge_web_search()
                     && super::research::requires_explicit_web_call(web_user)
                     && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Ask
@@ -1668,7 +1668,7 @@ impl Aether {
                 && committed.is_empty()
                 && launches.is_empty()
                 && matches!(input.gate, backlog::OwnedToolGate::Normal)
-                && !self.plan.load(Ordering::SeqCst)
+                && !self.read_only_host()
                 && self.can_nudge_web_search()
                 && super::research::requires_explicit_web_call(questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user)))
                 && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Ask
@@ -1980,7 +1980,7 @@ pub(super) struct NativeTurn<'a> {
     pub continuing: bool,
     /// Remaining steps for this turn or continuation.
     pub remaining_steps: &'a [backlog::PlanStep],
-    /// Tool gate for continuations (`Normal`, `ReadOnlyOnly`, `Pair`).
+    /// Tool gate for continuations (`Normal`, `ReadOnly`, `Pair`).
     pub gate: backlog::ToolGate<'a>,
     /// Turn cap (`MAX_STEPS` or `CONTINUE_STEPS`).
     pub max_steps: usize,
@@ -2103,8 +2103,8 @@ impl Aether {
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(native.id, &native.model) };
-            let plan = if self.plan.load(Ordering::SeqCst) { super::PLAN_RULES } else { "" };
-            let read_only = gate.is_read_only_only() || !plan.is_empty();
+            let inspection = if self.read_only_host() { super::INSPECTION_RULES } else { "" };
+            let read_only = gate.requires_read_only() || !inspection.is_empty();
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
@@ -2122,7 +2122,7 @@ impl Aether {
             } else {
                 super::brief_note(t.user)
             };
-            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
+            let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
@@ -2230,7 +2230,7 @@ impl Aether {
                     mending = if let Again::Promise(sure) = why { Some(sure) } else { None };
                     // To keep a promise it only looks, or leaves a wait: what it did is done.
                     if read_or_reply_only || mending.is_some() {
-                        gate = backlog::OwnedToolGate::ReadOnlyOnly;
+                        gate = backlog::OwnedToolGate::ReadOnly;
                     }
                     remaining_steps = remaining;
                     continuing = true;

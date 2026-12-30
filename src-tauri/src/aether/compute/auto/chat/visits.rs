@@ -88,7 +88,7 @@ fn approved_tab(db: &Store, root: &Path, r: &Record) -> Result<CloudTab, String>
 impl Aether {
     /// Local registry only. No SSH, model call or automatic delivery while browsing.
     pub(crate) fn cloud_tabs(&self) -> Result<Vec<CloudTab>, String> {
-        if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }
         let db = self.cloud_store()?;
         db.writable()?;
         let mut tabs = Vec::new();
@@ -103,7 +103,7 @@ impl Aether {
     }
 
     pub(crate) fn open_cloud_tab(&self, tab: &CloudTab) -> Result<SessionInfo, String> {
-        if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }
         if !attach::valid_run(&tab.run) { return Err(NO_HOST.into()); }
         let mut db = self.cloud_store()?;
         db.writable()?;

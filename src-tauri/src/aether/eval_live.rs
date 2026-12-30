@@ -638,7 +638,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let aether = rig.aether;
     set_side(aether, side);
     aether.forget();
-    aether.set_plan_mode(q.plan);
+    aether.restrict_fixture(q.plan);
     let asked = q.question.replace("{SCRATCH}", rig.scratch_root);
     rig.trace.lock().unwrap().clear();
     rig.calls.lock().unwrap().clear();
@@ -655,7 +655,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let ms = started.elapsed().as_millis() as u64;
     let answered_at_ms = epoch_ms();
     let after = counts();
-    aether.set_plan_mode(false);
+    aether.restrict_fixture(false);
 
     let events: Vec<(u128, serde_json::Value)> = rig.trace.lock().unwrap().clone();
     let of_type = |kind: &str| events.iter().filter(|(_, v)| v["type"] == kind).map(|(_, v)| v).collect::<Vec<_>>();
@@ -665,7 +665,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
         .collect();
     let cards: Vec<String> = of_type("confirm").iter().map(|v| v["title"].as_str().unwrap_or_default().to_owned()).collect();
     let tool_failures = of_type("tool").iter().filter(|v| v["ok"] == false).count();
-    let plan_refusals = of_type("tool").iter().filter(|v| v["summary"].as_str().is_some_and(|s| s.starts_with("modo plan activo"))).count();
+    let plan_refusals = of_type("tool").iter().filter(|v| v["summary"].as_str().is_some_and(|s| s.starts_with(super::READ_ONLY_REFUSAL))).count();
     let audit: Vec<serde_json::Value> = rig.memory.audit_list_with_transport(100_000).into_iter().filter(|(e, _)| !audit_seen.contains(&e.id))
         .map(|(e, transport)| serde_json::json!({"kind": e.action_kind, "status": e.execution_status, "transport": transport})).collect();
     let bridge_sessions = audit.iter().filter(|r| r["kind"] == "mcp_bridge_session").count();

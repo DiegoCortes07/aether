@@ -27,8 +27,8 @@ impl Stop {
     /// Revalidate user approval, the conversation, and the exact still-live registry allocation.
     pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
         if !approved { return Err("Detener el proceso necesita tu confirmación explícita.".into()); }
-        if chat.stop.load(std::sync::atomic::Ordering::SeqCst) || chat.plan_mode() {
-            return Err("La detención se canceló o el modo plan está activo.".into());
+        if chat.stop.load(std::sync::atomic::Ordering::SeqCst) || chat.read_only_host() {
+            return Err("La detención se canceló o servicio de solo lectura.".into());
         }
         if chat.conversation_key().as_ref() != Some(&self.conversation) {
             return Err("Cambió la conversación; vuelve a proponer la detención.".into());

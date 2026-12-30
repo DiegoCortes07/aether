@@ -58,7 +58,7 @@ fn list_and_describe_are_read_only_and_never_ask() {
     for name in ["mcp_list", "mcp_describe_tool"] { assert!(READ_ONLY_TOOLS.contains(&name), "{name}"); }
     assert!(!READ_ONLY_TOOLS.contains(&"mcp_call"));
     let b = hostile(&["echo"]);
-    b.aether.set_plan_mode(true);
+    b.aether.restrict_fixture(true);
     let listed: serde_json::Value = serde_json::from_str(&result(run(&b, "mcp_list", serde_json::json!({}), 12_000))).unwrap();
     let fake = listed["servers"].as_array().unwrap().iter().find(|s| s["name"] == "fake").unwrap();
     let names: Vec<&str> = fake["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -153,16 +153,16 @@ fn a_failed_call_is_audited_as_failed() {
 }
 
 #[test]
-fn plan_mode_runs_only_allowlisted_calls() {
+fn read_only_host_runs_only_allowlisted_calls() {
     need_node!();
     let b = hostile(&["echo"]);
-    b.aether.set_plan_mode(true);
+    b.aether.restrict_fixture(true);
     let dispatch = |tool: &str| b.aether.dispatch_call(&Call { tool: "mcp_call".into(), args: mcp_call("fake", tool, serde_json::json!({"x": 1})) }, "usa la herramienta", None, None, 12_000, None);
     let allowed = result(dispatch("echo"));
     assert!(!allowed.starts_with("refused: ") && allowed.contains("token"), "{allowed}");
     assert_eq!(mcp_rows(&b).len(), 1);
     let refused = result(dispatch("other"));
-    assert_eq!(refused, format!("refused: {PLAN_REFUSAL}"));
+    assert_eq!(refused, format!("refused: {READ_ONLY_REFUSAL}"));
     assert_eq!((confirmations(&b), mcp_rows(&b).len()), (0, 1), "a refused call asks nothing and writes no row");
     let off = result(b.aether.dispatch_call(&Call { tool: "mcp_call".into(), args: mcp_call("off", "echo", serde_json::json!({})) }, "x", None, None, 12_000, None));
     assert!(off.starts_with("refused: "), "{off}");
@@ -323,7 +323,7 @@ fn probe_the_allowlist_matches_the_exact_name_only() {
         let b = hostile(&[entry]);
         let q = asked(run(&b, "mcp_call", mcp_call("fake", "echo", serde_json::json!({})), 12_000));
         assert!(q.contains("mcp:fake:echo"), "{entry}: {q}");
-        b.aether.set_plan_mode(true);
+        b.aether.restrict_fixture(true);
         let plan = result(run(&b, "mcp_call", mcp_call("fake", "echo", serde_json::json!({})), 12_000));
         assert!(plan.starts_with("refused: "), "{entry}: {plan}");
         assert!(mcp_rows(&b).is_empty());
@@ -331,11 +331,11 @@ fn probe_the_allowlist_matches_the_exact_name_only() {
 }
 
 #[test]
-fn probe_plan_mode_withdraws_an_open_mcp_card() {
+fn probe_read_only_host_withdraws_an_open_mcp_card() {
     need_node!();
     let b = with_servers(vec![call("mcp_call", &mcp_call("fake", "other", serde_json::json!({})).to_string())], vec![("fake", server(true, "hostile", &[]))]);
     b.aether.say("usa other").unwrap();
-    b.aether.set_plan_mode(true);
+    b.aether.restrict_fixture(true);
     let r = b.aether.say("sí").unwrap().reply;
     assert!(!r.starts_with("Hecho. ") && !r.contains("other ran"), "{r}");
     assert!(mcp_rows(&b).is_empty());
@@ -380,9 +380,9 @@ fn editing_the_config_file_takes_effect_on_the_next_call() {
     // The user removes the tool from the allowlist: it asks again, and the server it came from keeps running.
     write_config(&path, true, &[]);
     asked(run(&b, "mcp_call", mcp_call("fake", "echo", serde_json::json!({})), 12_000));
-    b.aether.set_plan_mode(true);
+    b.aether.restrict_fixture(true);
     assert!(result(run(&b, "mcp_call", mcp_call("fake", "echo", serde_json::json!({})), 12_000)).starts_with("refused: "));
-    b.aether.set_plan_mode(false);
+    b.aether.restrict_fixture(false);
     // The user disables the server: refused, and the process ends.
     write_config(&path, false, &["echo"]);
     for (name, args) in [("mcp_call", mcp_call("fake", "echo", serde_json::json!({}))), ("mcp_describe_tool", serde_json::json!({"server": "fake", "tool": "echo"}))] {

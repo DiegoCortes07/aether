@@ -375,9 +375,9 @@ fn a_question_in_place_of_an_action_approval_is_not_a_standalone_lookup() {
 }
 
 #[test]
-fn plan_mode_keeps_the_existing_gate_for_standalone_followups() {
+fn read_only_host_keeps_the_existing_gate_for_standalone_followups() {
     let (r, _) = fixture();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     assert_eq!(r.aether.say_scoped("What other options were there?", false, Some("radar-1")).unwrap().reply, ANSWER);
-    assert!(r.prompts()[0].contains("PLAN MODE IS ON"));
+    assert!(r.prompts()[0].contains("Read-only service:"));
 }

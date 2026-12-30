@@ -66,7 +66,7 @@ impl Aether {
         if !observable(&p) || p.observer.as_deref() != Some(token) || p.active_batch()?.run != Some(run) {
             return Ok(false);
         }
-        if p.pending.is_some() || self.plan_mode() { return Ok(true); }
+        if p.pending.is_some() || self.read_only_host() { return Ok(true); }
         if crate::offline::enabled()
             || workspace::real_path(&self.agent_repository(&root.to_string_lossy())?)? != root
             || p.profile.origin(self.runner.as_ref(), root)? != origin

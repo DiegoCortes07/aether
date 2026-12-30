@@ -82,7 +82,7 @@ impl Plan {
     /// deliberately separate: every operation always reaches the host's exact dangerous phrase gate.
     pub(super) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
         if !approved { return Err("La operación necesita confirmación explícita.".into()); }
-        if chat.plan_mode() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o el modo plan está activo.".into()); }
+        if chat.read_only_host() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o servicio de solo lectura.".into()); }
         // The typed confirmation has its own user row. The pending card, not a row id shared
         // between two different turns, binds the immutable command to this conversation.
         if chat.conversation_key().as_ref() != Some(&self.conversation) {

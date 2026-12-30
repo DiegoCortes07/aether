@@ -694,35 +694,35 @@ fn direct_commands_send_all_and_stop_all_confirm_and_preserve_single_target() {
 }
 
 #[test]
-fn plan_mode_refuses_model_global_actions_while_allowing_typed_send_all_and_stop_all() {
+fn read_only_host_refuses_model_global_actions_while_allowing_typed_send_all_and_stop_all() {
     let r = rig(vec![
         live_session("a1", "claude", r"C:\work\repo-a", 1),
         live_session("a2", "codex", r"C:\work\repo-b", 2),
     ]);
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
 
-    // Model-driven global message_agent and stop_agent are refused in plan mode.
+    // Model-driven global message_agent and stop_agent are refused in read-only access.
     r.model(&[
         call_json("message_agent", serde_json::json!({
             "target": "all",
             "instruction": { "objective": "No parar." }
         })),
-        r#"{"say":"Modo plan."}"#.into(),
+        r#"{"say":"Servicio de solo lectura."}"#.into(),
     ]);
     let reply = r.aether.say("dile a todos que no paren").unwrap().reply;
-    assert!(reply.contains("modo plan") || reply.contains("Modo plan"), "{reply}");
+    assert!(reply.contains("servicio de solo lectura") || reply.contains("Servicio de solo lectura"), "{reply}");
     assert!(r.confirms().is_empty());
 
     r.model(&[
         call_json("stop_agent", serde_json::json!({ "target": "all" })),
-        r#"{"say":"Modo plan."}"#.into(),
+        r#"{"say":"Servicio de solo lectura."}"#.into(),
     ]);
     let stop_reply = r.aether.say("detén todos los agentes").unwrap().reply;
-    assert!(stop_reply.contains("modo plan") || stop_reply.contains("Modo plan"), "{stop_reply}");
+    assert!(stop_reply.contains("servicio de solo lectura") || stop_reply.contains("Servicio de solo lectura"), "{stop_reply}");
     assert!(r.confirms().is_empty());
     assert!(r.host.log.lock().unwrap().is_empty());
 
-    // User-typed `/send all` and `/stop all` still work in plan mode after explicit confirmation.
+    // User-typed `/send all` and `/stop all` still work in read-only access after explicit confirmation.
     let asked_send = r.aether.run_direct(&Call {
         tool: "message_agent".into(),
         args: serde_json::json!({ "target": "all", "text": "sigan trabajando" }),

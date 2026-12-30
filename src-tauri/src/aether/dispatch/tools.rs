@@ -949,7 +949,7 @@ impl Aether {
             (authorization == crate::aether::LaunchAuthorization::Typed).then_some(typed_task.as_str()));
         request.web_policy = crate::aether::mission_web::current(
             &crate::aether::questionnaire::chosen(trusted.unwrap_or_default()), brief.as_ref().map_or("", |b| b.constraints.as_str()),
-        ).effective(self.plan_mode());
+        ).effective(self.read_only_host());
         let images = if explicit {
             Vec::new()
         } else {
@@ -1055,7 +1055,7 @@ impl Aether {
         m.check_cloud_draft(&m.plan.path)?;
         use crate::aether::mission_web::{Broker, LaunchConfig, Policy};
         use crate::terminal::protocol::{LaunchAdaptation, PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE};
-        let policy = m.web_policy.effective(self.plan_mode());
+        let policy = m.web_policy.effective(self.read_only_host());
         if policy != m.web_policy && m.web_policy == Policy::Yes {
             return Err("La política web cambió. Vuelve a preparar la misión antes de iniciarla.".into());
         }
@@ -1186,7 +1186,7 @@ impl Aether {
         let web_adapted = if adapted.contains(&crate::terminal::protocol::LaunchAdaptation::MissionWeb) {
             format!("\n- **Aviso:** {}", launch::WITHOUT_WEB_POLICY)
         } else { String::new() };
-        let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
+        let web_notice = format!("\n- {}", m.web_policy.effective(self.read_only_host()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         // One sentence for what was done and a line for each fact: a paragraph with paths in it is not read.
         let path = m.plan.path.to_string_lossy();

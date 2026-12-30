@@ -210,7 +210,7 @@ fn with_a_server_up_the_step_and_the_answer_say_what_would_bring_it_back() {
 }
 
 #[test]
-fn plan_mode_can_wait_too() {
+fn read_only_host_can_wait_too() {
     let (r, _) = chat(|_, mcp| {
         let names = mcp.names();
         assert!(!names.iter().any(|n| n == "message_agent"), "{names:?}");
@@ -218,7 +218,7 @@ fn plan_mode_can_wait_too() {
         answer(PROMISE)
     });
     let console = r.aether.console_events();
-    r.aether.plan.store(true, Ordering::SeqCst);
+    r.aether.restrict_fixture(true);
     r.aether.say(ASK).unwrap();
     assert_eq!(said(&console).last().map(String::as_str), Some(PROMISE));
 }

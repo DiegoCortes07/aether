@@ -336,9 +336,9 @@ fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
     for edits in [false, true] {
         for plan in [false, true] {
             let rig = setup_rig(&[r#"{"calls":[{"tool":"message_agent","args":{"target":"t-demo","instruction":{}}}]}"#, r#"{"say":"listo"}"#], edits);
-            rig.aether.set_plan_mode(plan);
+            rig.aether.restrict_fixture(plan);
             rig.aether.say("envía una instrucción").unwrap();
-            let expected = if plan { crate::aether::PLAN_REFUSAL } else { "Falta el objetivo concreto de instruction." };
+            let expected = if plan { crate::aether::READ_ONLY_REFUSAL } else { "Falta el objetivo concreto de instruction." };
             assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "message_agent" && summary == expected)));
             assert!(rig.host.task_log.lock().unwrap().is_empty());
             let rows = rig.aether.current_turn_tools().unwrap();
@@ -353,13 +353,13 @@ fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
 #[test]
 fn a_refused_start_agent_is_recorded_with_the_kind_of_refusal() {
     let rig = setup_rig(&[r#"{"calls":[{"tool":"start_agent","args":{"program":"claude","folder":"demo","task":"revisa el README"}}]}"#, r#"{"say":"listo"}"#], true);
-    rig.aether.set_plan_mode(true);
+    rig.aether.restrict_fixture(true);
     rig.aether.say("inicia un agente de Claude en demo para revisar el README").unwrap();
-    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "start_agent" && summary == crate::aether::PLAN_REFUSAL)));
+    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "start_agent" && summary == crate::aether::READ_ONLY_REFUSAL)));
     assert!(rig.host.task_log.lock().unwrap().is_empty(), "nothing was started");
     let rows = rig.aether.current_turn_tools().unwrap();
     assert_eq!(rows.iter().map(|row| (row.tool.as_str(), row.ok, row.summary.as_str(), row.detail.as_str())).collect::<Vec<_>>(),
-        [("start_agent", false, "falló", "Modo plan activo")]);
+        [("start_agent", false, "falló", "Servicio de solo lectura")]);
 }
 
 #[test]
@@ -568,7 +568,7 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             "external" => std::fs::write(repo.join("local.rs"), "User edit").unwrap(),
             "switch" => { rig.aether.set_edits_enabled(false).unwrap(); }
             "plan" => {
-                rig.aether.set_plan_mode(true);
+                rig.aether.restrict_fixture(true);
                 assert!(rig.aether.question_expires().is_none());
                 *rig.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"En plan"}"#.into()]);
             }
@@ -1130,7 +1130,7 @@ fn crlf_and_utf8_bom_are_preserved_end_to_end() {
 }
 
 #[test]
-fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_file() {
+fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_read_only_host_refuses_edit_file() {
     let rig_off = setup_rig(&[], false);
     let audit_before = rig_off.memory.audit_list(50).len();
     let call = edit_call_json(&rig_off.repo, "src_a.rs", "let x = 1;", "let x = 2;");
@@ -1147,13 +1147,13 @@ fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_f
     rig_off.aether.say("no").unwrap();
     assert!(!rig_off.aether.edits_enabled() && std::fs::read_to_string(rig_off.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 
-    // Plan mode with edits == true refuses edit_file.
+    // Read-only access with edits == true refuses edit_file.
     let rig_plan = setup_rig(&[], true);
-    rig_plan.aether.set_plan_mode(true);
+    rig_plan.aether.restrict_fixture(true);
     let call_plan = edit_call_json(&rig_plan.repo, "src_a.rs", "let x = 1;", "let x = 2;");
     *rig_plan.seq.replies.lock().unwrap() = VecDeque::from(vec![call_plan, r#"{"say":"plan"}"#.to_owned()]);
     rig_plan.aether.say("edita en plan").unwrap();
-    assert!(rig_plan.prompts()[0].contains("plan_mode") && rig_plan.prompts()[0].contains("/plan off"));
+    assert!(rig_plan.prompts()[0].contains("read_only_host") && rig_plan.prompts()[0].contains("this service is read-only"));
     assert!(rig_plan.confirms().is_empty());
     assert!(std::fs::read_to_string(rig_plan.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 }
@@ -1260,9 +1260,9 @@ fn a_second_failed_check_can_inform_the_next_step_without_forcing_a_mission() {
     assert!(!rig.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_dispatch_mission"));
 }
 
-// A spoken yes never turns them on, and neither does one given after plan mode came on.
+// A spoken yes never turns them on, and neither does one given after read-only access came on.
 #[test]
-fn turning_edits_on_needs_a_typed_yes_outside_plan_mode() {
+fn turning_edits_on_needs_a_typed_yes_outside_read_only_host() {
     let rig = setup_rig(&[], false);
     let ask = || {
         *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;"), r#"{"say":"ok"}"#.to_owned()]);
@@ -1273,7 +1273,7 @@ fn turning_edits_on_needs_a_typed_yes_outside_plan_mode() {
     assert!(!rig.aether.edits_enabled());
     rig.aether.say("no").unwrap();
     ask();
-    rig.aether.set_plan_mode(true);
+    rig.aether.restrict_fixture(true);
     let _ = rig.aether.say("sí");
     assert!(!rig.aether.edits_enabled());
 }
@@ -1720,7 +1720,7 @@ fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subseq
 }
 
 #[test]
-fn run_command_refuses_disallowed_commands_and_plan_mode_and_asks_first_with_the_switch_off() {
+fn run_command_refuses_disallowed_commands_and_read_only_host_and_asks_first_with_the_switch_off() {
     let rig = setup_rig(&[], true);
     for bad_cmd in ["echo hi", "cargo clippy --fix", "powershell -c whoami"] {
         let call = run_call_json(&rig.repo, bad_cmd);
@@ -1740,15 +1740,15 @@ fn run_command_refuses_disallowed_commands_and_plan_mode_and_asks_first_with_the
         "expected disallowed command in autonomy decision audit: {audit:?}"
     );
 
-    // Plan mode with edits == true refuses run_command
-    rig.aether.set_plan_mode(true);
+    // Read-only access with edits == true refuses run_command
+    rig.aether.restrict_fixture(true);
     let plan_call = run_call_json(&rig.repo, "node --test");
     *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![plan_call, r#"{"say":"plan"}"#.to_owned()]);
     rig.clear_events();
     rig.aether.say("corre test en plan").unwrap();
     assert!(rig.confirms().is_empty());
     assert!(
-        rig.prompts().last().unwrap().contains("modo plan activo"),
+        rig.prompts().last().unwrap().contains("servicio de solo lectura"),
         "{}",
         rig.prompts().last().unwrap()
     );

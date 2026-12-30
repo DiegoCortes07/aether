@@ -165,7 +165,7 @@ fn denied_or_unrelated_worktree_never_gets_a_durable_read_grant() {
     assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Tool { tool, ok: false, .. } if tool == "git_status")), "unrelated folder status is refused");
     assert_eq!(r.memory.aether_worktree_read_owner(&fixture.unrelated.repo.to_string_lossy()), None);
 
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     chat_call(&r, "git_status", serde_json::json!({"folder":fixture.linked}));
     assert!(r.aether.question_expires().is_none());
     assert_eq!(r.memory.aether_worktree_read_owner(&fixture.linked.to_string_lossy()), None);

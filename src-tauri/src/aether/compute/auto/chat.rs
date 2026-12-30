@@ -18,7 +18,7 @@ use crate::{
         },
         agents::handoff_pointer,
         dispatch::{router::brief, tools::{task_without_closing_instruction, Mission, MissionRequest}},
-        waits, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL, UNASKED_REFUSAL,
+        waits, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, READ_ONLY_REFUSAL, UNASKED_REFUSAL,
     },
     assistant::clean,
     collector::now_ms,
@@ -700,7 +700,7 @@ impl Aether {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare) y solo sus parámetros");
         };
-        if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some()) {
             return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
         }
@@ -742,7 +742,7 @@ impl Aether {
 
     /// Spawns a read-only background VM pre-survey for the launch picker once the user picks "Máquina virtual".
     pub(in crate::aether) fn warm_cloud_survey(&self, id: &str, folder: &str, agent: Option<&str>) -> Option<Arc<WarmSurvey>> {
-        if self.plan_mode() { return None; }
+        if self.read_only_host() { return None; }
         let engine = self.me.get()?.clone();
         let data = self.assistant.memory().and_then(|m| m.live_data_dir())?;
         let link = self.cloud_link();
@@ -772,7 +772,7 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_errand_with_warm(&self, errand: Errand, warm: Option<&WarmSurvey>) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         self.cloud_errand_card(errand, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
     }
 
@@ -888,7 +888,7 @@ impl Aether {
 
     /// Reprobe and build a fresh ordinary approval. A stale launch must never trigger a second power cycle.
     pub(in crate::aether) fn resume_after_power(&self, next: ResumeLaunch) -> Result<String, String> {
-        if self.plan_mode() || self.stop.load(std::sync::atomic::Ordering::SeqCst) || self.web_tainted() {
+        if self.read_only_host() || self.stop.load(std::sync::atomic::Ordering::SeqCst) || self.web_tainted() {
             return Err("el chat ya no admite esta operación".into());
         }
         let mut db = self.cloud_store()?;
@@ -1110,7 +1110,7 @@ impl Aether {
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let place = here.as_ref().map(|(root, project)| (Checkout::new(self.runner.as_ref(), root), project.as_str()));
-        let asks = !self.plan_mode();
+        let asks = !self.read_only_host();
         let mut text = overview(&mut db, place.as_ref().map(|(repo, project)| (repo, *project)), &followed, asks, &io)?;
         if let (true, Some((root, project))) = (asks, &here) {
             if self.agent_repository(&root.to_string_lossy()).is_ok() {

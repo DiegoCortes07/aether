@@ -67,7 +67,7 @@ impl Aether {
 
     /// Called only by a successful creation or an explicit project card, never a dashboard render.
     pub(in crate::aether) fn queue_profile_offer(&self, folder: &str, created: bool) {
-        if self.plan_mode() || !self.saved_local_folder(folder) { return; }
+        if self.read_only_host() || !self.saved_local_folder(folder) { return; }
         let Ok(root) = workspace::real_path(Path::new(folder)) else { return };
         if worktree::git_ancestor(&root).is_some_and(|repo| repo != root)
             || !Profile::missing(&root) { return; }
@@ -93,7 +93,7 @@ impl Aether {
     pub(in crate::aether) fn answer_profile_offer(&self, root: &Path, text: &str) -> Option<String> {
         match text.trim().to_lowercase().as_str() {
             "no" => Some("No iniciaré ningún agente para el perfil de Cloud.".into()),
-            "sí" | "si" | "yes" if !self.plan_mode() => {
+            "sí" | "si" | "yes" if !self.read_only_host() => {
                 let outcome = self.propose_profile_draft(root);
                 let (ToolOutcome::Ask(text) | ToolOutcome::Result(text)) = outcome;
                 Some(text)

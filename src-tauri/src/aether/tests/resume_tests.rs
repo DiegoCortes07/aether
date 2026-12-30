@@ -323,7 +323,7 @@ fn a_message_for_the_resumed_agent_is_on_the_card() {
 }
 
 #[test]
-fn the_tool_is_offered_when_the_turn_is_about_continuing_and_refused_in_plan_mode() {
+fn the_tool_is_offered_when_the_turn_is_about_continuing_and_refused_in_read_only_host() {
     let w = world();
     let offers = |words: &str| w.r.aether.resume_prompt(words).contains("resume_agent");
     for words in ["reanuda los tres agentes", "¿puedes continuar las sesiones?", "se me apagó el pc", "retómalos", "continúa la de cloud9", "reabre cloud9"] { assert!(offers(words), "{words}"); }

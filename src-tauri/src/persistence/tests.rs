@@ -33,12 +33,12 @@ fn a_refused_launch_keeps_its_category_under_its_own_tool() {
     let m = Memory::open_in_memory().unwrap();
     m.conversation_add_turn("one", "user", "first", 1).unwrap();
     let id = m.conversation_last_user_turn_id("one").unwrap().unwrap();
-    m.record_turn_tool(id, 1, false, StartRefusal("Modo plan activo")).unwrap();
+    m.record_turn_tool(id, 1, false, StartRefusal("Solo lectura")).unwrap();
     m.record_turn_tool(id, 2, false, MissionRefusal("Lanzamiento rechazado")).unwrap();
     m.record_turn_tool(id, 3, false, Other("start_agent")).unwrap();
     let rows: Vec<_> = m.turn_tools(id).unwrap().into_iter().map(|r| (r.kind, r.tool, r.ok, r.summary, r.detail)).collect();
     let row = |tool: &str, detail: &str| ("tool".to_owned(), tool.to_owned(), false, "falló".to_owned(), detail.to_owned());
-    assert_eq!(rows, [row("start_agent", "Modo plan activo"), row("dispatch_mission", "Lanzamiento rechazado"), row("start_agent", "")]);
+    assert_eq!(rows, [row("start_agent", "Solo lectura"), row("dispatch_mission", "Lanzamiento rechazado"), row("start_agent", "")]);
 }
 
 /// QA 2026-12-21, finding 2: a failed local read keeps its fixed cause, and the path it named only when that path is

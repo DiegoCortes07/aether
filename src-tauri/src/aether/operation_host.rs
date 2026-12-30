@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 impl Aether {
     pub(super) fn stop_process_tool(&self, call: &Call, selected: bool) -> ToolOutcome {
-        if self.plan_mode() || self.stop.load(Ordering::SeqCst) || selected || batch::collecting() {
-            return self.refuse(processes::STOP_TOOL, "Detener un proceso requiere una propuesta individual, fuera del modo plan.");
+        if self.read_only_host() || self.stop.load(Ordering::SeqCst) || selected || batch::collecting() {
+            return self.refuse(processes::STOP_TOOL, "Detener un proceso requiere una propuesta individual.");
         }
         match processes::Stop::prepare(self, call) {
             Ok(plan) => self.ask_op(Op::StopProcess(Box::new(plan)), Vec::new()),
@@ -15,8 +15,8 @@ impl Aether {
     }
 
     pub(super) fn operation_tool(&self, call: &Call, selected: bool) -> ToolOutcome {
-        if self.plan_mode() || self.stop.load(Ordering::SeqCst) {
-            return self.refuse(TOOL, "No puedo ejecutar comandos en modo plan ni después de cancelar.");
+        if self.read_only_host() || self.stop.load(Ordering::SeqCst) {
+            return self.refuse(TOOL, "No puedo ejecutar comandos en un servicio de solo lectura ni después de cancelar.");
         }
         if selected || batch::collecting() {
             return self.refuse(TOOL, "Propón un comando por separado, fuera de una selección o un lote, y espera su resultado.");
@@ -67,7 +67,7 @@ impl Aether {
         let (memory, audit) = self.admit_op(op, true)?;
         let launch = || -> Result<String, String> {
             let task = self.processes.register_for(processes::Kind::Operation, plan.target(), None, self.conversation_key())?;
-            if task.stopping() || self.stop.load(Ordering::SeqCst) || self.plan_mode() || !self.edits_enabled() {
+            if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() || !self.edits_enabled() {
                 return Err("Inicio cancelado.".into());
             }
             let started = format!("Operación en marcha. {} Cuando termine, seguiré con tu petición.", task.controls());

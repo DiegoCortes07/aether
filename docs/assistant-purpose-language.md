@@ -24,7 +24,7 @@ La continuidad operativa combina dos piezas complementarias:
 - **Una operación por llamada:** guarda el objetivo con `upsert_goal` (`title` y, si corresponde, `status`, sin `summary`). Para asociar una decisión o un bloqueo, espera su `purposeId` y pásalo como `id` en `add_entry` (`entry_type` y `summary`, sin `title` ni `status`). Omite `id` si es una entrada independiente. Para corregirla, usa `supersede_entry` con el `entryId` anterior en `supersedes_id` y el nuevo `summary`.
 - **Niveles epistémicos permitidos al modelo:** `user_direct`, `user_confirmed`, `user_preference`, `hypothesis`, `assistant_suggestion` y `agent_claim`. Los niveles `observed_evidence` y `verified_receipt` no son representables por el modelo y quedan reservados al sistema.
 - **Límites y protecciones:** rechaza secretos de alta confianza (`PRIVATE KEY`, `BEGIN CERTIFICATE`, `bearer `, `sk-`, `xoxb-`, `api_key=`, `secret=`, `token=`), caracteres de control, texto redactable y frases de autorización (`GRANTS`), mientras permite prosa técnica normal (rutas, backticks, descripciones de bugs que mencionan «password»). Impone un máximo de 6 escrituras por turno, 64 entradas activas por propósito y 256 propósitos activos por familia. No permite añadir entradas a un objetivo cerrado sin reabrirlo explícitamente con `set_status -> active`.
-- **Plan Mode y contaminación web:** `purpose_record` nunca entra en `READ_ONLY_TOOLS`; queda bloqueada en modo plan, tras una consulta web (`web_tainted`), en compuertas de solo lectura y en `--mcp-serve`.
+- **Protección tras consultar la web:** `purpose_record` nunca entra en `READ_ONLY_TOOLS`; queda bloqueada tras una consulta web (`web_tainted`), en compuertas de solo lectura y en `--mcp-serve`.
 - **Revocación automática:** al reemplazar una entrada (`supersede_entry`) o cerrar un propósito/entrada (`completed`, `abandoned`, `superseded`, `lifted`), Aether retira las proyecciones derivadas en otros chats, invalida los cursores activos y limpia la caché portátil.
 
 Si se mezclan `title` y `summary` y se rechazan los argumentos, el error distingue los campos de cada operación sin repetir su contenido.
@@ -37,7 +37,7 @@ Para «¿cómo van todos los agentes?», Aether distingue el estado visible de u
 
 En un chat guardado, inicia un trabajo o toma decisiones con tus propias palabras (incluidos Markdown, código, voz o imágenes guardadas). En otra conversación de la misma familia o con otro proveedor, pregunta **«¿Cómo vamos?»** o **«¿Cómo queda la VM?»**. El modelo consulta `purpose_read` con el ámbito actual sin que nombres el chat original. Para distinguir el origen, pregunta **«¿De dónde sacaste esa información?»**.
 
-El índice `<purpose_index>` muestra como máximo tres referencias breves cuando son pertinentes y no fija un límite a lo consultable. `purpose_read` funciona también en modo plan, dentro del ámbito que Aether fijó para ese turno; no admite nombres de conversaciones, rutas, permisos ni operaciones y no cambia el foco por sí misma.
+El índice `<purpose_index>` muestra como máximo tres referencias breves cuando son pertinentes y no fija un límite a lo consultable. `purpose_read` funciona dentro del ámbito que Aether fijó para ese turno; no admite nombres de conversaciones, rutas, permisos ni operaciones y no cambia el foco por sí misma.
 
 | Consulta interna del modelo (`purpose_read`) | Resultado |
 |---|---|

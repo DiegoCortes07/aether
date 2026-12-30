@@ -2,7 +2,7 @@
 
 > Para que Aether use todo el escritorio en tiempo real, ve a [Aether usa tu computador](aether-desktop.md). Esta guía trata de otra cosa: dar acceso a **una sola ventana** y confirmar cada acción.
 
-Computer Use está desactivado hasta que autorices una ventana visible, no elevada. Empieza después de elegir proveedor/modelo y salir de `/plan`. No actives acceso con contraseñas, datos de pago o contenido que no quieras compartir con el proveedor.
+Computer Use está desactivado hasta que autorices una ventana visible, no elevada. Empieza después de elegir proveedor/modelo. No actives acceso con contraseñas, datos de pago o contenido que no quieras compartir con el proveedor.
 
 ## Elegir el modelo
 
@@ -17,7 +17,7 @@ Consulta `/computer models`. Para cambiar de modelo usa `/computer model flash`,
 
 En la interfaz de riel, pulsa **CU** para consultar el estado. En cualquier interfaz, escribe `/computer status`. El informe local identifica la aplicación, la ventana y el modelo; muestra los límites usados y si están permitidos las capturas y el clic. Es una instantánea, no una nueva lectura de la ventana. El indicador se actualiza mientras el acceso siga activo.
 
-El acceso dura como máximo 180 segundos. Hay límites independientes: 20 observaciones, cinco acciones confirmadas y dos imágenes distintas. Cada intento consume su cuota de lectura o acción aunque la operación falle. Agotar una cuota no reinicia las demás. Cambiar proveedor, modelo, conversación, cancelar o entrar en plan mode la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
+El acceso dura como máximo 180 segundos. Hay límites independientes: 20 observaciones, cinco acciones confirmadas y dos imágenes distintas. Cada intento consume su cuota de lectura o acción aunque la operación falle. Agotar una cuota no reinicia las demás. Cambiar proveedor, modelo, conversación o cancelar la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
 
 ![Estado local, uso de las cuotas y botón CU con el atajo de emergencia debajo](computer-use-estado.png)
 

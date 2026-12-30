@@ -176,8 +176,8 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
     app.set_memory_client(Arc::new(ProjectMemory(fact(Project).into())));
     app.bind_conversation("tui");
     // Second barrier behind Lab's allowlist. Present the ordinary Q&A catalog
-    // and prompt, not plan mode's request to return a plan instead of an answer.
-    app.set_plan_mode(true);
+    // and prompt, not read-only access's request to return a plan instead of an answer.
+    app.restrict_fixture(true);
 
     let old = Scope { family: "tui".into(), chat: "tui-old".into(), project: None, overview: true };
     let title = format!("Usar para la baliza la referencia acordada: {}", fact(Decision));
@@ -198,7 +198,7 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
     }
     let turn = memory.insert_chat_turn(&current.chat, "user", &user, 150).unwrap();
     *app.current_turn_id.lock().unwrap() = Some(turn);
-    let scope = portable::Scope { roots: vec![], plan: true, permissions: Default::default() };
+    let scope = portable::Scope { roots: vec![], read_only: true, permissions: Default::default() };
     let _turn = app.thread.portable.begin(Some(&current.chat), scope, &app.assistant.engine_snapshot(), false, false, Some(&memory), None);
     app.thread.portable.offer_purposes(&current, turn);
     if challenge == Original { app.thread.portable.offer_original(Some(&format!("Referencia del original: {proof}"))); }
@@ -211,7 +211,7 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
         "{INFERENCE_MARKER}\n{}",
         native_tools::turn_rules_for_capabilities(
             engine,
-            native_tools::RuleCapabilities { plan: false, engram: true, web: false, purposes: true, ui: false },
+            native_tools::RuleCapabilities { read_only: false, engram: true, web: false, purposes: true, ui: false },
         ),
     );
     let mut history = Vec::new();
@@ -244,7 +244,7 @@ fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
                     "source_eval system prompt must omit disabled web/ui sections");
                 assert!(system.contains("Architectural memory:") && system.contains("purpose_read"),
                     "source_eval system prompt must preserve active engram and purpose rules");
-                assert!(!prompt.contains("PLAN MODE IS ON"));
+                assert!(!prompt.contains("Read-only service:"));
                 assert!(prompt.contains("input_bytes=262144"), "{engine} must report its large-context input_bytes limit in turn_header");
                 assert!(prompt.contains("Sources: ") && prompt.contains(challenge.tool()), "{engine}: {challenge:?}");
                 assert_eq!(prompt.contains("Tool schemas ("), engine == "agy");

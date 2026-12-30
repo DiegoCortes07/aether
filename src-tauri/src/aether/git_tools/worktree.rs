@@ -98,7 +98,7 @@ impl Aether {
             Access::Linked { folder, owner, granted } => (folder, owner, granted),
         };
         if !granted {
-            if self.plan_mode() { return Err(self.refuse(tool, "para autorizar la lectura local del worktree, sal del modo plan")); }
+            if self.read_only_host() { return Err(self.refuse(tool, "para autorizar la lectura local del worktree, usa un chat con permiso para actuar")); }
             return Err(self.ask_op(Op::WorktreeRead { folder, owner, args: args.to_vec() }, vec![]));
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();

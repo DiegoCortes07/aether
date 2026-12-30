@@ -667,7 +667,7 @@ impl Aether {
         })
     }
 
-    /// `git_status` (S1, read-only, plan mode allowed, not behind the investigate switch).
+    /// `git_status` (S1, read-only, read-only access allowed, not behind the investigate switch).
     pub(super) fn git_status_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "git_status";
         self.state("investigando");

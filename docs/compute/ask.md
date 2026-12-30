@@ -32,7 +32,7 @@ La tarjeta muestra el commit, cuánto código sale de este PC y el límite de ti
 - **OpenCode** se pide por nombre, igual que Antigravity. Prepara su CLI, sesión y modelo en la VM; no se copian cuentas del PC ni se elige OpenCode automáticamente.
 - **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether. En un PC Windows, la opción predeterminada del chat es [Windows x64](windows-release.md). Se necesita el nodo actualizado, la receta en el commit y la opción Windows habilitada. Para pedir Linux, indícalo. Si hay cambios sin commit, la compilación Windows se detiene antes de contactar a la VM.
 - **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
-- **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
+- **Un «sí» por voz no sirve.** La autorización por voz no está disponible; no se contacta con nadie.
 
 Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. El agente puede haberse actualizado por su cuenta. Si la tarjeta muestra una hora de fin porque la máquina se apaga sola, reiniciarla no amplía esa autorización. Para trabajar hasta más tarde necesitas una tarjeta nueva.
 

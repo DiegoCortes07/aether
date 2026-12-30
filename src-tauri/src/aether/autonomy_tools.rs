@@ -22,7 +22,7 @@ pub(crate) fn is_immutable_request_refusal(text: &str) -> bool {
 
 fn mission_refusal(why: &str) -> &'static str {
     match why {
-        super::PLAN_REFUSAL => "Modo plan activo",
+        super::READ_ONLY_REFUSAL => "Servicio de solo lectura",
         s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
         s if s.starts_with(super::edit::handoff::USER_REQUEST_REFUSAL_PREFIX) => "La petición original contiene datos sensibles o caracteres de control",
         s if s.starts_with(super::edit::handoff::HISTORY_REFUSAL_PREFIX) => "El historial del chat contiene datos sensibles o caracteres de control",
@@ -42,7 +42,7 @@ fn mission_refusal(why: &str) -> &'static str {
 /// wording is not listed keeps the general category: its text may quote a folder, a model or a provider's answer.
 fn start_refusal(why: &str) -> &'static str {
     match why {
-        super::PLAN_REFUSAL => "Modo plan activo",
+        super::READ_ONLY_REFUSAL => "Servicio de solo lectura",
         super::launch_selection::STALE => "La solicitud de inicio ya no estaba pendiente",
         s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
         s if s.starts_with("la tarea inicial es demasiado larga") => "Tarea inicial demasiado larga",
@@ -245,7 +245,7 @@ impl Aether {
             handoff.with_git_only()
         } else { handoff };
         let handoff = handoff.with_folder_reason(mission.plan.resolved_folder_reason());
-        mission.web_policy = mission.web_policy.effective(self.plan_mode());
+        mission.web_policy = mission.web_policy.effective(self.read_only_host());
         let handoff = handoff.with_web_notice(mission.web_policy.notice(&mission.program))?;
         let shared = if images.is_empty() {
             Vec::new()
@@ -322,7 +322,7 @@ impl Aether {
     pub(super) fn delegation_ready(&self, op: &Delegation, approved: bool) -> Result<(), String> {
         if !approved || self.stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("delegación sin aprobación vigente".into()); }
         if !op.handoff_only && (!self.edits_enabled() || !self.turn_edits_frozen()) { return Err("switch_off".into()); }
-        if self.plan.load(std::sync::atomic::Ordering::SeqCst) { return Err("plan_mode".into()); }
+        if self.read_only_host() { return Err("read_only_host".into()); }
         if self.conversation_key() != op.conversation { return Err("changed_since_proposal: cambió la conversación; pide la delegación de nuevo en esta".into()); }
         self.mission_repo_allowed(&op.mission.plan.repo)?;
         if op.handoff_only { return Ok(()); }
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn a_refused_start_agent_says_which_kind_of_refusal_it_was() {
-        assert_eq!(start(crate::aether::PLAN_REFUSAL), "Modo plan activo");
+        assert_eq!(start(crate::aether::READ_ONLY_REFUSAL), "Servicio de solo lectura");
         assert_eq!(start(crate::aether::launch_selection::STALE), "La solicitud de inicio ya no estaba pendiente");
         assert_eq!(start("Bloqueado por seguridad: borra el disco"), "Bloqueado por seguridad");
         assert_eq!(start("la tarea inicial es demasiado larga (9000 caracteres, máximo 4000): vuelve a llamar"), "Tarea inicial demasiado larga");
@@ -428,14 +428,14 @@ mod tests {
             ToolMetadata::MissionRefusal(category) => category,
             _ => panic!("a refused dispatch_mission keeps a category: {why}"),
         };
-        assert_eq!(mission(crate::aether::PLAN_REFUSAL), "Modo plan activo");
+        assert_eq!(mission(crate::aether::READ_ONLY_REFUSAL), "Servicio de solo lectura");
         assert_eq!(mission("la tarea inicial es demasiado larga (9000 caracteres"), "Tarea inicial demasiado larga");
         assert_eq!(mission("una tarea que empieza con ! ejecutaría un comando de shell; no se permite"), "Lanzamiento rechazado");
         assert_eq!(mission(crate::aether::launch_selection::STALE), "Lanzamiento rechazado");
         // A call that was not refused, and a refusal of any other tool, keep the bare tool name.
         assert!(matches!(catalog_metadata("start_agent", None), ToolMetadata::Other("start_agent")));
         assert!(matches!(catalog_metadata("dispatch_mission", None), ToolMetadata::Other("dispatch_mission")));
-        assert!(matches!(catalog_metadata("message_agent", Some(crate::aether::PLAN_REFUSAL)), ToolMetadata::Other("message_agent")));
+        assert!(matches!(catalog_metadata("message_agent", Some(crate::aether::READ_ONLY_REFUSAL)), ToolMetadata::Other("message_agent")));
     }
 
     #[test]

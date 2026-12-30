@@ -407,7 +407,7 @@ fn a_launch_tells_its_parts_as_each_one_begins_and_one_that_goes_on_in_the_backg
     r.aether.stop_all();
 }
 
-/// Everything the screen did not settle stays closed: another launch, a risk it did not say, plan mode, a question that ran
+/// Everything the screen did not settle stays closed: another launch, a risk it did not say, read-only access, a question that ran
 /// out. Nothing runs, and what was open stays open for its own answer.
 #[test]
 fn a_choice_covers_only_the_launch_it_is_of_and_the_risks_its_screen_said() {
@@ -444,9 +444,9 @@ fn a_choice_covers_only_the_launch_it_is_of_and_the_risks_its_screen_said() {
     let r = rig();
     let view = mission_on_its_screen(&r, PARSER_TASK);
     r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    r.aether.set_plan_mode(true);
-    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "plan mode starts nothing");
-    r.aether.set_plan_mode(false);
+    r.aether.restrict_fixture(true);
+    assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "read-only access starts nothing");
+    r.aether.restrict_fixture(false);
     assert_eq!(r.aether.launch_chosen(&view.id, &[], None).unwrap_err().code, "stale", "and it does not come back after it");
     assert!(r.host.spawned.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists());
 }
@@ -649,7 +649,7 @@ fn launch_handoff_sink_is_called_without_the_pending_lock() {
 }
 
 #[test]
-fn launch_selection_cancellation_reset_and_plan_mode_invalidate_the_request() {
+fn launch_selection_cancellation_reset_and_read_only_host_invalidate_the_request() {
     for action in ["esc", "cancel", "reset", "plan", "switch", "expire"] {
         let r = rig();
         r.aether.enable_launch_selection();
@@ -662,7 +662,7 @@ fn launch_selection_cancellation_reset_and_plan_mode_invalidate_the_request() {
             "reset" => r.aether.forget(),
             "switch" => { r.aether.bind_last_conversation("launch-fixture"); r.aether.new_conversation().unwrap(); }
             "expire" => { if let Some(crate::aether::Pending::Selection(s)) = r.aether.pending.lock().unwrap().as_mut() { s.expires_at = 0; } }
-            _ => r.aether.set_plan_mode(true),
+            _ => r.aether.restrict_fixture(true),
         }
         assert!(r.aether.launch_selection().is_none());
         assert_eq!(r.aether.choose_launch_model(&id, "claude-opus-5-5").unwrap_err(), "La solicitud de inicio ya no está pendiente.");
@@ -4739,7 +4739,7 @@ fn after_action_withdrawn_questions_do_not_resume() {
         assert_eq!(r.aether.pending_tasks(), ["explícame las alternativas"]);
         match reason {
             "stop" => r.aether.stop_all(),
-            "plan" => r.aether.set_plan_mode(true),
+            "plan" => r.aether.restrict_fixture(true),
             _ => { r.aether.new_conversation().unwrap(); }
         }
         assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none(), "{reason}");
@@ -4898,13 +4898,13 @@ fn a_queued_task_keeps_its_own_guards() {
     assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
     r.aether.stop_all();
 
-    // Plan mode refuses a queued action as it refuses one inside a turn, and it is named, not dropped.
+    // Read-only access refuses a queued action as it refuses one inside a turn, and it is named, not dropped.
     let r = rig();
     r.model(&[two_agents(&r), DONE.into()]);
     r.aether.say(TWO_AGENTS).unwrap();
-    r.aether.plan.store(true, Ordering::SeqCst);
+    r.aether.restrict_fixture(true);
     let reply = r.aether.say("no").unwrap().reply;
-    assert_eq!(reply, format!("Cancelado. No hice nada.\n\nNo se ejecutó: start_agent «codex en {}» — {}.", r.t.repo.file_name().unwrap().to_string_lossy(), crate::aether::PLAN_REFUSAL), "{reply}");
+    assert_eq!(reply, format!("Cancelado. No hice nada.\n\nNo se ejecutó: start_agent «codex en {}» — {}.", r.t.repo.file_name().unwrap().to_string_lossy(), crate::aether::READ_ONLY_REFUSAL), "{reply}");
     assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none());
     assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "a «no» never gives the model a continuation");
 }
@@ -5351,15 +5351,15 @@ fn model_declared_tasks_on_continuation_do_not_duplicate_remaining_steps() {
 }
 
 #[test]
-fn turning_plan_mode_on_clears_pending_tasks_and_backlog() {
+fn turning_read_only_host_on_clears_pending_tasks_and_backlog() {
     let r = rig();
     r.model(&[two_agents(&r), DONE.into()]);
     r.aether.say(TWO_AGENTS).unwrap();
     assert_eq!(r.aether.pending_tasks().len(), 1);
 
     let before = task_updates(&r).len();
-    r.aether.set_plan_mode(true);
-    assert!(r.aether.pending_tasks().is_empty(), "plan mode withdraws pending question and its pending tasks");
+    r.aether.restrict_fixture(true);
+    assert!(r.aether.pending_tasks().is_empty(), "read-only access withdraws pending question and its pending tasks");
     assert_eq!(task_updates(&r)[before..], [task_update(&[])]);
     r.aether.stop_all();
 }

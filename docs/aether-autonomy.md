@@ -1,10 +1,9 @@
-# Autonomía, modo plan y confirmaciones
+# Autonomía, modo automático y confirmaciones
 
-Para investigar sin que el asistente haga cambios, escribe `/plan on`. Para saber qué podría hacer fuera de ese modo, consulta `/autonomy`. **El modo plan y los permisos persistentes son controles distintos.**
+Consulta `/autonomy` para revisar las capacidades y confirmaciones disponibles. Los permisos persistentes y las confirmaciones por acción siguen siendo controles distintos.
 
 | Acción | Efecto |
 |---|---|
-| `/plan on`, `/plan off` | Entra o sale del modo de lectura y propuesta. `/plan` sin argumento y **Shift+Tab** alternan el modo. |
 | `/autonomy` | Muestra la configuración global, la del proyecto seleccionado y el resultado efectivo. |
 | `/autonomy preset strict` | Propone apagar las capacidades automáticas. Es el perfil inicial. |
 | `/autonomy preset dev` | Propone activar `enabled`, `auto_create`, `auto_spawn` y `edits`. No activa `auto_kill` ni `auto_verify`. |
@@ -55,7 +54,6 @@ Cuando el estado es de solo lectura dice el motivo y cómo salir de él:
 | Motivo | Causa | Salida |
 |---|---|---|
 | `switch_off` | Las ediciones están apagadas. | `/edits on`, o responde «sí» cuando Aether pregunte |
-| `plan_mode` | El modo plan está activo. | `/plan off` |
 | `no_conversation` | No hay conversación abierta donde registrar el cambio. | Abre una conversación. |
 | `project_not_allowed` | No hay proyecto ligado, hay varios posibles, la sesión seleccionada no tiene carpeta conocida o la carpeta está fuera de las raíces de trabajo. El texto dice cuál de las cuatro es. | Selecciona una sesión del proyecto, nombra su carpeta o añádela con `/roots add <ruta>`. |
 | `not_git` | La carpeta no es un repositorio Git. | `git init` en esa carpeta. |
@@ -86,7 +84,6 @@ La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita pr
 
 ## Qué sigue requiriendo atención
 
-El modo plan limita las [herramientas del modelo](aether-native-tools.md), no los programas que lanzas tú ni una línea `!` que tecleas en el [compositor](aether-tui-commands.md). Una [raíz de trabajo](aether-setup.md) tampoco equivale a una carpeta aprobada para lanzamientos. Verifica siempre la ruta y el destino.
 
 Una confirmación solo cubre la operación mostrada. Para [guardar en Engram](verifiable-memory.md), ni la voz ni la autonomía sustituyen el consentimiento por teclado. La [búsqueda web](aether-web-research.md) parte de una pregunta pública escrita, sin una segunda confirmación; no autoriza otras acciones. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
 

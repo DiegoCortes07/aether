@@ -1549,7 +1549,7 @@ pub(in crate::aether) mod tests {
     }
 
     #[test]
-    fn worktrees_integrate_plan_is_dry_run_and_works_in_plan_mode() {
+    fn worktrees_integrate_plan_is_dry_run_and_works_in_read_only_host() {
         let repo = temp_repo();
         write_project_config(
             &repo.repo,
@@ -1565,7 +1565,7 @@ pub(in crate::aether) mod tests {
             json!({ "folder": repo.repo.to_string_lossy(), "rebuild": true }),
         );
         let h = harness(&[&call_json, r#"{"say":"Plan listo."}"#], &repo.root);
-        h.aether.set_plan_mode(true);
+        h.aether.restrict_fixture(true);
         let turn = h.aether.say("muestra el plan de integración").unwrap();
         assert_eq!(turn.reply, "Plan listo.");
         assert_eq!(git_head(&repo.repo), before_head, "dry-run must never mutate base");
@@ -1574,7 +1574,7 @@ pub(in crate::aether) mod tests {
                 e,
                 AetherEvent::Tool { tool, ok: true, .. } if tool == "worktrees_integrate_plan"
             )),
-            "worktrees_integrate_plan must succeed in plan mode"
+            "worktrees_integrate_plan must succeed in read-only access"
         );
 
         // Also check the direct JSON payload includes buildPlan and feat/a action=integrate.
@@ -1652,7 +1652,7 @@ pub(in crate::aether) mod tests {
     }
 
     #[test]
-    fn worktrees_integrate_apply_gates_disallowed_plan_mode_unapproved_and_always_asks() {
+    fn worktrees_integrate_apply_gates_disallowed_read_only_host_unapproved_and_always_asks() {
         let repo = temp_repo();
         write_project_config(
             &repo.repo,
@@ -1677,17 +1677,17 @@ pub(in crate::aether) mod tests {
         };
         assert!(refused.starts_with("refused:") && refused.contains("carpeta no permitida"), "{refused}");
 
-        // 2. Plan mode refuses worktrees_integrate_apply.
+        // 2. Read-only access refuses worktrees_integrate_apply.
         let call_json = one_call(
             "worktrees_integrate_apply",
             json!({ "folder": repo.repo.to_string_lossy() }),
         );
         let h_plan = harness(&[&call_json, r#"{"say":"Solo plan."}"#], &repo.root);
-        h_plan.aether.set_plan_mode(true);
+        h_plan.aether.restrict_fixture(true);
         let _ = h_plan.aether.say("integra todo").unwrap();
         assert!(
             !h_plan.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })),
-            "plan mode must never open confirmation"
+            "read-only access must never open confirmation"
         );
         assert_eq!(git_head(&repo.repo), before_head);
 
@@ -2119,7 +2119,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
     }
 
     #[test]
-    fn resolve_worktree_conflicts_refuses_clean_branch_disallowed_plan_mode_and_unapproved() {
+    fn resolve_worktree_conflicts_refuses_clean_branch_disallowed_read_only_host_and_unapproved() {
         let repo = temp_repo();
         let wt = add_worktree(&repo, "wt-clean", "feat/clean");
         commit_file(&wt, "clean.txt", "clean\n");
@@ -2151,7 +2151,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
         };
         assert!(denied.starts_with("refused:") && denied.contains("carpeta no permitida"), "{denied}");
 
-        // 3. Plan mode blocks resolve_worktree_conflicts.
+        // 3. Read-only access blocks resolve_worktree_conflicts.
         commit_file(&repo.repo, "shared.txt", "base-1\n");
         let wt_c = add_worktree(&repo, "wt-conf", "feat/conf");
         commit_file(&wt_c, "shared.txt", "branch-2\n");
@@ -2165,7 +2165,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             &repo.root,
             Arc::clone(&terms),
         );
-        h_plan.aether.set_plan_mode(true);
+        h_plan.aether.restrict_fixture(true);
         let _ = h_plan.aether.say("resuelve el conflicto").unwrap();
         assert!(!h_plan.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
         assert!(terms.spawned.lock().unwrap().is_empty());

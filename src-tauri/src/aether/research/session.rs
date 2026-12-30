@@ -228,8 +228,8 @@ impl Aether {
         if crate::offline::enabled() {
             return "\nWeb search: disabled (offline mode; AETHER_OFFLINE=1).\n".into();
         }
-        if self.plan_mode() {
-            return "\nWeb search: disabled (plan mode active).\n".into();
+        if self.read_only_host() {
+            return "\nWeb search: disabled (read-only access active).\n".into();
         }
         let current = settings::load();
         if current.mode == Mode::Local {
@@ -310,7 +310,7 @@ impl Aether {
 
     pub(in crate::aether) fn web_block(&self) -> Option<String> {
         if crate::offline::enabled() { Some(OFFLINE.into()) }
-        else if self.plan_mode() || self.stop.load(Ordering::SeqCst) { Some(CANCELLED.into()) }
+        else if self.read_only_host() || self.stop.load(Ordering::SeqCst) { Some(CANCELLED.into()) }
         else if settings::load().mode == Mode::Local { Some(LOCAL.into()) }
         else { None }
     }
@@ -481,7 +481,7 @@ impl Aether {
 
     /// When a search returned verified public HTTPS sources with an empty or thin summary,
     /// read up to 2 valid pages through the audited `read_page` boundary so the model receives
-    /// substantive content rather than bare URLs. Never runs in Ask/Local/plan/offline/tainted states.
+    /// substantive content rather than bare URLs. Never runs in Ask/Local/read-only/offline/tainted states.
     fn enrich_thin_answer(&self, mut answer: NativeAnswer) -> NativeAnswer {
         if cfg!(test)
             || web_research::is_substantive(&answer.summary)

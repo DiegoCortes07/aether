@@ -142,7 +142,7 @@ impl Aether {
         if !saved { return unavailable(); }
         let (Some(scope), Some(db), Some(turn)) = (self.purpose_scope(text, kind == Some(ProjectOnly)), self.assistant.memory(),
             *self.current_turn_id.lock().unwrap()) else { return unavailable() };
-        if self.plan_mode() && control { return Frame::local("No cambié la memoria: el modo plan es de solo lectura."); }
+        if self.read_only_host() && control { return Frame::local("No cambié la memoria: es un servicio de solo lectura."); }
         if privacy {
             let exclude = kind == Some(OptOut);
             if db.exclude_purposes(&scope, turn, exclude).is_err() { return Frame::local(update::FAILURE); }
@@ -187,7 +187,7 @@ impl Aether {
             let deferred = followup::deferred_inbox_lines(&db, &scope.family, &book);
             return Frame { context: describe::query_with_inbox(&book, &relevant, &deferred, now), project, ..Frame::default() };
         }
-        if control && !visual && !self.plan_mode() {
+        if control && !visual && !self.read_only_host() {
             return Frame::change(self, &db, &scope, &mut book, &clauses, has_non_control, turn, now, selected)
                 .unwrap_or_else(Frame::local);
         }

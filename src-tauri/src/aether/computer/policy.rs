@@ -295,7 +295,7 @@ impl Operation {
     }
     pub(in crate::aether) fn check(&self, a: &Aether, approved: bool) -> Result<(), String> {
         if self.grant.generation != a.computer.generation.load(Ordering::SeqCst)
-            || a.plan_mode()
+            || a.read_only_host()
             || a.stop.load(Ordering::SeqCst)
             || self.grant.route != a.computer_route()
         {
@@ -386,7 +386,7 @@ impl Aether {
     pub(in crate::aether) fn computer_access(&self, engine: &str, model: &str) -> Option<Access> {
         let a = self.computer.active()?;
         let r = &a.grant.route;
-        if self.plan_mode()
+        if self.read_only_host()
             || r.engine != engine
             || r.model != model
             || r.conversation != self.conversation_key()
@@ -417,8 +417,8 @@ impl Aether {
         let Ok(_turn) = self.turn.try_lock() else {
             return "Wait for the current turn to finish.".into();
         };
-        if self.plan_mode() || self.pending.lock().unwrap().is_some() {
-            return "Exit plan mode and resolve pending questions first.".into();
+        if self.read_only_host() || self.pending.lock().unwrap().is_some() {
+            return "Use an interactive chat and resolve pending questions first.".into();
         }
         if let ["allow", code] = words.as_slice() {
             let Some((nonce, expires, grant)) = self.computer.preview.lock().unwrap().take() else {

@@ -18,7 +18,7 @@ Lead with the current decision or preference. Include the recorded reason and bl
 
 The model gets a **Sources** line on turns with relevant reads. It is built from the current turn, not from a fixed number of tools. Use the shortest applicable route; don't call every source. The current availability notice takes precedence over examples in the shared instructions or a cached schema.
 
-Plan mode applies the same availability checks to its read-only catalog. No attached Engram client means no project-memory route, even though the diagnostic `memory_status` may still be available. Listing a configured route does not assert that the service is online, and never grants permission.
+No attached Engram client means no project-memory route, even though the diagnostic `memory_status` may still be available. Listing a configured route does not assert that the service is online, and never grants permission.
 
 | Missing fact | Where to look |
 |---|---|
