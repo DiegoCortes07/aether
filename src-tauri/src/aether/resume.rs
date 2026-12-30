@@ -162,6 +162,14 @@ impl Aether {
                 (Some(mode), text)
             }
         };
+        // An incompatibility is said before the confirmation card: a mode the open host would ignore is refused here,
+        // never after asking the user to confirm a resume that could come back with wider permissions.
+        let check = crate::terminal::protocol::LaunchOptions { permissions: mode.clone(), shared_cargo_target: true, ..Default::default() };
+        if let Some(term) = self.assistant.terminals() {
+            if let Err(err) = term.preflight_launch(saved.program, &check) {
+                return Err(launch::resume_error(saved.program, &err));
+            }
+        }
         let title = saved.title.as_deref().map(|t| clean(t, 80)).filter(|t| !t.trim().is_empty());
         let tag = short(&saved.id);
         let which = title.as_ref().map_or_else(|| tag.clone(), |t| format!("«{t}» ({tag})"));

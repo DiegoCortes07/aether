@@ -155,6 +155,16 @@ pub trait Terminals: Send + Sync {
     /// Read-only preflight check before creating a worktree or confirming a launch: catches `host_stale` /
     /// `host_outdated` up front so a stale terminal host never creates and rolls back a worktree.
     fn preflight_launch(&self, _program: &str, _options: &crate::terminal::protocol::LaunchOptions) -> Result<(), TermError> { Ok(()) }
+    /// What the launch will leave out on a busy host of another build (`LaunchAdaptation`), without blocking it.
+    fn launch_adaptations(&self, _program: &str, _options: &crate::terminal::protocol::LaunchOptions) -> Vec<crate::terminal::protocol::LaunchAdaptation> { Vec::new() }
+    /// Read-only preflight and adaptations together, so a launch screen asks the host once. A host that overrides both
+    /// methods above gets the combined answer; the host link overrides it with its single capability check.
+    fn launch_compatibility(&self, program: &str, options: &crate::terminal::protocol::LaunchOptions) -> crate::terminal::protocol::LaunchCompatibility {
+        crate::terminal::protocol::LaunchCompatibility {
+            blocker: self.preflight_launch(program, options).err(),
+            adaptations: self.launch_adaptations(program, options),
+        }
+    }
     /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
     /// starting one). `None` when it cannot tell, the default.
     fn connected(&self) -> Option<bool> { None }

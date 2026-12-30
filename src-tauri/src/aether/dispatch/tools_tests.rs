@@ -60,6 +60,8 @@ struct Host {
     on_write: Mutex<Option<Reaction>>,
     /// The screen the host draws, when this fake host draws one (`None`: a host older than `screen`).
     screen: Mutex<Option<Vec<String>>>,
+    /// What the host of another build would adapt for a launch, as the read-only compatibility check reports it.
+    compat_adaptations: Mutex<Vec<crate::terminal::protocol::LaunchAdaptation>>,
 }
 type Reaction = Box<dyn FnMut(&Host, &[u8]) + Send>;
 impl Terminals for Host {
@@ -112,6 +114,9 @@ impl Terminals for Host {
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
     fn screen(&self, _: &str) -> Result<Vec<String>, TermError> { self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request) }
+    fn launch_adaptations(&self, _: &str, _: &crate::terminal::protocol::LaunchOptions) -> Vec<crate::terminal::protocol::LaunchAdaptation> {
+        self.compat_adaptations.lock().unwrap().clone()
+    }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
         if self.fail_spawn.load(Ordering::SeqCst) { return Err(TermError::new("spawn_failed", "no")); }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
@@ -236,7 +241,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), web_grant: Mutex::default(), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), spawned_programs: Mutex::new(Default::default()), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), active_polls: AtomicU64::new(0), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), web_grant: Mutex::default(), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listings: AtomicU64::new(0), listed_program: Mutex::new(None), spawned_programs: Mutex::new(Default::default()), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None), compat_adaptations: Mutex::new(vec![]) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -3746,6 +3751,30 @@ fn a_gentle_shell_model_named_without_its_program_is_a_gentle_shell_launch() {
     let view = r.aether.launch_selection().unwrap();
     assert_eq!((view.program.as_str(), view.preferred.as_deref(), view.note), ("gentle-shell", Some("antigravity/gemini-4-neon"), None));
     assert_eq!(failed_rows(&r), Vec::<String>::new());
+}
+
+#[test]
+fn a_launch_adapted_to_another_build_host_says_so_before_the_model_selector() {
+    use crate::terminal::protocol::LaunchAdaptation;
+    let r = rig();
+    *r.host.compat_adaptations.lock().unwrap() = vec![LaunchAdaptation::SharedCargoTarget, LaunchAdaptation::MissionWeb];
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS", "slug": "adapted"}))]);
+    r.aether.say("lanza una misión").unwrap();
+    let view = r.aether.launch_selection().expect("the choice is still open for an adapted launch");
+    let note = view.note.expect("the adaptation is said before choosing the model");
+    assert!(note.contains("otra compilación") && note.contains("Cargo compartido") && note.contains("política web"), "{note}");
+    assert!(note.contains("modelo y el esfuerzo elegidos sí se aplican"), "{note}");
+}
+
+#[test]
+fn a_mission_on_another_build_host_warns_that_the_cli_web_policy_was_adapted() {
+    use crate::terminal::protocol::LaunchAdaptation;
+    let r = rig();
+    *r.host.compat_adaptations.lock().unwrap() = vec![LaunchAdaptation::MissionWeb];
+    let done = dispatch(&r, "adapted-web");
+    assert!(done.starts_with("Hecho.") && done.contains(crate::assistant::actions::launch::WITHOUT_WEB_POLICY), "{done}");
+    assert!(r.t.root.join("proj-worktrees").join("adapted-web").exists(), "the worktree is kept");
 }
 
 #[test]

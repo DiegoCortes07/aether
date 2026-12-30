@@ -78,7 +78,7 @@ Abre la terminal asociada al encargo desde su fila. No es una consola remota de 
 
 Dos aperturas del mismo encargo desde la misma carpeta reutilizan la terminal activa. El host comprueba el enlace y la carpeta antes de crear el proceso, incluso si dos clientes lo solicitan a la vez. Si la carpeta no coincide, rechaza la apertura.
 
-El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Si hay terminales abiertas en un host de otra compilación, se rechaza abrir esta vista sin interrumpir esas terminales ni el encargo remoto.
+El enlace `cloud-<run>` identifica la fila, no concede permiso para escribir. El teclado de la terminal abierta funciona, pero el asistente no puede enviar mensajes ni teclas, y la Bandeja no puede enviar respuestas aunque coincida la pantalla. Si hay terminales abiertas en un host de otra compilación que no anuncie la vista de nube, se rechaza abrir esta vista sin interrumpir esas terminales ni el encargo remoto.
 
 ### Reanudar una sesión desde el chat
 
@@ -90,7 +90,7 @@ Pide «retoma la sesión de cloud9» y AETHER continúa esa sesión en una termi
 | **Cuando no se puede saber** | Gentle Shell, Antigravity y OpenCode (y Codex en Linux) no dejan una señal. Si la sesión escribió en los últimos dos minutos, la rechaza; si no, la tarjeta te avisa de que confirmes solo si la cerraste. |
 | **Carpeta** | La de trabajo real: si la sesión pasó a un worktree, se continúa en su raíz; si solo entró en una subcarpeta del mismo repositorio, donde se abrió. Si el worktree ya no existe, vuelve a donde se abrió y lo dice. Gentle Shell siempre usa la carpeta original, porque en otra crearía una sesión vacía. |
 | **Permisos** | Claude Code y Codex continúan con el último modo que registró la sesión, que la CLI no restaura por sí sola. Puedes pedir que pregunte antes de actuar; AETHER nunca los amplía. Si la sesión no dice su modo, o es uno que la CLI ya no admite, continúa pidiendo permiso. Los demás programas usan su propia configuración. |
-| **Host de otra compilación** | Si tiene terminales abiertas, no reanuda una sesión de Claude Code o Codex: ignoraría el modo de permisos. |
+| **Host de otra compilación** | Si tiene terminales abiertas y no anuncia la compatibilidad con modos de permisos, no reanuda una sesión de Claude Code o Codex: ignoraría el modo de permisos. |
 
 Las sesiones de subagentes no se reanudan por separado. `/restart` no cambia: reinicia una terminal de AETHER y usa los permisos predeterminados del programa.
 
@@ -119,9 +119,11 @@ La ficha local de cada misión conserva también la identidad de su terminal (id
 
 El registro no contiene pantalla, tarea ni credenciales adicionales; se borra junto con la ficha al limpiar la memoria o superar el límite de 64 misiones. Es información de presentación, no una autorización para dirigir la terminal, repetir el encargo o integrar una rama.
 
-**Gentle Shell conserva el perfil, el modelo y el esfuerzo elegidos** aunque haya terminales abiertas en otra compilación. Aether comprueba que el host autenticado use el protocolo v2 e informe su compilación. Envía las opciones por esa misma conexión, sin reiniciar el host ni reenviar el inicio si se desconecta. Si el host está ocupado y no acredita compatibilidad, no inicia la sesión ni cierra las existentes.
+**Un host de otra compilación sigue sirviendo para iniciar agentes.** El `hello` de un host v2 informa además `features` (por ejemplo `missionWeb`, `permissions`, `sharedCargoTarget`, `gentleChoices`, `opencodeModel`, `cloudView`), un campo aditivo que los clientes anteriores ignoran. El cliente decide por capacidades y no por igualdad de `HOST_BUILD_ID`: un host de una compilación más nueva que anuncie la capacidad se usa tal cual, y uno de otra compilación solo se sustituye si está inactivo. Nunca se cierran terminales activas.
 
-OpenCode y los modos de permisos siguen exigiendo la compilación actual. Si no se puede compartir el directorio de Cargo, Aether puede reintentar sin compartirlo, con las mismas opciones de Gentle Shell.
+**El modelo y el esfuerzo elegidos se aplican en cualquier host v2**, también en uno ocupado de otra compilación. La comprobación previa (`preflight_launch`) usa la misma matriz de capacidades que el inicio real: las incompatibilidades que no se pueden degradar (OpenCode, la vista de nube, Gentle Shell sin su handoff y los modos de permisos al reanudar) se detectan antes de mostrar el selector de modelo o de confirmar, no después de crear y deshacer un worktree.
+
+Si el host ocupado no anuncia una capacidad degradable, el inicio se adapta sin cerrar sus terminales y el selector lo avisa antes de elegir: sin el directorio de Cargo compartido el agente compila en su propio target, y sin `missionWeb` la CLI no recibe la política web (la tarea sí conserva la instrucción de la política web y el resultado de la misión lo avisa). En ambos reintentos se conservan el modelo, el esfuerzo y el perfil elegidos. Gentle Shell conserva además el perfil, el modelo y el esfuerzo elegidos por su handoff en hosts v2 etiquetados, enviándolos por la misma conexión sin reiniciar el host ni reenviar el inicio si se desconecta.
 
 El host publica información de conexión local bajo el directorio de datos de terminales, negocia `PROTOCOL_VERSION` y conserva la lista de sesiones. El cliente normal crea o conecta al host; un cliente de solo vista (`existing`) nunca inicia un reemplazo. Al desconectarse un cliente, el host y las sesiones siguen activos. Cuando no quedan procesos vivos ni clientes conectados, el host termina después de su intervalo de inactividad.
 

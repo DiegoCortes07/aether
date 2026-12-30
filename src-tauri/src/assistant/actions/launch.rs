@@ -7,7 +7,7 @@
 use super::{spawnable, Terminals};
 use crate::assistant::{clean, models};
 use crate::terminal::gentle_profiles;
-use crate::terminal::protocol::{self, LaunchOptions, ProgramInfo, TermError, PROGRAM_TEST_SHELL};
+use crate::terminal::protocol::{self, LaunchAdaptation, LaunchOptions, ProgramInfo, TermError, PROGRAM_TEST_SHELL};
 
 const GENTLE_SHELL: &str = "gentle-shell";
 const OPENCODE: &str = "opencode";
@@ -314,6 +314,36 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
 /// What follows a start that ran without the shared Cargo directory: the host of the terminals is of another AETHER build.
 pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido: el host de terminales es de otra compilación de AETHER. Compilará en su propio target; las terminales abiertas no se modificaron.";
 
+/// What follows a mission whose CLI web policy the busy host of another build could not apply: the task still carries it.
+pub const WITHOUT_WEB_POLICY: &str = "El host de terminales es de otra compilación de AETHER y no aplica la política web en la CLI; la tarea sí indica la política web. Las terminales abiertas no se modificaron.";
+
+/// What a launch on a busy host of another build will leave out, said before the model selector: the chosen model and
+/// effort still apply, and the open terminals are never touched.
+pub fn adaptation_note(adaptations: &[LaunchAdaptation]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if adaptations.contains(&LaunchAdaptation::SharedCargoTarget) {
+        parts.push("usará su propio target en vez del directorio de Cargo compartido");
+    }
+    if adaptations.contains(&LaunchAdaptation::MissionWeb) {
+        parts.push("no aplicará la política web en la CLI (la tarea sí indica la política web)");
+    }
+    let list = match parts.as_slice() {
+        [] => "se adapta a lo que el host puede aplicar".to_owned(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a} y {b}"),
+        many => format!("{} y {}", many[..many.len() - 1].join(", "), many[many.len() - 1]),
+    };
+    format!("El host de terminales abierto es de otra compilación de AETHER y tiene terminales activas: este inicio {list}. El modelo y el esfuerzo elegidos sí se aplican; no se cerraron esas terminales.")
+}
+
+/// Why a launch cannot happen on the open busy host, said before the model selector instead of after a worktree.
+pub fn host_incompatibility_note(program: &str, err: &TermError) -> String {
+    if program == GENTLE_SHELL && matches!(err.code.as_str(), "host_stale" | "host_outdated") {
+        return "El host de terminales no confirma compatibilidad con las opciones elegidas para Gentle Shell. No se inició otra terminal ni se cerraron las que ya estaban activas; puedes elegir otro agente.".into();
+    }
+    format!("El host de terminales abierto no puede iniciar este agente y tiene terminales activas; no se cerraron. Puedes elegir otro agente. ({})", clean(&err.message, 240))
+}
+
 /// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
 pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
     start_noted(term, program, cwd, title, launch).map(|(id, _)| id)
@@ -337,15 +367,21 @@ fn with_shared_cargo(launch: &LaunchOptions, attempt: impl Fn(&LaunchOptions) ->
     }
 }
 
-/// Continues the saved session `session` (`resume_agent`), also saying whether it runs without the shared Cargo directory.
-/// A host that cannot carry its permission mode refuses: the session is never continued with another one.
-pub fn start_saved(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions, session: &str) -> Result<(String, bool), String> {
-    with_shared_cargo(launch, |o| term.spawn_resume(program, cwd, title, session, o)).map_err(|e| match e.code.as_str() {
+/// Why a saved session cannot continue on the open host: a host that cannot carry its permission mode refuses, because
+/// the session is never continued with another one.
+pub fn resume_error(program: &str, e: &TermError) -> String {
+    match e.code.as_str() {
         "host_stale" => format!("No reanudé la sesión: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que {} arrancaría con otros permisos que los de la tarjeta. Cierra esas terminales y vuelve a pedirlo.", label(program)),
         "host_outdated" if !e.message.contains("activa") => "No reanudé la sesión: el host de terminales es de una versión anterior. Cierra sus terminales, vuelve a abrir AETHER y pídelo otra vez.".into(),
         "resume_unsupported" | "bad_resume" => format!("No reanudé la sesión: {} no puede continuarla desde AETHER.", label(program)),
-        _ => spawn_error(program, &e),
-    })
+        _ => spawn_error(program, e),
+    }
+}
+
+/// Continues the saved session `session` (`resume_agent`), also saying whether it runs without the shared Cargo directory.
+/// A host that cannot carry its permission mode refuses: the session is never continued with another one.
+pub fn start_saved(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions, session: &str) -> Result<(String, bool), String> {
+    with_shared_cargo(launch, |o| term.spawn_resume(program, cwd, title, session, o)).map_err(|e| resume_error(program, &e))
 }
 
 /// `start`, continuing the agent session `resume` when one is given (`/restart`). A host that cannot continue it refuses;

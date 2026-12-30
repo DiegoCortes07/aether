@@ -3860,7 +3860,9 @@ impl Aether {
                         let launched = match &op { Op::Dispatch(m) => Some(&**m), Op::Delegate(m) => Some(&m.mission), _ => None };
                         if let Some(m) = launched {
                             // Only the ordinary, task-bearing success is already covered by the card.
-                            if !m.task.is_empty() && !m.plan.is_folder() && !msg.contains(crate::assistant::actions::launch::WITHOUT_SHARED_CARGO) {
+                            if !m.task.is_empty() && !m.plan.is_folder()
+                                && !msg.contains(crate::assistant::actions::launch::WITHOUT_SHARED_CARGO)
+                                && !msg.contains(crate::assistant::actions::launch::WITHOUT_WEB_POLICY) {
                                 self.emit_console_block(|| ConsoleMessage::LaunchEcho { id: m.id.clone(), text: text.clone() });
                             }
                         }
