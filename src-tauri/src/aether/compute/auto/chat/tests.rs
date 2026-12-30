@@ -2,11 +2,15 @@ use super::*;
 use crate::aether::{
     compute::auto::tests::{git, lab, Cloud, VM},
     direct::Direct,
+    dispatch::worktree,
+    edit::handoff::{Handoff, HandoffBrief, HandoffStore},
+    mission_web::Policy,
+    workspace::SystemRunner,
     worktree_tools::tests::{harness_over, Harness},
 };
-use crate::persistence::AutonomySettings;
+use crate::persistence::{AutonomySettings, MissionBrief};
 use serde_json::json;
-use std::fs;
+use std::{fs, sync::Mutex};
 
 /// The chat of a new Aether over the data of another one, with a simulated VM at the other end.
 fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness {
@@ -115,6 +119,110 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert!(h.aether.history().iter().any(|turn| turn.role == "aether" && turn.text.contains("sin unir a nada")));
 }
 
+const ERRAND: &str = "29108f";
+const HANDOFFS: &str = "agent_handoff";
+
+/// Where this PC keeps its handoffs, beside the project.
+fn handoffs(cloud: &Cloud) -> HandoffStore { HandoffStore::new(cloud.pc.parent().unwrap().join("state")) }
+
+/// A mission with its handoff proposed in the chat: its launch screen is open and nothing is chosen.
+fn proposed(h: &Harness, cloud: &Cloud, context: &str) -> crate::aether::LaunchSelection {
+    let plan = worktree::plan(&SystemRunner, &cloud.pc, "parser", ERRAND).unwrap();
+    *h.aether.handoff_store.lock().unwrap() = Some(handoffs(cloud));
+    h.aether.enable_launch_selection();
+    let brief = h.aether.ground_brief(HandoffBrief { objective: "Arregla el parser".into(), context: context.into(), ..Default::default() }, &plan);
+    let mission = MissionRequest {
+        id: ERRAND.into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "lo pediste".into(), task: "Arregla el parser".into(),
+        note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(), web_policy: Policy::No,
+    };
+    match h.aether.ask_delegation(mission, brief, Vec::new(), Some("Que alguien arregle el parser"), Vec::new()) {
+        ToolOutcome::Ask(_) => h.aether.launch_selection().expect("the launch screen"),
+        ToolOutcome::Result(why) => panic!("{why}"),
+    }
+}
+
+/// 2026-12-29: «necesito que al igual que funciona en mi pc local, se pueda enviar handoffs de lo mas normal».
+#[test]
+fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    cloud.states.set(vec![(0, "completed")]);
+    let started = Arc::new(Mutex::new(None::<String>));
+    let (far, kept) = (cloud.clone(), started.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_start" { *kept.lock().unwrap() = body["spec"].as_str().map(str::to_owned); }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+
+    let view = proposed(&h, &cloud, "Falla con «comillas»\ny con dos líneas");
+    assert!(view.cloud_available, "{:?}", view.cloud_note);
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap();
+    assert!(question.contains("lanzar Claude con su handoff en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
+    let shown = card(&h);
+    assert!(shown.contains("Tarea para Claude: Arregla el parser") && shown.contains("Handoff que sale de este PC: "), "{shown}");
+    assert!(!sent(&cloud) && h.aether.launch_selection().is_none());
+
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)"), "{said}");
+    idle(&h);
+    let wire = started.lock().unwrap().take().expect("the agent started");
+    let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
+    let handoff = spec.task();
+    for text in ["## objective\n\nArregla el parser\n", "Falla con «comillas»\ny con dos líneas", "Que alguien arregle el parser", "parte de `main` en el commit `", "sin crear ramas ni hacer commits"] {
+        assert!(handoff.contains(text), "«{text}» is missing in {handoff}");
+    }
+    assert!(shown.contains(&format!("Handoff completo: {handoff}")), "what was approved is what arrived: {shown}");
+    assert!(!handoff.contains(cloud.pc.to_str().unwrap()) && !handoff.contains(&format!("aether/parser-{ERRAND}")), "{handoff}");
+    // Nothing was prepared in this PC for a mission that is not in it.
+    assert!(h.aether.missions.lock().unwrap().is_empty() && !handoffs(&cloud).path_for(ERRAND).unwrap().exists());
+    assert_eq!(git(&cloud.pc, &["branch", "--list", "aether/*"]), "");
+}
+
+#[test]
+fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
+    let (h, cloud, _) = rig();
+    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap_err();
+    let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
+    assert!(why.contains("no recibe handoffs") && why.contains("no se envió nada") && !why.starts_with("refused"), "{why}");
+
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    let view = proposed(&h, &cloud, "Falla con tildes");
+    cloud.commit("README.md", "dos\n", "Segundo commit");
+    let why = refused(&view);
+    assert!(why.contains("parte del commit") && why.contains("en este PC"), "{why}");
+
+    let view = proposed(&h, &cloud, "Falla con tildes");
+    h.aether.set_plan_mode(true);
+    assert_eq!(refused(&view), PLAN_REFUSAL);
+    assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn a_task_that_points_to_a_handoff_of_this_pc_takes_its_text_along() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(HANDOFFS);
+    let store = handoffs(&cloud);
+    *h.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    let handoff = Handoff::build_unrecorded(HandoffBrief { objective: "Arregla el parser".into(), context: "Falla con tildes".into(), ..Default::default() }, &cloud.pc, None).unwrap();
+    let path = store.write(&cloud.pc, ERRAND, &handoff).unwrap();
+    let task = |more: &str| json!({"action":"agent","agent":"claude","task":format!("Lee primero el handoff: {}{more}", path.display())});
+    // Only the handoffs of AETHER's own missions are read, and the machine is not asked for one it would not understand.
+    assert!(matches!(direct(&h, &cloud, task("")), Direct::Refused(why) if why.contains("no está entre las misiones de AETHER")));
+    assert!(cloud.seen.borrow().is_empty());
+
+    h.memory.mission_brief_save(&MissionBrief {
+        id: ERRAND.into(), created_ms: 1, slug: "parser".into(), branch: format!("aether/parser-{ERRAND}"), worktree: "app-worktrees/parser".into(),
+        objective: "Arregla el parser".into(), why: None,
+    }).unwrap();
+    asked(&h, &cloud, task(" y empieza por las pruebas"));
+    let shown = card(&h);
+    for text in ["Tarea para Claude: Arregla el parser", "Falla con tildes", "ahora lo recibes en otra máquina", "el usuario añadió: y empieza por las pruebas"] {
+        assert!(shown.contains(text), "«{text}» is missing in {shown}");
+    }
+    assert!(!sent(&cloud));
+}
+
 #[test]
 fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
     let (h, cloud, _) = rig();
@@ -129,7 +237,7 @@ fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
     h.aether.set_plan_mode(true);
     cloud.seen.take();
     for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"}), json!({"action":"terminal"}),
-        json!({"action":"repair","agent":"claude","id":"1234abcd"})] {
+        json!({"action":"repair","agent":"claude","id":"1234abcd"}), json!({"action":"files"})] {
         assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
     }
     let status = answered(&h, &cloud, json!({"action":"status"}));
@@ -190,16 +298,109 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     h.aether.say("sí").unwrap();
     let text = notice(&h, "no terminó bien en la nube");
     assert!(text.contains("cannot find value") && text.contains("FALLÓ rust"), "{text}");
-    assert!(text.contains("Codex, Claude, Antigravity o Gentle Shell") && text.contains("elige"), "{text}");
+    assert!(text.contains("Codex, Claude, Antigravity, OpenCode o Gentle Shell") && text.contains("elige"), "{text}");
     idle(&h);
     assert_eq!(audited(&h), [("failed".to_owned(), true)]);
 
     cloud.states.set(vec![(0, "completed")]);
-    assert!(asked(&h, &cloud, json!({"action":"build"})).contains("compilar en tu máquina"));
+    assert!(asked(&h, &cloud, json!({"action":"build","level":"release"})).contains("compilar en tu máquina"));
+    assert!(card(&h).contains("Linux"));
     assert!(card(&h).contains("Código que sale de este PC: nada: la máquina ya tiene ese commit"));
     h.aether.say("sí").unwrap();
     let text = notice(&h, "Los 5 programas están en");
     assert!(text.contains(data.to_str().unwrap()), "{text}");
+    idle(&h);
+    let db = Store::open(&data).unwrap();
+    let run = jobs(&db, Some(&cloud.project)).unwrap().into_iter()
+        .find(|r| r.plan.run.recipe.name == "release").unwrap();
+    let dir = crate::aether::compute::transfers::directory(&db, &run).unwrap();
+    cloud.seen.take();
+    let list = answered(&h, &cloud, json!({"action":"files"}));
+    assert!(list.contains(&run.id()[..12]) && list.contains("Linux"), "{list}");
+    let files = || answered(&h, &cloud, json!({"action":"files","id":&run.id()[..12]}));
+    let local = files();
+    assert!(local.contains(dir.to_str().unwrap()) && local.contains("5/5"), "{local}");
+    let binary = dir.join("aether-tui");
+    fs::write(&binary, b"edited").unwrap();
+    let changed = files();
+    assert!(changed.contains("aether-tui: modificado") && !changed.contains(dir.to_str().unwrap()), "{changed}");
+    assert_eq!(fs::read(&binary).unwrap(), b"edited");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn windows_build_needs_a_capable_vm_and_the_same_clean_version_at_confirmation() {
+    let (h, cloud, _) = rig();
+    let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    let build = json!({"action":"build","level":"release-windows"});
+    assert!(matches!(direct(&h, &cloud, build.clone()), Direct::Refused(why) if why.contains("Windows")));
+    assert!(!sent(&cloud));
+    cloud.caps.borrow_mut().push("release_windows");
+    cloud.seen.take();
+    fs::write(cloud.pc.join("notes.txt"), "uncommitted").unwrap();
+    assert!(matches!(direct(&h, &cloud, build.clone()), Direct::Refused(why) if why.contains("commit")));
+    assert!(cloud.seen.borrow().is_empty());
+    fs::remove_file(cloud.pc.join("notes.txt")).unwrap();
+    let question = asked(&h, &cloud, build);
+    assert!(question.contains("Windows") && card(&h).contains(&commit), "{question}");
+    cloud.commit("notes.txt", "new\n", "Otra revisión");
+    cloud.seen.take();
+    h.aether.say("sí").unwrap();
+    notice(&h, "cambió la versión");
+    idle(&h);
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn windows_build_returns_only_the_selected_commit_as_five_local_exes() {
+    use aether_run::windows_release;
+    let (h, cloud, data) = rig();
+    let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    cloud.caps.borrow_mut().push(windows_release::CAPABILITY);
+    cloud.states.set(vec![(0, "completed")]);
+    // A minimal AMD64 PE fixture, never executed.
+    let mut exe = vec![0u8; 1024];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[60] = 64;
+    exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    for (i, byte) in [(70,1), (84,240), (86,2), (88,11), (89,2), (105,16),
+        (341,16), (345,2), (349,2), (367,32)] { exe[i] = byte; }
+    let mut encoded = machines::b64_encode(&exe);
+    while encoded.len() % 4 != 0 { encoded.push('='); }
+    let digest = aether_run::sha256(&exe);
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_, machine, body| {
+        far.now.set(now_ms());
+        let mut reply = far.reply(machine, body)?;
+        if body["op"] == "recv" {
+            assert!(windows_release::FILES.contains(&body["file"].as_str().unwrap()));
+            let chunk = &mut reply["result"];
+            chunk["data_b64"] = json!(encoded);
+            chunk["chunk_bytes"] = json!(1024);
+            chunk["total_bytes"] = json!(1024);
+            chunk["sha256"] = json!(digest);
+            chunk["chunk_sha256"] = json!(digest);
+        }
+        Ok(reply)
+    }));
+    let args = if cfg!(windows) { json!({"action":"build"}) } else { json!({"action":"build","level":"release-windows"}) };
+    asked(&h, &cloud, args);
+    assert!(!sent(&cloud));
+    h.aether.say("sí").unwrap();
+    let done = notice(&h, "aether-tui.exe");
+    idle(&h);
+    let db = Store::open(&data).unwrap();
+    let records = jobs(&db, Some(&cloud.project)).unwrap();
+    let [r] = records.as_slice() else { panic!("one build") };
+    assert_eq!(r.plan.run.recipe.name, windows_release::RECIPE);
+    assert_eq!(r.plan.run.source_sha, commit);
+    assert!(done.contains(&r.id()[..12]) && done.contains("Windows"), "{done}");
+    let dir = crate::aether::compute::transfers::directory(&db, r).unwrap();
+    for file in windows_release::FILES { assert_eq!(fs::read(dir.join(file)).unwrap(), exe); }
+    cloud.seen.take();
+    let local = answered(&h, &cloud, json!({"action":"files","id":r.id()}));
+    assert!(local.contains("Windows") && local.contains("5/5") && local.contains(dir.to_str().unwrap()), "{local}");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
 }
 
 // A repair is a fresh, explicitly chosen agent job, not a retry of the compiler.
@@ -221,9 +422,12 @@ fn failed_release() -> (Harness, Arc<Cloud>, PathBuf, String, String) {
 }
 
 #[test]
-fn a_failed_build_offers_all_four_profiles_but_never_assigns_one() {
+fn a_failed_build_offers_all_profiles_but_never_assigns_one() {
     let (h, cloud, _, id, commit) = failed_release();
-    for (profile, name) in [("codex", "Codex"), ("claude", "Claude"), ("antigravity", "Antigravity"), ("gentle-shell", "Gentle Shell")] {
+    for (profile, name) in [
+        ("codex", "Codex"), ("claude", "Claude"), ("antigravity", "Antigravity"),
+        ("opencode", "OpenCode"), ("gentle-shell", "Gentle Shell"),
+    ] {
         let q = asked(&h, &cloud, json!({"action":"repair","id":id,"agent":profile}));
         let preview = card(&h);
         assert!(q.contains(name) && preview.contains(&format!("Tarea para {name}:")), "{preview}");
@@ -357,6 +561,11 @@ fn a_job_that_was_left_open_is_taken_up_again_when_someone_asks() {
     assert!(status.contains(&format!("terminó; su trabajo está en la rama {branch}")) && !status.contains("Sigo pendiente"), "{status}");
     // Asking for it again brings nothing twice, and does not need the machine.
     cloud.states.set(vec![(0, "off")]);
+    cloud.seen.take();
+    let files = answered(&h, &cloud, json!({"action":"files","id":&r.id()[..8]}));
+    let path = h.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    assert!(files.contains(&branch) && files.contains(path.to_str().unwrap()), "{files}");
+    assert!(cloud.seen.borrow().is_empty() && h.aether.background.running().is_empty());
     answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
     notice(&h, "ya estaba en la rama");
     idle(&h);
@@ -517,7 +726,9 @@ fn result_cannot_adopt_manual_work() {
     let branches = git(&cloud.pc, &["branch", "--list"]);
     fs::remove_file(Origin::path(&db, run.id())).unwrap();
     cloud.seen.take();
-    for args in [json!({"action":"result","id":run.id()}), json!({"action":"result"})] {
+    let list = answered(&h, &cloud, json!({"action":"files"}));
+    assert!(!list.contains(&run.id()[..8]));
+    for args in [json!({"action":"result","id":run.id()}), json!({"action":"result"}), json!({"action":"files","id":run.id()})] {
         assert_eq!(direct(&h, &cloud, args), Direct::Refused("no encontré la autorización del chat para recoger ese trabajo. Consulta el resultado con /llevar o /compilar según corresponda".into()));
         assert!(cloud.seen.borrow().is_empty());
         assert!(h.aether.background.running().is_empty());
@@ -553,4 +764,647 @@ fn only_a_positive_finished_visit_has_something_new_to_deliver() {
     }
     assert_eq!(visits::parse(json!({"state":"completed","visit":0})).unwrap().complete(), None);
     assert_eq!(visits::parse(json!({"state":"completed","visit":2})).unwrap().complete(), Some(2));
+}
+
+fn delivery_temp_base() -> PathBuf {
+    let sys = std::env::temp_dir();
+    let base = if crate::assistant::lookups::denied_anywhere(&sys) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("chat-delivery-tests")
+    } else {
+        sys
+    };
+    base.join(format!("aether-chat-deliv-{}", uuid::Uuid::new_v4()))
+}
+
+fn open_aether_delivery(cloud: &Arc<delivery::tests::DeliveryCloud>, add_root: bool) -> Harness {
+    let memory = Arc::new(Memory::open(&cloud.data_dir.join("memory.db")).unwrap());
+    memory.set_settings(&AutonomySettings::default(), 1).unwrap();
+    if add_root {
+        memory.aether_add_root(&cloud.pc.to_string_lossy(), 2).unwrap();
+    }
+    let h = harness_over(&[r#"{"say":"ok"}"#], memory);
+    let _ = h.aether.me.set(Arc::downgrade(&h.aether));
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    h
+}
+
+fn delivery_rig() -> (Harness, Arc<delivery::tests::DeliveryCloud>) {
+    let (cloud, db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    drop(db);
+    let cloud = Arc::new(cloud);
+    let h = open_aether_delivery(&cloud, true);
+    (h, cloud)
+}
+
+fn direct_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, mut args: Value) -> Direct {
+    args["folder"] = json!(cloud.pc);
+    h.aether.run_direct(&Call { tool: TOOL.into(), args }).unwrap()
+}
+
+fn asked_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, args: Value) -> String {
+    match direct_deliv(h, cloud, args) { Direct::Asked(q) => q, other => panic!("{other:?}") }
+}
+
+fn answered_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, args: Value) -> String {
+    match direct_deliv(h, cloud, args) { Direct::Answer(text) => text, other => panic!("{other:?}") }
+}
+
+fn delivery_audited(h: &Harness) -> Vec<(String, bool)> {
+    h.memory.audit_list(20).into_iter()
+        .filter(|row| row.action_kind == delivery::AUDIT)
+        .map(|row| (row.execution_status, row.approved_by_user))
+        .collect()
+}
+
+fn last_confirm_event(h: &Harness) -> (String, Vec<ConfirmPart>, Vec<String>) {
+    h.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Confirm { title, parts, danger, .. } => Some((title.clone(), parts.clone(), danger.clone())),
+        _ => None,
+    }).expect("expected Confirm event")
+}
+
+#[test]
+fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() {
+    let (h, cloud) = delivery_rig();
+    h.memory.cloud_enable_for_test(&cloud.pc);
+    assert!(h.memory.cloud_git_only(&cloud.pc));
+    cloud.add_worktree_branch("feat-a", "src/a.rs", "pub fn a() {}\n", "Add a");
+    cloud.add_worktree_branch("feat-b", "src/b.rs", "pub fn b() {}\n", "Add b");
+
+    let args = json!({
+        "action": "deliver",
+        "branches": ["feat-a", "feat-b"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "claude",
+        "max_repairs": 3,
+        "deliver_binaries": true,
+        "integrate_target": true
+    });
+    let question = asked_deliv(&h, &cloud, args.clone());
+    assert!(question.contains("feat-a, feat-b") && question.contains("main") && question.contains("¿Lo hago?"), "{question}");
+
+    let (title, parts, danger) = last_confirm_event(&h);
+    assert_eq!(title, delivery::AUDIT);
+    assert!(danger.is_empty(), "delivery uses one typed sí confirmation without MAX_PHRASE danger: {danger:?}");
+    let rendered = parts.iter().map(|p| format!("{}: {}", p.label, p.text)).collect::<Vec<_>>().join("\n");
+    for expected in [
+        "Ramas incluidas: feat-a",
+        "feat-b",
+        "Destino local: main",
+        "Validación en la nube: Windows x64 (.exe) + Linux x64",
+        "Reparación automática: Claude",
+        "hasta 3 intento(s)",
+        "Entregables: binarios verificados (SHA-256)",
+        "commit verificado integrado en rama destino (CAS)",
+        "Si autorizas:",
+        "Nunca ejecuta git push",
+    ] {
+        assert!(rendered.contains(expected), "missing «{expected}» in card:\n{rendered}");
+    }
+
+    // Voice confirmation must be refused (`typed_only() == true`).
+    h.aether.say_with("sí", true).unwrap();
+    assert!(cloud.seen.borrow().iter().all(|op| !op.starts_with("start ") && !op.starts_with("put ")));
+    assert!(delivery_audited(&h).is_empty());
+    assert!(h.aether.background.running().is_empty());
+
+    // Declining clears the proposal cleanly without side effects.
+    asked_deliv(&h, &cloud, args.clone());
+    h.aether.say("no").unwrap();
+    assert!(delivery_audited(&h).is_empty());
+
+    // Plan mode refuses `deliver` without touching the VM.
+    h.aether.set_plan_mode(true);
+    cloud.seen.take();
+    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn cloud_delivery_end_to_end_multi_branch_with_repair_delivers_binaries_and_advances_main() {
+    let (h, cloud) = delivery_rig();
+    h.memory.cloud_enable_for_test(&cloud.pc);
+    let (_wt_a, _tip_a) = cloud.add_worktree_branch("feat-alpha", "src/alpha.rs", "pub fn alpha() -> i32 { broken }\n", "Add alpha");
+    let (_wt_b, _tip_b) = cloud.add_worktree_branch("feat-beta", "src/beta.rs", "pub fn beta() -> i32 { 2 }\n", "Add beta");
+
+    cloud.build_behavior.set(Some(Arc::new(|recipe, _, attempt| {
+        assert_eq!(recipe, delivery::RECIPE);
+        if attempt == 0 {
+            ("failed", "error[E0425]: cannot find value `broken` in this scope\n  --> src/alpha.rs:1:25\n".into())
+        } else {
+            ("ok", String::new())
+        }
+    })));
+    cloud.agent_behavior.set(Some(Arc::new(|_, _, handoff, _| {
+        assert!(handoff.contains("E0425") && handoff.contains("src/alpha.rs"), "{handoff}");
+        vec![("src/alpha.rs".into(), "pub fn alpha() -> i32 { 1 }\n".into())]
+    })));
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-alpha", "feat-beta"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "claude",
+        "max_repairs": 3,
+        "deliver_binaries": true,
+        "integrate_target": true
+    }));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:") && started.contains("puedes seguir hablándome"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert_eq!(delivery_audited(&h), [("ok".to_owned(), true)]);
+    assert_eq!(cloud.build_calls.get(), 2);
+    assert_eq!(cloud.agent_calls.get(), 1);
+    assert!(done.contains("Reparaciones en la nube: 1 ronda(s), 1 commit(s) generados."), "{done}");
+    assert!(done.contains("Binarios Windows x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Git integrado: refs/heads/main"), "{done}");
+
+    // Wire `AgentSpec` sent to the VM repair agent must have `repair: true`.
+    let specs = cloud.captured_agent_specs.borrow();
+    assert_eq!(specs.len(), 1);
+    let spec = aether_run::agent::AgentSpec::parse(specs[0].as_bytes()).unwrap();
+    assert!(spec.repair, "VM advertises agent_repair so spec.repair must be true");
+
+    // Local `main` advanced via CAS to the verified commit containing both branches + repair.
+    assert_eq!(git(&cloud.pc, &["show", "main:src/alpha.rs"]), "pub fn alpha() -> i32 { 1 }");
+    assert_eq!(git(&cloud.pc, &["show", "main:src/beta.rs"]), "pub fn beta() -> i32 { 2 }");
+
+    // Offline `files` lists and verifies all 10 downloaded binaries with ZERO VM traffic.
+    let db = Store::open(&cloud.data_dir).unwrap();
+    let deliveries = delivery::delivery_status(&db, &cloud.project, None).unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let deliv_id = deliveries[0].delivery_id.clone();
+    drop(db);
+
+    cloud.seen.take();
+    let list = answered_deliv(&h, &cloud, json!({"action": "files"}));
+    assert!(list.contains(&deliv_id[..12]) && list.contains("entrega feat-alpha, feat-beta -> main"), "{list}");
+    let verified_files = answered_deliv(&h, &cloud, json!({"action": "files", "id": &deliv_id[..12]}));
+    assert!(verified_files.contains("Copias que coinciden con la descarga: 5/5."), "{verified_files}");
+    assert!(verified_files.contains("aether-tui.exe: SHA-256 coincide"), "{verified_files}");
+    assert!(verified_files.contains("aether-tui: SHA-256 coincide"), "{verified_files}");
+    assert!(cloud.seen.borrow().is_empty(), "files must remain strictly offline");
+
+    // `status` shows the delivery section and never leaks internal child build/repair runs into standalone jobs.
+    let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains("Entregas en la nube de este proyecto"), "{status}");
+    assert!(status.contains(&deliv_id[..8]) && status.contains("completada"), "{status}");
+    assert!(!status.contains("Trabajos de este proyecto"), "internal child runs must not appear as standalone jobs: {status}");
+}
+
+#[test]
+fn cloud_delivery_supports_single_branch_and_custom_non_main_target() {
+    let (h, cloud) = delivery_rig();
+    let main_before = git(&cloud.pc, &["rev-parse", "refs/heads/main"]);
+    git(&cloud.pc, &["branch", "develop", "main"]);
+    let wt_solo = cloud.temp.0.join("wt-feat-solo");
+    git(&cloud.pc, &["worktree", "add", "-b", "feat-solo", wt_solo.to_str().unwrap(), "develop"]);
+    cloud.commit_in(&wt_solo, "src/solo.rs", "pub fn solo() -> bool { true }\n", "Add solo");
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-solo"],
+        "target": "develop",
+        "platforms": ["linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:") && started.contains("develop"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert_eq!(cloud.agent_calls.get(), 0);
+    assert!(done.contains("Git integrado: refs/heads/develop"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(!done.contains("Binarios Windows x64"), "{done}");
+    assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before, "main must stay untouched");
+    assert_eq!(git(&cloud.pc, &["show", "develop:src/solo.rs"]), "pub fn solo() -> bool { true }");
+}
+
+#[test]
+fn cloud_delivery_status_result_files_cancel_and_restart_resumption() {
+    // Sub-scenario A: live status, pending result, and cancel by ID while running.
+    let (h, cloud) = delivery_rig();
+    let main_before = git(&cloud.pc, &["rev-parse", "refs/heads/main"]);
+    cloud.add_worktree_branch("feat-live", "src/live.rs", "pub fn live() {}\n", "Add live");
+    cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-live"],
+        "target": "main",
+        "platforms": ["linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+    h.aether.say("sí").unwrap();
+    until("delivery build polls status", || {
+        cloud.seen.borrow().iter().any(|op| op == "status nube-compila").then_some(())
+    });
+
+    let db = Store::open(&cloud.data_dir).unwrap();
+    let deliv_id = delivery::delivery_status(&db, &cloud.project, None).unwrap()[0].delivery_id.clone();
+    drop(db);
+
+    let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains(&deliv_id[..8]) && status.contains("compilando y pasando pruebas en la nube"), "{status}");
+
+    let pending = answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    assert!(pending.contains("Todavía no: sigo con la entrega") && pending.contains(&deliv_id[..8]), "{pending}");
+
+    let cancel_q = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &deliv_id[..8]}));
+    assert!(cancel_q.contains("parar la entrega") && cancel_q.contains(&deliv_id[..8]), "{cancel_q}");
+    let cancelled = h.aether.say("sí").unwrap().reply;
+    assert!(cancelled.contains("Paré la entrega") && cancelled.contains(&deliv_id[..8]), "{cancelled}");
+    idle(&h);
+    assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before);
+    let cancel_notices = h.events.lock().unwrap().iter()
+        .filter(|e| matches!(e, AetherEvent::Say { text, .. } if text.contains("cancelada")))
+        .count();
+    assert_eq!(cancel_notices, 0, "cancellation is announced once by the cancel reply, never twice");
+    assert!(answered_deliv(&h, &cloud, json!({"action": "status"})).contains("cancelada"));
+
+    // Sub-scenario B: restart resumption without re-confirmation.
+    let (cloud2, mut db2) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    let cloud2 = Arc::new(cloud2);
+    cloud2.add_worktree_branch("feat-restart", "src/restart.rs", "pub fn resumed() -> bool { true }\n", "Add restart");
+    cloud2.now.set(now_ms());
+    cloud2.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+    cloud2.closing.set(true);
+
+    let repo2 = Checkout::new(&SystemRunner, &cloud2.pc);
+    let mut req2 = delivery::DeliveryRequest::new(cloud2.pc.clone());
+    req2.branches = Some(vec!["feat-restart".into()]);
+    req2.target = Some("main".into());
+    let plan2 = cloud2.with(|io| delivery::prepare_delivery(&mut db2, &repo2, &cloud2.project, &req2, io)).unwrap();
+    let paused = cloud2.with(|io| delivery::run_delivery(&mut db2, &repo2, &plan2, io)).unwrap();
+    assert_eq!(paused.phase, delivery::DeliveryPhase::Validating);
+    assert_eq!(cloud2.build_calls.get(), 1);
+    drop(db2);
+
+    // Open a brand-new Aether instance after restart: zero VM contact on boot.
+    cloud2.closing.set(false);
+    for (_, entry) in cloud2.build_outcomes.borrow_mut().iter_mut() {
+        entry.0 = "ok";
+    }
+    cloud2.seen.take();
+    let h2 = open_aether_delivery(&cloud2, true);
+    assert!(cloud2.seen.borrow().is_empty());
+
+    let resumed_status = answered_deliv(&h2, &cloud2, json!({"action": "status"}));
+    assert!(resumed_status.contains(&format!("Sigo pendiente de la entrega {:.8}", paused.delivery_id)), "{resumed_status}");
+    let done = notice(&h2, "completada en verde");
+    idle(&h2);
+    assert!(done.contains(&paused.delivery_id[..8]), "{done}");
+    assert_eq!(cloud2.build_calls.get(), 1, "resumed delivery must not launch a duplicate build");
+    assert_eq!(git(&cloud2.pc, &["show", "main:src/restart.rs"]), "pub fn resumed() -> bool { true }");
+
+    // Asking `result` on a completed delivery returns the saved report without touching the VM.
+    cloud2.seen.take();
+    let final_result = answered_deliv(&h2, &cloud2, json!({"action": "result", "id": &paused.delivery_id[..8]}));
+    assert!(final_result.contains("completada en verde") && final_result.contains("Binarios Windows x64 (5/5"), "{final_result}");
+    assert!(cloud2.seen.borrow().is_empty());
+}
+
+#[test]
+fn cloud_delivery_rejects_cross_action_parameters_and_ungranted_or_seen_only_folders() {
+    let (h, cloud) = delivery_rig();
+    cloud.add_worktree_branch("feat-val", "src/val.rs", "pub fn v() {}\n", "Val");
+    let refused = |args| match direct_deliv(&h, &cloud, args) {
+        Direct::Refused(why) => why,
+        other => panic!("expected Refused, got {other:?}"),
+    };
+
+    // Reject task / level / id / agent on `deliver`.
+    for bad in [
+        json!({"action": "deliver", "task": "algo"}),
+        json!({"action": "deliver", "level": "release"}),
+        json!({"action": "deliver", "id": "1234abcd"}),
+        json!({"action": "deliver", "agent": "claude"}),
+    ] {
+        assert!(refused(bad).contains("repair_agent"), "deliver must reject cross-action fields");
+    }
+
+    // Reject deliver-only fields on every other action.
+    for bad in [
+        json!({"action": "status", "branches": ["feat-val"]}),
+        json!({"action": "build", "target": "main"}),
+        json!({"action": "agent", "task": "Revisa", "platforms": ["linux"]}),
+        json!({"action": "result", "repair_agent": "claude"}),
+        json!({"action": "files", "max_repairs": 2}),
+        json!({"action": "cancel", "deliver_binaries": false}),
+        json!({"action": "build", "install_binaries": true}),
+        json!({"action": "status", "integrate_target": false}),
+        json!({"action": "build", "cleanup_worktrees": true}),
+    ] {
+        assert!(refused(bad).contains("action=\"deliver\""), "non-deliver actions must reject deliver fields");
+    }
+
+    // Reject invalid deliver-specific parameter values before touching the VM.
+    assert!(refused(json!({"action": "deliver", "platforms": []})).contains("plataforma"));
+    assert!(refused(json!({"action": "deliver", "platforms": ["macos"]})).contains("plataforma"));
+    assert!(refused(json!({"action": "deliver", "branches": []})).contains("branches"));
+    assert!(refused(json!({"action": "deliver", "branches": ["   "]})).contains("branches"));
+    assert!(refused(json!({"action": "deliver", "max_repairs": 6})).contains("5"));
+    assert!(refused(json!({"action": "deliver", "deliver_binaries": false, "install_binaries": true})).contains("deliver_binaries"));
+    assert!(refused(json!({"action": "deliver", "integrate_target": false, "cleanup_worktrees": true})).contains("integrate_target"));
+    assert!(cloud.seen.borrow().is_empty());
+
+    // Reject ungranted folder outside saved roots AND a folder that is only in `seen` (never a saved working root).
+    let (ungranted_cloud, db_ungranted) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    drop(db_ungranted);
+    let ungranted_cloud = Arc::new(ungranted_cloud);
+    let h_no_root = open_aether_delivery(&ungranted_cloud, false);
+    let outside = h_no_root.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": ungranted_cloud.pc}),
+    }).unwrap();
+    assert!(matches!(outside, Direct::Refused(_)), "ungranted folder must be refused: {outside:?}");
+
+    // Even if `seen` knows the repo (via a remembered project/session), `agent_repository` still requires a saved root.
+    let mut seen_ev = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-seen", 100, crate::model::Kind::Prompt);
+    seen_ev.project = Some(ungranted_cloud.pc.to_string_lossy().into_owned());
+    h_no_root.store.push(seen_ev);
+    assert!(h_no_root.aether.known_projects().iter().any(|p| p == &ungranted_cloud.pc.to_string_lossy().into_owned()));
+    let seen_only = h_no_root.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": ungranted_cloud.pc}),
+    }).unwrap();
+    assert!(matches!(seen_only, Direct::Refused(ref why) if why.contains("raíces")), "seen-only folder must be refused: {seen_only:?}");
+
+    let non_root_sub = h.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": cloud.pc.join("src")}),
+    }).unwrap();
+    assert!(matches!(non_root_sub, Direct::Refused(why) if why.contains("raíz")), "subfolder is not a repo root");
+    assert!(ungranted_cloud.seen.borrow().is_empty());
+}
+
+struct MockChatGcloud {
+    calls: std::sync::Mutex<Vec<Vec<String>>>,
+    handler: Box<dyn Fn(&[String], Option<&[u8]>) -> Result<(i32, String, String), String> + Send + Sync>,
+}
+
+impl MockChatGcloud {
+    fn new(
+        handler: impl Fn(&[String], Option<&[u8]>) -> Result<(i32, String, String), String> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(handler),
+        })
+    }
+
+    fn seen(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl vm::gcloud::GcloudRunner for MockChatGcloud {
+    fn run(
+        &self,
+        args: &[String],
+        stdin: Option<&[u8]>,
+        _timeout: Duration,
+    ) -> Result<(i32, String, String), String> {
+        self.calls.lock().unwrap().push(args.to_vec());
+        (self.handler)(args, stdin)
+    }
+}
+
+fn gce_list_json(status: &str, ip: &str) -> String {
+    json!([{
+        "name": "aether-lab",
+        "zone": "https://www.googleapis.com/compute/v1/projects/gen-lang-client-0112429518/zones/us-central1-f",
+        "machineType": "https://www.googleapis.com/compute/v1/projects/gen-lang-client-0112429518/zones/us-central1-f/machineTypes/e2-standard-8",
+        "status": status,
+        "lastStartTimestamp": "2026-12-29T12:36:08.655-08:00",
+        "networkInterfaces": [{"accessConfigs": [{"natIP": ip}]}]
+    }])
+    .to_string()
+}
+
+#[test]
+fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_upgrade() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, cloud) = delivery_rig();
+    {
+        let db = Store::open(&cloud.data_dir).unwrap();
+        db.conn
+            .execute(
+                "UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Parameter validation: prepare-only fields rejected on other actions, and vice versa.
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "status", "mode": "auto"})),
+        Direct::Refused(why) if why.contains("action=\"prepare\"")
+    ));
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "deliver", "windows": true})),
+        Direct::Refused(why) if why.contains("action=\"prepare\"")
+    ));
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "prepare", "task": "algo"})),
+        Direct::Refused(why) if why.contains("mode")
+    ));
+    // Without registered gcloud runner, explicit mode="auto" reports unavailable and suggests mode="script".
+    assert!(matches!(
+        direct_deliv(&h, &cloud, json!({"action": "prepare", "mode": "auto"})),
+        Direct::Refused(why) if why.contains("mode=\"script\"")
+    ));
+
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let upgraded_gc = upgraded.clone();
+    let gc = MockChatGcloud::new(move |args, stdin| {
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if joined.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if joined.starts_with("compute instances list") {
+            Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
+        } else if joined.starts_with("compute scp") {
+            Ok((0, String::new(), String::new()))
+        } else if joined.starts_with("compute ssh") {
+            let body = std::str::from_utf8(stdin.unwrap()).unwrap();
+            assert!(body.contains("AETHER_NODE_SOURCE="));
+            assert!(body.contains("gcc-mingw-w64-x86-64"));
+            assert!(!body.contains("authorized_keys"));
+            upgraded_gc.store(true, Ordering::SeqCst);
+            Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
+        } else {
+            panic!("unexpected gcloud call: {args:?}");
+        }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&cloud.data_dir, gc.clone());
+
+    let upgraded_link = upgraded.clone();
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let mut resp = far.reply(machine, body)?;
+        let is_upgraded = upgraded_link.load(Ordering::SeqCst);
+        let op = body["op"].as_str().unwrap_or("");
+        if op == "probe" {
+            resp["result"]["source"] = json!(if is_upgraded { vm::node_source() } else { "0".repeat(64) });
+            if machine.id == "nube-compila" && is_upgraded {
+                if let Some(arr) = resp["result"]["tools"].as_array_mut() {
+                    if !arr.iter().any(|t| t == "x86_64-w64-mingw32-gcc") {
+                        arr.push(json!("x86_64-w64-mingw32-gcc"));
+                    }
+                }
+            }
+        } else if op == "hello" && !is_upgraded && machine.id == "nube-compila" {
+            if let Some(arr) = resp["result"]["caps"].as_array_mut() {
+                arr.retain(|c| c != delivery::CAPABILITY && c != windows_release::CAPABILITY);
+            }
+        }
+        Ok(resp)
+    }));
+
+    let q = asked_deliv(&h, &cloud, json!({"action": "prepare", "mode": "auto", "windows": true}));
+    assert!(q.contains("aether-lab") && q.contains("us-central1-f") && q.contains("gcloud"), "{q}");
+    let confirm = h.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        AetherEvent::Confirm { title, danger, parts, .. } => Some((title.clone(), danger.clone(), parts.clone())),
+        _ => None,
+    }).expect("confirm event");
+    assert_eq!(confirm.0, vm::gcloud::AUDIT);
+    assert!(confirm.1.is_empty());
+    assert!(confirm.2.iter().any(|p| p.text.contains("actualización quirúrgica")), "{:?}", confirm.2);
+    assert!(confirm.2.iter().any(|p| p.text.contains("claves SSH, authorized_keys, state_id")));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé a ") && started.contains("aether-lab"), "{started}");
+    let done = notice(&h, "verificada vía gcloud");
+    idle(&h);
+
+    assert!(done.contains("nube-compila") && done.contains("actualizado") && done.contains("MinGW listo"), "{done}");
+    assert!(done.contains(delivery::CAPABILITY), "{done}");
+    let vm_audits: Vec<_> = h.memory.audit_list(20).into_iter()
+        .filter(|row| row.action_kind == vm::gcloud::AUDIT)
+        .map(|row| (row.execution_status, row.approved_by_user))
+        .collect();
+    assert_eq!(vm_audits, [("ok".to_owned(), true)]);
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
+}
+
+#[test]
+fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_confirmation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, cloud) = delivery_rig();
+    cloud.add_worktree_branch("feat-gcloud", "src/gc.rs", "pub fn gc() -> bool { true }\n", "Add gcloud test");
+    {
+        let db = Store::open(&cloud.data_dir).unwrap();
+        db.conn
+            .execute(
+                "UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')",
+                [],
+            )
+            .unwrap();
+        // Simulate a stale previous-boot auto-stop timestamp in the past (would fail Target::bind before VM starts).
+        let stale = now_ms().saturating_sub(60_000) as i64;
+        for id in ["nube", "nube-compila"] {
+            db.conn
+                .execute(
+                    "INSERT OR REPLACE INTO compute_machine_power(machine_id, boot_id, stops_ms) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![id, "b".repeat(64), stale],
+                )
+                .unwrap();
+        }
+    }
+
+    let vm_running = Arc::new(AtomicBool::new(false));
+    let vm_running_gc = vm_running.clone();
+    let gc = MockChatGcloud::new(move |args, _| {
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if joined.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if joined.starts_with("compute instances list") {
+            let st = if vm_running_gc.load(Ordering::SeqCst) { "RUNNING" } else { "TERMINATED" };
+            Ok((0, gce_list_json(st, "35.188.64.255"), String::new()))
+        } else if joined.starts_with("compute instances start") {
+            vm_running_gc.store(true, Ordering::SeqCst);
+            Ok((0, "Started.".into(), String::new()))
+        } else if joined.starts_with("compute instances describe") {
+            let arr: Value = serde_json::from_str(&gce_list_json("RUNNING", "35.188.64.255")).unwrap();
+            Ok((0, arr[0].to_string(), String::new()))
+        } else if joined.starts_with("compute scp") || joined.starts_with("compute ssh") {
+            Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
+        } else {
+            panic!("unexpected gcloud call: {args:?}");
+        }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&cloud.data_dir, gc.clone());
+
+    let vm_running_link = vm_running.clone();
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if !vm_running_link.load(Ordering::SeqCst) {
+            return Err("remote outcome unknown: SSH timed out or exited unexpectedly".into());
+        }
+        far.now.set(now_ms());
+        let mut resp = far.reply(machine, body)?;
+        if body["op"].as_str() == Some("probe") {
+            resp["result"]["stops_ms"] = json!(now_ms() + 8 * 60 * 60 * 1000);
+            if machine.id == "nube-compila" {
+                if let Some(arr) = resp["result"]["tools"].as_array_mut() {
+                    if !arr.iter().any(|t| t == "x86_64-w64-mingw32-gcc") {
+                        arr.push(json!("x86_64-w64-mingw32-gcc"));
+                    }
+                }
+            }
+        }
+        Ok(resp)
+    }));
+
+    // Single confirmation card for `deliver` includes the automatic gcloud start + upgrade preflight!
+    let q = asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-gcloud"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+    assert!(q.contains("feat-gcloud") && q.contains("nube-compila"), "{q}");
+    let (title, parts, danger) = last_confirm_event(&h);
+    assert_eq!(title, delivery::AUDIT);
+    assert!(danger.is_empty());
+    assert!(
+        parts.iter().any(|p| p.label == "Preparación previa (gcloud)"
+            && p.text.contains("encender «aether-lab» (us-central1-f)")),
+        "{parts:?}"
+    );
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert!(done.contains("Binarios Windows x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Git integrado: refs/heads/main"), "{done}");
+    assert_eq!(git(&cloud.pc, &["show", "main:src/gc.rs"]), "pub fn gc() -> bool { true }");
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "instances".into(), "start".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
+    assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
 }

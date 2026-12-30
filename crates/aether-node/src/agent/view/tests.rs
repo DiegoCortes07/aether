@@ -21,6 +21,13 @@ fn only_display_events_become_plain_steps() {
         {"kind":"thinks","text":"plan"},{"kind":"edits","text":"a"}]));
     let gentle = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}});
     assert_eq!(show("gentle-shell", &format!("{gentle}\n"))["steps"], json!([{"kind":"says","text":"done"}]));
+    let opencode = concat!(
+        r#"{"type":"text","part":{"type":"text","text":"returned result"}}"#, "\n",
+        r#"{"type":"step_finish","part":{"reason":"stop"}}"#, "\n",
+        r#"{"type":"tool_use","part":{"tool":"shell","state":"running","input":{"command":"secret"}}}"#, "\n",
+        r#"{"type":"error","error":{"message":"provider unavailable"}}"#, "\n");
+    assert_eq!(show("opencode", opencode)["steps"], json!([
+        {"kind":"says","text":"returned result"},{"kind":"fails","text":"provider unavailable"}]));
 }
 
 #[test]

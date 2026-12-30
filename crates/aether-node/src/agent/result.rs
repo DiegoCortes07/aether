@@ -159,7 +159,8 @@ fn build_result(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, source: &Pat
     let git_budget = GitBudget::new();
     let mut included = Vec::with_capacity(changed.len());
     for path in changed {
-        if !base.contains_key(&path) {
+        let tracked = base.contains_key(&path);
+        if !tracked {
             let status = git_command(&base_checkout, &["check-ignore", "--quiet", "--no-index", "--", &path],
                 None, &git_budget)?.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                 .status().map_err(|_| FAILURE)?;
@@ -169,7 +170,7 @@ fn build_result(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, source: &Pat
                 _ => return Err(FAILURE.into()),
             }
         }
-        if !safe_result_path(&path) { return Err(FAILURE.into()); }
+        if !safe_result_path(&path, tracked) { return Err(FAILURE.into()); }
         included.push(path);
     }
     changed = included;
@@ -336,8 +337,9 @@ fn safe_root(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_result_path(path: &str) -> bool {
+fn safe_result_path(path: &str, tracked: bool) -> bool {
     if !bundle::portable_path(path) { return false; }
+    if tracked { return true; }
     !path.split('/').map(str::to_ascii_lowercase).any(|part| {
         let stem = part.split('.').next().unwrap_or("");
         stem == "auth" || ["secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "credential", "credentials", "access_token", "refresh_token", "client_secret", "api_key", "private_key"]

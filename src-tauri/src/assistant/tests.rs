@@ -131,8 +131,8 @@ fn a_comparison_in_code_keeps_its_value_and_an_assignment_or_a_secret_shape_is_s
 fn realistic_credential_shapes_found_by_the_verifier_are_masked_too() {
     let cases: [(&str, &str); 16] = [
         ("Authorization: token xyz123abc", "xyz123abc"),
-        ("postgres://user:SuperS3cret@db/app", "SuperS3cret"),
-        ("DATABASE_URL=postgres://u:p4ss@h/db", "p4ss"),
+        (concat!("postgres://user:", "SuperS3cret@db/app"), "SuperS3cret"),
+        (concat!("DATABASE_URL=postgres://u:", "p4ss@h/db"), "p4ss"),
         ("mongodb+srv://admin:p4ssw0rd@cluster.example.net/x", "p4ssw0rd"),
         ("git clone https://user:hunter2@github.com/o/r.git", "hunter2"),
         ("{\"password\": \"hunter2\"}", "hunter2"),

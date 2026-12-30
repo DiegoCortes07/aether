@@ -2456,6 +2456,7 @@ fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
 /// `clipboard::image_path`, `attachments::only_images`): then each one is its chip, as Alt+V makes it (keys rule 14). An
 /// image file named inside a longer text is attached too, and the text stays as it was.
 fn paste_text(state: &mut State, text: &str) -> Action {
+    if state.form_open() { return Action::FormPaste(text.to_owned()); }
     // The path a command takes (`/adjuntar`) or a shell line names is an argument: it stays text.
     if state.writes_message() {
         if let Some(paths) = clipboard::image_path(text).map(|path| vec![path]).or_else(|| attachments::only_images(text)) {
@@ -2552,8 +2553,10 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
         Err(_) => return paste_clipboard(state, panel),
     };
     state.focus = Focus::Input;
-    paste_text(state, &text);
-    Action::Redraw
+    match paste_text(state, &text) {
+        answer @ Action::FormPaste(_) => answer,
+        _ => Action::Redraw,
+    }
 }
 
 /// A paste that arrives as keystrokes (terminal-manager S1, S2). Windows Terminal types a paste as keys (and keeps
@@ -3123,6 +3126,14 @@ where
                 None => Some(Event::Key(key)),
             },
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, false, &mut next_event, &mut ahead)? {
+                // Two or three quick keys answer the form of AETHER's questions (keys rule 27): one by one, as pressed.
+                Some(text) if state.form_open() && text.chars().count() <= 3 => {
+                    for c in text.chars().skip(1).collect::<Vec<_>>().into_iter().rev() {
+                        let code = match c { '\n' => KeyCode::Enter, '\t' => KeyCode::Tab, c => KeyCode::Char(c) };
+                        ahead.push_front(Event::Key(event::KeyEvent::new(code, event::KeyModifiers::NONE)));
+                    }
+                    Some(Event::Key(key))
+                }
                 Some(text) => {
                     // Its trailing line breaks were put back first in `ahead`, in order.
                     burst_breaks = ahead.iter().take_while(|event| is_break(event)).count();
@@ -3255,6 +3266,7 @@ where
                     // Turn and idle polls keep their independent deadlines, even under steady input.
                     if !local_only { panel.poll(); }
                     sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
+                    state.form = panel.form_keys();
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
@@ -3351,6 +3363,8 @@ where
                         welcome_phase = phase;
                     }
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
+                    let form = panel.form_keys();
+                    chat |= std::mem::replace(&mut state.form, form) != form;
                     if matches!(state.modal, Some(Modal::Provider)) && last_model_poll.elapsed() >= std::time::Duration::from_secs(1) {
                         last_model_poll = std::time::Instant::now();
                         chat |= picker.refresh_models();
@@ -3552,6 +3566,8 @@ where
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
                 // messages wait in the queue (keys rules 18, 19).
                 state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
+                // ...and whether the form of its questions takes them (keys rule 27).
+                state.form = panel.as_ref().map_or(chat::FormKeys::None, Panel::form_keys);
                 // ...and what the digits of the chat's open selector choose (keys rule 25), read the same way: each button
                 // the last frame showed, by the screen that frame was drawn with, as a click finds it.
                 state.choices = match panel.as_ref() {
@@ -3787,6 +3803,9 @@ where
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
+                        // Before «Enviar» and the rest are read: with a draft written they are about the draft.
+                        panel.form_released();
+                        state.form = panel.form_keys();
                         let passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
                         let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
                         reply_action = transcript.is_some() && !board.inbox.is_open()
@@ -3880,6 +3899,16 @@ where
                 let now = crate::collector::now_ms();
                 let mut cursor_moved = false;
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
+                    // The form of AETHER's questions, at the foot of the conversation (keys rule 27).
+                    Action::FocusInput if match screen {
+                        Screen::Panels(p) => panel.as_mut().is_some_and(|panel| panel.form_click(theme::block(AETHER_TITLE).inner(chat_pane(&p)), Position::new(event.column, event.row), board.selected_session())),
+                        _ => false,
+                    } => {
+                        selection = None;
+                        state.focus = Focus::Input;
+                        if let Some(view) = attached.as_mut() { view.focus_chat(); }
+                        Action::Redraw
+                    }
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
                             let row = p.transcript_top() + usize::from(event.row - area.y);
@@ -4239,6 +4268,14 @@ where
                 state.take_back_with_images(&text, &images);
             }
         }
+        if let (Action::Form(_) | Action::FormPaste(_), Some(panel)) = (&action, panel.as_mut()) {
+            match &action {
+                Action::Form(key) => panel.form_key(*key, board.selected_session()),
+                Action::FormPaste(text) => panel.form_paste(text),
+                _ => false,
+            };
+            state.form = panel.form_keys();
+        }
         if let Action::Submit(text) | Action::SubmitQuoted(text) = &action {
             // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
             let images = state.take_images();
@@ -4349,13 +4386,17 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let Some(id) = picker.launch_id().map(str::to_owned) else { return };
     let id = id.as_str();
     match action {
-        // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
-        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step. That Enter is the
-        // whole confirmation of what the picker said: the agent starts, with those risks authorized by it.
+        // Enter chooses on the last step: the local model at once, or for Gentle Shell after its profile and model;
+        // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
-                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
+                match chosen.location {
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref()),
+                    provider::Location::Local => {
+                        let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
+                        panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
+                    }
+                }
             }
         }
         Action::ModalClose => {
@@ -4661,6 +4702,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
     if let Some(panel) = panel { panel.integrations_frame(); }
     match screen_for(area, state) {
         Screen::TooSmall(area) => {
+            if let Some(panel) = panel { panel.form_unseen(); }
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         }
         Screen::Panels(p) => {
@@ -4684,6 +4726,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 match panel.filter(|panel| panel.live_test.is_open()) {
                     // A live run opened (S13): the whole screen over the input box is the run.
                     Some(live) => {
+                        live.form_unseen();
                         let top = layout::input_box(p.input).y;
                         live.live_test.render_full(frame, Rect::new(area.x, area.y, area.width, top.saturating_sub(area.y)));
                         render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
@@ -4715,6 +4758,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             // With no room beside the chat the inspector covers it, but never the integrations view, whose keys are live.
             if let Some(panel) = panel.filter(|panel| state.inspector != inspector::View::General && !content.window_open()
                 && (beside || !panel.integrations_shown())) {
+                if !beside { panel.form_unseen(); }
                 let side = if beside { p.quota } else { p.aether };
                 frame.render_widget(ratatui::widgets::Clear, side);
                 inspector::render(frame, side, state.inspector, content.selected.and_then(|i| content.tree.get(i)), content.session.as_ref(), panel, content.selected_host.as_deref());
@@ -5744,6 +5788,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     if let Some(panel) = panel { panel.integrations_frame(); }
     // No room for the layout: the view is not drawn, so its terminal is not resized either (it fits once there is room).
     let Some(l) = layout::attached(area, input_rows(state, area, Some(view.zoom)), view.zoom) else {
+        if let Some(panel) = panel { panel.form_unseen(); }
         frame.render_widget(Paragraph::new(terminal_view::TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         return;
     };
@@ -6110,6 +6155,7 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
         None if state.focus == Focus::Input && matches!(state.preview(), Some(commands::Preview::Mentions { .. })) => shortcuts::BAR_MENCION,
         None if state.focus == Focus::Input && state.preview().is_some() => shortcuts::BAR_COMANDO,
+        None if state.form_open() => shortcuts::BAR_CUESTIONARIO,
         None if state.focus == Focus::Input => shortcuts::BAR_ENTRADA,
         None if state.filter_typing() => shortcuts::BAR_FILTRO,
         None if window => shortcuts::BAR_VENTANA,
@@ -6141,6 +6187,8 @@ fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [sho
 
 /// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
 const PLACEHOLDER: &str = "Pregúntale a Aether…";
+/// The same while the form of AETHER's questions has the keys (keys rule 27).
+const ANSWER_ABOVE: &str = "Responde arriba, o Esc para escribir aquí";
 #[cfg(test)]
 #[test]
 fn composer_placeholder_uses_the_requested_spanish_copy() {
@@ -6328,13 +6376,15 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     let typing = state.focus == Focus::Input;
     let command = typing && state.command_mode;
     let prefix = if command { state.command_prefix.to_string() } else { PROMPT.to_owned() };
-    let accent = if command { theme::AMBER } else if typing { theme::LAVENDER } else { theme::MUTED };
+    let answering = state.form_open();
+    let accent = if command { theme::AMBER } else if typing && !answering { theme::LAVENDER } else { theme::MUTED };
     let prompt = Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD));
     if typing && state.input.is_empty() && !command {
         let before = spans_width(std::slice::from_ref(&prompt));
         // The reply the chat suggests (keys rule 26) stands where the placeholder was, dimmed, with the key that copies it.
         // A long one is cut with «…» so the key's hint stays in view.
         let line = match ghost {
+            _ if answering => Line::from(vec![prompt, Span::styled(ANSWER_ABOVE, Style::new().fg(theme::MUTED))]),
             Some(ghost) => {
                 let room = usize::from(area.width.saturating_sub(before)).saturating_sub(GHOST_HINT.chars().count()).max(1);
                 Line::from(vec![prompt, Span::styled(commands::clip(&ghost, room), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)), Span::styled(GHOST_HINT, Style::new().fg(theme::MUTED))])
@@ -6347,7 +6397,7 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         let used = spans_width(&line.spans).min(area.width);
         frame.render_widget(Paragraph::new(line), area);
         render_bar_right(frame, area, used, bar);
-        if area.width > 0 && area.height > 0 {
+        if area.width > 0 && area.height > 0 && !answering {
             frame.set_cursor_position((area.x + before.min(area.width - 1), area.y));
         }
         return;

@@ -2,7 +2,7 @@
 use super::private_state::{private_regular, safe_directory_chain, same_file_state};
 use super::{Backend, Node, Receipt, Identity, owner_matches_policy, receipt_matches, read_json, lock, valid_run_id, lower_hex};
 use serde::Serialize;
-use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp, RELEASE_OUTPUTS as FILES};
+use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp};
 use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom}, os::unix::fs::OpenOptionsExt};
@@ -13,12 +13,16 @@ struct ChunkReply<'a> { run: &'a str, attempt: u32, epoch: u64, spec_sha: &'a st
 
 pub(super) fn receive<B: Backend>(node: &Node<B>, rid: u64, run: &str, attempt: u32, epoch: u64, spec_sha: &str, file: &str, offset: u64) -> Value {
     let fail = |reason: &str| json!({"rid":rid,"ok":false,"error":{"code":"denied","reason":reason}});
-    if !valid_run_id(run) || attempt == 0 || epoch == 0 || !lower_hex(spec_sha, 64) || !FILES.contains(&file) { return fail("invalid_artifact_identity"); }
+    if !valid_run_id(run) || attempt == 0 || epoch == 0 || !lower_hex(spec_sha, 64)
+        || !aether_run::deliver::ALL_FILES.contains(&file) {
+        return fail("invalid_artifact_identity");
+    }
     let _guard = match lock(&node.state_dir.join("serve.lock")) { Ok(guard) => guard, Err(_) => return fail("state_busy") };
     let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
     if !safe_directory_chain(&node.state_dir, &dir) { return fail("attempt_unavailable"); }
     let owner: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return fail("attempt_unavailable") };
-    if owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha || owner.recipe != "release" || !owner_matches_policy(&dir, &owner, &node.config) { return fail("attempt_identity_mismatch"); }
+    let Some(files) = super::checkout::release_outputs(&owner.recipe) else { return fail("attempt_identity_mismatch"); };
+    if !files.contains(&file) || owner.run != run || owner.attempt != attempt || owner.epoch != epoch || owner.spec_sha != spec_sha || !owner_matches_policy(&dir, &owner, &node.config) { return fail("attempt_identity_mismatch"); }
     let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(v) => v, Err(_) => return fail("release_not_finished") };
     if !receipt_matches(&receipt, &owner) || receipt.outcome != "ok" || receipt.exit_code != Some(0) { return fail("release_not_approved"); }
     let root = dir.join("evidence");
@@ -62,6 +66,12 @@ fn b64(bytes: &[u8]) -> String { const A: &[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
 #[cfg(test)]
 mod tests {
-    #[test] fn fixed_allowlist_rejects_aliases() { assert!(!super::FILES.contains(&"../aether-tui")); assert!(!super::FILES.contains(&"aether-tui.exe")); }
+    use super::super::checkout::RELEASE_OUTPUTS as FILES;
+    #[test] fn fixed_allowlist_rejects_aliases() {
+        assert!(!FILES.contains(&"../aether-tui"));
+        assert!(!FILES.contains(&"aether-tui.exe"));
+        assert_eq!(aether_run::deliver::ALL_FILES.len(), 10);
+        assert!(!aether_run::deliver::ALL_FILES.contains(&"../aether-tui.exe"));
+    }
     #[test] fn chunk_is_bounded_below_protocol_limit() { assert!(super::CHUNK < 700 * 1024); }
 }

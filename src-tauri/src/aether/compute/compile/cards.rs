@@ -256,7 +256,11 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
                 out.push_str("\nParada tras 15 min sin salida ni avance de CPU comprobados. El silencio por sí solo no basta.");
             }
             let _ = write!(out, "\nOpcional: comprobar el commit, el entorno y la disponibilidad por SSH. Envía la receta y sus identificadores; no inicia la compilación.\n/compilar comprobar {id} {key} {} equipo", target.user);
-            let description = if run.recipe.name == "release" { "solo binarios, no pruebas" } else { "pruebas, no binarios release" };
+            let description = match run.recipe.name.as_str() {
+                "release" => "solo binarios, no pruebas",
+                aether_run::windows_release::RECIPE => "ejecutables Windows x64, sin pruebas de ejecución",
+                _ => "pruebas, no binarios release",
+            };
             let _ = write!(out,"\nnode scripts/verify.mjs {} · {description} · 150 min · registro hasta 64 MiB.\nEl commit debe estar en ese equipo; no se envía código, no se crea ni se apaga una VM.\nAutorizas un intento y su consulta por SSH. Sin reintentos. Válida {} s:\n/compilar confirmar {id} {key} {} equipo",
                 run.recipe.name,(r.plan.expires_ms - now).div_ceil(1000),target.user);
         }
@@ -301,11 +305,12 @@ fn linux_card(db: &Store, r: &Record, now: u64) -> Result<String,String> {
     }
     if r.outcome == Some(Outcome::Passed) {
         out.push_str("\nSolo acredita esta receta en Linux. No prueba Windows ni la ejecución de los binarios.");
-        if run.recipe.name == "release" {
+        if matches!(run.recipe.name.as_str(), "release" | aether_run::windows_release::RECIPE) {
+            let platform = if run.recipe.name == "release" { "linux" } else { "windows" };
             if let Some(summary) = transfers::saved(db,r)? {
                 let _ = write!(out,"\n{summary}\nComprobar sin conectar al equipo: /compilar archivos {id}");
             }
-            let _ = write!(out,"\nPara traer o comprobar las cinco copias (hasta 128 MiB por archivo):\n/compilar recoger {id} {key} linux");
+            let _ = write!(out,"\nPara traer o comprobar las cinco copias (hasta 128 MiB por archivo):\n/compilar recoger {id} {key} {platform}");
         }
     }
     Ok(out)

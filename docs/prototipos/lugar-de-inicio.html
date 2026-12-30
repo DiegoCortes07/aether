@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lugar de inicio: este PC o la máquina virtual</title>
+<!-- A prototype to look at before touching the program: one file, no network. The screen is made of terminal cells (one
+     character, its ink and its ground), with the geometry of `src-tauri/src/tui/provider.rs`, so all of it can be built there. -->
+<style>
+:root { color-scheme: dark; font: 17px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; background: var(--canvas); color: var(--text) }
+:root.light { color-scheme: light }
+* { box-sizing: border-box }
+body, h1, h2, p, ul, fieldset { margin: 0; padding: 0; border: 0 }
+body { padding: 40px clamp(16px, 3vw, 48px) 64px; max-width: 1720px; margin-inline: auto }
+h1, h2 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance }
+h1 { font-size: 34px; font-weight: 650 }
+h2 { font-size: 17px; font-weight: 650; margin-bottom: 8px }
+header p { max-width: 72ch; margin-top: 8px; color: var(--neutral) }
+kbd { padding: 1px 7px; border-radius: 6px; background: var(--pill); color: var(--text); font: inherit; font-size: 15px }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+
+form { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 24px 0 16px }
+fieldset { display: flex; flex-wrap: wrap; min-width: 0; padding: 4px; border-radius: 10px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border) }
+label { cursor: pointer }
+label input { position: absolute; opacity: 0 }
+label span { display: block; padding: 6px 14px; border-radius: 7px; color: var(--muted); transition: color .15s ease-out, background-color .15s ease-out }
+label:hover span { color: var(--text) }
+label input:checked + span { background: var(--pill); color: var(--text); font-weight: 600 }
+label input:focus-visible + span, canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+
+.screen { width: fit-content; max-width: 100%; overflow-x: auto; border-radius: 12px; box-shadow: 0 0 0 1px var(--border) }
+canvas { display: block; border-radius: 12px; cursor: default }
+#state { min-height: 26px; margin-top: 12px; color: var(--neutral) }
+
+.notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 32px 48px; margin-top: 40px }
+.notes ul { padding-left: 18px }
+.notes li + li, .notes p + p { margin-top: 8px }
+.notes li, .notes p { color: var(--neutral); text-wrap: pretty }
+.notes li::marker { color: var(--faint) }
+</style>
+
+<header>
+  <h1>Este PC o la máquina virtual</h1>
+  <p>Así quedaría la ventana donde eliges el lugar en que trabaja un agente. Pruébala: <kbd>↑</kbd> <kbd>↓</kbd> cambian el lugar y <kbd>←</kbd> <kbd>→</kbd> el agente. También responde al ratón.</p>
+</header>
+
+<form>
+  <fieldset><legend class="sr">Versión</legend>
+    <label><input type="radio" name="version" value="hoy"><span>Hoy</span></label>
+    <label><input type="radio" name="version" value="propuesta" checked><span>Propuesta</span></label>
+  </fieldset>
+  <fieldset><legend class="sr">Tamaño de la terminal</legend>
+    <label><input type="radio" name="size" value="80x24"><span>80 × 24</span></label>
+    <label><input type="radio" name="size" value="156x41" checked><span>156 × 41</span></label>
+    <label><input type="radio" name="size" value="210x57"><span>210 × 57</span></label>
+  </fieldset>
+  <fieldset id="themes"><legend class="sr">Tema</legend></fieldset>
+</form>
+
+<div class="screen"><canvas id="screen" tabindex="0" role="img" aria-describedby="state"></canvas></div>
+<p id="state" role="status"></p>
+
+<footer class="notes">
+  <section>
+    <h2>Qué cambia</h2>
+    <ul>
+      <li>Cada lugar tiene su dibujo, con los mismos puntos que tus monitos. El agente aparece en el que eliges.</li>
+      <li>Debajo del nombre dice qué viene después: elegir el modelo o pedirte permiso.</li>
+      <li>«Dónde» habla del lugar elegido. Hoy muestra la carpeta de este PC aunque marques la máquina virtual.</li>
+      <li>La ventana lleva el color del agente, como la de elegir el modelo.</li>
+      <li>Se van «✓ solicitado», que nadie había pedido, y la búsqueda, que sobra con dos opciones.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Qué empeora</h2>
+    <ul>
+      <li>La ventana es más alta: 25 líneas en vez de 14.</li>
+      <li>En una terminal de menos de 27 líneas no caben los dibujos y quedan dos líneas, casi como hoy.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Qué sigue igual</h2>
+    <ul>
+      <li>Al abrir, el lugar marcado es este PC.</li>
+      <li>La máquina virtual no recibe nada hasta que apruebas la tarjeta siguiente.</li>
+      <li>Las demás teclas y los clics.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Para decidir</h2>
+    <p>Contesta en el chat del encargo si te gusta o qué cambiarías.</p>
+    <p>El encargo, los agentes y el chat del fondo son de ejemplo.</p>
+  </section>
+</footer>
+
+<script>
+// ---------- Colour and themes: the tables of `tui/theme/palettes.rs`, with the entries this window is drawn with ----------
+
+const channels = (c) => [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const hexes = (list) => list.split(' ').map((h) => parseInt(h, 16));
+const mix = (a, b, t) => { const to = channels(b); return channels(a).reduce((out, v, i) => (out << 8) | Math.round(v + (to[i] - v) * t), 0); };
+
+const TOKENS = ['canvas', 'surface', 'border', 'focus', 'cyan', 'emerald', 'lavender', 'text', 'muted', 'faint', 'selected', 'user', 'pill', 'shadow', 'neutral'];
+const BRANDS = 'f48c5f 42d6a6 ff2e88 bb96ff', DARK = 'f0936a 52d0a6 ff6aa8 b79bff', PALE = 'bd4500 007c56 d30070 8e32fc';
+const written = (name, colours, agents, light = false) => ({ name, light, agents: hexes(agents), ...Object.fromEntries(colours.map((c, i) => [TOKENS[i], c])) });
+/** A palette written with its inks, as `dressed` and `daylight` turn them into a table. */
+const dressed = (name, inks, agents, chosen) => {
+  const [sunk, bg, plate, user, line, faint, mute, soft, text, accent, ok] = hexes(inks);
+  return written(name, [bg, plate, line, accent, accent, ok, accent, text, mute, faint, chosen ?? mix(bg, accent, 0.14), user, mix(bg, line, 0.55), sunk, soft], agents, chosen !== undefined);
+};
+const THEMES = [
+  written('Constelación', hexes('0b0d12 141720 30364a bc96ff 56d4dd 70d6a4 a89bff e8eaf0 929bad 404862 1b2638 192333 1e243c 030409 b0b8d2'), BRANDS),
+  written('Alto contraste', hexes('000000 0e0e12 9696aa d7b9ff 00e6ff 00f0a0 dcc3ff ffffff bebec8 6e6e7d 1e285a 222a60 282834 000000 e1e1eb'), BRANDS),
+  dressed('Medianoche', '060b18 0a1122 131e38 1c2d56 273963 4c6596 93a6ca bfcde8 f2f6ff 8ab8ff 78d8b4', DARK),
+  dressed('Nebulosa', '0a0712 100c1a 1b162a 2c2345 382f52 5f5480 a49abf cbc3e0 f7f3ff bfa6ff 7fdcb0', DARK),
+  dressed('Selene', 'e0e4fb edf0fd fcfcff e8d7ff c0c7eb 8d96d3 555b8d 343a6c 0e1037 373eff 007149', PALE, 0xd6deff),
+];
+
+// ---------- Cells ----------
+
+const SPACE = 32, BRAILLE = 0x2800, DOTS = [[1, 8], [2, 16], [4, 32], [64, 128]];
+
+class Grid {
+  constructor(w, h, ground) {
+    const cells = () => new Uint32Array(w * h).fill(ground);
+    Object.assign(this, { w, h, ch: new Uint32Array(w * h).fill(SPACE), fg: cells(), bg: cells(), bold: new Uint8Array(w * h) });
+  }
+  set(x, y, ch, fg, bg, bold) {
+    if (x < 0 || x >= this.w || y < 0 || y >= this.h) return;
+    const i = y * this.w + x;
+    if (bg !== undefined) this.bg[i] = bg;
+    this.ch[i] = typeof ch === 'number' ? ch : ch.codePointAt(0); this.fg[i] = fg; this.bold[i] = bold ? 1 : 0;
+  }
+  put(x, y, text, fg, bg, bold) { for (const c of text) this.set(x++, y, c, fg, bg, bold); return x; }
+  fill(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) this.set(i, j, SPACE, bg, bg); }
+  box(x, y, w, h, ink) {
+    const right = x + w - 1, foot = y + h - 1;
+    for (let i = x + 1; i < right; i++) { this.set(i, y, '─', ink); this.set(i, foot, '─', ink); }
+    for (let j = y + 1; j < foot; j++) { this.set(x, j, '│', ink); this.set(right, j, '│', ink); }
+    this.set(x, y, '╭', ink); this.set(right, y, '╮', ink); this.set(x, foot, '╰', ink); this.set(right, foot, '╯', ink);
+  }
+}
+
+const FONT = '"Cascadia Mono","Cascadia Code",Consolas,"DejaVu Sans Mono","Segoe UI Symbol",monospace';
+
+/** Draws a grid on a canvas, with cells of 10 by 21 as in Windows Terminal. */
+class Term {
+  constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d', { alpha: false }); }
+  size(cols, rows, width) {
+    const scale = Math.min(3, window.devicePixelRatio || 1), w = Math.round(width * scale), h = Math.round((w * rows * 21) / (cols * 10));
+    this.canvas.width = w; this.canvas.height = h; this.canvas.style.width = `${width}px`;
+    this.cw = w / cols; this.rh = h / rows;
+    this.ctx.font = `100px ${FONT}`; this.fs = (this.cw * 100) / this.ctx.measureText('M').width;
+  }
+  draw(g) {
+    const { ctx, cw, rh, fs } = this;
+    ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'center';
+    for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+      const i = y * g.w + x, c = g.ch[i], x0 = Math.round(x * cw), y0 = Math.round(y * rh), w = Math.round((x + 1) * cw) - x0, h = Math.round((y + 1) * rh) - y0;
+      ctx.fillStyle = css(g.bg[i]); ctx.fillRect(x0, y0, w, h);
+      if (c === SPACE) continue;
+      ctx.fillStyle = css(g.fg[i]);
+      if (this.shape(c, x0, y0, w, h)) continue;
+      ctx.font = `${g.bold[i] ? 700 : 400} ${fs}px ${FONT}`;
+      const text = String.fromCodePoint(c), wide = c > 0x2000 ? ctx.measureText(text).width : 0, k = wide > cw * 1.3 ? (cw * 1.3) / wide : 1;
+      ctx.save(); ctx.translate(x0 + w / 2, y0 + h / 2 + fs * 0.34 * k); ctx.scale(k, k); ctx.fillText(text, 0, 0); ctx.restore();
+    }
+  }
+  /** Lines and braille are geometry, so they join from cell to cell. */
+  shape(c, x, y, w, h) {
+    const { ctx, cw, rh } = this, t = Math.max(1, Math.round(cw / 9)), mx = Math.floor((cw - t) / 2), my = Math.floor((rh - t) / 2), heavy = Math.max(2, Math.round(cw / 4.2));
+    if (c >= BRAILLE && c <= BRAILLE + 255) {
+      const r = Math.max(1, w * 0.19) / 1.6;
+      DOTS.forEach((pair, j) => pair.forEach((bit, i) => { if ((c - BRAILLE) & bit) { ctx.beginPath(); ctx.arc(x + w * (0.25 + i * 0.5), y + h * (0.125 + j * 0.25), r, 0, 7); ctx.fill(); } }));
+      return true;
+    }
+    const symbol = String.fromCodePoint(c), turn = '╭╮╰╯'.indexOf(symbol);
+    if (symbol === '─') ctx.fillRect(x, y + my, w, t);
+    else if (symbol === '│') ctx.fillRect(x + mx, y, t, h);
+    else if (symbol === '━') ctx.fillRect(x, y + Math.floor((rh - heavy) / 2), w, heavy);
+    else if (turn >= 0) {
+      const right = turn % 2 === 0, down = turn < 2, cx = x + mx + t / 2, cy = y + my + t / 2, r = Math.min(w, h) / 2;
+      ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = t; ctx.beginPath(); ctx.moveTo(cx, down ? y + h : y);
+      ctx.lineTo(cx, cy + (down ? r : -r)); ctx.quadraticCurveTo(cx, cy, cx + (right ? r : -r), cy); ctx.lineTo(right ? x + w : x, cy); ctx.stroke();
+    } else return false;
+    return true;
+  }
+}
+
+// ---------- The agents, from `tui/sprite.rs`: name, icon, small portrait, the ink of each cell, and the portrait in dots ----------
+
+const AGENTS = {
+  claude: { label: 'Claude', icon: '✻', at: 0, mini: ['⢰⡶⣶⢶⡆', '⢻⢷⠿⡾⡟'], inks: ['############', '############', '############', '############'], dots: `
+........................
+........................
+.....##############.....
+....################....
+....################....
+....################....
+....####ee####ee####....
+....####ee####ee####....
+..######ee####ee######..
+..######ee####ee######..
+..####################..
+..####################..
+....################....
+....################....
+....##..##....##..##....
+....##..##....##..##....` },
+  codex: { label: 'Codex', icon: '⬡', at: 1, mini: ['⢐⣤⣤⣤⡂', '⠿⣼⠿⣧⠿'], inks: ['aaaaaaaaaaaa', '############', '############', '############'], dots: `
+....##............##....
+.....##..........##.....
+......##........##......
+.......##......##.......
+.....##############.....
+...##################...
+..#####ee######ee#####..
+..#####ee######ee#####..
+.######ee######ee######.
+.######ee######ee######.
+.######################.
+.######################.
+..####################..
+....################....
+.....####......####.....
+.....####......####.....` },
+  gentle: { label: 'Gentle Shell', icon: '❀', at: 2, mini: ['⢰⣞⠭⢷⡆', '⠲⣌⣿⣡⠖'], inks: ['pppppppppppp', 'pppppppppppp', 'gggrrrrrrggg', 'gggggssggggg'], dots: `
+........########........
+......############......
+....######....######....
+....#####......#####....
+....####..##########....
+....####..##########....
+....######......####....
+.....######....####.....
+......############......
+........########........
+.####......##......####.
+.######....##....######.
+...######..##..######...
+.....#####.##.#####.....
+.......##########.......
+...........##...........` },
+  agy: { label: 'Antigravity', icon: '✦', at: 3, mini: ['⢠⡴⣶⢦⡄', '⠘⣓⣛⣚⠃'], inks: ['############', '############', '############', 'mmmmmmmmmmmm'], dots: `
+.........######.........
+.......##########.......
+......############......
+.....##############.....
+....####ee####ee####....
+....####ee####ee####....
+....####ee####ee####....
+....####ee####ee####....
+....################....
+....################....
+.....#####....#####.....
+......###......###......
+........................
+........................
+.......##########.......
+.........######.........` },
+};
+const ORDER = Object.keys(AGENTS), RECOMMENDED = 'claude', PETALS = { p: 0xff1f7a, r: 0xc2185b, g: 0x3f9d5a, s: 0x2e7d46 };
+for (const agent of Object.values(AGENTS)) agent.dots = agent.dots.trim().split('\n');
+
+/** Dots over the grid, two by four in each cell. A cell has one ink: what is drawn later takes the cells it touches. */
+const stamp = (g, x, y, rows, ink) => {
+  for (let j = 0; j * 4 < rows.length; j++) for (let i = 0; i * 2 < rows[0].length; i++) {
+    let bits = 0, taken = false;
+    DOTS.forEach((pair, dy) => pair.forEach((bit, dx) => { const dot = rows[j * 4 + dy][i * 2 + dx]; if (dot !== '.') taken = true; if (dot === '#') bits |= bit; }));
+    if (taken) g.set(x + i, y + j, bits ? BRAILLE + bits : SPACE, ink(j, i));
+  }
+};
+const portrait = (g, x, y, agent, T) => {
+  const tone = T.agents[agent.at], ink = { '#': tone, a: mix(tone, 0xffffff, T.light ? 0.2 : 0.55), m: mix(tone, 0, 0.5), ...PETALS };
+  stamp(g, x, y, agent.dots, (j, i) => ink[agent.inks[j][i]]);
+};
+const miniature = (g, x, y, agent, T) => agent.mini.forEach((row, j) => [...row].forEach((c, i) => g.set(x + i, y + j, c, agent === AGENTS.gentle && j && i !== 2 ? PETALS.g : T.agents[agent.at])));
+
+// ---------- The two places: 16 cells by 6, with room for a whole portrait ----------
+
+const plate = (lit) => Array.from({ length: 24 }, (_, y) => Array.from({ length: 32 }, (_, x) => (lit(x, y) ? '#' : '.')).join(''));
+const LAPTOP = plate((x, y) => {
+  if (y === 22) return x < 13 || x > 18; // the notch to open it
+  if (y === 23) return x > 0 && x < 31;
+  const inside = x >= 2 && x <= 29 && y >= 1 && y <= 21, corner = (x === 2 || x === 29) && y === 1;
+  return inside && !corner && (x < 4 || x > 27 || y < 3 || y > 20);
+});
+const inCloud = (x, y, grow) => [[5.6, 17, 5.6], [15.6, 11, 9], [26, 16.4, 6]].some(([cx, cy, r]) => Math.hypot(x - cx, y - cy) <= r + grow)
+  || (y >= 14 && y <= 22.4 + grow && x >= 5.6 - grow && x <= 26 + grow);
+const CLOUD = plate((x, y) => inCloud(x, y, 0) && !inCloud(x, y, -1.8));
+
+const PICTURE = { cols: 16, rows: 6 };
+/** A place: empty and quiet, or lit with its guest. The cloud opens at the top for whoever rides it. */
+const picture = (g, x, y, cloud, guest, T) => {
+  const ink = () => (guest ? T.neutral : T.faint), open = cloud && guest ? 2 : 0;
+  stamp(g, x, y + open, (cloud ? CLOUD : LAPTOP).slice(open * 4), ink);
+  if (guest) portrait(g, x + 2, y + (cloud ? 0 : 1), guest, T);
+};
+
+// ---------- What the launch says ----------
+
+const MISSION = 'Arreglar el envío a la máquina virtual y probarlo allí de verdad, con todas las pruebas y la compilación final';
+const HERE = 'rama y carpeta propias (aether/envio-vm-1a2b3c) desde dc986e9 de C:/proyectos/app; tus cambios sin commitear no entran';
+const THERE = 'en la máquina virtual, desde tu último commit; aquí no se crea rama ni carpeta y tus cambios sin commitear no entran';
+const PLACES = [
+  { name: 'Este PC', says: ['Trabaja aquí, en este equipo.', 'Ahora eliges el modelo.'], short: 'Aquí mismo. Ahora eliges el modelo.', enter: 'Enter elige el modelo' },
+  { name: 'Máquina virtual', says: ['Trabaja en la nube, con el modelo de allí.', 'Antes te enseño el encargo y te pido permiso.'], short: 'En la nube. Antes te pido permiso.', enter: 'Enter pide permiso' },
+];
+
+const length = (text) => [...text].length;
+const wrap = (text, width) => text.split(' ').reduce((lines, word) => {
+  const last = lines[lines.length - 1];
+  if (!last) lines[lines.length - 1] = word; else if (length(last) + 1 + length(word) <= width) lines[lines.length - 1] = `${last} ${word}`; else lines.push(word);
+  return lines;
+}, ['']);
+
+/** The chat behind, dimmed as `dim_backdrop` does. */
+const backdrop = (g, T) => {
+  const { w: W, h: H } = g, side = Math.min(30, Math.floor(W * 0.2)), x = side + 3, room = W - x - 3, said = 'lanza un agente que arregle el envío a la máquina virtual';
+  for (let y = 0; y < H; y++) g.set(side, y, '│', T.border);
+  if (side >= 24) {
+    g.put(2, 1, 'A E T H E R', T.lavender, undefined, true);
+    [['agy', 'Menú de cuotas', '12 min'], ['codex', 'Pruebas del chat', '4 min'], ['gentle', 'Informe semanal', 'terminado']].forEach(([id, name, state], i) => {
+      miniature(g, 2, 4 + i * 3, AGENTS[id], T); g.put(8, 4 + i * 3, name, T.text); g.put(8, 5 + i * 3, state, T.muted);
+    });
+  }
+  g.fill(W - length(said) - 6, 2, length(said) + 4, 1, T.user); g.put(W - length(said) - 4, 2, said, T.text);
+  g.put(x, 5, '✦ Aether', T.lavender, undefined, true);
+  let y = 7;
+  for (const text of ['Preparé el encargo con lo que hay en tu proyecto: qué falla, dónde y cómo se comprueba.', 'El agente no publicará nada. Al terminar te dice qué probó y qué falta.']) {
+    for (const line of wrap(text, room)) g.put(x, y++, line, T.text);
+    y++;
+  }
+  g.box(x - 1, H - 5, room + 2, 3, T.border); g.put(x + 1, H - 4, '› Escribe a Aether', T.muted);
+  g.fg = g.fg.map((c) => mix(c, T.canvas, 0.62)); g.bg = g.bg.map((c) => mix(c, T.shadow, 0.5)); g.bold.fill(0);
+};
+
+/** The keys on the bottom border: each key in the bright ink, its word quiet (`select::legend`). */
+const legend = (g, x, y, keys, T) => {
+  x = g.put(x, y, ' ', T.muted);
+  keys.forEach((said, i) => {
+    const [key, ...words] = said.split(' ');
+    if (i) x = g.put(x, y, ' · ', T.faint);
+    x = g.put(g.put(x, y, key, T.neutral, undefined, true), y, ` ${words.join(' ')}`, T.muted);
+  });
+  g.put(x, y, ' ', T.muted);
+};
+
+const PAD = 3, EDGE = 2, WIDEST = 92;
+
+/** The window, as `provider::render` draws it: what the launch is, the agents, and the two places. */
+const launch = (W, H, T, { version, agent: id, vm }) => {
+  const g = new Grid(W, H, T.canvas), next = version === 'propuesta', agent = AGENTS[id], brand = T.agents[agent.at], ink = next ? brand : T.focus, rail = next ? brand : T.lavender;
+  backdrop(g, T);
+  const width = Math.min(WIDEST, W - 4), inner = width - 2, room = inner - PAD - EDGE, wheres = [HERE, THERE].map((text) => wrap(`Dónde: ${text}`, room));
+  const purpose = wrap(`Para qué: ${MISSION}`, room), where = wheres[next && vm ? 1 : 0];
+  // «Dónde» keeps the lines of the longer of the two, so the window does not move when the place changes.
+  const whereRows = next ? Math.max(...wheres.map((lines) => lines.length)) : where.length, head = 1 + purpose.length + whereRows + 1 + 2 + 1;
+  const drawn = next && H >= head + PICTURE.rows * 2 + 1 + 5, height = head + (drawn ? PICTURE.rows * 2 + 1 : 2) + 3;
+  const x = (W - width) >> 1, top = Math.max(0, (H - height) >> 1), left = x + 1, right = left + inner - EDGE;
+  g.fill(x + width, top + 1, 2, height, T.shadow); g.fill(x + 2, top + height, width - 2, 1, T.shadow);
+  g.fill(x, top, width, height, T.surface); g.box(x, top, width, height, ink);
+  g.put(left, top, ` Lugar de inicio · ${agent.label} `, ink, undefined, true);
+  legend(g, left, top + height - 1, ['←/→ agente', next ? PLACES[+vm].enter : vm ? 'Enter pide aprobación de nube' : 'Enter sigue', 'Esc cancela', ...(next ? [] : ['/ busca'])], T);
+
+  let y = top + 2;
+  const said = (lines, rows, label, ground, labelInk, textInk, bold) => { // a paragraph with its rail (`launch_band`)
+    for (let i = 0; i < rows; i++, y++) {
+      g.fill(left + 1, y, inner - 1, 1, ground); g.set(left + 1, y, SPACE, rail, rail);
+      const from = i ? left + PAD : g.put(left + PAD, y, label, labelInk, ground, bold);
+      g.put(from, y, (lines[i] ?? '').slice(i ? 0 : label.length), textInk, ground);
+    }
+  };
+  said(purpose, purpose.length, 'Para qué:', T.user, rail, T.text, true);
+  said(where, whereRows, 'Dónde:', T.canvas, T.muted, T.neutral);
+  y++;
+
+  const tabs = []; let tab = left + PAD - 1, open = [0, 0];
+  for (const other of ORDER) {
+    const { label, icon, at } = AGENTS[other], star = other === RECOMMENDED, on = other === id, w = length(label) + (star ? 6 : 4), ground = on ? T.pill : T.surface;
+    if (tab + w > right) break;
+    g.fill(tab, y, w, 1, ground); g.put(tab + 1, y, icon, T.agents[at], ground); g.put(tab + 3, y, label, T.agents[at], ground, on);
+    if (star) g.put(tab + 4 + length(label), y, '★', T.emerald, ground, true);
+    if (on) open = [tab, tab + w];
+    tabs.push({ id: other, from: tab, to: tab + w, y }); tab += w + 1;
+  }
+  for (let i = left + PAD - 1; i < right; i++) { const on = i >= open[0] && i < open[1]; g.set(i, y + 1, on ? '━' : '─', on ? brand : T.faint); }
+  y += 3;
+
+  const rows = PLACES.map((place, i) => {
+    const on = vm === (i === 1), ground = on ? T.selected : T.surface, from = y, tall = drawn ? PICTURE.rows : 1;
+    g.fill(left, y, inner, tall, ground);
+    if (on) g.put(left + 1, y + (drawn ? 2 : 0), '❯', next ? brand : T.cyan, ground, true);
+    if (drawn) {
+      picture(g, left + PAD, y, i === 1, on && agent, T);
+      const words = left + PAD + PICTURE.cols + 3;
+      g.put(words, y + 1, place.name, on ? T.text : T.neutral, ground, on);
+      place.says.forEach((line, n) => g.put(words, y + 3 + n, line, on ? T.neutral : T.muted, ground));
+    } else {
+      g.put(left + PAD, y, place.name, T.text, ground, on);
+      if (next) g.put(left + PAD + 18, y, place.short, on ? T.neutral : T.muted, ground);
+      else if (i === 0) g.put(right - 12, y, '✓ solicitado', T.cyan, ground, true);
+    }
+    y += tall + (drawn ? 1 : 0);
+    return { from, to: from + tall, left, right: left + inner };
+  });
+  return { g, tabs, rows };
+};
+
+// ---------- The page ----------
+
+const $ = (selector) => document.querySelector(selector), form = $('form'), canvas = $('#screen'), term = new Term(canvas);
+const state = { agent: RECOMMENDED, vm: false };
+let shown;
+
+THEMES.forEach(({ name }, i) => $('#themes').insertAdjacentHTML('beforeend', `<label><input type="radio" name="theme" value="${i}"${i ? '' : ' checked'}><span>${name}</span></label>`));
+
+const show = () => {
+  const [cols, rows] = form.elements.size.value.split('x').map(Number), T = THEMES[form.elements.theme.value], version = form.elements.version.value;
+  for (const token of TOKENS) document.documentElement.style.setProperty(`--${token}`, css(T[token]));
+  document.documentElement.classList.toggle('light', T.light);
+  term.size(cols, rows, Math.max(720, Math.min(cols * 10, document.body.clientWidth - 2 * parseFloat(getComputedStyle(document.body).paddingLeft))));
+  shown = launch(cols, rows, T, { version, ...state });
+  term.draw(shown.g);
+  const { label } = AGENTS[state.agent], place = PLACES[+state.vm];
+  canvas.setAttribute('aria-label', `Ventana «Lugar de inicio · ${label}», versión de ${version === 'hoy' ? 'hoy' : 'la propuesta'}, con «${place.name}» marcado`);
+  $('#state').textContent = `${label} · ${place.name}. Con Enter, ${state.vm ? 'Aether te enseña lo que va a enviar y espera tu permiso.' : 'eliges el modelo.'}`;
+};
+const pick = (change) => { Object.assign(state, change); show(); };
+
+form.addEventListener('change', show);
+canvas.addEventListener('keydown', (event) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (step) pick({ agent: ORDER[(ORDER.indexOf(state.agent) + step + ORDER.length) % ORDER.length] });
+  else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') pick({ vm: !state.vm });
+  else return;
+  event.preventDefault();
+});
+canvas.addEventListener('click', (event) => {
+  const x = Math.floor((event.offsetX / canvas.clientWidth) * shown.g.w), y = Math.floor((event.offsetY / canvas.clientHeight) * shown.g.h);
+  const tab = shown.tabs.find((t) => t.y === y && x >= t.from && x < t.to), row = shown.rows.findIndex((r) => y >= r.from && y < r.to && x >= r.left && x < r.right);
+  if (tab) pick({ agent: tab.id }); else if (row >= 0) pick({ vm: row === 1 });
+});
+addEventListener('resize', show);
+show();
+canvas.focus({ preventScroll: true });
+</script>
+</html>

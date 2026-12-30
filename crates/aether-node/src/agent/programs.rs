@@ -1,5 +1,5 @@
-//! The four agents a policy can allow: how each one is described, started without a screen, contained and judged.
-//! Every flag is fixed here. Nothing in this file comes from the client except the summary sent through standard input.
+//! The agents a policy can allow: how each one is described, started without a screen, contained and judged.
+//! Every flag is fixed here. Nothing in this file comes from the client except the task sent through standard input.
 
 mod session;
 #[cfg(test)]
@@ -8,7 +8,7 @@ mod tests;
 pub(super) use session::session;
 
 use super::{quota, AgentPolicy};
-use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +28,7 @@ const CLAUDE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"failIfUnavailable":
 
 /// Login and cache folders retained inside containment; the rest of the account stays read-only.
 const WRITABLE_HOME: [&str; 7] = [".gemini", ".gentle-shell", ".pi", ".claude", ".codex", ".cache", ".local/share/gentle-shell"];
+const OPENCODE_HOME: [&str; 2] = [".local/share/opencode", ".local/state/opencode"];
 
 /// One agent of the policy.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,8 +54,15 @@ impl AgentProgram {
         if !self.path.is_absolute() { return Err("agent path must be absolute".into()); }
         if self.home.as_ref().is_some_and(|p| !p.is_absolute() || profile == PROFILE_ANTIGRAVITY) { return Err("agent home is not supported or not absolute".into()); }
         if self.model.is_empty() || self.model.starts_with('-') || !super::safe_text(&self.model, 128) { return Err("model must be explicit".into()); }
+        if profile == PROFILE_OPENCODE && !opencode_model(&self.model) { return Err("OpenCode model must be an explicit provider/model id".into()); }
         Ok(())
     }
+}
+
+fn opencode_model(model: &str) -> bool {
+    let Some((provider, name)) = model.split_once('/') else { return false };
+    let valid_part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    valid_part(provider) && valid_part(name)
 }
 
 impl AgentPolicy {
@@ -118,22 +126,26 @@ fn gentle_version(bytes: &[u8]) -> Option<String> {
 
 fn search_path(profile: &str) -> String {
     // Gentle Shell looks for the programs of its providers, which each account installs for itself.
-    if profile == PROFILE_GENTLE_SHELL { format!("/usr/bin:/bin:{}/.local/bin", super::home()) } else { "/usr/bin:/bin".into() }
+    if matches!(profile, PROFILE_GENTLE_SHELL | PROFILE_OPENCODE) { format!("/usr/bin:/bin:{}/.local/bin", super::home()) } else { "/usr/bin:/bin".into() }
 }
 
 fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessions: &str) -> Result<Vec<String>, String> {
+    if resume.is_some_and(|id| !session::valid(profile, id)) { return Err("invalid agent session".into()); }
     let model = program.model.as_str();
     let args: Vec<&str> = match (profile, resume) {
         (PROFILE_CODEX, Some(id)) => vec!["resume", id, "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--model", model],
         (PROFILE_CLAUDE, Some(id)) => vec!["--resume", id, "--permission-mode", "acceptEdits", "--strict-mcp-config",
             "--settings", CLAUDE_SETTINGS, "--model", model],
         (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "accept-edits", "--sandbox", "--model", model],
+        (PROFILE_OPENCODE, Some(id)) => vec!["--session", id],
         (PROFILE_CODEX, None) => vec!["exec", "--json", "--sandbox", "workspace-write", "--model", model, "-"],
         (PROFILE_CLAUDE, None) => vec!["--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
             "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--strict-mcp-config",
             "--settings", CLAUDE_SETTINGS, "--model", model],
         (PROFILE_ANTIGRAVITY, None) => vec!["--input-format", "stream-json", "--output-format", "stream-json",
             "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model],
+        // The Linux OpenCode CLI accepts stdin directly. The v2 assistant's --standalone is not a run flag here.
+        (PROFILE_OPENCODE, None) => vec!["run", "--model", model, "--format", "json"],
         (PROFILE_GENTLE_SHELL, _) => {
             let mut args = match &program.home {
                 Some(home) => vec!["--home", home.to_str().ok_or("agent home is not text")?],
@@ -151,10 +163,24 @@ fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessio
     Ok(args.into_iter().map(str::to_owned).collect())
 }
 
-/// What the agent reads from its standard input: the approved summary, in the shape each program expects.
-pub(super) fn input(profile: &str, summary: &str) -> Vec<u8> {
-    if profile != PROFILE_ANTIGRAVITY { return summary.as_bytes().to_vec(); }
-    let mut line = json!({"event":"user","message":{"role":"user","content":summary}}).to_string().into_bytes();
+const BUILD_GUIDANCE: &str = "Aether: elegir un agente en la VM no autoriza una compilación. Si hace falta compilar sin destino explícito, pregunta en tu respuesta «¿Llevo la compilación a la nube?» y ofrece también el PC o cancelar. Espera la decisión del usuario en Aether. Respeta los permisos del proyecto y no inicies otro trabajo por tu cuenta.";
+
+/// Non-interactive guidance for automated Cloud Delivery repair rounds (`AgentSpec::repair == true`).
+const REPAIR_GUIDANCE: &str = "Aether: esta es una ronda automática de reparación no interactiva. Aplica únicamente el arreglo mínimo y exacto en los archivos del checkout para resolver el fallo descrito y termina sin hacer preguntas ni esperar respuesta del usuario. No lances compilaciones ni otros trabajos por tu cuenta: Aether volverá a compilar y verificar automáticamente al cerrar este turno.";
+
+/// Said before a whole brief: on the PC the agent opens it as a file, and here it is all in its input.
+const HANDOFF_LEAD: &str = "Este es tu encargo completo, preparado por AETHER. Léelo entero antes de empezar: no hay ningún otro archivo de encargo que abrir en esta máquina.";
+
+/// Keep the approved task intact and include the fixed policy guidance for each CLI. A whole brief says everything its
+/// short name says, so it takes its place.
+pub(super) fn input(profile: &str, summary: &str, handoff: Option<&str>, repair: bool) -> Vec<u8> {
+    let guidance = if repair { REPAIR_GUIDANCE } else { BUILD_GUIDANCE };
+    let text = match handoff {
+        Some(handoff) => format!("{HANDOFF_LEAD}\n\n{handoff}\n\n{guidance}"),
+        None => format!("{summary}\n\n{guidance}"),
+    };
+    if profile != PROFILE_ANTIGRAVITY { return text.into_bytes(); }
+    let mut line = json!({"event":"user","message":{"role":"user","content":text}}).to_string().into_bytes();
     line.push(b'\n');
     line
 }
@@ -194,6 +220,7 @@ fn walk_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool, crea
     if program.home.is_some() { return Ok(()); }
     let required: &[&str] = match profile {
         PROFILE_GENTLE_SHELL => &[".cache", ".pi", ".gentle-shell", ".local/share/gentle-shell"],
+        PROFILE_OPENCODE => &OPENCODE_HOME,
         PROFILE_CODEX if tty => &[".cache"],
         _ => return Ok(()),
     };
@@ -204,7 +231,9 @@ fn walk_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool, crea
     }
     check_owner(&root)?;
     for name in required {
-        if !WRITABLE_HOME.contains(name) { return Err(UNSAFE_MOUNT.into()); }
+        if !WRITABLE_HOME.contains(name) && !(profile == PROFILE_OPENCODE && OPENCODE_HOME.contains(name)) {
+            return Err(UNSAFE_MOUNT.into());
+        }
         let mut parent = root.try_clone().map_err(|_| UNSAFE_MOUNT)?;
         for part in Path::new(name).iter() {
             parent = match open_folder(&parent, part, create) {
@@ -245,7 +274,7 @@ fn open_folder(parent: &std::fs::File, part: &std::ffi::OsStr, create: bool) -> 
 }
 
 /// Hide the host's processes as well as its files: a host /proc/PID/root could reopen a masked path.
-fn contained(home: &Path, state: &Path, checkout: &Path, runtime: &Path, login: Option<&Path>, sessions: Option<&Path>,
+fn contained(profile: &str, home: &Path, state: &Path, checkout: &Path, runtime: &Path, login: Option<&Path>, sessions: Option<&Path>,
     tty: bool, exists: &dyn Fn(&Path) -> Result<bool, String>) -> Result<Vec<String>, String> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     if home == Path::new("/") || !exists(home)? || !exists(state)? || !exists(checkout)? || !checkout.starts_with(state) {
@@ -256,6 +285,9 @@ fn contained(home: &Path, state: &Path, checkout: &Path, runtime: &Path, login: 
         "--dev", "/dev", "--bind", "/tmp", "/tmp"].map(str::to_owned).to_vec();
     if !tty { args.push("--new-session".into()); }
     let mut folders = WRITABLE_HOME.map(|name| home.join(name)).to_vec();
+    if profile == PROFILE_OPENCODE {
+        folders.extend(OPENCODE_HOME.map(|name| home.join(name)));
+    }
     if let Some(login) = login {
         use std::os::unix::fs::MetadataExt;
         // A custom login must not reintroduce the host procfs or grant writes to a shared tree.
@@ -290,7 +322,7 @@ pub(super) fn command(profile: &str, program: &AgentProgram, state: &Path, check
 }
 
 pub(super) fn interactive(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, id: &str) -> Result<Command, String> {
-    if !session::valid(id) { return Err("invalid agent session".into()); }
+    if !session::valid(profile, id) { return Err("invalid agent session".into()); }
     build(profile, program, state, checkout, Some(id))
 }
 
@@ -299,7 +331,7 @@ fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, r
     let home = super::home();
     let tty = resume.is_some();
     let mut sessions = None;
-    let mut command = if tty || matches!(profile, PROFILE_ANTIGRAVITY | PROFILE_GENTLE_SHELL) {
+    let mut command = if tty || matches!(profile, PROFILE_ANTIGRAVITY | PROFILE_GENTLE_SHELL | PROFILE_OPENCODE) {
         if !std::fs::symlink_metadata(BWRAP).is_ok_and(|meta| meta.is_file()) {
             return Err("bubblewrap is required to contain this agent".into());
         }
@@ -313,7 +345,7 @@ fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, r
             sessions = Some(path);
         }
         let mut command = Command::new(BWRAP);
-        command.args(contained(Path::new(&home), state, checkout, Path::new(&super::runtime_dir()),
+        command.args(contained(profile, Path::new(&home), state, checkout, Path::new(&super::runtime_dir()),
             program.home.as_deref(), sessions.as_deref(), tty, &directory)?).arg(&program.path);
         command
     } else { Command::new(&program.path) };
@@ -415,6 +447,8 @@ fn closing_event(profile: &str, tail: &[u8]) -> Closing {
             Some("ERROR") if quota_text(&last["result"]["error"]) => Closing::Quota,
             _ => Closing::Other,
         },
+        PROFILE_OPENCODE if last["type"] == "step_finish" && last["part"]["reason"] == "stop" => Closing::Done,
+        PROFILE_OPENCODE if last["type"] == "error" && quota_text(&last["error"]["message"]) => Closing::Quota,
         PROFILE_GENTLE_SHELL if last["type"] == "agent_settled" && last["aborted"] == false => {
             let answer = events.find(|event| event["type"] == "message_end" && event["message"]["role"] == "assistant");
             match answer.as_ref().and_then(|event| event["message"]["stopReason"].as_str()) {

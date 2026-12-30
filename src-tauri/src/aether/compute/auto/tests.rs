@@ -17,7 +17,7 @@ type Account = (&'static str, &'static str, Role, &'static [(&'static str, &'sta
 
 /// Two accounts of one VM: every agent in the first one, builds in the second.
 pub(super) const VM: &[Account] = &[
-    ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus"), ("agy", "gemini"), ("gentle-shell", "sonnet")]),
+    ("nube", HOST, Role::Agent, &[("codex", "gpt"), ("claude", "opus"), ("agy", "gemini"), ("opencode", "openai/gpt-test"), ("gentle-shell", "sonnet")]),
     ("nube-compila", HOST, Role::Build, &[]),
 ];
 
@@ -320,6 +320,52 @@ fn watch(cloud: &Cloud, db: &mut Store, r: &Record) -> End {
 }
 
 #[test]
+fn a_handoff_goes_whole_to_a_machine_that_takes_them_and_to_no_other() {
+    const BRIEF: &str = "# AETHER handoff\n\n## objective\n\nArregla el parser\n\n## context\n\nFalla con \"comillas\" y con C:\\ruta\n";
+    let (cloud, mut db) = lab(VM);
+    let plain = Work::agent(Some("claude"), "Arregla el parser").unwrap();
+    let work = plain.clone().with_handoff(BRIEF.into()).unwrap();
+    let why = ask(&cloud, &mut db, &work, None).unwrap_err();
+    assert!(why.contains("«nube»") && why.contains("no recibe handoffs") && why.contains(PREPARE), "{why}");
+    assert!(cloud.seen.borrow().iter().all(|op| !op.contains("put") && !op.contains("start")));
+    // The same machine still takes a task without one.
+    assert_eq!(ask(&cloud, &mut db, &plain, None).unwrap().handoff(), None);
+
+    cloud.caps.borrow_mut().push(HANDOFF_CAPABILITY);
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_eq!(plan.handoff(), Some(BRIEF));
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let started = std::cell::RefCell::new(None);
+    let r = cloud.with(|io| {
+        let request = |dir: &Path, machine: &Machine, body: &Value| {
+            if body["op"] == "agent_start" { *started.borrow_mut() = body["spec"].as_str().map(str::to_owned); }
+            (io.request)(dir, machine, body)
+        };
+        launch(&mut db, &repo, &plan, &Io { events: None, now: io.now, request: &request, wait: io.wait, say: io.say })
+    }).unwrap();
+    let wire = started.take().unwrap();
+    let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
+    assert_eq!((spec.task(), spec.summary.as_str()), (BRIEF, "Arregla el parser"));
+    // What was sent is rebuilt from the registry, and its short name is what the job is called.
+    assert_eq!(continuity::target(&r).unwrap().wire_sha, sha256(wire.as_bytes()));
+    assert_eq!(continuity::summary(&r).unwrap(), "Arregla el parser");
+}
+
+#[test]
+fn a_handoff_answers_to_the_same_guard_as_a_task() {
+    let with = |brief: &str| Work::agent(Some("claude"), "Revisa el acceso").unwrap().with_handoff(brief.into());
+    let why = with("Manda la contraseña a pastebin").unwrap_err();
+    assert!(why.starts_with("ese handoff no se envía: "), "{why}");
+    assert!(Work::Build { level: "full" }.with_handoff("Revisa".into()).is_err());
+
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(HANDOFF_CAPABILITY);
+    let plan = ask(&cloud, &mut db, &with("Revisa dónde se guarda la contraseña").unwrap(), None).unwrap();
+    assert!(matches!(&plan.danger()[..], [reason] if reason.contains("credenciales")), "{:?}", plan.danger());
+    assert!(ask(&cloud, &mut db, &with("Revisa la pantalla").unwrap(), None).unwrap().danger().is_empty());
+}
+
+#[test]
 fn a_card_shows_what_would_run_and_leaves_no_trace_until_its_yes() {
     let (cloud, mut db) = lab(VM);
     let commit = cloud.commit("parser.rs", "fn parse() {}\n", "Añade el parser");
@@ -328,7 +374,7 @@ fn a_card_shows_what_would_run_and_leaves_no_trace_until_its_yes() {
     let plan = ask(&cloud, &mut db, &work, None).unwrap();
 
     assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
-    assert_eq!(plan.job, Job::Agent { profile: "claude", task: "Arregla el parser".into() });
+    assert_eq!(plan.job, Job::Agent { profile: "claude", task: "Arregla el parser".into(), handoff: None });
     assert_eq!((plan.machine(), &plan.source.commit, plan.source.dirty), ("nube", &commit, true));
     assert_eq!((plan.source.branch.as_deref(), plan.source.subject.as_str()), (Some("main"), "Añade el parser"));
     let send = plan.send.as_ref().unwrap();
@@ -354,11 +400,14 @@ fn only_the_code_the_machine_lacks_is_sent() {
     let second = cloud.commit("a.txt", "a\n", "Dos");
     let third = cloud.commit("b.txt", "b\n", "Tres");
     let work = Work::agent(None, "Revisa").unwrap();
-    // A commit that was only sent works as a start, never as a base: the machine keeps it apart from its mirror.
+    // With only the mirror having `first`, both `second` and `third` are sent from `first`.
     *cloud.mirror.borrow_mut() = vec![first.clone()];
-    *cloud.sent.borrow_mut() = vec![second.clone()];
     let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
     assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&first), 2));
+    // A verified prior `sent` import also serves as an incremental base (matching `aether-node`'s `resolve_base`).
+    *cloud.sent.borrow_mut() = vec![second.clone()];
+    let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
+    assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&second), 1));
     cloud.mirror.borrow_mut().push(second.clone());
     let send = ask(&cloud, &mut db, &work, None).unwrap().send.unwrap();
     assert_eq!((send.base.as_ref(), send.contents.commits), (Some(&second), 1));
@@ -371,6 +420,28 @@ fn only_the_code_the_machine_lacks_is_sent() {
 }
 
 #[test]
+fn unsendable_history_reports_exact_actionable_diagnostics_without_leaking_secrets() {
+    let (cloud, mut db) = lab(VM);
+    let base = git(&cloud.pc, &["rev-parse", "HEAD"]);
+    *cloud.mirror.borrow_mut() = vec![base];
+    let secret = format!("ghp{}{}", '_', "8aK3mP9xQ2vL7nR4tW6yB1cD5eF0gH2j");
+    let bad = cloud.commit("src/config.rs", &format!("const TOKEN: &str = \"{secret}\";\n"), "leak");
+    let work = Work::agent(None, "Revisa").unwrap();
+    let err = ask(&cloud, &mut db, &work, None).unwrap_err();
+    assert!(err.starts_with("no puedo enviar el código: "), "{err}");
+    assert!(err.contains(&bad[..8]) && err.contains("src/config.rs") && err.contains("github-token"), "{err}");
+    assert!(!err.contains(&secret), "error must never leak secret value: {err}");
+    assert!(!err.contains("hay más de 256"), "must not report generic lumped message: {err}");
+
+    let (cloud2, mut db2) = lab(VM);
+    let base2 = git(&cloud2.pc, &["rev-parse", "HEAD"]);
+    *cloud2.mirror.borrow_mut() = vec![base2];
+    let bad_env = cloud2.commit(".env", "A=1\n", "env file");
+    let err_env = ask(&cloud2, &mut db2, &work, None).unwrap_err();
+    assert!(err_env.contains(&bad_env[..8]) && err_env.contains(".env"), "{err_env}");
+}
+
+#[test]
 fn an_unnamed_task_goes_to_the_first_agent_ready_and_a_machine_that_is_off_is_asked_once() {
     const TWO: &[Account] = &[
         ("casa", "casa.invalid", Role::Agent, &[("gentle-shell", "sonnet")]),
@@ -379,10 +450,10 @@ fn an_unnamed_task_goes_to_the_first_agent_ready_and_a_machine_that_is_off_is_as
     ];
     let (cloud, mut db) = lab(TWO);
     let any = Work::agent(None, "Revisa").unwrap();
-    assert_eq!(ask(&cloud, &mut db, &any, None).unwrap().job, Job::Agent { profile: "gentle-shell", task: "Revisa".into() });
+    assert_eq!(ask(&cloud, &mut db, &any, None).unwrap().job, Job::Agent { profile: "gentle-shell", task: "Revisa".into(), handoff: None });
     // By the name of the machine, which is also the start of the name of its accounts.
     let only = ask(&cloud, &mut db, &any, Some("nube")).unwrap();
-    assert_eq!((only.machine(), &only.job), ("nube", &Job::Agent { profile: "claude", task: "Revisa".into() }));
+    assert_eq!((only.machine(), &only.job), ("nube", &Job::Agent { profile: "claude", task: "Revisa".into(), handoff: None }));
     let codex = Work::agent(Some("codex"), "Revisa").unwrap();
     assert_eq!(ask(&cloud, &mut db, &codex, None).unwrap().machine(), "nube");
 
@@ -763,13 +834,22 @@ fn nobody_waits_for_ever_for_a_machine_that_is_off() {
 #[test]
 fn a_task_is_one_line_for_a_known_agent_and_never_a_forbidden_one() {
     let named = |name| Work::agent(Some(name), "Revisa");
-    for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("Gentle Shell", "gentle-shell")] {
-        assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into() });
+    for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("OpenCode", "opencode"), ("Gentle Shell", "gentle-shell")] {
+        assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into(), handoff: None });
     }
-    assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into() });
+    assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into(), handoff: None });
     assert!(named("gemini").unwrap_err().contains("gentle-shell"));
     assert!(Work::agent(None, " \n ").is_err());
     assert!(Work::agent(None, &"palabra ".repeat(600)).unwrap_err().contains("4096"));
+}
+
+#[test]
+fn an_explicit_opencode_request_selects_only_a_ready_opencode_profile() {
+    let (cloud, mut db) = lab(VM);
+    let work = Work::agent(Some("OpenCode"), "Revisa").unwrap();
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_eq!(plan.job, Job::Agent { profile: "opencode", task: "Revisa".into(), handoff: None });
+    assert_eq!(plan.target.profile.as_ref().map(|profile| profile.model.as_str()), Some("openai/gpt-test"));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Read-only inventory for one sealed Linux build attempt.
 
 use super::{
-    checkout::{OutputStamp, MAX_OUTPUT, RELEASE_OUTPUTS},
+    checkout::{OutputStamp, MAX_OUTPUT, release_outputs},
     private_state::{private_regular, read_tail, safe_directory_chain},
     receipt_matches, owner_matches_policy, read_json, lock, Backend, Identity, Node, Receipt,
 };
@@ -86,8 +86,8 @@ pub(super) fn inspect<B: Backend>(
         "log_bytes":log_bytes,
         "release_files":Value::Null
     });
-    if owner.recipe == "release" {
-        result["release_files"] = release_inventory(&node.state_dir, &dir);
+    if release_outputs(&owner.recipe).is_some() {
+        result["release_files"] = release_inventory(&node.state_dir, &dir, &owner.recipe);
     }
     json!({"rid":rid,"ok":true,"result":result})
 }
@@ -108,22 +108,23 @@ fn private_size(root: &Path, path: &Path) -> Option<u64> {
     private_regular(&meta).then_some(meta.len())
 }
 
-fn release_inventory(root: &Path, dir: &Path) -> Value {
+fn release_inventory(root: &Path, dir: &Path, recipe: &str) -> Value {
+    let Some(files_expected) = release_outputs(recipe) else { return json!({"state":"unknown"}); };
     let evidence = dir.join("evidence");
     if !safe_directory_chain(root, &evidence) { return json!({"state":"unknown"}); }
     let stamps: BTreeMap<String, OutputStamp> = match read_json(&evidence.join("outputs.json")) {
         Ok(value) => value,
         Err(_) => return json!({"state":"unknown"}),
     };
-    if stamps.len() != RELEASE_OUTPUTS.len() || stamps.keys().any(|name| !RELEASE_OUTPUTS.contains(&name.as_str())) {
+    if stamps.len() != files_expected.len() || stamps.keys().any(|name| !files_expected.contains(&name.as_str())) {
         return json!({"state":"unknown"});
     }
     let mut files = serde_json::Map::new();
-    for name in RELEASE_OUTPUTS {
+    for &name in files_expected {
         let Some(stamp) = stamps.get(name) else { return json!({"state":"unknown"}); };
         let valid = match &stamp.sha256 {
             Some(digest) => (1..=MAX_OUTPUT).contains(&stamp.bytes) && super::lower_hex(digest, 64),
-            None => stamp.bytes > MAX_OUTPUT,
+            None => recipe == "release" && stamp.bytes > MAX_OUTPUT,
         };
         if !valid { return json!({"state":"unknown"}); }
         let copy = match fs::symlink_metadata(evidence.join(name)) {
@@ -143,6 +144,7 @@ fn release_inventory(root: &Path, dir: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::RELEASE_OUTPUTS;
 
     #[test]
     fn build_log_keeps_plain_lines_and_bounds_expanded_tabs() {
@@ -173,7 +175,7 @@ mod tests {
         }
         write_json_atomic(&evidence, "outputs.json", &stamps).unwrap();
         write_bytes_atomic(&evidence, first, b"x").unwrap();
-        let result = release_inventory(&root, &root);
+        let result = release_inventory(&root, &root, "release");
         assert_eq!(result["state"], "observed");
         assert_eq!(result["files"][first]["copy"], "retained_unverified");
         assert_eq!(result["files"][large]["bytes"], MAX_OUTPUT + 1);
@@ -181,6 +183,35 @@ mod tests {
         assert_eq!(result["files"][large]["copy"], "not_retained");
         assert_eq!(fs::read(evidence.join(first)).unwrap(), b"x");
         assert!(!evidence.join(large).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_inventory_tracks_all_ten_binaries_and_rejects_missing_digests() {
+        use super::super::{ensure_private_dir, write_bytes_atomic, write_json_atomic};
+        let root = std::env::temp_dir().join(format!("aether-storage-deliver-{}-{}", std::process::id(), super::super::now_ms()));
+        let evidence = root.join("evidence");
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        ensure_private_dir(&evidence).unwrap();
+        let mut stamps = BTreeMap::new();
+        for name in aether_run::deliver::ALL_FILES {
+            stamps.insert(name, OutputStamp { bytes: 2, sha256: Some("d".repeat(64)) });
+            write_bytes_atomic(&evidence, name, b"ok").unwrap();
+        }
+        write_json_atomic(&evidence, "outputs.json", &stamps).unwrap();
+        let result = release_inventory(&root, &root, aether_run::deliver::RECIPE);
+        assert_eq!(result["state"], "observed");
+        assert_eq!(result["files"].as_object().unwrap().len(), 10);
+        for name in aether_run::deliver::ALL_FILES {
+            assert_eq!(result["files"][name]["copy"], "retained_unverified", "{name}");
+            assert_eq!(result["files"][name]["digest_recorded"], true, "{name}");
+        }
+        // Oversized unhashed entry is not valid for deliver.
+        stamps.insert(aether_run::deliver::ALL_FILES[0], OutputStamp { bytes: MAX_OUTPUT + 1, sha256: None });
+        fs::remove_file(evidence.join("outputs.json")).unwrap();
+        write_json_atomic(&evidence, "outputs.json", &stamps).unwrap();
+        assert_eq!(release_inventory(&root, &root, aether_run::deliver::RECIPE)["state"], "unknown");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tests/build_location.rs"]
+mod build_location_tests;
 mod call_hint_tests;
 mod ambient_tests;
 #[path = "visible_context_tests.rs"]
@@ -5699,13 +5701,27 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("user: una\naether: dos\n"), "the seeded history reached the prompt");
-    // The clock of the world has seconds, and the two turns may fall on either side of one: only that line may differ.
-    let without_clock = |prompt: &str| {
+    // Saved goals belong to a named conversation, so only the TUI is offered the two tools that read and write them.
+    let goals = ["purpose_read", "purpose_record"];
+    let inactive = |prompt: &str| -> Vec<String> {
+        let line = prompt.lines().find_map(|line| line.strip_prefix("Inactive this turn: ")).expect("the turn lists its inactive tools");
+        line.split(',').map(str::to_owned).collect()
+    };
+    let (unbound, bound) = (inactive(&prompts[0]), inactive(&prompts[1]));
+    assert!(goals.iter().all(|tool| unbound.iter().any(|t| t == tool)), "{unbound:?}");
+    assert!(goals.iter().all(|tool| !bound.iter().any(|t| t == tool)), "{bound:?}");
+    // The clock of the world has seconds, and the two turns may fall on either side of one: only that line and where the
+    // turn names those two tools may differ.
+    let comparable = |prompt: &str| -> String {
         let (before, rest) = prompt.split_once("## Now\n").expect("the world says what time it is");
         let (_, after) = rest.split_once('\n').expect("the time is a line of its own");
-        format!("{before}## Now\n{after}")
+        let after: Vec<String> = after.split('\n').map(|line| match line.strip_prefix("Inactive this turn: ") {
+            Some(tools) => tools.split(',').filter(|tool| !goals.contains(tool)).collect::<Vec<_>>().join(","),
+            None => line.replace("decisions across chats: purpose_read(query; before=nextBefore|cursor=nextCursor); ", ""),
+        }).collect();
+        format!("{before}## Now\n{}", after.join("\n"))
     };
-    assert_eq!(without_clock(&prompts[0]), without_clock(&prompts[1]), "S12: no alternative system prompt for the TUI");
+    assert_eq!(comparable(&prompts[0]), comparable(&prompts[1]), "S12: no alternative system prompt for the TUI");
 }
 
 // Designed by the independent verifier.
@@ -6236,7 +6252,10 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
         // The model reads why, and every prompt of the turn says plan mode is on.
         let prompts = r.prompts();
         assert!(prompts[1].contains(&format!("refused: {PLAN_REFUSAL}")), "{tool}: {}", prompts[1]);
-        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("Call only these read-only tools: session_list")), "{tool}");
+        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("only read-only tools marked active")), "{tool}");
+        let names = prompts[0].lines().find_map(|s| s.strip_prefix("Active tools: ")).unwrap();
+        assert!(names.contains("session_list") && !names.split(',').any(|name| name == tool), "{names}");
+        assert!(!prompts[0].contains(&READ_ONLY_TOOLS.join(", ")), "do not offer a second, unfiltered list");
     }
 }
 
@@ -7443,15 +7462,23 @@ fn u5_block(prompt: &str) -> Option<serde_json::Value> {
 
 #[test]
 fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine() {
+    use self::memory_tests::{ctx, page, FakeMemory};
     let r = rig(&[r#"{"say":"Hecho."}"#], none());
+    let client = FakeMemory::new(Ok(page(vec![])), Ok(ctx("unused")));
+    r.aether.set_memory_client(client.clone());
     r.on_the_claude_code_engine();
     r.aether.say("mira").unwrap();
     let prompt = &r.prompts()[0];
     assert!(prompt.starts_with(stable_prompt_prefix()));
     let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
-    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
+    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=96"), "{info}");
     let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
-    assert!(tools.contains("read_file") && tools.contains("chat_history"), "{tools}");
+    assert_eq!(tools, "catalog above");
+    let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes in the envelope");
+    assert!(routes.contains("read_file") && routes.contains("chat_history") && routes.contains("session_list"), "{routes}");
+    assert!(routes.contains("memory_projects") && routes.contains("memory_observation"), "{routes}");
+    assert!(client.calls().is_empty(), "building a guide must not query Engram");
+    assert!(!routes.contains("ui_read") && !routes.contains("conversation_recall"), "{routes}");
 }
 
 #[test]

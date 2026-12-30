@@ -110,11 +110,24 @@ fn any_tool_that_is_not_aethers_ends_the_turn() {
 }
 
 #[test]
-fn the_call_budget_counts_every_call_even_with_a_repeated_id() {
-    let calls: Vec<Value> = (0..5).map(|_| called("call_0", "aether_read_file")).collect();
-    assert_eq!(played(&calls, ended("end_turn")).err().unwrap().code, "max_turns");
-    let within: Vec<Value> = calls[..4].iter().cloned().chain([said("m", "ok")]).collect();
-    assert_eq!(played(&within, ended("end_turn")).unwrap().text, "ok");
+fn the_call_budget_deduplicates_repeated_tool_call_ids_and_counts_distinct_calls() {
+    // Repeated `tool_call` frames for the same `toolCallId` (streaming/progress updates) must not double-count.
+    let repeated: Vec<Value> = (0..4)
+        .flat_map(|i| {
+            let id = format!("call_{i}");
+            [called(&id, "aether_read_file"), called(&id, "aether_read_file"), called(&id, "aether_read_file")]
+        })
+        .chain([said("m", "ok")])
+        .collect();
+    assert_eq!(played(&repeated, ended("end_turn")).unwrap().text, "ok");
+
+    // A 5th distinct `toolCallId` still hits `max_calls` (4).
+    let over: Vec<Value> = (0..5).map(|i| called(&format!("call_{i}"), "aether_read_file")).collect();
+    assert_eq!(played(&over, ended("end_turn")).err().unwrap().code, "max_turns");
+
+    // Reusing an already-known `toolCallId` with a foreign tool name still fails closed.
+    let hijacked = [called("call_0", "aether_read_file"), called("call_0", "shell")];
+    assert_eq!(played(&hijacked, ended("end_turn")).err().unwrap().code, "tool_use");
 }
 
 #[test]
@@ -144,8 +157,15 @@ fn only_this_sessions_text_is_streamed_and_other_updates_are_ignored() {
 
 #[test]
 fn a_turn_without_a_clean_end_is_not_an_answer() {
-    for (reason, code) in [("cancelled", "cancelled"), ("max_turn_requests", "max_turns"), ("max_tokens", "truncated"), ("refusal", "provider"), ("", "invalid_response")] {
-        assert_eq!(played(&[said("m", "texto")], ended(reason)).err().unwrap().code, code, "{reason}");
+    for (reason, code, detail) in [
+        ("cancelled", "cancelled", None),
+        ("max_turn_requests", "max_turns", None),
+        ("max_tokens", "truncated", None),
+        ("refusal", "provider", Some("refusal")),
+        ("", "invalid_response", None),
+    ] {
+        let err = played(&[said("m", "texto")], ended(reason)).err().unwrap();
+        assert_eq!((err.code, err.detail.as_deref()), (code, detail), "{reason}");
     }
     assert_eq!(played(&[said("m", "  ")], ended("end_turn")).err().unwrap().code, "invalid_response");
     assert_eq!(played(&[], ended("end_turn")).err().unwrap().code, "invalid_response");
@@ -154,19 +174,26 @@ fn a_turn_without_a_clean_end_is_not_an_answer() {
 #[test]
 fn provider_failures_get_fixed_words_and_never_the_providers() {
     let fail = |kind: &str, status: Value, message: &str| played(&[], json!({"id": 9, "error": {"code": -32603, "message": format!("Internal error: {message}"), "data": {"errorName": kind, "status": status}}})).err().unwrap();
-    for (kind, status, says) in [
-        ("provider.quota", json!(402), "límite de uso"), ("provider.rate-limit", json!(429), "límite de uso"), ("provider.free-limit", Value::Null, "límite de uso"),
-        ("provider.go-access", json!(403), "opencode auth login"), ("provider.transport", Value::Null, "perdió la conexión"), ("provider.error", json!(500), "informó un error"),
+    for (kind, status, says, detail) in [
+        ("provider.quota", json!(402), "límite de uso", "provider.quota"),
+        ("provider.rate-limit", json!(429), "límite de uso", "provider.quota"),
+        ("provider.free-limit", Value::Null, "límite de uso", "provider.quota"),
+        ("provider.go-access", json!(403), "opencode auth login", "provider.auth"),
+        ("provider.transport", Value::Null, "perdió la conexión", "provider.transport"),
+        ("provider.error", json!(500), "informó un error", "provider.error"),
+        ("provider.invalid-request", json!(400), "informó un error", "provider.invalid-request"),
     ] {
         let error = fail(kind, status, "secret words of alice@example.com");
         assert!(error.code == "provider" && error.message.contains(says) && !error.message.contains("alice"), "{kind}: {error:?}");
-        assert_eq!(error.detail, None, "{kind}");
+        assert_eq!(error.detail.as_deref(), Some(detail), "{kind}");
+        assert!(!error.detail.as_deref().unwrap_or("").contains("alice"), "{kind}");
     }
     let login = played(&[], json!({"id": 9, "error": {"code": -32000, "message": "Authentication required: provider authentication required", "data": {}}})).err().unwrap();
-    assert!(login.message.contains("opencode auth login"));
+    assert!(login.message.contains("opencode auth login") && login.detail.as_deref() == Some("provider.auth"));
     let window = fail("provider.invalid-request", json!(400), "This model's maximum context length is 1000 tokens. However, you requested 2000 tokens");
     assert_eq!((window.code, window.detail), ("context_overflow", None), "the host retries only an explicit rejection");
-    assert_eq!(fail("provider.invalid-request", json!(400), "Unsupported parameter").code, "provider");
+    let unsupported = fail("provider.invalid-request", json!(400), "Unsupported parameter");
+    assert_eq!((unsupported.code, unsupported.detail.as_deref()), ("provider", Some("provider.invalid-request")));
 }
 
 #[test]
@@ -234,7 +261,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         if (params.configId === 'effort' && ['effort', 'resets'].includes(scenario)) effort = params.value;
         reply(options());
     }
-    else if (method === 'session/delete') reply({});
+    else if (method === 'session/delete') {
+        if (scenario === 'slow_delete') setTimeout(() => reply({}), 600);
+        else reply({});
+    }
     else if (method === 'session/prompt') {
         if (scenario === 'shell') return call(sid, 'c1', 'shell');
         if (scenario === 'permission') return out({ id: 'p1', method: 'session/request_permission', params: { sessionId: sid, toolCall: { name: 'aether_read_file' }, options: [] } });
@@ -483,8 +513,12 @@ fn an_effort_confirmed_for_another_model_is_asked_for_again() {
     assert!(lab.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "effort" && l["params"]["value"] == "high"));
 }
 
+static WARM_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
-fn warm_pool_reuses_initialized_acp_worker_with_fresh_mcp_servers_and_invalidates_on_system_change() {
+fn warm_pool_reuses_initialized_acp_worker_across_model_switches_and_invalidates_on_system_change() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
     let mut lab = Lab::new("preconfigured");
     lab.runner = lab.runner.with_warm_pool(true);
     let relay_with = |nonce: &str| json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token-file", format!("/private/aether-mcp-token-{nonce}")]}}});
@@ -507,13 +541,38 @@ fn warm_pool_reuses_initialized_acp_worker_with_fresh_mcp_servers_and_invalidate
         "/private/aether-mcp-token-fedcba9876543210fedcba9876543210",
     ]);
 
-    // Changing the configured model must invalidate the warm worker and spawn a fresh initialized ACP process.
-    assert_eq!(lab.runner.run_native(&r3, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    // Switching models reuses the warm ACP worker in-place via session/set_config_option without re-initializing.
+    let a3 = lab.runner.run_native(&r3, &AtomicBool::new(false), &|_| {}).unwrap();
+    assert_eq!((a3.text.as_str(), a3.model.as_str()), ("Respuesta final.", "opencode-go/another-model"));
     let methods_after_three = lab.methods();
-    assert_eq!(methods_after_three.iter().filter(|m| m.as_str() == "initialize").count(), 2, "model change must re-initialize: {methods_after_three:?}");
-    // A system change remains a separate invalidation trigger.
+    assert_eq!(methods_after_three.iter().filter(|m| m.as_str() == "initialize").count(), 1, "model switch must reuse warm worker: {methods_after_three:?}");
+    assert!(lab.log().iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["configId"] == "model" && l["params"]["value"] == "opencode-go/another-model"));
+
+    // A system change still invalidates the warm worker and spawns a fresh initialized ACP process.
     assert_eq!(lab.runner.run_native(&r4, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
     let methods_after_four = lab.methods();
-    assert_eq!(methods_after_four.iter().filter(|m| m.as_str() == "initialize").count(), 3, "system change must re-initialize: {methods_after_four:?}");
+    assert_eq!(methods_after_four.iter().filter(|m| m.as_str() == "initialize").count(), 2, "system change must re-initialize: {methods_after_four:?}");
+    clear_warm_pool();
+}
+
+#[test]
+fn warm_pool_forget_does_not_block_returning_answer_and_next_turn_ignores_late_delete_reply() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+    let mut lab = Lab::new("slow_delete");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let req = NativeRequest { on_step: &|_| {}, system: "SYS-SLOW", prompt: "Q1", mcp_config: relay(), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+
+    // First turn spawns node (cold) and sends session/delete (which replies 600ms later), then returns immediately.
+    assert_eq!(lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    // Second warm turn must return well under the 600ms delete delay.
+    let started = Instant::now();
+    assert_eq!(lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(450), "warm turn blocked waiting for slow session/delete: {elapsed:?}");
+    // Let the delayed session/delete replies land on stdout, then confirm a 3rd warm turn ignores them cleanly.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 1, "warm worker must be reused");
     clear_warm_pool();
 }

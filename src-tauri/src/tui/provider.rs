@@ -38,13 +38,17 @@
 //! rest (`Picker::launch_accepts`). As it opens by itself, it takes no key until the user stops typing for the chat
 //! (`Picker::takes_key`).
 //!
+//! A launch that the virtual machine can take too is asked first where the agent starts (`place`, `Picker::location_step`).
+//! The pictures of the two places give way before anything the window says: a screen too short or too narrow for them
+//! lists the same two rows plain. The window keeps its size and its place while the cursor moves between them.
+//!
 //! How a row looks, its columns, its marks, the keys of the border and the scroll bar are `select`'s, the same for every
 //! list of the terminal. What is drawn line by line is decided once (`plan`), for the draw and for the clicks.
 
 use super::commands::choices::Choice;
 use super::keys::Dir;
 use super::select::{self, Brand, Columns, Item};
-use super::theme;
+use super::{sprite, theme};
 use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry, vision};
@@ -56,6 +60,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
+mod place;
 #[cfg(test)]
 mod tests;
 
@@ -208,7 +213,11 @@ pub(super) struct Launch {
     /// The agent of the open tab, for a choice with agent tabs: it is what launches, whichever agent the request named.
     /// `None` without tabs: the request's own agent.
     pub(super) program: Option<String>,
+    pub(super) location: Location,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Location { #[default] Local, VirtualMachine }
 
 /// The keys of a launch choice's step that another step, or a question in the chat, follows, in its bottom border (as wide
 /// as the last step's).
@@ -681,6 +690,14 @@ pub(super) struct Picker {
     /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
     /// followed by the effort of the model chosen.
     effort_choice: Option<EffortChoice>,
+    /// Before the local model picker: the explicit choice between this PC and the prepared VM. The VM uses its own
+    /// configured model, so choosing it must not offer local models first.
+    location_step: bool,
+    after_location: Option<ModelStep>,
+    /// The program of the agent that step is about: who is in the picture of the place chosen.
+    guest: String,
+    cloud_available: bool,
+    cloud_note: Option<String>,
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
@@ -748,7 +765,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, after_location: None, guest: String::new(), cloud_available: false, cloud_note: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -800,7 +817,38 @@ impl Picker {
         picker.tab = tab;
         picker.purpose = purpose;
         picker.facts = facts;
+        if !picker.facts.queued.is_empty() || !picker.facts.danger.is_empty() {
+            picker.cloud_available = false;
+            picker.cloud_note = Some(if !picker.facts.queued.is_empty() {
+                "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
+            } else {
+                "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
+            });
+            picker.use_local_model_step();
+        }
         picker
+    }
+
+    /// Existing picker tests concerned with local model selection answer the new, default-local location first.
+    #[cfg(test)]
+    pub(super) fn for_local_launch(view: crate::aether::LaunchSelection) -> Self {
+        let mut picker = Self::for_launch(view);
+        if picker.location_step { let _ = picker.launch_enter(); }
+        picker
+    }
+
+    /// Local-only requests keep the original one-step model picker; the location step exists only when VM is eligible.
+    fn use_local_model_step(&mut self) {
+        if self.location_step {
+            self.models = self.after_location.take();
+            self.location_step = false;
+        }
+        if let (Some(step), Some(reason)) = (self.models.as_mut(), self.cloud_note.clone()) {
+            step.note = Some(match step.note.take() {
+                Some(note) if !note.is_empty() => format!("{note} · {reason}"),
+                _ => reason,
+            });
+        }
     }
 
     /// This launch choice opened by itself `now`, maybe while the user was typing in the chat: see `takes_key`.
@@ -822,7 +870,7 @@ impl Picker {
     /// launching settles: what else starts or goes with the agent was not said, so the choice is only a choice and the chat
     /// asks for the rest.
     pub(super) fn launch_accepts(&self) -> Option<&[String]> {
-        self.told.get().then_some(self.facts.danger.as_slice())
+        (!self.location_step && self.told.get()).then_some(self.facts.danger.as_slice())
     }
 
     /// Draws this picker on a screen of its own, as the loop does before it waits for a key: what Enter settles is what the
@@ -834,13 +882,29 @@ impl Picker {
     }
 
     /// ←/→ in a launch choice with agent tabs: the next (`forward`) or previous agent's choice opens from its first step,
-    /// wrapping around; what was picked on the tab left is not kept. False, and nothing changes, with nothing to move to.
+    /// wrapping around; what was picked on the tab left is not kept, but for the place, which is of the launch and not of
+    /// its agent. False, and nothing changes, with nothing to move to.
     pub(super) fn switch_tab(&mut self, forward: bool) -> bool {
         let len = self.tabs.len();
         if len < 2 || self.launch_id().is_none() { return false; }
         let tab = if forward { (self.tab + 1) % len } else { (self.tab + len - 1) % len };
+        let choosing_location = self.location_step;
+        let location_was_available = self.cloud_available;
         let tabs = std::mem::take(&mut self.tabs);
         let mut next = Self::launch_choice(tabs[tab].clone());
+        if !self.facts.queued.is_empty() || !self.facts.danger.is_empty() {
+            next.cloud_available = false;
+            next.cloud_note = Some(if !self.facts.queued.is_empty() {
+                "La máquina virtual no se ofrece si esta elección también lanza encargos en cola.".into()
+            } else {
+                "La máquina virtual no se ofrece para encargos que requieren esta confirmación de riesgo.".into()
+            });
+            next.use_local_model_step();
+        }
+        if !choosing_location && location_was_available && next.cloud_available { let _ = next.launch_enter(); }
+        if choosing_location && next.location_step {
+            if let (Some(step), Some(left)) = (next.models.as_mut(), self.models.as_ref()) { step.cursor = left.cursor; }
+        }
         next.purpose = std::mem::take(&mut self.purpose);
         next.facts = std::mem::take(&mut self.facts);
         next.settles = self.settles;
@@ -857,6 +921,7 @@ impl Picker {
 
     /// The choice of one agent, without tabs.
     fn launch_choice(mut view: crate::aether::LaunchSelection) -> Self {
+        let id = view.id.clone();
         if let Some(catalog) = view.catalog_note.take() {
             view.note = Some(match view.note {
                 Some(note) => format!("{note} · {catalog}"),
@@ -866,7 +931,7 @@ impl Picker {
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
             let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, brief: view.brief, profile: None, model: None };
-            return Self { flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) };
+            return Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note, flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) }, id, &view.program);
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
         let brand = select::brand(&view.program);
@@ -901,7 +966,37 @@ impl Picker {
         let step = ModelStep { engine, brand: Some(brand), rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, path: if effort_choice.is_some() { path(Vec::new(), &EFFORT_STEPS) } else { Vec::new() },
             why: view.brief, more: effort_choice.is_some(), filter };
-        Self { effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }
+        Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note, effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }, id, &view.program)
+    }
+
+    /// Asks first where the agent of `program` starts, when the virtual machine can take the launch.
+    fn with_location(mut picker: Self, id: String, program: &str) -> Self {
+        if !picker.cloud_available {
+            picker.use_local_model_step();
+            return picker;
+        }
+        picker.location_step = true;
+        picker.after_location = picker.models.take();
+        picker.guest = program.to_owned();
+        picker.models = Some(ModelStep {
+            engine: "gentle-shell", brand: Some(select::brand(program)),
+            rows: place::PLACES.iter().map(|place| ModelRow { cells: vec![quiet(place.short)], ..ModelRow::plain(place.key, place.name) }).collect(),
+            saved: None, cursor: 0, top: Cell::new(0), query: None,
+            list: None, launch: Some((id, format!("Lugar de inicio · {}", crate::assistant::actions::launch::label(program)))), note: None,
+            path: Vec::new(), why: String::new(), more: false, filter: None,
+        });
+        picker
+    }
+
+    /// The place under the cursor, while where the agent starts is being chosen.
+    fn place(&self) -> Option<&'static place::Place> {
+        let step = self.models.as_ref().filter(|_| self.location_step)?;
+        place::PLACES.get(step.cursor)
+    }
+
+    /// Where the agent works when it starts in `place`.
+    fn works_in<'a>(&'a self, place: &'a place::Place) -> &'a str {
+        place.works.unwrap_or(&self.facts.place)
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
@@ -927,21 +1022,28 @@ impl Picker {
         let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
         let name = step.current()?.name.to_string();
+        if self.location_step {
+            if name == place::VM { return Some(Launch { model: String::new(), rest: None, program, location: Location::VirtualMachine }); }
+            self.location_step = false;
+            self.models = self.after_location.take();
+            self.notice = None;
+            return None;
+        }
         if let Some(choice) = self.effort_choice.as_mut() {
             // The effort step: the model chosen with this level (empty: the model's default) and no profile.
-            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program }) }
+            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program, location: Location::Local }) }
             // A model without levels launches as before; any other opens its effort step.
-            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program }) }
+            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program, location: Location::Local }) }
             self.models = Some(choice.step(&name));
             choice.model = Some(name);
             self.notice = None;
             return None;
         }
-        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
+        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program, location: Location::Local }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
             (Some(_), None) => flow.model = Some(name),
-            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program }),
+            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program, location: Location::Local }),
         }
         self.models = Some(flow.step());
         self.notice = None;
@@ -974,9 +1076,9 @@ impl Picker {
 
     /// The search of the open list (`None`: no search): it narrows the rows to what matches, and the cursor moves to the
     /// first row left when its own is hidden. False, and nothing changes, when the open step has no list to search (the
-    /// providers of the `/model` picker).
+    /// providers of the `/model` picker, the two places a launch starts in).
     pub(super) fn set_filter(&mut self, query: Option<&str>) -> bool {
-        let Some(step) = self.models.as_mut() else { return false };
+        let Some(step) = self.models.as_mut().filter(|_| !self.location_step) else { return false };
         if step.query.as_deref() == query {
             return true;
         }
@@ -1299,11 +1401,12 @@ impl Picker {
         (items, columns, step.visible().into_iter().find(|&i| step.rows[i].recommended))
     }
 
-    /// What launching settles besides the choice, each fact with its label: where the agent works, what goes with it and the
-    /// launches that start with the one of the open tab.
+    /// What launching settles besides the choice, each fact with its label: where the agent works (in the place under the
+    /// cursor while it is being chosen), what goes with it and the launches that start with the one of the open tab.
     fn fact_texts(&self) -> Vec<String> {
         let mut texts = Vec::new();
-        if !self.facts.place.is_empty() { texts.push(format!("{PLACE_LABEL}{}", self.facts.place)); }
+        let works = self.place().map_or(self.facts.place.as_str(), |place| self.works_in(place));
+        if !works.is_empty() { texts.push(format!("{PLACE_LABEL}{works}")); }
         if !self.facts.also.is_empty() { texts.push(format!("{ALSO_LABEL}{}", self.facts.also.join(" · "))); }
         // Without tabs `for_launch` already left only the ones that start.
         let starts = |follows: Option<&str>| follows.is_none() || self.tabs.is_empty() || follows == self.launch_program();
@@ -1337,7 +1440,16 @@ impl Picker {
             };
             let purpose = if self.purpose.is_empty() { Vec::new() } else { short(&format!("{PURPOSE_LABEL}{}", self.purpose), PURPOSE_LINES) };
             let most = |fact: &str| if fact.starts_with(ALSO_LABEL) { usize::MAX } else { FACT_LINES };
-            let facts = self.fact_texts().into_iter().flat_map(|fact| short(&fact, most(&fact))).map(Head::Fact);
+            let mut facts: Vec<Head> = self.fact_texts().into_iter().flat_map(|fact| short(&fact, most(&fact))).map(Head::Fact).collect();
+            if let Some(place) = self.place() {
+                // «Dónde» takes the lines of the longer of the two places: nothing moves when the cursor does.
+                let lines = |place: &place::Place| match self.works_in(place) {
+                    "" => 0,
+                    works => short(&format!("{PLACE_LABEL}{works}"), FACT_LINES).len(),
+                };
+                let (said, most) = (lines(place), place::PLACES.iter().map(lines).max().unwrap_or(0));
+                facts.splice(said..said, (said..most).map(|_| Head::Fact(String::new())));
+            }
             group(purpose.into_iter().map(Head::Purpose).chain(facts).collect());
             group(self.risk_text().iter().flat_map(|risk| wrap(risk, width)).map(Head::Risk).collect());
             if !self.tabs.is_empty() { group(vec![Head::Tabs, Head::Rule]); }
@@ -1395,6 +1507,7 @@ impl Picker {
 
     /// What Enter does on the open step, with its Esc.
     fn hint(&self, step: &ModelStep) -> &'static str {
+        if let Some(place) = self.place() { return place.hint; }
         match (&step.launch, &step.list) {
             (Some(_), _) if step.rows.is_empty() => "Esc cancela",
             // A choice that starts nothing yet goes on in the chat: one with a decision of its own (`LaunchFacts::asks`) or
@@ -1418,7 +1531,7 @@ impl Picker {
     fn keys_saying(&self, step: &ModelStep, hint: &'static str) -> String {
         let tabs = (self.tabs.len() > 1).then_some(TABS_HINT);
         let group = step.filter.is_some().then_some(GROUP_HINT);
-        let search = (!step.rows.is_empty()).then_some(SEARCH_HINT);
+        let search = (!step.rows.is_empty() && !self.location_step).then_some(SEARCH_HINT);
         tabs.into_iter().chain([hint]).chain(group).chain(search).collect::<Vec<_>>().join(" · ")
     }
 
@@ -1531,6 +1644,10 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     fit(picker.tab_strip(usize::MAX).last().map_or(0, |tab| tab.end + margin));
     if !picker.purpose.is_empty() { fit(select::cells(PURPOSE_LABEL) + select::cells(&picker.purpose) + margin); }
     for said in picker.fact_texts().into_iter().chain(picker.risk_text()) { fit(select::cells(&said) + margin); }
+    if picker.location_step {
+        fit(place::width());
+        for place in &place::PLACES { fit(select::cells(PLACE_LABEL) + select::cells(picker.works_in(place)) + margin); }
+    }
     if let Some(step) = &picker.models {
         // The longest thing Enter says on any of its rows.
         if picker.risk_text().is_some() { fit(select::cells(&picker.keys_saying(step, LAUNCH_RISK_HINT)) + 2); }
@@ -1547,9 +1664,17 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let text = select::text_width(inner);
     // A reason too long for its row takes a line of its own under it.
     let hung = usize::from(picker.columns(inner - picker.sample_width(inner)).2.is_some());
-    let lines = 2 + picker.head_lines(text).len() + picker.len() + hung + picker.foot_lines(text).len();
+    let around = 2 + picker.head_lines(text).len() + picker.foot_lines(text).len();
+    // The pictures of the places leave a free line above the window and another one under it.
+    let pictured = pictured(picker, inner, usize::from(body.height).saturating_sub(around + 2));
+    let lines = around + if pictured { place::HEIGHT } else { picker.len() + hung };
     let height = u16::try_from(lines).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
+}
+
+/// Whether the rows of the open step are the two places with their pictures, in `width` cells and `room` lines for them.
+fn pictured(picker: &Picker, width: usize, room: usize) -> bool {
+    picker.location_step && width >= place::width() && room >= place::HEIGHT
 }
 
 /// The efforts of a model as the line under the rows says them: `Esfuerzo  low · medium`. Empty for AGY (each id already
@@ -1579,6 +1704,8 @@ struct Plan {
     columns: Columns,
     /// The recommended row whose reason is told on a line of its own under it.
     hung: Option<usize>,
+    /// The rows are the two places with their pictures (`place::lines`).
+    pictured: bool,
 }
 
 /// Lays the modal out in `area`. On a screen too short for everything the free lines go first, until `ROOMY` rows fit;
@@ -1591,6 +1718,7 @@ fn plan(picker: &Picker, area: Rect) -> Plan {
     let (width, height) = (usize::from(inner.width), usize::from(inner.height));
     let text = select::text_width(width);
     let (mut head, mut foot) = (picker.head_lines(text), picker.foot_lines(text));
+    let pictured = pictured(picker, width, height.saturating_sub(head.len() + foot.len()));
     let len = picker.len();
     while height < head.len() + foot.len() + len.min(ROOMY) && drop_gap(&mut head, &mut foot) {}
     let mut cut = false;
@@ -1629,11 +1757,16 @@ fn plan(picker: &Picker, area: Rect) -> Plan {
         items = picker.items(Reason::Cut(spare + 1));
         columns = Columns::of(&items).fit(width);
     }
-    Plan { inner, sample, head, foot, cap: room.saturating_sub(usize::from(hung.is_some())).max(1), items, columns, hung }
+    Plan { inner, sample, head, foot, cap: room.saturating_sub(usize::from(hung.is_some())).max(1), items, columns, hung, pictured }
 }
 
-/// Takes free lines away, the two at the borders first and together. False when there is none left.
+/// Takes free lines away: the ones that only keep the window still, then the two at the borders, together, then any other.
+/// False when there is none left.
 fn drop_gap(head: &mut Vec<Head>, foot: &mut Vec<Foot>) -> bool {
+    if let Some(at) = head.iter().position(|h| matches!(h, Head::Fact(said) if said.is_empty())) {
+        head.remove(at);
+        return true;
+    }
     let (top, bottom) = (head.first() == Some(&Head::Gap), foot.last() == Some(&Foot::Gap));
     if top { head.remove(0); }
     if bottom { foot.pop(); }
@@ -1665,6 +1798,11 @@ pub(super) fn row_at(picker: &Picker, modal: Rect, at: ratatui::layout::Position
         return None;
     }
     let line = usize::from(at.y - plan.inner.y).checked_sub(plan.head.len())?;
+    if plan.pictured {
+        // Every line of a place is the place; the free one between them is none.
+        let each = place::ROWS + 1;
+        return Some(line / each).filter(|&row| row < picker.len() && line % each < place::ROWS);
+    }
     let visible = picker.visible();
     // The line a reason hangs on belongs to the row above it: a click there lands on that row.
     let hung = plan.hung.and_then(|row| visible.iter().position(|&i| i == row));
@@ -1908,7 +2046,14 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let shown: Vec<usize> = visible.iter().skip(top).take(plan.cap).copied().collect();
     let row_width = width - plan.sample;
     let icon = plan.items.iter().any(|item| item.icon.is_some());
-    for &i in &shown {
+    if plan.pictured {
+        let agent = sprite::mascot(&picker.guest, None);
+        for (i, place) in place::PLACES.iter().enumerate() {
+            if i > 0 { lines.push(Line::default()); }
+            lines.extend(place::lines(place, (i == cursor).then(|| (accent.unwrap_or(theme::CYAN), agent.as_slice())), width));
+        }
+    }
+    for &i in shown.iter().filter(|_| !plan.pictured) {
         let item = &plan.items[i];
         let mut row = select::line(item, &plan.columns, (i == cursor).then(|| item.mark(accent)), row_width);
         if picker.choice_command().is_some() {

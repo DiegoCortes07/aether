@@ -15,7 +15,9 @@ fn frozen_target(record: &Record) -> Result<Option<Target>, String> {
         return Ok(None);
     }
     let target = match record.plan.run.recipe.name.as_str() {
-        "full" | "release" => node::bound_target(record)?,
+        "full" | "release" | aether_run::windows_release::RECIPE | crate::aether::compute::auto::delivery::RECIPE => {
+            node::bound_target(record)?
+        }
         "source-pack" => upload::bound_target(record)?,
         _ if record.agent().is_some() => continuity::bound_target(record)?,
         _ => return Err(INVALID.into()),

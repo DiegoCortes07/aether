@@ -70,6 +70,107 @@ fn shared_git_runner_is_fixed_and_rejects_output_over_its_bound() {
     assert!(git_output(&root.0, &["--version"], 1).is_err());
 }
 
+#[test]
+fn windows_release_collection_rejects_a_non_pe_artifact_before_sealing_outputs() {
+    let root = Temp::new();
+    let evidence = root.0.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = root.0.join("src-tauri/target/x86_64-pc-windows-gnu/release/aether-tui.exe");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"MZ this is not a PE executable").unwrap();
+    assert!(collect_recipe_outputs(&root.0, &evidence, aether_run::windows_release::RECIPE).is_err());
+    assert!(!evidence.join("outputs.json").exists());
+}
+
+fn minimal_pe_exe() -> Vec<u8> {
+    let mut exe = vec![0u8; 1024];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[60] = 64;
+    exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    exe[70] = 1;
+    exe[84] = 240;
+    exe[86] = 2;
+    exe[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+    exe[104..108].copy_from_slice(&4096u32.to_le_bytes());
+    let section = 88 + 240;
+    exe[section + 12..section + 16].copy_from_slice(&4096u32.to_le_bytes());
+    exe[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    exe[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    exe[section + 39] = 0x20;
+    exe
+}
+
+#[test]
+fn deliver_collection_seals_all_ten_binaries_validates_windows_pe_and_rejects_oversize() {
+    let root = Temp::new();
+    let evidence = root.0.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    let pe = minimal_pe_exe();
+    for name in aether_run::deliver::ALL_FILES {
+        let dest = root.0.join(release_relative(name, aether_run::deliver::RECIPE));
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        if aether_run::deliver::is_windows_file(name) {
+            fs::write(&dest, &pe).unwrap();
+        } else {
+            fs::write(&dest, format!("\x7fELF-{name}")).unwrap();
+        }
+    }
+    collect_recipe_outputs(&root.0, &evidence, aether_run::deliver::RECIPE).unwrap();
+    let stamps: BTreeMap<String, OutputStamp> = serde_json::from_slice(&fs::read(evidence.join("outputs.json")).unwrap()).unwrap();
+    assert_eq!(stamps.len(), 10);
+    for name in aether_run::deliver::ALL_FILES {
+        let stamp = stamps.get(name).unwrap();
+        assert!(stamp.sha256.is_some(), "{name}");
+        assert!(evidence.join(name).is_file(), "{name}");
+    }
+
+    // Any oversized binary fails deliver (never silently skipped with sha256: None).
+    let oversized_evidence = root.0.join("evidence-oversize");
+    fs::create_dir(&oversized_evidence).unwrap();
+    fs::set_permissions(&oversized_evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    let linux_bin = root.0.join(release_relative("aether-tui", aether_run::deliver::RECIPE));
+    fs::File::create(&linux_bin).unwrap().set_len(MAX_OUTPUT + 1).unwrap();
+    assert!(collect_recipe_outputs(&root.0, &oversized_evidence, aether_run::deliver::RECIPE).is_err());
+    assert!(!oversized_evidence.join("outputs.json").exists());
+
+    // Invalid Windows PE fails deliver before sealing.
+    fs::write(&linux_bin, b"\x7fELF-ok").unwrap();
+    let bad_evidence = root.0.join("evidence-bad-pe");
+    fs::create_dir(&bad_evidence).unwrap();
+    fs::set_permissions(&bad_evidence, fs::Permissions::from_mode(0o700)).unwrap();
+    let win_bin = root.0.join(release_relative("aether-worktrees.exe", aether_run::deliver::RECIPE));
+    fs::write(&win_bin, b"not-a-pe").unwrap();
+    assert!(collect_recipe_outputs(&root.0, &bad_evidence, aether_run::deliver::RECIPE).is_err());
+    assert!(!bad_evidence.join("outputs.json").exists());
+}
+
+#[test]
+fn clean_debug_targets_removes_debug_dirs_keeps_release_and_rejects_symlinks() {
+    let root = Temp::new();
+    let debug_tauri = root.0.join("src-tauri/target/debug");
+    let release_tauri = root.0.join("src-tauri/target/release");
+    let debug_node = root.0.join("crates/aether-node/target/debug");
+    for dir in [&debug_tauri, &release_tauri, &debug_node] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(debug_tauri.join("artifact"), b"debug").unwrap();
+    fs::write(release_tauri.join("keep"), b"release").unwrap();
+    fs::write(debug_node.join("artifact"), b"debug").unwrap();
+    clean_debug_targets(&root.0).unwrap();
+    assert!(!debug_tauri.exists());
+    assert!(!debug_node.exists());
+    assert_eq!(fs::read(release_tauri.join("keep")).unwrap(), b"release");
+
+    let outside = Temp::new();
+    let run_crate = root.0.join("crates/aether-run");
+    fs::create_dir_all(&run_crate).unwrap();
+    std::os::unix::fs::symlink(&outside.0, run_crate.join("target")).unwrap();
+    assert!(clean_debug_targets(&root.0).is_err());
+    assert!(outside.0.exists());
+}
+
 struct Temp(PathBuf);
 
 impl Temp {

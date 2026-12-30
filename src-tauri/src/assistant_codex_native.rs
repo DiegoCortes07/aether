@@ -377,8 +377,15 @@ impl CodexNativeRunner {
         if !valid_model(model) { return Err(provider("El modelo pedido para Codex no es válido")); }
         // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
         let effort = req.effort.or(self.effort.as_deref()).and_then(|e| crate::assistant::models::find_effort("openai", model, e));
-        // Codex has no system-prompt flag the envelope uses: the rules lead the one message on stdin, as they do for the envelope.
-        let input = if req.system.is_empty() { req.prompt.to_owned() } else { format!("{}\n\n{}", req.system, req.prompt) };
+        // Codex has no system-prompt flag the envelope uses: the rules lead Turn 1 on stdin.
+        // A resumed thread already carries `req.system` from Turn 1 (and `chat_binding` invalidates
+        // the cursor whenever rules change), so omit `req.system` on resume to avoid duplicating
+        // ~46 KB per turn and busting the KV prefix cache.
+        let input = if resume.is_some() || req.system.is_empty() {
+            req.prompt.to_owned()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        };
         if input.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Codex"))?;
         // The turn's images as files in the workspace. Dropped after the child, like Claude's config.

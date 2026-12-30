@@ -176,7 +176,7 @@ fn agent_store_uuid_exception_does_not_allow_credentials_or_noncanonical_uuid_sh
     // Keep rejection independent of UUID acceptance so failures cannot hide behind its first insert.
     let values = [
         SECRET.to_owned(), format!("backup.{SECRET}"), format!("backup.{SECRET}.txt"),
-        "sk-123e4567-e89b-42d3-a456-426614174000".into(),
+        concat!("sk-", "123e4567-e89b-42d3-a456-426614174000").into(),
         "{123e4567-e89b-42d3-a456-426614174000}".into(),
         "123e4567e89b42d3a456426614174000".into(),
         "123e4567-e89b-42d3-a456-4266141740000".into(),

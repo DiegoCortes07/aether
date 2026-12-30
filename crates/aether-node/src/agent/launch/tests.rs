@@ -131,6 +131,26 @@ fn one_shot_input_is_bounded_and_closed_without_waiting_for_the_reader() {
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_whole_handoff_is_in_the_pipe_before_the_agent_reads_any_of_it() {
+    use std::{io::Read, os::fd::FromRawFd};
+    // An ordinary pipe is filled exactly; one byte more needs a larger one.
+    for bytes in [1, PIPE_BYTES, PIPE_BYTES + 1, aether_run::agent::MAX_HANDOFF_BYTES + 2_000, MAX_INPUT_BYTES] {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` has room for both descriptors, and each one is given to a single File.
+        let (mut reader, writer) = unsafe {
+            assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            (fs::File::from_raw_fd(ends[0]), fs::File::from_raw_fd(ends[1]))
+        };
+        let input: Vec<u8> = (0..bytes).map(|i| b'a' + (i % 26) as u8).collect();
+        assert!(deliver(writer, &input).is_ok(), "{bytes}");
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert!(received == input, "{bytes}: {}", received.len());
+    }
+}
+
 #[test]
 fn live_supervision_checks_deadline_before_poll_and_never_synthesizes_exit() {
     let mut polls = 0;

@@ -12,6 +12,7 @@ use aether_run::{agent::profile_name, sha256};
 use serde::Deserialize;
 use std::{fmt::Write as _, fs, path::{Path, PathBuf}, process::Stdio};
 
+pub(in crate::aether) mod gcloud;
 #[cfg(test)]
 mod tests;
 
@@ -56,11 +57,16 @@ const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/src/readiness.rs", "crates/aether-node/src/storage.rs",
     "crates/aether-run/Cargo.lock", "crates/aether-run/Cargo.toml",
     "crates/aether-run/src/agent.rs", "crates/aether-run/src/agent/activity.rs",
-    "crates/aether-run/src/bundle.rs", "crates/aether-run/src/lib.rs",
+    "crates/aether-run/src/bundle.rs", "crates/aether-run/src/deliver.rs",
+    "crates/aether-run/src/lib.rs", "crates/aether-run/src/windows_release.rs",
 ];
 
 /// Git may check these files out with Windows line endings.
 fn unix(text: &str) -> String { text.replace("\r\n", "\n") }
+
+pub(super) fn sources() -> &'static [(&'static str, &'static str)] { SOURCES }
+
+pub(super) fn unix_text(text: &str) -> String { unix(text) }
 
 /// Names the exact node this Aether carries, whatever line endings its copy of the files has.
 pub(super) fn node_source() -> String {
@@ -152,6 +158,109 @@ fn new_key(path: &Path) -> Result<(), String> {
     Err(FAILED.into())
 }
 
+/// Extract the `aether-vm1:...:fin` token from installer stdout, even across wrapped lines.
+pub(super) fn extract_pasted_line(stdout: &str) -> Option<String> {
+    if let Some(found) = pasted(stdout) { return Some(found); }
+    let start = stdout.rfind(PREFIX)?;
+    let tail = &stdout[start..];
+    let end = tail.find(END)? + END.len();
+    pasted(&tail[..end])
+}
+
+/// Checks whether a local private key path is readable and accepted by OpenSSH against its `.pub`.
+pub(super) fn valid_pair_for_path(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && super::private::regular(&meta)) {
+        return false;
+    }
+    controller::public_key(path).is_ok_and(|public| valid_pair(path, &public))
+}
+
+fn set_valid_with(root: &Path, set: &str, check_pair: &dyn Fn(&Path, &str) -> bool) -> bool {
+    if set_number(set).is_none() { return false; }
+    let folder = controller::keys(root).join(set);
+    #[cfg(windows)]
+    if !super::private::safe_dir(&folder) { return false; }
+    #[cfg(not(windows))]
+    if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) { return false; }
+    SLOTS.iter().all(|slot| {
+        let key = folder.join(slot);
+        fs::symlink_metadata(&key).is_ok_and(|meta| meta.is_file() && super::private::regular(&meta))
+            && controller::public_key(&key).is_ok_and(|public| check_pair(&key, &public))
+    })
+}
+
+fn set_of_identity(keys_root: &Path, identity: &str) -> Option<String> {
+    let path = Path::new(identity);
+    let slot = path.file_name()?.to_str()?;
+    if !SLOTS.contains(&slot) { return None; }
+    let set_dir = path.parent()?;
+    if set_dir.parent()? != keys_root { return None; }
+    let name = set_dir.file_name()?.to_str()?;
+    set_number(name).map(|_| name.to_owned())
+}
+
+/// Active key set referenced by registered machines in `runs.db` whose 4 slots all pass OpenSSH validation.
+#[allow(dead_code)]
+pub(super) fn active_valid_set(store: &Store) -> Result<Option<String>, String> {
+    active_valid_set_with(store, &valid_pair)
+}
+
+fn active_valid_set_with(
+    store: &Store,
+    check_pair: &dyn Fn(&Path, &str) -> bool,
+) -> Result<Option<String>, String> {
+    let keys_root = controller::keys(&store.dir);
+    let mut rows = machines::list(&store.conn).unwrap_or_default();
+    rows.retain(|m| m.state != "removed");
+    rows.sort_by_key(|m| (
+        m.state != "active",
+        std::cmp::Reverse(m.seen_ms.unwrap_or(0)),
+        m.id.clone(),
+    ));
+    for machine in rows {
+        let Some(identity) = machine.identity_file.as_deref() else { continue };
+        let Some(set) = set_of_identity(&keys_root, identity) else { continue };
+        if set_valid_with(&store.dir, &set, check_pair) {
+            return Ok(Some(set));
+        }
+    }
+    Ok(None)
+}
+
+fn choose_set_with(
+    store: &Store,
+    another: bool,
+    check_pair: &dyn Fn(&Path, &str) -> bool,
+) -> Result<(String, Vec<String>), String> {
+    let known = sets(&store.dir);
+    let next_set = || match known.last() {
+        Some(last) => format!("{FIRST}{}", set_number(last).unwrap_or(1) + 1),
+        None => FIRST.into(),
+    };
+    let set = if another {
+        next_set()
+    } else if let Some(active) = active_valid_set_with(store, check_pair)? {
+        active
+    } else if let Some(valid) = known.iter().rev().find(|s| set_valid_with(&store.dir, s, check_pair)) {
+        valid.clone()
+    } else {
+        next_set()
+    };
+    Ok((set, known))
+}
+
+/// Generates the full installer script using the reconciled active valid key set (without writing to Downloads).
+pub(super) fn script_for_store(store: &Store, repo: &Checkout<'_>, project: &str) -> Result<(String, String), String> {
+    store.writable()?;
+    machines::initialize(&store.conn)?;
+    controller::enroll(&store.conn)?;
+    let (set, _) = choose_set_with(store, false, &valid_pair)?;
+    let slug = repo.slug().ok();
+    let url = slug.as_ref().map(|slug| format!("https://github.com/{slug}.git")).unwrap_or_default();
+    let text = script(&store.dir, &set, project, &url)?;
+    Ok((set, text))
+}
+
 /// The names of the machines an installer was already made for, in order.
 fn sets(root: &Path) -> Vec<String> {
     let mut found: Vec<_> = fs::read_dir(controller::keys(root)).into_iter().flatten().flatten()
@@ -226,13 +335,9 @@ pub(super) fn installer(store: &Store, repo: &Checkout<'_>, project: &str, anoth
 
 fn installer_in(store: &Store, repo: &Checkout<'_>, project: &str, another: bool, folder: &Path) -> Result<String, String> {
     store.writable()?;
+    machines::initialize(&store.conn)?;
     controller::enroll(&store.conn)?;
-    let known = sets(&store.dir);
-    let set = match known.last() {
-        Some(last) if another => format!("{FIRST}{}", set_number(last).unwrap_or(1) + 1),
-        Some(last) => last.clone(),
-        None => FIRST.into(),
-    };
+    let (set, known) = choose_set_with(store, another, &valid_pair)?;
     let slug = repo.slug().ok();
     let url = slug.as_ref().map(|slug| format!("https://github.com/{slug}.git")).unwrap_or_default();
     let path = write(folder, &script(&store.dir, &set, project, &url)?)?;
@@ -280,6 +385,16 @@ fn parse(text: &str) -> Result<Line, String> {
 /// Registers the accounts of the line, checks each one and allows the project in it. The line proves that it answers
 /// an installer of this Aether: it repeats the label of the keys that only that file had.
 pub(super) fn connect(store: &mut Store, text: &str, now: u64, send: &Transport<'_>) -> Result<String, String> {
+    connect_with(store, text, now, send, &valid_pair)
+}
+
+fn connect_with(
+    store: &mut Store,
+    text: &str,
+    now: u64,
+    send: &Transport<'_>,
+    check_pair: &dyn Fn(&Path, &str) -> bool,
+) -> Result<String, String> {
     store.writable()?;
     machines::initialize(&store.conn)?;
     let line = parse(text)?;
@@ -291,18 +406,48 @@ pub(super) fn connect(store: &mut Store, text: &str, now: u64, send: &Transport<
     for (slot, user, label, id) in &line.accounts {
         let key = SLOTS.contains(&slot.as_str()).then(|| folder.join(slot)).filter(|key| key.is_file()).ok_or(FOREIGN)?;
         if label.len() != 12 || !controller::for_key(&store.dir, &key)?.starts_with(label.as_str()) { return Err(FOREIGN.into()); }
+        let public = controller::public_key(&key)?;
+        if !check_pair(&key, &public) {
+            return Err("La clave SSH local de ese instalador fue rechazada por OpenSSH (permisos o archivo no válido). Genera un instalador nuevo y ejecútalo en la VM.".into());
+        }
         let identity = key.into_os_string().into_string().map_err(|_| FOREIGN)?;
         accounts.push((id, user, identity, if slot == BUILD { Role::Build } else { Role::Agent }));
     }
+    let mut previous = Vec::with_capacity(accounts.len());
     for (id, user, identity, _) in &accounts {
+        previous.push(machines::get(&store.conn, id)?);
         machines::adopt(&store.conn, &Account { id, host: &line.host, user, port: line.port, trust, pin: &pin, identity }, now)?;
     }
     let mut out = format!("Máquina «{}» en {}", line.set, line.host);
     let (mut ready, mut stops) = (0, None);
-    for (id, user, _, role) in &accounts {
+    for ((id, user, identity, role), prev) in accounts.iter().zip(previous.into_iter()) {
         let found = match check(store, &line.project, id, *role, now, send) {
             Ok(found) => { ready += 1; stops = stops.or(machines::stops_ms(&store.conn, id)?); found }
-            Err(why) => format!("no quedó lista. {why}"),
+            Err(why) => {
+                // Never clobber an already-working active account's identity when a mismatched/refused key is pasted.
+                if let Some(prev) = prev {
+                    let key_error = why.contains("SSH key refused") || why.contains("local SSH key permissions");
+                    if key_error
+                        && prev.state == "active"
+                        && prev.pinned_host_key == pin
+                        && prev.user == **user
+                        && prev.identity_file.as_deref() != Some(identity.as_str())
+                    {
+                        if let Some(prev_identity) = prev.identity_file.as_deref() {
+                            let _ = machines::adopt(&store.conn, &Account {
+                                id,
+                                host: &prev.host,
+                                user: &prev.user,
+                                port: prev.port,
+                                trust: prev.trust,
+                                pin: &prev.pinned_host_key,
+                                identity: prev_identity,
+                            }, now);
+                        }
+                    }
+                }
+                format!("no quedó lista. {why}")
+            }
         };
         let _ = write!(out, "\n· {user}: {found}");
     }

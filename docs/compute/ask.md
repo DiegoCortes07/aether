@@ -6,23 +6,31 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 |---|---|
 | Que un agente trabaje allí | «lanza a Claude en la nube para que arregle el parser» |
 | Compilar | «compila en la nube» |
+| Traer los ejecutables de Windows | «compila esta rama en la VM para Windows y tráeme los .exe» |
+| Entregar 1 o varias ramas verificadas (Windows + Linux) | «mergea las 3 ramas en main, compila Windows y Linux en la nube; si hay un error que Claude lo arregle y déjame los binarios y el commit en main» |
+| Entregar una sola rama con reparación automática | «integra mi rama en main desde la VM, prueba y compila Windows y Linux con hasta 2 reparaciones de Codex» |
+| Elegir dónde compilar | «compila el proyecto» |
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Ver qué quedó en este PC sin reconectar | «¿Qué trabajos de la VM tengo en este PC?» y luego «¿Dónde están los archivos de la VM 1234abcd?» |
 | Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
 | Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
 | Parar | «para lo de la nube» |
-| Preparar, reconectar o actualizar la máquina | «prepara la máquina de la nube» |
+| Preparar, encender, reconectar o actualizar la máquina (automático con `gcloud` o script) | «prepara la máquina de la nube» / «actualiza la VM con gcloud» |
 
 Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
 
 ## Antes del «sí»
 
-La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa.
+En el [selector de lanzamiento](launch-location.md) puedes elegir dónde trabaja el agente. Eso no decide [dónde se compila](build-location.md). Si no lo indicas, Aether ofrece **Compila en mi PC**, **Compila en la nube (VM)** o **Cancelar (no compilar)**. Una respuesta no cambia la política del proyecto ni aprueba las operaciones posteriores.
+
+La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa. Si lleva un [handoff](../aether-handoffs.md#en-la-máquina-virtual), muestra su tamaño y el texto entero que se envía.
 
 - **Solo viajan commits.** Los cambios sin confirmar se quedan en el PC, y la tarjeta lo avisa.
 - **Sin nombrar un agente** en un encargo normal se usa el primero que esté listo, en este orden: Gentle Shell, Claude, Antigravity y Codex.
-- **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether.
+- **OpenCode** se pide por nombre, igual que Antigravity. Prepara su CLI, sesión y modelo en la VM; no se copian cuentas del PC ni se elige OpenCode automáticamente.
+- **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether. En un PC Windows, la opción predeterminada del chat es [Windows x64](windows-release.md). Se necesita el nodo actualizado, la receta en el commit y la opción Windows habilitada. Para pedir Linux, indícalo. Si hay cambios sin commit, la compilación Windows se detiene antes de contactar a la VM.
 - **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
 - **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
 
@@ -59,19 +67,35 @@ Una versión anterior del nodo permite seguir trabajando sin esta vista. Para ac
 
 - **Un agente** deja su trabajo en una rama nueva con carpeta propia: un primer commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
 - **Un agente sin cuota** entrega lo que dejó a medias.
-- **Una compilación** deja sus cinco programas de Linux en la carpeta de datos de Aether, sin firmar y sin ejecutarlos.
+- **Una compilación** deja cinco programas de la plataforma elegida en la carpeta de datos de Aether. Para Windows son cinco archivos `.exe` sin firmar, con `aether-tui.exe` como programa principal. El aviso indica la ruta. No se instalan ni ejecutan. Para compilar el trabajo de un agente, pide la compilación desde la carpeta de su rama devuelta: no se mezclan ramas automáticamente.
 - **Un fallo** se explica con las líneas del registro que lo muestran, también como cita.
 
 Aether no vuelve a lanzar un trabajo ni lo traslada a este PC o a otra máquina. Si se corta una transferencia, puede reanudarla con la misma autorización y el mismo destino. Solo trae resultados automáticamente de encargos aprobados desde el chat. Los manuales se recogen con `/llevar` o `/compilar`.
 
+## Encontrar una entrega con la VM apagada
+
+Desde la carpeta donde pediste el trabajo, pregunta por las copias locales de la VM. Aether muestra hasta cuatro trabajos recientes del chat. Elige el ID (al menos ocho caracteres) para ver la rama y la carpeta registrada del agente o comparar los programas con las huellas de la descarga. La lista por sí sola no demuestra que se haya descargado nada.
+
+Esta consulta (`cloud_machine` → `files`) no contacta la VM, no reanuda descargas ni ejecuta archivos. Si falta algo, pide **traer** el resultado con su ID para reanudarlo aparte.
+
 ## Elegir quién corrige un fallo
 
-Si una compilación o verificación de Linux pedida desde el chat termina con un error, el aviso muestra su ID. Desde tu PC puedes elegir **Codex, Claude, Antigravity o Gentle Shell**. Si no indicas cuál o no está disponible, Aether no elige otro. Usa el ID del aviso o de `/nube` (al menos ocho caracteres) y la misma carpeta, rama y commit. El recibo debe indicar un fallo con código de salida distinto de cero. No se aceptan trabajos manuales, cancelados, vencidos ni interrumpidos sin código de salida.
+Si una compilación o verificación en la VM Linux pedida desde el chat termina con un error, el aviso muestra su ID. Desde tu PC puedes elegir **Codex, Claude, Antigravity, OpenCode o Gentle Shell**. Si no indicas cuál o no está disponible, Aether no elige otro. Usa el ID del aviso o de `/nube` (al menos ocho caracteres) y la misma carpeta, rama y commit. El recibo debe indicar un fallo con código de salida distinto de cero. No se aceptan trabajos manuales, cancelados, vencidos ni interrumpidos sin código de salida.
 
 Revisa la nueva tarjeta antes de confirmar por escrito. El ID del trabajo y el commit se muestran en la tarjeta, no en las instrucciones del agente. La tarea indica la receta y el código de salida. Si reconoce un código de error de Rust o una línea de `scripts/verify.mjs`, añade esa pista, no el registro completo. La cuenta del agente puede necesitar otra transferencia del código y consumir cuota. Los cambios vuelven en una rama aparte: no se integran ni se repite la compilación automáticamente.
 
+## Entrega verificada en la nube (`deliver`)
+
+Para integrar **1 o varias ramas/worktrees** sobre una rama destino elegida (por ejemplo `main`), validar y compilar en la VM para **Windows x64 y Linux x64** sobre el mismo commit, reparar fallos automáticamente hasta un tope acotado (de `0` a `5`, `3` por defecto) con el agente que elijas y traer ambos resultados a este PC con **una sola confirmación escrita**, pídelo directamente en el chat (`cloud_machine` → `deliver`):
+
+- **Varias ramas con auto-reparación:** «Mergea las 3 ramas de los agentes en main, compila Windows y Linux en la nube, si hay conflictos o falla algo que Claude lo arregle (máximo 3 intentos) y déjame los binarios y el commit verificado en main».
+- **Una sola rama:** «Integra feat/login en main pasando pruebas y compilación Windows y Linux en la VM, sin limpiar el worktree».
+- **Descubrimiento automático:** si no nombras ramas, Aether detecta los worktrees listos y muestra en la tarjeta exactamente qué ramas y commits entran (y cuáles se omiten por estar sucios o en curso).
+
+La tarjeta fija el commit actual de la rama destino, cada rama incluida, las plataformas (`windows`, `linux`), el agente y límite de reparaciones, y si se descargan binarios (`deliver_binaries`), se reemplazan ejecutables locales (`install_binaries`), se integra el commit verificado en `target` (`integrate_target`) y se limpian los worktrees absorbidos (`cleanup_worktrees`). Si tu VM de Google está detenida o con un `aether-node` anterior y `gcloud` CLI está autenticado, la misma tarjeta incluye encenderla y actualizarla quirúrgicamente antes de validar (sin tocar claves SSH ni sesiones). Nunca hace `git push` ni descarta trabajo sin commitear. Si la rama destino cambió localmente mientras corría la VM, el commit verificado se conserva en una rama aparte sin sobrescribir nada.
+
 ## Límites
 
-Se envían como mucho 256 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
+Se envían como mucho 1024 commits y 100 MiB de una vez, sin Git LFS y sin nada que parezca una clave o un archivo privado. Si el proyecto es privado, la copia de la VM empieza vacía y el primer envío lleva todo su historial.
 
 [`/compilar`](chat.md), [`/equipos`](equipos.md) y [`/llevar`](continuity.md) siguen sirviendo para hacer cada paso por separado.

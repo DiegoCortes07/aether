@@ -174,3 +174,27 @@ fn other_registry_denial_on_first_probe_sends_no_history_and_is_not_an_import_gr
         assert!(command(&mut db, &repo, &project, &confirm, || 12, &no_ssh).is_err());
     }
 }
+
+#[test]
+fn propose_surfaces_structured_safety_diagnostics_with_commit_and_path() {
+    struct SensitivePathRunner;
+    impl Runner for SensitivePathRunner {
+        fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+            panic!("only read-only git is permitted")
+        }
+        fn run_readonly_git(&self, args: &[String], _: &Path) -> Result<(i32, String), String> {
+            let has = |s: &str| args.iter().any(|arg| arg == s);
+            if has("rev-list") { return Ok((0, HEAD.into())); }
+            if has("--is-shallow-repository") { return Ok((0, "false".into())); }
+            if has("rev-parse") { return Ok((0, HEAD.into())); }
+            if has("--name-only") { return Ok((0, format!("COMMIT:{HEAD}\0\nsecrets/.env\0"))); }
+            Ok((0, String::new()))
+        }
+    }
+    let (temp, mut db, project) = remote::tests::fixture(Role::Build);
+    let runner = SensitivePathRunner;
+    let repo = Checkout::new(&runner, &temp.0);
+    let err = command(&mut db, &repo, &project, "lab", || 10, &no_ssh).unwrap_err();
+    assert!(err.contains(&HEAD[..8]) && err.contains("secrets/.env"), "{err}");
+    assert!(!err.contains("revisa la base, los límites"), "must surface exact cause instead of generic string: {err}");
+}

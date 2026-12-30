@@ -200,6 +200,14 @@
 //!    Nothing is ever sent by Tab or by the suggestion itself. With anything typed, Tab is what it was. A click on a
 //!    suggestion under the answer (`Choice::Fill`) copies that one the same way; suggestions have no digit.
 //!
+//! 27. The form of AETHER's questions (`chat::ask`), in input focus while the loop says it takes the keys (`State::form`):
+//!    letters, digits, Space, Backspace, Enter, Esc and the plain arrows are the form's (`Form`), before the input, its
+//!    history and the selector could take them; the rest keep their use (scroll, Ctrl+X, F keys, Tab). It takes them only
+//!    with an EMPTY input, so a message being written when it appears goes on, unless the user clicked on it
+//!    (`FormKeys::Taken`, until a click elsewhere). Hidden, only Enter on an empty line is its own: it comes back. A
+//!    pasted text is an answer in the user's words (`FormPaste`), and the line break a paste ends with answers nothing.
+//!    Two or three keys that come together are quick typing, not a paste.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -207,6 +215,7 @@
 //! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing; the loop then
 //! reads the keys of that paste as one paste (`paste_key`), so the chip rule holds for it too.
 
+use super::chat::FormKeys;
 use super::commands::{self, Preview};
 use super::mention;
 use super::secret::Secret;
@@ -369,6 +378,10 @@ pub(crate) enum Action {
     Move(Dir),
     Select,
     FocusInput,
+    /// A key of the form of AETHER's questions (rule 27).
+    Form(KeyEvent),
+    /// Text pasted while that form has the keys.
+    FormPaste(String),
     /// Space or Tab in navigation (S20): fold or unfold the selected project group.
     ToggleGroup,
     LeaveInput,
@@ -590,6 +603,8 @@ pub(crate) struct State {
     filter: Option<Filter>,
     /// What the keys of AETHER's question may answer (rule 18); the loop sets it before every key.
     pub(crate) question: Question,
+    /// Whether the form of AETHER's questions takes keys (rule 27); the loop sets it before every key and every frame.
+    pub(super) form: FormKeys,
     /// What the buttons of the chat's open selector do, the first one first (rule 25); `None` for a button that is not
     /// on screen, and empty when no selector is open. The loop sets it before every key.
     pub(crate) choices: Vec<Option<Choice>>,
@@ -889,6 +904,26 @@ impl State {
     fn writing_own_answer(&mut self) -> bool {
         self.own_answer &= self.question != Question::None || !self.choices.is_empty();
         self.own_answer
+    }
+
+    /// Rule 27: the form of AETHER's questions has the keys of the input.
+    pub(crate) fn form_open(&self) -> bool {
+        self.takes_paste_keys() && match self.form {
+            FormKeys::Taken => true,
+            FormKeys::Open => self.nothing_written(),
+            FormKeys::Hidden | FormKeys::None => false,
+        }
+    }
+
+    fn nothing_written(&self) -> bool { self.input.is_empty() && self.quote.is_none() && !self.command_mode }
+
+    fn form_takes(&self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() && self.form == FormKeys::Hidden => self.takes_paste_keys() && self.nothing_written(),
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Backspace => key.modifiers.is_empty() && self.form_open(),
+            KeyCode::Char(c) => types_text(key.modifiers) && chip_index(c).is_none() && self.form_open(),
+            _ => false,
+        }
     }
 
     /// Rule 18: lowercase `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing
@@ -1453,6 +1488,9 @@ impl State {
             && matches!(key.code, KeyCode::Char('x' | 'X'))
         {
             return Action::CancelTurn;
+        }
+        if self.form_takes(key) {
+            return if self.burst_break { Action::None } else { Action::Form(key) };
         }
         // Only an empty, ordinary composer yields Left to its pinned activity. All
         // earlier owners (modal, search, filter, secret) keep their arrows.

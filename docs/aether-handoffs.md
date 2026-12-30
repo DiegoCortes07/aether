@@ -32,6 +32,19 @@ se conserva como parte del texto original.
 
 Los campos vacíos se omiten; `objective` es el único requerido. El handoff abre diciendo qué ayuda y por qué, pero el agente decide cómo lograrlo salvo que el usuario haya pedido pasos. Obligan la solicitud explícita, `constraints` y `finish`; `acceptance` aporta los criterios de revisión. Lo demás sirve como contexto, no como requisito. Cuando el chat aporta sus mensajes originales (`conversation`), el `objective` y el `context` del modelo son un resumen: si contradicen `conversation` o `user_request`, prevalecen las palabras originales del usuario y sus correcciones posteriores.
 
+## En la máquina virtual
+
+Si en la [pantalla de inicio](compute/launch-location.md) eliges **Máquina virtual**, el agente recibe el texto completo del handoff, no una ruta de este PC. Es el mismo encargo, con lo que cambia allí:
+
+- `project` nombra el repositorio, la rama de origen y el commit, sin carpetas ni ramas de este PC.
+- `machine` explica que trabaja en una copia del repositorio y que lo que esté fuera de él no está a su alcance.
+- `related_agents` conserva a quién se menciona y por qué, sin su rama ni su carpeta, que allí no existen.
+- `finish` pide dejar los cambios en la carpeta, sin commits: AETHER los recoge en una rama aparte.
+- `build_location` se omite: la máquina añade su propia nota sobre compilar.
+- La política web es la misma, pero las herramientas web de AETHER solo están en este PC.
+
+Una tarea que solo dice `Lee primero el handoff: <path>` también funciona si es de una misión de AETHER: se envía el texto guardado, precedido de estas indicaciones. El handoff viaja entero o no viaja: el máximo son 64 KB.
+
 ## Pasos explícitos y preguntas
 
 AETHER detecta pasos en la petición original (listas numeradas o frases como «paso a paso», «en este orden», «primero … luego … por último» y equivalentes en inglés). Si los encuentra, el handoff indica que el plan refleja esos pasos leídos; no convierte una idea del modelo en instrucción del usuario. La detección se basa en palabras y puede equivocarse: lee `user_request` para resolver ambigüedad.
@@ -40,7 +53,7 @@ Cuando se nombra otro agente, solo `related_agents` se contrasta con los registr
 
 ## Ejemplos de handoff
 
-Estos tres ejemplos usan un proyecto, rutas y agentes ficticios. La [prueba `documented_examples`](../src-tauri/src/aether/edit/handoff_tests.rs#L639) compara los bloques con el texto que genera AETHER. El segundo y el tercero abrevian las partes idénticas de `finish` y `user_request` con los marcadores que espera esa prueba.
+Estos tres ejemplos usan un proyecto, rutas y agentes ficticios. La [prueba `documented_examples`](../src-tauri/src/aether/edit/handoff_tests.rs#L729) compara los bloques con el texto que genera AETHER. El segundo y el tercero abrevian las partes idénticas de `finish` y `user_request` con los marcadores que espera esa prueba.
 
 ### Una petición abierta
 
@@ -71,6 +84,10 @@ La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada con
 ## constraints
 
 Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.
+
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
 
 ## finish
 
@@ -122,6 +139,10 @@ Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no ven
 1. Añadir la columna `archived` a pedidos.
 2. Marcar como archivados los pedidos de 2023.
 3. Actualizar el informe mensual.
+
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
 
 ## finish
 
@@ -185,6 +206,10 @@ Este encargo no amplía permisos: las protecciones y autorizaciones vigentes sig
 Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor. Los pasos que pida `user_request` de forma explícita sí obligan.
 
 Poner el botón junto a los filtros y generar el CSV en el cliente.
+
+## build_location
+
+If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.
 
 ## finish
 

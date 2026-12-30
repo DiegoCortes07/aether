@@ -8,6 +8,7 @@ fn a_machine_of_the_user_is_recognized_as_people_type_it() {
         "como va lo de la nube?", "quiero correr las pruebas en google cloud", "compila el proyecto en google", "usa mi máquina virtual",
         "usa mi maquina virtual para compilar", "un agente en mi maquina remota", "prepara el aether compute", "quiero usar el aether computer",
         "run an agent in the cloud", "build it on my VM", "trae el resultado de gcp",
+        "todos esto, llevalo a compilar a la maquina virtual",
     ] {
         assert!(named(said), "{said}");
     }
@@ -23,7 +24,7 @@ fn a_machine_of_the_user_is_recognized_as_people_type_it() {
 fn compiling_in_the_cloud_is_not_a_process_of_this_pc() {
     assert_eq!(processes::direct_tool("compila en la nube"), None);
     assert_eq!(processes::direct_tool("por favor compila el proyecto en la vm"), None);
-    assert!(processes::direct_tool("compila el proyecto").is_some());
+    assert_eq!(processes::direct_tool("compila el proyecto"), None);
 }
 
 #[test]
@@ -31,9 +32,27 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     let find = |sections: &str| native_tools::tools_for(false, sections).into_iter().find(|tool| tool["name"] == "cloud_machine");
     assert!(find("").is_none());
     let tool = find(GUIDE).unwrap();
+    let props = &tool["inputSchema"]["properties"];
     assert_eq!(tool["inputSchema"]["required"], serde_json::json!(["action"]));
-    assert_eq!(tool["inputSchema"]["properties"]["action"]["enum"],
-        serde_json::json!(["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair"]));
+    assert_eq!(props["action"]["enum"],
+        serde_json::json!(["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"]));
+    assert!(GUIDE.contains("`deliver`") && GUIDE.contains("ONE confirmation card"));
+    assert!(GUIDE.contains("`files`") && GUIDE.contains("offline"));
+    assert!(GUIDE.contains("release-windows") && GUIDE.contains("Windows"));
+    assert!(props["agent"]["enum"].as_array().unwrap().iter().any(|id| id == "opencode"));
+    assert_eq!(props["level"]["enum"],
+        serde_json::json!(["release", "full", "release-windows"]));
+    assert_eq!(props["branches"]["type"], "array");
+    assert_eq!(props["branches"]["items"]["type"], "string");
+    assert_eq!(props["target"]["type"], "string");
+    assert_eq!(props["platforms"]["items"]["enum"], serde_json::json!(["windows", "linux"]));
+    assert_eq!(props["repair_agent"]["enum"],
+        serde_json::json!(["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"]));
+    assert_eq!(props["max_repairs"]["type"], "integer");
+    for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees", "windows"] {
+        assert_eq!(props[flag]["type"], "boolean", "{flag} must be boolean");
+    }
+    assert_eq!(props["mode"]["enum"], serde_json::json!(["auto", "script"]));
     assert!(GUIDE.contains("`repair`") && GUIDE.contains("never choose a profile"));
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
     // A plan only reads: there it does not exist at all.

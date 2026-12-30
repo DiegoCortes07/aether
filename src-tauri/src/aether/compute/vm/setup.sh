@@ -87,6 +87,26 @@ install_rust() {
   "$WORK/$name/install.sh" --prefix=/usr --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig >/dev/null
 }
 
+install_windows_target() {
+  local from=https://static.rust-lang.org/dist version name lib
+  say 'Preparando el compilador de Windows x64 para esta máquina Linux'
+  apt-get -o DPkg::Lock::Timeout=600 update -qq
+  apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends \
+    gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev >/dev/null
+  [ -x /usr/bin/x86_64-w64-mingw32-gcc ] || stop 'no se encontró el enlazador de Windows.'
+  lib=$(/usr/bin/rustc --print target-libdir --target x86_64-pc-windows-gnu)
+  compgen -G "$lib/libstd-*.rlib" >/dev/null && return 0
+  version=$(/usr/bin/rustc --version | awk '{ print $2 }')
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop 'instala el target x86_64-pc-windows-gnu para tu versión de Rust.'
+  name="rust-std-$version-x86_64-pc-windows-gnu"
+  curl -fsSL "$from/$name.tar.xz" -o "$WORK/$name.tar.xz"
+  curl -fsSL "$from/$name.tar.xz.sha256" -o "$WORK/$name.tar.xz.sha256"
+  (cd "$WORK" && sha256sum --check --quiet "$name.tar.xz.sha256")
+  tar -xJf "$WORK/$name.tar.xz" -C "$WORK"
+  "$WORK/$name/install.sh" --prefix=/usr --disable-ldconfig >/dev/null
+  compgen -G "$lib/libstd-*.rlib" >/dev/null || stop 'no se encontró la biblioteca de Rust para Windows.'
+}
+
 install_aether_node() {
   if [ -x "$NODE_BIN" ] && [ "$(cat "$LIB/source" 2>/dev/null)" = "$SOURCE" ]; then return 0; fi
   say 'Preparando el programa que recibe los trabajos (tarda un par de minutos)'
@@ -104,11 +124,21 @@ install_aether_node() {
 }
 
 administrator() {
-  local uid groups
+  local uid groups sudo_out
   uid=$(id -u "$1") && groups=$(id -nG "$1") || return 0
   [ "$uid" != 0 ] || return 0
   [[ " $groups " =~ ' '(root|sudo|google-sudoers|wheel|admin|docker|lxd)' ' ]] && return 0
-  command -v sudo >/dev/null && sudo -n -l -U "$1" >/dev/null 2>&1
+  if command -v sudo >/dev/null; then
+    # Debian 13 (sudo 1.9.16+) exits 0 even when a user has no sudoers rules.
+    # Parse English output under LC_ALL=C and fail closed on any unexpected result.
+    sudo_out=$(LC_ALL=C sudo -n -l -U "$1" 2>&1) || true
+    case "$sudo_out" in
+      *"may run the following commands"*) return 0 ;;
+      *"is not allowed to run sudo"*|*"may not run sudo"*) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  return 1
 }
 
 require_unprivileged() {
@@ -169,26 +199,70 @@ name_of() { case $1 in codex) echo Codex ;; claude) echo Claude ;; agy) echo Ant
 
 # Every account without administrator rights where someone already uses an agent, or one new account.
 AGENT_USERS=()
+AGENT_SLOT_INDEX=()
+OPENCODE_MODEL=''
+OPENCODE_USER=''
+
+account_matches_agent_key() {
+  local user=$1 tag=$2 home; home=$(home_of "$user")
+  [ -n "$home" ] || return 1
+  as "$user" "$home" bash -c '
+    [ -f .ssh/authorized_keys ] && [ ! -L .ssh/authorized_keys ] &&
+      grep -Fq -- "$1" .ssh/authorized_keys
+  ' _ "command=\"$NODE_BIN gate --client $tag --role agent\"" 2>/dev/null
+}
+
 choose_agent_accounts() {
-  local home user
+  local home user candidates=() slot_user=() unassigned=() k tag key
   for home in /home/*; do
     user=${home##*/}
     id "$user" >/dev/null 2>&1 && [ "$(home_of "$user")" = "$home" ] || continue
     [ "$user" != "$BUILD_USER" ] && [ ! -e "$(policy_of build "$user")" ] || continue
-    [ "$user" = "$AGENT_USER" ] || [ -e "$home/.config/aether-node-agent" ] || [ -d "$home/.codex" ] || [ -d "$home/.claude" ] || [ -d "$home/.gemini" ] || [ -d "$home/.gentle-shell" ] || continue
+    [ "$user" = "$AGENT_USER" ] || [ -e "$home/.config/aether-node-agent" ] || [ -d "$home/.codex" ] || [ -d "$home/.claude" ] || [ -d "$home/.gemini" ] || [ -d "$home/.gentle-shell" ] || [ -d "$home/.config/opencode" ] || continue
     if administrator "$user"; then note "La cuenta $user administra la máquina: ningún agente trabajará con ella."; continue; fi
-    AGENT_USERS+=("$user")
+    candidates+=("$user")
   done
-  [ ${#AGENT_USERS[@]} -gt 0 ] || AGENT_USERS=("$AGENT_USER")
-  if [ ${#AGENT_USERS[@]} -gt ${#AGENT_KEYS[@]} ]; then
-    note "Solo se usan ${#AGENT_KEYS[@]} cuentas de agentes: ${AGENT_USERS[*]:0:${#AGENT_KEYS[@]}}"
-    AGENT_USERS=("${AGENT_USERS[@]:0:${#AGENT_KEYS[@]}}")
+  [ ${#candidates[@]} -gt 0 ] || candidates=("$AGENT_USER")
+  # Preserve existing key-slot assignments for accounts already holding one of AGENT_KEYS.
+  for user in "${candidates[@]}"; do
+    local matched=false
+    for k in "${!AGENT_KEYS[@]}"; do
+      [ -z "${slot_user[$k]:-}" ] || continue
+      read -r tag key <<<"${AGENT_KEYS[$k]}"
+      if account_matches_agent_key "$user" "$tag"; then
+        slot_user[$k]=$user
+        matched=true
+        break
+      fi
+    done
+    $matched || unassigned+=("$user")
+  done
+  if [ ${#unassigned[@]} -gt 0 ]; then
+    for user in "${unassigned[@]}"; do
+      for k in "${!AGENT_KEYS[@]}"; do
+        if [ -z "${slot_user[$k]:-}" ]; then
+          slot_user[$k]=$user
+          break
+        fi
+      done
+    done
+  fi
+  AGENT_USERS=()
+  AGENT_SLOT_INDEX=()
+  for k in "${!AGENT_KEYS[@]}"; do
+    if [ -n "${slot_user[$k]:-}" ]; then
+      AGENT_USERS+=("${slot_user[$k]}")
+      AGENT_SLOT_INDEX+=("$k")
+    fi
+  done
+  if [ ${#candidates[@]} -gt ${#AGENT_KEYS[@]} ]; then
+    note "Solo se usan ${#AGENT_KEYS[@]} cuentas de agentes: ${AGENT_USERS[*]}"
   fi
 }
 
 # Installs what the person wants and is in no account yet, and signs in where a session is missing.
 agents() {
-  local agent user path name claude_user=''
+  local agent user path name claude_user='' model=''
   say 'Agentes'
   for agent in codex claude agy gentle-shell; do
     path=''; name=$(name_of "$agent")
@@ -212,6 +286,21 @@ agents() {
       note "$name: listo en la cuenta $user"
       [ "$agent" != claude ] || claude_user=$user
     else note "$name: instalado, pero sin sesión en la cuenta $user"; fi
+  done
+  # OpenCode is used only when the operator already installed and configured
+  # it. Its provider/model is account-specific and must never be guessed.
+  for user in "${AGENT_USERS[@]}"; do
+    path=$(program "$user" opencode)
+    [ -n "$path" ] || continue
+    ask "¿OpenCode ya está iniciado con la cuenta deseada en $user?" || continue
+    model=''
+    [ -t 0 ] || continue
+    read -r -p '  Modelo explícito de OpenCode (proveedor/modelo; vacío para omitir): ' model
+    [[ "$model" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { note 'Sin modelo provider/model: OpenCode no se añade.'; continue; }
+    OPENCODE_MODEL=$model
+    OPENCODE_USER=$user
+    note "OpenCode: listo en la cuenta $user con el modelo indicado"
+    break
   done
 }
 
@@ -289,8 +378,10 @@ const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : 
 saved.projects ??= {};
 const before = saved.projects[project] ?? {};
 saved.projects[project] = { ...before, sourceBare: before.sourceBare ?? sourceBare, allowImport: true };
-if (role === 'build') Object.assign(saved.projects[project], { full: true, release: true });
-else {
+if (role === 'build') {
+  Object.assign(saved.projects[project], { full: true, release: true });
+  if (found[0] === 'release-windows') saved.projects[project].releaseWindows = true;
+} else {
   saved.network = true;
   saved.spending = false;
   saved.terminal = true;
@@ -301,6 +392,7 @@ else {
   for (const entry of found) {
     const [agent, program, model] = entry.split('\t');
     saved.agents[agent] = { model, sessionAlias: 'vm', ...saved.agents[agent], path: program };
+    if (agent === 'opencode') saved.agents[agent].model = model;
   }
 }
 fs.writeFileSync(`${file}.new`, JSON.stringify(saved, null, 2) + '\n', { mode: 0o600 });
@@ -414,7 +506,7 @@ verify() {
 const [role, user, reply] = process.argv.slice(2);
 let answer = {}; try { answer = JSON.parse(reply); } catch {}
 const facts = answer.result;
-const names = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', 'gentle-shell': 'Gentle Shell' };
+const names = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', opencode: 'OpenCode', 'gentle-shell': 'Gentle Shell' };
 let problem = '';
 if (!answer.ok) problem = `el programa de Aether no respondió bien (${answer.error?.reason ?? 'sin respuesta'})`;
 else if (!facts.systemd_persistent) problem = 'el sistema no pudo aislar un trabajo de prueba';
@@ -424,11 +516,17 @@ NODE
 }
 
 main() {
-  if [ "${1:-}" = --refresh ]; then
-    WORK=$(mktemp -d /var/tmp/aether-setup.XXXXXX); chmod 755 "$WORK"
-    refresh
-    return 0
-  fi
+  local auto_windows=false arg
+  for arg in "$@"; do
+    case "$arg" in
+      --refresh)
+        WORK=$(mktemp -d /var/tmp/aether-setup.XXXXXX); chmod 755 "$WORK"
+        refresh
+        return 0
+        ;;
+      --windows) auto_windows=true ;;
+    esac
+  done
   check_machine
   # Check both reserved names before system changes, even if discovery would skip the account.
   local reserved
@@ -444,24 +542,29 @@ main() {
   install_aether_node
   choose_agent_accounts
 
-  local user agent path found ready=() index=0 tag key machine id google=false host builds=false
+  local user agent path found ready=() i slot_num tag key machine id google=false host builds=false
   for user in "${AGENT_USERS[@]}"; do create_account "$user"; done
   agents
-  for user in "${AGENT_USERS[@]}"; do
-    read -r tag key <<<"${AGENT_KEYS[$index]}"
-    index=$((index + 1))
+  for i in "${!AGENT_USERS[@]}"; do
+    user=${AGENT_USERS[$i]}
+    slot_num=$((AGENT_SLOT_INDEX[i] + 1))
+    read -r tag key <<<"${AGENT_KEYS[${AGENT_SLOT_INDEX[$i]}]}"
     found=()
-    for agent in codex claude agy gentle-shell; do
+    for agent in codex claude agy gentle-shell opencode; do
       path=$(program "$user" "$agent")
-      [ -z "$path" ] || ! signed_in "$user" "$agent" "$path" || found+=("$agent"$'\t'"$path"$'\t'"${MODELS[$agent]}")
+      if [ "$agent" = opencode ]; then
+        [ -n "$path" ] && [ -n "$OPENCODE_MODEL" ] && [ "$user" = "$OPENCODE_USER" ] && found+=("$agent"$'\t'"$path"$'\t'"$OPENCODE_MODEL")
+      else
+        [ -z "$path" ] || ! signed_in "$user" "$agent" "$path" || found+=("$agent"$'\t'"$path"$'\t'"${MODELS[$agent]}")
+      fi
     done
     if [ ${#found[@]} = 0 ] && [ ! -e "$(policy_of agent "$user")" ]; then note "La cuenta $user no tiene ningún agente con sesión; Aether no la usará."; continue; fi
     say "Preparando la cuenta $user"
     mirror "$user" "$PROJECT" "$PROJECT_URL"
-    id=$SET; [ "$index" = 1 ] || id="$SET-$index"
+    id=$SET; [ "$slot_num" = 1 ] || id="$SET-$slot_num"
     machine=$(policy agent "$user" "$id" "${found[@]}")
     allow_key agent "$user" "$tag" "$key"
-    ready+=("agent $user agent-$index ${tag:0:12} $machine")
+    ready+=("agent $user agent-$slot_num ${tag:0:12} $machine")
   done
 
   if can_build; then
@@ -469,9 +572,19 @@ main() {
     create_account "$BUILD_USER"
     mirror "$BUILD_USER" "$PROJECT" "$PROJECT_URL"
     if has_recipe "$BUILD_USER" "$PROJECT"; then
+      local windows='' answer=''
+      if $auto_windows; then
+        install_windows_target; windows=release-windows
+      else
+        if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64 (instala MinGW y el target de Rust)? [s/N] ' answer; then
+          case $answer in
+            [sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows ;;
+          esac
+        fi
+      fi
       cache "$BUILD_USER" "$PROJECT"
       read -r tag key <<<"$BUILD_KEY"
-      machine=$(policy build "$BUILD_USER" "$SET-compila")
+      machine=$(policy build "$BUILD_USER" "$SET-compila" "$windows")
       allow_key build "$BUILD_USER" "$tag" "$key"
       ready+=("build $BUILD_USER build ${tag:0:12} $machine")
       builds=true

@@ -18,9 +18,9 @@ const DAY_MS: u64 = 86_400_000;
 const CHANGED: &str = "la ejecución cambió en otra ventana; vuelve a consultarla";
 const INVALID: &str = "la identidad de la ejecución guardada no coincide; no se enviará nada";
 pub(super) const BUILD_PAGE: usize = 20;
-const BUILD_FILTER: &str = "r.recipe IN ('full','release')";
+const BUILD_FILTER: &str = "r.recipe IN ('full','release','release-windows','deliver')";
 /// Every recipe of the contract that runs an agent, for a query that names `runs` as `r`.
-pub(super) const AGENT_FILTER: &str = "r.recipe IN ('codex-agent','claude-agent','agy-agent','gentle-shell-agent')";
+pub(super) const AGENT_FILTER: &str = "r.recipe IN ('codex-agent','claude-agent','agy-agent','opencode-agent','gentle-shell-agent')";
 const SELECT: &str = "SELECT r.run_id,r.project_id,r.spec_sha,s.body,s.expires_ms,s.account,r.state,r.desired,
     r.outcome,r.revision,a.handle,a.receipt,a.receipt_sha,r.created_ms,r.changed_ms,r.destination,r.commit_sha,r.recipe
     FROM runs r JOIN run_specs s ON s.spec_sha=r.spec_sha

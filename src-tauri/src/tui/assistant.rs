@@ -200,6 +200,9 @@ pub(super) trait HostLink: Send + Sync {
         Err(TermError::resume_unsupported())
     }
     fn preflight_launch(&self, _program: &str, _options: &LaunchOptions) -> Result<(), TermError> { Ok(()) }
+    fn launch_compatibility(&self, program: &str, options: &LaunchOptions) -> protocol::LaunchCompatibility {
+        protocol::LaunchCompatibility { blocker: self.preflight_launch(program, options).err(), adaptations: Vec::new() }
+    }
     fn cloud_view(&self, _cwd: &str, _title: &str, _run: &str) -> Result<String, TermError> {
         Err(TermError::resume_unsupported())
     }
@@ -249,6 +252,9 @@ impl HostLink for ClientLink {
     }
     fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {
         self.client.preflight_launch(program, options)
+    }
+    fn launch_compatibility(&self, program: &str, options: &LaunchOptions) -> protocol::LaunchCompatibility {
+        self.client.launch_compatibility(program, options)
     }
     fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
         self.client.spawn_resume(protocol::PROGRAM_CLOUD, cwd, Some(title), Some(run), 120, 30).map(|s| s.id)
@@ -356,6 +362,12 @@ impl Terminals for HostTerminals {
     fn resumes(&self) -> bool { self.link.resumes() }
     fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {
         self.link.preflight_launch(program, options)
+    }
+    fn launch_adaptations(&self, program: &str, options: &LaunchOptions) -> Vec<protocol::LaunchAdaptation> {
+        self.link.launch_compatibility(program, options).adaptations
+    }
+    fn launch_compatibility(&self, program: &str, options: &LaunchOptions) -> protocol::LaunchCompatibility {
+        self.link.launch_compatibility(program, options)
     }
 }
 

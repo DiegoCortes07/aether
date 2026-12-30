@@ -40,9 +40,10 @@ pub(crate) const ORIGINAL_BIN_ENV: &str = "AETHER_TERMINAL_ORIGINAL_BIN";
 #[cfg(unix)]
 pub(crate) const DETACHED_PRIORITY_FLAG: &str = "--priority-set-by-launcher";
 
-/// What `hello` answers: who the host is, its protocol, and the build of what it runs (`HOST_BUILD_ID`).
+/// What `hello` answers: who the host is, its protocol, the build of what it runs (`HOST_BUILD_ID`) and the optional
+/// launch capabilities it applies (`HOST_FEATURES`).
 fn hello_result() -> Value {
-    json!({ "pid": std::process::id(), "version": PROTOCOL_VERSION, "build": super::HOST_BUILD_ID })
+    json!({ "pid": std::process::id(), "version": PROTOCOL_VERSION, "build": super::HOST_BUILD_ID, "features": protocol::HOST_FEATURES })
 }
 
 /// Entry point of `--terminal-host`. Returns the process exit code.

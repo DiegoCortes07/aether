@@ -306,6 +306,8 @@ pub(in crate::aether) struct Selection {
 }
 
 impl Selection {
+    pub(in crate::aether) fn is_empty(&self) -> bool { self.rows.is_empty() }
+
     pub(in crate::aether) fn select(
         range: Range,
         db: Option<&Arc<Memory>>,

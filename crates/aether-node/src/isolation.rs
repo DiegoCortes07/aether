@@ -146,7 +146,7 @@ fn validate_probe(expected: &str, current: &str, names: &[String], loopback: imp
 }
 
 pub(crate) fn is_loopback_full_step(recipe: &str, step: &str) -> bool {
-    recipe == "full" && matches!(step, "full_loopback_probe" | "verify_full")
+    matches!(recipe, "full" | aether_run::deliver::RECIPE) && matches!(step, "full_loopback_probe" | "verify_full")
 }
 
 fn expected_supervisor_namespace(args: &[String]) -> Option<&str> {
@@ -181,7 +181,9 @@ pub(crate) fn internal_loopback_probe(args: &[String]) -> i32 {
 }
 
 pub(crate) fn release_profile(recipe: &str, step: &str) -> Option<&'static str> {
-    (recipe == "release" && step == "verify_release").then_some("AETHER_COMPUTE_CHECKS=1")
+    ((matches!(recipe, "release" | aether_run::deliver::RECIPE) && step == "verify_release")
+        || (matches!(recipe, aether_run::windows_release::RECIPE | aether_run::deliver::RECIPE) && step == "verify_release_windows"))
+        .then_some("AETHER_COMPUTE_CHECKS=1")
 }
 
 pub(crate) fn internal_full_verify(args: &[String]) -> i32 {

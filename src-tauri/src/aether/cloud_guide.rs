@@ -24,6 +24,24 @@ pub(super) fn prompt_for(user: &str) -> &'static str {
         .filter(|word| !word.is_empty()).collect();
     let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
     let pair = |left: &[&str], right: &[&str]| words.windows(2).any(|pair| left.contains(&pair[0]) && right.contains(&pair[1]));
+    let explicit_vm = has(&["vm", "vms", "gcp", "gce"])
+        || pair(&["maquina", "máquina", "maquinas", "máquinas", "makina", "equipo", "servidor", "pc"], &["virtual", "virtuales", "remota", "remotas", "remoto"])
+        || pair(&["virtual", "remote", "cloud"], &["machine", "machines"])
+        || pair(&["aether"], &["compute", "computer"]);
+    let github_cloud = lower.contains("cloud.json")
+        || has(&["cloud_integration", "dots", "duet", "github", "pr", "prs", "main_pr", "queue", "cola"])
+        || pair(&["github"], &["actions"])
+        || pair(&["cloud"], &["integration", "profile", "perfil"])
+        || pair(&["enable", "disable", "activa", "activar", "desactiva", "desactivar"], &["cloud"])
+        || pair(&["pull"], &["request", "requests"])
+        || (!explicit_vm && has(&["develop"]))
+        || ((has(&["external", "externa"]) || lower.contains("validación externa") || lower.contains("validacion externa"))
+            && has(&["validation", "validación", "validacion"]));
+    // Keep GitHub Cloud Integration guidance out of user-VM delivery requests so it never
+    // contradicts single-confirmation VM delivery into the user's chosen branch (e.g. main).
+    if !github_cloud && super::compute::auto::guide::named(user) {
+        return "";
+    }
     let named = has(&["cloud", "cloud_integration", "dots", "duet"])
         || (has(&["develop"]) && has(&["main", "ready", "listo", "status", "estado", "avísame", "avisame", "notify", "integrate", "integra",
             "entrega", "deliver", "promote", "promueve", "candidate", "candidato"]))

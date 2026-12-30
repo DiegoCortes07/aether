@@ -339,11 +339,39 @@ fn imports_require_an_agent_project_grant_and_do_not_grant_large_agent_commands(
 }
 
 #[test]
+fn a_start_with_the_longest_handoff_is_read_kept_and_bound_to_its_exact_text() {
+    let f = Fixture::new("handoff");
+    let brief = format!("# Handoff\n{}", "\"".repeat(aether_run::agent::MAX_HANDOFF_BYTES - 10));
+    let spec = AgentSpec::new(RUN, &"a".repeat(64), &"b".repeat(40), "codex-lab", "codex", "Fix parser", now_ms() + 60_000).unwrap()
+        .with_handoff(&brief).unwrap();
+    let wire = serde_json::to_string(&spec).unwrap();
+    let digest = sha256(wire.as_bytes());
+    let approval = spec.approval(wire.as_bytes(), now_ms() + 50_000).unwrap();
+    f.0.publish(&spec, &wire, &approval).unwrap();
+    let (_, saved) = f.0.checked(RUN, Some(&digest), false).unwrap();
+    assert_eq!(saved.handoff.as_deref(), Some(brief.as_str()));
+
+    // The same message through the door of the node: it is recognized as the run it already has.
+    let message = |spec: &str| json!({"op":"agent_start","v":1,"rid":9,"run":RUN,"attempt":1,"epoch":1,"spec_sha":digest,"spec":spec,
+        "approval":approval,"session_alias":f.0.policy.session_alias,"codex_version":f.0.policy.codex_version,"model":f.0.policy.model}).to_string();
+    let start = message(&wire);
+    assert!(start.len() > MAX_AGENT_BYTES && start.len() <= crate::MAX_REQUEST_BYTES, "{}", start.len());
+    let mut reply = Vec::new();
+    assert_eq!(serve(&f.0, start.as_bytes(), &mut reply), 0);
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!((&reply["ok"], &reply["result"]["state"]), (&json!(true), &json!("accepted")), "{reply}");
+    // Another text under the same hash is not that task.
+    let mut other = Vec::new();
+    assert_eq!(serve(&f.0, message(&wire.replacen("Handoff", "Handofa", 1)).as_bytes(), &mut other), 0);
+    assert_eq!(serde_json::from_slice::<Value>(&other).unwrap()["error"]["reason"], "invalid_identity_or_digest");
+}
+
+#[test]
 fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
     let f = Fixture::new("answer");
     let (digest, start) = f.prepare();
     let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
-    for op in ["agent_answer", "agent_steps", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    for op in ["agent_answer", "agent_steps", "sources", "agent_handoff", "agent_repair"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
     let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
     let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
     let dir = f.0.run_dir(RUN, 1);

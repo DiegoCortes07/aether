@@ -104,20 +104,48 @@ impl Plan {
 
 impl Aether {
     pub(in crate::aether) fn project_process_tool(&self, call: &Call) -> ToolOutcome {
+        self.offer_process(call, None)
+    }
+
+    /// A manual alternative must match the planned base and the single selected tip.
+    /// It never creates a managed integration or inherits a batch approval.
+    pub(in crate::aether) fn offer_manual_merge(&self, folder: &str, source: &str, tip: &str, base: &str) -> ToolOutcome {
+        let call = Call {
+            tool: "worktrees_integrate_apply".into(),
+            args: serde_json::json!({ "folder": folder, "command": format!("git merge {source}") }),
+        };
+        self.offer_process(&call, Some((source, tip, base)))
+    }
+
+    fn offer_process(&self, call: &Call, expected: Option<(&str, &str, &str)>) -> ToolOutcome {
+        let tool = call.tool.as_str();
         if self.plan_mode() || self.stop.load(Ordering::SeqCst) {
-            return self.refuse(TOOL, "No puedo iniciar procesos en modo plan ni después de cancelar.");
+            return self.refuse(tool, "No puedo iniciar procesos en modo plan ni después de cancelar.");
         }
-        if !self.turn_edits_frozen() { return self.ask_edits_on(TOOL); }
+        if !self.turn_edits_frozen() { return self.ask_edits_on(tool); }
         let ready = (|| -> Result<Plan, String> {
             let recipe = Recipe::from_args(&call.args)?;
             if matches!(&recipe.git, Some(Action::Files(_) | Action::Merge(_))) && crate::aether::batch::collecting() {
                 return Err("Propón cada cambio de Git por separado y espera su resultado antes del siguiente.".into());
             }
-            Plan::prepare(self, &call.text("folder"), recipe)
+            let folder = call.text("folder");
+            let plan = Plan::prepare(self, &folder, recipe)?;
+            if let Some((source, tip, base)) = expected {
+                let git = plan.git.as_ref().ok_or("No pude preparar la fusión local.")?;
+                if !matches!(&git.action, Action::Merge(name) if name == source)
+                    || git.branch != base || git.target_oid.as_deref() != Some(tip)
+                    || plan.project != self.git_folder_allowed(&folder)? {
+                    return Err("La rama de destino o el origen cambió. Vuelve a pedir el plan.".into());
+                }
+            }
+            Ok(plan)
         })();
         match ready {
-            Ok(plan) => self.ask_op(Op::Process(Box::new(plan)), Vec::new()),
-            Err(why) => self.refuse(TOOL, &why),
+            Ok(plan) => {
+                let note = expected.map(|_| "Fusión manual local, sin pruebas ni recompilación. Conservaré la rama y su worktree. No haré push.".to_owned());
+                self.ask_op_noted(Op::Process(Box::new(plan)), Vec::new(), note)
+            }
+            Err(why) => self.refuse(tool, &why),
         }
     }
 

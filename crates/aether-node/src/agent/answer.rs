@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{quota, AgentNode};
-use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde_json::{json, Value};
 
 const MAX_CHARS: usize = 6000;
@@ -23,6 +23,7 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
 
 /// The closing message, and whether it is an error of the provider instead of an answer.
 fn last_words(profile: &str, tail: &[u8]) -> Option<(String, bool)> {
+    if profile == PROFILE_OPENCODE { return opencode_words(tail); }
     tail.split(|byte| *byte == b'\n').rev()
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find_map(|event| match profile {
@@ -47,6 +48,27 @@ fn last_words(profile: &str, tail: &[u8]) -> Option<(String, bool)> {
             }
             _ => None,
         })
+}
+
+/// OpenCode streams answer fragments before one terminal `step_finish`. A fragment without that stop is not an answer.
+fn opencode_words(tail: &[u8]) -> Option<(String, bool)> {
+    let mut text = String::new();
+    for line in tail.split(|byte| *byte == b'\n') {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
+        match event["type"].as_str()? {
+            "text" if event["part"]["type"] == "text" => {
+                let next = event["part"]["text"].as_str()?;
+                if text.len().saturating_add(next.len()) > 256 * 1024 { return None; }
+                text.push_str(next);
+            }
+            "error" => return said(&event["error"]["message"], true),
+            // Tool-use steps finish before the assistant's final answer. Only `stop` closes the response.
+            "step_finish" if event["part"]["reason"] == "stop" => return said(&json!(text), false),
+            "step_finish" => continue,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn said(value: &Value, failed: bool) -> Option<(String, bool)> {

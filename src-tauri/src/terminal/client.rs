@@ -97,6 +97,9 @@ struct Conn {
     port: u16,
     /// The host's `HOST_BUILD_ID` from `hello`; `None` for a host built before it reported one.
     build: Option<String>,
+    /// Optional launch capabilities from `hello` (`protocol::HOST_FEATURES`); `None` for hosts built before they
+    /// advertised any. The build id alone is not a capability list.
+    features: Option<Vec<String>>,
     /// The host's protocol: `PROTOCOL_VERSION`, or an older one this client still understands (`protocol::older_host`).
     version: u32,
 }
@@ -200,77 +203,70 @@ impl TerminalClient {
         if let Some(resume) = resume {
             fields["resume"] = json!(resume);
         }
-        if matches!(program, protocol::PROGRAM_OPENCODE | protocol::PROGRAM_CLOUD) {
-            return parse(self.inner.request_current_launch("spawn", fields)?);
+        if program == protocol::PROGRAM_OPENCODE {
+            return parse(self.inner.request_feature_launch("spawn", fields, protocol::HOST_FEATURE_OPENCODE)?);
+        }
+        if program == protocol::PROGRAM_CLOUD {
+            return parse(self.inner.request_feature_launch("spawn", fields, protocol::HOST_FEATURE_CLOUD)?);
         }
         self.inner.leave_older_host()?;
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
     /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects incompatible hosts
-    /// with live terminals without asking them to shut down.
+    /// with live terminals without asking them to shut down. It also reports which optional parts of the launch a busy
+    /// host of another build will leave out (`launch_compatibility`).
     /// Never starts a new host, never asks the running host to shut down, and never leaks a background connection/thread.
     pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
-        let exact_program = matches!(program, protocol::PROGRAM_OPENCODE | protocol::PROGRAM_CLOUD);
-        let needs_current_build = exact_program
-            || (program == protocol::PROGRAM_GENTLE_SHELL && options.permissions.is_some());
-        let needs_supported_v2 = program == protocol::PROGRAM_GENTLE_SHELL
-            && (options.model.is_some() || options.effort.is_some() || options.profile.is_some());
-        let compatible = |build: Option<&str>| {
-            if needs_current_build { build == Some(super::HOST_BUILD_ID) }
-            else { !needs_supported_v2 || supports_gentle_choices(build) }
-        };
-        let stale = || if exact_program { TermError::host_build_mismatch() } else { TermError::host_stale() };
-        if let Some(conn) = self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
-            if conn.version != PROTOCOL_VERSION {
-                let live = live_terminals(&conn);
-                if live != Some(0) {
-                    return Err(TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live));
-                }
-                return Ok(());
-            }
-            if !compatible(conn.build.as_deref()) && live_terminals(&conn) != Some(0) {
-                return Err(stale());
-            }
-            return Ok(());
+        self.launch_compatibility(program, options).blocker.map_or(Ok(()), Err)
+    }
+
+    /// What this client will adapt if the launch happens now on a busy host of another build, without changing anything.
+    /// Empty when the launch needs no adaptation or the host will be replaced or started.
+    pub fn launch_adaptations(&self, program: &str, options: &protocol::LaunchOptions) -> Vec<protocol::LaunchAdaptation> {
+        self.launch_compatibility(program, options).adaptations
+    }
+
+    /// Single read-only compatibility check shared by preflight and the launch notes: the same feature decisions drive
+    /// `spawn_launch`, so an incompatibility is reported before the model selector and never only after a worktree exists.
+    pub fn launch_compatibility(&self, program: &str, options: &protocol::LaunchOptions) -> protocol::LaunchCompatibility {
+        if let Some(conn) = self.inner.live_conn() {
+            let caps = Capabilities::from_conn(&conn);
+            return compatibility_for_host(program, options, caps.version, caps.build, caps.features, || live_terminals(&conn));
         }
         // No cached client connection: run a short-lived synchronous probe and close the TCP stream immediately
         // (no background `read_loop` thread, no `Host.clients` slot leak, and no `shutdown` RPC).
-        let Some(info) = protocol::read_host_info(&super::host_file(&self.inner.cfg.base_dir)) else { return Ok(()) };
+        let Some(info) = protocol::read_host_info(&super::host_file(&self.inner.cfg.base_dir)) else { return protocol::LaunchCompatibility::default() };
         let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return Ok(()) };
+        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return protocol::LaunchCompatibility::default() };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let Ok(mut writer) = stream.try_clone() else { return Ok(()) };
-        let Ok(read_stream) = stream.try_clone() else { return Ok(()) };
+        let Ok(mut writer) = stream.try_clone() else { return protocol::LaunchCompatibility::default() };
+        let Ok(read_stream) = stream.try_clone() else { return protocol::LaunchCompatibility::default() };
         let mut reader = BufReader::new(read_stream);
         let mut hello = json!({ "rid": 0, "op": "hello", "token": info.token }).to_string().into_bytes();
         hello.push(b'\n');
-        let result = if writer.write_all(&hello).is_ok() {
+        let mut result = protocol::LaunchCompatibility::default();
+        if writer.write_all(&hello).is_ok() {
             if let Ok(Some(frame)) = protocol::read_frame(&mut reader, MAX_HOST_FRAME) {
                 if let Ok(reply) = serde_json::from_slice::<Value>(&frame) {
                     if reply.get("ok") == Some(&Value::Bool(true)) {
                         let remote_version = reply["result"]["version"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(info.version);
-                        let build = reply["result"]["build"].as_str();
-                        if remote_version != PROTOCOL_VERSION {
-                            let live = count_active_terminals(&mut writer, &mut reader);
-                            if live != Some(0) {
-                                Err(TermError::host_protocol_mismatch(remote_version, PROTOCOL_VERSION, live))
-                            } else { Ok(()) }
-                        } else if !compatible(build) && count_active_terminals(&mut writer, &mut reader) != Some(0) {
-                            Err(stale())
-                        } else { Ok(()) }
-                    } else { Ok(()) }
-                } else { Ok(()) }
-            } else { Ok(()) }
-        } else { Ok(()) };
+                        let build = reply["result"]["build"].as_str().map(str::to_owned);
+                        let features = features_from(&reply["result"]);
+                        result = compatibility_for_host(program, options, remote_version, build, features, || count_active_terminals(&mut writer, &mut reader));
+                    }
+                }
+            }
+        }
         let _ = stream.shutdown(Shutdown::Both);
         result
     }
 
     /// Like `spawn_resume`, with the model, effort and profile in `options`. Gentle Shell choices require an authenticated,
-    /// versioned v2 host with a nonempty build identity, and are sent on that same connection.
+    /// versioned v2 host with a nonempty build identity, and are sent on that same connection. A host of another build
+    /// that advertises the needed features is used too; an older busy host gets the launch adapted instead of refused.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
         // The assistant's resume adapter comes through here even with no options.
         // Only Compute uses spawn_resume directly with the internal cloud program.
@@ -280,25 +276,27 @@ impl TerminalClient {
         if options.is_empty() && !options.shared_cargo_target {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
-        let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
-        if program == protocol::PROGRAM_OPENCODE || options.mission_web.is_some() {
-            // The very same host whose build we checked must consume the web policy.
-            return parse(self.inner.request_current_launch("spawn_launch", fields).map_err(outdated_host)?);
+        if program == protocol::PROGRAM_OPENCODE {
+            let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
+            return parse(self.inner.request_feature_launch("spawn_launch", fields, protocol::HOST_FEATURE_OPENCODE).map_err(outdated_host)?);
         }
         if program == protocol::PROGRAM_GENTLE_SHELL {
-            // A tagged v2 host knows the Gentle Shell handoff. Other, newer fields still
-            // need an exact build. A shared-Cargo refusal is retried by with_shared_cargo.
-            let exact = options.shared_cargo_target || options.permissions.is_some();
-            let compatible = |conn: &Conn| conn.version == PROTOCOL_VERSION
-                && if exact { conn.build.as_deref() == Some(super::HOST_BUILD_ID) }
-                    else { supports_gentle_choices(conn.build.as_deref()) };
+            // A tagged v2 host knows the Gentle Shell handoff. Other fields (permissions, shared Cargo) need a host
+            // that advertises them; a shared-Cargo refusal is retried by with_shared_cargo.
+            let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
+            let compatible = |caps: &Capabilities| caps.version == PROTOCOL_VERSION
+                && (caps.same_build()
+                    || ((options.model.is_none() && options.effort.is_none() && options.profile.is_none())
+                        || caps.supports(protocol::HOST_FEATURE_GENTLE_CHOICES))
+                        && (!options.shared_cargo_target || caps.supports(protocol::HOST_FEATURE_SHARED_CARGO))
+                        && (options.permissions.is_none() || caps.supports(protocol::HOST_FEATURE_PERMISSIONS)));
             let mut conn = self.inner.connection()?;
-            if !compatible(&conn) {
+            if !compatible(&Capabilities::from_conn(&conn)) {
                 if conn.version == PROTOCOL_VERSION && live_terminals(&conn) != Some(0) {
                     return Err(TermError::host_stale());
                 }
-                conn = self.inner.ensure_current_host(true)?;
-                if !compatible(&conn) { return Err(TermError::host_stale()); }
+                conn = self.inner.ensure_launch_host(|caps| compatible(caps))?;
+                if !compatible(&Capabilities::from_conn(&conn)) { return Err(TermError::host_stale()); }
             }
             // Never let request() reconnect and deliver the launch to an unchecked host.
             return match conn.call("spawn_launch", fields, SPAWN_TIMEOUT) {
@@ -307,10 +305,31 @@ impl TerminalClient {
                 Err(CallError::NotSent) => Err(TermError::disconnected()),
             };
         }
-        // An older host would ignore the permission mode and resume with the user's default one, which may be wider.
-        let required = options.shared_cargo_target || options.permissions.is_some();
-        self.inner.ensure_current_host(required)?;
-        parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
+        // Programs that take model and effort on their command line work on any v2 host. A host of another build that
+        // advertises a feature applies it; a busy host that does not is kept and the launch is sent without the
+        // degradable parts (never dropping model, effort or profile). An unsupported permission mode cannot be degraded
+        // and keeps the old refusal; an unsupported shared Cargo target returns host_stale so with_shared_cargo retries.
+        for _ in 0..2 {
+            let conn = self.inner.ensure_launch_host(|caps| {
+                (options.permissions.is_none() || caps.supports(protocol::HOST_FEATURE_PERMISSIONS))
+                    && (!options.shared_cargo_target || caps.supports(protocol::HOST_FEATURE_SHARED_CARGO))
+            })?;
+            let caps = Capabilities::from_conn(&conn);
+            if options.permissions.is_some() && !caps.supports(protocol::HOST_FEATURE_PERMISSIONS) {
+                return Err(TermError::host_stale());
+            }
+            let mut effective = options.clone();
+            if effective.mission_web.is_some() && !caps.supports(protocol::HOST_FEATURE_MISSION_WEB) {
+                effective.mission_web = None;
+            }
+            let fields = launch_fields(program, cwd, title, resume, &effective, cols, rows);
+            match conn.call("spawn_launch", fields, SPAWN_TIMEOUT) {
+                Ok(value) => return parse(value),
+                Err(CallError::Failed(err)) => return Err(outdated_host(err)),
+                Err(CallError::NotSent) => {}
+            }
+        }
+        Err(TermError::disconnected())
     }
 
     /// `data` is base64, as it arrives from the UI.
@@ -411,6 +430,106 @@ fn supports_gentle_choices(build: Option<&str>) -> bool {
     build.is_some_and(|id| !id.trim().is_empty())
 }
 
+/// The launch capabilities of a host connection: its protocol, build and optional advertised feature list.
+#[derive(Clone, Debug)]
+struct Capabilities {
+    version: u32,
+    build: Option<String>,
+    features: Option<Vec<String>>,
+}
+
+impl Capabilities {
+    fn from_conn(conn: &Conn) -> Self {
+        Self { version: conn.version, build: conn.build.clone(), features: conn.features.clone() }
+    }
+
+    fn same_build(&self) -> bool {
+        self.version == PROTOCOL_VERSION && self.build.as_deref() == Some(super::HOST_BUILD_ID)
+    }
+
+    /// Whether this host applies `feature`. The same build always does. A host that advertises features is trusted by
+    /// that list (so a newer build works too); a host built before the list existed only keeps the old inferences: the
+    /// v2 launch baseline and the Gentle Shell handoff inferred from a nonempty build tag.
+    fn supports(&self, feature: &str) -> bool {
+        if self.version != PROTOCOL_VERSION { return false; }
+        if self.build.as_deref() == Some(super::HOST_BUILD_ID) { return true; }
+        match &self.features {
+            Some(list) => list.iter().any(|name| name == feature),
+            None => feature == protocol::HOST_FEATURE_GENTLE_CHOICES && supports_gentle_choices(self.build.as_deref()),
+        }
+    }
+}
+
+fn features_from(result: &Value) -> Option<Vec<String>> {
+    result.get("features").and_then(Value::as_array).map(|items| {
+        items.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+    })
+}
+
+/// Why this host cannot take a launch that must not be degraded: OpenCode/Cloud need an advertised feature, Gentle Shell
+/// choices need its handoff, and a resume with a permission mode cannot run on a host that would ignore it.
+fn hard_launch_blocker(program: &str, options: &protocol::LaunchOptions, caps: &Capabilities) -> Option<TermError> {
+    if program == protocol::PROGRAM_CLOUD && !caps.supports(protocol::HOST_FEATURE_CLOUD) {
+        return Some(TermError::host_build_mismatch());
+    }
+    if program == protocol::PROGRAM_OPENCODE && !caps.supports(protocol::HOST_FEATURE_OPENCODE) {
+        return Some(TermError::host_build_mismatch());
+    }
+    if program == protocol::PROGRAM_GENTLE_SHELL
+        && (options.model.is_some() || options.effort.is_some() || options.profile.is_some())
+        && !caps.supports(protocol::HOST_FEATURE_GENTLE_CHOICES)
+    {
+        return Some(TermError::host_stale());
+    }
+    if options.permissions.is_some() && !caps.supports(protocol::HOST_FEATURE_PERMISSIONS) {
+        return Some(TermError::host_stale());
+    }
+    None
+}
+
+/// What a launch on this host would leave out: both are non-essential for starting the agent and are never the chosen
+/// model, effort or profile.
+fn launch_adaptations_for(options: &protocol::LaunchOptions, caps: &Capabilities) -> Vec<protocol::LaunchAdaptation> {
+    let mut out = Vec::new();
+    if options.shared_cargo_target && !caps.supports(protocol::HOST_FEATURE_SHARED_CARGO) {
+        out.push(protocol::LaunchAdaptation::SharedCargoTarget);
+    }
+    if options.mission_web.is_some() && !caps.supports(protocol::HOST_FEATURE_MISSION_WEB) {
+        out.push(protocol::LaunchAdaptation::MissionWeb);
+    }
+    out
+}
+
+/// The one compatibility decision used by preflight and launch notes. `active` is only called when the answer depends
+/// on whether the existing host still runs terminals (an idle host is replaced instead of adapted).
+fn compatibility_for_host(
+    program: &str,
+    options: &protocol::LaunchOptions,
+    version: u32,
+    build: Option<String>,
+    features: Option<Vec<String>>,
+    mut active: impl FnMut() -> Option<usize>,
+) -> protocol::LaunchCompatibility {
+    let caps = Capabilities { version, build, features };
+    if caps.version != PROTOCOL_VERSION {
+        let live = active();
+        return if live != Some(0) {
+            protocol::LaunchCompatibility { blocker: Some(TermError::host_protocol_mismatch(caps.version, PROTOCOL_VERSION, live)), adaptations: Vec::new() }
+        } else {
+            protocol::LaunchCompatibility::default()
+        };
+    }
+    let blocker = hard_launch_blocker(program, options, &caps);
+    let adaptations = if blocker.is_none() { launch_adaptations_for(options, &caps) } else { Vec::new() };
+    if blocker.is_none() && adaptations.is_empty() {
+        return protocol::LaunchCompatibility::default();
+    }
+    if active() == Some(0) {
+        return protocol::LaunchCompatibility::default();
+    }
+    protocol::LaunchCompatibility { blocker, adaptations }
+}
+
 impl Drop for TerminalClient {
     fn drop(&mut self) {
         self.close();
@@ -467,14 +586,14 @@ impl Inner {
         }
     }
 
-    /// Launch on the very connection whose build was checked. Recheck after a failed send instead of using the
-    /// ordinary request retry, which may reconnect to another build.
-    fn request_current_launch(self: &Arc<Self>, op: &str, fields: Value) -> Result<Value, TermError> {
+    /// Launch on the very connection whose capability was checked. Recheck after a failed send instead of using the
+    /// ordinary request retry, which may reconnect to another host.
+    fn request_feature_launch(self: &Arc<Self>, op: &str, fields: Value, feature: &'static str) -> Result<Value, TermError> {
         for _ in 0..2 {
-            let conn = self.ensure_current_host(true).map_err(|err| {
+            let conn = self.ensure_launch_host(|caps| caps.supports(feature)).map_err(|err| {
                 if err.code == "host_stale" { TermError::host_build_mismatch() } else { err }
             })?;
-            if conn.build.as_deref() != Some(super::HOST_BUILD_ID) {
+            if !Capabilities::from_conn(&conn).supports(feature) {
                 return Err(TermError::host_build_mismatch());
             }
             match conn.call(op, fields.clone(), SPAWN_TIMEOUT) {
@@ -535,30 +654,30 @@ impl Inner {
         Ok(conn)
     }
 
-    /// Before a launch: a host from another build (`HOST_BUILD_ID`) would start the program its own way (its argv, its
-    /// Gentle Shell extension and handoff), so it is replaced while it runs no session. A host that still runs some is
-    /// kept, unless `required` (a launch only the current build supports): then the launch is refused with `host_stale`.
+    /// Before a launch: a host from another build is replaced while it runs no session. A host that still runs some is
+    /// kept when `accept_busy` accepts its capabilities (the launch can adapt or it supports the advertised features);
+    /// otherwise the launch is refused with `host_stale`.
     ///
     /// A host of an older protocol was joined only to show and close its terminals: nothing starts in it, whatever
     /// the launch. Busy, the launch is refused with `host_outdated` and how many terminals it still runs.
-    fn ensure_current_host(self: &Arc<Self>, required: bool) -> Result<Arc<Conn>, TermError> {
+    fn ensure_launch_host(self: &Arc<Self>, accept_busy: impl Fn(&Capabilities) -> bool) -> Result<Arc<Conn>, TermError> {
         let conn = self.connection()?;
-        let older = conn.version != PROTOCOL_VERSION;
-        let outdated = |live: Option<usize>| TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live);
+        let caps = Capabilities::from_conn(&conn);
+        let older = caps.version != PROTOCOL_VERSION;
         if older {
             let live = live_terminals(&conn);
             // A view never replaces a host, and a host that runs terminals is never asked to exit.
             if self.existing_only || live != Some(0) {
-                return Err(outdated(live));
+                return Err(TermError::host_protocol_mismatch(caps.version, PROTOCOL_VERSION, live));
             }
-        } else if conn.build.as_deref() == Some(super::HOST_BUILD_ID) || self.existing_only {
+        } else if caps.same_build() || self.existing_only {
             return Ok(conn);
         }
         match conn.call("shutdown", json!({}), REQUEST_TIMEOUT) {
             Ok(_) | Err(CallError::NotSent) => {}
             // A terminal started in it since the count.
-            Err(CallError::Failed(err)) if err.code == "busy" && older => return Err(outdated(None)),
-            Err(CallError::Failed(err)) if err.code == "busy" => return if required { Err(TermError::host_stale()) } else { Ok(conn) },
+            Err(CallError::Failed(err)) if err.code == "busy" && older => return Err(TermError::host_protocol_mismatch(caps.version, PROTOCOL_VERSION, None)),
+            Err(CallError::Failed(err)) if err.code == "busy" => return if accept_busy(&caps) { Ok(conn) } else { Err(TermError::host_stale()) },
             Err(CallError::Failed(err)) => return Err(err),
         }
         conn.mark_dead();
@@ -570,16 +689,17 @@ impl Inner {
             std::thread::sleep(Duration::from_millis(50));
         }
         let fresh = self.connection()?;
-        if fresh.version != PROTOCOL_VERSION {
-            return Err(TermError::host_protocol_mismatch(fresh.version, PROTOCOL_VERSION, live_terminals(&fresh)));
+        let fresh_caps = Capabilities::from_conn(&fresh);
+        if fresh_caps.version != PROTOCOL_VERSION {
+            return Err(TermError::host_protocol_mismatch(fresh_caps.version, PROTOCOL_VERSION, live_terminals(&fresh)));
         }
-        if fresh.build.as_deref() == Some(super::HOST_BUILD_ID) || !required { Ok(fresh) } else { Err(TermError::host_stale()) }
+        if fresh_caps.same_build() || accept_busy(&fresh_caps) { Ok(fresh) } else { Err(TermError::host_stale()) }
     }
 
     /// Before a plain start, which any host of the current protocol may run: a joined host of an older protocol is
-    /// replaced while it runs no terminal, and refuses the start while it does (`ensure_current_host`).
+    /// replaced while it runs no terminal, and refuses the start while it does (`ensure_launch_host`).
     fn leave_older_host(self: &Arc<Self>) -> Result<(), TermError> {
-        if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_current_host(false).map(|_| ()) }
+        if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_launch_host(|_| true).map(|_| ()) }
     }
 
     fn connect_or_start(self: &Arc<Self>, existing_only: bool) -> Result<Arc<Conn>, TermError> {
@@ -610,7 +730,7 @@ impl Inner {
     /// Connects, authenticates and enforces `PROTOCOL_VERSION`.
     /// Never silently reuses a mismatched host and never kills active terminals: an idle one is asked to exit, a busy
     /// one of an older protocol this client understands is joined so its terminals stay in reach (nothing new starts
-    /// in it: `ensure_current_host`), and any other is refused.
+    /// in it: `ensure_launch_host`), and any other is refused.
     fn open(self: &Arc<Self>, info: &HostInfo, existing_only: bool) -> OpenResult {
         let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
         let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return OpenResult::Retry };
@@ -651,6 +771,7 @@ impl Inner {
         }
         let host_pid = reply["result"]["pid"].as_u64().unwrap_or(info.pid as u64) as u32;
         let build = reply["result"]["build"].as_str().map(str::to_owned);
+        let features = features_from(&reply["result"]);
         if stream.set_read_timeout(None).is_err() { return OpenResult::Retry; }
         let conn = Arc::new(Conn {
             writer: Mutex::new(writer),
@@ -660,6 +781,7 @@ impl Inner {
             host_pid,
             port: info.port,
             build,
+            features,
             version,
         });
         let me = self.clone();
@@ -1082,6 +1204,15 @@ mod tests {
         }
 
         fn start_config(build: Option<&str>, busy: bool, replace: bool, version: u32) -> Self {
+            Self::start_full(build, busy, replace, version, None)
+        }
+
+        /// A host of another build that advertises the optional launch features it applies in `hello`.
+        fn start_advertising(build: &str, busy: bool, features: &[&str]) -> Self {
+            Self::start_full(Some(build), busy, false, PROTOCOL_VERSION, Some(features.iter().map(|f| (*f).to_owned()).collect()))
+        }
+
+        fn start_full(build: Option<&str>, busy: bool, replace: bool, version: u32, features: Option<Vec<String>>) -> Self {
             let dir = std::env::temp_dir().join(format!("radar-term-fake-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1095,7 +1226,7 @@ mod tests {
             let replacement_info = replacement.as_ref().map(|next| HostInfo { port: next.local_addr().unwrap().port(), ..info });
             let host_file = super::super::host_file(&dir);
             std::thread::spawn(move || {
-                let serve = |listener: std::net::TcpListener, build: Option<&str>, busy: bool, next: Option<HostInfo>| {
+                let serve = |listener: std::net::TcpListener, build: Option<&str>, busy: bool, next: Option<HostInfo>, features: Option<&[String]>| {
                     for stream in listener.incoming().flatten() {
                         let Ok(mut writer) = stream.try_clone() else { continue };
                         let mut reader = BufReader::new(stream);
@@ -1104,8 +1235,12 @@ mod tests {
                             let op = request["op"].as_str().unwrap_or_default().to_owned();
                             seen.lock().unwrap().push(op.clone());
                             seen_requests.lock().unwrap().push(request.clone());
+                            let hello = match features {
+                                Some(features) => json!({"pid": 4242, "version": version, "build": build, "features": features}),
+                                None => json!({"pid": 4242, "version": version, "build": build}),
+                            };
                             let reply = match op.as_str() {
-                                "hello" => json!({"ok": true, "result": {"pid": 4242, "version": version, "build": build}}),
+                                "hello" => json!({"ok": true, "result": hello}),
                                 "list" if busy => json!({"ok": true, "result": one_live_terminal()}),
                                 "list" => json!({"ok": true, "result": []}),
                                 "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
@@ -1123,8 +1258,8 @@ mod tests {
                         }
                     }
                 };
-                serve(listener, build.as_deref(), busy, replacement_info);
-                if let Some(next) = replacement { serve(next, Some(super::super::HOST_BUILD_ID), false, None); }
+                serve(listener, build.as_deref(), busy, replacement_info, features.as_deref());
+                if let Some(next) = replacement { serve(next, Some(super::super::HOST_BUILD_ID), false, None, None); }
             });
             FakeHost { dir, ops, requests }
         }
@@ -1229,6 +1364,100 @@ mod tests {
         let started = host.client().spawn_launch("codex", "C:\\w", None, None, &chosen(Some("gpt-6"), None), 80, 24).unwrap();
         assert_eq!(started.id, "fake-1");
         assert_eq!(host.ops(), ["hello", "shutdown", "spawn_launch"]);
+    }
+
+    #[test]
+    fn a_busy_host_of_another_build_adapts_a_mission_and_keeps_model_and_effort() {
+        use crate::aether::mission_web::LaunchConfig;
+        use crate::assistant::actions::{launch, Terminals};
+        struct Link(TerminalClient);
+        impl Terminals for Link {
+            fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+            fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { unreachable!() }
+            fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { unreachable!() }
+            fn kill(&self, _: &str) -> Result<(), TermError> { unreachable!() }
+            fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { unreachable!() }
+            fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("lost launch options") }
+            fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &protocol::LaunchOptions) -> Result<String, TermError> {
+                self.0.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
+            }
+        }
+        let host = FakeHost::start(Some("older-build"), true);
+        let link = Link(host.client());
+        let options = protocol::LaunchOptions {
+            model: Some("claude-opus-5-6".into()), effort: Some("high".into()),
+            mission_web: Some(protocol::MissionWeb(LaunchConfig::Blocked)),
+            shared_cargo_target: true, ..Default::default()
+        };
+        let compat = link.0.launch_compatibility("claude", &options);
+        assert_eq!(compat.blocker, None);
+        assert_eq!(compat.adaptations, [protocol::LaunchAdaptation::SharedCargoTarget, protocol::LaunchAdaptation::MissionWeb]);
+        let (id, without_shared) = launch::start_noted(&link, "claude", "C:\\w", "t", &options).unwrap();
+        assert_eq!((id.as_str(), without_shared), ("fake-1", true));
+        let launches: Vec<_> = host.requests().into_iter().filter(|r| r["op"] == "spawn_launch").collect();
+        assert_eq!(launches.len(), 1, "one launch after the shared-Cargo retry");
+        assert_eq!(launches[0]["model"], "claude-opus-5-6");
+        assert_eq!(launches[0]["effort"], "high");
+        assert!(launches[0].get("missionWeb").is_none(), "an older host never receives a field it would ignore");
+        assert!(launches[0].get("sharedCargoTarget").is_none());
+        assert!(!host.ops().iter().any(|op| op == "kill"), "the open terminals are never touched");
+        assert_eq!(link.list().unwrap().iter().filter(|s| s.alive).count(), 1);
+    }
+
+    #[test]
+    fn a_busy_host_of_another_build_that_advertises_its_features_takes_the_whole_launch() {
+        use crate::aether::mission_web::LaunchConfig;
+        let host = FakeHost::start_advertising("newer-build", true, protocol::HOST_FEATURES);
+        let client = host.client();
+        let options = protocol::LaunchOptions {
+            model: Some("claude-opus-5-6".into()), effort: Some("high".into()),
+            mission_web: Some(protocol::MissionWeb(LaunchConfig::Blocked)),
+            shared_cargo_target: true, ..Default::default()
+        };
+        let compat = client.launch_compatibility("claude", &options);
+        assert_eq!(compat.blocker, None);
+        assert!(compat.adaptations.is_empty(), "a host that applies every feature needs no adaptation: {compat:?}");
+        let started = client.spawn_launch("claude", "C:\\w", None, None, &options, 80, 24).unwrap();
+        assert_eq!(started.id, "fake-1");
+        let launch = host.requests().into_iter().find(|r| r["op"] == "spawn_launch").unwrap();
+        assert_eq!(launch["model"], "claude-opus-5-6");
+        assert_eq!(launch["effort"], "high");
+        assert_eq!(launch["sharedCargoTarget"], true);
+        assert_eq!(launch["missionWeb"], json!({"kind": "blocked"}));
+        assert_eq!(host.ops(), ["hello", "hello", "shutdown", "spawn_launch"]);
+    }
+
+    #[test]
+    fn an_idle_host_of_another_build_announces_no_adaptation_and_is_not_asked_to_exit_by_preflight() {
+        use crate::aether::mission_web::LaunchConfig;
+        let host = FakeHost::start(Some("older-build"), false);
+        let options = protocol::LaunchOptions {
+            mission_web: Some(protocol::MissionWeb(LaunchConfig::Blocked)), shared_cargo_target: true, ..Default::default()
+        };
+        let compat = host.client().launch_compatibility("claude", &options);
+        assert_eq!(compat, protocol::LaunchCompatibility::default());
+        assert!(!host.ops().iter().any(|op| op == "shutdown"), "{:?}", host.ops());
+    }
+
+    #[test]
+    fn preflight_reports_a_permission_mode_the_busy_host_would_ignore_before_any_launch() {
+        let host = FakeHost::start(Some("older-build"), true);
+        let options = protocol::LaunchOptions { permissions: Some("manual".into()), ..Default::default() };
+        let err = host.client().preflight_launch("claude", &options).unwrap_err();
+        assert_eq!(err, TermError::host_stale());
+        assert!(!host.ops().iter().any(|op| op == "shutdown" || op == "spawn_launch"), "{:?}", host.ops());
+    }
+
+    #[test]
+    fn a_busy_newer_host_advertising_opencode_accepts_a_chosen_model() {
+        let host = FakeHost::start_advertising("newer-build", true, &[protocol::HOST_FEATURE_OPENCODE]);
+        let client = host.client();
+        let options = chosen(Some("opencode/beam-free"), None);
+        assert!(client.preflight_launch(protocol::PROGRAM_OPENCODE, &options).is_ok());
+        let started = client.spawn_launch(protocol::PROGRAM_OPENCODE, "C:\\w", None, None, &options, 80, 24).unwrap();
+        assert_eq!(started.id, "fake-1");
+        let launch = host.requests().into_iter().find(|r| r["op"] == "spawn_launch").unwrap();
+        assert_eq!(launch["model"], "opencode/beam-free");
     }
 
     #[test]

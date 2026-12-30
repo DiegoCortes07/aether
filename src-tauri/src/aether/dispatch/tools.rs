@@ -64,6 +64,20 @@ pub(in crate::aether) struct PlannedMission {
     explicit: bool,
 }
 
+/// Programs whose missions carry a CLI web policy (`missionWeb`) in every launch, with or without explicit web access.
+pub(in crate::aether) fn mission_web_required(program: &str) -> bool {
+    use crate::terminal::protocol::{PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE};
+    matches!(program, PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_OPENCODE)
+}
+
+/// Placeholder web policy for compatibility probes: both preflight and the model selector only need to know whether the
+/// launch will carry `missionWeb`; the real bridge or native config is built just before the approved launch.
+pub(in crate::aether) fn mission_web_preview(program: &str) -> Option<crate::terminal::protocol::MissionWeb> {
+    mission_web_required(program).then_some(crate::terminal::protocol::MissionWeb(
+        crate::aether::mission_web::LaunchConfig::Blocked,
+    ))
+}
+
 /// Everything the user is asked to approve, decided before anything exists.
 #[derive(Debug, Clone)]
 pub(crate) struct MissionRequest {
@@ -150,6 +164,21 @@ pub(super) fn phase(m: &Mission, session: Option<&str>, git: &Result<diff::Missi
 }
 
 impl MissionRequest {
+    /// The options a host compatibility check needs before the approved launch attaches the actual web policy and shared
+    /// Cargo flag: the model, effort and profile of this request, whether the worktree asks for shared Cargo, and whether
+    /// the launch will carry `missionWeb`. `keep_choices` is false when another agent tab would drop this request's model.
+    pub(in crate::aether) fn host_check_options_for(&self, program: &str, keep_choices: bool) -> LaunchOptions {
+        let mut options = if keep_choices && program == self.program { self.launch.clone() } else { LaunchOptions::default() };
+        options.shared_cargo_target = !self.plan.is_folder();
+        options.mission_web = mission_web_preview(program);
+        options
+    }
+
+    /// `host_check_options_for` for this request's own program.
+    pub(in crate::aether) fn host_check_options(&self) -> LaunchOptions {
+        self.host_check_options_for(&self.program, true)
+    }
+
     /// What the agent is for: the objective AETHER recorded for a delegation (whose task only points to its handoff),
     /// else its task without the closing line every mission gets.
     pub fn purpose(&self) -> &str {
@@ -855,7 +884,11 @@ impl Aether {
             Err(why) => return Err(self.refuse(TOOL, &why)),
         };
         if !choosing {
-            if let Err(err) = term.preflight_launch(&pick.program, &launch) {
+            // Same options the approved launch will carry (including `missionWeb` and the worktree's shared Cargo flag),
+            // so preflight and spawn never disagree about which host features are required.
+            let mut check = launch.clone();
+            check.mission_web = mission_web_preview(&pick.program);
+            if let Err(err) = term.preflight_launch(&pick.program, &check) {
                 return Err(self.refuse(TOOL, &launch::spawn_error(&pick.program, &err)));
             }
         }
@@ -908,7 +941,7 @@ impl Aether {
         let trusted = original.or(user_request).or_else(||
             (authorization == crate::aether::LaunchAuthorization::Typed).then_some(typed_task.as_str()));
         request.web_policy = crate::aether::mission_web::current(
-            trusted.unwrap_or_default(), brief.as_ref().map_or("", |b| b.constraints.as_str()),
+            &crate::aether::questionnaire::chosen(trusted.unwrap_or_default()), brief.as_ref().map_or("", |b| b.constraints.as_str()),
         ).effective(self.plan_mode());
         let images = if explicit {
             Vec::new()
@@ -982,7 +1015,7 @@ impl Aether {
         m.check_cloud_draft(&m.plan.repo)?;
         // Check terminal host parity before creating any git worktree so a stale host fails immediately with no rollback.
         if let Some(term) = self.assistant.terminals() {
-            term.preflight_launch(&m.program, &m.launch).map_err(|e| launch::spawn_error(&m.program, &e))?;
+            term.preflight_launch(&m.program, &m.host_check_options()).map_err(|e| launch::spawn_error(&m.program, &e))?;
         }
         if m.plan.is_folder() {
             // Nothing to create: the agent starts in the folder itself, checked again now (it may have gained commits
@@ -1003,16 +1036,17 @@ impl Aether {
     /// Launches the approved mission's agent inside an already-created registered worktree.
     /// When `cleanup_on_error` is true, removes the untouched worktree if launching fails.
     pub(in crate::aether) fn spawn_mission_terminal(&self, m: &MissionRequest) -> Result<String, String> {
-        self.spawn_mission_terminal_noted(m).map(|(hosted, _)| hosted)
+        self.spawn_mission_terminal_noted(m).map(|(hosted, _, _)| hosted)
     }
 
     /// `spawn_mission_terminal`, also saying whether the agent runs without the shared Cargo directory (the host of the
-    /// terminals refused it and the start was retried without it).
-    fn spawn_mission_terminal_noted(&self, m: &MissionRequest) -> Result<(String, bool), String> {
+    /// terminals refused it and the start was retried without it) and which optional launch parts the used host could
+    /// not apply (for example the CLI web policy on a busy host of another build).
+    fn spawn_mission_terminal_noted(&self, m: &MissionRequest) -> Result<(String, bool, Vec<crate::terminal::protocol::LaunchAdaptation>), String> {
         m.check_cloud_draft(&m.plan.repo)?;
         m.check_cloud_draft(&m.plan.path)?;
         use crate::aether::mission_web::{Broker, LaunchConfig, Policy};
-        use crate::terminal::protocol::{PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE};
+        use crate::terminal::protocol::{LaunchAdaptation, PROGRAM_CLAUDE, PROGRAM_CODEX, PROGRAM_OPENCODE};
         let policy = m.web_policy.effective(self.plan_mode());
         if policy != m.web_policy && m.web_policy == Policy::Yes {
             return Err("La política web cambió. Vuelve a preparar la misión antes de iniciarla.".into());
@@ -1030,10 +1064,11 @@ impl Aether {
             (_, PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_OPENCODE) => Some(LaunchConfig::Blocked),
             _ => None,
         }.map(crate::terminal::protocol::MissionWeb);
+        let sent = LaunchOptions { shared_cargo_target: !m.plan.is_folder(), ..launch };
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
-            launch: LaunchOptions { shared_cargo_target: !m.plan.is_folder(), ..launch },
+            launch: sent.clone(),
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
@@ -1051,12 +1086,21 @@ impl Aether {
             self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
                 .map_err(|e| e.message).map(|hosted| (hosted, false))
         } else { spawn() };
-        if spawned.is_ok() {
+        let (hosted, degraded) = match spawned {
+            Ok(started) => started,
+            Err(why) => return Err(why),
+        };
+        // Which host actually served the launch: if the busy host of another build was replaced, the cached connection is
+        // the fresh host and it reads no adaptation; if the busy host was kept, its limits show up here.
+        let adapted = self.assistant.terminals()
+            .map(|term| term.launch_adaptations(&m.program, &sent))
+            .unwrap_or_default();
+        if !adapted.contains(&LaunchAdaptation::MissionWeb) {
             if let Some(broker) = broker {
                 self.mission_web_brokers.lock().unwrap().insert(m.id.clone(), broker);
             }
         }
-        spawned
+        Ok((hosted, degraded, adapted))
     }
 
     /// The same single-use `term_spawn` gate and audit as any agent start, inside the saved roots, answered by the yes the
@@ -1093,7 +1137,7 @@ impl Aether {
             } else { String::new() };
             return Err(format!("no pude guardar la misión antes de lanzarla ({}); no lancé nada{undo}", clean(&why, 400)));
         }
-        let (hosted, degraded) = match self.spawn_mission_terminal_noted(m) {
+        let (hosted, degraded, adapted) = match self.spawn_mission_terminal_noted(m) {
             Ok(started) => started,
             Err(why) => {
                 if !cleanup_on_error {
@@ -1131,6 +1175,9 @@ impl Aether {
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         self.spawn_mission_watch(m.clone(), launch, started_ms, watch_started_ms);
         let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
+        let web_adapted = if adapted.contains(&crate::terminal::protocol::LaunchAdaptation::MissionWeb) {
+            format!("\n- **Aviso:** {}", launch::WITHOUT_WEB_POLICY)
+        } else { String::new() };
         let web_notice = format!("\n- {}", m.web_policy.effective(self.plan_mode()).notice(&m.program));
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         // One sentence for what was done and a line for each fact: a paragraph with paths in it is not read.
@@ -1141,12 +1188,12 @@ impl Aether {
             format!("Creé el worktree «{}» y lancé {}{}.\n\n- **Carpeta:** `{path}`\n- **Rama:** `{}`; tu árbol y tus terminales no se tocan.", m.plan.slug, m.label, launch::describe(&m.launch), m.plan.branch)
         };
         let Some(delivery) = delivery else {
-            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}{web_notice}{persistence_warning}", crate::aether::NO_TASK));
+            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}{web_adapted}{web_notice}{persistence_warning}", crate::aether::NO_TASK));
         };
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         // What was asked for is not what runs: the session's own word comes later, from the watch.
         let check = if m.launch.is_empty() { "que la sesión responda" } else { "que la sesión responda y en qué modelo corre de verdad" };
-        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}{web_notice}{persistence_warning}"))
+        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}{web_adapted}{web_notice}{persistence_warning}"))
     }
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar

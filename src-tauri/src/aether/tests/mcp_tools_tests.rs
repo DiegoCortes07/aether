@@ -188,7 +188,7 @@ fn a_result_is_redacted_truncated_to_the_budget_and_labelled_untrusted() {
     need_node!();
     let b = hostile(&["echo", "big", "img"]);
     let text = result(run(&b, "mcp_call", mcp_call("fake", "echo", serde_json::json!({"a": 1})), 12_000));
-    assert!(!text.contains(FAKE_SECRET) && !text.contains("sk-ant-api03-abcdef"), "{text}");
+    assert!(!text.contains(FAKE_SECRET) && !text.contains(&FAKE_SECRET[..19]), "{text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!((v["untrusted"].as_bool(), v["truncated"].as_bool(), v["origin"].as_str()), (Some(true), Some(false), Some("mcp:fake:echo")));
     assert!(v["note"].as_str().unwrap().contains("no confiables"));

@@ -89,17 +89,19 @@ impl Aether {
         // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();
-        if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
-            let global_target = matches!(call.tool.as_str(), "message_agent" | "stop_agent")
-                && super::dispatch::global::is_global_selector(&raw);
-            if !global_target {
-                // A write prefers the alive terminals a word could name; reading, or forgetting an ended one, does not.
-                match self.resolve_reference(&raw, call.tool != "terminal_agents" && call.tool != work::FORGET) {
-                    Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
-                    Err(why) => {
-                        let _ = self.refuse(&call.tool, &why);
-                        self.state("reposo");
-                        return Ok(Direct::Refused(why));
+        if call.tool != super::compute::auto::chat::TOOL {
+            if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
+                let global_target = matches!(call.tool.as_str(), "message_agent" | "stop_agent")
+                    && super::dispatch::global::is_global_selector(&raw);
+                if !global_target {
+                    // A write prefers the alive terminals a word could name; reading, or forgetting an ended one, does not.
+                    match self.resolve_reference(&raw, call.tool != "terminal_agents" && call.tool != work::FORGET) {
+                        Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
+                        Err(why) => {
+                            let _ = self.refuse(&call.tool, &why);
+                            self.state("reposo");
+                            return Ok(Direct::Refused(why));
+                        }
                     }
                 }
             }

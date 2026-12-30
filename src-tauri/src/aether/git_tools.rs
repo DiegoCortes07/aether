@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 
 /// The whole status read (`fetch` and `gh` included) stops here; what is left is reported as partial.
 const STATUS_LIMIT: Duration = Duration::from_secs(45);
+/// Short TTL for cached `gh pr list` results per canonical repo + HEAD ref + remote URLs.
+const PR_CACHE_TTL: Duration = Duration::from_secs(45);
+/// Brief negative TTL when `gh` is missing, offline, or errors so repeated turns do not stall on every call.
+const PR_ERROR_TTL: Duration = Duration::from_secs(10);
+/// Maximum distinct `(runner, repo, head, remotes)` entries retained in the PR cache.
+const PR_CACHE_CAP: usize = 64;
 const MAX_FILES: usize = 60;
 const MAX_COMMITS: usize = 30;
 const MAX_BRANCHES: usize = 30;
@@ -226,6 +232,9 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
         }
     };
     let unpushed_limit = format!("--max-count={}", MAX_COMMITS + 1);
+    let repo_key = super::workspace::real_path(Path::new(&top))
+        .or_else(|_| super::workspace::real_path(dir))
+        .unwrap_or_else(|_| PathBuf::from(&top));
     // Consolidated read-only probes run in parallel: 5–6 git calls instead of ~24.
     let (parsed_status, (default, branches), (unpushed_count, unpushed), (remotes, prs)) = std::thread::scope(|scope| {
         // One `status --porcelain=v2 --branch` replaces symbolic-ref, rev-parse HEAD/@{u}, rev-list HEAD...@{u}, and porcelain=v1.
@@ -256,16 +265,23 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
             }
         });
         let h_remotes_prs = scope.spawn(|| {
-            let mut network = false;
+            let mut network_urls: Vec<String> = Vec::new();
             let remotes = b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
                 let mut parts = l.split_whitespace();
                 let name = parts.next()?;
                 let raw_url = parts.next()?;
-                if has_network_remote(raw_url) { network = true; }
+                if has_network_remote(raw_url) { network_urls.push(format!("{name}={raw_url}")); }
                 Some(json!({ "name": name, "url": crate::assistant::redact(raw_url) }))
             }).collect::<Vec<Value>>()).unwrap_or_default();
-            let prs = if network {
-                pull_requests(&b, dir)
+            let prs = if !network_urls.is_empty() {
+                network_urls.sort();
+                let key = PrCacheKey {
+                    runner_tag: runner_cache_tag(b.runner),
+                    repo: repo_key.clone(),
+                    head_ref: head_ref_stamp(&repo_key),
+                    remotes: network_urls,
+                };
+                pull_requests_cached(&b, dir, key, fetch)
             } else {
                 json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" })
             };
@@ -360,6 +376,130 @@ fn unmerged(b: &Bounded, dir: &Path, reference: &str) -> Value {
         json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
     }).collect();
     json!({ "count": lines.len(), "rows": rows })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrCacheKey {
+    runner_tag: usize,
+    repo: PathBuf,
+    head_ref: String,
+    remotes: Vec<String>,
+}
+
+struct PrCacheEntry {
+    key: PrCacheKey,
+    at: Instant,
+    ttl: Duration,
+    value: Value,
+}
+
+#[derive(Default)]
+struct PrCache {
+    entries: Vec<PrCacheEntry>,
+}
+
+impl PrCache {
+    fn get_at(&self, key: &PrCacheKey, now: Instant) -> Option<Value> {
+        self.entries.iter().find_map(|entry| {
+            (entry.key == *key && now.saturating_duration_since(entry.at) < entry.ttl)
+                .then(|| entry.value.clone())
+        })
+    }
+
+    fn put_at(&mut self, key: PrCacheKey, value: Value, now: Instant, ttl: Duration) {
+        self.entries.retain(|entry| {
+            entry.key != key && now.saturating_duration_since(entry.at) < entry.ttl
+        });
+        if self.entries.len() >= PR_CACHE_CAP {
+            if let Some((oldest_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.at) {
+                self.entries.remove(oldest_idx);
+            }
+        }
+        self.entries.push(PrCacheEntry { key, at: now, ttl, value });
+    }
+}
+
+fn pr_cache() -> &'static std::sync::Mutex<PrCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PrCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PrCache::default()))
+}
+
+fn runner_cache_tag(runner: &dyn Runner) -> usize {
+    runner as *const dyn Runner as *const () as usize
+}
+
+fn read_small_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(4097).read_to_string(&mut text).ok()?;
+    (text.len() <= 4096).then(|| text.trim().to_owned())
+}
+
+/// Resolves the repository's `.git` admin directory and common dir (regular repo or linked worktree) without spawning git.
+fn resolve_git_dir(top: &Path) -> Option<(PathBuf, PathBuf)> {
+    let marker = top.join(".git");
+    let meta = std::fs::symlink_metadata(&marker).ok()?;
+    if meta.is_dir() {
+        return Some((marker.clone(), marker));
+    }
+    if meta.is_file() {
+        let text = read_small_file(&marker)?;
+        let target = text.strip_prefix("gitdir: ")?.trim();
+        if target.is_empty() || target.replace('\\', "/").starts_with("//") { return None; }
+        let git_dir = top.join(target);
+        let common_dir = read_small_file(&git_dir.join("commondir"))
+            .filter(|c| !c.is_empty() && !c.replace('\\', "/").starts_with("//"))
+            .map(|c| git_dir.join(c))
+            .unwrap_or_else(|| git_dir.clone());
+        return Some((git_dir, common_dir));
+    }
+    None
+}
+
+/// Fast zero-spawn snapshot of current branch + HEAD commit OID (or packed-refs stamp) for PR cache invalidation.
+fn head_ref_stamp(top: &Path) -> String {
+    let Some((git_dir, common_dir)) = resolve_git_dir(top) else { return String::new() };
+    let Some(head) = read_small_file(&git_dir.join("HEAD")) else { return String::new() };
+    if let Some(ref_name) = head.strip_prefix("ref: ").map(str::trim).filter(|r| !r.is_empty()) {
+        if !ref_name.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            if let Some(oid) = read_small_file(&git_dir.join(ref_name))
+                .or_else(|| read_small_file(&common_dir.join(ref_name)))
+            {
+                return format!("{ref_name}@{oid}");
+            }
+        }
+        let packed = std::fs::metadata(common_dir.join("packed-refs"))
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())));
+        return match packed {
+            Some((len, ns)) => format!("{ref_name}@packed:{len}:{ns}"),
+            None => format!("{ref_name}@unborn"),
+        };
+    }
+    format!("detached@{head}")
+}
+
+/// Short-TTL cache around `pull_requests` keyed by `(runner, canonical_repo, head_ref, remotes)`.
+/// `bypass_cache` (`fetch: true`) always queries `gh` live and refreshes the cached value.
+fn pull_requests_cached(b: &Bounded, dir: &Path, key: PrCacheKey, bypass_cache: bool) -> Value {
+    if !bypass_cache {
+        let now = Instant::now();
+        let guard = pr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get_at(&key, now) {
+            return cached;
+        }
+    }
+    let value = pull_requests(b, dir);
+    let cancelled = b.cut.load(Ordering::SeqCst)
+        || b.stop.load(Ordering::SeqCst)
+        || Instant::now() >= b.deadline
+        || crate::tool_time::cancelled();
+    if !cancelled {
+        let ttl = if value["state"] == "available" { PR_CACHE_TTL } else { PR_ERROR_TTL };
+        let mut guard = pr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.put_at(key, value.clone(), Instant::now(), ttl);
+    }
+    value
 }
 
 /// Open PRs through the GitHub CLI; unavailable (never "none") when `gh` is missing, signed out or not GitHub.

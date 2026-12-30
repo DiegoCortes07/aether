@@ -10,7 +10,7 @@ fn opencode_picker_prefers_a_requested_or_recommended_model_and_allows_no_model(
         (vec![model.into()], Some(model.into()), model),
         (Vec::new(), None, ""),
     ] {
-        let mut picker = Picker::for_launch(crate::aether::LaunchSelection {
+        let mut picker = Picker::for_local_launch(crate::aether::LaunchSelection {
             program: "opencode".into(), id: "launch".into(),
             catalog_available: !models.is_empty(),
             recommended: (!models.is_empty()).then(|| model.into()),
@@ -41,6 +41,12 @@ fn open_the_picker(state: &mut State, picker: &mut Picker, panel: &mut Panel, ae
     until(|| { panel.poll(); !panel.busy() });
     assert!(sync_launch_picker(state, picker, panel, true));
     ensure_picker_open(state, picker, panel, aether);
+    // For eligible requests Enter chooses this PC first. It must not confirm the model or launch anything.
+    if aether.launch_selection().is_some_and(|choice| choice.cloud_available) {
+        assert!(picker.row_text(0).contains("Este PC"), "the first row must be the local destination");
+        press_enter(state, picker, panel);
+        ensure_picker_open(state, picker, panel, aether);
+    }
 }
 
 /// Enter in the picker, as its key reaches it.

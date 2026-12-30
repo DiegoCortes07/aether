@@ -10,7 +10,7 @@ pub(super) const PAGES_PER_SESSION: usize = 3;
 /// Targeted reads of one session (`view:"text"` with `at`, or `file`): an audit opens the entries the index points to, so it gets more.
 pub(super) const TARGETED_PER_SESSION: usize = 8;
 /// The remaining-calls note shows only when this many or fewer are left: a longer countdown would cost every prompt.
-pub(super) const NOTE_WHEN_LEFT: usize = 3;
+pub(super) const NOTE_WHEN_LEFT: usize = 6;
 
 /// Whom a page belongs to: the session by its bare id (an id is a UUID, so the store that answered does not matter) and its actor.
 #[derive(PartialEq)]

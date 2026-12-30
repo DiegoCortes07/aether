@@ -34,7 +34,7 @@ use super::machines::project_ok;
 fn recipe_key(recipe: &str) -> Option<&'static str> {
     match recipe {
         "full" => Some("full"),
-        "release" => Some("release"),
+        "release" | aether_run::windows_release::RECIPE => Some("release"),
         "source-pack" => Some("source-pack"),
         // The table of an earlier Aether only accepts this name, so it means any agent here.
         // The list reads the exact one from the run.
@@ -178,6 +178,7 @@ fn recipe_label(recipe: &str) -> String {
     match recipe {
         "full" => "compilación completa".into(),
         "release" => "binarios de distribución".into(),
+        aether_run::windows_release::RECIPE => "ejecutables de Windows x64".into(),
         "source-pack" => "paquete de código".into(),
         _ => recipe_profile(recipe).and_then(profile_name)
             .map_or_else(|| "trabajo de Compute".into(), |name| format!("agente {name}")),

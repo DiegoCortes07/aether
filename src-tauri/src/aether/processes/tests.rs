@@ -23,6 +23,16 @@ fn server_and_build_recipes_are_argv_not_shell_strings() {
 }
 
 #[test]
+fn build_destination_questions_stay_out_of_automatic_local_routing() {
+    for input in ["compila el proyecto", "compila localmente", "lleva a compilar a la nube", "¿compilo?"] {
+        assert_eq!(super::routing::direct_tool(input), None, "{input}");
+    }
+    assert_eq!(super::routing::direct_tool("git status"), Some("git_status o git"));
+    assert_eq!(super::routing::direct_tool("git switch build"), Some(TOOL));
+    assert_eq!(super::routing::direct_tool("pnpm build"), None);
+}
+
+#[test]
 fn git_command_strings_do_not_accept_file_lists_or_extra_options() {
     for input in ["git switch feature/topic", "git pull", "git merge feature/topic"] {
         assert_eq!(Recipe::parse(input).unwrap().kind, Kind::Git, "{input}");

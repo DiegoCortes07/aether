@@ -1,6 +1,6 @@
 # Git-only local execution policy
 
-When a repository opts into `localPolicy: "git-only"`, Aether keeps managed integration, automatic checks and builds off this PC. Explicit Git operations in chat still require written approval for each change. Linked worktrees inherit the repository policy.
+When a repository opts into `localPolicy: "git-only"`, Aether keeps managed integration, automatic checks and builds off this PC. The active policy comes from the Cloud Integration record saved by Aether, not a fresh read of `.aether/cloud.json`. A file that says `standard` does not override a saved Git-only policy. Check the project's Cloud Integration status for its enabled state and policy. Linked worktrees inherit the repository policy.
 
 ## Request one local run
 
@@ -19,8 +19,10 @@ This runs **only what is already in that checkout**. It does not bring in other 
 - Aether's existing edit and confirmation flows.
 - [Stage or commit selected files](aether-chat-processes.md#elegir-archivos-y-crear-un-commit) through `project_process`. Use `git add` with explicit paths for new files, then `git commit` with the intended paths and message. Each action needs written confirmation; unrelated staged files stay out of the commit.
 - Delegated missions. Git-only mission instructions require committed work, the exact commit SHA, a concise summary, honest observed check results and pending checks, and prohibit agents from integrating or publishing on their own.
-- [Merge a named local branch](aether-chat-processes.md#fusionar-ramas-locales) into the clean, checked-out branch with `git merge <branch>` through `project_process`. Confirm one source at a time. Aether checks both tips and probes for conflicts after approval, before merging. This does not publish or run project verification.
-- Read-only managed integration planning; applying that plan is still refused for an opted-in project.
+- [Merge a named local branch](aether-chat-processes.md#fusionar-ramas-locales) into the clean, checked-out branch with `git merge <branch>` through the existing `project_process` confirmation. Confirm one source at a time. Aether checks both tips and probes for conflicts after approval, before merging. This does not publish or run project verification.
+- Read-only integration plans report the managed restriction even when Git finds no blockers. To merge a single local branch, ask **«Fusiona la rama feature/ui en main sin pruebas ni recompilación»**. Review both commits and confirm in writing. Aether keeps the source branch and its worktree.
+
+For one eligible worktree branch named in `only`, with merge strategy, explicit `verify: "none"` and no rebuild, the plan shows `manualAlternative`. Applying those arguments opens the same manual confirmation in the checked-out base. It never switches branches, publishes or cleans up. Batch, rebase, discard, verification and build requests cannot use this exception. Cloud validation, mission `/merge` and scheduled integration are unchanged.
 
 ## Limits
 

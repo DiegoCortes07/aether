@@ -82,14 +82,14 @@ impl Drop for Input<'_> {
 
 impl Requests {
     pub(super) fn enter(&self, text: &str, voice: bool) -> Input<'_> {
-        *self.0.lock().unwrap() = if voice { None } else { intent(text) };
+        *self.0.lock().unwrap() = if voice { None } else { intent(super::questionnaire::asked_for(text)) };
         Input(self)
     }
 
     fn clear(&self) { *self.0.lock().unwrap() = None; }
 
     pub(super) fn requested(&self, original: Option<&str>) -> Option<Intent> {
-        let action = intent(original?)?;
+        let action = intent(super::questionnaire::asked_for(original?))?;
         (*self.0.lock().unwrap() == Some(action)).then_some(action)
     }
 

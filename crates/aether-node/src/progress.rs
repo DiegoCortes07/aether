@@ -72,6 +72,13 @@ fn valid_step(step: &str, recipe: &str) -> bool {
     match recipe {
         "full" => super::isolation::is_loopback_full_step(recipe, step) || step == "npm_install" || cargo,
         "release" => cargo || step == "verify_release",
+        aether_run::windows_release::RECIPE => cargo || step == "verify_release_windows",
+        aether_run::deliver::RECIPE => {
+            super::isolation::is_loopback_full_step(recipe, step)
+                || step == "npm_install"
+                || cargo
+                || matches!(step, "verify_release" | "verify_release_windows")
+        }
         _ => false,
     }
 }

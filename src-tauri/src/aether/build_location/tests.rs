@@ -1,0 +1,99 @@
+use super::*;
+
+#[test]
+fn only_an_unquoted_unhedged_explicit_destination_selects_a_machine() {
+    assert_eq!(classify("compila localmente en mi PC"), Destination::Local);
+    assert_eq!(classify("lleva a compilar a la máquina virtual en la nube"), Destination::Cloud);
+    assert_eq!(classify("compila en la nube y trae los resultados a mi PC"), Destination::Cloud);
+    assert_eq!(classify("compila en la VM para mi PC"), Destination::Cloud);
+    assert_eq!(classify("compila en el PC o en la VM"), Destination::Ask);
+    assert_eq!(classify("no compiles aquí"), Destination::Ask);
+    for prompt in ["¿compilo en la nube?", "'compilar en local'", "quizás compilar local", "compila"] {
+        assert_eq!(classify(prompt), Destination::Ask, "{prompt}");
+    }
+    assert_eq!(classify("muestra el README"), Destination::NotBuild);
+}
+
+#[test]
+fn tool_destination_gate_never_converts_a_question_into_a_build() {
+    assert!(blocks_tool(Destination::Ask, "project_process"));
+    assert!(blocks_tool(Destination::Ask, "cloud_machine"));
+    assert!(!blocks_tool(Destination::Local, "project_process"));
+    assert!(!blocks_tool(Destination::Cloud, "cloud_machine"));
+    assert!(!blocks_tool(Destination::Ask, "read_file"));
+}
+
+#[test]
+fn an_unspecified_build_gets_a_choice_but_explanations_and_quotes_do_not() {
+    for prompt in ["compila el proyecto", "build this project", "compilarlo", "compilo", "quiero que compiles", "haz una compilación", "pnpm build"] {
+        assert!(needs_choice(prompt), "{prompt}");
+    }
+    for prompt in ["no compiles", "compila localmente", "llévalo a compilar a la máquina virtual", "explícame cómo compilar", "'compila el proyecto'", "¿puedes compilarlo?", "¿compila en la nube?", "corrige la compilación de la nube", "build log: failed", "Cancelar (no compilar)"] {
+        assert!(!needs_choice(prompt), "{prompt}");
+    }
+    assert_eq!(classify("Compila en mi PC"), Destination::Local);
+    for other in ["git switch build", "lee el archivo build.rs", "lanza un agente para revisar el build", "muestra el build anterior"] {
+        assert!(!needs_choice(other), "{other}");
+    }
+    assert_eq!(classify("Cancelar (no compilar)"), Destination::NotBuild);
+    assert_eq!(CHOICE_OPTIONS, ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"]);
+    let offered = CHOICE_OPTIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(is_cancel_choice("Cancelar (no compilar)", &offered));
+    assert!(!is_cancel_choice("Compila en mi PC", &offered));
+    for prompt in ["compilarlo", "compilo", "compila localmente"] { assert!(needs_choice(prompt) || classify(prompt) == Destination::Local, "{prompt}"); }
+    assert!(HANDOFF.contains("return to Aether") && HANDOFF.contains("do not build"));
+}
+
+#[test]
+fn only_actual_local_build_recipes_are_gated_as_build_actions() {
+    for command in ["cargo build", "npm run build", "go build ./...", "dotnet build", "bun build", "pnpm build", "yarn run build"] {
+        assert!(super::super::processes::is_build_command(command), "{command}");
+    }
+    for command in ["cargo test", "npm run lint", "git status", "cargo build-info", "make test"] {
+        assert!(!super::super::processes::is_build_command(command), "{command}");
+    }
+}
+
+#[test]
+fn cloud_delivery_with_conditional_repair_and_pc_recipient_classifies_as_cloud() {
+    for prompt in [
+        "mergea las 3 ramas en main, compila en la nube para Windows y Linux, si hay un error que Claude lo arregle y deja los binarios en mi PC",
+        "integra las ramas en main y manda a la VM para compilar; si falla algun test o hay conflicto que Codex lo corrija",
+        "compila en la VM y si ocurre un error que un agente lo arregle y quiero recibir el compilado en mi PC",
+        "mergea las 3 ramas en main, mandalas a la nube, si hay conflictos o errores que Claude los arregle y compila para Windows y Linux",
+        "compila en la VM y corrige si hay un fallo con Codex",
+        "compila en la nube y corrige cualquier error con Claude",
+        "compila en la nube y deja el commit verificado en mi main local",
+        "mergea las ramas en main y mandalo a la VM para validar y entregar los binarios en mi PC",
+        "build on the VM and if tests fail let Claude fix the error and deliver binaries on my PC",
+    ] {
+        assert_eq!(classify(prompt), Destination::Cloud, "{prompt}");
+        assert!(!needs_choice(prompt), "should not reopen picker: {prompt}");
+        assert!(!blocks_tool(classify(prompt), "cloud_machine"), "{prompt}");
+        assert!(blocks_tool(classify(prompt), "project_process"), "{prompt}");
+    }
+}
+
+#[test]
+fn hedging_destination_fallbacks_and_standalone_repair_prompts_still_block_builds() {
+    for prompt in [
+        "corrige la compilación de la nube",
+        "por favor corrige la compilación de la nube",
+        "arregla el fallo del build en la nube",
+        "fix the build error on the VM",
+        "si falla la nube, recompila en local",
+        "recompila en local si falla la nube",
+        "si hay un error al compilar en la VM que Claude lo arregle",
+        "compila en la nube si quieres",
+        "compila en la nube si puedes",
+        "compila en la nube; hubo un error antes",
+        "compila en la VM o en mi PC",
+        "compila en la VM y deja los binarios o compila en mi PC",
+        "compila en local o en la nube",
+        "¿mergea y compila en la VM si falla?",
+        "no compiles en la VM, arregla el error",
+    ] {
+        assert_eq!(classify(prompt), Destination::Ask, "{prompt}");
+        assert!(blocks_tool(classify(prompt), "cloud_machine"), "{prompt}");
+    }
+}

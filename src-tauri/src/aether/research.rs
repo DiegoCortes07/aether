@@ -509,6 +509,9 @@ fn safe_public_link(link: &str) -> Option<(String, Option<String>)> {
     Some((host.to_ascii_lowercase(), slug))
 }
 
+/// Whether the user asked for an answer without the internet.
+pub(super) fn opted_out(text: &str) -> bool { declines_lookup(&fold_ascii(text)) }
+
 // Check for an explicit opt-out ("sin consultar internet", "solo local", "without using the web").
 // Clause boundaries reset negation so "no sé qué incluye X, investígalo" is not treated as an opt-out.
 fn declines_lookup(folded: &str) -> bool {

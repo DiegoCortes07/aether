@@ -34,6 +34,7 @@ fn queue_never_upgrades_an_old_publication_or_selects_an_implicit_superset() {
 fn stale_writers_cannot_replace_a_durable_queue_or_a_concurrent_operation() {
     let db = Memory::open_in_memory().unwrap();
     let mut p = project();
+    p.profile.local_policy = crate::aether::cloud::LocalPolicy::GitOnly;
     db.cloud_store(&mut p).unwrap();
     let mut stale = db.cloud_projects().unwrap().remove(0);
     p.enqueue(vec![sample("a", "a")]).unwrap();

@@ -79,7 +79,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Mission: its exact id or its unique short name (slug)";
     let hours_since = "Only what happened in the last N hours (0 to 720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
-        "web_search" => ("Search public internet evidence in any language (required whenever the user explicitly asks to search/investigate on the internet/web, even for static RFCs, standards, or historical facts); prefers provider-native search with automatic fallback. After evidence arrives, write a substantive answer with direct opening, supporting dates/figures/context, and source names in prose (no raw URLs). Never send secrets or local context.", &["query"], vec![
+        "web_search" => ("Search public facts per the Web search policy. Never send secrets or local context.", &["query"], vec![
             ("query", text("Clean, self-contained plain-text public keywords (at most 400 bytes). Never include /, \\, =, %, backticks, or URLs (e.g. write HTTP 3 instead of HTTP/3). Fix typos and resolve conversation references; never include secrets, local files or private paths")),
         ]),
         "web_fetch" => ("Read a public HTTPS page from the user message or from a web_search result in this turn, subject to web policy.", &["url"], vec![
@@ -93,7 +93,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         // Sessions and evidence.
         "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
-            ("source", one_of(SOURCES, "Where the sessions are stored; pi (Gentle Shell) by default")),
+            ("source", one_of(SOURCES, "Where the sessions are stored. Defaults to pi (Gentle Shell); set source explicitly for claude, codex, agy, or opencode")),
             ("query", text("Words that must all appear in the session's id, label or folder (at most 8)")),
             ("folder", text("Only sessions of this folder: a path or a project name")),
             ("sinceHoursAgo", whole(hours_since)),
@@ -172,10 +172,11 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("question", text("Optional concrete visual question when mode is visual")),
             ("compare_previous", flag("With visual mode, compare against the previous captured frame")),
         ]),
-        "chat_history" => ("Reads earlier turns of this chat and the engine's failures.", &[], vec![
-            ("before", whole("Turns older than this one: the nextBefore of the previous page; 0 or omitted for the latest")),
-            ("id", whole("One whole turn, by its id; 0 or omitted to list turns")),
-            ("offset", whole("With id: the character to continue the turn from")),
+        "chat_history" => ("This chat only. Browse with failures or search saved messages. Follow nextBefore even without hits.", &[], vec![
+            ("query", text("Optional search fragment or space-separated words (1–120 characters; matches exact phrase first, else all words). Keep it when paging. Omit for id reads and ordinary history.")),
+            ("before", whole("Older messages: nextBefore of the last page, even if empty. Omit for latest.")),
+            ("id", whole("Open one message by id instead of searching or listing")),
+            ("offset", whole("With id: character offset (0 from start, matchOffset for a hit or nextOffset to continue)")),
         ]),
         "cloud_integration" => ("Local status/brief snapshots do not require approval; every other Cloud action, including remote reads, requires typed user confirmation. Status alone may omit folder.", &["action"], vec![
             ("action", one_of(&["status", "brief", "draft", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud operation; all except status require folder")),
@@ -183,14 +184,25 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
-        "cloud_machine" => ("Runs agents, builds and tests in the user's own cloud machine and brings the result. agent, repair, build and cancel show a confirmation card.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "result", "cancel", "prepare", "terminal", "repair"], "repair: propose a fix for a failed cloud build using its id and the user-selected agent, without task or level; terminal: open an existing cloud agent terminal for the user; agent: start an agent there; build: compile or test there; status: machines and jobs; result: bring a finished job or follow one again; cancel: stop a job; prepare: write the installer of a new or updated machine")),
+        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver, cancel and auto prepare show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: auto-start/upgrade/setup VM via gcloud or write aether-vm.sh")),
             ("folder", text("Absolute path of the project; only status may omit it")),
             ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
-            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
-            ("level", one_of(&["release", "full"], "With build: release compiles, full runs every test; release by default")),
+            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
+            ("level", one_of(&["release", "full", "release-windows"], "With build: release-windows produces Windows x64 .exe files, release produces Linux binaries, full runs tests. Omit for this PC's default (Windows on Windows, Linux elsewhere).")),
             ("machine", text("Only when the user named one: a name that status lists")),
-            ("id", text("Required for repair: the failed build ID (at least 8 characters). With result, terminal or cancel: the job, as status lists it; omit it for the latest")),
+            ("id", text("Required for repair: failed build ID (8+ characters). With files: 8+ characters, omit to list offline. With result, terminal or cancel: job from status; omit for latest")),
+            ("branches", list(text("Local branch name"), "With deliver: 1..N local branches to merge into candidate; omit to auto-discover ready unmerged worktrees")),
+            ("target", text("With deliver: local destination branch (e.g. main); omit for repository default")),
+            ("platforms", list(one_of(&["windows", "linux"], "Target platform"), "With deliver: platforms to test and build on the same commit; defaults to both windows and linux")),
+            ("repair_agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"], "With deliver: agent for bounded auto-repair on conflict/test/build failure, or none to disable")),
+            ("max_repairs", whole("With deliver: bounded automated repair attempts, 0 to 5 (default 3 when repair is enabled, 0 if repair_agent is none)")),
+            ("deliver_binaries", flag("With deliver: download verified release binaries to this PC; true by default")),
+            ("install_binaries", flag("With deliver: safely replace local release executables on this PC; false by default")),
+            ("integrate_target", flag("With deliver: integrate the final verified commit into local target via CAS; true by default")),
+            ("cleanup_worktrees", flag("With deliver: remove clean absorbed linked worktrees and branches after integration; false by default")),
+            ("mode", one_of(&["auto", "script"], "With prepare: auto (default if gcloud is ready) starts/upgrades VM via gcloud; script writes aether-vm.sh")),
+            ("windows", flag("With prepare: install MinGW + rust-std Windows x64 toolchain; true by default on Windows")),
         ]),
         // Engram.
         "memory_status" => ("Checks whether the Engram memory answers.", &[], vec![]),
@@ -349,8 +361,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("folder", text(REPOSITORY)),
             ("base", text("Branch to compare against; omit it for the default branch")),
         ]),
-        "worktrees_integrate_plan" => ("Plans an integration without changing anything.", &["folder"], integration()),
-        "worktrees_integrate_apply" => ("Integrates the ready branches after the user confirms.", &["folder"], integration()),
+        "worktrees_integrate_plan" => ("Plans an integration without changing anything. In a Git-only project, report the effective managed restriction and the manualAlternative when eligible: one explicit local source, merge, verify=none, no rebuild. That route is a local git merge into the planned base through project_process confirmation, never managed integration.", &["folder"], integration()),
+        "worktrees_integrate_apply" => ("Integrates ready branches after confirmation in projects that allow managed integration. In Git-only, only the narrow one-source merge with verify=none and no rebuild is routed directly to the existing project_process confirmation; never run managed integration, verification, rebuild, bulk or scheduled integration there.", &["folder"], integration()),
         "integrate_agent_projects" => ("ONE approval across repos, full verification per local main. For the user's listed worktrees use projects with their exact branches from worktrees_status. For all agent branches in named repos use folders. Never widen ambiguous scope to all_projects.", &[], vec![
             ("all_projects", flag("True only when the user explicitly asked to integrate every project; never use for an unclear current-project request.")),
             ("folders", list(text("Absolute local Git project path."), "The current or explicitly named projects in order. Omit only for an explicit all-projects request.")),
@@ -389,7 +401,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
         ]),
-        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent.", &["folder", "command"], vec![
+        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
@@ -466,6 +478,42 @@ mod tests {
             let cursor = &schema.properties["cursor"];
             assert_eq!(cursor["type"], "object", "{tool}.cursor must be an object, not a string");
             assert_eq!(cursor["additionalProperties"], true);
+        }
+    }
+
+    #[test]
+    fn cloud_machine_schema_declares_deliver_action_and_typed_parameters() {
+        let cm = declared("cloud_machine").expect("cloud_machine schema");
+        assert_eq!(cm.required, &["action"]);
+        let actions = cm.properties["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|a| a == "deliver"), "{actions:?}");
+        assert_eq!(cm.properties["branches"]["type"], "array");
+        assert_eq!(cm.properties["branches"]["items"]["type"], "string");
+        assert_eq!(cm.properties["target"]["type"], "string");
+        assert_eq!(cm.properties["platforms"]["type"], "array");
+        assert_eq!(cm.properties["platforms"]["items"]["enum"], json!(["windows", "linux"]));
+        assert_eq!(
+            cm.properties["repair_agent"]["enum"],
+            json!(["claude", "antigravity", "codex", "gentle-shell", "opencode", "none"])
+        );
+        assert_eq!(cm.properties["max_repairs"]["type"], "integer");
+        for flag in ["deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees", "windows"] {
+            assert_eq!(cm.properties[flag]["type"], "boolean", "{flag}");
+        }
+        assert_eq!(cm.properties["mode"]["enum"], json!(["auto", "script"]));
+    }
+
+    #[test]
+    fn chat_history_query_and_session_list_source_clarify_matching_and_defaults() {
+        let history = declared("chat_history").expect("chat_history schema");
+        let query_desc = history.properties["query"]["description"].as_str().unwrap();
+        assert!(query_desc.contains("words"), "chat_history.query should document word matching: {query_desc}");
+        assert!(!query_desc.starts_with("Optional literal fragment"), "should not imply strictly contiguous literal only: {query_desc}");
+
+        let list = declared("session_list").expect("session_list schema");
+        let source_desc = list.properties["source"]["description"].as_str().unwrap();
+        for expected in ["pi", "claude", "codex", "agy", "opencode"] {
+            assert!(source_desc.contains(expected), "session_list.source missing `{expected}`: {source_desc}");
         }
     }
 }

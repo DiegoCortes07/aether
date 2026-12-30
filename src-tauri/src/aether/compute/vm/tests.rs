@@ -137,6 +137,20 @@ fn a_new_installer_replaces_its_own_file_and_no_other() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn windows_build_setup_is_opt_in_and_matches_the_installed_compiler() {
+    let setup = unix(SETUP);
+    assert!(setup.contains("if [ -t 0 ] && read -r -p '  ¿Preparar también ejecutables de Windows x64"));
+    assert!(setup.contains("[sS]|[sS][iIíÍ]) install_windows_target; windows=release-windows"));
+    assert!(setup.contains("if (found[0] === 'release-windows') saved.projects[project].releaseWindows = true;"));
+    let target = &setup[setup.find("install_windows_target() {").unwrap()..setup.find("install_aether_node() {").unwrap()];
+    assert!(target.contains("/usr/bin/rustc --version"));
+    assert!(target.contains("rust-std-$version-x86_64-pc-windows-gnu"));
+    assert!(target.contains("gcc-mingw-w64-x86-64"));
+    assert!(target.find("sha256sum --check").unwrap() < target.find("tar -xJf").unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn reserved_administrators_stop_setup_before_mutation() {
     let setup = unix(SETUP);
     let functions = &setup[setup.find("administrator() {").unwrap()..setup.find("create_account() {").unwrap()];
@@ -149,7 +163,7 @@ stop() { echo refused; exit 1; }
 sysctl() { exit 42; }
 mktemp() { exit 42; }
 chmod() { exit 42; }
-sudo() { return 1; }
+sudo() { echo "User $4 is not allowed to run sudo on vm."; return 0; }
 id() {
   case $1 in
     -u) echo 1001 ;;
@@ -163,6 +177,46 @@ id() {
         assert_eq!(out.stdout, b"refused\n");
         assert!(out.stderr.is_empty());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn administrator_handles_debian13_sudo_exit_zero_and_fails_closed() {
+    let setup = unix(SETUP);
+    let functions = &setup[setup.find("administrator() {").unwrap()..setup.find("create_account() {").unwrap()];
+    let run_case = |sudo_body: &str| -> i32 {
+        let script = format!(
+            "set -euo pipefail\nid() {{ case $1 in -u) echo 1001 ;; -nG) echo aether-build ;; esac; }}\nsudo() {{ {sudo_body}; }}\n{functions}\nif administrator aether-build; then echo admin; else echo regular; fi\n"
+        );
+        let out = std::process::Command::new("bash").args(["-c", &script]).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        if out.stdout == b"admin\n" { 0 } else if out.stdout == b"regular\n" { 1 } else { panic!("unexpected {:?}", out.stdout) }
+    };
+    // Debian 13 Trixie (sudo 1.9.16+): exits 0 with "is not allowed to run sudo" -> regular user (1).
+    assert_eq!(run_case(r#"echo "User aether-build is not allowed to run sudo on aether-lab."; return 0"#), 1);
+    // Real sudo privileges: exits 0 with "may run the following commands" -> admin (0).
+    assert_eq!(run_case(r#"printf 'User aether-build may run the following commands on aether-lab:\n    (ALL) ALL\n'; return 0"#), 0);
+    // Older sudo: exits 1 with "is not allowed to run sudo" -> regular user (1).
+    assert_eq!(run_case(r#"echo "User aether-build is not allowed to run sudo on vm." >&2; return 1"#), 1);
+    // sudo-rs: "may not run sudo" -> regular user (1).
+    assert_eq!(run_case(r#"echo "Sorry, user aether-build may not run sudo on vm." >&2; return 1"#), 1);
+    // Generic sudo error or unknown output -> fail closed as admin (0).
+    assert_eq!(run_case(r#"echo "sudo: unable to read /etc/sudoers" >&2; return 1"#), 0);
+    assert_eq!(run_case(r#"return 0"#), 0);
+}
+
+#[test]
+fn setup_script_parses_debian13_sudo_output_supports_windows_flag_and_preserves_slots() {
+    let setup = unix(SETUP);
+    let admin = &setup[setup.find("administrator() {").unwrap()..setup.find("require_unprivileged() {").unwrap()];
+    assert!(admin.contains("LC_ALL=C sudo -n -l -U \"$1\""), "{admin}");
+    assert!(admin.contains("*\"may run the following commands\"*) return 0 ;;"), "{admin}");
+    assert!(admin.contains("*\"is not allowed to run sudo\"*|*\"may not run sudo\"*) return 1 ;;"), "{admin}");
+    assert!(admin.contains("*) return 0 ;;"), "{admin}");
+    assert!(setup.contains("--windows) auto_windows=true ;;"));
+    assert!(setup.contains("if $auto_windows;\n      then") || setup.contains("if $auto_windows;\n        install_windows_target") || setup.contains("if $auto_windows; then\n        install_windows_target; windows=release-windows"));
+    assert!(setup.contains("account_matches_agent_key"));
+    assert!(setup.contains("AGENT_SLOT_INDEX"));
 }
 
 #[test]
@@ -259,7 +313,7 @@ fn a_pasted_line_connects_its_accounts_and_allows_only_its_project() {
     let other = store.project("another").unwrap();
     let seen = RefCell::new(Vec::new());
     let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
-    let out = connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    let out = connect_with(&mut store, &line, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
     assert!(out.contains("aether-agent: Claude, Codex") && out.contains("aether-build: lista para compilar"), "{out}");
     assert!(out.contains(&format!("se apaga sola a las {}", store.clock(STOPS))), "{out}");
     assert_eq!(*seen.borrow(), ["hello aether-agent@203.0.113.7", "probe aether-agent@203.0.113.7",
@@ -273,14 +327,77 @@ fn a_pasted_line_connects_its_accounts_and_allows_only_its_project() {
 }
 
 #[test]
+fn connect_rejects_unusable_private_keys_before_adopting_or_touching_ssh() {
+    let (_temp, mut store, project) = lab();
+    let nobody = |_: &Path, _: &machines::Machine, _: &Value| -> Result<Value, String> { panic!("must not reach SSH") };
+    let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    // `lab()` writes dummy "PRIVATE HALF", which OpenSSH rejects; production `connect` must fail closed before DB adoption.
+    let err = connect(&mut store, &line, 1000, &nobody).unwrap_err();
+    assert!(err.contains("OpenSSH"), "{err}");
+    assert!(machines::list(&store.conn).unwrap().is_empty(), "runs.db must stay untouched on invalid key");
+}
+
+#[test]
+fn connect_does_not_clobber_active_machine_identity_when_mismatched_key_is_refused() {
+    let (_temp, mut store, project) = lab();
+    fake_keys(&store.dir, "nube2");
+    let seen = RefCell::new(Vec::new());
+    let good = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    connect_with(&mut store, &good, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
+    let original_id = machines::get(&store.conn, "nube-compila").unwrap().unwrap().identity_file.unwrap();
+    assert!(original_id.contains("nube") && !original_id.contains("nube2"), "{original_id}");
+
+    // Now paste a line from `nube2` whose key the VM refuses; `nube-compila` must keep its working `nube` identity!
+    let nube2_accounts: Vec<_> = BOTH.iter().map(|(slot, user, id)| {
+        let lbl = controller::for_key(&store.dir, &controller::keys(&store.dir).join("nube2").join(slot)).unwrap()[..12].to_owned();
+        json!([slot, user, lbl, id])
+    }).collect();
+    let bad_line = seal(&json!({"v":1,"set":"nube2","host":"203.0.113.7","port":22,"google":false,"project":project,
+        "pin":public(9).strip_prefix("ssh-ed25519 ").unwrap(),"accounts":nube2_accounts}));
+    let refused = |_: &Path, _: &machines::Machine, _: &Value| -> Result<Value, String> {
+        Err("remote outcome unknown: SSH key refused".into())
+    };
+    let out = connect_with(&mut store, &bad_line, 1001, &refused, &|_, _| true).unwrap();
+    assert!(out.contains("SSH key refused"), "{out}");
+    let after = machines::get(&store.conn, "nube-compila").unwrap().unwrap();
+    assert_eq!(after.identity_file.as_deref(), Some(original_id.as_str()));
+    assert_eq!(after.state, "active");
+}
+
+#[test]
+fn choose_set_prefers_active_valid_db_set_and_skips_broken_legacy_sets() {
+    let (_temp, mut store, project) = lab();
+    fake_keys(&store.dir, "nube2");
+    let seen = RefCell::new(Vec::new());
+    let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
+    connect_with(&mut store, &line, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
+
+    // `runs.db` uses `nube`, even though unused `nube2` exists on disk -> must pick `nube`!
+    let (chosen, _) = choose_set_with(&store, false, &|_, _| true).unwrap();
+    assert_eq!(chosen, "nube");
+
+    // If `nube` fails OpenSSH validation while `nube2` passes -> must pick `nube2`!
+    let (chosen, _) = choose_set_with(&store, false, &|p, _| p.to_string_lossy().contains("nube2")).unwrap();
+    assert_eq!(chosen, "nube2");
+
+    // If ALL existing sets (`nube`, `nube2`) fail OpenSSH validation -> auto-allocate `nube3` instead of dead-ending!
+    let (chosen, _) = choose_set_with(&store, false, &|_, _| false).unwrap();
+    assert_eq!(chosen, "nube3");
+
+    // Explicit `another = true` always allocates the next set (`nube3`).
+    let (chosen, _) = choose_set_with(&store, true, &|_, _| true).unwrap();
+    assert_eq!(chosen, "nube3");
+}
+
+#[test]
 fn a_line_that_is_damaged_or_from_another_installer_never_reaches_the_machine() {
     let (_temp, mut store, project) = lab();
     let nobody = |_: &Path, _: &machines::Machine, _: &Value| -> Result<Value, String> { panic!("must not reach SSH") };
     let good = printed(&store, &project, "203.0.113.7", 9, BOTH);
     let mut cut = good.clone();
     cut.remove(PREFIX.len() + 20);
-    assert_eq!(connect(&mut store, &cut, 1, &nobody).unwrap_err(), DAMAGED);
-    assert_eq!(connect(&mut store, good.trim_end_matches(END), 1, &nobody).unwrap_err(), DAMAGED);
+    assert_eq!(connect_with(&mut store, &cut, 1, &nobody, &|_, _| true).unwrap_err(), DAMAGED);
+    assert_eq!(connect_with(&mut store, good.trim_end_matches(END), 1, &nobody, &|_, _| true).unwrap_err(), DAMAGED);
 
     let line = |change: &dyn Fn(&mut Value)| {
         let mut value = json!({"v":1,"set":FIRST,"host":"203.0.113.7","port":22,"google":true,"project":project,
@@ -304,9 +421,9 @@ fn a_line_that_is_damaged_or_from_another_installer_never_reaches_the_machine() 
         line(&|v| v["pin"] = json!("AAAA")),
     ];
     let damaged = [line(&|v| v["v"] = json!(2)), line(&|v| v["extra"] = json!(1)), line(&|v| v["accounts"] = json!([]))];
-    for text in &foreign { assert_eq!(connect(&mut store, text, 1, &nobody).unwrap_err(), FOREIGN); }
-    for text in &damaged { assert_eq!(connect(&mut store, text, 1, &nobody).unwrap_err(), DAMAGED); }
-    for text in &refused { assert!(connect(&mut store, text, 1, &nobody).is_err()); }
+    for text in &foreign { assert_eq!(connect_with(&mut store, text, 1, &nobody, &|_, _| true).unwrap_err(), FOREIGN); }
+    for text in &damaged { assert_eq!(connect_with(&mut store, text, 1, &nobody, &|_, _| true).unwrap_err(), DAMAGED); }
+    for text in &refused { assert!(connect_with(&mut store, text, 1, &nobody, &|_, _| true).is_err()); }
     assert!(machines::list(&store.conn).unwrap().is_empty());
 }
 
@@ -319,11 +436,11 @@ fn an_account_that_does_not_answer_is_reported_and_gets_no_permission() {
     let half = |root: &Path, machine: &machines::Machine, body: &Value| {
         if machine.user == "aether-build" { Err("remote outcome unknown: SSH transport failed".to_owned()) } else { node(root, machine, body) }
     };
-    let out = connect(&mut store, &line, 1000, &half).unwrap();
+    let out = connect_with(&mut store, &line, 1000, &half, &|_, _| true).unwrap();
     assert!(out.contains("aether-agent: Claude, Codex") && out.contains("aether-build: no quedó lista."), "{out}");
     assert!(!machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
     // The same line again finishes what was missing.
-    let out = connect(&mut store, &line, 1000, &node).unwrap();
+    let out = connect_with(&mut store, &line, 1000, &node, &|_, _| true).unwrap();
     assert!(out.contains("aether-build: lista para compilar"), "{out}");
     assert!(machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
 }
@@ -333,7 +450,7 @@ fn a_new_address_keeps_an_open_run_and_a_new_machine_starts_without_permissions(
     let (_temp, mut store, project) = lab();
     let seen = RefCell::new(Vec::new());
     let first = printed(&store, &project, "203.0.113.7", 9, BOTH);
-    connect(&mut store, &first, 1000, &answers(&project, "a1", &seen)).unwrap();
+    connect_with(&mut store, &first, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
     let plan = node::propose(&mut store, &project, COMMIT, "full", "nube-compila", 1001).unwrap();
     let accept = |_: &Path, _: &machines::Machine, body: &Value| Ok(json!({"rid":body["rid"],"ok":true,"result":{
         "run":plan.id(),"attempt":1,"state":"accepted","duplicate":false}}));
@@ -341,7 +458,7 @@ fn a_new_address_keeps_an_open_run_and_a_new_machine_starts_without_permissions(
 
     // Google gave the same machine another address: its open run is still followed there.
     let moved = printed(&store, &project, "203.0.113.8", 9, BOTH);
-    connect(&mut store, &moved, 1003, &answers(&project, "a1", &seen)).unwrap();
+    connect_with(&mut store, &moved, 1003, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
     assert!(machines::get_grant(&store.conn, "nube", &project).unwrap().agent);
     let asked = RefCell::new(String::new());
     let run = node::execute(&mut store, &run, remote::Action::Status, || 1004, |_: &Path, machine: &machines::Machine, body: &Value| {
@@ -352,18 +469,18 @@ fn a_new_address_keeps_an_open_run_and_a_new_machine_starts_without_permissions(
 
     // Another machine in its place is not the one that was authorized.
     let recreated = printed(&store, &project, "203.0.113.8", 10, BOTH);
-    let why = connect(&mut store, &recreated, 1005, &|_, _, _| panic!("must not reach SSH")).unwrap_err();
+    let why = connect_with(&mut store, &recreated, 1005, &|_, _, _| panic!("must not reach SSH"), &|_, _| true).unwrap_err();
     assert!(why.contains(&format!("/equipos perdida nube-compila {}", run.id())), "{why}");
     let run = store.lookup(&project, run.id()).unwrap();
     store.observe(&run, Observation::Finished(Outcome::Incomplete, &json!({"local_only":true})), 1005).unwrap();
     let fail = |_: &Path, _: &machines::Machine, _: &Value| Err("remote outcome unknown".to_owned());
-    connect(&mut store, &recreated, 1006, &fail).unwrap();
+    connect_with(&mut store, &recreated, 1006, &fail, &|_, _| true).unwrap();
     for id in ["nube", "nube-compila"] {
         assert_eq!(machines::get_grant(&store.conn, id, &project).map(|g| (g.build, g.agent)).unwrap(), (false, false));
         let machine = machines::get(&store.conn, id).unwrap().unwrap();
         assert_eq!((machine.state.as_str(), machine.state_id), ("pairing", None));
     }
-    connect(&mut store, &recreated, 1000, &answers(&project, "c3", &seen)).unwrap();
+    connect_with(&mut store, &recreated, 1000, &answers(&project, "c3", &seen), &|_, _| true).unwrap();
     assert!(machines::get_grant(&store.conn, "nube-compila", &project).unwrap().build);
 }
 
@@ -374,7 +491,7 @@ fn the_address_of_a_machine_paired_by_hand_passes_to_the_installer() {
     machines::begin_pairing(&store.conn, "manual", "203.0.113.7", "aether-agent", 22, MachineTrust::Own, &public(9), Some(&identity), 1).unwrap();
     let seen = RefCell::new(Vec::new());
     let line = printed(&store, &project, "203.0.113.7", 9, BOTH);
-    connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    connect_with(&mut store, &line, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
     let old = machines::get(&store.conn, "manual").unwrap().unwrap();
     assert_eq!((old.state.as_str(), old.host.as_str()), ("removed", "manual.removed.invalid"));
     assert!(machines::get_grant(&store.conn, "nube", &project).unwrap().agent);
@@ -384,7 +501,7 @@ fn the_address_of_a_machine_paired_by_hand_passes_to_the_installer() {
     let identity = store.dir.join("by-hand").to_str().unwrap().to_owned();
     machines::begin_pairing(&store.conn, "lab-agent", "203.0.113.7", "aether-agent", 22, MachineTrust::Own, &public(9), Some(&identity), 1).unwrap();
     let line = printed(&store, &project, "203.0.113.7", 9, &[("agent-1", "aether-agent", "lab-agent")]);
-    connect(&mut store, &line, 1000, &answers(&project, "a1", &seen)).unwrap();
+    connect_with(&mut store, &line, 1000, &answers(&project, "a1", &seen), &|_, _| true).unwrap();
     let same = machines::get(&store.conn, "lab-agent").unwrap().unwrap();
     assert!(same.state == "active" && same.identity_file.unwrap().contains("compute-ssh-keys"));
 }

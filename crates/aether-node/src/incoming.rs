@@ -76,6 +76,9 @@ struct ImportRecord {
 pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Upload, now_ms: u64) -> Result<Value, String> {
     if !root.is_absolute() { return Err(UPLOAD_ERROR.into()); }
     let decoded = validate_upload(machine, role, upload, now_ms)?;
+    if let Some(base) = &upload.base {
+        resolve_base(root, mirror, machine, role, &upload.project, base)?;
+    }
     if decoded.is_empty() { return probe(root, mirror, upload); }
 
     let incoming = root.join("incoming");
@@ -145,8 +148,9 @@ pub fn accept(root: &Path, mirror: &Path, machine: &str, role: &str, upload: &Up
     Ok(ack(&state))
 }
 
-/// Which of these commits the mirror has, the only ones a new pack can start from, and which were already sent. A start
-/// checks its commit again.
+/// Which of these commits the mirror has and which were already sent as verified imports.
+/// Either a mirror commit or a verified prior import of the same role can serve as an incremental base.
+/// A start checks its commit again.
 pub(super) fn known(root: &Path, mirror: &Path, project: &str, commits: &[String], allowed: bool) -> Result<Value, String> {
     if !lower_hex(project, 64) || commits.is_empty() || commits.len() > MAX_SOURCES || !commits.iter().all(|commit| lower_hex(commit, 40)) {
         return Err(UPLOAD_ERROR.into());
@@ -218,13 +222,35 @@ fn validate_upload(machine: &str, role: &str, upload: &Upload, now_ms: u64) -> R
     Ok(bytes)
 }
 
-fn probe(root: &Path, mirror: &Path, upload: &Upload) -> Result<Value, String> {
-    // Fail before accepting even the first code chunk if the server does
-    // not have the base required by the proposed incremental transfer.
-    if let Some(base) = &upload.base {
-        validate_mirror(mirror)?;
-        git_ok(Some(mirror), &["cat-file", "-e", &format!("{base}^{{commit}}")], None)?;
+fn resolve_base(root: &Path, mirror: &Path, machine: &str, role: &str, project: &str, base: &str) -> Result<PathBuf, String> {
+    if !root.is_absolute() || !lower_hex(project, 64) || !lower_hex(base, 40) {
+        return Err(UPLOAD_ERROR.into());
     }
+    if validate_mirror(mirror).is_ok()
+        && git_ok(Some(mirror), &["cat-file", "-e", &format!("{base}^{{commit}}")], None).is_ok()
+    {
+        return Ok(mirror.to_path_buf());
+    }
+    let imported = imported_path(root, project, base);
+    if !path_present(&imported)? {
+        return Err(UPLOAD_ERROR.into());
+    }
+    safe_dir_chain(root, &imported)?;
+    let record: ImportRecord = super::read_json(&imported.join(".aether-import.json"))
+        .map_err(|_| UPLOAD_ERROR)?;
+    if record.version != 1
+        || record.machine != machine
+        || record.role != role
+        || record.project != project
+        || record.commit != base
+        || !valid_import(&imported, &record)
+    {
+        return Err(UPLOAD_ERROR.into());
+    }
+    Ok(imported)
+}
+
+fn probe(root: &Path, mirror: &Path, upload: &Upload) -> Result<Value, String> {
     if !path_present(root)? { return Ok(probe_ack(upload, 0, false)); }
     safe_dir(root)?;
     let incoming = root.join("incoming");
@@ -277,9 +303,8 @@ fn finish_import(root: &Path, mirror: &Path, stage: &Path, pack_path: &Path, sta
     fs::create_dir(&repo).map_err(|_| UPLOAD_ERROR)?;
     fs::set_permissions(&repo, fs::Permissions::from_mode(0o700)).map_err(|_| UPLOAD_ERROR)?;
     if let Some(base) = &state.base {
-        validate_mirror(mirror)?;
-        git_ok(Some(mirror), &["cat-file", "-e", &format!("{base}^{{commit}}")], None)?;
-        super::checkout::copy_history(mirror, base, &repo.join("objects"))?;
+        let base_repo = resolve_base(root, mirror, &state.machine, &state.role, &state.project, base)?;
+        super::checkout::copy_history(&base_repo, base, &repo.join("objects"))?;
     }
     let templates = stage.join("templates");
     if path_present(&templates)? {

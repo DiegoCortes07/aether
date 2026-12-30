@@ -15,14 +15,16 @@ pub const VERSION: u8 = 1;
 pub const PROFILE_CODEX: &str = "codex";
 pub const PROFILE_CLAUDE: &str = "claude";
 pub const PROFILE_ANTIGRAVITY: &str = "agy";
+pub const PROFILE_OPENCODE: &str = "opencode";
 pub const PROFILE_GENTLE_SHELL: &str = "gentle-shell";
 
 /// Every agent a node can run, with the same ids Aether uses on the PC: id, name shown to the user, recipe name and
 /// the command the approval describes. The node adds the fixed flags of each one.
-const PROFILES: [(&str, &str, &str, [&str; 2]); 4] = [
+const PROFILES: [(&str, &str, &str, [&str; 2]); 5] = [
     (PROFILE_CODEX, "Codex", "codex-agent", ["codex", "exec"]),
     (PROFILE_CLAUDE, "Claude", "claude-agent", ["claude", "--print"]),
     (PROFILE_ANTIGRAVITY, "Antigravity", "agy-agent", ["agy", "--input-format=stream-json"]),
+    (PROFILE_OPENCODE, "OpenCode", "opencode-agent", ["opencode", "run"]),
     (PROFILE_GENTLE_SHELL, "Gentle Shell", "gentle-shell-agent", ["gentle-shell", "--print"]),
 ];
 
@@ -44,6 +46,13 @@ pub fn recipe_profile(recipe: &str) -> Option<&'static str> {
 }
 
 pub const MAX_SUMMARY_BYTES: usize = 4 * 1024;
+/// The whole brief of a task. The longest one written by Aether so far takes 19 KB.
+pub const MAX_HANDOFF_BYTES: usize = 64 * 1024;
+/// A frozen spec as JSON: its brief may take twice its size there, since each quote, backslash, line break or tab is
+/// written with two characters.
+pub const MAX_SPEC_BYTES: usize = MAX_SUMMARY_BYTES + 64 * 1024 + 2 * MAX_HANDOFF_BYTES;
+/// What a node announces when it takes the brief of a task (`AgentSpec::handoff`).
+pub const HANDOFF_CAPABILITY: &str = "agent_handoff";
 const ACTIVE_SECS: u64 = 4 * 60 * 60;
 const LOG_MB: u32 = 64;
 
@@ -56,7 +65,16 @@ pub struct AgentSpec {
     pub run: Run,
     pub profile: String,
     pub summary: String,
+    /// The whole brief, in several lines: the agent receives it instead of `summary`, which stays as the short name of the
+    /// task. A task without one keeps the bytes, and so the hash, of a spec that does not know this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
+    /// Marks a non-interactive automated repair turn inside Cloud Delivery. Omitted when false to preserve v1 wire bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repair: bool,
 }
+
+fn is_false(flag: &bool) -> bool { !*flag }
 
 impl AgentSpec {
     /// Constructs one of the supported profiles with its fixed recipe and no retries.
@@ -122,11 +140,29 @@ impl AgentSpec {
             run,
             profile: profile.into(),
             summary: summary.into(),
+            handoff: None,
+            repair: false,
         })
     }
 
+    /// The same task with its whole brief.
+    pub fn with_handoff(mut self, handoff: &str) -> Result<Self, String> {
+        validate_handoff(handoff)?;
+        self.handoff = Some(handoff.into());
+        Ok(self)
+    }
+
+    /// Marks this task as a non-interactive automated repair turn.
+    pub fn with_repair(mut self, repair: bool) -> Self {
+        self.repair = repair;
+        self
+    }
+
+    /// What the agent has to do, as it receives it.
+    pub fn task(&self) -> &str { self.handoff.as_deref().unwrap_or(&self.summary) }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_SUMMARY_BYTES + 64 * 1024 {
+        if bytes.len() > MAX_SPEC_BYTES {
             return Err("agent spec exceeds the supported size".into());
         }
         let spec: Self = serde_json::from_slice(bytes)
@@ -137,10 +173,12 @@ impl AgentSpec {
 
     pub fn validate(&self) -> Result<(), String> {
         let run = &self.run;
-        let expected = Self::new(
+        let mut expected = Self::new(
             &run.id, &run.project, &run.source_sha, &run.destination,
             &self.profile, &self.summary, run.permit.deadline_ms,
         )?;
+        if let Some(handoff) = &self.handoff { expected = expected.with_handoff(handoff)?; }
+        if self.repair { expected = expected.with_repair(true); }
         // Keep the admission and construction contracts identical, including
         // every new field added to the run type (owner, epoch, idle policy...).
         if self != &expected {
@@ -168,7 +206,7 @@ impl AgentSpec {
     }
 }
 
-fn validate_summary(summary: &str) -> Result<(), String> {
+pub fn validate_summary(summary: &str) -> Result<(), String> {
     if summary.trim().is_empty() || summary.len() > MAX_SUMMARY_BYTES || summary.chars().any(char::is_control) {
         return Err("agent summary must be nonempty, at most 4096 UTF-8 bytes, and contain no control characters".into());
     }
@@ -177,9 +215,33 @@ fn validate_summary(summary: &str) -> Result<(), String> {
     let folded = summary.to_ascii_lowercase();
     if ["bearer ", "token=", "api_key=", "password=", "ghp_", "github_pat_",
         "sk-proj-", "private key-----", "authorization:"].iter().any(|v| folded.contains(*v))
-        || summary.chars().any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        || summary.chars().any(reorders)
     {
         return Err("do not include credentials or hidden instructions in the summary".into());
+    }
+    Ok(())
+}
+
+/// Characters that make a text read differently from what it says.
+pub fn reorders(c: char) -> bool { matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') }
+
+/// Whoever writes the brief masks its credentials first; this is the same last-line guard as the one of the summary. A
+/// brief may talk about `password=` or a bearer token, so there only a name with a value beside it counts.
+pub fn validate_handoff(handoff: &str) -> Result<(), String> {
+    if handoff.trim().is_empty() || handoff.len() > MAX_HANDOFF_BYTES
+        || handoff.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("agent handoff must be nonempty, at most 65536 UTF-8 bytes, and contain no control characters but line breaks and tabs".into());
+    }
+    let folded = handoff.to_ascii_lowercase();
+    let valued = |mark: &str| folded.match_indices(mark).any(|(at, _)| {
+        let value = folded[at + mark.len()..].trim_start_matches([' ', '"', '\'', '`']);
+        value.bytes().take_while(|b| b.is_ascii_alphanumeric() || b"_-.+/=~".contains(b)).count() >= 16
+    });
+    if folded.contains("private key-----") || handoff.chars().any(reorders)
+        || ["bearer ", "token=", "api_key=", "password=", "ghp_", "github_pat_", "sk-proj-", "authorization:"].into_iter().any(valued)
+    {
+        return Err("do not include credentials or hidden instructions in the handoff".into());
     }
     Ok(())
 }
@@ -211,7 +273,7 @@ mod tests {
 
     #[test]
     fn each_agent_has_its_own_fixed_task_and_none_passes_for_another() {
-        assert_eq!(profiles().collect::<Vec<_>>(), ["codex", "claude", "agy", "gentle-shell"]);
+        assert_eq!(profiles().collect::<Vec<_>>(), ["codex", "claude", "agy", "opencode", "gentle-shell"]);
         for profile in profiles() {
             let spec = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", profile, "Fix the parser.", 9_000_000).unwrap();
             assert_eq!(recipe_profile(&spec.run.recipe.name), Some(profile));
@@ -226,6 +288,9 @@ mod tests {
             }
         }
         assert_eq!(profile_name("agy"), Some("Antigravity"));
+        assert_eq!(profile_name(PROFILE_OPENCODE), Some("OpenCode"));
+        assert_eq!(recipe_name(PROFILE_OPENCODE), Some("opencode-agent"));
+        assert_eq!(recipe_profile("opencode-agent"), Some(PROFILE_OPENCODE));
         assert_eq!((recipe_profile("release"), recipe_name("gemini"), profile_name("")), (None, None, None));
     }
 
@@ -255,6 +320,57 @@ mod tests {
     }
 
     #[test]
+    fn a_task_without_a_handoff_keeps_the_bytes_of_the_first_contract() {
+        let value = serde_json::to_value(spec()).unwrap();
+        assert_eq!(value.as_object().unwrap().keys().collect::<Vec<_>>(), ["profile", "run", "summary", "version"]);
+        assert_eq!(spec().task(), "Fix the parser and report the changed files.");
+    }
+
+    #[test]
+    fn the_whole_handoff_travels_and_is_part_of_what_is_approved() {
+        let brief = "# Handoff\n\n## objective\n\nArregla «parse()»\tcon \"comillas\" y C:\\ruta\n";
+        let spec = spec().with_handoff(brief).unwrap();
+        assert_eq!((spec.task(), spec.summary.as_str()), (brief, "Fix the parser and report the changed files."));
+        let bytes = serde_json::to_vec(&spec).unwrap();
+        assert_eq!(AgentSpec::parse(&bytes).unwrap(), spec);
+        let approval = spec.approval(&bytes, 8_000_000).unwrap();
+        let mut changed = spec.clone();
+        changed.handoff = Some(brief.replace("Arregla", "Borra"));
+        let changed = serde_json::to_vec(&changed).unwrap();
+        assert!(!approval.matches(&changed, &spec.approval_binding().unwrap(), 7_000_000));
+    }
+
+    #[test]
+    fn the_longest_handoff_fits_in_a_spec_even_when_every_character_is_escaped() {
+        for text in ["\n", "\"", "\\", "x"] {
+            let mut brief = "x".to_owned();
+            brief.push_str(&text.repeat(MAX_HANDOFF_BYTES - 1));
+            let bytes = serde_json::to_vec(&spec().with_handoff(&brief).unwrap()).unwrap();
+            assert!(bytes.len() <= MAX_SPEC_BYTES, "{text:?}: {}", bytes.len());
+            assert_eq!(AgentSpec::parse(&bytes).unwrap().task(), brief);
+        }
+        assert!(spec().with_handoff(&"x".repeat(MAX_HANDOFF_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn a_handoff_may_name_a_credential_but_not_carry_one() {
+        for text in ["El campo `password=` y la cabecera Authorization: Bearer", "token=[REDACTED]", "Busca los prefijos ghp_ y sk-proj-"] {
+            assert!(validate_handoff(text).is_ok(), "{text}");
+        }
+        // Written in pieces: the scan of the history that leaves a PC refuses a line that looks like a credential.
+        let value = "abcdefghijklmnop1234";
+        for text in ["".to_owned(), " \n\t ".into(), "uno\rdos".into(), "uno\0dos".into(), "uno\u{1b}[2Jdos".into(), "uno\u{202e}dos".into(),
+            format!("Authorization: Bearer {value}"), format!("password=\"{value}\""), format!("usa ghp_{value}"),
+            format!("-----BEGIN OPENSSH {} KEY-----", "PRIVATE")]
+        {
+            assert!(validate_handoff(&text).is_err(), "{text:?}");
+            let mut changed = spec();
+            changed.handoff = Some(text.clone());
+            assert!(AgentSpec::parse(&serde_json::to_vec(&changed).unwrap()).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn rejects_other_profiles_unbounded_or_untrusted_fields_and_stale_spec() {
         assert!(AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", "gemini", "task", 10).is_err());
         assert!(AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", "codex", &"x".repeat(MAX_SUMMARY_BYTES + 1), 10).is_err());
@@ -264,5 +380,26 @@ mod tests {
         value = serde_json::to_value(spec()).unwrap();
         value["version"] = serde_json::json!(2);
         assert!(AgentSpec::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn repair_flag_is_optional_backwards_compatible_and_bound_by_approval() {
+        let base = spec();
+        assert!(!base.repair);
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let base_json: serde_json::Value = serde_json::from_slice(&base_bytes).unwrap();
+        assert!(base_json.get("repair").is_none());
+        assert_eq!(AgentSpec::parse(&base_bytes).unwrap(), base);
+
+        let repair = base.clone().with_repair(true);
+        assert!(repair.repair);
+        let repair_bytes = serde_json::to_vec(&repair).unwrap();
+        let repair_json: serde_json::Value = serde_json::from_slice(&repair_bytes).unwrap();
+        assert_eq!(repair_json["repair"], serde_json::json!(true));
+        assert_eq!(AgentSpec::parse(&repair_bytes).unwrap(), repair);
+
+        let approval = repair.approval(&repair_bytes, 8_000_000).unwrap();
+        assert!(approval.matches(&repair_bytes, &repair.approval_binding().unwrap(), 7_000_000));
+        assert!(!approval.matches(&base_bytes, &repair.approval_binding().unwrap(), 7_000_000));
     }
 }

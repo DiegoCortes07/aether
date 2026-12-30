@@ -14,12 +14,13 @@ use super::{
     upload::{self, Contents},
 };
 use crate::assistant::{clean, policy::{launch_danger, Danger}};
-use aether_run::agent::{profile_name, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{profile_name, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
 
 pub(in crate::aether) mod chat;
+pub(in crate::aether) mod delivery;
 mod deliver;
 mod repair;
 pub(super) mod live;
@@ -59,7 +60,8 @@ pub(super) struct Io<'a> {
 /// What was asked for, before knowing who can do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Work {
-    Agent { profile: Option<&'static str>, task: String },
+    /// `handoff` is the whole brief, what the agent receives; `task` is then only its short name.
+    Agent { profile: Option<&'static str>, task: String, handoff: Option<String> },
     Build { level: &'static str },
 }
 
@@ -67,7 +69,7 @@ impl Work {
     pub fn agent(name: Option<&str>, task: &str) -> Result<Self, String> {
         let profile = name.map(str::trim).filter(|name| !name.is_empty()).map(|name| {
             continuity::agent_id(&name.to_lowercase().replace([' ', '_'], "-"))
-                .ok_or("en la nube trabajan codex, claude, antigravity y gentle-shell; elige uno de ellos")
+                .ok_or("en la nube trabajan codex, claude, antigravity, opencode y gentle-shell; elige uno de ellos")
         }).transpose()?;
         // The machine takes the task in one line.
         let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -76,7 +78,14 @@ impl Work {
             return Err(format!("la tarea ocupa {} bytes y caben {MAX_SUMMARY_BYTES}; escríbela más corta", task.len()));
         }
         if let Danger::Deny(why) = launch_danger(&task) { return Err(format!("esa tarea no se envía: {why}")); }
-        Ok(Self::Agent { profile, task })
+        Ok(Self::Agent { profile, task, handoff: None })
+    }
+
+    /// The same task with its whole brief, already written for a machine that cannot open a path of this PC.
+    pub fn with_handoff(self, brief: String) -> Result<Self, String> {
+        let Self::Agent { profile, task, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
+        if let Danger::Deny(why) = launch_danger(&brief) { return Err(format!("ese handoff no se envía: {why}")); }
+        Ok(Self::Agent { profile, task, handoff: Some(brief) })
     }
 
     fn role(&self) -> Role {
@@ -87,7 +96,7 @@ impl Work {
 /// The same with somebody to do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Job {
-    Agent { profile: &'static str, task: String },
+    Agent { profile: &'static str, task: String, handoff: Option<String> },
     Build { level: &'static str },
 }
 
@@ -98,9 +107,21 @@ impl Job {
 
     /// What the program of the machine has to know, besides the job itself.
     fn check_caps(&self, name: &str, caps: &[String]) -> Result<(), String> {
+        if matches!(self, Self::Build { level: aether_run::windows_release::RECIPE })
+            && !caps.iter().any(|cap| cap == aether_run::windows_release::CAPABILITY) {
+            return Err(format!("«{name}» no anuncia compilación para Windows x64. {PREPARE} y {AGAIN}"));
+        }
+        if matches!(self, Self::Build { level: delivery::RECIPE })
+            && !caps.iter().any(|cap| cap == delivery::CAPABILITY) {
+            return Err(format!("«{name}» no anuncia entrega dual Linux + Windows x64. {PREPARE} y {AGAIN}"));
+        }
         let needs = match self { Self::Agent { .. } => ["sources", "agent_answer"], Self::Build { .. } => ["sources", "log"] };
         if !needs.iter().all(|need| caps.iter().any(|cap| cap == need)) {
             return Err(format!("«{name}» tiene un programa de Aether anterior a este. {PREPARE} y {AGAIN}"));
+        }
+        // An older one would refuse the message, and its short name alone is not the task.
+        if matches!(self, Self::Agent { handoff: Some(_), .. }) && !caps.iter().any(|cap| cap == HANDOFF_CAPABILITY) {
+            return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no recibe handoffs; no se envió nada. {PREPARE} y {AGAIN}"));
         }
         Ok(())
     }
@@ -138,10 +159,19 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn danger(&self) -> Vec<String> {
-        match &self.job {
-            Job::Agent { task, .. } => match launch_danger(task) { Danger::Max(reasons) => reasons, _ => Vec::new() },
-            Job::Build { .. } => Vec::new(),
+        let Job::Agent { task, handoff, .. } = &self.job else { return Vec::new() };
+        let mut reasons = Vec::new();
+        for text in std::iter::once(task).chain(handoff) {
+            if let Danger::Max(found) = launch_danger(text) {
+                for reason in found { if !reasons.contains(&reason) { reasons.push(reason); } }
+            }
         }
+        reasons
+    }
+
+    /// The whole brief that leaves this PC, when the job has one.
+    pub fn handoff(&self) -> Option<&str> {
+        match &self.job { Job::Agent { handoff, .. } => handoff.as_deref(), Job::Build { .. } => None }
     }
 
     pub fn machine(&self) -> &str { &self.target.machine }
@@ -215,6 +245,9 @@ pub(super) fn prepare(
         }
     }
     let (commit, dirty) = repo.head()?;
+    if dirty && matches!(work, Work::Build { level: aether_run::windows_release::RECIPE }) {
+        return Err("Hay cambios sin guardar en Git. Para traer los ejecutables de la última versión, haz commit de los cambios que quieras incluir y deja la carpeta limpia.".into());
+    }
     if work.role() == Role::Build && !repo.holds(&commit, SCRIPT) {
         return Err(format!("la nube solo sabe compilar proyectos que traen {SCRIPT}, como Aether, y este no lo tiene"));
     }
@@ -246,11 +279,13 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         if machine.state != "active" { continue; }
         match work {
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
-            Work::Agent { profile, task } => {
+            Work::Agent { profile, task, handoff } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
-                for (rank, id) in PREFERRED.into_iter().enumerate() {
-                    if ready.contains_key(id) && profile.is_none_or(|wanted| wanted == id) {
-                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone() }));
+                // An explicit choice may name a supported agent outside the automatic order.
+                let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
+                for (rank, id) in preferred.iter().copied().enumerate() {
+                    if ready.contains_key(id) {
+                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone(), handoff: handoff.clone() }));
                     }
                 }
             }
@@ -352,8 +387,8 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 /// What a job would use now, when it has to be over, and whether that is before the usual.
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
-        Job::Agent { profile, task } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task };
+        Job::Agent { profile, task, handoff } => {
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -383,17 +418,23 @@ fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, 
     }
     let has = |place: &str, commit: &String| result[place].as_array().is_some_and(|list| list.iter().any(|v| v == commit));
     if has("mirror", &source.commit) || has("sent", &source.commit) { return Ok(None); }
-    let base = commits.into_iter().find(|commit| has("mirror", commit));
-    let pack = pack::prepare(repo.runner, repo.root, &source.commit, base.as_deref()).map_err(|why| unsendable(&why, base.is_some()))?;
+    let base = commits.into_iter().find(|commit| has("mirror", commit) || has("sent", commit));
+    let pack = pack::prepare_detailed(repo.runner, repo.root, &source.commit, base.as_deref())
+        .map_err(|err| unsendable(&err, base.is_some()))?;
     Ok(Some(Shipment { base, contents: Contents { sha256: pack.sha256, bytes: pack.bytes.len() as u64, commits: pack.commits } }))
 }
 
-fn unsendable(why: &str, known: bool) -> String {
-    let why = if why.contains("LFS") { "el proyecto usa Git LFS, que la nube todavía no admite" }
-        else if why.contains("100 MiB") { "el código que falta allí ocupa más de 100 MB" }
-        else if !why.contains("safety") { "Git no pudo preparar el código que falta allí" }
-        else if known { "entre los commits que faltan allí hay más de 256, o alguno lleva algo que parece una clave o un archivo privado" }
-        else { "la máquina no tiene nada de este proyecto, y su historial tiene más de 256 commits o lleva algo que parece una clave o un archivo privado" };
+fn unsendable(err: &pack::PackError, known: bool) -> String {
+    let why = match err {
+        pack::PackError::Lfs => "el proyecto usa Git LFS, que la nube todavía no admite".into(),
+        pack::PackError::TooLarge => "el código que falta allí ocupa más de 100 MB".into(),
+        pack::PackError::Safety(failure) => failure.compute_message(known),
+        pack::PackError::NoNewCommits => "no hay commits nuevos que enviar".into(),
+        pack::PackError::InvalidBase => "la base incremental indicada no es un ancestro válido del commit".into(),
+        pack::PackError::InvalidIdentity | pack::PackError::Git(_) => {
+            "Git no pudo preparar el código que falta allí".into()
+        }
+    };
     format!("no puedo enviar el código: {why}")
 }
 
@@ -409,6 +450,17 @@ fn explain(machine: &str, why: String) -> String {
 /// Everything between the yes and a machine at work.
 pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'_>) -> Result<Record, String> {
     let Plan { source, job, send, .. } = plan;
+    // Never retarget an approval to a newer commit, or ship a stale build as the latest one.
+    let require_current = || -> Result<(), String> {
+        if matches!(job, Job::Build { level: aether_run::windows_release::RECIPE }) {
+            let (commit, dirty) = repo.head()?;
+            if dirty || commit != source.commit || repo.branch() != source.branch {
+                return Err("Desde que te pregunté cambió la versión o la rama. Vuelve a pedir la compilación con la carpeta limpia.".into());
+            }
+        }
+        Ok(())
+    };
+    require_current()?;
     let name = plan.machine();
     (io.say)("comprobando la máquina");
     let machine = machines::get(&db.conn, name)?.ok_or(CHANGED)?;
@@ -417,15 +469,17 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     let (approved, deadline_ms, _) = bind(db, source, job, name, (io.now)())?;
     if !plan.approves(approved.clone(), deadline_ms) { return Err(CHANGED.into()); }
     if let Some(Shipment { base, contents }) = send {
+        require_current()?;
         (io.say)(&format!("enviando el código ({})", size(contents.bytes)));
         upload::transfer(db, repo, &source.project, approved, &source.commit, base.as_deref(), contents, io.now, io.request,
             &|| (io.wait)(Duration::from_secs(10))).map_err(|why| explain(name, why))?;
     }
+    require_current()?;
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {
-        Job::Agent { profile, task } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task };
+        Job::Agent { profile, task, handoff } => {
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
             let r = continuity::propose(db, repo, &source.project, &task, now)?;
             let target = continuity::target(&r)?;
             (r, target)

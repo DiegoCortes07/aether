@@ -26,12 +26,64 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, current: &str, source: &
     Ok(tip)
 }
 
+// These overrides must be identical for the conflict probe and checkout. A
+// filter that unexpectedly becomes necessary must fail, not copy an LFS pointer.
+const NO_LFS: [&str; 8] = [
+    "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=true",
+];
+
+/// With external LFS installed, only a fast-forward has a known result tree
+/// before approval. Inspect all affected paths, including both sides of renames.
+pub(super) fn check_lfs_fast_forward(runner: &dyn Runner, root: &Path, head: &str, tip: &str) -> Result<(), String> {
+    let blocked = super::FILTERS;
+    if git(runner, root, &["merge-base", "--is-ancestor", head, tip]).is_err() {
+        return Err("Con filtros de Git LFS instalados solo puedo proponer un avance rápido.".into());
+    }
+    let names = ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--ignore-submodules=none", "-r", "-z", head, tip, "--"].map(str::to_owned);
+    let (code, paths) = runner.run_readonly_git(&names, root).map_err(|_| blocked)?;
+    if code != 0 || (!paths.is_empty() && !paths.ends_with('\0')) { return Err(blocked.into()); }
+
+    let mut paths = paths.split_terminator('\0').peekable();
+    while paths.peek().is_some() {
+        // Bound both Windows command lines and the runner's output buffer.
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while let Some(&path) = paths.peek() {
+            if path.is_empty() || path.len() > 8_000 { return Err(blocked.into()); }
+            bytes += path.len() + 32;
+            if bytes > 12_000 { break; }
+            batch.push(path);
+            paths.next();
+        }
+        for revision in [head, tip] {
+            // check-attr evaluates attributes without running filters. Use the
+            // effective configuration, including system/global and info/attributes.
+            let mut args = vec!["check-attr".to_owned(), format!("--source={revision}"), "-z".into(), "filter".into(), "--".into()];
+            args.extend(batch.iter().map(|p| (*p).to_owned()));
+            let (code, out) = runner.run("git", &args, root).map_err(|_| blocked)?;
+            if code != 0 || !out.ends_with('\0') { return Err(blocked.into()); }
+            let mut fields = out.split_terminator('\0');
+            for path in &batch {
+                if fields.next() != Some(*path) || fields.next() != Some("filter")
+                    || !matches!(fields.next(), Some("unspecified" | "unset")) {
+                    return Err(blocked.into());
+                }
+            }
+            if fields.next().is_some() { return Err(blocked.into()); }
+        }
+    }
+    Ok(())
+}
+
 /// Check the pinned merge without changing the index, worktree, or refs. Git may write loose objects.
-pub(super) fn preflight(runner: &dyn Runner, root: &Path, head: &str, tip: &str) -> Result<(), String> {
+pub(super) fn preflight(runner: &dyn Runner, root: &Path, head: &str, tip: &str, external_lfs: bool) -> Result<(), String> {
     if !crate::aether::git_tools::publish::oid(head) || !crate::aether::git_tools::publish::oid(tip) {
         return Err(PREFLIGHT.into());
     }
-    let args = ["merge-tree", "--write-tree", head, tip].map(str::to_owned);
+    let mut args = Vec::new();
+    if external_lfs { args.extend(NO_LFS.map(str::to_owned)); }
+    args.extend(["merge-tree", "--write-tree", head, tip].map(str::to_owned));
     // After the config guards and written approval, use the same effective merge
     // settings as the real command (notably merge.renames and global attributes).
     // run_readonly_git deliberately hides global and system configuration.
@@ -43,8 +95,10 @@ pub(super) fn preflight(runner: &dyn Runner, root: &Path, head: &str, tip: &str)
 }
 
 /// Configure a pre-pinned Git command; the caller owns process supervision and environment isolation.
-pub(super) fn configure(command: &mut Command, current: &str, source: &str, tip: &str) {
-    command.args(["-c", "rerere.enabled=false", "merge", "--strategy=ort", "--ff", "--no-edit",
+pub(super) fn configure(command: &mut Command, current: &str, source: &str, tip: &str, external_lfs: bool) {
+    if external_lfs { command.args(NO_LFS); }
+    let mode = if external_lfs { "--ff-only" } else { "--ff" };
+    command.args(["-c", "rerere.enabled=false", "merge", "--strategy=ort", mode, "--no-edit",
         "--no-stat", "--no-gpg-sign", "--no-autostash", "--no-overwrite-ignore", "-m"]);
     command.arg(format!("Merge local branch '{source}' into {current}")).arg(tip);
     command.env("GIT_MERGE_AUTOEDIT", "no").env("GIT_ALLOW_PROTOCOL", "");
@@ -99,7 +153,7 @@ mod tests {
     #[test]
     fn preflight_uses_only_pinned_oids_and_refuses_conflicts() {
         let f = Fake::new(vec![(1, "CONFLICT")]);
-        assert!(preflight(&f, Path::new("repo"), OID, OID).is_err());
+        assert!(preflight(&f, Path::new("repo"), OID, OID, false).is_err());
         assert_eq!(*f.calls.lock().unwrap(), vec![vec!["merge-tree", "--write-tree", OID, OID].into_iter().map(str::to_owned).collect::<Vec<_>>()]);
     }
 
@@ -117,14 +171,28 @@ mod tests {
                 Ok((0, OID.into()))
             }
         }
-        let why = preflight(&DifferentSettings, Path::new("repo"), OID, OID).unwrap_err();
+        let why = preflight(&DifferentSettings, Path::new("repo"), OID, OID, false).unwrap_err();
         assert!(why.contains("conflictos"));
+    }
+
+    #[test]
+    fn lfs_fast_forward_pins_the_same_overrides_in_both_commands() {
+        let f = Fake::new(vec![(0, OID)]);
+        preflight(&f, Path::new("repo"), OID, OID, true).unwrap();
+        let mut command = Command::new("git");
+        configure(&mut command, "main", "topic", OID, true);
+        let args = command.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>();
+        assert!(args.contains(&"--ff-only") && !args.contains(&"--ff"));
+        for setting in ["filter.lfs.clean=", "filter.lfs.smudge=", "filter.lfs.process=", "filter.lfs.required=true"] {
+            assert!(args.windows(2).any(|pair| pair == ["-c", setting]));
+            assert!(f.calls.lock().unwrap()[0].windows(2).any(|pair| pair == ["-c", setting]));
+        }
     }
 
     #[test]
     fn configured_merge_is_noninteractive_and_pins_the_tip() {
         let mut command = Command::new("git");
-        configure(&mut command, "main", "topic", OID);
+        configure(&mut command, "main", "topic", OID, false);
         let args = command.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>();
         assert_eq!(args.last(), Some(&OID));
         for option in ["--strategy=ort", "--ff", "--no-edit", "--no-gpg-sign", "--no-autostash", "--no-overwrite-ignore"] {

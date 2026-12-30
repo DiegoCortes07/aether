@@ -510,6 +510,56 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
 }
 
 #[test]
+fn resumed_chat_turn_omits_system_rules_while_fresh_and_fallback_turns_include_them() {
+    let body = format!(r#"
+        fs.appendFileSync(__dirname + '/stdin.log', JSON.stringify({{input, resumed: argv.includes('resume')}}) + '\n');
+        emit({{type:'thread.started', thread_id:'{THREAD_ID}'}});
+        if (argv.includes('resume') && input.includes('FORCE_RESUME_FAIL')) {{
+            emit({{type:'turn.failed', error:{{message:'session expired'}}}});
+        }} else {{
+            msg('m', 'ok');
+            done();
+        }}
+    "#);
+    let (runner, dir) = fake(&body);
+
+    // Turn 1 (fresh chat thread): must send req.system + req.prompt.
+    let mut turn1 = request(&config(), 20, Duration::from_secs(20));
+    turn1.prompt = "primer turno";
+    let first_session = NativeSession::new(None);
+    runner.run_chat(&turn1, &AtomicBool::new(false), &|_| {}, &first_session).unwrap();
+    assert_eq!(first_session.observed().as_deref(), Some(THREAD_ID));
+
+    // Turn 2 (resumed chat thread): must omit req.system and send only req.prompt.
+    let mut turn2 = request(&config(), 20, Duration::from_secs(20));
+    turn2.prompt = "segundo turno";
+    let resumed_session = NativeSession::new(first_session.observed());
+    runner.run_chat(&turn2, &AtomicBool::new(false), &|_| {}, &resumed_session).unwrap();
+    assert_eq!(resumed_session.observed().as_deref(), Some(THREAD_ID));
+
+    // Turn 3 (resume fails, then retries fresh via run_native fallback):
+    // failed resume omits req.system, fresh fallback includes req.system again.
+    let mut turn3_resume = request(&config(), 20, Duration::from_secs(20));
+    turn3_resume.prompt = "FORCE_RESUME_FAIL";
+    let failing_session = NativeSession::new(Some(THREAD_ID.to_owned()));
+    assert!(runner.run_chat(&turn3_resume, &AtomicBool::new(false), &|_| {}, &failing_session).is_err());
+
+    let mut turn3_fallback = request(&config(), 20, Duration::from_secs(20));
+    turn3_fallback.prompt = "tercer turno recuperado";
+    runner.run_native(&turn3_fallback, &AtomicBool::new(false), &|_| {}).unwrap();
+
+    let entries: Vec<Value> = std::fs::read_to_string(dir.0.join("stdin.log")).unwrap().lines()
+        .map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0], json!({"input": "REGLAS DEL SISTEMA\n\nprimer turno\n", "resumed": false}));
+    assert_eq!(entries[1], json!({"input": "segundo turno\n", "resumed": true}),
+        "resumed Codex turn must omit req.system");
+    assert_eq!(entries[2], json!({"input": "FORCE_RESUME_FAIL\n", "resumed": true}));
+    assert_eq!(entries[3], json!({"input": "REGLAS DEL SISTEMA\n\ntercer turno recuperado\n", "resumed": false}),
+        "fresh fallback after failed resume must include req.system");
+}
+
+#[test]
 fn non_uuid_thread_started_and_uuid_assistant_ids_do_not_create_a_saved_session() {
     let body = format!(
         "emit({{type:'thread.started',thread_id:'thread-name-not-a-uuid'}}); msg('{ASSISTANT_ID}','not a transport id'); done();"

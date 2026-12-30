@@ -40,7 +40,7 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 
 `run` debe ser 32 hex minúsculas, `commit`/`source_sha` 40 hex minúsculas y `epoch` debe coincidir con el dueño guardado. `project` debe ser un ID permitido de 64 hex minúsculas y `destination` la identidad exacta de la máquina. El nodo admite únicamente `attempt: 1`, sin reintentos, gasto ni efectos externos. El límite de inactividad se admite solo cuando receta y permiso coinciden exactamente en `idleSecs: 900`; el formato legado con ambos valores ausentes conserva el comportamiento anterior.
 
-`sources` responde solo de proyectos permitidos por la política de esa cuenta, y también existe en la cuenta de agente. Solo un commit de `mirror` sirve como base de un envío; uno de `sent` puede arrancar un trabajo y nada más. La respuesta no reserva nada: el inicio vuelve a comprobar el commit.
+`sources` responde solo de proyectos permitidos por la política de esa cuenta, y también existe en la cuenta de agente. Tanto un commit de `mirror` como una importación previa verificada de `sent` (misma máquina, rol y proyecto con `allowImport: true`) pueden servir como base incremental de un envío `put`. La respuesta no reserva nada: el inicio vuelve a comprobar el commit.
 
 `log` devuelve como mucho 256 KiB, en líneas completas y sin caracteres de control, y `cut` dice si falta el principio. Es texto del proyecto y de sus herramientas: puede contener cualquier cosa que imprimieran, no prueba el resultado y el cliente lo muestra como cita. Exige la identidad completa del intento, su recibo final y el permiso vigente.
 
@@ -49,7 +49,8 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 ## Inicio y recuperación
 
 - El run debe pasar `Run::validate` y traer una aprobación vigente sobre los bytes exactos de `spec`.
-- La receta debe tener exactamente un paso `cwd: "."`, `run: ["node", "scripts/verify.mjs", "full"]` o su variante fija `release`; la política del proyecto debe habilitarla.
+- La receta debe tener exactamente un paso `cwd: "."`, `run: ["node", "scripts/verify.mjs", "full"]`, `release`, `release-windows` o `deliver`; la política del proyecto debe habilitarla (`deliver` exige `full`, `release` y `releaseWindows` activos a la vez, sin cambiar el esquema de `policy.json`). Cuando `/usr/bin/x86_64-w64-mingw32-gcc` está disponible, `hello` anuncia la capacidad `deliver_dual`.
+- La receta `deliver` ejecuta en un único intento, checkout, presupuesto y recibo la secuencia `full_loopback_probe` -> `npm_install` -> `cargo_fetch_0..4` -> `verify_full` -> limpieza segura de `target/debug` -> `verify_release` -> `verify_release_windows`, valida los diez binarios (cinco ELF Linux + cinco PE x64 Windows comprobados con `valid_exe`, fallando si cualquiera falta o supera 128 MiB) y los sella juntos en `evidence/outputs.json` para `storage` y `recv`.
 - El origen debe ser un repositorio bare completo, local y dedicado que contenga el SHA completo. Cada copia usa un `.git` nuevo y una revisión fija, sin enlaces duros, ramas, remotos, hooks ni configuración heredados.
 - Se reconstruyen los objetos alcanzables desde ese commit, incluidos sus antecesores. Una rama distinta que comparta el mismo paquete Git no debe aparecer ni siquiera como objetos sin referencia. Para un envío incremental se importa del espejo solo el historial de la base aprobada. El nodo descarta la copia privada provisional antes de entregar la carpeta y no modifica el espejo.
 - Reserva espacio para la copia provisional y el historial reconstruido a la vez. Este filtro delimita la copia de Git; **no** oculta por sí solo otros archivos que pueda leer la cuenta de Linux.

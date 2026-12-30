@@ -57,6 +57,8 @@ El plegado cambia solo la presentación. `/copy`, `/export` y el historial no us
 
 Cuando una tarjeta espera una decisión, lee su texto y las consecuencias que enumera antes de elegir. La selección de mensaje o una cita no responde esa tarjeta. **Enter** puede elegir la opción resaltada; usa las teclas que aparecen en la tarjeta si deseas otra respuesta. Una respuesta por voz no concede permisos: consulta [voz](aether-voz.md).
 
+Las [preguntas que Aether te hace](aether-tui.md#cuando-aether-te-pregunta) cuando tu petición es ambigua no son tarjetas: responderlas no autoriza nada.
+
 ## Más información
 
 - [Navegación y foco del TUI](aether-tui.md)
