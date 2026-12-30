@@ -1,6 +1,7 @@
 use super::*;
 use super::super::{tests::{git, lab, Cloud}, Work};
 use crate::aether::{compute::machines::Role, workspace::SystemRunner};
+use crate::{model::{Agent, AgentEvent, Kind}, store::EventStore};
 use std::fs;
 
 const AGENT: &[(&str, &str, Role, &[(&str, &str)])] = &[("nube", "nube.invalid", Role::Agent, &[("claude", "opus")])];
@@ -31,6 +32,7 @@ fn the_work_of_an_agent_arrives_in_a_branch_and_the_folder_of_the_person_stays_a
     let report = tell(&cloud, &db, &r, false);
     let landed = report.landed.unwrap();
     assert!(report.ok);
+    assert_eq!(report.output.as_deref(), Some("Arreglé el 'parser'.\nFalta probarlo."));
     for text in ["Claude", "Cambió 2 archivos", &landed.plan.branch, "Dice, sin comprobar: «Arreglé el 'parser'. Falta probarlo.»",
         &format!("/merge {}", landed.plan.slug)] {
         assert!(report.text.contains(text), "{text}: {}", report.text);
@@ -200,8 +202,78 @@ fn an_agent_without_changes_or_without_success_leaves_no_branch() {
     let r = finish(&cloud, &mut db, &Work::agent(None, "Mira otra vez").unwrap(), "failed");
     let report = tell(&cloud, &db, &r, false);
     assert!(!report.ok && report.text.contains("falló tras") && report.text.contains("Error que dio: «API Error: 401"), "{}", report.text);
-    assert!(!report.text.contains("sk-proj-abc"), "{}", report.text);
+    assert!(!report.text.contains("sk-proj-abc") && !report.text.contains("No pude leer el motivo"), "{}", report.text);
+    let output = report.output.unwrap();
+    assert!(output.starts_with("API Error: 401 · clave ") && !output.contains("sk-proj-abc"), "{output}");
     assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
+}
+
+/// A model that is not told promises to bring the reason later, and it never comes.
+#[test]
+fn a_reason_that_cannot_be_read_is_said_to_be_missing() {
+    let (cloud, mut db) = lab(AGENT);
+    let mut r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "failed");
+    cloud.silent.borrow_mut().push("agent_answer");
+    cloud.seen.take();
+    let report = tell(&cloud, &db, &r, false);
+    assert!(report.text.ends_with("\nNo pude leer el motivo: la máquina no entregó su último mensaje; cuando responda, pide el resultado otra vez. Código de salida: 1."), "{}", report.text);
+    assert_eq!(report.output.as_deref(), Some(""));
+    assert_eq!(cloud.seen.borrow().len(), 3, "a connection that was cut is tried again");
+
+    cloud.silent.take();
+    *cloud.answer.borrow_mut() = "";
+    let text = tell(&cloud, &db, &r, false).text;
+    assert!(text.ends_with("\nNo pude leer el motivo: el agente no dejó ningún mensaje de error. Código de salida: 1."), "{text}");
+    // Its last words may say nothing of the failure, and a signal leaves no code.
+    *cloud.answer.borrow_mut() = "Voy a mirar el parser.";
+    cloud.then(0, "completed");
+    r.receipt.as_mut().unwrap()["exit_code"] = json!(null);
+    let text = tell(&cloud, &db, &r, false).text;
+    assert!(text.contains("\nDice, sin comprobar: «Voy a mirar el parser.»\nNo pude leer el motivo: ") && text.contains(". No hay código de salida: "), "{text}");
+
+    let (cloud, mut db) = lab(BUILD);
+    cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    let r = finish(&cloud, &mut db, &Work::Build { level: "full" }, "failed");
+    let text = tell(&cloud, &db, &r, false).text;
+    assert!(text.contains("\nNo pude leer el motivo: su registro está vacío. Código de salida: 1."), "{text}");
+    cloud.silent.borrow_mut().push("log");
+    let report = tell(&cloud, &db, &r, false);
+    assert!(report.text.contains("\nNo pude leer el motivo: la máquina no entregó su registro; cuando responda, pide el resultado otra vez. Código de salida: 1."), "{}", report.text);
+    assert_eq!(report.output.as_deref(), Some(""));
+}
+
+#[test]
+fn what_an_agent_did_before_it_failed_is_for_the_model_and_not_for_the_chat() {
+    let (cloud, mut db) = lab(AGENT);
+    *cloud.answer.borrow_mut() = "API Error: 401";
+    let r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "failed");
+    let events = EventStore::new(8);
+    for (run, text) in [(r.id(), "Leo el parser"), ("otro", "De otro encargo")] {
+        let mut said = AgentEvent::new(Agent::Claude, format!("cloud-{run}"), 1, Kind::Message);
+        said.text = Some(text.into());
+        events.push(said);
+    }
+    let mut ran = AgentEvent::new(Agent::Claude, format!("cloud-{}", r.id()), 2, Kind::ToolStart);
+    ran.detail = Some("cargo check".into());
+    events.push(ran);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let told = cloud.with(|io| {
+        let live = Io { events: Some(&events), say: io.say, now: io.now, wait: io.wait, request: io.request };
+        report(&db, &repo, &r, Some("main"), false, &live)
+    }).unwrap();
+    assert_eq!(told.output.as_deref(), Some("Leo el parser\ncargo check\nAPI Error: 401"));
+    assert!(!told.text.contains("Leo el parser") && !told.text.contains("cargo check"), "{}", told.text);
+}
+
+#[test]
+fn the_model_reads_the_end_of_an_output_without_its_colours_or_its_secrets() {
+    let log: String = (1..=60).map(|n| format!("línea {n}\n\n")).collect();
+    // A secret with a colour inside looks like one only once the colour is gone.
+    let shown = last_lines(&format!("{log}clave \u{1b}[1msk-proj-{}\u{1b}[0m{}\r\n", "abcdefghijklmnop", "qrstuvwxyz"));
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!((lines.len(), lines[0]), (OUTPUT_LINES, "línea 22"));
+    assert!(lines[OUTPUT_LINES - 1].starts_with("clave ") && !shown.contains("sk-proj-abc") && !shown.contains("qrstuvwxyz"), "{shown}");
+    assert_eq!(last_lines(" \n\n"), "");
 }
 
 #[test]
@@ -234,6 +306,10 @@ fn a_failed_check_says_which_step_failed_and_why() {
         assert!(report.text.contains(text), "{text}: {}", report.text);
     }
     assert!(!report.text.contains("ok formato") && settled(&db, &r));
+    // The model reads the end of the log whole, with what the line of the chat leaves out.
+    let output = report.output.unwrap();
+    assert!(output.starts_with("== pruebas\ntest a::b ... ok\n")
+        && output.ends_with("\nok formato\nFALLÓ pruebas\nno ejecutado paquetes\nTests fallidos: a::c"), "{output}");
 
     *cloud.states.borrow_mut() = vec![(0, "running")];
     let r = finish(&cloud, &mut db, &Work::Build { level: "full" }, "completed");
@@ -257,7 +333,9 @@ fn a_job_the_machine_lost_is_told_apart_from_a_cancelled_one() {
     cloud.then(0, "lost");
     let r = cloud.run(&mut db, &Work::agent(None, "Mira").unwrap());
     assert_eq!(r.outcome, Some(Outcome::Cancelled));
-    let text = |lost| tell(&cloud, &db, &r, lost).text;
-    assert!(text(true).contains("la máquina se reinició o lo perdió") && text(false).contains("se canceló"));
+    let (lost, stopped) = (tell(&cloud, &db, &r, true), tell(&cloud, &db, &r, false));
+    assert!(lost.text.contains("la máquina se reinició o lo perdió") && stopped.text.contains("se canceló"));
+    assert!(lost.output.is_some() && stopped.output.is_none(), "the model goes on from the first one only");
+    for text in [&lost.text, &stopped.text] { assert!(!text.contains("No pude leer el motivo"), "{text}"); }
     assert!(settled(&db, &r));
 }

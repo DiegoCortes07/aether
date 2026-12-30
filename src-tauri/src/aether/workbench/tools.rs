@@ -251,6 +251,7 @@ impl Aether {
         if let Err(why) = w.pause("pausado por el usuario") { return self.refuse(TOOL, &why); }
         self.entry(&memory, &w.id, EntryKind::Pause, None, None, "pausado por el usuario");
         if !self.store(&memory, &w) { return self.refuse(TOOL, "no pude guardar la pausa"); }
+        self.workbenches.origins().remove(&w.id);
         ToolOutcome::Result(format!("Encargo {} en pausa. {}Reanúdalo con workbench_resume.", w.id, w.in_flight.as_deref().map(|m| format!("La misión {m} sigue en curso (stop_agent la detiene). ")).unwrap_or_default()))
     }
 
@@ -263,6 +264,7 @@ impl Aether {
         if let Err(why) = w.cancel() { return self.refuse(TOOL, &why); }
         self.entry(&memory, &w.id, EntryKind::Stop, None, None, "cancelado por el usuario");
         if !self.store(&memory, &w) { return self.refuse(TOOL, "no pude guardar la cancelación"); }
+        self.workbenches.origins().remove(&w.id);
         ToolOutcome::Result(format!("Encargo {} cancelado: no lanzaré más misiones. {}", w.id, w.in_flight.as_deref().map(|m| format!("La misión {m} sigue en curso; para pararla usa stop_agent.")).unwrap_or_default()))
     }
 
@@ -446,6 +448,7 @@ impl Aether {
                     if let Some(remaining) = quota.remaining(agent) { w.quota_start.entry(name.to_owned()).or_insert(100.0 - remaining); }
                 }
                 memory.workbench_update(&w, ORIGIN, now)?;
+                self.workbenches.origins().insert(id.clone(), self.waits.origin(w.conversation.as_ref()));
                 self.entry(memory, id, EntryKind::Start, None, None, &format!("{} · {}", clean(&w.objective, 600), wb::describe(&w.limits)));
                 self.write_report(memory, &w);
                 drop(held);
@@ -473,6 +476,7 @@ impl Aether {
                 }
                 w.resume()?;
                 memory.workbench_update(&w, ORIGIN, now)?;
+                self.workbenches.origins().insert(id.clone(), self.waits.origin(w.conversation.as_ref()));
                 self.entry(memory, id, EntryKind::Note, None, None, "encargo reanudado por el usuario");
                 self.write_report(memory, &w);
                 let wake = w.wants_wake();

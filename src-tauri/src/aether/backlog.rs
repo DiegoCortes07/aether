@@ -1586,7 +1586,8 @@ impl OwnedToolGate {
             Self::Normal => true,
             Self::LocalSources(_) => name == "read_file",
             Self::MessageThenSearch(_) => handoff_tool(name),
-            Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
+            // What a turn waits for, or left running, changes nothing either (`native_turn::TURN_TOOLS`).
+            Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name) || matches!(name, native_turn::WAIT_FOR | native_turn::BACKGROUND_STATUS),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
                 (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
             Self::PairNoMoreLaunches => name != super::batch::TOOL && !LAUNCH_TOOLS.contains(&name),
@@ -2041,6 +2042,13 @@ impl Aether {
         *self.backlog.lock().unwrap() = None;
         self.drop_unlaunched();
         self.publish_tasks(Vec::new());
+    }
+
+    /// A turn nobody wrote begins (`waits.rs`), so no question is open: what still waits behind one that expired is set
+    /// aside, as the next message would. What was already aside stays for the user.
+    pub(super) fn close_expired_backlog(&self) {
+        let closed = self.backlog.lock().unwrap().as_ref().map(|backlog| backlog.question.clone());
+        if closed.is_some() { self.set_backlog_aside(closed.as_deref()); }
     }
 
     /// The plan of a new message: what it asks for, after what the ones before it left for when the same is asked again.

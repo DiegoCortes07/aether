@@ -114,6 +114,8 @@ fn words(tool: &str) -> Option<Said> {
         "aether_edits_on" => plain(["Activando", "Activé", "activar"], "la edición de archivos"),
         "project_process" => plain(PREPARE, "una tarea del proyecto"),
         "aether_project_process" => plain(START, "una tarea del proyecto"),
+        "background_status" => plain(CHECK, "lo que quedó en marcha"),
+        "wait_for" => plain(["Dejando", "Dejé", "dejar"], "una espera en marcha"),
         "run_command" => said(PREPARE, "un comando", "un comando en {}", "", Path),
         "aether_run" => said(["Ejecutando", "Ejecuté", "ejecutar"], "un comando", "{}", "", Words),
         "git_status" => said(CHECK, "el estado de git", "el estado de git en {}", "", Path),

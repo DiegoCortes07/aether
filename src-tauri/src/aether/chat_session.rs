@@ -14,6 +14,8 @@ pub(super) struct ChatBinding {
     slot: String,
     scope: i64,
     turn: i64,
+    /// Where what the session has not seen ends (`take_chat_session_delta`).
+    before: i64,
     /// The exact claim is kept only so a caller that proves no provider dispatch occurred can put it back.
     claimed_cursor: Option<crate::persistence::ChatSessionCursor>,
     pub session: Arc<NativeSession>,
@@ -86,8 +88,10 @@ impl Aether {
         // fingerprint so any rule change forces a fresh CLI thread instead of reusing a stale one,
         // while keeping `scope` identical across providers so parked cross-provider cursors survive switches.
         let (slot, mut fingerprint) = slot_for(fingerprint, provider, model, engine_rules_hash(provider, caps));
+        // A turn nobody wrote has no line of its own: the session is given all that was said since it last answered.
+        let before = self.waits.boundary().unwrap_or(turn);
         let previous = memory.take_chat_session_delta(
-            &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
+            &conversation, &slot, scope, turn, before, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
         let claimed_cursor = previous.filter(|cursor| valid_for(provider, &cursor.session_id));
         let resume = claimed_cursor.as_ref().map(|cursor| cursor.session_id.clone());
@@ -102,7 +106,7 @@ impl Aether {
             // Claiming the cursor precedes lease acquisition. A miss proves no provider request
             // can have happened in this turn; restore only the exact still-current claim.
             if let Some(cursor) = &claimed_cursor {
-                let _ = memory.restore_chat_session_cursor(&conversation, &slot, scope, turn, cursor);
+                let _ = memory.restore_chat_session_cursor(&conversation, &slot, scope, turn, before, cursor);
             }
             return None;
         };
@@ -111,7 +115,7 @@ impl Aether {
         session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
             lease,
-            memory, conversation, provider: provider.to_owned(), slot, scope, turn, claimed_cursor,
+            memory, conversation, provider: provider.to_owned(), slot, scope, turn, before, claimed_cursor,
             session: Arc::new(session),
         })
     }
@@ -194,7 +198,7 @@ impl Drop for ChatBinding {
         if std::thread::panicking() { return; }
         if let Some(cursor) = &self.claimed_cursor {
             let _ = self.memory.restore_chat_session_cursor(
-                &self.conversation, &self.slot, self.scope, self.turn, cursor,
+                &self.conversation, &self.slot, self.scope, self.turn, self.before, cursor,
             );
         }
     }

@@ -178,8 +178,9 @@ impl Aether {
         let delivery = super::first_task::submit_checked(term.as_ref(), &self.assistant, id, &launch, owner.clone(), &q.message,
             &before, drawn.as_deref(), at, super::first_task::Pace::of(self.task_wait),
             &|s| super::first_task::asks_now(&q.target.agent, s), &cancelled, &mut || {}, &exact);
-        if delivery.sent() { Ok("Envié la pregunta al agente de esa misión; aún no consta una respuesta.".into()) }
-        else { Err("No pude confirmar el envío de la pregunta; puede quedar texto en la entrada. Revisa la terminal.".into()) }
+        if !delivery.sent() { return Err("No pude confirmar el envío de la pregunta; puede quedar texto en la entrada. Revisa la terminal.".into()); }
+        let awaited = self.await_answer(self.origin(), id, at).map(|awaited| format!(" {awaited}")).unwrap_or_default();
+        Ok(format!("Envié la pregunta al agente de esa misión; aún no consta una respuesta.{awaited}"))
     }
 
     pub(super) fn mission_followups_tool(&self, call: &Call, budget: usize) -> ToolOutcome {

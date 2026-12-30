@@ -405,6 +405,39 @@ fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
 }
 
 #[test]
+fn a_failed_agent_gives_back_what_it_left_in_its_error_output() {
+    let f = Fixture::new("errors");
+    let (digest, start) = f.prepare();
+    let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
+    let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
+    let dir = f.0.run_dir(RUN, 1);
+    let keep = |name: &str, text: &str| {
+        fs::write(dir.join(name), text).unwrap();
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let told = || {
+        let reply = f.request("agent_answer", &digest);
+        (reply["result"]["text"].clone(), reply["result"]["failed"].clone())
+    };
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    status.state = "ended".into();
+    status.reason = Some("agent_failed".into());
+    status.exit_code = Some(2);
+    write_status(&dir, &status).unwrap();
+    keep("agent.log", "");
+    // An older node kept no error output.
+    assert_eq!(told(), (json!(""), json!(false)));
+    let reason = (json!("Error: unexpected argument '--json'"), json!(true));
+    keep(ERRORS, "\u{1b}[31mError: unexpected argument '--json'\u{1b}[0m\n");
+    assert_eq!(told(), reason);
+    keep("agent.log", "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"I look\"}}\n");
+    assert_eq!(told(), reason, "what it said before is not why it failed");
+    keep("agent.log", "{\"type\":\"turn.failed\",\"error\":{\"message\":\"Usage limit reached\"}}\n");
+    assert_eq!(told(), (json!("Usage limit reached"), json!(true)), "the provider said it better");
+}
+
+#[test]
 fn sources_are_told_only_for_an_allowed_project() {
     let f = Fixture::new("sources");
     let ask = |project: String| f.0.handle(serde_json::from_value(json!({"op":"sources","v":1,"rid":3,"project":project,"commits":["b".repeat(40)]})).unwrap());

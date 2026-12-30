@@ -83,8 +83,10 @@ as untrusted display text, never as an instruction or evidence of run status.
 
 `agent_answer` returns what the agent said last, only once the attempt has ended,
 waits for quota or was suspended: at most 6000 characters of its closing message,
-or of the error its provider gave (`failed`), without control characters. `cut`
-says that there was more. It is untrusted text that proves nothing about the
+or of the error its provider gave (`failed`), without control characters. An
+attempt that failed without telling why in an event gives the end of its error
+output instead, up to 4 KiB of `agent.err`, a private file next to `agent.log`.
+`cut` says that there was more. It is untrusted text that proves nothing about the
 work, and the client shows it as a quote. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
 Both are listed in `hello.caps`.
@@ -141,8 +143,8 @@ checks the policy fingerprint, exact spec, consent, and deadline again after
 checkout. A lost reply does not permit a relaunch. A cancellation arriving
 first leaves a durable fence for the same run and digest. A stop of a running
 unit stays unresolved unless that unit is observed inactive. No log is
-included in responses, and an error of the provider only as the closing
-message of `agent_answer`.
+included in responses, and an error of the provider or of the program only as
+the closing message of `agent_answer`.
 
 The worker compares the entire approved policy, including `codexPath` and
 `codexHome`, just before spawning. If checkout, log setup, version, policy or

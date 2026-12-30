@@ -1,6 +1,6 @@
 //! Bind the user's approval to the actual project, executable and script.
 use super::{command::Recipe, git::Action, Kind, TOOL};
-use crate::aether::{background, clean, cloud_policy, record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
+use crate::aether::{background, clean, cloud_policy, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome};
 use crate::opencode_process::ManagedChild;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -13,6 +13,20 @@ pub(in crate::aether) struct Plan {
     executable: PathBuf,
     fingerprint: Vec<u8>,
     git: Option<super::git::Snapshot>,
+    /// Whether the model goes on with the request when a server answers and when it ends (`waits.rs`).
+    follows: bool,
+}
+
+/// What the card says of when the model comes back and of who reads what the process writes. Nothing of Git, whose output
+/// no model reads.
+pub(super) fn afterwards(kind: Kind, leave: bool, follows: bool) -> Option<&'static str> {
+    match kind {
+        Kind::Git | Kind::Wait => None,
+        _ if leave => Some("Se queda en marcha y el chat solo muestra su estado. Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
+        _ if !follows => Some("Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
+        Kind::Server => Some("Cuando empiece a responder, o si se cae, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste."),
+        Kind::Build => Some("Cuando termine, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste."),
+    }
 }
 
 impl Plan {
@@ -38,7 +52,8 @@ impl Plan {
         let executable = recipe.resolve(&project)?;
         let fingerprint = recipe.fingerprint(&folder)?;
         let git = recipe.git.as_ref().map(|action| super::git::inspect(chat.runner.as_ref(), &project, action)).transpose()?;
-        Ok(Self { project, folder, conversation, recipe, executable, fingerprint, git })
+        let follows = !recipe.leave && chat.goes_on_alone();
+        Ok(Self { project, folder, conversation, recipe, executable, fingerprint, git, follows })
     }
 
     pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
@@ -98,6 +113,7 @@ impl Plan {
         if self.recipe.kind == Kind::Server {
             notes.push("El servidor puede exponer archivos o puertos según su configuración. Usa /processes para verlo y /kill para detenerlo.");
         }
+        notes.extend(afterwards(self.recipe.kind, self.recipe.leave, self.follows));
         notes
     }
 }
@@ -182,20 +198,29 @@ impl Aether {
             pid
         };
         let started = format!("Inicié {} · PID {pid} · {}. {}", task.kind.label(), task.title, task.controls());
-        ticket.step(&format!("{} · PID {pid}", task.id()));
+        // The list this goes to tells the model that every job opens a turn when it ends (`background::Jobs::world_text`).
+        let left = if plan.recipe.leave { " · se deja en marcha: nada de él te abre un turno" } else { "" };
+        ticket.step(&format!("{} · PID {pid}{left}", task.id()));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: started.clone() });
         let engine = self.me.get().cloned().unwrap_or_default();
         let sink = self.sink.clone();
-        let owner = plan.conversation.clone();
+        let follows = plan.follows;
+        // Nobody may count on a turn of one whose news are only lines (`waits::State::following`).
+        let mut origin = if follows { self.origin() } else { self.origin().resting() };
         std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
-            let result = task.wait();
+            let line = |state: &str| format!("{} · {}: {state}.", task.id(), task.title);
+            let result = task.wait(|state| {
+                let output = follows.then(|| task.output());
+                Aether::arrive(&engine, &sink, &memory, &origin, line(state), output.as_deref());
+                if follows { origin = origin.up(&engine); }
+            });
             let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
-            let reason = result.unwrap_or_else(|why| why);
-            let text = format!("{} · {}: {reason}.", task.id(), task.title);
+            // One the user stopped leaves nothing to go on with.
+            let output = (follows && !task.stopping()).then(|| task.last_words());
+            let text = line(&result.unwrap_or_else(|why| why));
             drop(task);
             drop(ticket);
-            let _ = record_turn(&memory, Some(&owner), "aether", &text, crate::collector::now_ms());
-            Aether::emit_background_notice(&engine, &sink, Some(&owner), text);
+            Aether::arrive(&engine, &sink, &memory, &origin, text, output.as_deref());
         }).map_err(|_| format!("Detuve el proceso recién creado (PID {pid}): no pude supervisarlo."))?;
         Ok(started)
     }

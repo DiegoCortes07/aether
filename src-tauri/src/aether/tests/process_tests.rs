@@ -15,6 +15,25 @@ fn process_controls_remain_available_while_chat_is_busy_and_do_not_consult_a_mod
     assert!(r.prompts().is_empty());
 }
 
+/// The chat as the terminal runs it: it reads the events of the engine, and lets the model go on by itself.
+fn in_terminal(r: &Rig) -> console_queue::Receiver {
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    r.aether.console_events()
+}
+
+/// The line a process leaves in the chat when it answers or ends.
+fn line_says(console: &console_queue::Receiver, end: &str) -> bool {
+    console.try_iter().any(|message| matches!(message, ConsoleMessage::BackgroundSay(text) if text.starts_with("p1 · ") && text.ends_with(end)))
+}
+
+/// The card the terminal shows for the question that waits.
+fn shown_card(console: &console_queue::Receiver) -> Vec<ConfirmPart> {
+    console.try_iter().find_map(|message| match message {
+        ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Confirm { parts, .. }, .. }) => Some(parts),
+        _ => None,
+    }).unwrap()
+}
+
 fn project_chat(command: &str) -> (Rig, TempRepo) {
     project_chat_with(command, |_| Arc::new(workspace::SystemRunner))
 }
@@ -78,13 +97,15 @@ fn isolated_git_chat(command: &str) -> (Rig, TempRepo) {
     })
 }
 
-fn wait_for_git(r: &Rig) {
-    let until = std::time::Instant::now() + Duration::from_secs(8);
-    while r.aether.process_indicator().is_some() {
-        assert!(std::time::Instant::now() < until, "Git did not finish");
+fn until(what: &str, done: impl Fn() -> bool) {
+    let limit = std::time::Instant::now() + Duration::from_secs(8);
+    while !done() {
+        assert!(std::time::Instant::now() < limit, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+fn wait_for_git(r: &Rig) { until("Git did not finish", || r.aether.process_indicator().is_none()); }
 
 fn selected_files_chat(command: &str, message: Option<&str>) -> (Rig, TempRepo) {
     let (r, repo) = isolated_git_chat(command);
@@ -476,6 +497,7 @@ fn explicit_delegation_and_development_requests_keep_the_mission_path() {
 #[test]
 fn a_confirmed_server_runs_without_an_agent_and_can_be_stopped_by_the_user() {
     let (r, repo) = project_chat("node server.js");
+    let console = in_terminal(&r);
     std::fs::write(repo.repo.join("server.js"), "console.log('READY'); setTimeout(() => {}, 60000);").unwrap();
     let ask = r.aether.say("Levanta el servidor de este proyecto con node server.js").unwrap().reply;
     assert!(ask.contains("node server.js") && r.aether.question_expires().is_some(), "{ask}");
@@ -486,15 +508,160 @@ fn a_confirmed_server_runs_without_an_agent_and_can_be_stopped_by_the_user() {
     assert!(started.contains("PID") && started.contains("/kill p1"), "{started}");
     assert!(r.aether.say("/processes").unwrap().reply.contains("node server.js"));
     assert!(r.aether.say("mata el servidor").unwrap().reply.contains("p1"));
-    let until = std::time::Instant::now() + Duration::from_secs(8);
-    while r.aether.process_indicator().is_some() {
-        assert!(std::time::Instant::now() < until, "the process did not stop");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    until("the process did not stop", || r.aether.process_indicator().is_none());
+    // The user stopped it: its line is all that comes of it.
+    until("its line did not arrive", || line_says(&console, ": cancelado por el usuario."));
+    assert!(!r.aether.wake_due());
     let audit = r.memory.audit_list(100);
     assert!(audit.iter().any(|a| a.action_kind == "aether_project_process" && a.approved_by_user));
     assert!(!audit.iter().any(|a| a.action_kind.contains("spawn") || a.action_kind.contains("dispatch")));
     assert_eq!(r.prompts().len(), 1);
+}
+
+const READS: &str = "el modelo de este chat lee las últimas líneas de su salida";
+
+/// The desktop's window shows the line and nothing else, so its card promises no more.
+#[test]
+fn without_a_terminal_the_card_promises_no_turn_of_its_own_and_none_opens() {
+    let (r, repo) = project_chat("node server.js");
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    std::fs::write(repo.repo.join("server.js"), "process.exitCode = 3;").unwrap();
+    r.aether.say("Levanta el servidor de este proyecto con node server.js").unwrap();
+    let shown = |text: &str| r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { parts, .. } if parts.iter().any(|part| part.text.contains(text))));
+    assert!(!shown(READS) && shown("Si preguntas por él, el modelo puede leer las últimas líneas de su salida"));
+    r.aether.say("sí").unwrap();
+    until("its line did not arrive", || r.says().iter().any(|text| text.ends_with(": terminó con código 3.")));
+    assert!(!r.aether.wake_due());
+}
+
+/// What the card says happens: the process outlives the answer, and its end brings the model back with no message of the
+/// user's.
+#[test]
+fn a_process_that_falls_by_itself_brings_the_model_back_with_the_request_and_its_last_lines() {
+    const ASK: &str = "Levanta el servidor de este proyecto con node server.js y dime si falla";
+    let (r, repo) = project_chat("node server.js");
+    let console = in_terminal(&r);
+    std::fs::write(repo.repo.join("server.js"), "console.log('PORT 3000'); console.error('Error: listen EADDRINUSE'); process.exitCode = 3;").unwrap();
+    r.aether.say(ASK).unwrap();
+    let card = shown_card(&console);
+    assert!(card.iter().any(|part| part.text.contains(READS)), "{card:?}");
+    assert!(!r.aether.wake_due());
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Falló: el puerto 3000 ya está en uso."}"#.to_owned()]);
+    r.aether.say("sí").unwrap();
+    until("the end of the process woke nobody", || r.aether.wake_due());
+    let written = |r: &Rig| r.aether.history().into_iter().filter(|turn| turn.role == "user").count();
+    let (asked, before) = (r.prompts().len(), written(&r));
+    assert_eq!(r.aether.wake().unwrap().reply, "Falló: el puerto 3000 ya está en uso.");
+    let prompts = r.prompts();
+    assert_eq!((prompts.len(), written(&r)), (asked + 1, before));
+    for part in [ASK, "\n- p1 · node server.js", ": terminó con código 3.\n", "  | PORT 3000\n", "  | Error: listen EADDRINUSE\n", waits::WAKE] {
+        assert!(prompts[asked].contains(part), "{part}: {}", prompts[asked]);
+    }
+    assert!(!r.aether.wake_due());
+}
+
+/// It names its address again and again, and falls when somebody leaves a file next to it.
+const SERVER: &str = "const fs = require('fs'); console.log('Local: http://localhost:5173/');
+setInterval(() => { if (fs.existsSync('fall')) process.exit(3); console.log('GET http://localhost:5173/'); }, 100);";
+const ANSWERS: &str = ": ya responde en http://localhost:5173.";
+
+#[test]
+fn a_server_that_answers_brings_the_model_back_once_and_again_if_it_falls() {
+    const ASK: &str = "Levanta el servidor de este proyecto con node server.js y dime en qué puerto quedó";
+    let (r, repo) = project_chat("node server.js");
+    let console = in_terminal(&r);
+    std::fs::write(repo.repo.join("server.js"), SERVER).unwrap();
+    r.aether.say(ASK).unwrap();
+    let card = shown_card(&console);
+    assert!(card.iter().any(|part| part.text.contains("Cuando empiece a responder, o si se cae, el modelo de este chat lee")), "{card:?}");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"Quedó en el puerto 5173."}"#.to_owned()]);
+    r.aether.say("sí").unwrap();
+    assert!(r.aether.comes_back(), "the model may say that it will be back");
+    until("the server answered and nobody came back", || r.aether.wake_due());
+    assert!(line_says(&console, ANSWERS));
+    let asked = r.prompts().len();
+    assert_eq!(r.aether.wake().unwrap().reply, "Quedó en el puerto 5173.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), asked + 1);
+    for part in [ASK, "\n- p1 · node server.js", ": ya responde en http://localhost:5173.\n", "  | Local: http://localhost:5173/\n", waits::WAKE] {
+        assert!(prompts[asked].contains(part), "{part}: {}", prompts[asked]);
+    }
+    // It goes on naming its address, and once was enough.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!r.aether.wake_due() && !line_says(&console, ANSWERS));
+    assert_eq!(r.aether.process_indicator().as_deref(), Some("p1 servidor · /processes"));
+    // It may stay up all day: all it can bring the model back for is its fall.
+    assert!(!r.aether.keeps_word("Te aviso cuando el agente conteste.") && r.aether.keeps_word("Te aviso si se cae."));
+    std::fs::write(repo.repo.join("fall"), "").unwrap();
+    until("the server fell and nobody came back", || r.aether.wake_due());
+    assert!(line_says(&console, ": terminó con código 3."));
+}
+
+#[test]
+fn a_server_stopped_before_the_turn_it_opened_opens_none() {
+    let (r, repo) = project_chat("node server.js");
+    let console = in_terminal(&r);
+    std::fs::write(repo.repo.join("server.js"), SERVER).unwrap();
+    r.aether.say("Levanta el servidor de este proyecto con node server.js").unwrap();
+    r.aether.say("sí").unwrap();
+    until("the server did not answer", || r.aether.wake_due());
+    r.aether.say("/kill p1").unwrap();
+    until("the server did not stop", || r.aether.process_indicator().is_none());
+    until("its last line did not arrive", || line_says(&console, ": cancelado por el usuario."));
+    assert!(!r.aether.wake_due() && !r.aether.comes_back());
+}
+
+#[test]
+fn a_server_left_alone_shows_its_lines_and_opens_no_turn() {
+    let (r, repo) = project_chat("node server.js");
+    let console = in_terminal(&r);
+    std::fs::write(repo.repo.join("server.js"), SERVER).unwrap();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([one_call("project_process", serde_json::json!({
+        "folder":repo.repo, "command":"node server.js", "after":"leave"
+    }))]);
+    r.aether.say("Levanta el servidor de este proyecto con node server.js y déjalo ahí").unwrap();
+    let card = shown_card(&console);
+    let says = |text: &str| card.iter().any(|part| part.text.contains(text));
+    assert!(says("Se queda en marcha y el chat solo muestra su estado.") && !says(READS), "{card:?}");
+    r.aether.say("sí").unwrap();
+    until("its first line did not arrive", || line_says(&console, ANSWERS));
+    // The model may still look at it when the user asks.
+    let report = r.aether.processes.report(Some("p1")).unwrap();
+    assert!(report.starts_with("p1 · servidor · node server.js · ") && !report.contains("PID"), "{report}");
+    assert!(report.contains("\n  | Local: http://localhost:5173/"), "{report}");
+    assert!(!r.aether.wake_due() && r.aether.process_indicator().is_some());
+    assert!(!r.aether.keeps_word("Te aviso si se cae el servidor."), "nothing the model says about coming back is true because of it");
+    std::fs::write(repo.repo.join("fall"), "").unwrap();
+    until("its last line did not arrive", || line_says(&console, ": terminó con código 3."));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!r.aether.wake_due());
+}
+
+/// The plan that waits for the user's yes.
+fn planned(r: &Rig) -> processes::Plan {
+    match &*r.aether.pending.lock().unwrap() {
+        Some(Pending::Op { op: Op::Process(plan), .. }) => processes::Plan::clone(plan),
+        _ => panic!("no process waits for a yes"),
+    }
+}
+
+#[test]
+fn a_process_left_alone_is_another_plan_than_one_the_model_goes_on_with() {
+    let (r, repo) = project_chat("node server.js");
+    let _console = in_terminal(&r);
+    std::fs::write(repo.repo.join("server.js"), SERVER).unwrap();
+    let plan = |after: Option<&str>| {
+        let mut args = serde_json::json!({"folder":repo.repo, "command":"node server.js"});
+        if let Some(after) = after { args["after"] = after.into(); }
+        *r.seq.replies.lock().unwrap() = VecDeque::from([one_call("project_process", args)]);
+        r.aether.say("Levanta el servidor de este proyecto con node server.js").unwrap();
+        let plan = planned(&r);
+        r.aether.say("no").unwrap();
+        plan
+    };
+    let (plain, goes_on, left) = (plan(None), plan(Some("continue")), plan(Some("leave")));
+    assert!(plain == goes_on, "it goes on when nobody says");
+    assert!(left != goes_on);
 }
 
 #[test]

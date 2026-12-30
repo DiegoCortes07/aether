@@ -43,6 +43,13 @@ pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 
+/// What makes a promise to come back true (`waits::wait_for`), and what the chat left running. Neither changes anything.
+pub(crate) const WAIT_FOR: &str = super::waits::wait_for::TOOL;
+pub(crate) const BACKGROUND_STATUS: &str = "background_status";
+
+/// The tools only a native turn has, in the order its catalog lists them (`TurnTools::effect_free_tools`).
+pub(crate) const TURN_TOOLS: [&str; 6] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS];
+
 /// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
 fn is_local_refusal(text: &str) -> bool {
     text.starts_with("refused: ")
@@ -51,12 +58,12 @@ fn is_local_refusal(text: &str) -> bool {
             && text.trim_end().split_once('\n').is_some_and(|(_, body)| body.starts_with("refused: ") && !body.contains('\n'))
 }
 
-/// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies`), with or
-/// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
-/// user-facing answer, not an intermediate tool-search note.
+/// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies` /
+/// `wait_for`), with or without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these
+/// tools is part of the user-facing answer, not an intermediate tool-search note.
 pub(crate) fn is_presentation_tool(name: &str) -> bool {
     let bare = name.strip_prefix("mcp__aether__").unwrap_or(name);
-    matches!(bare, ASK_USER | OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES)
+    matches!(bare, ASK_USER | OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES | WAIT_FOR)
 }
 
 /// Combines substantive assistant text emitted alongside `offer_options`/`propose_tasks` (`preserved`) with the
@@ -482,7 +489,41 @@ impl TurnTools {
                 },
                 "annotations": {"readOnlyHint": true},
             }),
+            json!({
+                "name": WAIT_FOR,
+                "description": "Deja en marcha una espera real antes de decir que quedas pendiente: de un agente (agent), de un rato (minutes) o de las dos cosas. Vuelve enseguida; termina tu respuesta con normalidad y el usuario sigue conversando. Cuando el agente cierre su turno, pregunte, falle o termine, o pase el tiempo, este chat te abre un turno solo con lo que llegó y sigues con la petición. No hace falta para lo que este chat inicia: procesos, operaciones en segundo plano, misiones, tareas en la nube y mensajes a un agente ya te devuelven el turno al terminar o al contestar. Sin nada de eso en marcha, no digas que vas a esperar, vigilar ni avisar.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "description": "El agente: su ref t-..., el id o nombre corto de su misión, o la #etiqueta de su sesión"},
+                        "minutes": {"type": "integer", "minimum": 1, "maximum": super::waits::wait_for::MAX_MINUTES, "description": "Sin agent, cuánto esperar; con agent, cuánto como mucho"},
+                        "then": {"type": "string", "maxLength": super::waits::wait_for::NOTE_CHARS, "description": "Qué harás cuando llegue, en una frase"},
+                    },
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
+            json!({
+                "name": BACKGROUND_STATUS,
+                "description": "Dice qué dejó en marcha este chat (procesos, operaciones y esperas) y desde cuándo; con «id», las últimas líneas de ese proceso. Para cuando el usuario pregunta cómo va; nunca para esperar a que termine, porque su final te abre un turno solo.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "description": "El proceso: p1, p2..."}},
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
         ]
+    }
+
+    /// `wait_for`. A turn that only starts a second agent speaks to nobody, so it has nothing to come back to.
+    fn wait_for(&self, args: &Value) -> (String, bool) {
+        if self.delegation_only.is_some() {
+            return (format!("refused: {WAIT_FOR} no se usa en este paso: termina con lo que tienes."), true);
+        }
+        Self::told(self.aether.wait_for(args))
+    }
+
+    fn told(result: Result<String, String>) -> (String, bool) {
+        match result { Ok(text) => (text, false), Err(why) => (format!("refused: {why}."), true) }
     }
 
     /// Records the questions the turn ends on. Several calls of one turn add up to one form.
@@ -599,7 +640,7 @@ impl TurnTools {
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
         let mut names = native_tools::turn_names_for(plan, extra);
         let split = native_tools::turn_stable_prefix_len(plan).min(names.len());
-        names.splice(split..split, [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER].map(str::to_owned));
+        names.splice(split..split, TURN_TOOLS.map(str::to_owned));
         if !plan {
             if let Some(access) = window {
                 names.extend(super::computer::tools(access).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
@@ -658,7 +699,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     };
                 }
                 let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH);
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -747,6 +788,8 @@ impl TurnTools {
             ASK_USER => return self.ask_user(&args),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
+            WAIT_FOR => return self.wait_for(&args),
+            BACKGROUND_STATUS => return Self::told(self.aether.background_status(&args)),
             PROPOSE_TASKS => {
                 if self.aether.web_tainted() {
                     return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
@@ -903,8 +946,19 @@ enum NativeOutcome {
         sources: response::Sources,
         committed: Vec<String>,
         sent_on: Option<usize>,
-        web_nudge: bool,
+        why: Again,
     },
+}
+
+/// Why a turn that answered takes one more step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// Part of the request is left.
+    Steps,
+    /// The user asked for a search, and it answered from memory.
+    Search,
+    /// Its answer, which the user already has, promises to come back and nothing will bring it back.
+    Promise,
 }
 
 enum RetryReason {
@@ -1432,7 +1486,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: if owed { Some(agents_left) } else { input.sent_on },
-                        web_nudge: false,
+                        why: Again::Steps,
                     };
                 }
                 let web_user = questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user));
@@ -1459,7 +1513,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: input.sent_on,
-                        web_nudge: true,
+                        why: Again::Search,
                     };
                 }
                 if web_nudged
@@ -1513,6 +1567,7 @@ impl Aether {
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if !answer.text.trim().is_empty() { answer.text }
                     else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
+                let promised = clean_completion && super::promises::promises_to_come_back(&said);
                 let asks_back = said.contains('?') || !options.is_empty() || !questions.is_empty();
                 if asks_back && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
@@ -1522,6 +1577,13 @@ impl Aether {
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
+                // «Te aviso cuando conteste», with nothing running that would bring it back: one more step, after its answer,
+                // to leave a real wait or take it back. If that step promises again, the answer itself says how it is. What
+                // it says it will do once the user picks an option promises nothing yet.
+                let unkept = promised && closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said);
+                let mend = unkept && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                    && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal);
+                if unkept && !mend { said = format!("{said}\n\n{}", super::promises::NOTE); }
                 let text = if let Some(reason) = closing {
                     let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
                     if clean_completion { draft.conclude(&said); }
@@ -1557,6 +1619,22 @@ impl Aether {
                 }
                 // What the user could write next, after the answer and its options: it only fills the user's input.
                 if !suggestions.is_empty() { self.emit(AetherEvent::Suggestions { suggestions }); }
+                if mend {
+                    *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    let answered = format!("[AETHER] The user already has this answer of yours:\n{}\n", context::tool_text(&text, context::TOOL_RESULT_BYTES));
+                    let mut committed = committed;
+                    committed.push(text);
+                    let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+                    tool_results.extend([answered, format!("[AETHER] {}\n", super::promises::NUDGE)]);
+                    return NativeOutcome::Continue {
+                        tool_results,
+                        remaining: Vec::new(),
+                        sources: Default::default(),
+                        committed,
+                        sent_on: input.sent_on,
+                        why: Again::Promise,
+                    };
+                }
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
                 NativeOutcome::Done(Ok(combined))
             }
@@ -2110,23 +2188,24 @@ impl Aether {
                         RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
-                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, web_nudge } => {
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, why } => {
                     sent_on = again;
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);
-                    if !web_nudge {
+                    if why == Again::Steps {
                         results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
                     }
                     let read_or_reply_only = !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
-                    if read_or_reply_only {
+                    // To keep a promise it only looks, or leaves a wait: what it did is done.
+                    if read_or_reply_only || why == Again::Promise {
                         gate = backlog::OwnedToolGate::ReadOnlyOnly;
                     }
                     remaining_steps = remaining;
                     continuing = true;
                     allow_nudge = false;
-                    web_nudged |= web_nudge;
+                    web_nudged |= why == Again::Search;
                     retried = false;
                     retry_note = None;
                     attempt += 1;

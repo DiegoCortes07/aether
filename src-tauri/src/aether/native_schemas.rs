@@ -406,6 +406,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
             ("message", text("Single-line commit message, required only for git commit")),
+            ("after", one_of(&["continue", "leave"], "continue (default) when the user asked for something that comes after it, so that you go on once a server answers or the process ends; leave when they only asked to start it, so that it stays on its own and only its state shows in the chat")),
         ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
@@ -455,6 +456,15 @@ mod tests {
         assert_eq!(iso["enum"], json!(["worktree", "folder"]));
         let iso_desc = iso["description"].as_str().unwrap();
         assert!(iso_desc.contains("without Git") && iso_desc.contains("without commits yet"), "{iso_desc}");
+    }
+
+    #[test]
+    fn project_process_offers_to_go_on_with_it_or_to_leave_it_alone() {
+        let process = declared("project_process").expect("project_process schema");
+        let after = &process.properties["after"];
+        assert_eq!(after["enum"], json!(["continue", "leave"]));
+        assert!(after["description"].as_str().unwrap().starts_with("continue (default)"), "{after}");
+        assert!(!process.required.contains(&"after"), "a call without it goes on, as always");
     }
 
     #[test]

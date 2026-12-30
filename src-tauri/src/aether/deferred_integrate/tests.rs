@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 mod awaiting;
 mod batch;
 mod kept;
+mod wakes;
 
 fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
     Expected {

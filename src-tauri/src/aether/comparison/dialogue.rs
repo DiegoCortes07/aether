@@ -1,7 +1,7 @@
 //! A draft has no launch authority. Only a new, fully validated pair can be confirmed.
 use super::{request, Aether, Call, Pair, ToolOutcome, LAUNCH};
 use crate::{
-    aether::{dispatch::{models, router}, workspace},
+    aether::{dispatch::{models, router}, waits::Origin, workspace},
     assistant::actions::{is_literal_absolute_path, launch},
     collector::now_ms,
 };
@@ -109,16 +109,18 @@ impl Aether {
 struct Focus {
     conversation: Option<String>,
     ids: [String; 2],
-    notified: bool,
+    /// The chat that launched the pair, until its report is told there; none for one that was only opened.
+    origin: Option<Origin>,
 }
 
 impl Aether {
     pub(super) fn focus_pair(&self, pair: &crate::persistence::missions::MissionComparison, launching: bool) {
         let conversation = self.conversation_key();
+        let origin = launching.then(|| self.origin());
         let mut state = self.comparison_state.lock().unwrap();
         state.draft = None;
         if state.focus.as_ref().is_some_and(|f| f.ids == pair.ids && f.conversation == conversation) { return; }
-        state.focus = Some(Focus { conversation, ids: pair.ids.clone(), notified: !launching });
+        state.focus = Some(Focus { conversation, ids: pair.ids.clone(), origin });
     }
 
     fn focused_pair(&self) -> Option<[String; 2]> {
@@ -158,27 +160,39 @@ impl Aether {
         self.comparison_choice(text, &pair)
     }
 
-    /// Both watches can finish together or before launch returns. Reserve the notification
-    /// under one lock, then release it before reading Git/PNGs or invoking the event sink.
+    /// The pair this mission belongs to, while its report is still to come. The chat open now does not matter.
+    fn awaited_pair(&self, id: &str) -> Option<[String; 2]> {
+        let state = self.comparison_state.lock().unwrap();
+        state.focus.as_ref().filter(|f| f.origin.is_some() && f.ids.iter().any(|side| side == id)).map(|f| f.ids.clone())
+    }
+
+    /// Whether the report of its pair will tell how this mission went. Next to a discarded one it speaks for itself.
+    pub(in crate::aether) fn comparison_leads(&self, id: &str) -> bool {
+        let Some(ids) = self.awaited_pair(id) else { return false };
+        let live = self.missions.lock().unwrap();
+        ids.iter().all(|side| live.iter().any(|m| m.request.id == *side && !m.discarded))
+    }
+
+    /// Both watches can finish together or before launch returns. Take the origin of the report under
+    /// one lock, then release it before reading Git/PNGs or bringing the model back.
     pub(in crate::aether) fn comparison_settled(&self, id: &str) {
-        let Some(ids) = self.focused_pair() else { return };
-        if !ids.iter().any(|side| side == id) { return; }
-        {
+        let Some(ids) = self.awaited_pair(id) else { return };
+        let (whole, stopped) = {
             let live = self.missions.lock().unwrap();
-            if !ids.iter().all(|side| live.iter().any(|m| m.request.id == *side && m.settled.is_some() && !m.discarded)) { return; }
-        }
-        {
+            let sides = ids.each_ref().map(|side| live.iter().find(|m| m.request.id == *side && !m.discarded));
+            if sides.iter().flatten().any(|m| m.settled.is_none()) { return; }
+            (sides.iter().all(Option::is_some), sides.iter().flatten().any(|m| m.request.id == id && m.stopped_by_user()))
+        };
+        let origin = {
             let mut state = self.comparison_state.lock().unwrap();
-            let Some(focus) = state.focus.as_mut() else { return };
-            if focus.notified || focus.ids != ids { return; }
-            focus.notified = true;
-        }
+            state.focus.as_mut().filter(|f| f.ids == ids).and_then(|f| f.origin.take())
+        };
+        // Without one of the two there is no pair to report, nor anything left to wait for.
+        let (Some(origin), Some(memory), true) = (origin, self.assistant.memory(), whole) else { return };
         let text = self.comparison_report(&ids[0], false);
-        if self.focused_pair().as_ref() == Some(&ids) {
-            let weak = self.me.get().cloned().unwrap_or_default();
-            let conv = self.conversation_key();
-            Aether::emit_background_notice(&weak, &self.sink, conv.as_deref(), text);
-        }
+        let engine = self.me.get().cloned().unwrap_or_default();
+        // The model does not go on from an end the user gave.
+        Aether::arrive(&engine, &self.sink, &memory, &origin, text, (!stopped).then_some(""));
     }
 }
 

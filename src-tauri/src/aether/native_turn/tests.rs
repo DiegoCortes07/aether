@@ -1,6 +1,6 @@
 //! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
 use super::super::*;
-use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT};
+use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT, TURN_TOOLS};
 use crate::assistant::{Limits, Provider, ProviderReply};
 use crate::persistence::Memory;
 use serde_json::{json, Value};
@@ -11,7 +11,9 @@ mod codex_continuity;
 mod message_calls;
 mod several_agents;
 mod opencode;
+mod promises;
 mod source_eval;
+mod wakes;
 
 struct Quiet;
 
@@ -757,7 +759,7 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
     AssistantError::new("cancelled", "cancelado")
 }
 
-fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["ask_user", "offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
+fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !TURN_TOOLS.contains(&name) }
 
 #[test]
 fn engine_feedback_reports_native_terminal_errors_even_without_partial_answers() {
@@ -1189,7 +1191,8 @@ fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode
         .collect();
     assert!(expected_read_only.iter().all(|t| normal.iter().any(|n| n == t)));
     let mut expected: Vec<String> = expected_read_only.into_iter()
-        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into()])
+        // `wait_for` is not among them: no terminal reads this chat, so nothing would open the turn it promises.
+        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into(), "background_status".into()])
         .collect();
     let mut got = plan.clone();
     expected.sort();

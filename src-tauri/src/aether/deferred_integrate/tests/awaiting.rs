@@ -584,13 +584,14 @@ fn a_cloud_wait_holds_for_an_agent_that_says_it_is_not_ready_until_it_says_other
     };
     c.terminal("uno", |t| t.alive = false);
     closes("RAMA LISTA PARA INTEGRAR: no, falta la migración");
-    c.h.aether.cloud_waiting_tick();
+    let mut chats = Default::default();
+    c.h.aether.cloud_waiting_tick(&mut chats);
     let held = stored();
     assert!(held.queue.is_empty() && held.waiting.len() == 1, "{:?}", held.notice);
     let why = held.notice.unwrap();
     assert!(why.contains("falta la migración"), "{why}");
     closes("RAMA LISTA PARA INTEGRAR: sí");
-    c.h.aether.cloud_waiting_tick();
+    c.h.aether.cloud_waiting_tick(&mut chats);
     let queued = stored();
     assert!(queued.waiting.is_empty() && queued.queue.len() == 1, "{:?}", queued.notice);
 }

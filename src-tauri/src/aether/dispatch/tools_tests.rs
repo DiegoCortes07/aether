@@ -6462,3 +6462,254 @@ fn mixed_batch_with_normal_git_repo_and_zero_commit_or_no_git_folder_prepares_bo
         r.aether.say("no").unwrap();
     }
 }
+
+// What a mission leaves for the chat that launched it (`waits.rs`): its news open a turn of the model by themselves.
+
+/// What the turn nobody wrote reads: what the user had asked for and, one by one, the news that opened it.
+fn woken(r: &Rig) -> String {
+    use crate::aether::waits::WAKE;
+    assert!(wait_for(|| r.aether.wake_due()), "nothing brought the model back: {:?}", r.says());
+    r.model(&[DONE.into()]);
+    // The look-out may hold the turn for an instant, and `wake` gives way without a word.
+    assert!(wait_for(|| !r.aether.wake().unwrap().reply.is_empty()), "its turn never opened");
+    let prompts = r.script.prompts.lock().unwrap();
+    let read = prompts.iter().rev().find_map(|prompt| prompt.rsplit_once(WAKE)).expect("the turn that opened by itself").0;
+    // A test that calls the tool by itself wrote no message: nothing was asked for.
+    let from = read.rfind("- Lo que había pedido").or_else(|| read.rfind("- No consta una petición suya"));
+    read[from.expect("what the user had asked for")..].to_owned()
+}
+
+/// How many news it reads.
+fn news(read: &str) -> usize { read.matches("\n- ").count() }
+
+/// Whether something of this chat may still bring the model back.
+fn following(r: &Rig) -> bool { r.aether.waits.following(None) }
+
+/// Its terminal moves until the watch has seen it work.
+fn works(r: &Rig) {
+    let before = r.host.active_polls.load(Ordering::SeqCst);
+    r.host.idle.store(0, Ordering::SeqCst);
+    assert!(wait_for(|| r.host.active_polls.load(Ordering::SeqCst) >= before + 3), "the watch saw no work");
+}
+
+/// The agent takes a task, says `said` and closes its turn. Its terminal stays open.
+fn agent_turn(r: &Rig, said: &str) {
+    use crate::model::Kind;
+    session_event(r, Kind::Prompt, |_| {});
+    works(r);
+    session_event(r, Kind::Message, |e| e.text = Some(said.into()));
+    session_event(r, Kind::TurnEnd, |_| {});
+    r.host.idle.store(5_000, Ordering::SeqCst);
+}
+
+#[test]
+fn the_end_of_a_mission_brings_the_model_back_with_the_last_words_of_its_agent() {
+    let r = rig();
+    r.aether.attach();
+    running_mission(&r, "vuelve");
+    session_event(&r, crate::model::Kind::Message, |e| e.text = Some("Arreglé el menú.\nLa clave era sk-syntheticCredential987654321".into()));
+    assert!(!r.aether.wake_due(), "its agent has not finished");
+    r.host.alive.store(false, Ordering::SeqCst);
+    let read = woken(&r);
+    let told = notices(&r, "vuelve");
+    assert_eq!(told.len(), 1, "shown once: {told:?}");
+    assert_eq!(r.aether.history().iter().filter(|turn| turn.text == told[0]).count(), 1, "kept once");
+    assert!(read.contains("lanza una misión") && read.contains(&format!("\n- {}", told[0].lines().next().unwrap())), "{read}");
+    assert!(read.contains("  | Arreglé el menú.\n") && !read.contains("sk-synthetic"), "{read}");
+    assert_eq!(news(&read), 1, "{read}");
+    assert!(!r.aether.wake_due(), "one turn takes it");
+}
+
+/// The report takes minutes of silence, and the agent closed its turn long before.
+#[test]
+fn the_model_is_back_when_the_agent_closes_its_turn_and_the_report_is_only_a_line() {
+    use crate::model::Kind;
+    let r = rig();
+    r.aether.attach();
+    running_mission(&r, "pronto");
+    session_event(&r, Kind::Prompt, |_| {});
+    works(&r);
+    session_event(&r, Kind::Message, |e| e.text = Some("Arreglé el menú.".into()));
+    session_event(&r, Kind::TurnEnd, |_| {});
+    r.host.idle.store(100, Ordering::SeqCst);
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("\n- Misión «pronto» con Claude Code: el agente cerró su turno.") && read.contains("  | Arreglé el menú.\n"), "{read}");
+    assert!(notices(&r, "pronto").is_empty(), "its report is still to come: {:?}", r.says());
+    assert!(wait_for(|| !following(&r)), "nothing else brings the model back");
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| !notices(&r, "pronto").is_empty()), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(notices(&r, "pronto").len() == 1 && !r.aether.wake_due(), "{:?}", r.says());
+    r.host.alive.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn the_end_of_a_mission_waits_in_the_chat_that_launched_it() {
+    let r = rig();
+    r.aether.bind_conversation("tui");
+    // Not `attach`: its look-out takes the turn of a bound chat now and then, and another chat would not open.
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    running_mission(&r, "espera");
+    r.aether.new_conversation().unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    let kept = || r.memory.conversation_turns("tui", 20).iter().filter(|turn| turn.text.starts_with("Misión «espera»")).count();
+    assert!(wait_for(|| kept() == 1), "its line stays where it was asked for");
+    assert!(notices(&r, "espera").is_empty() && !r.aether.wake_due(), "another chat is open");
+    r.aether.resume_conversation("tui").unwrap();
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("\n- Misión «espera» con Claude Code: "), "{read}");
+}
+
+/// An agent at rest has nothing to come back with, so nothing the model promises rests on it (`Aether::comes_back`).
+#[test]
+fn a_chat_counts_on_a_mission_only_while_its_agent_works() {
+    let r = rig();
+    r.aether.attach();
+    assert!(!following(&r));
+    running_mission(&r, "cuenta");
+    assert!(following(&r));
+    for said in ["Primera vuelta.", "Segunda vuelta."] {
+        agent_turn(&r, said);
+        let read = woken(&r);
+        assert!(news(&read) == 1 && read.contains("\n- Misión «cuenta» con Claude Code: ") && read.contains(&format!("  | {said}\n")), "{read}");
+        assert!(wait_for(|| !following(&r)), "its result was told: {said}");
+        // The user gives it more work in its terminal.
+        session_event(&r, crate::model::Kind::Prompt, |_| {});
+        works(&r);
+        assert!(wait_for(|| following(&r)), "there is a result to wait for again: {said}");
+    }
+    r.host.alive.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn the_end_of_a_mission_the_user_already_closed_is_only_a_line() {
+    for (closed, said) in [("stopped", "la detuviste tú"), ("discarded", "La descartaste con /discard"), ("integrated", "ya se integró en tu árbol")] {
+        let r = rig();
+        r.aether.attach();
+        running_mission(&r, "cerrada");
+        match closed {
+            "stopped" => {
+                ask(&r, "stop_agent", serde_json::json!({"target": "cerrada"}));
+                assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+            }
+            "discarded" => r.aether.missions.lock().unwrap()[0].discarded = true,
+            _ => r.aether.missions.lock().unwrap()[0].merged = Some("abc1234".into()),
+        }
+        r.host.alive.store(false, Ordering::SeqCst);
+        assert!(wait_for(|| notices(&r, "cerrada").iter().any(|s| s.contains(said))), "{closed}: {:?}", r.says());
+        assert!(wait_for(|| !following(&r)), "{closed}: no news arrived, and none are on their way");
+        assert!(!r.aether.wake_due(), "{closed}");
+    }
+}
+
+#[test]
+fn a_pause_of_the_agent_is_only_a_line_and_its_end_brings_the_model_back() {
+    let r = rig();
+    r.aether.attach();
+    running_mission(&r, "pausada");
+    let worktree = r.t.root.join("proj-worktrees/pausada");
+    std::fs::write(worktree.join("first"), "work in progress").unwrap();
+    git(&worktree, &["add", "first"]);
+    git(&worktree, &["commit", "-q", "-m", "partial"]);
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    works(&r);
+    r.host.idle.store(7_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "pausada").iter().any(|s| s.ends_with("Sigo pendiente de su resultado."))), "{:?}", r.says());
+    assert!(!r.aether.wake_due() && following(&r), "its result is still to come");
+    r.host.alive.store(false, Ordering::SeqCst);
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("terminó (código 0)") && !read.contains("Sigo pendiente"), "{read}");
+}
+
+#[test]
+fn a_question_of_the_agent_brings_the_model_back_only_with_its_words() {
+    let r = rig();
+    r.aether.attach();
+    running_mission(&r, "pregunta");
+    // It asks for a permission, and its screen does not say which.
+    *r.host.tail.lock().unwrap() = vec!["Working".into()];
+    works(&r);
+    session_event(&r, crate::model::Kind::PermissionRequest, |_| {});
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s == "La misión «pregunta» con Claude Code parece esperar una respuesta tuya en su terminal.")), "{:?}", r.says());
+    // It goes on, and stops at one that can be read.
+    works(&r);
+    *r.host.tail.lock().unwrap() = vec!["Allow edit to menu.css? (y/n)".into()];
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("\n- La misión «pregunta» con Claude Code parece esperar una respuesta tuya en su terminal: «"), "{read}");
+    assert!(read.contains("Allow edit to menu.css?"), "{read}");
+    r.host.alive.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_mission_under_comparison_is_only_a_line_and_the_report_of_the_pair_brings_the_model_back() {
+    let r = rig_with_temp_handoffs();
+    r.aether.attach();
+    let question = r.aether.say(&format!("compara agentes en \"{}\" opus gpt-6.2-astra corrige el menú", r.repo())).unwrap().reply;
+    assert!(question.contains("gpt-6.2-astra"), "{question}");
+    r.aether.say("sí").unwrap();
+    assert!(wait_for(|| r.says().iter().filter(|s| s.contains("Ya le pasé la tarea")).count() == 2), "{:?}", r.says());
+    let ended = || r.says().iter().filter(|s| s.starts_with("Misión «") && s.contains("terminó (código 0)")).count();
+    let mut sessions = r.host.list().unwrap();
+    for (at, session) in (0..2).zip(["the first", "the second"]) {
+        assert!(!r.aether.wake_due(), "{session} still works");
+        (sessions[at].alive, sessions[at].exit_code) = (false, Some(0));
+        *r.host.sessions.lock().unwrap() = Some(sessions.clone());
+        assert!(wait_for(|| ended() == at + 1), "{session}: {:?}", r.says());
+    }
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("Veredicto:") && read.contains("corrige el menú"), "{read}");
+    assert!(wait_for(|| !following(&r)), "the pair has nothing else to say");
+}
+
+#[test]
+fn a_step_of_a_pipeline_is_only_a_line_and_the_end_of_the_pipeline_brings_the_model_back() {
+    let r = rig_with_temp_handoffs();
+    r.aether.attach();
+    let question = ask(&r, "dispatch_pipeline", serde_json::json!({"repo": r.repo(), "base_branch": "main", "steps": [
+        {"step_id": "a", "depends_on": [], "program": "claude", "objective": "arregla el CSS", "gate": "on_clean_commit", "worktree_mode": "fresh_worktree"},
+    ]}));
+    assert!(question.starts_with("Para esto necesito tu OK"), "{question}");
+    r.aether.say("sí").unwrap();
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    let plan = r.aether.missions.lock().unwrap()[0].request.plan.clone();
+    std::fs::write(plan.path.join("menu.css"), "nav{}\n").unwrap();
+    git(&plan.path, &["add", "menu.css"]);
+    git(&plan.path, &["commit", "-q", "-m", "menu"]);
+    r.host.alive.store(false, Ordering::SeqCst);
+    let read = woken(&r);
+    assert!(news(&read) == 1 && read.contains("\n- Pipeline ") && read.contains(" completado: "), "{read}");
+    assert_eq!(notices(&r, &plan.slug).len(), 1, "its line shows: {:?}", r.says());
+    assert!(wait_for(|| !following(&r)), "the pipeline has nothing else to say");
+}
+
+/// While an encargo runs it decides what follows each of its missions. One the user paused decides nothing, and the mission
+/// it had left at work speaks for itself.
+#[test]
+fn a_mission_of_an_encargo_is_only_a_line_while_the_encargo_goes_on_from_it() {
+    for paused in [false, true] {
+        let r = rig_with_temp_handoffs();
+        r.aether.attach();
+        r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 90.0%\n- Codex: ventana 5h resta 90.0%\n".into()));
+        let decisions = Mutex::new(VecDeque::from([
+            serde_json::json!({"next": {"action": "launch", "program": "claude", "objective": "mide la caché", "area": "rendimiento"}}),
+            serde_json::json!({"next": {"action": "finish", "summary": "La caché quedó medida"}}),
+        ]));
+        r.aether.workbenches.set_decide(Arc::new(move |_| Ok(decisions.lock().unwrap().pop_front().expect("nothing else to decide").to_string())));
+        let question = ask(&r, "workbench_start", serde_json::json!({
+            "repo": r.repo(), "base_branch": "main", "objective": "Mejora la caché", "kind": "mejora", "plan": ["medir la caché"],
+        }));
+        assert!(question.contains("Para esto necesito tu OK"), "{question}");
+        r.aether.say("sí").unwrap();
+        assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+        let slug = r.aether.missions.lock().unwrap()[0].request.plan.slug.clone();
+        if paused { assert!(outcome(&r, "workbench_pause", serde_json::json!({})).contains("en pausa")); }
+        r.host.alive.store(false, Ordering::SeqCst);
+        let read = woken(&r);
+        let (its_own, of_the_encargo) = (read.contains(&format!("\n- Misión «{slug}»")), read.contains(" terminado tras 1 iteraciones: La caché quedó medida"));
+        assert_eq!((news(&read), its_own, of_the_encargo), (1, paused, !paused), "{read}");
+        assert_eq!(notices(&r, &slug).len(), 1, "its line shows: {:?}", r.says());
+        assert!(wait_for(|| !following(&r)), "nothing else is to come: paused {paused}");
+    }
+}

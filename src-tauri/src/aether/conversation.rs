@@ -277,6 +277,7 @@ impl Aether {
             }
         };
         self.clear_web();
+        self.waits.undo(Some(&bound.current));
         let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));
@@ -332,6 +333,8 @@ impl Aether {
         self.drop_pending();
         self.drop_backlog();
         self.set_current(&id);
+        // What this conversation left running is still its own.
+        self.waits.moved(&bound.current, &id);
         drop(_turn);
         let turns = memory.conversation_turns(&id, SHOWN_TURNS);
         Ok(Compacted { old, new: self.current_conversation()?, engine: used.engine, turns })

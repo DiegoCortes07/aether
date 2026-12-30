@@ -48,6 +48,18 @@ La llamada no espera la respuesta. Registra las preguntas, el modelo termina su 
 
 Existe también en modo plan, porque no cambia nada. Se rechaza si el turno ya consultó la web, para que el texto de una página no vuelva como palabras del usuario, y si lleva mensajes elegidos de la conversación, porque el turno de las respuestas ya no los tendría. En ambos casos el modelo pregunta en su mensaje. Los motores sin adaptador nativo no la tienen y siguen ofreciendo opciones o preguntando en su mensaje. La interfaz se describe en [Cuando Aether te pregunta](aether-tui.md#cuando-aether-te-pregunta).
 
+## Quedar pendiente de verdad
+
+`wait_for` hace cierta una frase como «te aviso cuando conteste». El modelo la llama antes de terminar su respuesta y dice a quién espera (`agent`: una terminal, una misión o una sesión), cuánto (`minutes`) o las dos cosas, y qué hará después (`then`). La llamada vuelve enseguida: la respuesta termina y puedes seguir conversando. Cuando el agente cierra su turno, pregunta, falla o termina, o cuando pasa el tiempo, llega una línea al chat y [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo) con lo que dijo el agente. Si el agente ya había terminado, no deja ninguna espera y devuelve su último mensaje.
+
+No hace falta para lo que ya vuelve por sí mismo: procesos, operaciones en segundo plano, misiones, trabajos en la nube y mensajes que el chat envía a un agente.
+
+`background_status` dice qué dejó en marcha el chat y, con `id`, las últimas líneas de un proceso. Sirve para contestar «¿cómo va?».
+
+Ninguna de las dos cambia nada, así que existen también en modo plan. `wait_for` solo se ofrece en la terminal, donde un turno puede abrirse solo. Los motores sin adaptador nativo no las tienen, pero todo lo que vuelve por sí mismo también les abre un turno.
+
+Si una respuesta promete volver y no quedó nada en marcha, Aether le da al modelo un paso más para dejar la espera o corregir lo que dijo. Si insiste, la respuesta termina con una nota que lo aclara.
+
 ## Lista de solo lectura
 
 El modo plan admite estos 47 nombres. Es una lista de permisos, no la suma de las filas de arriba: incluye capacidades condicionales y excluye operaciones con efectos. No todos los nombres se presentan en cada turno: `session_list`, `session_read`, `source_coverage`, `list_dir`, `read_file`, `search`, `terminal_tail`, `memory`, `audit`, `project_card`, `list_projects`, `scan_projects`, `agent_status`, `last_failure`, `agent_tree`, `verification_status`, `conversation_recall`, `chat_history`, `purpose_read`, `ui_read`, `memory_status`, `memory_projects`, `memory_search`, `memory_context`, `memory_observation`, `terminal_agents`, `mission_followups`, `recommend_agent`, `mission_status`, `mission_handoff`, `hidden_agents`, `list_workspaces`, `git_status`, `git`, `worktrees_status`, `worktrees_integrate_plan`, `list_scheduled_integrations`, `agent_integration_status`, `pipeline_status`, `workbench_status`, `workbench_report`, `live_test_status`, `pr_status`, `ci_failure_log`, `mcp_list`, `mcp_describe_tool`, `look_at_image`.

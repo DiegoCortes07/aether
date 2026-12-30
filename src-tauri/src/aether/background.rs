@@ -60,14 +60,20 @@ impl Jobs {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).1.retain(|job| job.id != id);
     }
 
-    /// The section of the model's world that says what runs in the background, empty when nothing does.
-    pub(super) fn world_text(&self, now: u64) -> String {
+    /// The section of the model's world that says what runs in the background, empty when nothing does. `alone`: whether
+    /// the model gets a turn of its own when each ends (`Aether::goes_on_alone`).
+    pub(super) fn world_text(&self, now: u64, alone: bool) -> String {
         let jobs = self.running();
         if jobs.is_empty() {
             return String::new();
         }
-        let mut text = String::from(
-            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. Users can see chat processes and publications with /processes and stop a listed ID with /kill p1. Cancellation does not undo completed changes. Worktree integration cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
+        let ends = if alone {
+            "When each ends you get a turn of your own with its outcome, before the user writes, and go on with what they asked: answer now without waiting for it"
+        } else {
+            "Their outcome is said in the chat when each ends, and you read it with the user's next message: never promise to come back on your own"
+        };
+        let mut text = format!(
+            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. {ends}; until then, say it is still running and where it is. Users can see chat processes and publications with /processes and stop a listed ID with /kill p1. Cancellation does not undo completed changes. Worktree integration cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
         );
         for job in jobs {
             let step = if job.step.is_empty() { String::new() } else { format!(" · now: {}", job.step) };
@@ -139,8 +145,12 @@ mod tests {
         assert!(refused.contains("ya hay una operación en segundo plano sobre C:/repo") && refused.contains("«integrar [a, b]»") && refused.contains("1 min 5 s"), "{refused}");
         let other = jobs.start("aether_git_publish", "C:/otro", "publicar", 2_000).unwrap();
         ticket.step("verificando a");
-        let world = jobs.world_text(61_000);
+        let world = jobs.world_text(61_000, true);
         assert!(world.contains("## Background operations (running now)"), "{world}");
+        // It only says that the model comes back where it does.
+        assert!(world.contains("you get a turn of your own") && !world.contains("never promise"), "{world}");
+        let window = jobs.world_text(61_000, false);
+        assert!(window.contains("never promise to come back on your own") && !window.contains("a turn of your own"), "{window}");
         assert!(world.contains("- aether_worktrees_integrate on C:/repo («integrar [a, b]»), running for 1 min 0 s · now: verificando a"), "{world}");
         assert!(world.contains("- aether_git_publish on C:/otro («publicar»), running for 59 s\n"), "{world}");
         drop(ticket);
@@ -165,7 +175,7 @@ mod tests {
     #[test]
     fn nothing_running_adds_nothing_to_the_world_and_a_panicking_job_still_leaves_the_list() {
         let jobs = Jobs::default();
-        assert_eq!(jobs.world_text(5), "");
+        assert_eq!(jobs.world_text(5, true), "");
         let ticket = jobs.start("aether_git_publish", "C:/r", "publicar", 0).unwrap();
         let _ = std::thread::spawn(move || {
             let _ticket = ticket;

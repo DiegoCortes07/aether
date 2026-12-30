@@ -32,6 +32,8 @@ pub(super) struct Active {
     elapsed_secs: u64,
     hosted: Option<String>,
     stop: Arc<AtomicBool>,
+    /// The user asked to stop it at some point. `stop` goes back to false when its terminal does not obey; this does not.
+    unwanted: Arc<AtomicBool>,
     finishing: bool,
 }
 
@@ -48,9 +50,14 @@ impl Active {
     pub(super) fn new(req: &Request) -> Self {
         Self { id: req.mission.id.clone(), slug: req.slug.clone(), files: req.files.iter().map(|f| redact(f)).collect(),
             program: req.program(), model: None, repo: req.target(), folder: req.mission.plan.path.to_string_lossy().into_owned(), since: now_ms(), phase: PREP, elapsed_secs: 0,
-            hosted: None, stop: Arc::default(), finishing: false }
+            hosted: None, stop: Arc::default(), unwanted: Arc::default(), finishing: false }
     }
     pub(super) fn stopped(&self) -> bool { self.stop.load(Ordering::Acquire) }
+    pub(super) fn unwanted(&self) -> bool { self.unwanted.load(Ordering::Acquire) }
+    fn ask_stop(&self) {
+        self.unwanted.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+    }
     pub(super) fn check_stop(&self) -> Result<(), String> {
         if self.stopped() { Err("detenido".into()) } else { Ok(()) }
     }
@@ -172,7 +179,7 @@ impl Aether {
     pub(in crate::aether) fn stop_integrator(&self, request: &StopRequest) -> Result<String, String> {
         let all = self.integrators.live.lock().unwrap();
         let j = all.iter().find(|j| j.id == request.id && !j.finishing && !j.stopped()).ok_or("el integrador ya está terminando; no detuve otro")?;
-        j.stop.store(true, Ordering::Release);
+        j.ask_stop();
         Ok(format!("Pedí detener el integrador de «{}». El worktree se conserva; la base y la rama original no se tocan.", j.slug))
     }
 
@@ -180,7 +187,7 @@ impl Aether {
         let memory = self.assistant.memory();
         for j in self.integrators.live.lock().unwrap().iter().filter(|j| !j.finishing && !j.stopped()) {
             if let Some(memory) = &memory { let _ = log(memory, STOP_AUDIT, &j.repo, true, "ok", "parar todo"); }
-            j.stop.store(true, Ordering::Release);
+            j.ask_stop();
         }
     }
 

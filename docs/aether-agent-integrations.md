@@ -33,6 +33,6 @@ Para esperar a que terminen agentes que siguen trabajando o recompilar después,
 
 ## Avance encima del chat
 
-Durante una integración, la cabecera muestra el proyecto actual y el siguiente. Al terminar un paso verificado, aparece una marca ✓ y se tacha la tarea. Los pasos parciales, omitidos o fallidos no se tachan. Cuando termina el plan, el informe queda en el chat.
+Durante una integración, la cabecera muestra el proyecto actual y el siguiente. Al terminar un paso verificado, aparece una marca ✓ y se tacha la tarea. Los pasos parciales, omitidos o fallidos no se tachan. Cuando termina el plan, el informe queda en el chat y [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo) con lo que pediste.
 
 En otras tareas de varios pasos, la cabecera sigue el plan activo. Si una tarea sale de la lista sin un resultado confirmado, no se marca como hecha.

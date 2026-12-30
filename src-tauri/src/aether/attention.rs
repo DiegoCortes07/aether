@@ -193,6 +193,8 @@ impl Aether {
         if self.assistant.events().iter().any(|e| e.session_id == row.id && e.ts > row.last_ts && root(e)) { return false; }
         if self.hidden_session_ids().contains(read_progress::bare_session_id(&row.id)) { return false; }
         let conversation = self.conversation_key();
+        // What the user asked to hear about is not over with the line that says so: the model goes on from it.
+        let awaited = matches!(claim, Claim::Goal { finished: true, .. });
         if let Some(memory) = self.assistant.memory() {
             let stored = match claim {
                 Claim::Episode { kind, started } => memory.add_agent_notice(conversation.as_deref(), &row.id, kind, started, &text, now),
@@ -210,7 +212,11 @@ impl Aether {
             }
         } else if matches!(claim, Claim::Goal { .. }) { return false; }
         let engine = self.me.get().cloned().unwrap_or_default();
-        Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
+        Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text.clone());
+        if awaited {
+            let origin = self.origin().about(&format!("avísame cuando termine #{}", assistant::short_session(&row.id)));
+            if self.goes_on_from(&origin, &row.id) { Aether::follow(&engine, &origin, &text, &self.last_words(&row.id)); }
+        }
         if !draft.is_empty() && draft.chars().count() <= super::protocol::SUGGESTION_CHARS && self.conversation_key() == conversation {
             let suggestions = super::protocol::suggested(std::slice::from_ref(&draft));
             if suggestions == [draft] { self.emit(AetherEvent::Suggestions { suggestions }); }
