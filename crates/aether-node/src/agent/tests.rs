@@ -371,7 +371,7 @@ fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
     let f = Fixture::new("answer");
     let (digest, start) = f.prepare();
     let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
-    for op in ["agent_answer", "agent_steps", "sources", "agent_handoff", "agent_repair"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    for op in ["agent_answer", "agent_steps", "sources", "agent_handoff", "agent_concurrency", "agent_repair"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
     let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
     let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
     let dir = f.0.run_dir(RUN, 1);
@@ -529,4 +529,66 @@ fn terminal_is_opt_in_and_visits_keep_the_old_status_shape() {
     write_status(&dir, &saved).unwrap();
     terminal::finish(&f.0, RUN, &digest, 1, Some(0)).unwrap();
     assert_eq!(f.0.checked(RUN, Some(&digest), false).unwrap().0.state, "stopping");
+}
+
+#[test]
+fn concurrent_agent_runs_isolate_state_events_and_cancel_across_projects() {
+    let mut f = Fixture::new("concurrent-agents");
+    let project_a = "a".repeat(64);
+    let project_b = "d".repeat(64);
+    f.0.policy.projects.insert(project_b.clone(), ProjectPolicy {
+        source_bare: PathBuf::from("/srv/repos/project-b.git"),
+        allow_import: false,
+    });
+    let run_1 = "11111111111111111111111111111111";
+    let run_2 = "22222222222222222222222222222222";
+    let run_3 = "33333333333333333333333333333333";
+    let seed = |run_id: &str, project: &str, summary: &str| -> String {
+        let spec = AgentSpec::new(run_id, project, &"b".repeat(40), "codex-lab", "codex", summary, now_ms() + 60_000).unwrap();
+        let wire = serde_json::to_string(&spec).unwrap();
+        let digest = sha256(wire.as_bytes());
+        let approval = spec.approval(wire.as_bytes(), now_ms() + 50_000).unwrap();
+        let mut status = f.0.publish(&spec, &wire, &approval).unwrap();
+        let dir = f.0.run_dir(run_id, 1);
+        status.state = "running".into();
+        write_status(&dir, &status).unwrap();
+        status.state = "waiting".into();
+        status.reason = Some("quota".into());
+        status.exit_code = Some(1);
+        write_status(&dir, &status).unwrap();
+        digest
+    };
+    let sha_1 = seed(run_1, &project_a, "First task on project A");
+    let sha_2 = seed(run_2, &project_a, "Second task on project A");
+    let sha_3 = seed(run_3, &project_b, "Task on project B");
+
+    let ask = |op: &str, run_id: &str, sha: &str| {
+        f.0.handle(serde_json::from_value(json!({
+            "v":1, "op":op, "rid":7, "run":run_id, "attempt":1, "epoch":1, "spec_sha":sha
+        })).unwrap())
+    };
+    assert_eq!(ask("agent_status", run_1, &sha_1)["result"]["state"], "waiting");
+    assert_eq!(ask("agent_status", run_2, &sha_2)["result"]["state"], "waiting");
+    assert_eq!(ask("agent_status", run_3, &sha_3)["result"]["state"], "waiting");
+
+    // Preflight must not mark the node busy when other concurrent agents are active.
+    let preflight_query = preflight::Query {
+        run: "44444444444444444444444444444444".into(),
+        attempt: 1,
+        epoch: 1,
+        project: project_a.clone(),
+        source_sha: "b".repeat(40),
+        session_alias: f.0.policy.session_alias.clone(),
+        codex_version: f.0.policy.codex_version.clone(),
+        model: f.0.policy.model.clone(),
+        profile: "codex".into(),
+    };
+    let preflight_out = preflight::inspect(&f.0, &preflight_query).unwrap();
+    assert_eq!(preflight_out["busy"], false);
+    assert_eq!(preflight_out.as_object().unwrap().len(), 13);
+
+    // Cancelling run_1 leaves run_2 (same project) and run_3 (other project) untouched.
+    assert_eq!(ask("agent_cancel", run_1, &sha_1)["result"]["state"], "ended");
+    assert_eq!(ask("agent_status", run_2, &sha_2)["result"]["state"], "waiting");
+    assert_eq!(ask("agent_status", run_3, &sha_3)["result"]["state"], "waiting");
 }

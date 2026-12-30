@@ -375,3 +375,67 @@ fn incremental_pack_can_base_on_a_prior_verified_import_for_the_same_role() {
     assert!(git(&isolated, &["for-each-ref", "--format=%(refname)"]).is_empty());
     assert!(git(&mirror, &["rev-list", "--all"]).is_empty());
 }
+
+#[test]
+fn more_than_two_concurrent_uploads_and_duplicate_commit_uploads_converge_safely() {
+    use std::io::Write;
+    let temp = Temp::new("concurrent-uploads");
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(source.join("main.rs"), b"fn main() {}\n").unwrap();
+    git(&source, &["add", "--", "main.rs"]);
+    let out = Command::new("/usr/bin/git")
+        .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "init"])
+        .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    assert!(out.status.success());
+    let commit = String::from_utf8(git(&source, &["rev-parse", "HEAD"])).unwrap().trim().to_owned();
+    let pack = {
+        let mut child = Command::new("/usr/bin/git")
+            .args(["pack-objects", "--stdout", "--revs", "--no-reuse-object", "--no-reuse-delta", "--threads=1", "--window=0", "--compression=9", "--quiet"])
+            .current_dir(&source).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(format!("{commit}\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let mirror = temp.0.join("mirror.git");
+    fs::create_dir(&mirror).unwrap();
+    fs::set_permissions(&mirror, fs::Permissions::from_mode(0o700)).unwrap();
+    git(&mirror, &["init", "--bare", "--quiet"]);
+
+    // Four concurrent partial uploads (exceeding legacy MAX_ACTIVE_UPLOADS=2) all advance cleanly.
+    let runs = ["1".repeat(32), "2".repeat(32), "3".repeat(32), "4".repeat(32)];
+    let split = pack.len() / 2;
+    for run in &runs {
+        let mut first = upload(&pack, 0, run);
+        first.commit = commit.clone();
+        first.data = encode64(&pack[..split]);
+        first.chunk_sha256 = aether_run::sha256(&pack[..split]);
+        let ack = accept(&temp.0, &mirror, "node-test", "build", &first, 10).unwrap();
+        assert_eq!(ack["next_offset"], split as u64);
+        assert_eq!(ack["complete"], false);
+    }
+    // Completing two distinct runs for the same (project, commit) converges cleanly.
+    for run in &runs[..2] {
+        let mut rest = upload(&pack, split as u64, run);
+        rest.commit = commit.clone();
+        rest.data = encode64(&pack[split..]);
+        rest.chunk_sha256 = aether_run::sha256(&pack[split..]);
+        let ack = accept(&temp.0, &mirror, "node-test", "build", &rest, 11).unwrap();
+        assert_eq!(ack["complete"], true);
+        // Idempotent probe after completion also succeeds for both runs.
+        let mut probe = rest.clone();
+        probe.data.clear();
+        probe.chunk_sha256 = aether_run::sha256(&[]);
+        assert_eq!(accept(&temp.0, &mirror, "node-test", "build", &probe, 12).unwrap()["complete"], true);
+    }
+    // A forged pack targeting the already-imported commit is still rejected.
+    let mut forged = upload(&pack, 0, &"5".repeat(32));
+    forged.commit = commit.clone();
+    forged.sha256 = "0".repeat(64);
+    assert!(accept(&temp.0, &mirror, "node-test", "build", &forged, 12).is_err());
+}
