@@ -1348,6 +1348,7 @@ fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_up
 
     let upgraded = Arc::new(AtomicBool::new(false));
     let upgraded_gc = upgraded.clone();
+    let uploaded_script = Mutex::new(None::<(String, String)>);
     let gc = MockChatGcloud::new(move |args, stdin| {
         let joined = args.join(" ");
         if joined.starts_with("auth list") {
@@ -1357,11 +1358,20 @@ fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_up
         } else if joined.starts_with("compute instances list") {
             Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
         } else if joined.starts_with("compute scp") {
+            assert!(stdin.is_none(), "scp must not use stdin");
+            let local = &args[args.len() - 2];
+            let (_, remote) = args.last().unwrap().split_once(':').unwrap();
+            if remote.ends_with(".sh") {
+                *uploaded_script.lock().unwrap() = Some((remote.to_owned(), fs::read_to_string(local).unwrap()));
+            }
             Ok((0, String::new(), String::new()))
         } else if joined.starts_with("compute ssh") {
-            let body = std::str::from_utf8(stdin.unwrap()).unwrap();
+            assert!(stdin.is_none(), "Windows gcloud must not send the script on stdin");
+            let (remote, body) = uploaded_script.lock().unwrap().take().expect("script uploaded before execution");
+            assert!(args.iter().any(|arg| arg == &format!("--command=sudo bash {remote}")));
             assert!(body.contains("AETHER_NODE_SOURCE="));
             assert!(body.contains("gcc-mingw-w64-x86-64"));
+            assert!(body.contains("exec </dev/null"));
             assert!(!body.contains("authorized_keys"));
             upgraded_gc.store(true, Ordering::SeqCst);
             Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
@@ -1545,7 +1555,15 @@ fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct
         (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:"))).then_some(())
     });
 
-    let status = answered(&h, &cloud, json!({"action": "status"}));
+    // The two background rows exist before their jobs finish uploading and are persisted.
+    // Wait for both distinct starts and the durable status, not only their thread registration.
+    until("both agents start on the VM", || {
+        (cloud.seen.borrow().iter().filter(|op| op.as_str() == "agent_start nube").count() == 2).then_some(())
+    });
+    let status = until("both jobs appear in cloud status", || {
+        let status = answered(&h, &cloud, json!({"action": "status"}));
+        (status.contains("2 en marcha") && status.contains("Claude en «nube»") && status.contains("Codex en «nube»")).then_some(status)
+    });
     assert!(status.contains("2 en marcha"), "{status}");
     assert!(status.contains("Claude en «nube»") && status.contains("Codex en «nube»"), "{status}");
 
