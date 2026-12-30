@@ -16,6 +16,7 @@ mod readiness;
 mod power;
 mod preflight;
 mod progress;
+mod queue;
 mod storage;
 mod plain;
 mod private_state;
@@ -95,7 +96,7 @@ pub enum Request {
     Probe { v: u8, rid: u64 },
     Put { v: u8, rid: u64, upload: incoming::Upload },
     Preflight { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String },
-    Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval },
+    Start { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, #[serde(default)] queue: bool },
     Recv { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, file: String, offset: u64 },
     Status { v: u8, rid: u64, run: String, attempt: u32, epoch: u64 },
     Storage { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
@@ -118,6 +119,8 @@ pub enum Response {
     Hello { rid: u64, machine: String, state_id: String, boot_id: String, now_ms: u64, deliver_dual: bool },
     Probe { rid: u64, projects: Vec<String>, systemd_persistent: bool, memory_mib: u64, tools: Vec<String>, machine: String, state_id: String, boot_id: String, now_ms: u64, stops_ms: Option<u64> },
     Accepted { rid: u64, run: String, attempt: u32, state: String, duplicate: bool },
+    Queued { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, duplicate: bool, queue_position: usize, active_builds: usize, max_builds: usize },
+    QueuedStatus { rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, queue_position: usize, active_builds: usize, max_builds: usize },
     Status { rid: u64, run: String, attempt: u32, epoch: Option<u64>, spec_sha: Option<String>, state: String, outcome: Option<String>, exit_code: Option<i32>, active_secs: Option<u64> },
     Cancelled { rid: u64, state: String },
     Refused { rid: u64, reason: String },
@@ -140,6 +143,7 @@ impl Response {
                 let mut caps = vec![
                     "hello", "probe", "preflight", "start", "status", "cancel", "recv", "storage",
                     "log", "sources", "put", aether_run::windows_release::CAPABILITY,
+                    aether_run::BUILD_QUEUE_CAPABILITY,
                 ];
                 if *deliver_dual {
                     caps.push(aether_run::deliver::CAPABILITY);
@@ -152,6 +156,20 @@ impl Response {
                 reply
             }
             Self::Accepted { rid, run, attempt, state, duplicate } => json!({"rid":rid,"ok":true,"result":{"state":state,"run":run,"attempt":attempt,"duplicate":duplicate}}),
+            Self::Queued { rid, run, attempt, epoch, spec_sha, duplicate, queue_position, active_builds, max_builds } => json!({
+                "rid": rid, "ok": true, "result": {
+                    "run": run, "attempt": attempt, "epoch": epoch, "spec_sha": spec_sha,
+                    "state": "queued", "duplicate": duplicate,
+                    "queue_position": queue_position, "active_builds": active_builds, "max_builds": max_builds
+                }
+            }),
+            Self::QueuedStatus { rid, run, attempt, epoch, spec_sha, queue_position, active_builds, max_builds } => json!({
+                "rid": rid, "ok": true, "result": {
+                    "run": run, "attempt": attempt, "epoch": epoch, "spec_sha": spec_sha,
+                    "state": "queued", "outcome": null, "exit_code": null,
+                    "queue_position": queue_position, "active_builds": active_builds, "max_builds": max_builds
+                }
+            }),
             Self::Status { rid, run, attempt, epoch, spec_sha, state, outcome, exit_code, active_secs } => {
                 let mut response = json!({"rid":rid,"ok":true,"result":{"run":run,"attempt":attempt,
                     "epoch":epoch,"spec_sha":spec_sha,"state":state,"outcome":outcome,"exit_code":exit_code}});
@@ -303,7 +321,7 @@ impl<B: Backend> Node<B> {
                 }
             }
             Request::Preflight { run, attempt, epoch, spec_sha, spec, .. } => self.preflight(rid, run, attempt, epoch, spec_sha, spec),
-            Request::Start { run, attempt, epoch, spec_sha, spec, approval, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval),
+            Request::Start { run, attempt, epoch, spec_sha, spec, approval, queue, .. } => self.start(rid, run, attempt, epoch, spec_sha, spec, approval, queue),
             Request::Recv { run,attempt,epoch,spec_sha,file,offset,.. } =>
                 Response::Artifact(artifacts::receive(self,rid,&run,attempt,epoch,&spec_sha,&file,offset)),
             Request::Storage { run, attempt, epoch, spec_sha, .. } =>
@@ -339,16 +357,20 @@ impl<B: Backend> Node<B> {
         let source = incoming::source_for(&self.state_dir, &project.source_bare, &run.project,
             &run.source_sha, &self.config.machine, "build", project.allow_import)
             .is_ok_and(|repo| self.backend.validate_source(&repo, &run.source_sha).is_ok());
-        let busy = self.unresolved_attempt_exists();
+        let capacity = self.inspect_capacity();
         Response::Preflight { rid, result: json!({
             "run": run.id, "attempt": 1, "epoch": run.epoch, "spec_sha": spec_sha,
             "machine": self.config.machine, "project": run.project, "commit": run.source_sha,
             "recipe": recipe, "environment": environment, "systemd": systemd,
-            "space": space, "source": source, "busy": busy
+            "space": space, "source": source, "busy": capacity.busy(),
+            "active_builds": capacity.active,
+            "queued_builds": capacity.queued,
+            "max_builds": queue::MAX_ACTIVE_BUILDS
         }) }
     }
 
-    fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval) -> Response {
+    #[allow(clippy::too_many_arguments)]
+    fn start(&self, rid: u64, run_id: String, attempt: u32, epoch: u64, spec_sha: String, spec: String, approval: Approval, allow_queue: bool) -> Response {
         let (run, project, recipe) = match preflight::inspect(&self.config, &run_id, attempt, epoch, &spec_sha, &spec) {
             Ok(checked) => checked,
             Err(reason) => return Response::Denied { rid, reason },
@@ -378,7 +400,7 @@ impl<B: Backend> Node<B> {
             return Response::Denied { rid, reason: "commit_not_available_locally".into() };
         };
         if self.backend.validate_source(&source, &run.source_sha).is_err() { return Response::Denied { rid, reason: "commit_not_available_locally".into() }; }
-        let lock_guard = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let lock_guard = match worker_lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs")) {
             return Response::Error { rid, reason: "state_unavailable".into() };
         }
@@ -395,15 +417,27 @@ impl<B: Backend> Node<B> {
         if path_present_or_unavailable(&attempt_dir) {
             return self.existing_start(rid, &attempt_dir, &unit, &run, attempt, &spec_sha);
         }
-        if self.unresolved_attempt_exists() { return Response::Refused { rid, reason: "worker_busy".into() }; }
-        if self.backend.validate_target_space(&run_dir).is_err() {
+        let capacity = self.inspect_capacity();
+        if capacity.corrupt { return Response::Refused { rid, reason: "worker_busy".into() }; }
+        let immediate = capacity.active < queue::MAX_ACTIVE_BUILDS && capacity.queued == 0;
+        if !immediate && !allow_queue { return Response::Refused { rid, reason: "worker_busy".into() }; }
+        if immediate && self.backend.validate_target_space(&run_dir).is_err() && (!allow_queue || capacity.active == 0) {
             return Response::Denied { rid, reason: "target_volume_below_safe_free_space".into() };
+        }
+        if !immediate {
+            let q = match queue::BuildQueue::load(&self.state_dir) {
+                Ok(q) => q,
+                Err(_) => return Response::Error { rid, reason: "queue_state_unreadable".into() },
+            };
+            if q.is_full() { return Response::Refused { rid, reason: "build_queue_full".into() }; }
         }
         let staging = run_dir.join(format!(".{attempt}.pending"));
         if path_present_or_unavailable(&staging) { return Response::Conflict { rid, reason: "incomplete_creation_requires_reconciliation".into() }; }
         if fs::create_dir(&staging).is_err() || fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).is_err() {
             return Response::Conflict { rid, reason: "attempt_already_exists".into() };
         }
+        // Release serve.lock while materializing the checkout so concurrent builds and polls stay responsive.
+        drop(lock_guard);
         let identity = Identity { version: 1, run: run_id.clone(), attempt, epoch, spec_sha: spec_sha.clone(), project: run.project.clone(),
             commit: run.source_sha.clone(), destination: run.destination.clone(), recipe: recipe.into(),
             permit_deadline_ms: run.permit.deadline_ms, max_active_secs: run.permit.limits.time_secs.min(run.recipe.limits.time_secs),
@@ -418,32 +452,125 @@ impl<B: Backend> Node<B> {
             || write_bytes_atomic(&staging, "spec.json", spec.as_bytes()).is_err()
             || path_present_or_unavailable(&staging.join("budget.json"))
             || permit.publish(&staging).is_err()
+            || sync_dir(&staging).is_err()
         { return Response::Error { rid, reason: "attempt_preparation_failed".into() }; }
-        if sync_dir(&staging).is_err() || fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
-            return Response::Conflict { rid, reason: "attempt_publish_uncertain".into() };
+
+        let lock_guard = match worker_lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        if path_present_or_unavailable(&tombstone) {
+            let _ = fs::remove_dir_all(&staging);
+            let record: Tombstone = match read_json(&tombstone) { Ok(record) => record, Err(_) => return Response::Conflict { rid, reason: "tombstone_unreadable".into() } };
+            if record.version != 1 || record.run != run_id || record.attempt != attempt || record.desired != "stop" { return Response::Conflict { rid, reason: "tombstone_identity_mismatch".into() }; }
+            return if record.epoch == epoch { Response::Refused { rid, reason: "cancelled_before_start".into() } } else { Response::Denied { rid, reason: "old_epoch".into() } };
         }
-        if write_json_atomic(&attempt_dir, "launch.json", &json!({"version":1,"unit":unit,"atMs":now_ms()})).is_err() {
-            return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+        if path_present_or_unavailable(&attempt_dir) {
+            let _ = fs::remove_dir_all(&staging);
+            return self.existing_start(rid, &attempt_dir, &unit, &run, attempt, &spec_sha);
         }
-        let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return Response::Error { rid, reason: "node_executable_unavailable".into() } };
-        let remaining = match permit.remaining_secs() {
-            Ok(value) if permit.effective_ms().is_ok_and(|now| approval.matches(spec.as_bytes(), &binding, now)) =>
-                value.min(remaining),
-            _ => {
-                // The reservation is durable but we have not contacted the manager.
-                if self.mark_outcome(&attempt_dir, &identity, "refused").is_err() {
-                    return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+        let capacity = self.inspect_capacity();
+        if capacity.corrupt {
+            let _ = fs::remove_dir_all(&staging);
+            return Response::Refused { rid, reason: "worker_busy".into() };
+        }
+        let want_immediate = capacity.active < queue::MAX_ACTIVE_BUILDS && capacity.queued == 0;
+        let has_space = !want_immediate || self.backend.validate_target_space(&run_dir).is_ok();
+        if want_immediate && has_space {
+            if fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
+                return Response::Conflict { rid, reason: "attempt_publish_uncertain".into() };
+            }
+            if write_json_atomic(&attempt_dir, "launch.json", &json!({"version":1,"unit":unit,"atMs":now_ms()})).is_err() {
+                return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+            }
+            let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return Response::Error { rid, reason: "node_executable_unavailable".into() } };
+            let remaining = match permit.remaining_secs() {
+                Ok(value) if permit.effective_ms().is_ok_and(|now| approval.matches(spec.as_bytes(), &binding, now)) =>
+                    value.min(remaining),
+                _ => {
+                    // The reservation is durable but we have not contacted the manager.
+                    if self.mark_outcome(&attempt_dir, &identity, "refused").is_err() {
+                        return Response::Conflict { rid, reason: "launch_reservation_uncertain".into() };
+                    }
+                    return Response::Denied { rid, reason: "permit_expired".into() };
                 }
-                return Response::Denied { rid, reason: "permit_expired".into() };
+            };
+            drop(lock_guard);
+            return match self.backend.start(&unit, remaining, &exe, &run_id, attempt, &attempt_dir.join("checkout")) {
+                Ok(()) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: false },
+                Err(_) => match self.backend.unit_state(&unit) {
+                    Ok(UnitState::Active) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: true },
+                    _ => Response::Status { rid, run: run_id, attempt, epoch: Some(epoch), spec_sha: Some(spec_sha), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+                },
+            };
+        }
+        if !allow_queue {
+            let _ = fs::remove_dir_all(&staging);
+            return if want_immediate && !has_space {
+                Response::Denied { rid, reason: "target_volume_below_safe_free_space".into() }
+            } else {
+                Response::Refused { rid, reason: "worker_busy".into() }
+            };
+        }
+        if want_immediate && !has_space && capacity.active == 0 {
+            let _ = fs::remove_dir_all(&staging);
+            return Response::Denied { rid, reason: "target_volume_below_safe_free_space".into() };
+        }
+        let origin_wall = permit.origin_wall_ms();
+        let origin_boot = permit.origin_boot_ms();
+        let mut q_deadline = origin_wall
+            .saturating_add(queue::MAX_QUEUE_WAIT_SECS.saturating_mul(1000))
+            .min(run.permit.deadline_ms);
+        if let Some(stops_ms) = power::stops_ms(origin_wall) {
+            q_deadline = q_deadline.min(stops_ms.saturating_sub(queue::STOP_MARGIN_MS));
+        }
+        if q_deadline <= origin_wall {
+            let _ = fs::remove_dir_all(&staging);
+            return Response::Denied { rid, reason: "permit_expired".into() };
+        }
+        let mut q = match queue::BuildQueue::load(&self.state_dir) {
+            Ok(q) => q,
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Response::Error { rid, reason: "queue_state_unreadable".into() };
             }
         };
-        drop(lock_guard);
-        match self.backend.start(&unit, remaining, &exe, &run_id, attempt, &attempt_dir.join("checkout")) {
-            Ok(()) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: false },
-            Err(_) => match self.backend.unit_state(&unit) {
-                Ok(UnitState::Active) => Response::Accepted { rid, run: run_id, attempt, state: "accepted".into(), duplicate: true },
-                _ => Response::Status { rid, run: run_id, attempt, epoch: Some(epoch), spec_sha: Some(spec_sha), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
-            },
+        if q.is_full() {
+            let _ = fs::remove_dir_all(&staging);
+            return Response::Refused { rid, reason: "build_queue_full".into() };
+        }
+        let queued_state = State { version: 1, state: "queued".into(), desired: "run".into(), at_ms: now_ms() };
+        if write_json_atomic(&staging, "state.json", &queued_state).is_err() || sync_dir(&staging).is_err() {
+            let _ = fs::remove_dir_all(&staging);
+            return Response::Error { rid, reason: "attempt_preparation_failed".into() };
+        }
+        if fs::rename(&staging, &attempt_dir).is_err() || sync_dir(&run_dir).is_err() {
+            return Response::Conflict { rid, reason: "attempt_publish_uncertain".into() };
+        }
+        let entry = queue::QueueEntry {
+            run: run_id.clone(),
+            attempt,
+            epoch,
+            spec_sha: spec_sha.clone(),
+            enqueued_ms: origin_wall,
+            enqueued_boot_ms: origin_boot,
+            queue_deadline_ms: q_deadline,
+        };
+        let pos = match q.push(entry).and_then(|pos| q.save(&self.state_dir).map(|()| pos)) {
+            Ok(pos) => pos,
+            Err(_) => {
+                let _ = self.mark_outcome(&attempt_dir, &identity, "refused");
+                let _ = replace_json_atomic(&attempt_dir, "state.json", &State { version: 1, state: "ended".into(), desired: "stop".into(), at_ms: now_ms() });
+                return Response::Error { rid, reason: "queue_state_write_failed".into() };
+            }
+        };
+        Response::Queued {
+            rid,
+            run: run_id,
+            attempt,
+            epoch,
+            spec_sha,
+            duplicate: false,
+            queue_position: pos,
+            active_builds: capacity.active,
+            max_builds: queue::MAX_ACTIVE_BUILDS,
         }
     }
 
@@ -464,6 +591,33 @@ impl<B: Backend> Node<B> {
         if path_present_or_unavailable(&dir.join("state.json")) {
             let current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
             if current.version != 1 || !matches!(current.desired.as_str(), "run" | "stop") { return Response::Conflict { rid, reason: "attempt_state_invalid".into() }; }
+            if current.state == "queued" && !path_present_or_unavailable(&dir.join("launch.json")) {
+                let q = match queue::BuildQueue::load(&self.state_dir) {
+                    Ok(q) => q,
+                    Err(_) => return Response::Conflict { rid, reason: "queue_state_unreadable".into() },
+                };
+                let Some(pos) = q.position(&run.id, attempt) else {
+                    return Response::Conflict { rid, reason: "queue_state_mismatch".into() };
+                };
+                let capacity = self.inspect_capacity();
+                return Response::Queued {
+                    rid,
+                    run: run.id.clone(),
+                    attempt,
+                    epoch: identity.epoch,
+                    spec_sha: identity.spec_sha,
+                    duplicate: true,
+                    queue_position: pos,
+                    active_builds: capacity.active,
+                    max_builds: queue::MAX_ACTIVE_BUILDS,
+                };
+            }
+            if current.state == "accepted" && path_present_or_unavailable(&dir.join("launch.json")) {
+                return match self.backend.unit_state(unit) {
+                    Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "accepted".into(), duplicate: true },
+                    Ok(UnitState::Inactive) | Err(_) => Response::Status { rid, run: run.id.clone(), attempt, epoch: Some(identity.epoch), spec_sha: Some(identity.spec_sha.clone()), state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+                };
+            }
             return match self.backend.unit_state(unit) {
                 Ok(UnitState::Active) => Response::Accepted { rid, run: run.id.clone(), attempt, state: "running".into(), duplicate: true },
                 Ok(UnitState::Inactive) => {
@@ -486,7 +640,7 @@ impl<B: Backend> Node<B> {
 
     fn status(&self, rid: u64, run: String, attempt: u32, epoch: u64) -> Response {
         if !valid_run_id(&run) || attempt == 0 || epoch == 0 { return Response::Denied { rid, reason: "invalid_identity".into() }; }
-        let _lock = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let mut lock_guard = match worker_lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         let run_dir = self.state_dir.join("runs").join(&run);
         let dir = run_dir.join(attempt.to_string());
         if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs"))
@@ -523,8 +677,47 @@ impl<B: Backend> Node<B> {
                 Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
             };
         }
-        let current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
+        let mut current: State = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
         if current.version != 1 || !matches!(current.desired.as_str(), "run" | "stop") { return Response::Conflict { rid, reason: "attempt_state_invalid".into() }; }
+        if current.state == "queued" && !path_present_or_unavailable(&dir.join("launch.json")) {
+            // Reconcile any dead active units and promote FIFO heads before reporting queue position.
+            drop(lock_guard);
+            let _ = self.reconcile_and_promote();
+            lock_guard = match worker_lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+            if path_present_or_unavailable(&dir.join("receipt.json")) {
+                let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
+                if !receipt_matches(&receipt, &identity) { return Response::Conflict { rid, reason: "receipt_identity_mismatch".into() }; }
+                return Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "ended".into(), outcome: Some(receipt.outcome), exit_code: receipt.exit_code, active_secs: receipt.active_secs };
+            }
+            current = match read_json(&dir.join("state.json")) { Ok(state) => state, Err(_) => return Response::Conflict { rid, reason: "attempt_state_unreadable".into() } };
+            if current.version != 1 || !matches!(current.desired.as_str(), "run" | "stop") { return Response::Conflict { rid, reason: "attempt_state_invalid".into() }; }
+            if current.state == "queued" && !path_present_or_unavailable(&dir.join("launch.json")) {
+                let q = match queue::BuildQueue::load(&self.state_dir) {
+                    Ok(q) => q,
+                    Err(_) => return Response::Conflict { rid, reason: "queue_state_unreadable".into() },
+                };
+                let Some(pos) = q.position(&run, attempt) else {
+                    return Response::Conflict { rid, reason: "queue_state_mismatch".into() };
+                };
+                let capacity = self.inspect_capacity();
+                return Response::QueuedStatus {
+                    rid,
+                    run,
+                    attempt,
+                    epoch: identity.epoch,
+                    spec_sha: identity.spec_sha,
+                    queue_position: pos,
+                    active_builds: capacity.active,
+                    max_builds: queue::MAX_ACTIVE_BUILDS,
+                };
+            }
+        }
+        if current.state == "accepted" && path_present_or_unavailable(&dir.join("launch.json")) {
+            return match self.backend.unit_state(&unit_name(&run, attempt)) {
+                Ok(UnitState::Active) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "accepted".into(), outcome: None, exit_code: None, active_secs: None },
+                Ok(UnitState::Inactive) | Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
+            };
+        }
         match self.backend.unit_state(&unit_name(&run, attempt)) {
             Ok(UnitState::Active) => {
                 let state = if current.desired == "stop" { "stopping" } else { "running" };
@@ -542,6 +735,9 @@ impl<B: Backend> Node<B> {
                 if self.mark_outcome(&dir, &identity, outcome).is_err() {
                     return Response::Error { rid, reason: "terminal_receipt_write_failed".into() };
                 }
+                let _ = replace_json_atomic(&dir, "state.json", &State { version: 1, state: "ended".into(), desired: current.desired, at_ms: now_ms() });
+                drop(lock_guard);
+                let _ = self.promote_queued();
                 Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "ended".into(), outcome: Some(outcome.into()), exit_code: None, active_secs: None }
             }
             Err(_) => Response::Status { rid, run, attempt, epoch: proof_epoch, spec_sha: proof_sha, state: "uncertain".into(), outcome: None, exit_code: None, active_secs: None },
@@ -552,7 +748,7 @@ impl<B: Backend> Node<B> {
         if !valid_run_id(&run) || attempt == 0 || epoch == 0 || grace_s == 0 || grace_s > MAX_GRACE_SECS {
             return Response::Denied { rid, reason: "invalid_cancel".into() };
         }
-        let lock_guard = match lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
+        let lock_guard = match worker_lock(&self.state_dir.join("serve.lock")) { Ok(v) => v, Err(_) => return Response::Error { rid, reason: "state_busy".into() } };
         let run_dir = self.state_dir.join("runs").join(&run);
         if !safe_directory_chain(&self.state_dir, &self.state_dir.join("runs")) || ensure_private_dir(&run_dir).is_err() {
             return Response::Error { rid, reason: "state_unavailable".into() };
@@ -582,6 +778,30 @@ impl<B: Backend> Node<B> {
             let receipt: Receipt = match read_json(&dir.join("receipt.json")) { Ok(receipt) => receipt, Err(_) => return Response::Conflict { rid, reason: "receipt_unreadable".into() } };
             return if receipt_matches(&receipt, &identity) { Response::Cancelled { rid, state: "ended".into() } } else { Response::Conflict { rid, reason: "receipt_identity_mismatch".into() } };
         }
+        if !path_present_or_unavailable(&dir.join("launch.json")) && path_present_or_unavailable(&dir.join("state.json")) {
+            if let Ok(current) = read_json::<State>(&dir.join("state.json")) {
+                if current.version == 1 && current.state == "queued" {
+                    let mut q = match queue::BuildQueue::load(&self.state_dir) {
+                        Ok(q) => q,
+                        Err(_) => return Response::Conflict { rid, reason: "queue_state_unreadable".into() },
+                    };
+                    q.remove(&run, attempt);
+                    if q.save(&self.state_dir).is_err() {
+                        return Response::Error { rid, reason: "queue_state_write_failed".into() };
+                    }
+                    if self.mark_outcome(&dir, &identity, "refused").is_err() {
+                        return Response::Error { rid, reason: "terminal_receipt_write_failed".into() };
+                    }
+                    let ended = State { version: 1, state: "ended".into(), desired: "stop".into(), at_ms: now_ms() };
+                    if replace_json_atomic(&dir, "state.json", &ended).is_err() {
+                        return Response::Error { rid, reason: "cancel_state_write_failed".into() };
+                    }
+                    drop(lock_guard);
+                    let _ = self.promote_queued();
+                    return Response::Cancelled { rid, state: "ended".into() };
+                }
+            }
+        }
         let state = State { version: 1, state: "stopping".into(), desired: "stop".into(), at_ms: now_ms() };
         let saved = if path_present_or_unavailable(&dir.join("state.json")) { replace_json_atomic(&dir, "state.json", &state) } else { write_json_atomic(&dir, "state.json", &state) };
         if saved.is_err() { return Response::Error { rid, reason: "cancel_state_write_failed".into() }; }
@@ -598,49 +818,334 @@ impl<B: Backend> Node<B> {
         write_json_atomic(dir, "receipt.json", &receipt)
     }
 
-    fn unresolved_attempt_exists(&self) -> bool {
+    fn inspect_capacity(&self) -> queue::CapacitySnapshot {
+        let mut active = 0usize;
+        let mut queued = 0usize;
+        let mut corrupt = false;
         let runs = self.state_dir.join("runs");
-        if !safe_directory_chain(&self.state_dir, &runs) { return true; }
-        let entries = match fs::read_dir(runs) { Ok(entries) => entries, Err(_) => return true };
+        if !safe_directory_chain(&self.state_dir, &runs) {
+            return queue::CapacitySnapshot { active: 0, queued: 0, corrupt: true };
+        }
+        let entries = match fs::read_dir(runs) {
+            Ok(entries) => entries,
+            Err(_) => return queue::CapacitySnapshot { active: 0, queued: 0, corrupt: true },
+        };
         for run_entry in entries {
-            let run_dir = match run_entry { Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => entry.path(), _ => return true };
-            let attempts = match fs::read_dir(&run_dir) { Ok(entries) => entries, Err(_) => return true };
+            let run_dir = match run_entry {
+                Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => entry.path(),
+                _ => { corrupt = true; continue; }
+            };
+            let attempts = match fs::read_dir(&run_dir) {
+                Ok(entries) => entries,
+                Err(_) => { corrupt = true; continue; }
+            };
             for attempt_entry in attempts {
-                let entry = match attempt_entry { Ok(entry) => entry, Err(_) => return true };
+                let entry = match attempt_entry {
+                    Ok(entry) => entry,
+                    Err(_) => { corrupt = true; continue; }
+                };
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with('.') || name.starts_with("cancelled-") { continue; }
                 let dir = match entry.file_type() {
                     Ok(kind) if kind.is_dir() => entry.path(),
-                    Ok(_) if name.parse::<u32>().is_ok() => return true,
+                    Ok(_) if name.parse::<u32>().is_ok() => { corrupt = true; continue; }
                     Ok(_) => continue,
-                    Err(_) => return true,
+                    Err(_) => { corrupt = true; continue; }
                 };
-                if !safe_directory_chain(&self.state_dir, &dir) { return true; }
-                let identity: Identity = match read_json(&dir.join("owner.json")) { Ok(identity) => identity, Err(_) => return true };
-                let run_name = match run_dir.file_name().and_then(|name| name.to_str()) { Some(name) => name, None => return true };
-                let attempt_name = match dir.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse::<u32>().ok()) { Some(number) => number, None => return true };
-                if identity.run.as_str() != run_name || identity.attempt != attempt_name { return true; }
-                let Some((run, recipe)) = frozen_attempt(&dir, &identity, &self.config.machine) else { return true; };
+                if !safe_directory_chain(&self.state_dir, &dir) { corrupt = true; continue; }
+                let identity: Identity = match read_json(&dir.join("owner.json")) {
+                    Ok(identity) => identity,
+                    Err(_) => { corrupt = true; continue; }
+                };
+                let run_name = match run_dir.file_name().and_then(|name| name.to_str()) {
+                    Some(name) => name,
+                    None => { corrupt = true; continue; }
+                };
+                let attempt_name = match dir.file_name().and_then(|name| name.to_str()).and_then(|name| name.parse::<u32>().ok()) {
+                    Some(number) => number,
+                    None => { corrupt = true; continue; }
+                };
+                if identity.run.as_str() != run_name || identity.attempt != attempt_name { corrupt = true; continue; }
+                let Some((run, recipe)) = frozen_attempt(&dir, &identity, &self.config.machine) else {
+                    corrupt = true;
+                    continue;
+                };
                 let receipt_path = dir.join("receipt.json");
                 match fs::symlink_metadata(&receipt_path) {
                     Ok(metadata) if metadata.file_type().is_file() => {
-                        let receipt: Receipt = match read_json(&receipt_path) { Ok(receipt) => receipt, Err(_) => return true };
-                        if !receipt_matches(&receipt, &identity) { return true; }
+                        let receipt: Receipt = match read_json(&receipt_path) {
+                            Ok(receipt) => receipt,
+                            Err(_) => { corrupt = true; continue; }
+                        };
+                        if !receipt_matches(&receipt, &identity) { corrupt = true; continue; }
                         // A sealed terminal receipt frees capacity even after its project grant is retired.
                         continue;
                     }
-                    Ok(_) => return true,
+                    Ok(_) => { corrupt = true; continue; }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return true,
+                    Err(_) => { corrupt = true; continue; }
                 }
-                if !run_matches_policy(&run, recipe, &self.config)
-                    || path_present_or_unavailable(&dir.join("launch.json"))
-                    || path_present_or_unavailable(&dir.join("state.json")) { return true; }
+                if !run_matches_policy(&run, recipe, &self.config) {
+                    corrupt = true;
+                    continue;
+                }
+                if path_present_or_unavailable(&dir.join("launch.json")) {
+                    active += 1;
+                    continue;
+                }
+                if path_present_or_unavailable(&dir.join("state.json")) {
+                    match read_json::<State>(&dir.join("state.json")) {
+                        Ok(state) if state.version == 1 && state.state == "queued" && state.desired == "run" => {
+                            queued += 1;
+                        }
+                        _ => { corrupt = true; }
+                    }
+                }
             }
         }
-        false
+        if queue::BuildQueue::load(&self.state_dir).is_err() {
+            corrupt = true;
+        }
+        queue::CapacitySnapshot { active, queued, corrupt }
     }
+
+    /// Reconciles inactive running/stopping units and promotes FIFO queued builds up to `MAX_ACTIVE_BUILDS`.
+    pub fn reconcile_and_promote(&self) -> Result<(), String> {
+        self.reconcile_inactive_active()?;
+        self.promote_queued()
+    }
+
+    fn reconcile_inactive_active(&self) -> Result<(), String> {
+        let candidates = {
+            let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
+            let runs = self.state_dir.join("runs");
+            if !safe_directory_chain(&self.state_dir, &runs) {
+                return Err("state directory unavailable".into());
+            }
+            let mut found = Vec::new();
+            let Ok(run_entries) = fs::read_dir(runs) else { return Ok(()); };
+            for run_entry in run_entries.flatten() {
+                if !run_entry.file_type().is_ok_and(|k| k.is_dir()) { continue; }
+                let run_dir = run_entry.path();
+                let Ok(attempt_entries) = fs::read_dir(&run_dir) else { continue; };
+                for attempt_entry in attempt_entries.flatten() {
+                    let name = attempt_entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || name.starts_with("cancelled-") { continue; }
+                    if !attempt_entry.file_type().is_ok_and(|k| k.is_dir()) { continue; }
+                    let dir = attempt_entry.path();
+                    if !safe_directory_chain(&self.state_dir, &dir) { continue; }
+                    if path_present_or_unavailable(&dir.join("receipt.json"))
+                        || !path_present_or_unavailable(&dir.join("launch.json"))
+                        || !path_present_or_unavailable(&dir.join("state.json")) {
+                        continue;
+                    }
+                    let Ok(identity) = read_json::<Identity>(&dir.join("owner.json")) else { continue; };
+                    let Ok(state) = read_json::<State>(&dir.join("state.json")) else { continue; };
+                    if state.version == 1 && matches!(state.state.as_str(), "running" | "stopping")
+                        && matches!(state.desired.as_str(), "run" | "stop")
+                        && owner_matches_policy(&dir, &identity, &self.config) {
+                        let unit = unit_name(&identity.run, identity.attempt);
+                        found.push((dir, identity, unit));
+                    }
+                }
+            }
+            found
+        };
+        for (dir, identity, unit) in candidates {
+            if matches!(self.backend.unit_state(&unit), Ok(UnitState::Inactive)) {
+                let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
+                if path_present_or_unavailable(&dir.join("receipt.json")) { continue; }
+                let Ok(state) = read_json::<State>(&dir.join("state.json")) else { continue; };
+                if state.version == 1 && matches!(state.state.as_str(), "running" | "stopping") {
+                    let outcome = if state.desired == "stop" { "refused" } else { "lost" };
+                    if self.mark_outcome(&dir, &identity, outcome).is_ok() {
+                        let _ = replace_json_atomic(&dir, "state.json", &State {
+                            version: 1,
+                            state: "ended".into(),
+                            desired: state.desired,
+                            at_ms: now_ms(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn promote_queued(&self) -> Result<(), String> {
+        for _ in 0..queue::MAX_ACTIVE_BUILDS {
+            let Some(pending) = self.claim_next_queued()? else { break; };
+            let exe = std::env::current_exe().map_err(|_| "node_executable_unavailable".to_owned())?;
+            let _ = self.backend.start(&pending.unit, pending.seconds, &exe, &pending.run, pending.attempt, &pending.checkout);
+        }
+        Ok(())
+    }
+
+    fn claim_next_queued(&self) -> Result<Option<PendingLaunch>, String> {
+        let _guard = worker_lock(&self.state_dir.join("serve.lock"))?;
+        let mut q = queue::BuildQueue::load(&self.state_dir)?;
+        loop {
+            let capacity = self.inspect_capacity();
+            if capacity.slots_available() == 0 || q.entries.is_empty() {
+                return Ok(None);
+            }
+            let entry = q.entries[0].clone();
+            let dir = self.state_dir.join("runs").join(&entry.run).join(entry.attempt.to_string());
+            let drop_and_fail = |q: &mut queue::BuildQueue, identity: Option<&Identity>, outcome: &str| -> Result<(), String> {
+                q.entries.remove(0);
+                q.save(&self.state_dir)?;
+                if let Some(id) = identity {
+                    if !path_present_or_unavailable(&dir.join("receipt.json")) {
+                        let _ = self.mark_outcome(&dir, id, outcome);
+                    }
+                    if path_present_or_unavailable(&dir.join("state.json")) {
+                        let _ = replace_json_atomic(&dir, "state.json", &State {
+                            version: 1,
+                            state: "ended".into(),
+                            desired: if outcome == "refused" { "stop" } else { "run" }.into(),
+                            at_ms: now_ms(),
+                        });
+                    }
+                }
+                Ok(())
+            };
+            if !safe_directory_chain(&self.state_dir, &dir)
+                || path_present_or_unavailable(&dir.join("receipt.json"))
+                || path_present_or_unavailable(&dir.join("launch.json")) {
+                q.entries.remove(0);
+                q.save(&self.state_dir)?;
+                continue;
+            }
+            let Ok(identity) = read_json::<Identity>(&dir.join("owner.json")) else {
+                q.entries.remove(0);
+                q.save(&self.state_dir)?;
+                continue;
+            };
+            let Ok(state) = read_json::<State>(&dir.join("state.json")) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            if identity.version != 1 || identity.run != entry.run || identity.attempt != entry.attempt
+                || identity.epoch != entry.epoch || identity.spec_sha != entry.spec_sha
+                || state.version != 1 || state.state != "queued" || state.desired != "run" {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            }
+            let Some((run_spec, recipe)) = frozen_attempt(&dir, &identity, &self.config.machine) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            if !run_matches_policy(&run_spec, recipe, &self.config) {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            }
+            let Ok(spec_bytes) = private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            let Ok(approval) = read_json::<Approval>(&dir.join("approval.json")) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            let Ok(boot) = self.backend.boot_identity() else {
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            };
+            if !lower_hex(&boot, 32) {
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            }
+            let Ok(admission_origin) = budget::Budget::load_admission(&dir, &run_spec, entry.attempt, &entry.spec_sha, &boot) else {
+                // Kernel reboot or corrupt admission seal invalidates queued runs fail-closed.
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            };
+            let Ok(recipe_bytes) = serde_json::to_vec(&run_spec.recipe) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            let binding = ApprovalBinding {
+                project: run_spec.project.clone(),
+                source_sha: run_spec.source_sha.clone(),
+                destination: run_spec.destination.clone(),
+                recipe_sha: sha256(&recipe_bytes),
+                limits: run_spec.permit.limits.clone(),
+            };
+            if !approval.matches_binding(&spec_bytes, &binding) {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            }
+            let Ok(now_effective) = budget::Budget::current_ms(admission_origin) else {
+                drop_and_fail(&mut q, Some(&identity), "lost")?;
+                continue;
+            };
+            let stops_cap = power::stops_ms(now_effective).map(|at| at.saturating_sub(queue::STOP_MARGIN_MS));
+            let wait_ceiling = stops_cap.map_or(
+                entry.queue_deadline_ms.min(run_spec.permit.deadline_ms),
+                |cap| entry.queue_deadline_ms.min(run_spec.permit.deadline_ms).min(cap),
+            );
+            if now_effective >= wait_ceiling {
+                drop_and_fail(&mut q, Some(&identity), "permit_elapsed")?;
+                continue;
+            }
+            let Some(project) = self.config.projects.get(&run_spec.project) else {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            };
+            let source_ok = incoming::source_for(
+                &self.state_dir, &project.source_bare, &run_spec.project,
+                &run_spec.source_sha, &self.config.machine, "build", project.allow_import,
+            ).is_ok_and(|source| self.backend.validate_source(&source, &run_spec.source_sha).is_ok());
+            if !self.backend.systemd_persistent()
+                || self.backend.validate_recipe_environment(&run_spec).is_err()
+                || !source_ok {
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            }
+            if self.backend.validate_target_space(&dir).is_err() {
+                if capacity.active > 0 {
+                    // Keep at queue head until an active build finishes and frees disk space.
+                    return Ok(None);
+                }
+                drop_and_fail(&mut q, Some(&identity), "refused")?;
+                continue;
+            }
+            let exec_deadline = stops_cap.map_or(run_spec.permit.deadline_ms, |cap| run_spec.permit.deadline_ms.min(cap));
+            let Ok(exec_budget) = budget::Budget::issue_with_deadline(None, &run_spec, entry.attempt, &entry.spec_sha, &boot, exec_deadline) else {
+                drop_and_fail(&mut q, Some(&identity), "permit_elapsed")?;
+                continue;
+            };
+            let Ok(remaining) = exec_budget.remaining_secs() else {
+                drop_and_fail(&mut q, Some(&identity), "permit_elapsed")?;
+                continue;
+            };
+            let unit = unit_name(&entry.run, entry.attempt);
+            if exec_budget.publish_execution(&dir).is_err()
+                || write_json_atomic(&dir, "launch.json", &json!({"version":1,"unit":unit,"atMs":now_ms()})).is_err()
+                || replace_json_atomic(&dir, "state.json", &State { version: 1, state: "accepted".into(), desired: "run".into(), at_ms: now_ms() }).is_err() {
+                return Err("queue promotion publish failed".into());
+            }
+            q.entries.remove(0);
+            q.save(&self.state_dir)?;
+            return Ok(Some(PendingLaunch {
+                run: entry.run,
+                attempt: entry.attempt,
+                unit,
+                seconds: remaining,
+                checkout: dir.join("checkout"),
+            }));
+        }
+    }
+}
+
+struct PendingLaunch {
+    run: String,
+    attempt: u32,
+    unit: String,
+    seconds: u64,
+    checkout: PathBuf,
 }
 
 fn receipt_matches(receipt: &Receipt, owner: &Identity) -> bool {
@@ -697,7 +1202,13 @@ impl<B: Backend> Node<B> {
         if identity.run != run || identity.attempt != attempt || identity.version != 1 || !owner_matches_policy(&dir, &identity, &self.config) || path_present_or_unavailable(&dir.join("receipt.json")) {
             return Err("attempt identity is not executable".into());
         }
-        if path_present_or_unavailable(&dir.join("state.json")) { return Err("attempt already started".into()); }
+        let had_state = path_present_or_unavailable(&dir.join("state.json"));
+        if had_state {
+            let current: State = read_json(&dir.join("state.json"))?;
+            if current.version != 1 || current.state != "accepted" || current.desired != "run" {
+                return Err("attempt already started".into());
+            }
+        }
         let spec_bytes = private_state::read_private(&dir.join("spec.json"), MAX_REQUEST_BYTES)
             .map_err(|_| "saved spec unavailable")?;
         if sha256(&spec_bytes) != identity.spec_sha { return Err("saved spec digest mismatch".into()); }
@@ -719,12 +1230,24 @@ impl<B: Backend> Node<B> {
         let approval: Approval = read_json(&dir.join("approval.json"))?;
         let boot = self.backend.boot_identity()?;
         if !lower_hex(&boot, 32) { return Err("permit clock unavailable or inconsistent".into()); }
-        let permit = budget::Budget::load(&dir, &run_spec, attempt, &identity.spec_sha, &boot)?;
+        let promoted = path_present_or_unavailable(&dir.join(budget::EXECUTION_FILE));
+        let stop_cap = clock_ms().and_then(power::stops_ms).map(|at| at.saturating_sub(queue::STOP_MARGIN_MS));
+        let permit = budget::Budget::load_active(&dir, &run_spec, attempt, &identity.spec_sha, &boot, stop_cap)?;
         let effective_ms = permit.effective_ms()?;
         let binding = ApprovalBinding { project: run_spec.project.clone(), source_sha: run_spec.source_sha.clone(), destination: run_spec.destination.clone(),
             recipe_sha: sha256(&serde_json::to_vec(&run_spec.recipe).map_err(|_| "saved recipe invalid")?), limits: run_spec.permit.limits.clone() };
-        if !approval.matches(&spec_bytes, &binding, effective_ms) {
+        let approval_ok = if promoted {
+            approval.matches_binding(&spec_bytes, &binding)
+        } else {
+            approval.matches(&spec_bytes, &binding, effective_ms)
+        };
+        if !approval_ok {
             self.mark_outcome(&dir, &identity, "refused")?;
+            if had_state {
+                let _ = replace_json_atomic(&dir, "state.json", &State { version: 1, state: "ended".into(), desired: "stop".into(), at_ms: now_ms() });
+            }
+            drop(guard);
+            let _ = self.promote_queued();
             return Err("approved request expired or changed before execution".into());
         }
         // Reserve the sink under the same lock as the worker admission. Never
@@ -734,7 +1257,11 @@ impl<B: Backend> Node<B> {
             .open(dir.join("output.log"))
             .map_err(|_| "attempt log unavailable".to_owned())?;
         let state = State { version: 1, state: "running".into(), desired: "run".into(), at_ms: now_ms() };
-        write_json_atomic(&dir, "state.json", &state)?;
+        if had_state {
+            replace_json_atomic(&dir, "state.json", &state)?;
+        } else {
+            write_json_atomic(&dir, "state.json", &state)?;
+        }
         drop(guard);
         self.backend.validate_worker_environment(&run_spec)?;
         let remaining = permit.remaining_secs()?;
@@ -771,6 +1298,8 @@ impl<B: Backend> Node<B> {
         write_json_atomic(&dir, "receipt.json", &receipt)?;
         let state = State { version: 1, state: "ended".into(), desired: if desired_stop { "stop" } else { "run" }.into(), at_ms: now_ms() };
         replace_json_atomic(&dir, "state.json", &state)?;
+        drop(_guard);
+        let _ = self.promote_queued();
         Ok(code.unwrap_or(1))
     }
 }
@@ -881,20 +1410,22 @@ impl Backend for SystemdBackend {
             return Err("invalid unit launch".into());
         }
         let state_dir = workdir.ancestors().nth(4).ok_or("state directory unavailable")?;
-        let lock_file = state_dir.join("serve.lock");
         let home = home_dir();
         let runtime = runtime_dir();
         let unit_arg = format!("--unit={unit}");
         let runtime_arg = format!("--property=RuntimeMaxSec={seconds}s");
         let workdir_arg = format!("--property=WorkingDirectory={}", workdir.display());
-        let writable_arg = format!("--property=ReadWritePaths={} {}", workdir.parent().ok_or("attempt parent unavailable")?.display(), lock_file.display());
+        // Only the trusted supervisor wrapper can update queue.json and promote queued runs.
+        // Untrusted candidate units (`aether-node-job-*`) still enforce ProtectHome=tmpfs and per-attempt BindPaths.
+        let writable_arg = format!("--property=ReadWritePaths={}", state_dir.display());
         let exe_text = exe.to_str().ok_or("node executable path invalid")?;
+        let post_arg = format!("--property=ExecStopPost=-{exe_text} reconcile-queue");
         let attempt_text = attempt.to_string();
         let status = control::run(Path::new("/usr/bin/systemd-run"), &["--user", "--quiet", "--collect", unit_arg.as_str(),
             "--property=KillMode=control-group", "--property=Restart=no", "--property=NoNewPrivileges=yes",
             "--property=ProtectSystem=strict", "--property=ProtectHome=read-only", "--property=PrivateTmp=yes",
             "--property=PrivateDevices=yes", "--property=IPAddressDeny=any", "--property=TimeoutStopSec=300s",
-            isolation::SUPERVISOR_UMASK, runtime_arg.as_str(), workdir_arg.as_str(), writable_arg.as_str(), exe_text, "exec", "--run", run, "--attempt", attempt_text.as_str()],
+            isolation::SUPERVISOR_UMASK, runtime_arg.as_str(), workdir_arg.as_str(), writable_arg.as_str(), post_arg.as_str(), exe_text, "exec", "--run", run, "--attempt", attempt_text.as_str()],
             &[("PATH", "/usr/bin:/bin"), ("HOME", home.as_str()), ("XDG_RUNTIME_DIR", runtime.as_str())], Duration::from_secs(10), 256)
             .map_err(|_| "systemd-run unavailable")?;
         if status.status.success() { Ok(()) } else { Err("systemd refused the bounded unit".into()) }
@@ -931,7 +1462,8 @@ impl Backend for SystemdBackend {
             .map_err(|_| "saved spec unavailable")?;
         let digest = sha256(&saved_spec);
         let boot = kernel_boot_identity()?;
-        let permit = budget::Budget::load(attempt_dir, run, attempt, &digest, &boot)?;
+        let stop_cap = clock_ms().and_then(power::stops_ms).map(|at| at.saturating_sub(queue::STOP_MARGIN_MS));
+        let permit = budget::Budget::load_active(attempt_dir, run, attempt, &digest, &boot, stop_cap)?;
         let seconds = seconds.min(permit.remaining_secs()?);
         let home = attempt_dir.join("home");
         fs::create_dir(&home).map_err(|_| "attempt home must be fresh")?;
@@ -1538,6 +2070,13 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
             let attempt = match attempt.parse::<u32>() { Ok(n) => n, Err(_) => return 2 };
             match node.exec_attempt(run, attempt) { Ok(code) => code, Err(_) => 2 }
         }
+        [command] if command == "reconcile-queue" => {
+            if !gate::local_only() { return 2; }
+            let config = match load_config() { Ok(c) => c, Err(_) => return 2 };
+            let state = match state_dir() { Ok(p) => p, Err(_) => return 2 };
+            let node = match Node::new(config, state, SystemdBackend) { Ok(n) => n, Err(_) => return 2 };
+            if node.reconcile_and_promote().is_ok() { 0 } else { 2 }
+        }
         _ => 2,
     }
 }
@@ -1605,6 +2144,7 @@ mod build_unit_tests {
         assert!(enabled.release_windows);
         let hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1, deliver_dual: false }.to_value();
         assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::windows_release::CAPABILITY));
+        assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::BUILD_QUEUE_CAPABILITY));
         assert!(!hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::deliver::CAPABILITY));
         let dual_hello = Response::Hello { rid: 1, machine: "build".into(), state_id: "a".repeat(64), boot_id: "b".repeat(32), now_ms: 1, deliver_dual: true }.to_value();
         assert!(dual_hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::deliver::CAPABILITY));

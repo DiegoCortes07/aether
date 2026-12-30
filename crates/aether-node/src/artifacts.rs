@@ -1,6 +1,6 @@
 //! Read-only, fixed-name result transfer for approved release attempts.
 use super::private_state::{private_regular, safe_directory_chain, same_file_state};
-use super::{Backend, Node, Receipt, Identity, owner_matches_policy, receipt_matches, read_json, lock, valid_run_id, lower_hex};
+use super::{Backend, Node, Receipt, Identity, owner_matches_policy, receipt_matches, read_json, worker_lock, valid_run_id, lower_hex};
 use serde::Serialize;
 use super::checkout::{MAX_OUTPUT as MAX_FILE, OutputStamp};
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ pub(super) fn receive<B: Backend>(node: &Node<B>, rid: u64, run: &str, attempt: 
         || !aether_run::deliver::ALL_FILES.contains(&file) {
         return fail("invalid_artifact_identity");
     }
-    let _guard = match lock(&node.state_dir.join("serve.lock")) { Ok(guard) => guard, Err(_) => return fail("state_busy") };
+    let _guard = match worker_lock(&node.state_dir.join("serve.lock")) { Ok(guard) => guard, Err(_) => return fail("state_busy") };
     let dir = node.state_dir.join("runs").join(run).join(attempt.to_string());
     if !safe_directory_chain(&node.state_dir, &dir) { return fail("attempt_unavailable"); }
     let owner: Identity = match read_json(&dir.join("owner.json")) { Ok(v) => v, Err(_) => return fail("attempt_unavailable") };
