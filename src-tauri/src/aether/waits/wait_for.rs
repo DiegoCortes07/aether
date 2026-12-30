@@ -505,7 +505,7 @@ impl Aether {
         }
         if open.len() >= MAX_WAITS { return Err(format!("ya hay {MAX_WAITS} esperas en marcha; el usuario las ve con /processes y quita una con /kill")); }
         let title = agent.as_ref().map_or_else(|| format!("{minutes} min"), |agent| agent.label.clone());
-        let task = self.processes.register(processes::Kind::Wait, title, None)?;
+        let task = self.processes.register_for(processes::Kind::Wait, title, None, self.conversation_key())?;
         let id = task.id().to_owned();
         let wait = Arc::new(Wait { task, origin, agent, since, began: now, until, note, over: AtomicBool::new(false) });
         self.waits.waits.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&wait));

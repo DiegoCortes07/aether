@@ -21,7 +21,7 @@ pub(in crate::aether) struct Plan {
 /// no model reads.
 pub(super) fn afterwards(kind: Kind, leave: bool, follows: bool) -> Option<&'static str> {
     match kind {
-        Kind::Git | Kind::Wait => None,
+        Kind::Git | Kind::Wait | Kind::Operation => None,
         _ if leave => Some("Se queda en marcha y el chat solo muestra su estado. Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
         _ if !follows => Some("Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
         Kind::Server => Some("Cuando empiece a responder, o si se cae, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste."),
@@ -186,7 +186,7 @@ impl Aether {
         }
         let command = if let Some(git) = &plan.git { git.command(&plan.executable, &plan.project)? }
             else { plan.recipe.command(&plan.executable, &plan.folder, &plan.project)? };
-        let task = self.processes.register(plan.recipe.kind, plan.target(), None)?;
+        let task = self.processes.register_for(plan.recipe.kind, plan.target(), None, Some(plan.conversation.clone()))?;
         let pid = {
             let mut child = task.child.lock().unwrap();
             if task.stopping() || self.stop.load(Ordering::SeqCst) || self.plan_mode() || !self.edits_enabled() {

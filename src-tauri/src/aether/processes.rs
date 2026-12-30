@@ -13,11 +13,13 @@ mod tests;
 mod git_tests;
 
 mod command;
+mod control;
 mod git;
 mod launch;
 mod routing;
 mod serving;
 pub(super) use launch::Plan;
+pub(super) use control::{Stop, STOP_TOOL};
 pub(super) use routing::{direct_tool, routine_hint, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 /// The last lines of a process the model reads, and the characters of each.
@@ -49,11 +51,14 @@ fn last_lines(tail: &str) -> String {
 
 /// `Wait` has no process: the chat waits for something (`waits::wait_for`), and its own thread looks at `stopping`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind { Server, Build, Git, Wait }
+pub(super) enum Kind { Server, Build, Git, Wait, Operation }
 
 impl Kind {
     fn label(self) -> &'static str {
-        match self { Self::Server => "servidor", Self::Build => "compilación", Self::Git => "Git", Self::Wait => "espera" }
+        match self {
+            Self::Server => "servidor", Self::Build => "compilación", Self::Git => "Git",
+            Self::Wait => "espera", Self::Operation => "operación",
+        }
     }
 }
 
@@ -72,6 +77,7 @@ pub(super) struct Running {
     id: String,
     kind: Kind,
     title: String,
+    conversation: Option<String>,
     since: Instant,
     pub(super) stop: Arc<AtomicBool>,
     child: Mutex<Option<ManagedChild>>,
@@ -85,6 +91,9 @@ impl Running {
     }
 
     pub(super) fn stopping(&self) -> bool { self.stop.load(Ordering::SeqCst) }
+
+    /// Request cooperative cancellation. The worker that owns the child performs containment teardown.
+    pub(super) fn stop(&self) { self.stop.store(true, Ordering::SeqCst); }
 
     fn row(&self) -> String {
         let pid = self.child.lock().unwrap().as_ref()
@@ -167,12 +176,16 @@ impl Running {
 
 impl Registry {
     pub(super) fn register(&self, kind: Kind, title: String, child: Option<ManagedChild>) -> Result<Arc<Running>, String> {
+        self.register_for(kind, title, child, None)
+    }
+
+    pub(super) fn register_for(&self, kind: Kind, title: String, child: Option<ManagedChild>, conversation: Option<String>) -> Result<Arc<Running>, String> {
         let mut index = self.0.lock().unwrap();
         if index.closed { return Err("el chat se está cerrando".into()); }
         index.rows.retain(|row| row.strong_count() > 0);
         index.next += 1;
         let task = Arc::new(Running {
-            id: format!("p{}", index.next), kind, title: clean(&title, 240), since: Instant::now(),
+            id: format!("p{}", index.next), kind, title: clean(&title, 240), conversation, since: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)), child: Mutex::new(child),
         });
         index.rows.push(Arc::downgrade(&task));
@@ -209,7 +222,7 @@ impl Registry {
         let job = live.iter().find(|job| job.id == id).ok_or_else(|| format!(
             "No hay nada en marcha con el identificador {}. Usa background_status sin id para ver la lista.", clean(id, 40)))?;
         let row = job.row_with("");
-        if matches!(job.kind, Kind::Git | Kind::Wait) { return Ok(row); }
+        if matches!(job.kind, Kind::Git | Kind::Wait | Kind::Operation) { return Ok(row); }
         let output = job.output();
         if output.is_empty() { return Ok(format!("{row}\nTodavía no escribió nada.")); }
         Ok(output.lines().fold(row, |report, line| format!("{report}\n  | {line}")))
@@ -246,9 +259,9 @@ impl Registry {
             [] => format!("No hay un proceso activo con el identificador {id}. Usa /processes."),
             [job] if inspect => job.detail(),
             [job] => {
-                job.stop.store(true, Ordering::SeqCst);
+                job.stop();
                 let (stopping, note) = match job.kind {
-                    Kind::Git => ("Deteniendo", " Los cambios ya aplicados no se deshacen."),
+                    Kind::Git | Kind::Operation => ("Deteniendo", " Los cambios ya aplicados no se deshacen."),
                     Kind::Wait => ("Dejo de esperar:", ""),
                     Kind::Server | Kind::Build => ("Deteniendo", ""),
                 };
