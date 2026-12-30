@@ -61,7 +61,7 @@ Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se g
 
 Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
 
-Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. Si tienes terminales abiertas de una versión anterior de Aether, ciérralas antes de volver a pedir la terminal.
+Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. No hace falta cerrar las terminales abiertas de una versión anterior de Aether. Si la terminal no puede abrirse, el chat te dice el motivo.
 
 ## Al terminar
 

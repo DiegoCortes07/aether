@@ -821,6 +821,51 @@ fn open_view_surfaces_host_build_mismatch_and_matches_normalized_windows_paths()
     assert_eq!(opened.linked_session_id, Some(format!("cloud-{}", run.id())));
 }
 
+/// A host whose views show `screen`, or end at once with `code`.
+struct Scripted { views: Mutex<Vec<crate::terminal::protocol::SessionInfo>>, code: Option<i64>, screen: &'static str }
+
+impl crate::assistant::actions::Terminals for Scripted {
+    fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> { Ok(self.views.lock().unwrap().clone()) }
+    fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> { panic!("no automation") }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { panic!("no output") }
+    fn screen(&self, _: &str) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![String::new(), self.screen.into()]) }
+    fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { panic!("no kill") }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { panic!("no local") }
+    fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, crate::terminal::protocol::TermError> {
+        let mut views = self.views.lock().unwrap();
+        let id = format!("view-{}", views.len());
+        views.push(crate::terminal::protocol::SessionInfo {
+            id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
+            linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+            alive: self.code.is_none(), exit_code: self.code, idle_ms: None, agents: vec![],
+        });
+        Ok(id)
+    }
+}
+
+#[test]
+fn a_terminal_is_announced_only_when_the_agent_shows_and_a_closed_one_says_why() {
+    let (h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.run(&mut db, &Work::agent(Some("claude"), "Revisa").unwrap());
+    let ask = |code, screen| {
+        h.aether.assistant.set_terminals(Arc::new(Scripted { views: Mutex::default(), code, screen }));
+        direct(&h, &cloud, json!({"action":"terminal"}))
+    };
+    for (code, why) in [(15, "la máquina no lo permitió"), (11, "versión de Aether"), (0, "quizá ya se detuvo"), (101, "código 101")] {
+        let Direct::Refused(said) = ask(Some(code), "") else { panic!("{code} was announced") };
+        assert!(said.contains(why) && said.contains("sigue registrado"), "{said}");
+    }
+    let Direct::Answer(said) = ask(None, "") else { panic!("still connecting is not a failure") };
+    assert!(said.contains("sigue conectando") && !said.contains("pulsa Intro"), "{said}");
+    let Direct::Answer(said) = ask(None, "Aether · claude @nube · trabajando") else { panic!("it opened") };
+    assert!(said.contains("está en la lista del proyecto") && said.contains("pulsa Intro"), "{said}");
+}
+
 #[test]
 fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
     let (h, cloud, _) = rig();

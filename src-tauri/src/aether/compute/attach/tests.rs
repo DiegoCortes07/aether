@@ -44,3 +44,52 @@ fn only_transport_loss_reconnects_and_keeps_the_first_time() {
         assert!(notice(&mut since, "lab", "08:11", code, "Connection closed").is_none());
     }
 }
+
+#[test]
+fn each_refusal_ends_the_view_with_a_code_that_names_it() {
+    for (at, why) in Refusal::ALL.into_iter().enumerate() {
+        assert_eq!(why as usize, 10 + at, "{why:?}");
+        assert_eq!(reason(why as i64), Some(why.text()));
+        assert_eq!(String::from(why), why.text());
+        // Whoever shows it closes the sentence.
+        assert!(!why.text().is_empty() && !why.text().ends_with('.'), "{why:?}");
+    }
+    // Success, wrong arguments, a panic, SSH and a Windows crash say nothing about the visit.
+    for other in [0, 1, 2, 9, 18, 101, 255, 3_221_225_477] {
+        assert_eq!(reason(other), None, "{other}");
+    }
+}
+
+#[test]
+fn the_end_of_ssh_tells_a_refusal_of_the_machine_from_one_of_the_node() {
+    for (code, error, why) in [
+        (Some(2), "", Refusal::Node),
+        (Some(255), "agent@lab: Permission denied (publickey).", Refusal::Access),
+        (Some(255), "Host key verification failed.", Refusal::Access),
+        (Some(255), "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", Refusal::Access),
+        (Some(255), "Load key \"id\": invalid format", Refusal::Access),
+        (Some(255), "kex_exchange_identification: banner line contains invalid characters", Refusal::Link),
+        (Some(1), "Permission denied", Refusal::Link),
+        (None, "", Refusal::Link),
+    ] {
+        assert_eq!(refused(code, error), why, "{code:?} {error}");
+    }
+}
+
+#[test]
+fn a_screen_shows_the_agent_once_the_machine_accepts_the_visit() {
+    let shows = |rows: &[&str]| shows_agent(&rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>());
+    let offline = notice(&mut None, "lab", "08:09", Some(255), "Connection timed out").unwrap();
+    let refused = format!("{REFUSED} la terminal: {}.", Refusal::Node.text());
+    let agent = "Aether · claude @lab · trabajando · Intro: tomar el control · Ctrl+C: salir de la vista";
+    assert!(!shows(&[]));
+    assert!(!shows(&["", "   "]));
+    assert!(!shows(&[&offline, ""]));
+    assert!(!shows(&[&refused, "su segunda línea"]));
+    assert!(!shows(&["No se pudo abrir esta terminal. Comprueba el permiso, el plazo y el estado del encargo.", ""]));
+    assert!(!shows(&[agent, &refused]));
+    assert!(shows(&["", agent, ""]));
+    assert!(shows(&["  dice │ Reviso el proyecto", "", agent]));
+    assert!(shows(&[&offline, agent]), "it came back, and the loss stays above");
+    assert!(!shows(&[agent, &offline]));
+}
