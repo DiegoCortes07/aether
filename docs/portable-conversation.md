@@ -29,7 +29,10 @@ intervalo. Para compartir menos, separa las instrucciones: «No adjuntes todo el
 historial. Usa mis dos últimos mensajes». No se construye un intervalo por
 descarte («todo el historial excepto mi mensaje anterior»): pide de forma
 explícita la parte que sí quieres compartir. Esto controla el adjunto automático;
-no borra los mensajes recientes del chat. Revisa también el resumen de la misión.
+no borra los mensajes recientes del chat. Revisa también el resumen de la misión:
+cuenta la situación y puede citar fragmentos de la charla. Si algo no debe salir de
+ella, dilo en la petición. En un chat privado o excluido del contexto futuro, AETHER
+pide al modelo que lo cuente sin citas.
 
 Para comprobar una cita, pide el original. La herramienta interna `conversation_recall` empieza en `offset: 0` y avanza por caracteres Unicode según `nextOffset` hasta `null`. `chat_history` sirve para una inspección más amplia. Si los originales no están completos, AETHER no debe afirmar que los recuperó todos ni delegar el conjunto como si estuviera íntegro. Acota la petición si es demasiado extensa. Una corrección posterior prevalece sobre el plan anterior.
 

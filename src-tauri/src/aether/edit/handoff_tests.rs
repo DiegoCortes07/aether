@@ -698,8 +698,8 @@ fn documented() -> [(&'static str, Handoff); 3] {
         base: "4f2a9c1".into(), worktree: format!(r"C:\proyectos\tienda-worktrees\{slug}"),
     };
     let open = handoff(HandoffBrief {
-        objective: "Que el buscador de la tienda responda rápido aunque haya muchos productos.".into(),
-        context: "La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada consulta. El usuario no pidió ninguna técnica concreta.".into(),
+        objective: "Que buscar en la tienda se sienta inmediato aunque haya muchos productos. Hoy la espera hace que los clientes abandonen la búsqueda.".into(),
+        context: "El buscador iba bien hasta que se cargó el catálogo de invierno. El usuario lo contó así: «escribo dos letras y se queda pegado» y «la gente se va antes de ver nada». Cuando AETHER ofreció mostrar un aviso de carga, respondió: «no, lo que quiero es que no haya que esperar». No pidió ninguna técnica concreta. La búsqueda vive en `src/search/`.".into(),
         project: Some(works("buscador-rapido")),
         ..Default::default()
     }).with_user_request("el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido").unwrap();

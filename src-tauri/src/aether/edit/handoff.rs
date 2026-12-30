@@ -1,6 +1,7 @@
 //! Markdown handoffs with complete sanitized briefs and bounded Rust evidence.
 //!
-//! A handoff says what is wanted and why and gathers what may help; how to get there is the agent's (handoffs-con-contexto).
+//! A handoff puts its agent in the situation: the result the user wants, why, and what is happening. How to get there is
+//! the agent's (handoffs-con-contexto).
 //! The model writes the brief, of which only the objective is required. AETHER adds, in its own fixed words, the frame,
 //! where the mission works, the other agents it found in its own records, the protections and the closing.
 use crate::aether::dispatch::worktree::FolderReason;
@@ -84,7 +85,7 @@ const SHAPE: &str = r#""handoff":{"objective":"…","context":"…","constraints
 /// How every handoff opens, in AETHER's own fixed words: what the document is for, and that the how is the agent's.
 /// None of AETHER's fixed words may hold a word the launch gate reads as sending, network, credentials or administration
 /// (`assistant::policy`): beside a credential word elsewhere in the document they would turn a confirmation into a refusal.
-pub(crate) const FRAME: &str = "Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. Contrasta `context` con el código: lo que no diga cómo se comprobó puede ser una sospecha o algo sin revisar, no un diagnóstico que debas seguir.";
+pub(crate) const FRAME: &str = "Este encargo te pone en situación: qué resultado busca el usuario, por qué y qué está sucediendo. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para entender y decidir mejor, no una receta ni un diagnóstico: contrástalo con el código y con lo que encuentres.";
 /// Added to the frame when the user's own request is attached.
 pub(crate) const FRAME_REQUEST: &str = " `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.";
 /// Added to the frame when the chat turns AETHER recovered are attached as `conversation`: the model's brief is a

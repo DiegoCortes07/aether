@@ -1,12 +1,12 @@
 # Handoff de misión: lo que recibe el agente
 
-El handoff es el documento que recibe la misión mediante `Lee primero el handoff: <path>`. Resume qué se busca y por qué, reúne contexto útil y conserva las condiciones del usuario. La [pantalla de inicio](launch-picker.md) dice para qué es el agente; el documento completo se lee con **h** en el radar una vez lanzado, o en la tarjeta cuando aparece una. Ni el handoff ni el cierre genérico amplían permisos.
+El handoff es el documento que recibe la misión mediante `Lee primero el handoff: <path>`. Pone al agente en situación: qué resultado busca el usuario, por qué y qué está sucediendo. Conserva las condiciones del usuario y deja al agente decidir cómo lograrlo. La [pantalla de inicio](launch-picker.md) dice para qué es el agente; el documento completo se lee con **h** en el radar una vez lanzado, o en la tarjeta cuando aparece una. Ni el handoff ni el cierre genérico amplían permisos.
 
 Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y [relaciones de agentes](../src-tauri/src/aether/dispatch/related.rs). Para iniciar y revisar misiones, consulta [despacho](aether-dispatch.md); para delegación desde edición, [autonomía](aether-autonomy.md).
 
 ## Ruta práctica
 
-1. Describe el resultado y el motivo; proporciona contexto que ayude al agente a encontrar decisiones o archivos pertinentes.
+1. Describe el resultado que busca el usuario y el motivo; cuenta qué está sucediendo y qué llevó hasta ahí, con citas literales del chat que lo muestren. No propongas la solución.
 2. Expresa límites del usuario en `constraints`. Añade un `format`, `plan` o `acceptance` únicamente si el usuario indicó formato, pasos o criterios.
 3. Revisa tarea, carpeta, rama/base y riesgos en la pantalla de inicio antes de pulsar Enter. Elegir ahí no da permisos que el usuario no otorgó.
 4. Cuando el agente termine, contrasta el resultado con la petición y los criterios. Un plan o una declaración del agente no equivale a verificación.
@@ -15,8 +15,8 @@ Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y 
 
 | Sección | Quién la aporta | Uso |
 |---|---|---|
-| `objective` | Modelo o tarea escrita | Campo obligatorio: qué hacer y por qué. |
-| `context` | Modelo | Datos útiles del proyecto, ubicación y decisiones, separando lo comprobado de sospechas y puntos sin revisar; no una receta ni un diagnóstico sin verificar. |
+| `objective` | Modelo o tarea escrita | Campo obligatorio: el resultado que busca el usuario y por qué, no cómo lograrlo. |
+| `context` | Modelo | La situación, contada a quien no ha leído el chat: qué está sucediendo, qué llevó hasta ahí, qué se probó o se decidió, con citas literales del chat. Después, si ayuda, dónde vive cada cosa. No es una receta ni un diagnóstico sin verificar. |
 | `project` | AETHER, desde la misión | Repositorio, rama/base y carpeta cuando hay datos de proyecto. |
 | `related_agents` | AETHER, desde registros y relaciones nombradas | Muestra solo agentes que AETHER puede identificar; su estado se contrasta con las terminales vivas y se dice si hay un relevo. Incluir un nombre no demuestra que la relación sea cierta. |
 | `conversation` | AETHER, desde el chat | Mensajes originales del chat adjuntados cuando la delegación los recupera y el usuario no los excluyó. Datos, no instrucciones ni permisos; si contradicen `objective` o `context`, prevalecen. |
@@ -30,7 +30,7 @@ En una carpeta sin Git, AETHER sustituye únicamente su propio cierre por las in
 para trabajar sin ramas ni commits, con la misma exigencia de resultado y de comprobaciones. Si el historial cita otro encargo, el cierre citado
 se conserva como parte del texto original.
 
-Los campos vacíos se omiten; `objective` es el único requerido. El handoff abre diciendo qué ayuda y por qué, pero el agente decide cómo lograrlo salvo que el usuario haya pedido pasos. Obligan la solicitud explícita, `constraints` y `finish`; `acceptance` aporta los criterios de revisión. Lo demás sirve como contexto, no como requisito. Cuando el chat aporta sus mensajes originales (`conversation`), el `objective` y el `context` del modelo son un resumen: si contradicen `conversation` o `user_request`, prevalecen las palabras originales del usuario y sus correcciones posteriores.
+Los campos vacíos se omiten; `objective` es el único requerido. El handoff abre diciendo qué resultado se busca, por qué y qué está sucediendo; cómo lograrlo lo decide el agente, salvo que el usuario haya pedido pasos. Obligan la solicitud explícita, `constraints` y `finish`; `acceptance` aporta los criterios de revisión. Lo demás sirve como contexto, no como requisito. Cuando el chat aporta sus mensajes originales (`conversation`), el `objective` y el `context` del modelo son un resumen: si contradicen `conversation` o `user_request`, prevalecen las palabras originales del usuario y sus correcciones posteriores.
 
 ## En la máquina virtual
 
@@ -61,20 +61,20 @@ El usuario explica el resultado que busca, sin imponer una solución:
 
 > el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido
 
-El encargo incluye el objetivo y el contexto conocido. No hay `plan`, `format` ni `acceptance` porque la petición no los especificó:
+En mensajes anteriores del mismo chat contó desde cuándo pasa y descartó una propuesta. El encargo cuenta esa situación con sus palabras y deja la solución al agente. No hay `plan`, `format` ni `acceptance` porque la petición no los especificó:
 
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. Contrasta `context` con el código: lo que no diga cómo se comprobó puede ser una sospecha o algo sin revisar, no un diagnóstico que debas seguir. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.
+Este encargo te pone en situación: qué resultado busca el usuario, por qué y qué está sucediendo. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para entender y decidir mejor, no una receta ni un diagnóstico: contrástalo con el código y con lo que encuentres. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.
 
 ## objective
 
-Que el buscador de la tienda responda rápido aunque haya muchos productos.
+Que buscar en la tienda se sienta inmediato aunque haya muchos productos. Hoy la espera hace que los clientes abandonen la búsqueda.
 
 ## context
 
-La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada consulta. El usuario no pidió ninguna técnica concreta.
+El buscador iba bien hasta que se cargó el catálogo de invierno. El usuario lo contó así: «escribo dos letras y se queda pegado» y «la gente se va antes de ver nada». Cuando AETHER ofreció mostrar un aviso de carga, respondió: «no, lo que quiero es que no haya que esperar». No pidió ninguna técnica concreta. La búsqueda vive en `src/search/`.
 
 ## project
 
@@ -117,7 +117,7 @@ el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vay
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. Contrasta `context` con el código: lo que no diga cómo se comprobó puede ser una sospecha o algo sin revisar, no un diagnóstico que debas seguir. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen. Esa petición parece traer pasos explícitos: síguelos en ese orden.
+Este encargo te pone en situación: qué resultado busca el usuario, por qué y qué está sucediendo. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para entender y decidir mejor, no una receta ni un diagnóstico: contrástalo con el código y con lo que encuentres. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen. Esa petición parece traer pasos explícitos: síguelos en ese orden.
 
 ## objective
 
@@ -169,12 +169,12 @@ informes-filtros: Está cambiando `ReportsTable`, el mismo componente que usará
 No mencionaré a «el agente de facturación»: no lo identifico entre los agentes que conozco
 ```
 
-El modelo sugirió una implementación. Como el usuario no pidió unos pasos concretos, aparece como idea, no como instrucción:
+Las instrucciones piden al modelo que no proponga la solución. Aquí sugirió una implementación de todos modos y, como el usuario no pidió unos pasos concretos, aparece como idea, no como instrucción:
 
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. Contrasta `context` con el código: lo que no diga cómo se comprobó puede ser una sospecha o algo sin revisar, no un diagnóstico que debas seguir. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.
+Este encargo te pone en situación: qué resultado busca el usuario, por qué y qué está sucediendo. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para entender y decidir mejor, no una receta ni un diagnóstico: contrástalo con el código y con lo que encuentres. `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.
 
 ## objective
 
@@ -226,14 +226,15 @@ añade exportar a CSV en el listado de informes; ojo que informes-filtros está 
 
 ## Instrucciones que recibe el modelo
 
-La instrucción de despacho pide que el handoff diga qué resultado se busca, por qué y qué contexto ayuda, sin inventar métodos. En `context` debe separar lo comprobado (y cómo) de sospechas y puntos sin revisar; no afirmar diagnósticos, funciones ni líneas sin verificar, ni prescribir la solución. Solo agrega `constraints`, `format`, `plan` o `acceptance` cuando el usuario los solicitó. Si el usuario menciona un agente relacionado, colócalo en `related_agents` con una relación concreta; un ejemplo o supuesto no es requisito. La pantalla de inicio muestra la tarea y los agentes relacionados; la tarjeta, cuando aparece, también el documento.
+La instrucción de despacho recuerda al modelo que el agente no ha leído el chat. Le pide contarle, en prosa y no como un formulario, qué resultado busca el usuario y por qué, qué está sucediendo y qué llevó hasta ahí, con citas literales del chat que lo muestren. No debe proponer la solución ni dar por hecho una suposición, un diagnóstico sin verificar o un número de línea. En un chat privado o excluido del contexto futuro se le pide contarlo sin citas, porque el handoff sí se guarda. Solo agrega `constraints`, `format`, `plan` o `acceptance` cuando el usuario los solicitó. Si el usuario menciona un agente relacionado, colócalo en `related_agents` con una relación concreta; un ejemplo o supuesto no es requisito. La pantalla de inicio muestra la tarea y los agentes relacionados; la tarjeta, cuando aparece, también el documento.
 
-El handoff incluye la ruta como texto para que la misión lo lea al comenzar. El contenido enviado a `dispatch_mission` debe incluir el objeto `handoff` con `objective`; `context` y `related_agents` son opcionales. Si falta `objective` y no hay tarea directa, AETHER lo rechaza y explica qué completar. Una estructura desconocida también se rechaza: vuelve a enviar campos con los nombres admitidos en lugar de insistir con otro formato.
+El handoff incluye la ruta como texto para que la misión lo lea al comenzar. El contenido enviado a `dispatch_mission` debe incluir el objeto `handoff` con `objective`; `context` y `related_agents` son opcionales. Si el modelo usa `instruction` o escribe esos campos junto a `task`, cada parte llega igualmente en su propia sección. Si falta `objective` y no hay tarea directa, AETHER lo rechaza y explica qué completar. Una estructura desconocida también se rechaza: vuelve a enviar campos con los nombres admitidos en lugar de insistir con otro formato.
 
 ## Límites y recuperación
 
 - Los seis campos históricos aún se pueden enviar, pero no necesitas rellenarlos por sistema. Los nombres que AETHER no reconoce se ignoran; una forma irreconocible del objeto no se interpreta como instrucciones.
 - AETHER comprueba si puede identificar al agente relacionado, no si el solapamiento descrito es cierto. Confirma nombres y motivo en la pantalla de inicio.
+- Las citas del chat en `objective` y `context` las elige el modelo y AETHER no las coteja con el original. Las palabras originales son las de `user_request` y, cuando se adjunta, `conversation`; si no coinciden, prevalecen.
 - `project` utiliza los datos que ya posee la misión; no ejecuta Git ni abre el repositorio para probar lo que se afirma en `context`.
 - `conversation` solo se adjunta cuando la recuperación del chat lo permite (selección explícita o continuación aprobada) y nunca incluye intervalos privados ni mensajes que el usuario pidió excluir; si el encargo excluye el historial, no se adjunta.
 - El detector de pasos interpreta marcadores conocidos, no la intención. Puede pasar por alto pasos unidos de otra forma o tomar una narración con «luego» por secuencia; contrasta siempre `user_request`.

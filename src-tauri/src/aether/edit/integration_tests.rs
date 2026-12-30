@@ -839,6 +839,26 @@ fn autonomy_t3_delegates_when_the_turn_has_no_stored_row() {
     assert!(!base.exists() && rig.host.sessions.lock().unwrap().is_empty());
 }
 
+// The rules ask a handoff to quote the chat, and a handoff is saved. AETHER never attaches private messages to one
+// (`for_handoff`), so where the chat is private the turn also asks the model not to quote them.
+#[test]
+fn only_a_private_chat_is_told_to_an_agent_without_quotes() {
+    for edits in [false, true] {
+        for (chat, private) in [("saved", false), ("saved API", false), ("unsaved API", true), ("excluded", true)] {
+            let rig = setup_rig(&[r#"{"say":"Es rojo."}"#], edits);
+            if chat.ends_with("API") {
+                rig.aether.assistant.set_api(crate::assistant::api::Engine::Anthropic, Arc::new(DirectApi(rig.seq.clone())));
+                rig.aether.assistant.set_engine("anthropic-api", true, 1).unwrap();
+            }
+            if chat == "unsaved API" { *rig.aether.conversation.lock().unwrap() = None; }
+            if chat == "excluded" { rig.aether.say("No utilices esta conversación como contexto futuro").unwrap(); }
+            rig.aether.say("Explícame el color cereza").unwrap();
+            let prompt = rig.prompts().pop().expect(chat);
+            assert_eq!(prompt.contains(crate::aether::PRIVATE_CHAT_NOTE), private, "{chat}, edits {edits}: {prompt}");
+        }
+    }
+}
+
 /// One read-only tool call, answered with its JSON.
 fn tool_json(rig: &EditRig, tool: &str, args: serde_json::Value) -> serde_json::Value {
     match rig.aether.run_tool(&crate::aether::protocol::Call { tool: tool.into(), args }, 12_000) {

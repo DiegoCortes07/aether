@@ -41,8 +41,8 @@ fn instruction(instead_of: &str) -> Value {
 }
 fn instruction_brief(about: &str) -> Value {
     object(&[], &[
-        ("objective", text("The concrete outcome wanted; required unless verbatim is given")),
-        ("context", text("What helps the agent: the project, where things live, decisions already made")),
+        ("objective", text("The concrete result the user wants; required unless verbatim is given")),
+        ("context", text("What the agent needs to understand it: what is happening, what led here, decisions already made, where things live")),
         ("constraints", text("Only the limits the user gave")),
         ("format", text("Only the output format the user asked for")),
         ("verbatim", text("The exact words the user quoted to be sent as they are; alone, without the other fields")),
@@ -187,7 +187,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver, cancel and auto prepare show a confirmation card.", &["action"], vec![
             ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: auto-start/upgrade/setup VM via gcloud or write aether-vm.sh")),
             ("folder", text("Absolute path of the project; only status may omit it")),
-            ("task", text("With agent: the whole task. The agent sees only this text and the committed code")),
+            ("task", text("With agent: its whole brief, up to 4 KB: the result the user wants and why, what is happening and what led here, with literal quotes of the chat; never the solution. The agent sees only this text and the committed code")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
             ("level", one_of(&["release", "full", "release-windows"], "With build: release-windows produces Windows x64 .exe files, release produces Linux binaries, full runs tests. Omit for this PC's default (Windows on Windows, Linux elsewhere).")),
             ("machine", text("Only when the user named one: a name that status lists")),
@@ -333,8 +333,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("repo", text("Absolute path under a working root: a Git repository (with or without commits yet) or a folder without Git")),
             ("task", text("One short line that names the work, from the user's request; ask for it when it is missing. Not with instruction")),
             ("handoff", object(&["objective"], &[
-                ("objective", text("What is wanted and why, never how")),
-                ("context", text("What helps: checked facts, where things live, decisions already made; separate them from guesses and unexamined points, never unverified diagnoses or line numbers")),
+                ("objective", text("The result the user wants, as they would recognize it once it is done, and why they want it. Never how to get there")),
+                ("context", text("The situation, told as to a colleague who has not read this chat: what is happening, what led here, what was already tried or decided, with literal quotes of the chat that show it and who said each (chat_history finds older ones). Then, if it helps, where things live. Plain prose, not a form; never state a guess, an unverified diagnosis or a line number as a fact, and propose no solution. Leave out what the user asked not to share")),
                 ("constraints", text("Only the limits the user gave")),
                 ("format", text("Only the output format the user asked for")),
                 ("plan", text("Only the steps the user spelled out")),
@@ -343,7 +343,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                     ("agent", text("Id or slug of the other agent")),
                     ("relation", text("How its work overlaps this one, not just that it shares the project")),
                 ], "Another agent the mission must know about"), "Only agents whose work overlaps this task")),
-            ], "The brief the agent reads first")),
+            ], "The brief the agent reads first. It has not read this chat: AETHER attaches this turn's message, and older ones only when the user asks for them")),
             ("instruction", instruction("task")),
             ("no_task", flag("Only when the user explicitly asked for a mission with no task; then omit task")),
             ("isolation", one_of(&["worktree", "folder"], "worktree (default): own branch/worktree for Git repos with commits; folder: direct in folder for folders without Git or Git repos without commits yet (Aether warns honestly and launches with picker and normal confirmation instead of refusing)")),

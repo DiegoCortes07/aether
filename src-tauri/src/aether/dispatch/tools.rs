@@ -786,15 +786,14 @@ impl Aether {
         const TOOL: &str = "dispatch_mission";
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return Err(refused) };
+        // Whatever shape the model sent, each part it wrote gets its own section. The `task` of an `instruction` is that
+        // same instruction on one line («Objetivo: … | Contexto: …»), meant for a terminal and never for the handoff.
         let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && (user_request.is_some() || self.turn_edits_frozen()) {
-            if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() {
-                let task = call.text("task");
-                Some(HandoffBrief { objective: task, related: HandoffBrief::claims(&call.args), ..Default::default() })
-            } else {
-                match HandoffBrief::from_args(&call.args) {
-                    Ok(brief) => Some(brief),
-                    Err(why) => return Err(self.refuse(TOOL, &why)),
-                }
+            match HandoffBrief::from_args(&call.args) {
+                Ok(brief) => Some(brief),
+                // A chat request with no task yet is not a mistake to refuse: the user is asked for it below.
+                Err(_) if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() => Some(HandoffBrief::default()),
+                Err(why) => return Err(self.refuse(TOOL, &why)),
             }
         } else { None };
         let isolation = call.text("isolation");

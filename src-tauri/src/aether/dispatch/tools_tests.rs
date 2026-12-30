@@ -2591,6 +2591,33 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
 }
 
+/// 2026-12-30: «que no sea algo scripteado». An `instruction` is typed into a terminal as one line («Objetivo: … | Contexto:
+/// …»), and that line was the whole objective of the handoff; the parts written next to a `task` were dropped.
+#[test]
+fn a_chat_handoff_keeps_each_part_of_the_brief_as_the_model_wrote_it() {
+    use serde_json::json;
+    let (objective, context, constraints) = ("Que el menú se lea bien en el celular",
+        "Lo abre en el bus y no distingue las opciones.\nDijo: «con sol no se ve nada».", "Solo menu.css");
+    for mut args in [
+        json!({"instruction": {"objective": objective, "context": context, "constraints": constraints}}),
+        json!({"task": objective, "context": context, "constraints": constraints}),
+    ] {
+        let r = rig_with_temp_handoffs();
+        args["repo"] = r.repo().into();
+        args["slug"] = "menu".into();
+        r.model(&[call("dispatch_mission", args)]);
+        let question = r.aether.say("Encarga a un agente que el menú se lea bien en el celular, solo menu.css").unwrap().reply;
+        assert!(question.starts_with("Para esto necesito tu OK"), "{question}");
+        let approved = r.aether.say("sí").unwrap().reply;
+        assert!(approved.starts_with("Hecho."), "{approved}");
+        let handoff = read_delivered_handoff(&r);
+        for (name, text) in [("objective", objective), ("context", context), ("constraints", constraints)] {
+            assert!(handoff.contains(&format!("\n\n## {name}\n\n{text}\n\n")), "{name}: {handoff}");
+        }
+        assert!(!handoff.contains("Objetivo: ") && !handoff.contains("Contexto: "), "{handoff}");
+    }
+}
+
 #[test]
 fn delegation_preserves_approved_visuals_when_the_last_turn_only_refines_the_proposal() {
     let r = rig_with_temp_handoffs();
