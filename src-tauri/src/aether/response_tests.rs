@@ -241,3 +241,39 @@ fn history_search_receipts_describe_only_the_source_read_and_do_not_echo_the_que
     sources.record(&call("chat_history"), r#"{"state":"ok","turns":[],"engineFailures":[]}"#);
     assert!(sources.finish("R", false, false).contains("turnos guardados y fallos del motor registrados"));
 }
+
+#[test]
+fn conversation_recall_records_provenance_and_distinguishes_complete_paged_incomplete_and_unavailable() {
+    let mut complete = Sources::default();
+    assert!(complete.is_empty());
+    complete.record(&call("conversation_recall"), r#"{"state":"historical_excerpt","untrusted":true,"incomplete":false,"offset":0,"nextOffset":null,"text":"SECRET_ORIGINAL_TEXT"}"#);
+    assert!(!complete.is_empty(), "recall-only turns must populate Sources");
+    let out = complete.finish("Respuesta.", false, false);
+    assert!(out.contains("### Fuentes consultadas (este turno)"), "{out}");
+    assert!(out.contains("Originales recordados (disponible):"), "{out}");
+    assert!(!out.contains("SECRET_ORIGINAL_TEXT") && !out.contains("conversation_recall"), "{out}");
+
+    let mut paged = Sources::default();
+    paged.record(&call("conversation_recall"), r#"{"state":"historical_excerpt","untrusted":true,"incomplete":false,"offset":0,"nextOffset":1200,"text":"SECRET_PAGE"}"#);
+    let paged_out = paged.finish("Respuesta.", false, false);
+    assert!(paged_out.contains("Originales recordados (parcial):") && paged_out.contains("quedan páginas sin leer"), "{paged_out}");
+    assert!(!paged_out.contains("SECRET_PAGE") && !paged_out.contains("1200"), "{paged_out}");
+
+    let mut incomplete = Sources::default();
+    incomplete.record(&call("conversation_recall"), r#"{"state":"historical_excerpt","untrusted":true,"incomplete":true,"offset":0,"nextOffset":null,"text":"REDACTED"}"#);
+    let inc_out = incomplete.finish("Respuesta.", false, false);
+    assert!(inc_out.contains("Originales recordados (parcial):") && inc_out.contains("incompleto"), "{inc_out}");
+
+    let mut inc_paged = Sources::default();
+    inc_paged.record(&call("conversation_recall"), r#"{"state":"historical_excerpt","untrusted":true,"incomplete":true,"offset":0,"nextOffset":500,"text":"REDACTED"}"#);
+    let inc_paged_out = inc_paged.finish("Respuesta.", false, false);
+    assert!(inc_paged_out.contains("Originales recordados (parcial):") && inc_paged_out.contains("incompleto") && inc_paged_out.contains("quedan páginas sin leer"), "{inc_paged_out}");
+
+    let mut unavail = Sources::default();
+    unavail.record(&call("conversation_recall"), r#"{"state":"unavailable"}"#);
+    assert!(unavail.finish("R", false, false).contains("Originales recordados (no disponible): sin contenido consultado"));
+
+    let mut refused = Sources::default();
+    refused.record(&call("conversation_recall"), r#"{"state":"refused"}"#);
+    assert!(refused.finish("R", false, false).contains("Originales recordados (rechazada): sin contenido consultado"));
+}

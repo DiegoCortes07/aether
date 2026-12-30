@@ -291,6 +291,13 @@ fn compact_hint(name: &str) -> Option<&'static str> {
     match name {
         "read_file" => Some("relative path; never mix line/offset with startLine/endLine/cursor; endLine - startLine <= 199 (200 lines inclusive)"),
         "search" => Some("folder must be a directory (use read_file for a file); pattern 3-100 chars"),
+        "chat_history" => Some("optional query (words); repeat with before=nextBefore even if empty; open by id without query, offset=matchOffset|nextOffset"),
+        "purpose_read" => Some("query for topic; continue with before=nextBefore or cursor=nextCursor; open by id without query/before/cursor"),
+        "conversation_recall" => Some("start with offset=0; follow nextOffset until null"),
+        "memory_observation" => Some("project* must be exact key; id* is integer from memory_search/memory_context"),
+        "session_list" => Some("default source is pi (gentle-shell); set source explicitly for claude/codex/agy/opencode"),
+        "session_read" => Some("use view=index first (not loose pages from start); never mix view/query/at/tail with cursor"),
+        "git" => Some("args* is string[] without shell quoting, e.g. [\"status\",\"--short\",\"--branch\"]"),
         "message_agent" => Some("use instruction:{objective} for tasks/follow-ups; text ONLY for short direct replies (sí/no), never both"),
         "dispatch_mission" => Some("supports Git repos, non-Git folders, and Git repos with no commits yet (runs in folder with warning when no Git/commits)"),
         _ => None,
@@ -664,6 +671,31 @@ mod rule_tests {
         assert!(normal_ref.contains("text ONLY for short direct replies"), "{normal_ref}");
         assert!(normal_ref.contains("non-Git folders, and Git repos with no commits yet"), "{normal_ref}");
         assert!(normal_ref.len() < 12_000, "enriched compact reference must stay under 12 KB: {} bytes", normal_ref.len());
+    }
+
+    #[test]
+    fn compact_tool_reference_includes_precision_hints_only_for_active_tools_within_budget() {
+        let plan_ref = compact_tool_reference(&tools_for(true, ""));
+        for expected in [
+            "optional query (words); repeat with before=nextBefore even if empty; open by id without query, offset=matchOffset|nextOffset",
+            "query for topic; continue with before=nextBefore or cursor=nextCursor; open by id without query/before/cursor",
+            "start with offset=0; follow nextOffset until null",
+            "project* must be exact key; id* is integer from memory_search/memory_context",
+            "default source is pi (gentle-shell); set source explicitly for claude/codex/agy/opencode",
+            "use view=index first (not loose pages from start); never mix view/query/at/tail with cursor",
+            "args* is string[] without shell quoting, e.g. [\"status\",\"--short\",\"--branch\"]",
+        ] {
+            assert!(plan_ref.contains(expected), "missing hint `{expected}` in:\n{plan_ref}");
+        }
+
+        // Only tools present in the catalog receive their hints.
+        let only_git: Vec<Value> = tools_for(true, "").into_iter().filter(|t| t["name"] == "git").collect();
+        let git_ref = compact_tool_reference(&only_git);
+        assert!(git_ref.contains("args* is string[] without shell quoting"));
+        assert!(!git_ref.contains("before=nextBefore") && !git_ref.contains("view=index"));
+
+        let normal_ref = compact_tool_reference(&tools_for(false, ""));
+        assert!(normal_ref.len() < 12_000, "compact_tool_reference must stay < 12 KB: {} bytes", normal_ref.len());
     }
 
     #[test]
