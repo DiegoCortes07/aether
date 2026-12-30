@@ -260,7 +260,7 @@ fn response_result(v: &Value, rid: u64) -> Result<&Value, String> {
     }
     v.get("result").ok_or_else(|| "Respuesta sin result.".into())
 }
-fn check_hello(v: &Value, rid: u64, id: &str) -> Result<observation::StateEvidence, String> {
+pub(super) fn check_hello(v: &Value, rid: u64, id: &str) -> Result<observation::StateEvidence, String> {
     let r = response_result(v, rid)?;
     if r.get("machine").and_then(Value::as_str) != Some(id)
         || r.get("use").and_then(Value::as_u64) != Some(1)

@@ -1427,6 +1427,38 @@ fn gce_list_json(status: &str, ip: &str) -> String {
 }
 
 #[test]
+fn vm_recovery_moves_only_the_approved_accounts_or_none_on_a_stale_revision() {
+    let (_h, cloud, data) = rig();
+    let db = Store::open(&data).unwrap();
+    let old = "192.0.2.1";
+    let new = "192.0.2.2";
+    db.conn.execute("UPDATE compute_machines SET trust='google', host=?1, fingerprint=(SELECT fingerprint FROM compute_machines WHERE machine_id='nube')", [old]).unwrap();
+    let get = |id| machines::get(&db.conn, id).unwrap().unwrap();
+    let (a, b) = (get("nube"), get("nube-compila"));
+    let grants = machines::get_grant(&db.conn, "nube", &cloud.project).unwrap();
+    let change = |revision| machines::relocate(&db.conn, &[("nube", a.revision), ("nube-compila", revision)], &a.fingerprint, old, new);
+    assert!(change(b.revision + 1).is_err());
+    assert_eq!(get("nube").host, old);
+    change(b.revision).unwrap();
+    assert_eq!(get("nube").host, new);
+    assert_eq!(get("nube-compila").host, new);
+    assert_eq!(machines::get_grant(&db.conn, "nube", &cloud.project).unwrap().revision, grants.revision);
+}
+
+#[test]
+fn vm_recovery_prevents_concurrent_submission_until_the_alias_lease_is_released() {
+    let (_h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    let alias = "nube-compila";
+    let now = now_ms();
+    let run = crate::aether::compute::node::plan(&db.conn, &cloud.project, &"a".repeat(40), "full", alias, now).unwrap();
+    let lease = crate::aether::compute::store::power_lease(&db.dir, alias).unwrap();
+    assert!(db.propose(run.clone(), json!({}), now, now + 10 * 60_000).is_err());
+    drop(lease);
+    db.propose(run, json!({}), now, now + 10 * 60_000).unwrap();
+}
+
+#[test]
 fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_upgrade() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (h, cloud) = delivery_rig();

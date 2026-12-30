@@ -4,7 +4,7 @@ pub(super) const CLOCK_SKEW_MS: u64 = 120_000;
 pub(super) const MAX_PROBE_LATENCY_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StateEvidence {
+pub(in crate::aether::compute) struct StateEvidence {
     pub state_id: String,
     pub boot_id: String,
     pub now_ms: u64,

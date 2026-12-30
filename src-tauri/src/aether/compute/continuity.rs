@@ -136,7 +136,7 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
 pub(super) fn spec_with_id(db:&Store, project:&str, task:&Task<'_>, id:Option<&str>, now:u64) -> Result<AgentSpec,String> {
     let id = id.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
     let latest = now.saturating_add(remote::EXPIRY).saturating_add(4 * 60 * 60 * 1000);
-    let deadline = remote::deadline(&db.conn, task.machine, now, latest, 30)?;
+    let deadline = remote::deadline(&db.conn, task.machine, now, latest, remote::AGENT_MIN_USEFUL_MINS)?;
     let mut spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
         .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
     if let Some(handoff) = task.handoff {

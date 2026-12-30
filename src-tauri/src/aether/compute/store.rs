@@ -135,6 +135,15 @@ pub(super) enum Observation<'a> {
     Finished(Outcome, &'a Value),
 }
 
+/// A VM power operation holds all its alias leases until the accounts are responding again.
+/// A local job holds only its own lease through insertion: its durable record then prevents
+/// a restart. Never block while holding a database transaction.
+pub(super) fn power_lease(dir: &Path, destination: &str) -> Result<super::private::PrivateLock, String> {
+    let digest = sha256(destination.as_bytes());
+    super::private::lock(&dir.join(format!("power-{digest}.lock")))
+        .map_err(|_| "otra ventana está usando o reiniciando la máquina; espera a que termine".into())
+}
+
 impl Store {
     pub fn open(data: &Path) -> Result<Self, String> {
         if !data.is_absolute() { return Err("Compute requiere una carpeta de datos local absoluta".into()); }
@@ -315,6 +324,7 @@ impl Store {
         let digest = sha256(body.as_bytes());
         let run = &plan.run;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+        let _alias = if run.destination == super::github::DESTINATION { None } else { Some(power_lease(&self.dir, &run.destination)?) };
         let allow_concurrent = if aether_run::agent::recipe_profile(&run.recipe.name).is_some() {
             super::machines::has_cap(&tx, &run.destination, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false)
         } else if run.recipe.name == "source-pack" {

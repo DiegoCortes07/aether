@@ -67,7 +67,7 @@ pub(super) fn plan_with_id(
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
         effects:Effects::None,
-        deadline_ms:remote::deadline(db, machine, now, usual, 45)?,
+        deadline_ms:remote::deadline(db, machine, now, usual, remote::BUILD_MIN_USEFUL_MINS)?,
     };
     let recipe = Recipe {
         recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),
