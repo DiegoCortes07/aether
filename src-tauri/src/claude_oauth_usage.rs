@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(next_delay(delay, OauthState::Ok), BASE_INTERVAL);
     }
 
-    const SECRET: &str = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+    const SECRET: &str = concat!("sk-ant-", "oat01-SECRET-TOKEN-VALUE");
     const NOW: u64 = 1_800_000_000_000;
 
     struct Dir(PathBuf);

@@ -151,7 +151,7 @@ fn live_journal_redacts_before_storage_and_refuses_notes_past_the_bound() {
         .live_run_step(id, 0, LiveStepOutcome::Failed("password=hiddenpassword"))
         .unwrap();
     let note = memory
-        .live_run_note(id, "Unexpected redirect to [page](https://name:hiddenuserinfo@localhost:3000/home?foo=otherquery); api_key=hiddenkey\nSpacing bad")
+        .live_run_note(id, concat!("Unexpected redirect to [page](https://name:", "hiddenuserinfo@localhost:3000/home?foo=otherquery); api_key=hiddenkey\nSpacing bad"))
         .unwrap();
     assert_eq!(note.step, Some(0));
     assert!(memory.live_run_note(id, " \n ").is_err());

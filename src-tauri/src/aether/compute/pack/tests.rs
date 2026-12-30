@@ -1,6 +1,6 @@
 use super::*;
 use crate::aether::workspace::{Runner, SystemRunner};
-use std::{fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicUsize, Ordering}};
+use std::{fs, io::Write as _, path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicUsize, Ordering}};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -87,6 +87,56 @@ fn sensitive_history_and_git_lfs_pointer_are_refused() {
     let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef\nsize 9\n";
     let lfs = commit(&lfs_repo.0, "weights.bin", pointer, "LFS pointer fixture");
     assert_eq!(prepare_detailed(&SystemRunner, &lfs_repo.0, &lfs, None).unwrap_err(), PackError::Lfs);
+}
+
+/// A pointer cannot travel: the VM would build with the pointer instead of the file.
+#[test]
+fn a_git_lfs_pointer_is_found_wherever_it_is_in_what_leaves() {
+    let repo = repo();
+    let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef\nsize 9\n";
+    let adds = commit(&repo.0, "weights.bin", pointer, "adds it");
+    let keeps = commit(&repo.0, "a.txt", b"a\n", "keeps it");
+    git(&repo.0, &["rm", "--quiet", "weights.bin"]);
+    let removes = commit(&repo.0, "b.txt", b"b\n", "removes it");
+    let after = commit(&repo.0, "c.txt", b"c\n", "after it");
+    let refusal = |tip: &str, base: Option<&str>| prepare_detailed(&SystemRunner, &repo.0, tip, base).err();
+    assert_eq!(refusal(&after, None), Some(PackError::Lfs), "in the first commit of all, and gone from the last");
+    assert_eq!(refusal(&keeps, Some(&adds)), Some(PackError::Lfs), "no commit that leaves adds it, and all of them hold it");
+    assert_eq!(refusal(&after, Some(&adds)), Some(PackError::Lfs), "one that leaves holds it, and another removes it");
+    assert_eq!(refusal(&removes, Some(&keeps)), None, "the only one that leaves removes it");
+    assert_eq!(refusal(&after, Some(&removes)), None, "it was never in what leaves");
+
+    // One that neither side of a merge has.
+    git(&repo.0, &["switch", "--quiet", "-c", "side", &removes]);
+    let side = commit(&repo.0, "side.txt", b"side\n", "side");
+    git(&repo.0, &["switch", "--quiet", "main"]);
+    git(&repo.0, &["-c", "user.name=Pack Fixture", "-c", "user.email=pack@example.invalid", "merge", "--quiet", "--no-commit", &side]);
+    let merge = commit(&repo.0, "merged.bin", pointer, "merge");
+    assert_eq!(git(&repo.0, &["rev-list", "--count", "--merges", &merge]), "1");
+    assert_eq!(refusal(&merge, Some(&removes)), Some(PackError::Lfs));
+}
+
+/// `count` commits in a row, made in one go.
+fn long_branch(dir: &Path, count: usize) {
+    let stream: String = (0..count).map(|i| {
+        let text = format!("{i}\n");
+        format!("commit refs/heads/long\ncommitter F <f@example.invalid> {} +0000\ndata 2\nc\nM 100644 inline n.txt\ndata {}\n{text}\n",
+            1_700_000_000 + i, text.len())
+    }).collect();
+    let mut import = Command::new("git").args(["fast-import", "--quiet"]).current_dir(dir).stdin(Stdio::piped()).spawn().unwrap();
+    import.stdin.take().unwrap().write_all(stream.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+}
+
+#[test]
+fn a_long_branch_leaves_whole_up_to_its_own_limit() {
+    let repo = repo();
+    long_branch(&repo.0, 1025);
+    let tip = |name: &str| git(&repo.0, &["rev-parse", name]);
+    assert_eq!(prepare(&SystemRunner, &repo.0, &tip("long~1"), None).unwrap().commits, 1024);
+    assert_eq!(prepare(&SystemRunner, &repo.0, &tip("long"), Some(&tip("long~1024"))).unwrap().commits, 1024);
+    assert_eq!(prepare_detailed(&SystemRunner, &repo.0, &tip("long"), None).unwrap_err(),
+        PackError::Safety(OutgoingFailure::TooManyCommits { limit: 1024 }));
 }
 
 #[test]

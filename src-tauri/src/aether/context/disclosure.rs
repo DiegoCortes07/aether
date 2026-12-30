@@ -108,8 +108,9 @@ impl ActiveTools<'_> {
     }
 }
 
+/// Shorter than three brief exchanges: the second try is only made when the prompt gets smaller, this note included.
 pub(in crate::aether) const RECOVERY: &str =
-    "\n[AETHER cuts: history reduced after context overflow; use chat_history if active for saved messages.]\n";
+    "\n[AETHER cuts: history reduced after overflow; use chat_history if active for saved messages.]\n";
 
 #[derive(Default)]
 pub(in crate::aether) struct Cuts {

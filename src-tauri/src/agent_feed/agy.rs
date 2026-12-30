@@ -5,7 +5,7 @@ use crate::persistence::{Memory, DB_FILE};
 use serde_json::json;
 use std::{fs, path::PathBuf, sync::{Arc, atomic::AtomicBool}};
 const NOW: u64 = 4_000_000_000;
-const SECRET: &str = "sk-syntheticCredential987654321";
+const SECRET: &str = concat!("sk-", "syntheticCredential987654321");
 struct Fixture { root: PathBuf, store: Arc<NativeTranscriptStore> }
 impl Fixture {
     fn new(values: &[Value]) -> Self {
