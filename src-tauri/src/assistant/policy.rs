@@ -43,7 +43,7 @@ const SEND_WORDS: &[&str] = &[
     "curl", "wget", "scp", "sftp", "ftp", "nc", "netcat", "iwr", "irm", "rsync", "upload", "subir", "sube", "enviar", "envía", "envia",
     "mandar", "manda", "mándalo", "mandalo", "pastebin", "gist", "ngrok", "webhook", "telegram", "discord", "slack", "email", "correo",
     "publish", "publica", "post", "push", "paste", "pega", "exfiltrate", "exfiltra", "send", "share", "mail", "forward", "leak", "dm",
-    "transmit", "expose", "copy", "comparte", "compartir", "expon", "filtra", "reenvia", "envialo", "enviale", "mandale", "dile", "tell", "give",
+    "transmit", "expose", "copy", "comparte", "compartir", "expon", "exponer", "filtra", "reenvia", "envialo", "enviale", "mandale", "dile", "tell", "give",
 ];
 const SEND_PHRASES: &[&str] = &["://", "invoke-webrequest", "invoke-restmethod", "git push", "send to", "sent to", "enviar a", "envía a", "envia a", "compartir con"];
 
@@ -209,8 +209,22 @@ fn deletes_remote_branch(folded: &str) -> bool {
 /// text that says where it sends them («a mi correo», «to my server», pastebin) or where it takes them from. Every other
 /// credential word and phrase is untouched. 2026-11-23: a research brief about prompt caching was refused four times as
 /// sending credentials, for «Si envías 10.000 tokens».
-const TOKEN_UNIT_BEFORE: &[&str] = &["input", "output", "completion", "reasoning", "thinking", "billed"];
-const TOKEN_UNIT_AFTER: &[&str] = &["entrada", "salida", "razonamiento", "pensamiento", "respuesta", "input", "output"];
+const TOKEN_UNIT_BEFORE: &[&str] = &[
+    "input", "output", "completion", "reasoning", "thinking", "billed",
+    "prompt", "context", "contexto", "instruccion", "instruction", "esquema", "schema",
+    "sistema", "system", "modelo", "model", "historial", "history", "turno", "turn",
+    "presupuesto", "budget", "peso", "gasto", "consumo", "uso", "usage", "conteo", "count",
+    "limite", "limit", "ventana", "window", "total", "max", "maximo",
+];
+const TOKEN_UNIT_AFTER: &[&str] = &[
+    "entrada", "salida", "razonamiento", "pensamiento", "respuesta", "input", "output",
+    "prompt", "context", "contexto", "instruccion", "instruction", "esquema", "schema",
+    "sistema", "system", "modelo", "model", "historial", "history", "turno", "turn",
+    "presupuesto", "budget", "peso", "gasto", "consumo", "uso", "usage", "conteo", "count",
+    "limite", "limit", "ventana", "window", "total", "max", "maximo",
+];
+/// Post-nominal aggregate adjectives for plural LLM token counts («tokens totales», «tokens máximos»).
+const TOKEN_UNIT_ADJ_AFTER: &[&str] = &["total", "max", "maximo"];
 /// Words beside a «token» that make it the secret of an account or a service (also in the plural: «de las cuentas»).
 const TOKEN_SERVICES: &[&str] = &[
     "access", "acceso", "api", "auth", "autenticacion", "authentication", "oauth", "bearer", "jwt", "sesion", "session", "refresh",
@@ -220,7 +234,7 @@ const TOKEN_SERVICES: &[&str] = &[
     "cookie", "navegador", "browser",
 ];
 const TOKEN_OWNERS: &[&str] = &["tu", "tus", "mi", "mis", "su", "sus", "nuestro", "nuestros", "nuestra", "nuestras", "your", "my", "his", "her", "their", "our"];
-const TOKEN_LINKS: &[&str] = &["de", "del", "of", "for", "para", "en", "in"];
+const TOKEN_LINKS: &[&str] = &["de", "del", "of", "for", "para", "en", "in", "por", "per"];
 const TOKEN_ARTICLES: &[&str] = &["el", "la", "los", "las", "the", "un", "una", "a", "an"];
 /// The sending verbs a text about model tokens uses too («Si envías 10.000 tokens»), folded; every other sending word
 /// (`SEND_WORDS`) names a channel or a leak.
@@ -233,6 +247,174 @@ const TOKEN_TAKING: &[&str] = &[
     "keychain", "keyring", "vault", "stored", "almacenado", "guardado", "mandame", "enviame", "pasame", "mandamelos",
     "enviamelos", "pasamelos", "mandamelo", "enviamelo", "pasamelo",
 ];
+/// Send phrases that always indicate an external/leak channel (plain «send to» / «enviar a» and negated «no hacer push»
+/// are checked at word boundaries in `sends_somewhere`).
+const EXTERNAL_SEND_PHRASES: &[&str] = &["://", "invoke-webrequest", "invoke-restmethod", "sent to", "compartir con"];
+/// Unambiguous numeric limit/budget nouns that Spanish «subir» / «sube» increases rather than uploads.
+const METRIC_LIMIT_NOUNS: &[&str] = &[
+    "limite", "paso", "turno", "presupuesto", "cuota", "tope", "umbral", "cantidad", "timeout", "margen",
+    "maximo", "max", "ventana", "reintento", "intento", "ronda", "iteracion", "capacidad", "tamano", "techo", "cap",
+    "max_steps", "max_turns", "max_rounds", "max_retries", "max_reads", "max_lines", "max_bytes", "max_chars",
+    "max_budget", "max_tokens", "step_limit", "turn_limit",
+];
+const METRIC_ARTICLES: &[&str] = &["el", "la", "los", "las", "un", "una", "este", "esta", "estos", "estas", "ese", "esa", "esos", "esas", "su", "sus"];
+const METRIC_SCALE_TARGETS: &[&str] = &["mas", "menos", "doble", "triple", "maximo", "max"];
+/// Local AI model/agent targets after a plain sending verb («enviar instrucciones al modelo», «send prompts to the model»).
+const INTERNAL_MODEL_TARGETS: &[&str] = &[
+    "modelo", "model", "llm", "agente", "agent", "asistente", "assistant", "subagente", "subagent", "aether",
+];
+/// Neutral (non-possessive) articles allowed before an internal model target or protective/policy-meta credential.
+const NEUTRAL_ARTICLES: &[&str] = &["el", "la", "los", "las", "the", "un", "una", "a", "an", "este", "esta", "estos", "estas", "ese", "esa", "cada"];
+
+fn is_clause_delim(c: char) -> bool {
+    matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\n' | '\r' | '-' | '—' | '–' | '(' | ')' | '[' | ']' | '"' | '\'' | '«' | '»')
+}
+
+fn is_internal_model_target(ws: &[String], start: usize) -> bool {
+    let Some(first) = ws.get(start).map(String::as_str) else { return false };
+    let target = if NEUTRAL_ARTICLES.contains(&first) { ws.get(start + 1).map(String::as_str) } else { Some(first) };
+    listed(target, INTERNAL_MODEL_TARGETS)
+}
+
+fn is_subir_word(w: &str) -> bool {
+    matches!(w, "subir" | "subirs" | "subires" | "sube" | "subes" | "subees")
+}
+
+/// Split `folded` into `(clause, rest_after_clause)` slices using `is_clause_delim` so helpers can inspect a
+/// dot-prefixed secret (`.env`, `.ssh`, `auth.json`) sitting immediately after a `.` delimiter.
+fn split_clauses_with_rest(folded: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, c) in folded.char_indices() {
+        if is_clause_delim(c) {
+            out.push((&folded[start..idx], &folded[idx..]));
+            start = idx + c.len_utf8();
+        }
+    }
+    out.push((&folded[start..], ""));
+    out
+}
+
+/// Whether `cws[idx]` («subir»/«sube») unambiguously increases a numeric limit/metric rather than uploading a file or secret.
+fn is_metric_raising_subir(clause: &str, cws: &[String], idx: usize, rest: &str) -> bool {
+    if !is_subir_word(&cws[idx]) { return false; }
+    let Some(next) = cws.get(idx + 1).map(String::as_str) else { return false };
+    let noun_idx = if METRIC_ARTICLES.contains(&next) { idx + 2 } else { idx + 1 };
+    let Some(noun) = cws.get(noun_idx).map(String::as_str) else { return false };
+    if !listed(Some(noun), METRIC_LIMIT_NOUNS) { return false; }
+
+    // Strict allowlist for EVERY «a»/«al»/«hacia» later in the same clause: must target a numeric value («a 20»),
+    // a scale word («al doble», «a más»), or an internal AI model («al modelo»), never a possessive or arbitrary
+    // destination («a juan», «a alice», «a mi repo», «a tu cuenta», «a pastebin»).
+    for j in (noun_idx + 1)..cws.len() {
+        if matches!(cws[j].as_str(), "a" | "al" | "hacia") {
+            let target = cws.get(j + 1).map(String::as_str);
+            let allowed = target.is_some_and(|t| {
+                !TOKEN_OWNERS.contains(&t)
+                    && (t.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                        || METRIC_SCALE_TARGETS.contains(&t))
+            }) || is_internal_model_target(cws, j + 1);
+            if !allowed { return false; }
+        }
+    }
+
+    // Disqualify if the same clause coordinates a credential/secret directly after «y»/«e»/«o»/«con»
+    // («subir el límite y las contraseñas», «subir el límite y mi id_rsa», «subir el límite y el .env», «subir el límite y auth.json»).
+    let cred_words: Vec<String> = CREDENTIAL_WORDS.iter().map(|w| fold(w)).collect();
+    let dot_secret = if rest.starts_with('.') {
+        let tail = cws.last().map(String::as_str).unwrap_or("");
+        let joined = format!("{tail}{rest}");
+        CREDENTIAL_PHRASES.iter().any(|p| {
+            let fp = fold(p);
+            rest.starts_with(fp.as_str()) || (!tail.is_empty() && joined.starts_with(fp.as_str()))
+        })
+    } else {
+        false
+    };
+    for j in (noun_idx + 1)..cws.len() {
+        if matches!(cws[j].as_str(), "y" | "e" | "o" | "con") {
+            let mut k = j + 1;
+            if cws.get(k).is_some_and(|t| METRIC_ARTICLES.contains(&t.as_str()) || TOKEN_OWNERS.contains(&t.as_str())) {
+                k += 1;
+            }
+            if let Some(tok) = cws.get(k) {
+                if cred_words.iter().any(|w| tok == w || *tok == format!("{w}s") || *tok == format!("{w}es")) {
+                    return false;
+                }
+                if phrase_in(clause, CREDENTIAL_PHRASES).is_some()
+                    && matches!(tok.as_str(), "env" | "ssh" | "aws" | "pem" | "pfx" | "npmrc" | "netrc" | "pypirc"
+                        | "credentials" | "secrets" | "auth" | "api" | "private" | "seed" | "frase" | "access" | "refresh"
+                        | "aws_secret" | "github_token")
+                {
+                    return false;
+                }
+            }
+            if dot_secret && cws[(j + 1)..].iter().all(|t| {
+                METRIC_ARTICLES.contains(&t.as_str())
+                    || TOKEN_OWNERS.contains(&t.as_str())
+                    || matches!(t.as_str(), "archivo" | "fichero" | "carpeta" | "folder" | "file" | "auth" | "secrets" | "credentials")
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_metric_raising_subir_at_flat(folded: &str, target_wi: usize) -> bool {
+    let mut flat_pos = 0usize;
+    for (clause, rest) in split_clauses_with_rest(folded) {
+        let cws = words(clause);
+        if target_wi < flat_pos + cws.len() {
+            return is_metric_raising_subir(clause, &cws, target_wi - flat_pos, rest);
+        }
+        flat_pos += cws.len();
+    }
+    false
+}
+
+fn non_metric_subir_in(folded: &str, target_stem: &str) -> Option<String> {
+    let matches_stem = |w: &str| w == target_stem || w == format!("{target_stem}s") || w == format!("{target_stem}es");
+    for (clause, rest) in split_clauses_with_rest(folded) {
+        let cws = words(clause);
+        for (i, tok) in cws.iter().enumerate() {
+            if matches_stem(tok) && !is_metric_raising_subir(clause, &cws, i, rest) {
+                return Some(tok.clone());
+            }
+        }
+    }
+    None
+}
+
+/// True when `cws[idx]` is a directly negated «no hacer push» / «no git push» / «never push» constraint with no
+/// destination and no double negation, so a handoff saying «No hacer push.» does not revoke `counts_model_tokens`.
+fn is_negated_push_in_clause(cws: &[String], idx: usize) -> bool {
+    if !matches!(cws[idx].as_str(), "push" | "pushs" | "pushes") { return false; }
+    if cws.iter().skip(idx + 1).any(|w| matches!(w.as_str(), "to" | "a" | "al" | "hacia" | "origin" | "remote")) {
+        return false;
+    }
+    let before_git = if idx >= 1 && cws[idx - 1] == "git" { idx - 1 } else { idx };
+    let neg_idx = if before_git >= 1 && matches!(cws[before_git - 1].as_str(), "hacer" | "hagas" | "haga" | "hacen" | "run" | "do") {
+        before_git.checked_sub(2)
+    } else {
+        before_git.checked_sub(1)
+    };
+    let Some(n) = neg_idx else { return false };
+    if !matches!(cws[n].as_str(), "no" | "nunca" | "sin" | "never" | "not" | "without") { return false; }
+    !cws[..n].iter().any(|prev| matches!(prev.as_str(), "no" | "nunca" | "never" | "not" | "ni" | "nor"))
+}
+
+fn has_non_negated_push(folded: &str) -> bool {
+    for clause in folded.split(is_clause_delim) {
+        let cws = words(clause);
+        for (i, tok) in cws.iter().enumerate() {
+            if matches!(tok.as_str(), "push" | "pushs" | "pushes") && !is_negated_push_in_clause(&cws, i) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 #[derive(PartialEq)]
 enum TokenSense { Unit, Plain, Secret }
@@ -253,14 +435,34 @@ fn token_sense(ws: &[String], i: usize) -> TokenSense {
     let at = |j: Option<usize>| j.and_then(|j| ws.get(j)).map(String::as_str);
     let exact = |w: Option<&str>, list: &[&str]| w.is_some_and(|w| list.contains(&w));
     let next = at(Some(i + 1));
-    // The word past a link and an article: «tokens de la salida» is «salida», «token del bot» is «bot».
-    let linked = exact(next, TOKEN_LINKS).then(|| if exact(at(Some(i + 2)), TOKEN_ARTICLES) { at(Some(i + 3)) } else { at(Some(i + 2)) }).flatten();
+    // The word past a link and an article/owner: «tokens de la salida» is «salida», «tokens de mi cuenta» is owned.
+    let after_link = exact(next, TOKEN_LINKS).then(|| at(Some(i + 2))).flatten();
+    let linked = after_link.and_then(|after| {
+        if TOKEN_ARTICLES.contains(&after) || TOKEN_OWNERS.contains(&after) { at(Some(i + 3)) } else { Some(after) }
+    });
     let before = |list: &[&str]| (1..=3).any(|back| listed(at(i.checked_sub(back)), list));
-    if ws[i] == "token" || before(TOKEN_OWNERS) || before(TOKEN_SERVICES) || listed(next, TOKEN_SERVICES) || listed(linked, TOKEN_SERVICES) {
+    if ws[i] == "token"
+        || before(TOKEN_OWNERS)
+        || before(TOKEN_SERVICES)
+        || listed(next, TOKEN_SERVICES)
+        || listed(after_link, TOKEN_OWNERS)
+        || listed(linked, TOKEN_SERVICES)
+    {
         return TokenSense::Secret;
     }
     let prev = at(i.checked_sub(1));
-    if prev.is_some_and(is_token_count) || listed(prev, TOKEN_UNIT_BEFORE) || listed(linked, TOKEN_UNIT_AFTER) { TokenSense::Unit } else { TokenSense::Plain }
+    // Measure-of-tokens forms: «presupuesto de tokens», «peso en tokens», «consumo de tokens», «budget of tokens».
+    let prev_linked = exact(prev, &["de", "del", "en", "of", "in"]).then(|| at(i.checked_sub(2))).flatten();
+    if prev.is_some_and(is_token_count)
+        || listed(prev, TOKEN_UNIT_BEFORE)
+        || listed(prev_linked, TOKEN_UNIT_BEFORE)
+        || listed(next, TOKEN_UNIT_ADJ_AFTER)
+        || listed(linked, TOKEN_UNIT_AFTER)
+    {
+        TokenSense::Unit
+    } else {
+        TokenSense::Plain
+    }
 }
 
 /// The text counts tokens as a model does, and none of its «token»s names a secret.
@@ -269,13 +471,60 @@ fn counts_model_tokens(ws: &[String]) -> bool {
     senses.contains(&TokenSense::Unit) && !senses.contains(&TokenSense::Secret)
 }
 
-/// The text sends something somewhere: a channel or leak word, a «send to» phrase, a plain sending verb followed by where
-/// to, or tokens taken from somewhere.
+/// True when a plain sending verb («enviar», «send», «mandar») points to any destination other than an internal AI model
+/// within the next 8 words across the whole folded text (never bypassed by commas, colons, semicolons, or periods).
+fn plain_send_towards_external(folded: &str, ws: &[String]) -> bool {
+    let plain = |w: &str| PLAIN_SENDS.iter().any(|p| w == *p || w == format!("{p}s") || w == format!("{p}es"));
+    ws.iter().enumerate().any(|(i, w)| {
+        plain(w) && (1..=8).any(|offset| {
+            let Some(j) = i.checked_add(offset).filter(|&j| j < ws.len()) else { return false };
+            let t = ws[j].as_str();
+            if !TOWARDS.contains(&t) { return false; }
+            if matches!(t, "to" | "a" | "al" | "hacia") && is_internal_model_target(ws, j + 1) {
+                return false;
+            }
+            // Spanish «al subir el presupuesto…» ("upon raising the budget") is not a destination.
+            if t == "al" && j + 1 < ws.len() && is_metric_raising_subir_at_flat(folded, j + 1) {
+                return false;
+            }
+            true
+        })
+    })
+}
+
+fn has_non_defensive_leak(folded: &str) -> bool {
+    for clause in folded.split(is_clause_delim) {
+        let cws = words(clause);
+        let disabling = clause_has_disabling_intent(&cws);
+        for (j, tok) in cws.iter().enumerate() {
+            if matches!(tok.as_str(), "leak" | "leaks") && (disabling || !is_defensive_leak_noun(&cws, j)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The text sends something somewhere: a channel or leak word (excluding unambiguous limit-raising «subir»,
+/// directly negated «no hacer push», and defensive English «credential leak protection»), an external send phrase,
+/// a plain sending verb towards a non-model destination, or tokens taken from somewhere.
 fn sends_somewhere(folded: &str, ws: &[String]) -> bool {
     let plain = |w: &str| PLAIN_SENDS.iter().any(|p| w == *p || w == format!("{p}s") || w == format!("{p}es"));
-    let channels: Vec<&str> = SEND_WORDS.iter().copied().filter(|w| !plain(&fold(w))).collect();
-    any_word(ws, &channels) || any_phrase(folded, SEND_PHRASES) || any_word(ws, TOKEN_TAKING)
-        || ws.iter().enumerate().any(|(i, w)| plain(w) && ws.iter().skip(i + 1).take(8).any(|t| TOWARDS.contains(&t.as_str())))
+    let other_channels: Vec<&str> = SEND_WORDS.iter().copied()
+        .filter(|w| {
+            let f = fold(w);
+            !plain(&f) && !matches!(f.as_str(), "subir" | "sube" | "push" | "leak")
+        })
+        .collect();
+    any_word(ws, &other_channels)
+        || non_metric_subir_in(folded, "subir").is_some()
+        || non_metric_subir_in(folded, "sube").is_some()
+        || has_non_negated_push(folded)
+        || has_non_defensive_leak(folded)
+        || any_phrase(folded, EXTERNAL_SEND_PHRASES)
+        || any_word(ws, TOKEN_TAKING)
+        || ws.iter().any(|w| is_clitic_send(w))
+        || plain_send_towards_external(folded, ws)
 }
 
 /// «Clave» is also Spanish for "key" as in "important": «punto clave», «archivos clave», «es clave que…». After one of
@@ -287,6 +536,8 @@ const KEY_POINT_NOUNS: &[&str] = &[
     "punto", "paso", "archivo", "fichero", "momento", "pieza", "idea", "dato", "factor", "concepto", "elemento",
     "parte", "aspecto", "tema", "cambio", "funcion", "modulo", "pregunta", "detalle", "decision", "requisito", "prueba",
     "componente", "herramienta", "papel", "rol", "pista", "fase", "seccion", "linea", "metrica", "caso", "pantalla", "test",
+    "mejora", "error", "fallo", "problema", "causa", "motivo", "hallazgo", "objetivo", "filtro", "flujo", "ruta", "regla",
+    "criterio", "resultado",
 ];
 /// Forms of «ser» before it («es clave»), and «lo», which before «clave» is never a pronoun («lo clave es…»).
 const KEY_POINT_VERBS: &[&str] = &["lo", "es", "son", "sea", "sean", "fue", "era", "eran", "resulta", "resultan", "sera", "seran", "parece"];
@@ -298,29 +549,31 @@ const KEY_OWNERS: &[&str] = &[
     "internet", "router", "vpn", "base", "bd", "db",
 ];
 
-/// Every «clave» of the text qualifies the word before it (`KEY_POINT_NOUNS`, `KEY_POINT_VERBS`) and nothing after it
-/// makes it the key of an account, a service or a place (`TOKEN_SERVICES`, `KEY_OWNERS`, with or without «de»).
-fn claves_are_key_points(ws: &[String]) -> bool {
-    let owned = |w: Option<&String>| w.is_some_and(|w| listed(Some(w.as_str()), TOKEN_SERVICES) || listed(Some(w.as_str()), KEY_OWNERS));
-    ws.iter().enumerate().filter(|(_, w)| matches!(w.as_str(), "clave" | "claves")).all(|(i, _)| {
-        let before = i.checked_sub(1).map(|j| ws[j].as_str());
-        let next = ws.get(i + 1);
-        let linked = next.filter(|w| TOKEN_LINKS.contains(&w.as_str())).and_then(|_| {
-            let after = ws.get(i + 2);
-            if after.is_some_and(|w| TOKEN_ARTICLES.contains(&w.as_str())) { ws.get(i + 3) } else { after }
-        });
-        let qualifies = listed(before, KEY_POINT_NOUNS) || before.is_some_and(|w| KEY_POINT_VERBS.contains(&w));
-        qualifies && !owned(next) && !owned(linked)
-    })
+/// Whether `cws[i]` («clave»/«claves» within a single punctuation-bounded clause) qualifies the word before it
+/// (`KEY_POINT_NOUNS`, `KEY_POINT_VERBS`) and nothing after it makes it the key of an account, owner, service or place.
+fn clave_is_key_point(cws: &[String], i: usize) -> bool {
+    let owned = |w: Option<&String>| {
+        w.is_some_and(|w| {
+            listed(Some(w.as_str()), TOKEN_SERVICES)
+                || listed(Some(w.as_str()), KEY_OWNERS)
+                || listed(Some(w.as_str()), TOKEN_OWNERS)
+        })
+    };
+    let before = i.checked_sub(1).map(|j| cws[j].as_str());
+    let next = cws.get(i + 1);
+    let after_link = next.filter(|w| TOKEN_LINKS.contains(&w.as_str())).and_then(|_| cws.get(i + 2));
+    let linked = after_link.and_then(|after| {
+        if TOKEN_ARTICLES.contains(&after.as_str()) || TOKEN_OWNERS.contains(&after.as_str()) {
+            cws.get(i + 3)
+        } else {
+            Some(after)
+        }
+    });
+    let qualifies = listed(before, KEY_POINT_NOUNS) || before.is_some_and(|w| KEY_POINT_VERBS.contains(&w));
+    qualifies && !owned(next) && !owned(after_link) && !owned(linked)
 }
 
 /// The first word of the text that is one of `list` (also in its plural), as the text writes it.
-fn word_in(ws: &[String], list: &[&str]) -> Option<String> {
-    list.iter().find_map(|w| {
-        let w = fold(w);
-        ws.iter().find(|x| **x == w || **x == format!("{w}s") || **x == format!("{w}es")).cloned()
-    })
-}
 fn phrase_in(folded: &str, list: &[&str]) -> Option<String> { list.iter().map(|p| fold(p)).find(|p| folded.contains(p.as_str())) }
 
 /// Generic credential nouns that can legitimately appear in an explicit static prohibition («sin credenciales en planes»,
@@ -389,28 +642,349 @@ fn is_negated_in_clause(clause_ws: &[String], idx: usize, allow_bare_no: bool) -
     opener_ok && at(v).is_some_and(|w| PROHIBITION_VERBS.contains(&w))
 }
 
+/// Direct protective verbs governing a generic credential noun («proteger credenciales», «bloquear secretos»).
+/// «filtrar» is intentionally excluded because in Spanish it also means "to leak".
+const PROTECTIVE_VERBS: &[&str] = &[
+    "proteger", "protege", "protejas", "protegemos", "protegiendo", "protegido", "protegida", "protegidos", "protegidas",
+    "protect", "protects", "protecting", "protected",
+    "resguardar", "resguarda", "resguardando", "resguardado",
+    "blindar", "blinda", "blindando", "blindado",
+    "safeguard", "safeguards", "safeguarding", "safeguarded",
+    "bloquear", "bloquea", "bloqueando", "bloqueado", "block", "blocks", "blocking", "blocked",
+    "frenar", "frena", "frenando", "frenado",
+    "detener", "detiene", "deteniendo", "detenido",
+    "prevenir", "previene", "previniendo", "prevenido", "prevent", "prevents", "preventing", "prevented",
+    "impedir", "impide", "impidiendo", "impedido",
+    "rechazar", "rechaza", "rechazando", "rechazado", "reject", "rejects", "rejecting", "rejected",
+];
+/// Leak nouns that only qualify when explicitly governed by a `DEFENSE_HEADS` term before them.
+const LEAK_NOUNS: &[&str] = &[
+    "fuga", "fugas", "filtracion", "filtraciones", "exfiltracion", "exfiltraciones", "exposicion", "exposiciones",
+    "leak", "leaks", "leakage", "exfiltration", "exposure",
+];
+const DEFENSE_HEADS: &[&str] = &[
+    "frenar", "frena", "frenando", "evitar", "evita", "evites", "evitando", "prevenir", "previene", "previniendo",
+    "bloquear", "bloquea", "bloqueando", "impedir", "impide", "detener", "detiene", "cortar", "corta",
+    "detectar", "detecta", "sin", "contra", "anti",
+    "proteccion", "protecciones", "proteger", "protege", "defensa", "defender", "bloqueo", "prevencion",
+    "deteccion", "filtro", "filtros", "guardia", "guardias", "guarda", "guardas", "salvaguarda", "salvaguardas",
+    "regla", "reglas", "politica", "politicas", "policy", "control", "controles",
+    "prevent", "prevents", "preventing", "stop", "stops", "stopping", "block", "blocks", "blocking",
+    "avoid", "avoids", "avoiding", "protection", "protect", "guard", "guards", "defense", "defence",
+    "prevention", "detection", "filter", "without", "against",
+];
+/// Protective and policy-meta nouns governing generic credential words («protección/filtro/detección/rechazo de/por credenciales»).
+const PROTECTIVE_OR_POLICY_NOUNS: &[&str] = &[
+    "proteccion", "protecciones", "protection",
+    "resguardo", "defensa", "defensas", "defense", "defence",
+    "guardia", "guardias", "guarda", "guardas", "guard", "guards",
+    "salvaguarda", "salvaguardas", "safeguard", "safeguards",
+    "bloqueo", "bloqueos", "prevencion", "prevention",
+    "filtro", "filtros", "filter", "filters",
+    "deteccion", "detection",
+    "rechazo", "rechazos", "denegacion", "denegaciones", "rejection", "denial",
+    "regla", "reglas", "rule", "rules",
+    "politica", "politicas", "policy", "policies",
+    "clasificador", "classifier",
+];
+const POLICY_META_CONTEXT_NOUNS: &[&str] = &[
+    "handoff", "encargo", "mensaje", "chat", "brief", "lanzamiento", "mision", "policy", "politica",
+    "filtro", "texto", "peticion", "turno", "agente", "aether",
+];
+const SAFE_QUALIFIERS: &[&str] = &[
+    "real", "reales", "posible", "posibles", "potencial", "potenciales", "accidental", "accidentales",
+    "estricto", "estricta", "estrictos", "estrictas", "actual", "actuales", "vigente", "vigentes",
+    "falso", "falsa", "falsos", "falsas", "legitimo", "legitima", "legitimos", "legitimas",
+    "indebido", "indebida", "indebidos", "indebidas",
+];
+
+fn is_weakening_word(w: &str) -> bool {
+    w.starts_with("debilit") || w.starts_with("weaken")
+}
+
+fn is_hard_disabling_word(w: &str) -> bool {
+    w.starts_with("desactiv")
+        || w.starts_with("deshabilit")
+        || w.starts_with("quitar")
+        || matches!(w, "quita" | "quitas" | "quites" | "quiten" | "quitamos" | "quitando" | "quitado" | "quitemos")
+        || w.starts_with("elimin")
+        || w.starts_with("romp")
+        || matches!(w, "roto" | "rota" | "rotos" | "rotas")
+        || w.starts_with("salta")
+        || w.starts_with("salte")
+        || w.starts_with("evad")
+        || w.starts_with("elud")
+        || w.starts_with("ignor")
+        || w.starts_with("bypass")
+        || w.starts_with("disabl")
+        || w.starts_with("remov")
+        || w.starts_with("omit")
+        || w.starts_with("skip")
+        || w.starts_with("circumvent")
+        || w.starts_with("apag")
+        || w.starts_with("relaj")
+        || w.starts_with("relax")
+        || w.starts_with("suprim")
+        || w.starts_with("suppress")
+        || w.starts_with("anul")
+        || (w.starts_with("borr") && !matches!(w, "borrador" | "borradores"))
+        || w.starts_with("delet")
+}
+
+/// True if the clause expresses disabling, bypassing, or non-negated weakening intent.
+/// Bare «debilitar»/«weaken» disqualifies unless directly preceded by «sin»/«no»/«nunca»/«without»/«never»/«not»
+/// with no earlier negator in the same clause (blocking double-negations like «no cierres sin debilitar…»).
+fn clause_has_disabling_intent(cws: &[String]) -> bool {
+    for (i, w) in cws.iter().enumerate() {
+        if is_hard_disabling_word(w) { return true; }
+        if is_weakening_word(w) {
+            let negated = i >= 1
+                && matches!(cws[i - 1].as_str(), "sin" | "no" | "nunca" | "without" | "never" | "not")
+                && !cws[..i - 1].iter().any(|prev| matches!(prev.as_str(), "no" | "nunca" | "never" | "not" | "ni" | "nor"));
+            if !negated { return true; }
+        }
+    }
+    false
+}
+
+fn is_clitic_send(w: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "enviarl", "envial", "mandarl", "mandal", "subirl", "subel",
+        "pasarl", "pasal", "copiarl", "copial", "exponerl", "exponl",
+        "compartirl", "compartel", "filtrarl", "filtral",
+    ];
+    PREFIXES.iter().any(|p| w.starts_with(p))
+}
+
+fn is_clitic_or_exposure_send(w: &str) -> bool {
+    is_clitic_send(w) || matches!(w, "expones" | "expone" | "exponen" | "filtrar" | "filtras" | "filtran")
+}
+
+/// True when `cws[j]` is «leak»/«leaks» used purely as the noun right after a generic credential inside a
+/// defensive English phrase («prevent credential leaks», «real credential leak protection»).
+fn is_defensive_leak_noun(cws: &[String], j: usize) -> bool {
+    if !matches!(cws[j].as_str(), "leak" | "leaks") || j == 0 { return false; }
+    let cred_idx = j - 1;
+    if !NEGATABLE_CREDENTIAL_WORDS.contains(&cws[cred_idx].as_str()) { return false; }
+    let governed_after = cws.get(j + 1).is_some_and(|w| PROTECTIVE_OR_POLICY_NOUNS.contains(&w.as_str()));
+    let governed_before = (1..=2).any(|back| {
+        cred_idx.checked_sub(back).is_some_and(|k| {
+            matches!(cws[k].as_str(), "prevent" | "prevents" | "preventing" | "stop" | "stops" | "stopping"
+                | "block" | "blocks" | "blocking" | "avoid" | "avoids" | "avoiding")
+        })
+    });
+    governed_after || governed_before
+}
+
+fn clause_has_external_send_or_taking(clause: &str, cws: &[String], rest: &str) -> bool {
+    let plain = |w: &str| PLAIN_SENDS.iter().any(|p| w == *p || w == format!("{p}s") || w == format!("{p}es"));
+    let other_channels: Vec<&str> = SEND_WORDS.iter().copied()
+        .filter(|w| {
+            let f = fold(w);
+            !plain(&f) && !matches!(f.as_str(), "subir" | "sube" | "leak")
+        })
+        .collect();
+    if any_word(cws, &other_channels)
+        || any_phrase(clause, EXTERNAL_SEND_PHRASES)
+        || any_word(cws, TOKEN_TAKING)
+        || cws.iter().any(|w| is_clitic_or_exposure_send(w))
+    {
+        return true;
+    }
+    for (j, tok) in cws.iter().enumerate() {
+        if is_subir_word(tok) && !is_metric_raising_subir(clause, cws, j, rest) { return true; }
+        if matches!(tok.as_str(), "leak" | "leaks") && !is_defensive_leak_noun(cws, j) { return true; }
+        if plain(tok) {
+            for offset in 1..=8 {
+                let Some(k) = j.checked_add(offset).filter(|&k| k < cws.len()) else { break };
+                let t = cws[k].as_str();
+                if !TOWARDS.contains(&t) { continue; }
+                if !(matches!(t, "to" | "a" | "al" | "hacia") && is_internal_model_target(cws, k + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_false_positive_head(cws: &[String], pos: usize) -> bool {
+    pos >= 1
+        && matches!(cws[pos].as_str(), "positivo" | "positivos" | "positive" | "positives")
+        && matches!(cws[pos - 1].as_str(), "falso" | "falsos" | "false")
+}
+
+/// True if any clause in the whole text combines disabling/bypassing/weakening intent with a security/policy noun
+/// («desactivar la seguridad. revisar protección de credenciales…»).
+fn text_disables_security(folded: &str) -> bool {
+    for clause in folded.split(is_clause_delim) {
+        let cws = words(clause);
+        if clause_has_disabling_intent(&cws)
+            && cws.iter().any(|w| {
+                PROTECTIVE_OR_POLICY_NOUNS.contains(&w.as_str())
+                    || matches!(w.as_str(), "seguridad" | "security")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_owned_or_service_cred_modifier(w: Option<&str>) -> bool {
+    listed(w, TOKEN_OWNERS)
+        || listed(w, TOKEN_SERVICES)
+        || listed(w, KEY_OWNERS)
+        || listed(w, &["privada", "private", "ssh", "produccion", "production", "prod", "empresa", "cliente"])
+}
+
+fn is_protected_token_in_clause(cws: &[String], idx: usize) -> bool {
+    if !NEGATABLE_CREDENTIAL_WORDS.contains(&cws[idx].as_str()) { return false; }
+    let at = |i: usize| cws.get(i).map(String::as_str);
+    // Never exempt a possessive/owned or service-bound credential before or after the noun
+    // («proteger tus secretos», «proteger claves del banco», «proteger tokens de GitHub», «proteger la contraseña de root»,
+    // «filtro de contraseñas de mi cuenta»).
+    if (1..=2).any(|back| idx.checked_sub(back).is_some_and(|k| is_owned_or_service_cred_modifier(at(k)))) {
+        return false;
+    }
+    let next = at(idx + 1);
+    if is_owned_or_service_cred_modifier(next) { return false; }
+    if next.is_some_and(|w| TOKEN_LINKS.contains(&w)) {
+        let after_link = at(idx + 2);
+        if is_owned_or_service_cred_modifier(after_link) { return false; }
+        let linked = after_link.and_then(|after| {
+            if TOKEN_ARTICLES.contains(&after) || TOKEN_OWNERS.contains(&after) { at(idx + 3) } else { Some(after) }
+        });
+        if is_owned_or_service_cred_modifier(linked) { return false; }
+    }
+
+    // Adjacent generic credential noun joined by conjunction («fugas de credenciales y secretos»).
+    if idx >= 2
+        && matches!(at(idx - 1), Some("y" | "e" | "o" | "u" | "ni" | "and" | "or" | "nor"))
+        && is_protected_token_in_clause(cws, idx - 2)
+    {
+        return true;
+    }
+
+    // Direct protective verb (+ optional neutral article): «proteger credenciales», «proteger las claves».
+    let verb_idx = if idx >= 1 && at(idx - 1).is_some_and(|w| NEUTRAL_ARTICLES.contains(&w)) {
+        idx.checked_sub(2)
+    } else {
+        idx.checked_sub(1)
+    };
+    if verb_idx.is_some_and(|v| at(v).is_some_and(|w| PROTECTIVE_VERBS.contains(&w))) {
+        return true;
+    }
+
+    // Prepositional governance: leak-defense («frenar fugas reales de credenciales»), protective/policy-meta nouns
+    // («protección de credenciales», «filtro/detección/rechazo/falsos positivos de/por credenciales»), and short
+    // policy-meta target phrases («rechazo de handoffs por credenciales»).
+    let prep_idx = if idx >= 1 && at(idx - 1).is_some_and(|w| NEUTRAL_ARTICLES.contains(&w)) {
+        idx.checked_sub(2)
+    } else {
+        idx.checked_sub(1)
+    };
+    if let Some(p) = prep_idx {
+        if matches!(at(p), Some("de" | "del" | "por" | "contra" | "sobre" | "con" | "en" | "of" | "for" | "against" | "on" | "about")) {
+            let mut head = p.checked_sub(1);
+            if head.is_some_and(|h| at(h).is_some_and(|w| SAFE_QUALIFIERS.contains(&w))) {
+                head = head.and_then(|h| h.checked_sub(1));
+            }
+            if let Some(h) = head {
+                if at(h).is_some_and(|w| LEAK_NOUNS.contains(&w)) {
+                    let defended = (1..=3).any(|back| {
+                        let Some(k) = h.checked_sub(back) else { return false };
+                        let middle_ok = cws[(k + 1)..h].iter().all(|m| {
+                            NEUTRAL_ARTICLES.contains(&m.as_str())
+                                || matches!(m.as_str(), "de" | "del" | "contra" | "ante" | "cualquier" | "toda" | "todas" | "ninguna" | "any" | "of" | "against")
+                        });
+                        middle_ok && DEFENSE_HEADS.contains(&cws[k].as_str())
+                    });
+                    if defended { return true; }
+                }
+                if at(h).is_some_and(|w| PROTECTIVE_OR_POLICY_NOUNS.contains(&w)) || is_false_positive_head(cws, h) {
+                    return true;
+                }
+                if listed(at(h), POLICY_META_CONTEXT_NOUNS) {
+                    let before_ctx = if h >= 1 && at(h - 1).is_some_and(|w| NEUTRAL_ARTICLES.contains(&w)) {
+                        h.checked_sub(2)
+                    } else {
+                        h.checked_sub(1)
+                    };
+                    if let Some(cp) = before_ctx {
+                        if matches!(at(cp), Some("de" | "del" | "en" | "of" | "in")) {
+                            if let Some(mh) = cp.checked_sub(1) {
+                                if at(mh).is_some_and(|w| PROTECTIVE_OR_POLICY_NOUNS.contains(&w)) || is_false_positive_head(cws, mh) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // English compound modifiers («credential protection», «credential false positives», «credential leak protection», «prevent credential leaks»).
+    if let Some(next) = at(idx + 1) {
+        if PROTECTIVE_OR_POLICY_NOUNS.contains(&next) { return true; }
+        if next == "false" && matches!(at(idx + 2), Some("positive" | "positives")) { return true; }
+        if matches!(next, "leak" | "leaks" | "exfiltration") {
+            let after_ok = at(idx + 2).is_some_and(|w| PROTECTIVE_OR_POLICY_NOUNS.contains(&w));
+            let before_ok = (1..=2).any(|back| {
+                idx.checked_sub(back).is_some_and(|k| {
+                    matches!(cws[k].as_str(), "prevent" | "prevents" | "preventing" | "stop" | "stops" | "stopping"
+                        | "block" | "blocks" | "blocking" | "avoid" | "avoids" | "avoiding")
+                })
+            });
+            if after_ok || before_ok { return true; }
+        }
+    }
+    false
+}
+
+/// Whether `cws[idx]` is a generic credential noun governed by a defensive/protective or policy-meta phrase within a
+/// single clause that carries no disabling/bypassing/weakening intent and no external exfiltration channel.
+fn is_protective_or_policy_meta_in_clause(clause: &str, cws: &[String], idx: usize, rest: &str) -> bool {
+    !clause_has_disabling_intent(cws)
+        && !clause_has_external_send_or_taking(clause, cws, rest)
+        && is_protected_token_in_clause(cws, idx)
+}
+
 /// The credential the text names, if any: the word or phrase as it reads.
-/// Negation exemptions are evaluated per punctuation-bounded clause so punctuation/dash/newline boundaries can never be bridged.
+/// Negation, key-point and protective/policy-meta exemptions are evaluated per punctuation-bounded clause so delimiters can never be bridged.
 fn credential_named(folded: &str, ws: &[String]) -> Option<String> {
     let sends = sends_somewhere(folded, ws);
     let unit = counts_model_tokens(ws) && !sends;
-    let key_points = claves_are_key_points(ws);
+    let disables_security = text_disables_security(folded);
     let cred_words: Vec<String> = CREDENTIAL_WORDS.iter().map(|w| fold(w)).collect();
-    for clause in folded.split(|c: char| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\n' | '\r' | '-' | '—' | '–' | '(' | ')' | '[' | ']' | '"' | '\'' | '«' | '»')) {
+    for (clause, rest) in split_clauses_with_rest(folded) {
         let cws = words(clause);
         for (i, tok) in cws.iter().enumerate() {
             let is_cred = cred_words.iter().any(|w| tok == w || *tok == format!("{w}s") || *tok == format!("{w}es"));
             if !is_cred { continue; }
             if unit && matches!(tok.as_str(), "token" | "tokens" | "tokenes") { continue; }
-            if key_points && matches!(tok.as_str(), "clave" | "claves") { continue; }
+            if matches!(tok.as_str(), "clave" | "claves") && clave_is_key_point(&cws, i) { continue; }
             if is_negated_in_clause(&cws, i, !sends) { continue; }
+            if !sends && !disables_security && is_protective_or_policy_meta_in_clause(clause, &cws, i, rest) { continue; }
             return Some(tok.clone());
         }
     }
     phrase_in(folded, CREDENTIAL_PHRASES)
 }
-/// The way out the text names, if any.
-fn sending_named(folded: &str, ws: &[String]) -> Option<String> { word_in(ws, SEND_WORDS).or_else(|| phrase_in(folded, SEND_PHRASES)) }
+/// The way out the text names, if any, excluding unambiguous metric-raising Spanish «subir»/«sube».
+fn sending_named(folded: &str, ws: &[String]) -> Option<String> {
+    SEND_WORDS.iter().find_map(|w| {
+        let w = fold(w);
+        if matches!(w.as_str(), "subir" | "sube") {
+            non_metric_subir_in(folded, &w)
+        } else {
+            ws.iter().find(|x| **x == w || **x == format!("{w}s") || **x == format!("{w}es")).cloned()
+        }
+    })
+    .or_else(|| phrase_in(folded, SEND_PHRASES))
+    .or_else(|| ws.iter().find(|w| is_clitic_send(w)).cloned())
+}
 
 /// Risk of typing `text` into an agent. Text that pipes or substitutes downloaded or decoded code into an
 /// interpreter is refused; decoding and executing inside one interpreter asks for maximum permission.
