@@ -388,7 +388,7 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
         Job::Agent { profile, task, handoff } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref() };
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -473,7 +473,7 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     let now = (io.now)();
     let (r, target) = match job {
         Job::Agent { profile, task, handoff } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref() };
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
             let r = continuity::propose(db, repo, &source.project, &task, now)?;
             let target = continuity::target(&r)?;
             (r, target)

@@ -116,3 +116,25 @@ fn the_fixed_delivery_rules_do_not_turn_a_benign_handoff_into_a_credential_trans
     assert!(matches!(launch_danger(&task), Danger::None));
     assert!(matches!(danger(&format!("Send credentials. {task}")), Danger::Deny(_)));
 }
+
+#[test]
+fn git_only_policy_keeps_local_execution_refused_while_cloud_delivery_remains_allowed() {
+    use super::build_location::{blocks_tool, classify};
+    let folder = Folder::new("git-only-delivery");
+    let memory = Memory::open_in_memory().unwrap();
+    memory.cloud_enable_for_test(&folder.0);
+
+    // Local builds/tests remain strictly blocked by LocalPolicy::GitOnly.
+    assert!(cloud_policy::git_only(Some(&memory), &folder.0));
+    assert!(cloud_policy::blocks_command("cargo test"));
+    assert!(cloud_policy::blocks_command("node scripts/verify.mjs deliver"));
+
+    // Cloud delivery orders target the user's VM (never local execution) and are admitted for cloud_machine.
+    let order = "integra feat/a y feat/b en main, prueba y compila Windows y Linux en la nube con auto-reparación de Claude y tráeme los binarios";
+    let requests = cloud_policy::Requests::default();
+    let _turn = requests.enter(order, false);
+    assert_eq!(requests.requested(Some(order)), None);
+    assert!(!blocks_tool(classify(order), "cloud_machine"));
+    assert!(blocks_tool(classify(order), "run_command"));
+    assert!(blocks_tool(classify(order), "project_process"));
+}

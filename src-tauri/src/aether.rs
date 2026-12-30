@@ -524,7 +524,7 @@ impl Op {
             Op::Pilot(_) => pilot::AUDIT,
             Op::GlobalAgents(g) => g.kind(),
             Op::Cloud(_) => "aether_cloud_integration",
-            Op::CloudMachine(_) => compute::auto::chat::AUDIT,
+            Op::CloudMachine(ask) => ask.kind(),
         }
     }
     fn target(&self) -> String {

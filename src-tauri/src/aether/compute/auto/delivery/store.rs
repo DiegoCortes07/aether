@@ -179,6 +179,8 @@ impl DeliveryRecord {
         DeliveryStatus {
             delivery_id: self.delivery_id.clone(),
             phase: self.state.phase,
+            build_machine: self.contract.build_machine.clone(),
+            repo_root: self.contract.repo_root.clone(),
             target_branch: self.contract.target_branch.clone(),
             branches,
             round: self.state.round,
@@ -356,6 +358,67 @@ pub(super) fn list(db: &Store, project_id: &str) -> Result<Vec<DeliveryRecord>, 
         out.push(decode_row(row)?);
     }
     Ok(out)
+}
+
+pub(super) fn find_optional(
+    db: &Store,
+    project_id: &str,
+    prefix: &str,
+) -> Result<Option<DeliveryRecord>, String> {
+    if !table_exists(&db.conn)? {
+        return Ok(None);
+    }
+    let prefix = prefix.trim().to_ascii_lowercase();
+    if !(6..=32).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT delivery_id, project_id, contract_json, state_json, cancel_requested, revision, created_ms, updated_ms
+             FROM compute_deliveries
+             WHERE project_id=?1 AND delivery_id LIKE ?2
+             LIMIT 2",
+        )
+        .map_err(|e| format!("{INVALID}: {e}"))?;
+    let mut rows = stmt
+        .query(params![project_id, format!("{prefix}%")])
+        .map_err(|e| format!("{INVALID}: {e}"))?;
+    let Some(first) = rows.next().map_err(|e| format!("{INVALID}: {e}"))? else {
+        return Ok(None);
+    };
+    let record = decode_row(first)?;
+    if rows.next().map_err(|e| format!("{INVALID}: {e}"))?.is_some() {
+        return Err("identificador de entrega ambiguo; escribe más caracteres".into());
+    }
+    Ok(Some(record))
+}
+
+pub(super) fn owned_run_ids(
+    db: &Store,
+    project_id: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut ids = std::collections::HashSet::new();
+    for rec in list(db, project_id)? {
+        if let Some(id) = rec.state.active_run_id {
+            ids.insert(id);
+        }
+        ids.extend(rec.state.build_run_ids);
+        ids.extend(rec.state.repair_run_ids);
+        if let Some(id) = rec.state.verified_deliver_run_id {
+            ids.insert(id);
+        }
+        if let Some(id) = rec.state.verified_full_run_id {
+            ids.insert(id);
+        }
+        if let Some(id) = rec.state.verified_linux_run_id {
+            ids.insert(id);
+        }
+        if let Some(id) = rec.state.verified_windows_run_id {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
 }
 
 pub(super) fn open(db: &Store, project_id: &str) -> Result<Vec<DeliveryRecord>, String> {

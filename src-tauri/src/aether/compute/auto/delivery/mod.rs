@@ -23,57 +23,20 @@ pub(super) mod integrate;
 pub(super) mod loop_runner;
 pub(super) mod store;
 #[cfg(test)]
-mod tests;
+pub(in crate::aether::compute::auto) mod tests;
 
-#[allow(unused_imports)]
 pub(in crate::aether::compute) use loop_runner::{
-    cancel_delivery, delivery_files, delivery_status, prepare_delivery, resume_delivery, run_delivery,
+    cancel_delivery, delivery_files, delivery_owned_run_ids, delivery_status, find_delivery,
+    prepare_delivery, resume_delivery, run_delivery,
 };
 
-// Wire to `aether_run::deliver` after Wave 1 merge.
-pub const RECIPE: &str = "deliver";
-pub const CAPABILITY: &str = "deliver_dual";
-pub const REPAIR_CAPABILITY: &str = "agent_repair";
-pub const LINUX_FILES: [&str; 5] = [
-    "aether-tui",
-    "aether-observer",
-    "agent-radar-history",
-    "aether-agy-statusline",
-    "aether-worktrees",
-];
-pub const WINDOWS_FILES: [&str; 5] = aether_run::windows_release::FILES;
-pub const ALL_FILES: [&str; 10] = [
-    "aether-tui",
-    "aether-observer",
-    "agent-radar-history",
-    "aether-agy-statusline",
-    "aether-worktrees",
-    "aether-tui.exe",
-    "aether-observer.exe",
-    "agent-radar-history.exe",
-    "aether-agy-statusline.exe",
-    "aether-worktrees.exe",
-];
-pub const MAX_REPAIRS: u8 = 5;
-pub const DEFAULT_MAX_REPAIRS: u8 = 3;
-
-pub fn is_windows_file(name: &str) -> bool {
-    WINDOWS_FILES.contains(&name)
-}
-
-#[allow(dead_code)]
-pub fn platform_for(name: &str) -> Option<&'static str> {
-    if WINDOWS_FILES.contains(&name) {
-        Some("windows")
-    } else if LINUX_FILES.contains(&name) {
-        Some("linux")
-    } else {
-        None
-    }
-}
+#[allow(unused_imports)]
+pub use aether_run::deliver::{
+    is_windows_file, platform_for, ALL_FILES, CAPABILITY, DEFAULT_MAX_REPAIRS, LINUX_FILES,
+    MAX_REPAIRS, RECIPE, REPAIR_CAPABILITY, WINDOWS_FILES,
+};
 
 /// Audit / background-process kind for unified Cloud Delivery runs.
-#[allow(dead_code)]
 pub(in crate::aether) const AUDIT: &str = "aether_cloud_delivery";
 
 /// Stable alias of the compute I/O boundary for `auto/chat.rs`.
@@ -95,7 +58,6 @@ impl DeliveryPlatform {
         }
     }
 
-    #[allow(dead_code)]
     pub(in crate::aether) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "windows" | "windows-x64" | "win" => Ok(Self::Windows),
@@ -194,10 +156,10 @@ pub(in crate::aether) struct DeliveryPlan {
     pub platforms: Vec<DeliveryPlatform>,
     pub validation_mode: ValidationMode,
     pub build_machine: String,
-    pub build_target: Target,
+    pub(in crate::aether::compute) build_target: Target,
     pub build_outdated: bool,
     pub agent_machine: Option<String>,
-    pub agent_target: Option<Target>,
+    pub(in crate::aether::compute) agent_target: Option<Target>,
     pub repair_agent: Option<&'static str>,
     pub max_repairs: u8,
     pub deliver_binaries: bool,
@@ -211,7 +173,6 @@ pub(in crate::aether) struct DeliveryPlan {
 }
 
 impl DeliveryPlan {
-    #[allow(dead_code)]
     pub(in crate::aether) fn target_lock(&self) -> String {
         format!("entrega:{}:{}", self.build_machine, self.target_branch)
     }
@@ -322,7 +283,6 @@ impl DeliveryPlan {
         facts
     }
 
-    #[allow(dead_code)]
     pub(in crate::aether::compute) fn details(&self, db: &Store) -> String {
         self.facts(db)
             .into_iter()
@@ -339,7 +299,6 @@ impl DeliveryPlan {
         parts
     }
 
-    #[allow(dead_code)]
     pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
         let mut out = vec![
             "Corre en segundo plano y puedes seguir trabajando; te aviso con cada etapa y al terminar.",
@@ -489,6 +448,8 @@ pub(in crate::aether) struct DeliveryReport {
 pub(in crate::aether) struct DeliveryStatus {
     pub delivery_id: String,
     pub phase: DeliveryPhase,
+    pub build_machine: String,
+    pub repo_root: PathBuf,
     pub target_branch: String,
     pub branches: Vec<String>,
     pub round: u8,
@@ -499,6 +460,12 @@ pub(in crate::aether) struct DeliveryStatus {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub summary: String,
+}
+
+impl DeliveryStatus {
+    pub(in crate::aether) fn target_lock(&self) -> String {
+        format!("entrega:{}:{}", self.build_machine, self.target_branch)
+    }
 }
 
 pub(in crate::aether::compute) fn expected_role_files(r: &Record) -> Option<&'static [&'static str]> {

@@ -598,6 +598,24 @@ pub(in crate::aether::compute) fn delivery_status(
     }
 }
 
+/// Optional read-only lookup of a Cloud Delivery by hex ID prefix (returns `None` if absent or non-hex;
+/// propagates ambiguity errors).
+pub(in crate::aether::compute) fn find_delivery(
+    db: &Store,
+    project: &str,
+    prefix: &str,
+) -> Result<Option<DeliveryStatus>, String> {
+    Ok(delivery_store::find_optional(db, project, prefix)?.map(|r| r.to_status()))
+}
+
+/// Child VM run IDs owned by Cloud Deliveries of `project`, so `auto/chat.rs` does not adopt them as standalone jobs.
+pub(in crate::aether::compute) fn delivery_owned_run_ids(
+    db: &Store,
+    project: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    delivery_store::owned_run_ids(db, project)
+}
+
 /// Offline inspection of retained binaries & Git commit status for a Cloud Delivery.
 pub(in crate::aether::compute) fn delivery_files(
     db: &Store,
@@ -866,6 +884,14 @@ fn drive_delivery(
                         return Ok(interim);
                     }
                     End::Done(r) | End::Lost(r) => {
+                        let rec = delivery_store::lookup(db, project, delivery_id)?;
+                        if rec.state.phase.is_terminal() {
+                            return Ok(render_report(&rec));
+                        }
+                        if rec.cancel_requested || r.outcome == Some(Outcome::Cancelled) {
+                            let cancelled = handle_cancel(db, repo, &rec, io)?;
+                            return Ok(render_report(&cancelled));
+                        }
                         if r.outcome != Some(Outcome::Passed) {
                             let answer = fetch_agent_answer(db, &r, io);
                             let mut diag = vec![format!(
@@ -1034,6 +1060,14 @@ fn drive_delivery(
                         return Ok(interim);
                     }
                     End::Done(r) | End::Lost(r) => {
+                        let rec = delivery_store::lookup(db, project, delivery_id)?;
+                        if rec.state.phase.is_terminal() {
+                            return Ok(render_report(&rec));
+                        }
+                        if rec.cancel_requested || r.outcome == Some(Outcome::Cancelled) {
+                            let cancelled = handle_cancel(db, repo, &rec, io)?;
+                            return Ok(render_report(&cancelled));
+                        }
                         if r.outcome == Some(Outcome::Passed) {
                             let mut next = rec.state.clone();
                             next.active_run_id = None;
@@ -1239,7 +1273,11 @@ fn drive_delivery(
                         return Ok(interim);
                     }
                     End::Done(r) | End::Lost(r) => {
-                        if r.outcome == Some(Outcome::Cancelled) {
+                        let rec = delivery_store::lookup(db, project, delivery_id)?;
+                        if rec.state.phase.is_terminal() {
+                            return Ok(render_report(&rec));
+                        }
+                        if rec.cancel_requested || r.outcome == Some(Outcome::Cancelled) {
                             let cancelled = handle_cancel(db, repo, &rec, io)?;
                             return Ok(render_report(&cancelled));
                         }
@@ -1514,7 +1552,7 @@ fn recheck_agent_machine(
     let machine_id = plan.agent_machine.as_deref().ok_or(CHANGED)?;
     let profile = plan.repair_agent.ok_or(CHANGED)?;
     let machine = machines::get(&db.conn, machine_id)?.ok_or(CHANGED)?;
-    let _checked = check_available(db, &machine, &plan.project, io)
+    let checked = check_available(db, &machine, &plan.project, io)
         .map_err(|why| explain(machine_id, why))?;
     let task = Task {
         machine: machine_id,
@@ -1522,6 +1560,7 @@ fn recheck_agent_machine(
         commit: &plan.target_base_sha,
         summary: "Cloud Delivery automated repair",
         handoff: Some("Cloud Delivery automated repair handoff"),
+        repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
     };
     let spec = continuity::spec(db, &plan.project, &task, (io.now)())?;
     let wire = remote::encode(&spec)?;
@@ -1626,6 +1665,7 @@ fn upload_if_missing(
                 commit,
                 summary: "transfer",
                 handoff: None,
+                repair: false,
             };
             let spec = continuity::spec(db, project, &task, now)?;
             Target::bind(&db.conn, &spec.run, Role::Agent, &remote::encode(&spec)?)?
@@ -1721,9 +1761,8 @@ fn start_agent_run(
         commit,
         summary,
         handoff: Some(handoff),
+        repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
     };
-    // Wave 2 hookup: when `aether_run::AgentSpec` exposes `repair: bool`, set `spec.repair = true`
-    // whenever `checked.caps.iter().any(|c| c == REPAIR_CAPABILITY)`.
     let r = continuity::propose(db, repo, project, &task, now)?;
     let target = continuity::target(&r)?;
     if !super::same_approved_target(pinned_target, target) {

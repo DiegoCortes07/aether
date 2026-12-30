@@ -765,3 +765,389 @@ fn only_a_positive_finished_visit_has_something_new_to_deliver() {
     assert_eq!(visits::parse(json!({"state":"completed","visit":0})).unwrap().complete(), None);
     assert_eq!(visits::parse(json!({"state":"completed","visit":2})).unwrap().complete(), Some(2));
 }
+
+fn delivery_temp_base() -> PathBuf {
+    let sys = std::env::temp_dir();
+    let base = if crate::assistant::lookups::denied_anywhere(&sys) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("chat-delivery-tests")
+    } else {
+        sys
+    };
+    base.join(format!("aether-chat-deliv-{}", uuid::Uuid::new_v4()))
+}
+
+fn open_aether_delivery(cloud: &Arc<delivery::tests::DeliveryCloud>, add_root: bool) -> Harness {
+    let memory = Arc::new(Memory::open(&cloud.data_dir.join("memory.db")).unwrap());
+    memory.set_settings(&AutonomySettings::default(), 1).unwrap();
+    if add_root {
+        memory.aether_add_root(&cloud.pc.to_string_lossy(), 2).unwrap();
+    }
+    let h = harness_over(&[r#"{"say":"ok"}"#], memory);
+    let _ = h.aether.me.set(Arc::downgrade(&h.aether));
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    h
+}
+
+fn delivery_rig() -> (Harness, Arc<delivery::tests::DeliveryCloud>) {
+    let (cloud, db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    drop(db);
+    let cloud = Arc::new(cloud);
+    let h = open_aether_delivery(&cloud, true);
+    (h, cloud)
+}
+
+fn direct_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, mut args: Value) -> Direct {
+    args["folder"] = json!(cloud.pc);
+    h.aether.run_direct(&Call { tool: TOOL.into(), args }).unwrap()
+}
+
+fn asked_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, args: Value) -> String {
+    match direct_deliv(h, cloud, args) { Direct::Asked(q) => q, other => panic!("{other:?}") }
+}
+
+fn answered_deliv(h: &Harness, cloud: &delivery::tests::DeliveryCloud, args: Value) -> String {
+    match direct_deliv(h, cloud, args) { Direct::Answer(text) => text, other => panic!("{other:?}") }
+}
+
+fn delivery_audited(h: &Harness) -> Vec<(String, bool)> {
+    h.memory.audit_list(20).into_iter()
+        .filter(|row| row.action_kind == delivery::AUDIT)
+        .map(|row| (row.execution_status, row.approved_by_user))
+        .collect()
+}
+
+fn last_confirm_event(h: &Harness) -> (String, Vec<ConfirmPart>, Vec<String>) {
+    h.events.lock().unwrap().iter().rev().find_map(|event| match event {
+        AetherEvent::Confirm { title, parts, danger, .. } => Some((title.clone(), parts.clone(), danger.clone())),
+        _ => None,
+    }).expect("expected Confirm event")
+}
+
+#[test]
+fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() {
+    let (h, cloud) = delivery_rig();
+    h.memory.cloud_enable_for_test(&cloud.pc);
+    assert!(h.memory.cloud_git_only(&cloud.pc));
+    cloud.add_worktree_branch("feat-a", "src/a.rs", "pub fn a() {}\n", "Add a");
+    cloud.add_worktree_branch("feat-b", "src/b.rs", "pub fn b() {}\n", "Add b");
+
+    let args = json!({
+        "action": "deliver",
+        "branches": ["feat-a", "feat-b"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "claude",
+        "max_repairs": 3,
+        "deliver_binaries": true,
+        "integrate_target": true
+    });
+    let question = asked_deliv(&h, &cloud, args.clone());
+    assert!(question.contains("feat-a, feat-b") && question.contains("main") && question.contains("¿Lo hago?"), "{question}");
+
+    let (title, parts, danger) = last_confirm_event(&h);
+    assert_eq!(title, delivery::AUDIT);
+    assert!(danger.is_empty(), "delivery uses one typed sí confirmation without MAX_PHRASE danger: {danger:?}");
+    let rendered = parts.iter().map(|p| format!("{}: {}", p.label, p.text)).collect::<Vec<_>>().join("\n");
+    for expected in [
+        "Ramas incluidas: feat-a",
+        "feat-b",
+        "Destino local: main",
+        "Validación en la nube: Windows x64 (.exe) + Linux x64",
+        "Reparación automática: Claude",
+        "hasta 3 intento(s)",
+        "Entregables: binarios verificados (SHA-256)",
+        "commit verificado integrado en rama destino (CAS)",
+        "Si autorizas:",
+        "Nunca ejecuta git push",
+    ] {
+        assert!(rendered.contains(expected), "missing «{expected}» in card:\n{rendered}");
+    }
+
+    // Voice confirmation must be refused (`typed_only() == true`).
+    h.aether.say_with("sí", true).unwrap();
+    assert!(cloud.seen.borrow().iter().all(|op| !op.starts_with("start ") && !op.starts_with("put ")));
+    assert!(delivery_audited(&h).is_empty());
+    assert!(h.aether.background.running().is_empty());
+
+    // Declining clears the proposal cleanly without side effects.
+    asked_deliv(&h, &cloud, args.clone());
+    h.aether.say("no").unwrap();
+    assert!(delivery_audited(&h).is_empty());
+
+    // Plan mode refuses `deliver` without touching the VM.
+    h.aether.set_plan_mode(true);
+    cloud.seen.take();
+    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+    assert!(cloud.seen.borrow().is_empty());
+}
+
+#[test]
+fn cloud_delivery_end_to_end_multi_branch_with_repair_delivers_binaries_and_advances_main() {
+    let (h, cloud) = delivery_rig();
+    h.memory.cloud_enable_for_test(&cloud.pc);
+    let (_wt_a, _tip_a) = cloud.add_worktree_branch("feat-alpha", "src/alpha.rs", "pub fn alpha() -> i32 { broken }\n", "Add alpha");
+    let (_wt_b, _tip_b) = cloud.add_worktree_branch("feat-beta", "src/beta.rs", "pub fn beta() -> i32 { 2 }\n", "Add beta");
+
+    cloud.build_behavior.set(Some(Arc::new(|recipe, _, attempt| {
+        assert_eq!(recipe, delivery::RECIPE);
+        if attempt == 0 {
+            ("failed", "error[E0425]: cannot find value `broken` in this scope\n  --> src/alpha.rs:1:25\n".into())
+        } else {
+            ("ok", String::new())
+        }
+    })));
+    cloud.agent_behavior.set(Some(Arc::new(|_, _, handoff, _| {
+        assert!(handoff.contains("E0425") && handoff.contains("src/alpha.rs"), "{handoff}");
+        vec![("src/alpha.rs".into(), "pub fn alpha() -> i32 { 1 }\n".into())]
+    })));
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-alpha", "feat-beta"],
+        "target": "main",
+        "platforms": ["windows", "linux"],
+        "repair_agent": "claude",
+        "max_repairs": 3,
+        "deliver_binaries": true,
+        "integrate_target": true
+    }));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:") && started.contains("puedes seguir hablándome"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert_eq!(delivery_audited(&h), [("ok".to_owned(), true)]);
+    assert_eq!(cloud.build_calls.get(), 2);
+    assert_eq!(cloud.agent_calls.get(), 1);
+    assert!(done.contains("Reparaciones en la nube: 1 ronda(s), 1 commit(s) generados."), "{done}");
+    assert!(done.contains("Binarios Windows x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(done.contains("Git integrado: refs/heads/main"), "{done}");
+
+    // Wire `AgentSpec` sent to the VM repair agent must have `repair: true`.
+    let specs = cloud.captured_agent_specs.borrow();
+    assert_eq!(specs.len(), 1);
+    let spec = aether_run::agent::AgentSpec::parse(specs[0].as_bytes()).unwrap();
+    assert!(spec.repair, "VM advertises agent_repair so spec.repair must be true");
+
+    // Local `main` advanced via CAS to the verified commit containing both branches + repair.
+    assert_eq!(git(&cloud.pc, &["show", "main:src/alpha.rs"]), "pub fn alpha() -> i32 { 1 }");
+    assert_eq!(git(&cloud.pc, &["show", "main:src/beta.rs"]), "pub fn beta() -> i32 { 2 }");
+
+    // Offline `files` lists and verifies all 10 downloaded binaries with ZERO VM traffic.
+    let db = Store::open(&cloud.data_dir).unwrap();
+    let deliveries = delivery::delivery_status(&db, &cloud.project, None).unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let deliv_id = deliveries[0].delivery_id.clone();
+    drop(db);
+
+    cloud.seen.take();
+    let list = answered_deliv(&h, &cloud, json!({"action": "files"}));
+    assert!(list.contains(&deliv_id[..12]) && list.contains("entrega feat-alpha, feat-beta -> main"), "{list}");
+    let verified_files = answered_deliv(&h, &cloud, json!({"action": "files", "id": &deliv_id[..12]}));
+    assert!(verified_files.contains("Copias que coinciden con la descarga: 5/5."), "{verified_files}");
+    assert!(verified_files.contains("aether-tui.exe: SHA-256 coincide"), "{verified_files}");
+    assert!(verified_files.contains("aether-tui: SHA-256 coincide"), "{verified_files}");
+    assert!(cloud.seen.borrow().is_empty(), "files must remain strictly offline");
+
+    // `status` shows the delivery section and never leaks internal child build/repair runs into standalone jobs.
+    let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains("Entregas en la nube de este proyecto"), "{status}");
+    assert!(status.contains(&deliv_id[..8]) && status.contains("completada"), "{status}");
+    assert!(!status.contains("Trabajos de este proyecto"), "internal child runs must not appear as standalone jobs: {status}");
+}
+
+#[test]
+fn cloud_delivery_supports_single_branch_and_custom_non_main_target() {
+    let (h, cloud) = delivery_rig();
+    let main_before = git(&cloud.pc, &["rev-parse", "refs/heads/main"]);
+    git(&cloud.pc, &["branch", "develop", "main"]);
+    let wt_solo = cloud.temp.0.join("wt-feat-solo");
+    git(&cloud.pc, &["worktree", "add", "-b", "feat-solo", wt_solo.to_str().unwrap(), "develop"]);
+    cloud.commit_in(&wt_solo, "src/solo.rs", "pub fn solo() -> bool { true }\n", "Add solo");
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-solo"],
+        "target": "develop",
+        "platforms": ["linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la entrega en la nube:") && started.contains("develop"), "{started}");
+    let done = notice(&h, "completada en verde");
+    idle(&h);
+
+    assert_eq!(cloud.agent_calls.get(), 0);
+    assert!(done.contains("Git integrado: refs/heads/develop"), "{done}");
+    assert!(done.contains("Binarios Linux x64 (5/5 verificados"), "{done}");
+    assert!(!done.contains("Binarios Windows x64"), "{done}");
+    assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before, "main must stay untouched");
+    assert_eq!(git(&cloud.pc, &["show", "develop:src/solo.rs"]), "pub fn solo() -> bool { true }");
+}
+
+#[test]
+fn cloud_delivery_status_result_files_cancel_and_restart_resumption() {
+    // Sub-scenario A: live status, pending result, and cancel by ID while running.
+    let (h, cloud) = delivery_rig();
+    let main_before = git(&cloud.pc, &["rev-parse", "refs/heads/main"]);
+    cloud.add_worktree_branch("feat-live", "src/live.rs", "pub fn live() {}\n", "Add live");
+    cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+
+    asked_deliv(&h, &cloud, json!({
+        "action": "deliver",
+        "branches": ["feat-live"],
+        "target": "main",
+        "platforms": ["linux"],
+        "repair_agent": "none",
+        "max_repairs": 0
+    }));
+    h.aether.say("sí").unwrap();
+    until("delivery build polls status", || {
+        cloud.seen.borrow().iter().any(|op| op == "status nube-compila").then_some(())
+    });
+
+    let db = Store::open(&cloud.data_dir).unwrap();
+    let deliv_id = delivery::delivery_status(&db, &cloud.project, None).unwrap()[0].delivery_id.clone();
+    drop(db);
+
+    let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains(&deliv_id[..8]) && status.contains("compilando y pasando pruebas en la nube"), "{status}");
+
+    let pending = answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    assert!(pending.contains("Todavía no: sigo con la entrega") && pending.contains(&deliv_id[..8]), "{pending}");
+
+    let cancel_q = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &deliv_id[..8]}));
+    assert!(cancel_q.contains("parar la entrega") && cancel_q.contains(&deliv_id[..8]), "{cancel_q}");
+    let cancelled = h.aether.say("sí").unwrap().reply;
+    assert!(cancelled.contains("Paré la entrega") && cancelled.contains(&deliv_id[..8]), "{cancelled}");
+    idle(&h);
+    assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before);
+    let cancel_notices = h.events.lock().unwrap().iter()
+        .filter(|e| matches!(e, AetherEvent::Say { text, .. } if text.contains("cancelada")))
+        .count();
+    assert_eq!(cancel_notices, 0, "cancellation is announced once by the cancel reply, never twice");
+    assert!(answered_deliv(&h, &cloud, json!({"action": "status"})).contains("cancelada"));
+
+    // Sub-scenario B: restart resumption without re-confirmation.
+    let (cloud2, mut db2) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    let cloud2 = Arc::new(cloud2);
+    cloud2.add_worktree_branch("feat-restart", "src/restart.rs", "pub fn resumed() -> bool { true }\n", "Add restart");
+    cloud2.now.set(now_ms());
+    cloud2.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+    cloud2.closing.set(true);
+
+    let repo2 = Checkout::new(&SystemRunner, &cloud2.pc);
+    let mut req2 = delivery::DeliveryRequest::new(cloud2.pc.clone());
+    req2.branches = Some(vec!["feat-restart".into()]);
+    req2.target = Some("main".into());
+    let plan2 = cloud2.with(|io| delivery::prepare_delivery(&mut db2, &repo2, &cloud2.project, &req2, io)).unwrap();
+    let paused = cloud2.with(|io| delivery::run_delivery(&mut db2, &repo2, &plan2, io)).unwrap();
+    assert_eq!(paused.phase, delivery::DeliveryPhase::Validating);
+    assert_eq!(cloud2.build_calls.get(), 1);
+    drop(db2);
+
+    // Open a brand-new Aether instance after restart: zero VM contact on boot.
+    cloud2.closing.set(false);
+    for (_, entry) in cloud2.build_outcomes.borrow_mut().iter_mut() {
+        entry.0 = "ok";
+    }
+    cloud2.seen.take();
+    let h2 = open_aether_delivery(&cloud2, true);
+    assert!(cloud2.seen.borrow().is_empty());
+
+    let resumed_status = answered_deliv(&h2, &cloud2, json!({"action": "status"}));
+    assert!(resumed_status.contains(&format!("Sigo pendiente de la entrega {:.8}", paused.delivery_id)), "{resumed_status}");
+    let done = notice(&h2, "completada en verde");
+    idle(&h2);
+    assert!(done.contains(&paused.delivery_id[..8]), "{done}");
+    assert_eq!(cloud2.build_calls.get(), 1, "resumed delivery must not launch a duplicate build");
+    assert_eq!(git(&cloud2.pc, &["show", "main:src/restart.rs"]), "pub fn resumed() -> bool { true }");
+
+    // Asking `result` on a completed delivery returns the saved report without touching the VM.
+    cloud2.seen.take();
+    let final_result = answered_deliv(&h2, &cloud2, json!({"action": "result", "id": &paused.delivery_id[..8]}));
+    assert!(final_result.contains("completada en verde") && final_result.contains("Binarios Windows x64 (5/5"), "{final_result}");
+    assert!(cloud2.seen.borrow().is_empty());
+}
+
+#[test]
+fn cloud_delivery_rejects_cross_action_parameters_and_ungranted_or_seen_only_folders() {
+    let (h, cloud) = delivery_rig();
+    cloud.add_worktree_branch("feat-val", "src/val.rs", "pub fn v() {}\n", "Val");
+    let refused = |args| match direct_deliv(&h, &cloud, args) {
+        Direct::Refused(why) => why,
+        other => panic!("expected Refused, got {other:?}"),
+    };
+
+    // Reject task / level / id / agent on `deliver`.
+    for bad in [
+        json!({"action": "deliver", "task": "algo"}),
+        json!({"action": "deliver", "level": "release"}),
+        json!({"action": "deliver", "id": "1234abcd"}),
+        json!({"action": "deliver", "agent": "claude"}),
+    ] {
+        assert!(refused(bad).contains("repair_agent"), "deliver must reject cross-action fields");
+    }
+
+    // Reject deliver-only fields on every other action.
+    for bad in [
+        json!({"action": "status", "branches": ["feat-val"]}),
+        json!({"action": "build", "target": "main"}),
+        json!({"action": "agent", "task": "Revisa", "platforms": ["linux"]}),
+        json!({"action": "result", "repair_agent": "claude"}),
+        json!({"action": "files", "max_repairs": 2}),
+        json!({"action": "cancel", "deliver_binaries": false}),
+        json!({"action": "build", "install_binaries": true}),
+        json!({"action": "status", "integrate_target": false}),
+        json!({"action": "build", "cleanup_worktrees": true}),
+    ] {
+        assert!(refused(bad).contains("action=\"deliver\""), "non-deliver actions must reject deliver fields");
+    }
+
+    // Reject invalid deliver-specific parameter values before touching the VM.
+    assert!(refused(json!({"action": "deliver", "platforms": []})).contains("plataforma"));
+    assert!(refused(json!({"action": "deliver", "platforms": ["macos"]})).contains("plataforma"));
+    assert!(refused(json!({"action": "deliver", "branches": []})).contains("branches"));
+    assert!(refused(json!({"action": "deliver", "branches": ["   "]})).contains("branches"));
+    assert!(refused(json!({"action": "deliver", "max_repairs": 6})).contains("5"));
+    assert!(refused(json!({"action": "deliver", "deliver_binaries": false, "install_binaries": true})).contains("deliver_binaries"));
+    assert!(refused(json!({"action": "deliver", "integrate_target": false, "cleanup_worktrees": true})).contains("integrate_target"));
+    assert!(cloud.seen.borrow().is_empty());
+
+    // Reject ungranted folder outside saved roots AND a folder that is only in `seen` (never a saved working root).
+    let (ungranted_cloud, db_ungranted) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    drop(db_ungranted);
+    let ungranted_cloud = Arc::new(ungranted_cloud);
+    let h_no_root = open_aether_delivery(&ungranted_cloud, false);
+    let outside = h_no_root.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": ungranted_cloud.pc}),
+    }).unwrap();
+    assert!(matches!(outside, Direct::Refused(_)), "ungranted folder must be refused: {outside:?}");
+
+    // Even if `seen` knows the repo (via a remembered project/session), `agent_repository` still requires a saved root.
+    let mut seen_ev = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-seen", 100, crate::model::Kind::Prompt);
+    seen_ev.project = Some(ungranted_cloud.pc.to_string_lossy().into_owned());
+    h_no_root.store.push(seen_ev);
+    assert!(h_no_root.aether.known_projects().iter().any(|p| p == &ungranted_cloud.pc.to_string_lossy().into_owned()));
+    let seen_only = h_no_root.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": ungranted_cloud.pc}),
+    }).unwrap();
+    assert!(matches!(seen_only, Direct::Refused(ref why) if why.contains("raíces")), "seen-only folder must be refused: {seen_only:?}");
+
+    let non_root_sub = h.aether.run_direct(&Call {
+        tool: TOOL.into(),
+        args: json!({"action": "deliver", "folder": cloud.pc.join("src")}),
+    }).unwrap();
+    assert!(matches!(non_root_sub, Direct::Refused(why) if why.contains("raíz")), "subfolder is not a repo root");
+    assert!(ungranted_cloud.seen.borrow().is_empty());
+}

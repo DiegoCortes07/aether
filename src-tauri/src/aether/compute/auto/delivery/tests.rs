@@ -77,8 +77,8 @@ fn tools(role: Role, agents: &[(&str, &str)]) -> Vec<String> {
 type BuildDecisionFn = Arc<dyn Fn(&str, &str, usize) -> (&'static str, String) + Send + Sync>;
 type AgentEditFn = Arc<dyn Fn(&Path, &str, &str, usize) -> Vec<(String, String)> + Send + Sync>;
 
-struct DeliveryCloud {
-    temp: Temp,
+pub(in crate::aether::compute::auto) struct DeliveryCloud {
+    pub(in crate::aether::compute::auto) temp: Temp,
     pub data_dir: PathBuf,
     pub pc: PathBuf,
     pub project: String,
@@ -93,6 +93,7 @@ struct DeliveryCloud {
     pub build_calls: Shared<usize>,
     pub agent_calls: Shared<usize>,
     pub captured_handoffs: Shared<Vec<String>>,
+    pub captured_agent_specs: Shared<Vec<String>>,
     pub build_behavior: Shared<Option<BuildDecisionFn>>,
     pub agent_behavior: Shared<Option<AgentEditFn>>,
     pub on_build_start: Shared<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -103,12 +104,18 @@ struct DeliveryCloud {
 }
 
 impl DeliveryCloud {
-    fn new() -> (Self, Store) {
-        let temp = Temp(std::env::temp_dir().join(format!("aether-deliv-test-{}", uuid::Uuid::new_v4())));
-        let pc = temp.0.join("app");
-        let data_dir = temp.0.join("data");
-        fs::create_dir_all(&pc).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
+    pub(in crate::aether::compute::auto) fn new() -> (Self, Store) {
+        Self::new_in(std::env::temp_dir().join(format!("aether-deliv-test-{}", uuid::Uuid::new_v4())))
+    }
+
+    pub(in crate::aether::compute::auto) fn new_in(base: PathBuf) -> (Self, Store) {
+        let temp = Temp(base);
+        let raw_pc = temp.0.join("app");
+        let raw_data = temp.0.join("data");
+        fs::create_dir_all(&raw_pc).unwrap();
+        fs::create_dir_all(&raw_data).unwrap();
+        let pc = crate::aether::workspace::real_path(&raw_pc).unwrap();
+        let data_dir = crate::aether::workspace::real_path(&raw_data).unwrap();
         git(&pc, &["init", "--quiet", "--template=", "--initial-branch=main"]);
         for (key, value) in [
             ("core.autocrlf", "false"),
@@ -154,6 +161,7 @@ impl DeliveryCloud {
             build_calls: Shared::new(0),
             agent_calls: Shared::new(0),
             captured_handoffs: Default::default(),
+            captured_agent_specs: Default::default(),
             build_behavior: Default::default(),
             agent_behavior: Default::default(),
             on_build_start: Default::default(),
@@ -217,7 +225,7 @@ impl DeliveryCloud {
         machines::set_grant(&db.conn, id, &self.project, role, true, 0, 3).unwrap();
     }
 
-    fn commit_in(&self, dir: &Path, file: &str, text: &str, subject: &str) -> String {
+    pub(in crate::aether::compute::auto) fn commit_in(&self, dir: &Path, file: &str, text: &str, subject: &str) -> String {
         let full = dir.join(file);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -228,7 +236,7 @@ impl DeliveryCloud {
         git(dir, &["rev-parse", "HEAD"])
     }
 
-    fn add_worktree_branch(&self, name: &str, file: &str, text: &str, subject: &str) -> (PathBuf, String) {
+    pub(in crate::aether::compute::auto) fn add_worktree_branch(&self, name: &str, file: &str, text: &str, subject: &str) -> (PathBuf, String) {
         let wt = self.temp.0.join(format!("wt-{name}"));
         git(
             &self.pc,
@@ -238,7 +246,7 @@ impl DeliveryCloud {
         (wt, tip)
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Io<'_>) -> T) -> T {
+    pub(in crate::aether::compute::auto) fn with<T>(&self, f: impl FnOnce(&Io<'_>) -> T) -> T {
         f(&Io {
             events: None,
             now: &|| self.now.get(),
@@ -251,7 +259,7 @@ impl DeliveryCloud {
         })
     }
 
-    fn reply(&self, machine: &Machine, body: &Value) -> Result<Value, String> {
+    pub(in crate::aether::compute::auto) fn reply(&self, machine: &Machine, body: &Value) -> Result<Value, String> {
         let op = body["op"].as_str().unwrap();
         self.seen.borrow_mut().push(format!("{op} {}", machine.id));
         match op {
@@ -413,7 +421,9 @@ impl DeliveryCloud {
             }
             "agent_start" => {
                 let run_id = body["run"].as_str().unwrap().to_owned();
-                let spec: Value = serde_json::from_str(body["spec"].as_str().unwrap()).unwrap();
+                let raw_spec = body["spec"].as_str().unwrap().to_owned();
+                self.captured_agent_specs.borrow_mut().push(raw_spec.clone());
+                let spec: Value = serde_json::from_str(&raw_spec).unwrap();
                 let base_sha = spec["run"]["source_sha"].as_str().unwrap().to_owned();
                 let handoff = spec["handoff"].as_str().unwrap_or_default().to_owned();
                 self.captured_handoffs.borrow_mut().push(handoff.clone());
@@ -1100,4 +1110,50 @@ fn cancel_delivery_stops_active_delivery_and_leaves_target_untouched() {
     assert_eq!(cancelled.phase, DeliveryPhase::Cancelled);
     assert_eq!(git(&cloud.pc, &["rev-parse", "refs/heads/main"]), main_before);
     assert!(cloud.seen.borrow().iter().any(|op| op.starts_with("cancel ")));
+}
+
+#[test]
+fn agent_repair_flag_is_set_only_when_vm_advertises_agent_repair_capability() {
+    for advertise_repair in [true, false] {
+        let (cloud, mut db) = DeliveryCloud::new();
+        if !advertise_repair {
+            cloud.agent_caps.borrow_mut().retain(|c| *c != REPAIR_CAPABILITY);
+        }
+        cloud.add_worktree_branch("feat-cap", "src/cap.rs", "pub fn broken() -> i32 { oops }\n", "Broken");
+        cloud.build_behavior.set(Some(Arc::new(|_, _, attempt| {
+            if attempt == 0 {
+                ("failed", "error[E0425]: cannot find value `oops`\n".into())
+            } else {
+                ("ok", String::new())
+            }
+        })));
+        cloud.agent_behavior.set(Some(Arc::new(|_, _, _, _| {
+            vec![("src/cap.rs".into(), "pub fn broken() -> i32 { 7 }\n".into())]
+        })));
+
+        let repo = Checkout::new(&SystemRunner, &cloud.pc);
+        let mut req = DeliveryRequest::new(cloud.pc.clone());
+        req.branches = Some(vec!["feat-cap".into()]);
+        req.target = Some("main".into());
+        req.repair_agent = Some("claude".into());
+
+        let plan = cloud
+            .with(|io| prepare_delivery(&mut db, &repo, &cloud.project, &req, io))
+            .unwrap();
+        let report = cloud
+            .with(|io| run_delivery(&mut db, &repo, &plan, io))
+            .unwrap();
+        assert!(report.ok, "advertise_repair={advertise_repair}: {report:?}");
+
+        let specs = cloud.captured_agent_specs.borrow();
+        assert_eq!(specs.len(), 1);
+        let parsed = aether_run::agent::AgentSpec::parse(specs[0].as_bytes()).unwrap();
+        assert_eq!(parsed.repair, advertise_repair);
+        assert_eq!(
+            specs[0].contains("\"repair\""),
+            advertise_repair,
+            "raw wire spec for advertise_repair={advertise_repair}: {}",
+            specs[0]
+        );
+    }
 }

@@ -56,7 +56,8 @@ const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/src/readiness.rs", "crates/aether-node/src/storage.rs",
     "crates/aether-run/Cargo.lock", "crates/aether-run/Cargo.toml",
     "crates/aether-run/src/agent.rs", "crates/aether-run/src/agent/activity.rs",
-    "crates/aether-run/src/bundle.rs", "crates/aether-run/src/lib.rs", "crates/aether-run/src/windows_release.rs",
+    "crates/aether-run/src/bundle.rs", "crates/aether-run/src/deliver.rs",
+    "crates/aether-run/src/lib.rs", "crates/aether-run/src/windows_release.rs",
 ];
 
 /// Git may check these files out with Windows line endings.

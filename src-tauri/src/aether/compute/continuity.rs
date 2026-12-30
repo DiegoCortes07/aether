@@ -52,9 +52,14 @@ struct Route {
     /// The whole brief of the task, when it has one. A request without it is stored as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<String>,
+    /// Marks a non-interactive automated repair turn inside Cloud Delivery.
+    #[serde(default, skip_serializing_if = "is_false")]
+    repair: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
+
+fn is_false(flag: &bool) -> bool { !*flag }
 
 fn workspace(repo: &Checkout<'_>) -> String {
     sha256(repo.root.as_os_str().as_encoded_bytes())
@@ -64,7 +69,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
-        handoff: saved.handoff.clone(),
+        handoff: saved.handoff.clone(), repair: saved.repair,
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -109,6 +114,8 @@ pub(super) struct Task<'a> {
     pub summary: &'a str,
     /// What the agent receives instead of `summary`, which is then only its short name.
     pub handoff: Option<&'a str>,
+    /// Non-interactive automated repair turn inside Cloud Delivery.
+    pub repair: bool,
 }
 
 /// The exact task the machine would receive. It writes nothing.
@@ -116,10 +123,15 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
     let id = uuid::Uuid::new_v4().simple().to_string();
     let latest = now.saturating_add(remote::EXPIRY).saturating_add(4 * 60 * 60 * 1000);
     let deadline = remote::deadline(&db.conn, task.machine, now, latest, 30)?;
-    let spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
+    let mut spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
         .map_err(|_| "usa un resumen de hasta 4096 bytes sin secretos ni caracteres de control")?;
-    let Some(handoff) = task.handoff else { return Ok(spec) };
-    spec.with_handoff(handoff).map_err(|_| format!("usa un handoff de hasta {} KB sin secretos ni caracteres de control", MAX_HANDOFF_BYTES / 1024))
+    if let Some(handoff) = task.handoff {
+        spec = spec.with_handoff(handoff).map_err(|_| format!("usa un handoff de hasta {} KB sin secretos ni caracteres de control", MAX_HANDOFF_BYTES / 1024))?;
+    }
+    if task.repair {
+        spec = spec.with_repair(true);
+    }
+    Ok(spec)
 }
 
 pub(super) fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, now:u64) -> Result<Record,String> {
@@ -136,7 +148,7 @@ fn record(
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -162,7 +174,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.
