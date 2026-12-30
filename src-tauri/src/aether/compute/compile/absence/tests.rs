@@ -129,3 +129,26 @@ fn invalid_target_is_visible_as_unknown_instead_of_an_empty_or_accepted_view() {
     assert!(view.contains("destino sin validar") && !view.contains("never shown"));
     assert!(!view.contains("Sin compilaciones pendientes"));
 }
+
+#[test]
+fn queued_linux_build_shows_last_observed_queue_position() {
+    let temp = Temp::new();
+    let mut db = temp.open();
+    let project = db.project("absence-queue").unwrap();
+    let draft = proposed(&mut db, &project, "linux-builder", 10);
+    let offered = db.claim(&draft, draft.challenge(), "test-user", 11).unwrap();
+    let queued = db.observe(
+        &offered,
+        Observation::Progress(
+            offered.id(),
+            &json!({"state": "queued", "queue_position": 2, "active_builds": 2, "max_builds": 2}),
+        ),
+        12,
+    ).unwrap();
+    let view = absence(&db, Some(&project), 20, false).unwrap();
+    assert!(
+        view.contains(&queued.id()[..12])
+            && view.contains("último estado observado: en cola (posición 2, 2/2 en curso)"),
+        "{view}"
+    );
+}

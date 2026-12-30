@@ -14,13 +14,21 @@ use std::path::Path;
 mod tests;
 
 const INVALID: &str = "la solicitud no corresponde a una compilación Linux confirmada";
+/// Extra permit window covering up to 6 hours of FIFO build queue wait on `build_queue` nodes.
+pub(super) const MAX_QUEUE_WAIT_MS: u64 = 6 * 60 * 60 * 1000;
 
 pub(super) fn propose(
     db: &mut Store, project: &str, commit: &str, level: &str, machine: &str, now: u64,
 ) -> Result<Record,String> {
+    propose_with_id(db, project, commit, level, machine, None, now)
+}
+
+pub(super) fn propose_with_id(
+    db: &mut Store, project: &str, commit: &str, level: &str, machine: &str, id: Option<&str>, now: u64,
+) -> Result<Record,String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
-    let run = plan(&db.conn,project,commit,level,machine,now)?;
+    let run = plan_with_id(&db.conn, project, commit, level, machine, id, now)?;
     let target = Target::bind(&db.conn,&run,Role::Build,&remote::encode(&run)?)?;
     db.propose(run,json!(target),now,now.saturating_add(remote::EXPIRY))
 }
@@ -28,16 +36,28 @@ pub(super) fn propose(
 pub(super) fn plan(
     db: &rusqlite::Connection, project: &str, commit: &str, level: &str, machine: &str, now: u64,
 ) -> Result<Run, String> {
+    plan_with_id(db, project, commit, level, machine, None, now)
+}
+
+pub(super) fn plan_with_id(
+    db: &rusqlite::Connection, project: &str, commit: &str, level: &str, machine: &str, id: Option<&str>, now: u64,
+) -> Result<Run, String> {
     if !matches!(level, "full" | "release" | windows_release::RECIPE | delivery::RECIPE) || matches!(machine, "aqui" | "aquí") {
         return Err("elige full, release, release-windows o deliver y un equipo Linux registrado; no se usará este PC".into());
     }
     let expires = now.saturating_add(remote::EXPIRY);
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = id.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
     let limits = Limits { time_secs: 9000, idle_secs: Some(900), log_mb: 64, recheck_secs: None };
+    let queue_ms = if machines::has_cap(db, machine, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false) {
+        MAX_QUEUE_WAIT_MS
+    } else {
+        0
+    };
+    let usual = expires.saturating_add(limits.time_secs * 1000).saturating_add(queue_ms);
     let permit = Permit {
         version:1, run:id.clone(), limits:limits.clone(), retries:RetryBudget::default(),
         effects:Effects::None,
-        deadline_ms:remote::deadline(db, machine, now, expires.saturating_add(limits.time_secs * 1000), 45)?,
+        deadline_ms:remote::deadline(db, machine, now, usual, 45)?,
     };
     let recipe = Recipe {
         recipe:1, name:level.into(), title:format!("Aether Linux · {level}"),
@@ -94,7 +114,7 @@ fn refusal(reply: &Value) -> Option<&str> {
         ("denied","project_not_allowed" | "recipe_not_allowed" | "commit_not_available_locally"
             | "node_disallows_retries_effects_and_unsupported_limits"
             | "worker_not_viable" | "target_volume_below_safe_free_space" | "permit_expired" | "approval_missing_mismatched_or_expired")
-        | ("refused","worker_busy" | "cancelled_before_start") => Some(reason),
+        | ("refused","worker_busy" | "cancelled_before_start" | "build_queue_full") => Some(reason),
         _ => None,
     }
 }
@@ -131,6 +151,22 @@ pub(super) fn execute(
         && result.get("spec_sha") == Some(&Value::Null);
     if result["epoch"] != r.plan.run.epoch || (!tombstone && result["spec_sha"] != target.wire_sha) {
         return db.observe(r,Observation::Unknown,now());
+    }
+    if state == "queued" && result["outcome"].is_null() {
+        if let (Some(position), Some(active), Some(max)) = (
+            result["queue_position"].as_u64().filter(|p| *p >= 1 && *p <= 1024),
+            result["active_builds"].as_u64().filter(|a| *a <= 1024),
+            result["max_builds"].as_u64().filter(|m| *m >= 1 && *m <= 1024),
+        ) {
+            let observation = json!({
+                "state": "queued",
+                "queue_position": position,
+                "active_builds": active,
+                "max_builds": max,
+            });
+            return db.observe(r, Observation::Progress(r.id(), &observation), now());
+        }
+        return db.observe(r, Observation::Unknown, now());
     }
     if matches!(state,"accepted" | "running" | "offered" | "stopping") && result["outcome"].is_null() {
         let mut observation = json!({"state":state});
@@ -205,6 +241,23 @@ fn progress(record: &Record) -> Option<&Value> {
     if !matches!(state,"running" | "stopping") { return None; }
     validated_progress(receipt, record, state)?;
     receipt.get("progress")
+}
+
+/// Queue position of an open Linux build when its machine last reported it waiting in FIFO order.
+pub(super) fn queue_label(record: &Record) -> Option<String> {
+    if record.phase != Phase::Active || record.stop_requested || record.outcome.is_some()
+        || !matches!(record.plan.run.recipe.name.as_str(), "full" | "release" | windows_release::RECIPE | delivery::RECIPE)
+    {
+        return None;
+    }
+    let receipt = record.receipt.as_ref()?;
+    if receipt.get("state")?.as_str()? != "queued" {
+        return None;
+    }
+    let pos = receipt.get("queue_position")?.as_u64().filter(|p| *p >= 1 && *p <= 1024)?;
+    let active = receipt.get("active_builds")?.as_u64().filter(|a| *a <= 1024)?;
+    let max = receipt.get("max_builds")?.as_u64().filter(|m| *m >= 1 && *m <= 1024)?;
+    Some(format!("en cola (posición {pos}, {active}/{max} en curso)"))
 }
 
 /// The step an open build was in when its machine last answered.

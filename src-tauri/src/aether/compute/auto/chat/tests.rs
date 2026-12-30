@@ -1408,3 +1408,35 @@ fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_c
     assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
     assert!(gc.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
 }
+
+#[test]
+fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct_missions() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    cloud.leaves(&[("src/parallel.rs", "pub fn parallel() -> bool { true }\n")]);
+
+    asked(&h, &cloud, json!({"action": "agent", "agent": "claude", "task": "Arregla el bug"}));
+    h.aether.say("sí").unwrap();
+    until("first agent running", || {
+        cloud.seen.borrow().iter().any(|op| op == "agent_status nube").then_some(())
+    });
+
+    asked(&h, &cloud, json!({"action": "agent", "agent": "codex", "task": "Arregla el bug"}));
+    h.aether.say("sí").unwrap();
+    until("two concurrent cloud threads", || {
+        let running = h.aether.background.running();
+        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:"))).then_some(())
+    });
+
+    let status = answered(&h, &cloud, json!({"action": "status"}));
+    assert!(status.contains("2 en marcha"), "{status}");
+    assert!(status.contains("Claude en «nube»") && status.contains("Codex en «nube»"), "{status}");
+
+    cloud.states.set(vec![(0, "completed")]);
+    idle(&h);
+
+    let missions = h.aether.missions.lock().unwrap();
+    assert_eq!(missions.len(), 2, "both concurrent agents must deliver distinct local missions");
+    assert_ne!(missions[0].request.plan.branch, missions[1].request.plan.branch);
+    assert_ne!(missions[0].request.plan.path, missions[1].request.plan.path);
+}

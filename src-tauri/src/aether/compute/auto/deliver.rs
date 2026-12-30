@@ -302,23 +302,57 @@ pub(in crate::aether::compute) fn settled(db: &Store, r: &Record) -> bool {
     visited(db, r) > 0 || results::folder(db, r).is_some_and(|(dir, empty)| empty || delivered(&dir).is_some())
 }
 
+struct LandLock(std::fs::File);
+
+impl Drop for LandLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Serialize local worktree creation per project so concurrent cloud deliveries never race on the same slug.
+fn land_lock(db: &Store, project: &str) -> Result<LandLock, String> {
+    let path = db.dir.join(format!(".land-{}.lock", aether_run::sha256(project.as_bytes())));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| "no se pudo bloquear la entrega local")?;
+    for attempt in 0..100 {
+        if file.try_lock().is_ok() {
+            return Ok(LandLock(file));
+        }
+        if attempt + 1 < 100 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Err("otra entrega local está creando un worktree en este proyecto; inténtalo de nuevo".into())
+}
+
 /// A new branch from the approved commit with the checked patch as its only commit. The folder and the branch where
 /// the person works do not change.
 fn land(
     db: &Store, repo: &Checkout<'_>, r: &Record, brought: &Brought, task: &str, branch: Option<&str>,
 ) -> Result<worktree::Plan, String> {
     let short = &r.id()[..6];
-    let make = |name: String| -> Result<worktree::Plan, String> {
-        let mut plan = worktree::plan(repo.runner, repo.root, &worktree::slugify(&name), short)?;
-        plan.commit_base.clone_from(&brought.bundle.base);
-        if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
-        worktree::create(repo.runner, &plan)?;
-        Ok(plan)
-    };
-    let plan = match make(format!("nube {task}")) {
-        Ok(plan) => plan,
-        Err(why) if why.contains("ya existe la carpeta") => make(format!("nube {short} {task}"))?,
-        Err(why) => return Err(why),
+    let plan = {
+        let _guard = land_lock(db, &r.plan.run.project)?;
+        let make = |name: String| -> Result<worktree::Plan, String> {
+            let mut plan = worktree::plan(repo.runner, repo.root, &worktree::slugify(&name), short)?;
+            plan.commit_base.clone_from(&brought.bundle.base);
+            if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
+            worktree::create(repo.runner, &plan)?;
+            Ok(plan)
+        };
+        match make(format!("nube {task}")) {
+            Ok(plan) => plan,
+            Err(why) if why.contains("ya existe la carpeta") || why.contains("already exists") => {
+                make(format!("nube {short} {task}"))?
+            }
+            Err(why) => return Err(why),
+        }
     };
     let done = commit(repo.runner, &plan, r, task, &brought.patch)
         .and_then(|tip| quarantine::reviewed_tree(db, repo, &brought.bundle, &brought.pack, &tip).map(|_| tip));

@@ -196,10 +196,10 @@ fn other_project_busy_preview_is_generic_and_never_exposes_its_id() {
 #[test]
 fn ranking_prefers_known_same_executor_duration_then_uses_alias_not_insertion_order() {
     let rows = vec![
-        Ranked { alias: "z-fast".into(), trust: "propio", duration_secs: Some(60) },
-        Ranked { alias: "a-slow".into(), trust: "google", duration_secs: Some(120) },
-        Ranked { alias: "a-tie".into(), trust: "propio", duration_secs: Some(60) },
-        Ranked { alias: "b-unknown".into(), trust: "propio", duration_secs: None },
+        Ranked { alias: "z-fast".into(), trust: "propio", duration_secs: Some(60), queue_capacity: None },
+        Ranked { alias: "a-slow".into(), trust: "google", duration_secs: Some(120), queue_capacity: None },
+        Ranked { alias: "a-tie".into(), trust: "propio", duration_secs: Some(60), queue_capacity: None },
+        Ranked { alias: "b-unknown".into(), trust: "propio", duration_secs: None, queue_capacity: None },
     ];
     let mut ranked = rows;
     rank(&mut ranked);
@@ -207,4 +207,29 @@ fn ranking_prefers_known_same_executor_duration_then_uses_alias_not_insertion_or
         ranked.iter().map(|row| row.alias.as_str()).collect::<Vec<_>>(),
         vec!["a-tie", "z-fast", "a-slow", "b-unknown"],
     );
+}
+
+#[test]
+fn build_queue_machine_stays_ranked_with_slot_usage_while_two_builds_are_open() {
+    let (_temp, mut store, project) = fixture();
+    machines::record_caps(&store.conn, "linux-a", &[aether_run::BUILD_QUEUE_CAPABILITY.into()]).unwrap();
+    for (i, fill) in [(10u64, "b"), (12u64, "c")] {
+        let draft = crate::aether::compute::node::propose(
+            &mut store, &project, &fill.repeat(40), "full", "linux-a", i,
+        ).unwrap();
+        let active = |_: &std::path::Path, _: &Machine, body: &serde_json::Value| {
+            Ok(serde_json::json!({
+                "rid": body["rid"], "ok": true,
+                "result": {"state": "accepted", "attempt": 1, "run": draft.id(), "duplicate": false}
+            }))
+        };
+        crate::aether::compute::node::execute(
+            &mut store, &draft, super::super::remote::Action::Start(draft.challenge()), || i + 1, active,
+        ).unwrap();
+    }
+
+    let text = summary(&store, &project, "full", 20).unwrap();
+    assert!(text.contains("1. linux-a"), "{text}");
+    assert!(text.contains("cupos: 2/2 en curso (entrará en cola FIFO)"), "{text}");
+    assert!(!text.contains("Excluidos:\n- linux-a"), "{text}");
 }
