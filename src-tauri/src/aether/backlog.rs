@@ -1388,6 +1388,7 @@ pub(super) const REPEATED_TARGET: &str = "ese destino ya tuvo su llamada en este
 /// Recover only a directly requested pair with two distinct, identifiable scopes. A bare count,
 /// a quoted command, and prose about an earlier launch are not enough to open another card.
 fn paired_agent_scopes(request: &str) -> Option<(String, String)> {
+    let request = questionnaire::asked_for(request);
     if request.contains(['«', '»', '“', '”', '"', '`']) { return None; }
     let (head, scopes) = request.trim().split_once(':')?;
     let head = head.to_lowercase();
@@ -1432,6 +1433,7 @@ pub(super) struct MissingAgent { route: PairRoute, scope: String }
 
 impl MissingAgent {
     pub(super) fn after_ask(request: &str, call: &Call) -> Option<Self> {
+        let request = questionnaire::asked_for(request);
         let (first, second) = paired_agent_scopes(request)?;
         let route = PairRoute::of(call)?;
         // Exact-request handoffs retain their independent scope/policy; never replay a full pair as one agent's brief.
@@ -1710,7 +1712,8 @@ impl Backlog {
         let total = calls.len() + 1;
         let mut steps: VecDeque<PlanStep> = remaining_steps.iter().take(MAX_STEPS_QUEUED).cloned().collect();
         let missing_agent = MissingAgent::after_ask(request, asking);
-        if missing_agent.is_none() && steps.is_empty() && !explicit_plan {
+        // The steps before a form were taken in its own turn: its answers bring no plan of their own.
+        if missing_agent.is_none() && steps.is_empty() && !explicit_plan && !questionnaire::is_brief(request) {
             let inferred = PlanTracker::from_request(request).after_ask_steps(asking, later);
             steps.extend(inferred);
         }

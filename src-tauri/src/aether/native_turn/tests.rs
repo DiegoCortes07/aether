@@ -6,6 +6,7 @@ use crate::persistence::Memory;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+mod ask_user;
 mod codex_continuity;
 mod message_calls;
 mod several_agents;
@@ -756,7 +757,7 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
     AssistantError::new("cancelled", "cancelado")
 }
 
-fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
+fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["ask_user", "offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
 
 #[test]
 fn engine_feedback_reports_native_terminal_errors_even_without_partial_answers() {
@@ -1123,7 +1124,7 @@ fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
 }
 
 #[test]
-fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_mode_lists_more() {
+fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode_lists_more() {
     let r = rig(true);
     let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (a tool of this turn's own sections)\n";
     let listed = Arc::new(Mutex::new(Vec::new()));
@@ -1141,7 +1142,7 @@ fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
     assert!(READ_ONLY_TOOLS.iter().all(|t| normal.iter().any(|n| n == t)));
-    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["offer_options".into(), "propose_tasks".into(), "suggest_replies".into()]).collect();
+    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into()]).collect();
     let mut got = plan.clone();
     expected.sort();
     got.sort();

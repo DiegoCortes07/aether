@@ -52,6 +52,7 @@ La palabra de activación y la conversación continua se limitan al modo avanzad
 - La transcripción de voz llega al chat normal con su contexto; audio capturado vive en memoria y no se guarda como grabación.
 - Los motores económico y avanzado son locales. En modo nube, tanto el audio como la respuesta pueden enviarse a Google Gemini; comprueba la clave y el consentimiento antes de activarlo. `/voz nube retirar` revoca el consentimiento y apaga el modo nube activo.
 - La voz solo puede contestar **«no»** a una confirmación protegida. Para aprobar, usa el teclado y escribe **«sí»** en el control correspondiente. Una frase hablada nunca autoriza una acción.
+- Las [preguntas de Aether](aether-tui.md#cuando-aether-te-pregunta) no se leen en voz alta. Si contestas hablando, tus palabras llegan como un mensaje normal y las preguntas se cierran.
 - Si el reconocimiento o el dispositivo falla, el chat escrito sigue disponible; la voz no sustituye la selección explícita de acciones o permisos.
 
 ## Diagnóstico

@@ -147,7 +147,7 @@ impl Aether {
         {
             return self.night_start(&memory, call, repo_path, &base, limits).unwrap_or_else(|why| self.refuse(TOOL, &why));
         }
-        let words = self.workbenches.original().unwrap_or_default().to_lowercase();
+        let words = crate::aether::questionnaire::chosen(&self.workbenches.original().unwrap_or_default()).to_lowercase();
         let limits_text = call.text("limits").to_lowercase();
         if [
             "toda la noche", "durante la noche", "overnight", "all night", "mientras duermo",

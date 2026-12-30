@@ -304,6 +304,9 @@ impl Draft {
 
     pub(super) fn is_empty(&self) -> bool { self.text.trim().is_empty() && self.conclusion.is_empty() }
 
+    /// What the model wrote so far, as an answer would show it.
+    pub(super) fn words(&self) -> String { super::response::sanitize_answer(&super::protocol::final_answer(&self.text)) }
+
     fn render(&self, room: usize) -> String {
         fn prefix(text: &str, room: usize) -> &str {
             &text[..text.floor_char_boundary(room.min(text.len()))]
