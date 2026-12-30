@@ -110,11 +110,24 @@ fn any_tool_that_is_not_aethers_ends_the_turn() {
 }
 
 #[test]
-fn the_call_budget_counts_every_call_even_with_a_repeated_id() {
-    let calls: Vec<Value> = (0..5).map(|_| called("call_0", "aether_read_file")).collect();
-    assert_eq!(played(&calls, ended("end_turn")).err().unwrap().code, "max_turns");
-    let within: Vec<Value> = calls[..4].iter().cloned().chain([said("m", "ok")]).collect();
-    assert_eq!(played(&within, ended("end_turn")).unwrap().text, "ok");
+fn the_call_budget_deduplicates_repeated_tool_call_ids_and_counts_distinct_calls() {
+    // Repeated `tool_call` frames for the same `toolCallId` (streaming/progress updates) must not double-count.
+    let repeated: Vec<Value> = (0..4)
+        .flat_map(|i| {
+            let id = format!("call_{i}");
+            [called(&id, "aether_read_file"), called(&id, "aether_read_file"), called(&id, "aether_read_file")]
+        })
+        .chain([said("m", "ok")])
+        .collect();
+    assert_eq!(played(&repeated, ended("end_turn")).unwrap().text, "ok");
+
+    // A 5th distinct `toolCallId` still hits `max_calls` (4).
+    let over: Vec<Value> = (0..5).map(|i| called(&format!("call_{i}"), "aether_read_file")).collect();
+    assert_eq!(played(&over, ended("end_turn")).err().unwrap().code, "max_turns");
+
+    // Reusing an already-known `toolCallId` with a foreign tool name still fails closed.
+    let hijacked = [called("call_0", "aether_read_file"), called("call_0", "shell")];
+    assert_eq!(played(&hijacked, ended("end_turn")).err().unwrap().code, "tool_use");
 }
 
 #[test]

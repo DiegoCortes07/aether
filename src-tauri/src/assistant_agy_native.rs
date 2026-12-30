@@ -885,6 +885,9 @@ impl AcpSession {
     }
 
     fn reset_turn(&mut self) {
+        self.loading_history = false;
+        self.replayed_answer = false;
+        self.close_acked = false;
         self.anonymous_permissions = 0;
         self.rejected_calls.clear();
         self.rejected_anonymous = 0;
@@ -1148,12 +1151,9 @@ impl AgyNativeRunner {
         max_calls: usize,
         seen_calls: &mut HashSet<String>,
     ) -> Result<NativeAnswer, AssistantError> {
-        session.loading_history = false;
-        session.replayed_answer = false;
+        // Clear all per-turn session state (including close_acked, replay flags, and call/rejection
+        // counters) so a reused warm worker never inherits state or close permission from an earlier turn.
         session.reset_turn();
-        // An acknowledgement belongs only to the session that sent close. A later
-        // resumable turn (or a failed close write) must not inherit permission to park.
-        session.close_acked = false;
 
         let load_supported = init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         let resumable = session_state.filter(|_| load_supported);
@@ -1324,10 +1324,12 @@ impl AgyNativeRunner {
             )
         };
 
+        let load_supported = worker.init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
+        let kept_open_for_chat = session_state.is_some() && load_supported;
         let reusable = outcome.is_ok()
             && !cancel.load(Ordering::SeqCst)
             && worker.sessions + 1 < WARM_MAX_SESSIONS
-            && worker.session.close_acked
+            && (worker.session.close_acked || kept_open_for_chat)
             && worker.session.child.is_alive()
             && worker.slot.in_flight.load(Ordering::Acquire) == 0
             && worker.slot.listed_ever.load(Ordering::Acquire)
@@ -2487,6 +2489,346 @@ rl.on("line", (line) => {
             drop(next);
         });
         assert!(slot.call("wait", json!({})).1, "detached slots must fail closed");
+    }
+
+    static WARM_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn warm_pool_reuses_worker_across_resumable_chat_turns_and_isolates_per_turn_state() {
+        let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_warm_pool();
+
+        struct CountingHost {
+            listed: Arc<AtomicBool>,
+        }
+        impl ToolHost for CountingHost {
+            fn tools(&self) -> Vec<Value> {
+                self.listed.store(true, Ordering::SeqCst);
+                vec![json!({"name": "session_list", "description": "list", "inputSchema": {"type": "object", "properties": {}}})]
+            }
+            fn call(&self, _name: &str, _args: Value) -> (String, bool) { ("[]".into(), false) }
+        }
+
+        let ws = std::env::temp_dir().join(format!("aether-agy-warm-chat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let log_path = ws.join("acp.log");
+        let bridge_info_path = ws.join("bridge-info.json");
+        let bridge_ready_path = ws.join("bridge-ready");
+        let script = write_js(&ws, "fake_warm_chat.mjs", r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const [, , logPath, bridgeInfoPath, bridgeReadyPath] = process.argv;
+const geminiIdx = process.argv.indexOf("--gemini-dir");
+const geminiDir = geminiIdx >= 0 ? process.argv[geminiIdx + 1] : null;
+const note = (obj) => fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
+const out = (v) => console.log(JSON.stringify(v));
+
+const waitForBridge = (cb) => {
+  const cfgPath = path.join(geminiDir, "config", "mcp_config.json");
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  const args = cfg.mcpServers.aether.args;
+  const pipe = args[args.indexOf("--pipe") + 1];
+  const tokenFile = args[args.indexOf("--token-file") + 1];
+  fs.writeFileSync(bridgeInfoPath, JSON.stringify({ pipe, tokenFile }));
+  const poll = () => {
+    if (fs.existsSync(bridgeReadyPath)) cb();
+    else setTimeout(poll, 10);
+  };
+  poll();
+};
+
+let promptCount = 0;
+let pendingPromptId = null;
+let pendingSid = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const m = msg.method, i = msg.id;
+  if (m) note({ method: m, params: msg.params });
+  if (m === "initialize") {
+    waitForBridge(() => {
+      out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    });
+  } else if (m === "session/new") {
+    out({ jsonrpc: "2.0", id: i, result: { sessionId: "chat-session-01" } });
+  } else if (m === "session/load") {
+    if (msg.params.sessionId !== "chat-session-01") {
+      out({ jsonrpc: "2.0", id: i, error: { code: -32602, message: "not found" } });
+      return;
+    }
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: "chat-session-01",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn-1-ok" } }
+    } });
+    out({ jsonrpc: "2.0", id: i, result: {} });
+  } else if (m === "session/set_model") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+  } else if (m === "session/prompt") {
+    promptCount += 1;
+    pendingPromptId = i;
+    pendingSid = msg.params.sessionId;
+    if (promptCount === 1) {
+      // Dirty every per-turn AcpSession counter on turn 1:
+      // 1) rejected named foreign call ("reuse-id")
+      // 2) rejected anonymous foreign call
+      // 3) allowed anonymous permission
+      out({ jsonrpc: "2.0", id: "p-foreign-named", method: "session/request_permission", params: {
+        sessionId: pendingSid,
+        toolCall: { toolCallId: "reuse-id", name: "call_mcp_tool", args: { ServerName: "other", ToolName: "read_file", Arguments: {} } },
+        options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }]
+      } });
+    } else if (promptCount === 2) {
+      const promptText = msg.params.prompt[0].text;
+      if (!promptText.includes("DELTA-2") || promptText.includes("FULL-HISTORY-2")) process.exit(7);
+      // Reuse "reuse-id" as a legitimate Aether call plus two more calls (3 total with max_turns=1 => max_calls=3).
+      // Any leaked rejected_calls, rejected_anonymous, or anonymous_permissions from turn 1 will break turn 2.
+      out({ jsonrpc: "2.0", id: "p-t2-1", method: "session/request_permission", params: {
+        sessionId: pendingSid,
+        toolCall: { toolCallId: "reuse-id", name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } },
+        options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }]
+      } });
+    }
+  } else if (i === "p-foreign-named") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(2);
+    out({ jsonrpc: "2.0", id: "p-foreign-anon", method: "session/request_permission", params: {
+      sessionId: pendingSid,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "other", ToolName: "read_file", Arguments: {} } },
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }]
+    } });
+  } else if (i === "p-foreign-anon") {
+    if (msg.result?.outcome?.optionId !== "deny") process.exit(3);
+    out({ jsonrpc: "2.0", id: "p-allow-anon", method: "session/request_permission", params: {
+      sessionId: pendingSid,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } },
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }]
+    } });
+  } else if (i === "p-allow-anon") {
+    if (msg.result?.outcome?.optionId !== "allow") process.exit(4);
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: pendingSid,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn-1-ok" } }
+    } });
+    out({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+  } else if (i === "p-t2-1") {
+    if (msg.result?.outcome?.optionId !== "allow") process.exit(5);
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: pendingSid,
+      update: { sessionUpdate: "tool_call", toolCallId: "t2-c2", name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } }
+    } });
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: pendingSid,
+      update: { sessionUpdate: "tool_call", toolCallId: "t2-c3", name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } }
+    } });
+    out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: pendingSid,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn-2-ok" } }
+    } });
+    out({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+  }
+});
+"#);
+
+        let runner = AgyNativeRunner::new(
+            PathBuf::from("node"),
+            vec![
+                script.as_os_str().to_owned(),
+                log_path.as_os_str().to_owned(),
+                bridge_info_path.as_os_str().to_owned(),
+                bridge_ready_path.as_os_str().to_owned(),
+            ],
+            ws.clone(),
+            "gemini-4-hydrogen-medium".into(),
+        )
+        .with_gemini_source(ws.join("no-gemini"))
+        .with_warm_pool(true);
+
+        let bridge_cfg = mcp_bridge::mcp_config(Path::new("fake-bridge"), "unused-cold-label", Path::new("/private/unused"));
+        let listed1 = Arc::new(AtomicBool::new(false));
+        runner.watch_listing(&listed1);
+        runner.attach_host(Arc::new(CountingHost { listed: listed1.clone() }));
+
+        let s1 = NativeSession::new(None);
+        let r1 = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "FULL-HISTORY-1",
+            mcp_config: bridge_cfg.clone(),
+            max_turns: 2, // 6 calls budget on turn 1
+            idle: Duration::from_secs(15).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+
+        let a1 = std::thread::scope(|scope| {
+            let info_p = bridge_info_path.clone();
+            let ready_p = bridge_ready_path.clone();
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !info_p.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let info: Value = serde_json::from_str(&std::fs::read_to_string(&info_p).unwrap()).unwrap();
+                let pipe = info["pipe"].as_str().unwrap();
+                let token_file = Path::new(info["tokenFile"].as_str().unwrap());
+                let token = mcp_bridge::read_token_file(token_file).unwrap();
+                let mut client = mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap();
+                let reply = client.exchange(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).unwrap();
+                assert!(reply.iter().any(|l| l.contains("session_list")), "bridge listed tools: {reply:?}");
+                drop(client);
+                std::fs::write(&ready_p, b"ok").unwrap();
+            });
+            runner.run_chat(&r1, &AtomicBool::new(false), &|_| {}, &s1).unwrap()
+        });
+        assert_eq!(a1.text, "turn-1-ok");
+        assert_eq!(s1.observed().as_deref(), Some("chat-session-01"));
+        assert!(listed1.load(Ordering::SeqCst));
+
+        // After resumable chat turn 1, the warm worker must stay parked with sessions == 1.
+        {
+            let guard = agy_warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+            let parked = guard.as_ref().expect("resumable chat turn must park the warm AGY worker");
+            assert_eq!(parked.sessions, 1);
+            assert!(!parked.session.close_acked, "resumable chat turn must keep session open");
+        }
+
+        // Turn 2 resumes the same chat session on the SAME warm worker without re-initializing.
+        let listed2 = Arc::new(AtomicBool::new(false));
+        runner.watch_listing(&listed2);
+        runner.attach_host(Arc::new(CountingHost { listed: listed2.clone() }));
+        let s2 = NativeSession::new(Some("chat-session-01".into()));
+        *s2.after_replay.lock().unwrap() = Some("DELTA-2".into());
+        let r2 = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "FULL-HISTORY-2",
+            mcp_config: bridge_cfg,
+            max_turns: 1, // 3 calls budget on turn 2; any leaked turn-1 counters would fail with max_turns
+            idle: Duration::from_secs(15).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+        let a2 = runner.run_chat(&r2, &AtomicBool::new(false), &|_| {}, &s2).unwrap();
+        assert_eq!(a2.text, "turn-2-ok");
+        assert_eq!(s2.observed().as_deref(), Some("chat-session-01"));
+        assert!(listed2.load(Ordering::SeqCst));
+
+        // Worker stays parked with sessions == 2, and initialize ran only ONCE across both turns.
+        {
+            let guard = agy_warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+            let parked = guard.as_ref().expect("second resumable chat turn must park the warm AGY worker");
+            assert_eq!(parked.sessions, 2);
+        }
+        let log: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let methods: Vec<&str> = log.iter().filter_map(|v| v["method"].as_str()).collect();
+        assert_eq!(methods.iter().filter(|&&m| m == "initialize").count(), 1, "warm worker must initialize only once: {methods:?}");
+        assert!(!methods.contains(&"session/close"), "resumable chat turns must not close the session: {methods:?}");
+        assert!(methods.contains(&"session/load"), "second turn must load the saved session: {methods:?}");
+
+        clear_warm_pool();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn warm_pool_drops_worker_when_load_session_is_unsupported_and_close_is_not_acked() {
+        let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_warm_pool();
+
+        struct SimpleHost;
+        impl ToolHost for SimpleHost {
+            fn tools(&self) -> Vec<Value> { vec![json!({"name": "session_list"})] }
+            fn call(&self, _name: &str, _args: Value) -> (String, bool) { ("[]".into(), false) }
+        }
+
+        let ws = std::env::temp_dir().join(format!("aether-agy-warm-noclose-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let bridge_info_path = ws.join("bridge-info.json");
+        let bridge_ready_path = ws.join("bridge-ready");
+        let script = write_js(&ws, "fake_no_close_ack.mjs", r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const [, , bridgeInfoPath, bridgeReadyPath] = process.argv;
+const geminiDir = process.argv[process.argv.indexOf("--gemini-dir") + 1];
+const out = (v) => console.log(JSON.stringify(v));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m === "initialize") {
+    const cfg = JSON.parse(fs.readFileSync(path.join(geminiDir, "config", "mcp_config.json"), "utf8"));
+    const args = cfg.mcpServers.aether.args;
+    fs.writeFileSync(bridgeInfoPath, JSON.stringify({
+      pipe: args[args.indexOf("--pipe") + 1],
+      tokenFile: args[args.indexOf("--token-file") + 1],
+    }));
+    const poll = () => {
+      if (fs.existsSync(bridgeReadyPath)) out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: false } } });
+      else setTimeout(poll, 10);
+    };
+    poll();
+  } else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "ephemeral-01" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "ephemeral-01", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    // Reject session/close so close_acked stays false.
+    out({ jsonrpc: "2.0", id: i, error: { code: -32000, message: "close failed" } });
+  }
+});
+"#);
+
+        let runner = AgyNativeRunner::new(
+            PathBuf::from("node"),
+            vec![script.as_os_str().to_owned(), bridge_info_path.as_os_str().to_owned(), bridge_ready_path.as_os_str().to_owned()],
+            ws.clone(),
+            "gemini-4-hydrogen-medium".into(),
+        )
+        .with_gemini_source(ws.join("no-gemini"))
+        .with_warm_pool(true);
+        runner.attach_host(Arc::new(SimpleHost));
+
+        let req = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "Q",
+            mcp_config: mcp_bridge::mcp_config(Path::new("fake-bridge"), "unused", Path::new("/private/unused")),
+            max_turns: 2,
+            idle: Duration::from_secs(15).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+        let s = NativeSession::new(None);
+        let ans = std::thread::scope(|scope| {
+            let info_p = bridge_info_path.clone();
+            let ready_p = bridge_ready_path.clone();
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !info_p.is_file() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let info: Value = serde_json::from_str(&std::fs::read_to_string(&info_p).unwrap()).unwrap();
+                let token = mcp_bridge::read_token_file(Path::new(info["tokenFile"].as_str().unwrap())).unwrap();
+                let mut client = mcp_bridge::Client::connect(info["pipe"].as_str().unwrap(), &token, Duration::from_secs(5)).unwrap();
+                client.exchange(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).unwrap();
+                drop(client);
+                std::fs::write(&ready_p, b"ok").unwrap();
+            });
+            runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &s).unwrap()
+        });
+        assert_eq!(ans.text, "ok");
+        assert!(agy_warm_pool().lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "when loadSession is false and session/close fails, the worker must not be parked");
+
+        clear_warm_pool();
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// A real `agy acp` turn against a stub `aether` MCP server (stdio, `echo_probe` returns a marker): proves the restricted

@@ -347,10 +347,10 @@ impl<'a> Turn<'a> {
         let name = call["name"].as_str().unwrap_or("");
         let (Some(tool), Some(id)) = (own_tool(name), call["toolCallId"].as_str().filter(|id| !id.is_empty())) else { return Err(tool_use(name, "call")) };
         let is_new = self.known.insert(id.to_owned());
-        self.tools.push(tool.to_owned());
-        self.calls += 1;
-        if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
         if is_new {
+            self.tools.push(tool.to_owned());
+            self.calls += 1;
+            if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
             self.in_flight.insert(id.to_owned());
             if let Some(messages) = &self.messages {
                 if !self.batch_open {
