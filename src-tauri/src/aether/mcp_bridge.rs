@@ -1,13 +1,15 @@
 //! The MCP bridge (odd/tasks/aether-mcp-native.md T1): the MCP server runs inside the engine that owns the turn, and
 //! `aether-tui --mcp-bridge --pipe <label> --token-file <private-path>` relays the CLI's stdio to it over the observer's local IPC.
 //!
-//! Wire protocol over a handshaken, peer-user-checked `Session`, strictly lock-step (every reply is read before the next request):
+//! Wire protocol over a handshaken, peer-user-checked `Session`:
 //!
 //! | client -> engine | engine -> client |
 //! |---|---|
 //! | `Auth { token }` (first frame) | `AuthOk`, or the connection is dropped with nothing echoed |
 //! | `Line { text }` (one JSON-RPC line from stdin) | `Lines { lines }` (what `mcp_rpc::handle` returned, one per string) |
 //! | `Batch { texts }` (several of those lines) | one `Lines` per text, in order: each answer keeps a frame of its own, so several large results never add up to more than a frame holds |
+//! | `Submit { texts, wait_ms }` (read-only `tools/call` lines) | `Ready { count, in_flight }` followed by `count` separate `Lines` frames as calls complete, without blocking behind slower siblings |
+//! | `Poll { wait_ms }` (check/wait for in-flight completions) | `Ready { count, in_flight }` followed by `count` separate `Lines` frames |
 //!
 //! The IPC authenticates the peer user only; the per-turn token is what ties a connection to this turn. The engine
 //! side serves one connection at a time: a second client waits for the first to leave (Windows: `WaitNamedPipe` up to
@@ -24,7 +26,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Helper-mode flag of `aether-tui`.
@@ -44,18 +46,35 @@ const CALL_PATIENCE: Duration = Duration::from_secs(30 * 60);
 /// The JSON-RPC error code and text of an engine that cannot be reached. Carries no label and no token.
 const UNAVAILABLE_CODE: i64 = -32000;
 const UNAVAILABLE_TEXT: &str = "AETHER no está disponible";
-/// Maximum read-only requests coalesced into a single parallel batch on the stdio relay.
+/// Maximum read-only requests coalesced into a single parallel batch or held concurrently in flight.
 const MAX_RELAY_BATCH: usize = 16;
 /// Stdin reader buffer capacity on the stdio relay so a multi-call burst lands in one OS read.
 const STDIN_BUF_CAPACITY: usize = 64 * 1024;
+/// Brief completion wait on `Submit` so fast solitary read-only calls finish in one round-trip
+/// without stalling staggered sibling calls arriving on stdin.
+const SUBMIT_WAIT_MS: u32 = 2;
+/// Poll slice while read-only calls are in flight and stdin remains open for staggered calls.
+const POLL_WAIT_MS: u32 = 5;
+/// Poll slice while draining in-flight read-only calls at a mutating/control barrier or stdin EOF.
+const BARRIER_WAIT_MS: u32 = 50;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum ClientMsg { Auth { token: String }, Line { text: String }, Batch { texts: Vec<String> } }
+enum ClientMsg {
+    Auth { token: String },
+    Line { text: String },
+    Batch { texts: Vec<String> },
+    Submit { texts: Vec<String>, wait_ms: u32 },
+    Poll { wait_ms: u32 },
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum ServerMsg { AuthOk, Lines { lines: Vec<String> } }
+enum ServerMsg {
+    AuthOk,
+    Lines { lines: Vec<String> },
+    Ready { count: usize, in_flight: usize },
+}
 
 /// Zero-copy for unescaped names, with no DOM for potentially large tool arguments.
 #[derive(Deserialize)]
@@ -331,7 +350,7 @@ pub(crate) fn serve_watched(label: &str, token: &str, host: Arc<dyn ToolHost + S
                 Ok(stream) => {
                     if stop.load(Ordering::SeqCst) { break; }
                     reach.mark(Reach::CONNECTED);
-                    converse(stream, &token, &*host, &stop, &reach);
+                    converse(stream, &token, &host, &stop, &reach);
                     if stop.load(Ordering::SeqCst) || reset(&mut endpoint).is_err() { break; }
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
@@ -436,8 +455,201 @@ fn handle_batch(host: &(dyn ToolHost + Send + Sync), texts: &[String]) -> Result
     Ok(groups)
 }
 
+struct PoolState {
+    queue: VecDeque<Value>,
+    busy: usize,
+    closed: bool,
+}
+
+/// Per-connection bounded worker pool for concurrent read-only `tools/call` execution.
+/// Workers spawn lazily up to `MAX_RELAY_BATCH` and stay warm for the connection; dropping the
+/// pool signals idle workers to exit and discards queued unstarted work without blocking bridge
+/// teardown on a cancelled host call.
+struct ReadOnlyPool {
+    host: Arc<dyn ToolHost + Send + Sync>,
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
+    workers: usize,
+    done_tx: mpsc::Sender<Result<Vec<String>, ()>>,
+    done_rx: mpsc::Receiver<Result<Vec<String>, ()>>,
+    in_flight: usize,
+    ready: Vec<Vec<String>>,
+}
+
+impl ReadOnlyPool {
+    fn new(host: Arc<dyn ToolHost + Send + Sync>) -> Self {
+        let (done_tx, done_rx) = mpsc::channel();
+        let shared = Arc::new((
+            Mutex::new(PoolState { queue: VecDeque::new(), busy: 0, closed: false }),
+            Condvar::new(),
+        ));
+        Self { host, shared, workers: 0, done_tx, done_rx, in_flight: 0, ready: Vec::new() }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    fn drain_ready(&mut self, out: &mut Vec<Vec<String>>) -> Result<(), ()> {
+        loop {
+            match self.done_rx.try_recv() {
+                Ok(res) => {
+                    self.in_flight -= 1;
+                    out.push(res?);
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(()),
+            }
+        }
+    }
+
+    fn drain_all(&mut self, stop: &AtomicBool) -> Result<(), ()> {
+        while self.in_flight > 0 {
+            if stop.load(Ordering::SeqCst) { return Err(()); }
+            match self.done_rx.recv_timeout(POLL) {
+                Ok(res) => {
+                    self.in_flight -= 1;
+                    self.ready.push(res?);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_texts(&mut self, texts: &[String], stop: &AtomicBool) -> Result<(), ()> {
+        for text in texts {
+            if stop.load(Ordering::SeqCst) { return Err(()); }
+            match serde_json::from_str::<Value>(text) {
+                Ok(message) if is_parallel_read_only(&message) => {
+                    self.enqueue_read_only(message, stop)?;
+                }
+                Ok(message) => {
+                    // Defense-in-depth barrier: never let a mutating or control RPC
+                    // overlap in-flight read-only calls, even if sent inside `Submit`.
+                    self.drain_all(stop)?;
+                    self.ready.push(dispatch_rpc(self.host.as_ref(), &message)?);
+                }
+                Err(_) => {
+                    self.ready.push(Vec::new());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_read_only(&mut self, message: Value, stop: &AtomicBool) -> Result<(), ()> {
+        while self.in_flight >= MAX_RELAY_BATCH {
+            if stop.load(Ordering::SeqCst) { return Err(()); }
+            match self.done_rx.recv_timeout(POLL) {
+                Ok(res) => {
+                    self.in_flight -= 1;
+                    self.ready.push(res?);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+            }
+        }
+        let need_worker = {
+            let mut state = self.shared.0.lock().unwrap();
+            state.queue.push_back(message);
+            if state.busy + state.queue.len() > self.workers && self.workers < MAX_RELAY_BATCH {
+                self.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if need_worker {
+            let host = Arc::clone(&self.host);
+            let shared = Arc::clone(&self.shared);
+            let done_tx = self.done_tx.clone();
+            if std::thread::Builder::new()
+                .name("aether-mcp-worker".into())
+                .spawn(move || read_only_worker(host, shared, done_tx))
+                .is_err()
+            {
+                self.workers -= 1;
+                if self.workers == 0 {
+                    let inline = self.shared.0.lock().unwrap().queue.pop_front();
+                    if let Some(msg) = inline {
+                        self.ready.push(dispatch_rpc(self.host.as_ref(), &msg)?);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.shared.1.notify_one();
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// Returns all currently completed response groups; if none are ready yet and calls remain in
+    /// flight, waits up to `wait.min(POLL)` for the first completion and drains any co-finishing ones.
+    fn collect(&mut self, wait: Duration, stop: &AtomicBool) -> Result<Vec<Vec<String>>, ()> {
+        let mut out = std::mem::take(&mut self.ready);
+        self.drain_ready(&mut out)?;
+        if out.is_empty() && self.in_flight > 0 && !wait.is_zero() && !stop.load(Ordering::SeqCst) {
+            match self.done_rx.recv_timeout(wait.min(POLL)) {
+                Ok(res) => {
+                    self.in_flight -= 1;
+                    out.push(res?);
+                    self.drain_ready(&mut out)?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(()),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for ReadOnlyPool {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.queue.clear();
+        state.closed = true;
+        self.shared.1.notify_all();
+    }
+}
+
+fn read_only_worker(
+    host: Arc<dyn ToolHost + Send + Sync>,
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
+    done_tx: mpsc::Sender<Result<Vec<String>, ()>>,
+) {
+    let (lock, cv) = &*shared;
+    loop {
+        let message = {
+            let mut state = lock.lock().unwrap();
+            loop {
+                if state.closed { return; }
+                if let Some(msg) = state.queue.pop_front() {
+                    state.busy += 1;
+                    break msg;
+                }
+                state = cv.wait(state).unwrap();
+            }
+        };
+        let result = dispatch_rpc(host.as_ref(), &message);
+        {
+            let mut state = lock.lock().unwrap();
+            state.busy -= 1;
+        }
+        if done_tx.send(result).is_err() { return; }
+    }
+}
+
+fn write_ready(session: &mut Session<Patient>, groups: Vec<Vec<String>>, in_flight: usize) -> io::Result<()> {
+    session.write(&ServerMsg::Ready { count: groups.len(), in_flight })?;
+    for lines in groups {
+        session.write(&ServerMsg::Lines { lines })?;
+    }
+    Ok(())
+}
+
 /// One connection, from handshake to the end of the stream. Every failure just ends it.
-fn converse(stream: IpcStream, token: &str, host: &(dyn ToolHost + Send + Sync), stop: &Arc<AtomicBool>, reach: &Reach) {
+fn converse(stream: IpcStream, token: &str, host: &Arc<dyn ToolHost + Send + Sync>, stop: &Arc<AtomicBool>, reach: &Reach) {
     let authed = Arc::new(AtomicBool::new(false));
     let patient = Patient { inner: stream, stop: stop.clone(), authed: authed.clone(), patience: Duration::from_secs(24 * 3600), started: Instant::now() };
     let Ok(mut session) = Session::accept(patient, |p: &Patient| p.inner.verify_peer_user()) else { return };
@@ -448,17 +660,29 @@ fn converse(stream: IpcStream, token: &str, host: &(dyn ToolHost + Send + Sync),
     authed.store(true, Ordering::SeqCst);
     reach.mark(Reach::AUTHENTICATED);
     if session.write(&ServerMsg::AuthOk).is_err() { return; }
+    let mut pool = ReadOnlyPool::new(Arc::clone(host));
     while !stop.load(Ordering::SeqCst) {
         match session.read::<ClientMsg>() {
             Ok(ClientMsg::Line { text }) => {
-                let Ok(lines) = handle_one(host, &text) else { return };
+                if pool.in_flight() > 0 { return; }
+                let Ok(lines) = handle_one(host.as_ref(), &text) else { return };
                 if session.write(&ServerMsg::Lines { lines }).is_err() { return; }
             }
             Ok(ClientMsg::Batch { texts }) => {
-                let Ok(groups) = handle_batch(host, &texts) else { return };
+                if pool.in_flight() > 0 { return; }
+                let Ok(groups) = handle_batch(host.as_ref(), &texts) else { return };
                 for lines in groups {
                     if session.write(&ServerMsg::Lines { lines }).is_err() { return; }
                 }
+            }
+            Ok(ClientMsg::Submit { texts, wait_ms }) => {
+                if pool.submit_texts(&texts, stop).is_err() { return; }
+                let Ok(groups) = pool.collect(Duration::from_millis(u64::from(wait_ms)), stop) else { return };
+                if write_ready(&mut session, groups, pool.in_flight()).is_err() { return; }
+            }
+            Ok(ClientMsg::Poll { wait_ms }) => {
+                let Ok(groups) = pool.collect(Duration::from_millis(u64::from(wait_ms)), stop) else { return };
+                if write_ready(&mut session, groups, pool.in_flight()).is_err() { return; }
             }
             _ => return,
         }
@@ -480,7 +704,7 @@ impl Client {
         session.write(&ClientMsg::Auth { token: token.to_owned() })?;
         match session.read::<ServerMsg>()? {
             ServerMsg::AuthOk => Ok(Self { session }),
-            ServerMsg::Lines { .. } => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
         }
     }
 
@@ -489,7 +713,7 @@ impl Client {
         self.session.write(&ClientMsg::Line { text: line.to_owned() })?;
         match self.session.read::<ServerMsg>()? {
             ServerMsg::Lines { lines } => Ok(lines),
-            ServerMsg::AuthOk => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
         }
     }
 
@@ -504,8 +728,64 @@ impl Client {
         self.session.write(&ClientMsg::Batch { texts: lines.to_vec() })?;
         lines.iter().map(|_| match self.session.read::<ServerMsg>()? {
             ServerMsg::Lines { lines } => Ok(lines),
-            ServerMsg::AuthOk => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
         }).collect()
+    }
+
+    /// Submits read-only `tools/call` lines for concurrent execution without waiting for all of
+    /// them to finish. Splits oversized submissions so no single IPC frame approaches `MAX_FRAME`.
+    pub(crate) fn submit(&mut self, lines: &[String], wait_ms: u32) -> io::Result<(Vec<Vec<String>>, usize)> {
+        if lines.is_empty() { return Ok((Vec::new(), 0)); }
+        let mut completed = Vec::new();
+        let mut in_flight = 0;
+        let mut chunk: Vec<String> = Vec::new();
+        let mut chunk_bytes: usize = 0;
+        let max_chunk_bytes = mcp_rpc::MAX_FRAME / 2;
+        for (idx, line) in lines.iter().enumerate() {
+            let cost = line.len() * 2 + 8;
+            if !chunk.is_empty() && chunk_bytes + cost > max_chunk_bytes {
+                let (groups, remaining) = self.submit_chunk(std::mem::take(&mut chunk), 0)?;
+                completed.extend(groups);
+                in_flight = remaining;
+                chunk_bytes = 0;
+            }
+            chunk.push(line.clone());
+            chunk_bytes += cost;
+            if idx + 1 == lines.len() {
+                let (groups, remaining) = self.submit_chunk(std::mem::take(&mut chunk), wait_ms)?;
+                completed.extend(groups);
+                in_flight = remaining;
+            }
+        }
+        Ok((completed, in_flight))
+    }
+
+    fn submit_chunk(&mut self, texts: Vec<String>, wait_ms: u32) -> io::Result<(Vec<Vec<String>>, usize)> {
+        self.session.write(&ClientMsg::Submit { texts, wait_ms })?;
+        self.read_ready()
+    }
+
+    /// Waits up to `wait_ms` for at least one in-flight read-only call on the engine to finish,
+    /// returning all completed response groups plus the remaining in-flight count.
+    pub(crate) fn poll(&mut self, wait_ms: u32) -> io::Result<(Vec<Vec<String>>, usize)> {
+        self.session.write(&ClientMsg::Poll { wait_ms })?;
+        self.read_ready()
+    }
+
+    fn read_ready(&mut self) -> io::Result<(Vec<Vec<String>>, usize)> {
+        match self.session.read::<ServerMsg>()? {
+            ServerMsg::Ready { count, in_flight } => {
+                let mut groups = Vec::with_capacity(count);
+                for _ in 0..count {
+                    match self.session.read::<ServerMsg>()? {
+                        ServerMsg::Lines { lines } => groups.push(lines),
+                        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+                    }
+                }
+                Ok((groups, in_flight))
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+        }
     }
 }
 
@@ -606,68 +886,235 @@ fn try_read_buffered_line<R: Read>(reader: &mut io::BufReader<R>) -> Option<io::
     }
 }
 
-/// Relays pre-grouped stdin bursts from `rx` to the engine with zero timer wait for solitary requests.
+fn request_id(line: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|m| m.get("id").filter(|id| !id.is_null()).cloned())
+}
+
+fn mark_response_written(in_flight_ids: &mut Vec<Value>, line: &str) {
+    if let Ok(value) = serde_json::from_str::<Value>(line) {
+        if value.get("method").is_none() {
+            if let Some(id) = value.get("id") {
+                if let Some(pos) = in_flight_ids.iter().position(|pending| pending == id) {
+                    in_flight_ids.remove(pos);
+                }
+            }
+        }
+    }
+}
+
+fn write_unavailable(output: &mut impl Write, ids: &[Value]) {
+    for id in ids {
+        let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": UNAVAILABLE_CODE, "message": UNAVAILABLE_TEXT}});
+        let _ = writeln!(output, "{error}");
+    }
+    let _ = output.flush();
+}
+
+fn write_groups(
+    output: &mut impl Write, groups: Vec<Vec<String>>, in_flight_ids: &mut Vec<Value>,
+) -> io::Result<()> {
+    let mut wrote = false;
+    for lines in groups {
+        for text in lines {
+            writeln!(output, "{text}")?;
+            mark_response_written(in_flight_ids, &text);
+            wrote = true;
+        }
+    }
+    if wrote { output.flush()?; }
+    Ok(())
+}
+
+fn ensure_client<'a, F: FnOnce() -> io::Result<Client>>(
+    client: &'a mut Option<Client>, connect: &mut Option<F>,
+) -> io::Result<&'a mut Client> {
+    if client.is_none() {
+        let fresh = match connect.take() {
+            Some(f) => f()?,
+            None => return Err(io::Error::from(io::ErrorKind::NotConnected)),
+        };
+        *client = Some(fresh);
+    }
+    Ok(client.as_mut().expect("client initialized"))
+}
+
+fn poll_once(
+    client: &mut Option<Client>,
+    wait_ms: u32,
+    output: &mut impl Write,
+    in_flight_ids: &mut Vec<Value>,
+    server_in_flight: &mut usize,
+) -> Result<(), ()> {
+    let Some(active) = client.as_mut() else {
+        write_unavailable(output, in_flight_ids);
+        return Err(());
+    };
+    match active.poll(wait_ms) {
+        Ok((groups, remaining)) => {
+            if write_groups(output, groups, in_flight_ids).is_err() { return Err(()); }
+            *server_in_flight = remaining;
+            if *server_in_flight == 0 { in_flight_ids.clear(); }
+            Ok(())
+        }
+        Err(_) => {
+            write_unavailable(output, in_flight_ids);
+            Err(())
+        }
+    }
+}
+
+/// Relays stdin bursts to the engine: read-only `tools/call` lines are submitted asynchronously
+/// and stream responses back as soon as each call completes (eliminating staggered-write
+/// serialization and head-of-line blocking), while any mutating or control RPC strictly drains
+/// all in-flight read-only calls first and executes serially.
 fn relay_bursts(
-    rx: std::sync::mpsc::Receiver<Vec<io::Result<Option<String>>>>,
+    rx: mpsc::Receiver<Vec<io::Result<Option<String>>>>,
     mut output: impl Write,
     connect: impl FnOnce() -> io::Result<Client>,
 ) -> i32 {
+    enum Front { Eof, Err, ReadOnly, Serial }
+
     let mut connect = Some(connect);
     let mut client: Option<Client> = None;
     let mut pending: VecDeque<io::Result<Option<String>>> = VecDeque::new();
+    let mut in_flight_ids: Vec<Value> = Vec::new();
+    let mut server_in_flight: usize = 0;
+    let mut eof_seen = false;
     loop {
+        if !eof_seen {
+            if pending.is_empty() && server_in_flight == 0 {
+                match rx.recv() {
+                    Ok(burst) => pending.extend(burst),
+                    Err(_) => return 0,
+                }
+            } else {
+                loop {
+                    match rx.try_recv() {
+                        Ok(burst) => pending.extend(burst),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            eof_seen = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if pending.is_empty() {
-            let Ok(burst) = rx.recv() else { return 0 };
-            pending.extend(burst);
-        }
-        let Some(next) = pending.pop_front() else { continue };
-        let line = match next {
-            Ok(Some(line)) => line,
-            Ok(None) => return 0,
-            Err(_) => return 1,
-        };
-        let mut batch = vec![line];
-        if is_parallel_read_only_line(&batch[0]) {
-            while batch.len() < MAX_RELAY_BATCH {
-                if pending.is_empty() {
-                    let Ok(burst) = rx.try_recv() else { break };
-                    pending.extend(burst);
-                }
-                let can_batch = matches!(pending.front(), Some(Ok(Some(more))) if is_parallel_read_only_line(more));
-                if can_batch {
-                    if let Some(Ok(Some(more))) = pending.pop_front() {
-                        batch.push(more);
-                    }
-                } else {
-                    break;
-                }
+            if server_in_flight == 0 {
+                if eof_seen { return 0; }
+                continue;
             }
-        }
-        let exchanged = match &mut client {
-            Some(client) => client.exchange_batch(&batch),
-            None => match connect.take() {
-                Some(connect) => connect().and_then(|fresh| client.insert(fresh).exchange_batch(&batch)),
-                None => Err(io::Error::from(io::ErrorKind::NotConnected)),
-            },
-        };
-        match exchanged {
-            Ok(groups) => {
-                for lines in groups {
-                    for text in lines {
-                        if writeln!(output, "{text}").is_err() { return 1; }
-                    }
-                }
-                if output.flush().is_err() { return 1; }
-            }
-            Err(_) => {
-                for item in &batch {
-                    if let Some(id) = serde_json::from_str::<Value>(item).ok().and_then(|m| m.get("id").filter(|id| !id.is_null()).cloned()) {
-                        let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": UNAVAILABLE_CODE, "message": UNAVAILABLE_TEXT}});
-                        let _ = writeln!(output, "{error}");
-                    }
-                }
-                let _ = output.flush();
+            let wait_ms = if eof_seen { BARRIER_WAIT_MS } else { POLL_WAIT_MS };
+            if poll_once(&mut client, wait_ms, &mut output, &mut in_flight_ids, &mut server_in_flight).is_err() {
                 return 1;
+            }
+            continue;
+        }
+
+        let front = match pending.front() {
+            Some(Ok(None)) => Front::Eof,
+            Some(Err(_)) => Front::Err,
+            Some(Ok(Some(line))) if is_parallel_read_only_line(line) => Front::ReadOnly,
+            Some(Ok(Some(_))) => Front::Serial,
+            None => continue,
+        };
+
+        match front {
+            Front::Eof => {
+                pending.pop_front();
+                eof_seen = true;
+            }
+            Front::Err => {
+                pending.pop_front();
+                return 1;
+            }
+            Front::ReadOnly => {
+                if server_in_flight >= MAX_RELAY_BATCH {
+                    if poll_once(&mut client, POLL_WAIT_MS, &mut output, &mut in_flight_ids, &mut server_in_flight).is_err() {
+                        return 1;
+                    }
+                    continue;
+                }
+                let capacity = MAX_RELAY_BATCH - server_in_flight;
+                let mut batch = Vec::new();
+                while batch.len() < capacity {
+                    if pending.is_empty() && !eof_seen {
+                        match rx.try_recv() {
+                            Ok(burst) => pending.extend(burst),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                eof_seen = true;
+                                break;
+                            }
+                        }
+                    }
+                    let can_batch = matches!(pending.front(), Some(Ok(Some(more))) if is_parallel_read_only_line(more));
+                    if can_batch {
+                        if let Some(Ok(Some(more))) = pending.pop_front() {
+                            batch.push(more);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                for item in &batch {
+                    if let Some(id) = request_id(item) {
+                        in_flight_ids.push(id);
+                    }
+                }
+                let active = match ensure_client(&mut client, &mut connect) {
+                    Ok(active) => active,
+                    Err(_) => {
+                        write_unavailable(&mut output, &in_flight_ids);
+                        return 1;
+                    }
+                };
+                match active.submit(&batch, SUBMIT_WAIT_MS) {
+                    Ok((groups, remaining)) => {
+                        if write_groups(&mut output, groups, &mut in_flight_ids).is_err() { return 1; }
+                        server_in_flight = remaining;
+                        if server_in_flight == 0 { in_flight_ids.clear(); }
+                    }
+                    Err(_) => {
+                        write_unavailable(&mut output, &in_flight_ids);
+                        return 1;
+                    }
+                }
+            }
+            Front::Serial => {
+                while server_in_flight > 0 {
+                    if poll_once(&mut client, BARRIER_WAIT_MS, &mut output, &mut in_flight_ids, &mut server_in_flight).is_err() {
+                        return 1;
+                    }
+                }
+                let Some(Ok(Some(line))) = pending.pop_front() else { continue };
+                let active = match ensure_client(&mut client, &mut connect) {
+                    Ok(active) => active,
+                    Err(_) => {
+                        if let Some(id) = request_id(&line) {
+                            write_unavailable(&mut output, &[id]);
+                        }
+                        return 1;
+                    }
+                };
+                match active.exchange(&line) {
+                    Ok(lines) => {
+                        for text in lines {
+                            if writeln!(output, "{text}").is_err() { return 1; }
+                        }
+                        if output.flush().is_err() { return 1; }
+                    }
+                    Err(_) => {
+                        if let Some(id) = request_id(&line) {
+                            write_unavailable(&mut output, &[id]);
+                        }
+                        return 1;
+                    }
+                }
             }
         }
     }
