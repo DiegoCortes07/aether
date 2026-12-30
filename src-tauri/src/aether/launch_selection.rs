@@ -9,7 +9,7 @@
 use super::*;
 use super::compute::auto::chat::Errand;
 use crate::assistant::actions::IssuedProposal;
-use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_OPENCODE}};
+use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_GENTLE_SHELL, PROGRAM_OPENCODE}};
 
 const CHOOSE: &str = "Elige el modelo del agente para lanzarlo.";
 const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente.";
@@ -338,7 +338,7 @@ impl Selection {
         self.request.shared_mission_key()
     }
 
-    fn cloud_launch(&self, program: Option<&str>) -> Result<CloudLaunch, String> {
+    fn cloud_launch(&self, program: Option<&str>, launch: &LaunchOptions) -> Result<CloudLaunch, String> {
         if !self.view.cloud_available {
             return Err(self.view.cloud_note.clone().unwrap_or_else(|| "La máquina virtual no está disponible para esta solicitud.".into()));
         }
@@ -351,8 +351,8 @@ impl Selection {
         }
         let (folder, task) = self.request.cloud_source().map_err(str::to_owned)?;
         match &self.request {
-            Request::Delegation(delegation) => delegation.errand(folder, agent).map(CloudLaunch::Handoff),
-            _ => cloud_agent_call(&folder, &task, agent).map(CloudLaunch::Task),
+            Request::Delegation(delegation) => delegation.errand(folder, agent, launch.model.clone(), launch.effort.clone(), launch.profile.clone()).map(CloudLaunch::Handoff),
+            _ => cloud_agent_call(&folder, &task, agent, launch.model.as_deref(), launch.effort.as_deref()).map(CloudLaunch::Task),
         }
     }
 
@@ -687,10 +687,85 @@ impl Aether {
         self.choose_launch_held_with_selection(id, program, model, effort, profile, true)
     }
 
+    /// Validates the model, effort and profile picked for a VM launch with the exact same catalog and option rules as
+    /// local launches. An all-empty choice keeps the VM's default configuration.
+    fn resolve_cloud_options(
+        &self,
+        selection: &Selection,
+        program: Option<&str>,
+        model: &str,
+        effort: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<LaunchOptions, String> {
+        let target = program.unwrap_or(selection.view.program.as_str()).trim();
+        if target != selection.view.program && !selection.view.tabs.iter().any(|t| t.program == target) {
+            return Err("Ese agente no está entre los que ofrece esta elección.".into());
+        }
+        let same_agent = target == selection.view.program;
+        if model.trim().is_empty() && effort.is_none() && profile.is_none() {
+            return Ok(LaunchOptions::default());
+        }
+        let catalog = if same_agent {
+            &selection.catalog
+        } else {
+            selection.catalogs.iter().find(|(p, _)| p == target).map(|(_, c)| c)
+                .ok_or("Ese agente no está entre los que ofrece esta elección.")?
+        };
+        let (lookup, inferred) = if target == PROGRAM_GENTLE_SHELL {
+            crate::terminal::gentle_profiles::normalize_bridge_model(model, None)
+        } else {
+            (model.to_owned(), None)
+        };
+        let (chosen_model, levels) = if target == PROGRAM_OPENCODE && model.is_empty() {
+            (String::new(), None)
+        } else {
+            let choice = catalog.iter().find(|c| c.id == model || c.id == lookup)
+                .ok_or("El modelo no está disponible para este agente.")?;
+            (choice.id.clone(), choice.efforts.clone())
+        };
+        let req_options = if same_agent { Some(selection.request.options().1) } else { None };
+        let chosen = |text: &str| Some(text.trim().to_owned()).filter(|t| !t.is_empty());
+        let profile: Option<String> = match profile {
+            Some(p) => chosen(p),
+            None => req_options.and_then(|o| o.profile.clone()),
+        };
+        self.check_profile(profile.as_deref())?;
+        let saved = self.saved_profile(profile.as_deref());
+        let effort: Option<String> = match effort {
+            Some(e) => chosen(&e.to_ascii_lowercase()),
+            None => req_options.and_then(|o| o.effort.clone()).or(inferred)
+                .or_else(|| saved.as_ref().and_then(|p| p.orchestrator_thinking.clone())),
+        };
+        if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
+            return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
+        }
+        let mut launch = launch::validate(target, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
+        if target == PROGRAM_GENTLE_SHELL {
+            if launch.model.is_none() {
+                if let Some(m) = saved.as_ref().and_then(|p| p.orchestrator_model.as_deref()) {
+                    let (norm_m, norm_e) = crate::terminal::gentle_profiles::normalize_bridge_model(m, launch.effort.as_deref());
+                    launch.model = Some(norm_m);
+                    if launch.effort.is_none() { launch.effort = norm_e; }
+                }
+            }
+            if launch.effort.is_none() {
+                launch.effort = saved.and_then(|p| p.orchestrator_thinking);
+            }
+        }
+        Ok(launch)
+    }
+
     /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
-    /// folder and task, or its whole handoff, are retained; no local model, local launch approval, or fallback is created
-    /// for this route.
-    pub(crate) fn choose_cloud_launch(&self, id: &str, program: Option<&str>) -> Result<String, String> {
+    /// folder and task (or whole handoff) AND the user's chosen model, effort and profile are validated and carried to the
+    /// VM confirmation card; no local launch approval or fallback is created for this route.
+    pub(crate) fn choose_cloud_launch(
+        &self,
+        id: &str,
+        program: Option<&str>,
+        model: &str,
+        effort: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<String, String> {
         // Keep ownership of this turn until ask_op installs the cloud confirmation.
         // The pending lock, unlike the turn, must be released before that call.
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
@@ -699,7 +774,8 @@ impl Aether {
             Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms() => (**s).clone(),
             _ => return Err(STALE.into()),
         };
-        let launch = selection.cloud_launch(program)?;
+        let options = self.resolve_cloud_options(&selection, program, model, effort, profile)?;
+        let launch = selection.cloud_launch(program, &options)?;
         // The same checks as the launch in this PC: the chat, its folder and what waits in it are still the ones proposed.
         if let Request::Delegation(delegation) = &selection.request {
             self.delegation_ready(delegation, true).map_err(|why| format!("El encargo ya no está como lo propuse; pídelo otra vez ({why})."))?;
@@ -855,14 +931,17 @@ impl Aether {
     }
 }
 
-fn cloud_agent_call(folder: &str, task: &str, agent: &str) -> Result<Call, String> {
+fn cloud_agent_call(folder: &str, task: &str, agent: &str, model: Option<&str>, effort: Option<&str>) -> Result<Call, String> {
     if !absolute_folder(folder) {
         return Err("La máquina virtual necesita la carpeta absoluta original del proyecto.".into());
     }
     if agent.trim().is_empty() { return Err("Elige el agente que se iniciará en la máquina virtual.".into()); }
+    let mut args = serde_json::json!({ "action": "agent", "agent": agent, "task": task, "folder": folder });
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) { args["model"] = serde_json::json!(model); }
+    if let Some(effort) = effort.filter(|e| !e.trim().is_empty()) { args["effort"] = serde_json::json!(effort); }
     Ok(Call {
         tool: crate::aether::compute::auto::chat::TOOL.into(),
-        args: serde_json::json!({ "action": "agent", "agent": agent, "task": task, "folder": folder }),
+        args,
     })
 }
 
@@ -898,34 +977,39 @@ mod cloud_location_tests {
     fn a_real_selection_builds_the_typed_vm_proposal_with_the_selected_agent_and_original_inputs() {
         let mut selection = direct_selection();
         selection.view.tabs.push(View { program: "antigravity".into(), ..Default::default() });
-        let call = task(selection.cloud_launch(Some("antigravity")));
+        let options = LaunchOptions { model: Some("gemini-4-neon-high".into()), ..Default::default() };
+        let call = task(selection.cloud_launch(Some("antigravity"), &options));
         assert_eq!(call.tool, crate::aether::compute::auto::chat::TOOL);
         assert_eq!(call.args["action"], "agent");
         assert_eq!(call.args["agent"], "antigravity");
+        assert_eq!(call.args["model"], "gemini-4-neon-high");
+        assert!(call.args.get("effort").is_none());
         assert_eq!(call.args["task"], "Lee el README");
         assert_eq!(call.args["folder"], r"C:\work\Aether");
     }
 
     #[test]
     fn a_real_selection_rejects_unsupported_programs_and_unsafe_paths_without_fallback() {
+        let none = LaunchOptions::default();
         let mut selection = direct_selection();
-        assert!(selection.cloud_launch(Some("opencode")).is_err());
+        assert!(selection.cloud_launch(Some("opencode"), &none).is_err());
         selection.danger.push("riesgo adicional".into());
-        assert!(selection.cloud_launch(None).is_err(), "selection danger stays in the original selection and is never silently dropped");
+        assert!(selection.cloud_launch(None, &none).is_err(), "selection danger stays in the original selection and is never silently dropped");
         selection.danger.clear();
         selection.view.facts.queued.push(Queued { text: "otro encargo".into(), follows: None });
-        assert!(selection.cloud_launch(None).is_err(), "queued work is not silently omitted");
+        assert!(selection.cloud_launch(None, &none).is_err(), "queued work is not silently omitted");
         selection.view.facts.queued.clear();
         selection.request = Request::Agent {
             raw: RawProposal { title: String::new(), target_session: "relative/path".into(), action: "term_spawn".into(),
                 payload: "claude".into(), explanation: String::new(), launch: LaunchOptions::default() },
             then: Some(Followup { task: "tarea".into(), automatic: false, images: Vec::new() }), no_task: false, recommended: None,
         };
-        assert!(selection.cloud_launch(None).is_err());
+        assert!(selection.cloud_launch(None, &none).is_err());
     }
 
     #[test]
     fn a_plain_mission_is_preserved_and_one_whose_reason_would_be_lost_is_rejected() {
+        let none = LaunchOptions::default();
         let mut selection = direct_selection();
         let plan = dispatch::worktree::Plan { repo: r"C:\work\Aether".into(), path: r"C:\work\Aether".into(), branch: "main".into(),
             slug: "fixture".into(), commit_base: "deadbeef".into(), source_branch: Some("main".into()), folder_reason: None };
@@ -937,21 +1021,24 @@ mod cloud_location_tests {
             shared_images: Vec::new(),
         };
         selection.request = Request::Mission(Box::new(mission.clone()));
-        let call = task(selection.cloud_launch(Some("claude")));
+        let chosen = LaunchOptions { model: Some("claude-opus-5-6".into()), effort: Some("high".into()), ..Default::default() };
+        let call = task(selection.cloud_launch(Some("claude"), &chosen));
         assert_eq!(call.args["task"], "Implement the change");
         assert_eq!(call.args["folder"], r"C:\work\Aether");
+        assert_eq!(call.args["model"], "claude-opus-5-6");
+        assert_eq!(call.args["effort"], "high");
 
         let mut explained = mission.clone();
         explained.motive = Some(dispatch::tools::Motive { objective: "Implement the change".into(), why: "Its reason is only here".into() });
         selection.request = Request::Mission(Box::new(explained));
-        assert!(cloud_agent_call("relative/path", "tarea", "opencode").is_err());
-        assert!(cloud_agent_call(r"C:\work\Aether", "tarea", " ").is_err());
-        assert!(selection.cloud_launch(None).is_err(), "the reason of a mission is never silently dropped");
+        assert!(cloud_agent_call("relative/path", "tarea", "opencode", None, None).is_err());
+        assert!(cloud_agent_call(r"C:\work\Aether", "tarea", " ", None, None).is_err());
+        assert!(selection.cloud_launch(None, &none).is_err(), "the reason of a mission is never silently dropped");
 
         let mut pictured = mission;
         pictured.shared_images = vec![crate::aether::shared_images::Shared { number: 1, path: r"C:\work\shared\1.png".into() }];
         selection.request = Request::Mission(Box::new(pictured));
-        assert!(selection.cloud_launch(None).is_err(), "nor are the images of the chat");
+        assert!(selection.cloud_launch(None, &none).is_err(), "nor are the images of the chat");
     }
 }
 

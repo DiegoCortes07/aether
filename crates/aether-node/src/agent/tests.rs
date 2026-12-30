@@ -371,7 +371,7 @@ fn the_answer_is_read_only_after_the_agent_stopped_and_for_its_exact_run() {
     let f = Fixture::new("answer");
     let (digest, start) = f.prepare();
     let hello = f.0.handle(Request::Hello { v: 1, rid: 4 });
-    for op in ["agent_answer", "agent_steps", "sources", "agent_handoff", "agent_repair"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
+    for op in ["agent_answer", "agent_steps", "sources", "agent_handoff", "agent_launch_options", "agent_repair"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|v| v == op)); }
     let Request::Start { spec, approval, .. } = &start else { panic!("expected start") };
     let mut status = f.0.publish(&AgentSpec::parse(spec.as_bytes()).unwrap(), spec, approval).unwrap();
     let dir = f.0.run_dir(RUN, 1);

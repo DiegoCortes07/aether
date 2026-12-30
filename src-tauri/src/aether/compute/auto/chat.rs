@@ -60,6 +60,10 @@ struct Request {
     #[serde(default)]
     agent: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
     task: Option<String>,
     #[serde(default)]
     level: Option<String>,
@@ -115,6 +119,8 @@ fn given(value: &Option<String>) -> Option<&str> { value.as_deref().map(str::tri
 pub(in crate::aether) struct Errand {
     pub folder: String,
     pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     /// What the agent is for, in the words the user knows it by: it names the job, and the branch of its result.
     pub purpose: String,
     pub handoff: String,
@@ -206,8 +212,13 @@ impl Ask {
         if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
         if let Some(handoff) = plan.handoff() { facts.push(("Handoff que sale de este PC", format!("{}, entero", size(handoff.len() as u64)))); }
         facts.extend(notes.iter().cloned());
-        if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
-            facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
+        if let (Job::Agent { model, effort, .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
+            let shown_model = model.as_deref().unwrap_or(profile.model.as_str());
+            let summary = match effort.as_deref() {
+                Some(effort) => format!("{shown_model} · esfuerzo {effort} · {}", profile.session_alias),
+                None => format!("{shown_model} · {}", profile.session_alias),
+            };
+            facts.push(("Modelo y sesión", summary));
         }
         let mut code = match &plan.send {
             Some(send) => format!("{}, {}, con todo lo que traen", many(send.contents.commits as u64, "commit"), size(send.contents.bytes)),
@@ -536,6 +547,9 @@ impl Aether {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some()) {
+            return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
+        }
         if req.action == Action::Deliver {
             if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
                 return self.refuse(TOOL, "en deliver no indiques task, level, id ni agent (usa repair_agent para elegir el agente de reparación)");
@@ -576,8 +590,8 @@ impl Aether {
     }
 
     fn cloud_errand_card(&self, errand: Errand) -> Result<ToolOutcome, String> {
-        let Errand { folder, agent, purpose, handoff, base, notes } = errand;
-        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?;
+        let Errand { folder, agent, model, effort, purpose, handoff, base, notes } = errand;
+        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort)?;
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, Some(&folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
@@ -615,7 +629,27 @@ impl Aether {
     fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
-            Action::Agent => Some(self.cloud_task(given(&req.agent), given(&req.task).unwrap_or_default())?),
+            Action::Agent => {
+                let agent = given(&req.agent);
+                let (model, effort) = match (given(&req.model), given(&req.effort)) {
+                    (None, None) => (None, None),
+                    (m, e) => {
+                        let Some(raw_agent) = agent else {
+                            return Err("indica el agente cuando elijas modelo o esfuerzo para la máquina virtual".into());
+                        };
+                        let canonical = continuity::agent_id(&raw_agent.to_lowercase().replace([' ', '_'], "-"))
+                            .ok_or("en la nube trabajan codex, claude, antigravity, opencode y gentle-shell; elige uno de ellos")?;
+                        let validated = crate::assistant::actions::launch::validate(
+                            canonical,
+                            m.unwrap_or_default(),
+                            e.unwrap_or_default(),
+                            "",
+                        )?;
+                        (validated.model, validated.effort)
+                    }
+                };
+                Some(self.cloud_task(agent, given(&req.task).unwrap_or_default())?.with_launch(model, effort)?)
+            }
             _ => Some(Work::Build { level: match given(&req.level) {
                 None if cfg!(windows) => windows_release::RECIPE,
                 None | Some("release") => "release",

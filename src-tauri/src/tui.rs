@@ -4390,12 +4390,10 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
         // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
+                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
                 match chosen.location {
-                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref()),
-                    provider::Location::Local => {
-                        let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
-                        panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts());
-                    }
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest),
+                    provider::Location::Local => panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts()),
                 }
             }
         }

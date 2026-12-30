@@ -53,6 +53,10 @@ pub const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 pub const MAX_SPEC_BYTES: usize = MAX_SUMMARY_BYTES + 64 * 1024 + 2 * MAX_HANDOFF_BYTES;
 /// What a node announces when it takes the brief of a task (`AgentSpec::handoff`).
 pub const HANDOFF_CAPABILITY: &str = "agent_handoff";
+/// What a node announces when it applies per-run model and effort overrides (`AgentSpec::model`, `AgentSpec::effort`).
+pub const OPTIONS_CAPABILITY: &str = "agent_launch_options";
+const MAX_MODEL_BYTES: usize = 100;
+const MAX_EFFORT_BYTES: usize = 64;
 const ACTIVE_SECS: u64 = 4 * 60 * 60;
 const LOG_MB: u32 = 64;
 
@@ -72,6 +76,12 @@ pub struct AgentSpec {
     /// Marks a non-interactive automated repair turn inside Cloud Delivery. Omitted when false to preserve v1 wire bytes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub repair: bool,
+    /// Optional model override for this run. Omitted when None to preserve v1 wire bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort for this run. Omitted when None to preserve v1 wire bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 fn is_false(flag: &bool) -> bool { !*flag }
@@ -142,6 +152,8 @@ impl AgentSpec {
             summary: summary.into(),
             handoff: None,
             repair: false,
+            model: None,
+            effort: None,
         })
     }
 
@@ -156,6 +168,20 @@ impl AgentSpec {
     pub fn with_repair(mut self, repair: bool) -> Self {
         self.repair = repair;
         self
+    }
+
+    /// Overrides the agent's model for this run.
+    pub fn with_model(mut self, model: &str) -> Result<Self, String> {
+        validate_model(&self.profile, model)?;
+        self.model = Some(model.into());
+        Ok(self)
+    }
+
+    /// Sets the reasoning effort for this run.
+    pub fn with_effort(mut self, effort: &str) -> Result<Self, String> {
+        validate_effort(&self.profile, effort)?;
+        self.effort = Some(effort.into());
+        Ok(self)
     }
 
     /// What the agent has to do, as it receives it.
@@ -179,6 +205,8 @@ impl AgentSpec {
         )?;
         if let Some(handoff) = &self.handoff { expected = expected.with_handoff(handoff)?; }
         if self.repair { expected = expected.with_repair(true); }
+        if let Some(model) = &self.model { expected = expected.with_model(model)?; }
+        if let Some(effort) = &self.effort { expected = expected.with_effort(effort)?; }
         // Keep the admission and construction contracts identical, including
         // every new field added to the run type (owner, epoch, idle policy...).
         if self != &expected {
@@ -204,6 +232,42 @@ impl AgentSpec {
         let binding = self.approval_binding()?;
         Approval::bind(frozen_bytes, binding, expires_ms)
     }
+}
+
+pub fn validate_model(profile: &str, model: &str) -> Result<(), String> {
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | '-');
+    let ok = (1..=MAX_MODEL_BYTES).contains(&model.len())
+        && !model.starts_with(['-', '.'])
+        && !model.contains("..")
+        && model.chars().all(ok_char);
+    if !ok {
+        return Err("invalid agent model".into());
+    }
+    if profile == PROFILE_OPENCODE {
+        let Some((provider, name)) = model.split_once('/') else {
+            return Err("OpenCode model must be an explicit provider/model id".into());
+        };
+        let valid_part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !valid_part(provider) || !valid_part(name) {
+            return Err("OpenCode model must be an explicit provider/model id".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_effort(profile: &str, effort: &str) -> Result<(), String> {
+    if matches!(profile, PROFILE_ANTIGRAVITY | PROFILE_OPENCODE) {
+        return Err("reasoning effort is not supported as a separate flag for this agent".into());
+    }
+    let ok_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.');
+    let ok = (1..=MAX_EFFORT_BYTES).contains(&effort.len())
+        && effort.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && !effort.contains("..")
+        && effort.chars().all(ok_char);
+    if !ok {
+        return Err("invalid agent reasoning effort".into());
+    }
+    Ok(())
 }
 
 pub fn validate_summary(summary: &str) -> Result<(), String> {
@@ -401,5 +465,34 @@ mod tests {
         let approval = repair.approval(&repair_bytes, 8_000_000).unwrap();
         assert!(approval.matches(&repair_bytes, &repair.approval_binding().unwrap(), 7_000_000));
         assert!(!approval.matches(&base_bytes, &repair.approval_binding().unwrap(), 7_000_000));
+    }
+
+    #[test]
+    fn model_and_effort_overrides_are_optional_validated_and_bound_by_approval() {
+        let base = spec();
+        let base_bytes = serde_json::to_vec(&base).unwrap();
+        let base_json: serde_json::Value = serde_json::from_slice(&base_bytes).unwrap();
+        assert!(base_json.get("model").is_none() && base_json.get("effort").is_none());
+
+        let chosen = base.clone().with_model("gpt-6.3-astra").unwrap().with_effort("xhigh").unwrap();
+        let chosen_bytes = serde_json::to_vec(&chosen).unwrap();
+        assert_eq!(AgentSpec::parse(&chosen_bytes).unwrap(), chosen);
+        let approval = chosen.approval(&chosen_bytes, 8_000_000).unwrap();
+        assert!(approval.matches(&chosen_bytes, &chosen.approval_binding().unwrap(), 7_000_000));
+        assert!(!approval.matches(&base_bytes, &chosen.approval_binding().unwrap(), 7_000_000));
+
+        assert!(base.clone().with_model("--bad").is_err());
+        assert!(base.clone().with_model("a..b").is_err());
+        assert!(base.clone().with_effort("HIGH").is_err());
+        assert!(base.clone().with_effort("-high").is_err());
+
+        let agy = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", PROFILE_ANTIGRAVITY, "Fix it", 9_000_000).unwrap();
+        assert!(agy.clone().with_model("gemini-4-neon-xhigh").is_ok());
+        assert!(agy.with_effort("high").is_err());
+
+        let opencode = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", PROFILE_OPENCODE, "Fix it", 9_000_000).unwrap();
+        assert!(opencode.clone().with_model("openai/gpt-6.3-astra").is_ok());
+        assert!(opencode.clone().with_model("gpt-6.3-astra").is_err());
+        assert!(opencode.with_effort("high").is_err());
     }
 }

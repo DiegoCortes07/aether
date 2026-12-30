@@ -336,8 +336,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
             None => self.choose_launch_model(id, model),
         }
     }
-    /// Starts the selected agent on the prepared VM. The VM owns its model and asks its typed cloud approval itself.
-    fn choose_cloud_launch(&self, _id: &str, _program: Option<&str>) -> Result<String, String> { Err(NO_DIRECT.into()) }
+    /// Stages the selected agent, model, effort and profile on the prepared VM behind its typed cloud approval card.
+    fn choose_cloud_launch(&self, _id: &str, _program: Option<&str>, _model: &str, _rest: Option<(&str, &str)>) -> Result<String, String> { Err(NO_DIRECT.into()) }
     /// Starts the launch `id` the user just chose on its screen, which said the risks `accepted`: that choice was the
     /// confirmation. One whole turn; `session` as in `say`.
     fn launch_chosen(&self, _id: &str, _accepted: &[String], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
@@ -491,7 +491,10 @@ impl Engine for aether::Aether {
         let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
         aether::Aether::choose_launch_for(self, id, program, model, effort, profile)
     }
-    fn choose_cloud_launch(&self, id: &str, program: Option<&str>) -> Result<String, String> { aether::Aether::choose_cloud_launch(self, id, program) }
+    fn choose_cloud_launch(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<String, String> {
+        let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
+        aether::Aether::choose_cloud_launch(self, id, program, model, effort, profile)
+    }
     fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
     fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<(), String> {
         aether::Aether::launch_chosen(self, id, accepted, session).map(drop).map_err(|e| e.message)
@@ -2357,13 +2360,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if let Some(turn) = self.turn.as_mut().filter(|_| started) { turn.choosing = true; }
     }
 
-    /// Requests the VM's existing typed agent approval without creating a local launch choice or accepting its card.
-    pub(in crate::tui) fn choose_cloud_launch(&mut self, id: &str, program: Option<&str>) {
+    /// Requests the VM's typed agent approval with the chosen agent, model, effort and profile, without creating a local launch choice.
+    pub(in crate::tui) fn choose_cloud_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) {
         if self.turn.is_some() || self.picked.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
-        let (id, program) = (id.to_owned(), program.map(str::to_owned));
+        let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
+        let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
         let started = self.start(engine, STATE_HEARD, move |engine| {
-            let question = engine.choose_cloud_launch(&id, program.as_deref())?;
+            let question = engine.choose_cloud_launch(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())))?;
             Ok(Finished { note: Some(question), ..Finished::default() })
         });
         if let Some(turn) = self.turn.as_mut().filter(|_| started) { turn.choosing = true; }

@@ -14,7 +14,7 @@ use super::{
     upload::{self, Contents},
 };
 use crate::assistant::{clean, policy::{launch_danger, Danger}};
-use aether_run::agent::{profile_name, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{profile_name, validate_effort, validate_model, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, OPTIONS_CAPABILITY, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, time::Duration};
@@ -61,7 +61,13 @@ pub(super) struct Io<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Work {
     /// `handoff` is the whole brief, what the agent receives; `task` is then only its short name.
-    Agent { profile: Option<&'static str>, task: String, handoff: Option<String> },
+    Agent {
+        profile: Option<&'static str>,
+        task: String,
+        handoff: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Build { level: &'static str },
 }
 
@@ -78,14 +84,31 @@ impl Work {
             return Err(format!("la tarea ocupa {} bytes y caben {MAX_SUMMARY_BYTES}; escríbela más corta", task.len()));
         }
         if let Danger::Deny(why) = launch_danger(&task) { return Err(format!("esa tarea no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: None })
+        Ok(Self::Agent { profile, task, handoff: None, model: None, effort: None })
     }
 
     /// The same task with its whole brief, already written for a machine that cannot open a path of this PC.
     pub fn with_handoff(self, brief: String) -> Result<Self, String> {
-        let Self::Agent { profile, task, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
+        let Self::Agent { profile, task, model, effort, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
         if let Danger::Deny(why) = launch_danger(&brief) { return Err(format!("ese handoff no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: Some(brief) })
+        Ok(Self::Agent { profile, task, handoff: Some(brief), model, effort })
+    }
+
+    /// Applies an optional per-run model and reasoning effort override.
+    pub fn with_launch(self, model: Option<String>, effort: Option<String>) -> Result<Self, String> {
+        let Self::Agent { profile, task, handoff, .. } = self else {
+            return Err("solo un agente admite elegir modelo o esfuerzo".into());
+        };
+        let model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+        let check_profile = profile.unwrap_or(PROFILE_CODEX);
+        if let Some(m) = &model {
+            validate_model(check_profile, m).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+        }
+        if let Some(e) = &effort {
+            validate_effort(check_profile, e).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+        }
+        Ok(Self::Agent { profile, task, handoff, model, effort })
     }
 
     fn role(&self) -> Role {
@@ -96,13 +119,39 @@ impl Work {
 /// The same with somebody to do it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Job {
-    Agent { profile: &'static str, task: String, handoff: Option<String> },
+    Agent {
+        profile: &'static str,
+        task: String,
+        handoff: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Build { level: &'static str },
 }
 
 impl Job {
     fn role(&self) -> Role {
         match self { Self::Agent { .. } => Role::Agent, Self::Build { .. } => Role::Build }
+    }
+
+    /// Normalizes per-run model/effort against the remote node's capabilities and default policy model.
+    fn resolve_for_node(&mut self, name: &str, caps: &[String], agents: &machines::Agents) -> Result<(), String> {
+        if let Self::Agent { profile, model, effort, .. } = self {
+            if let Some(m) = model.as_deref() {
+                validate_model(profile, m).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+            }
+            if let Some(e) = effort.as_deref() {
+                validate_effort(profile, e).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+            }
+            let supports_options = caps.iter().any(|cap| cap == OPTIONS_CAPABILITY);
+            if !supports_options {
+                let default_model = agents.get(*profile).map(|a| a.model.as_str());
+                if effort.is_none() && model.as_deref().is_some_and(|m| Some(m) == default_model) {
+                    *model = None;
+                }
+            }
+        }
+        self.check_caps(name, caps)
     }
 
     /// What the program of the machine has to know, besides the job itself.
@@ -122,6 +171,10 @@ impl Job {
         // An older one would refuse the message, and its short name alone is not the task.
         if matches!(self, Self::Agent { handoff: Some(_), .. }) && !caps.iter().any(|cap| cap == HANDOFF_CAPABILITY) {
             return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no recibe handoffs; no se envió nada. {PREPARE} y {AGAIN}"));
+        }
+        if matches!(self, Self::Agent { model: Some(_), .. } | Self::Agent { effort: Some(_), .. })
+            && !caps.iter().any(|cap| cap == OPTIONS_CAPABILITY) {
+            return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no admite elegir modelo o esfuerzo por encargo; no se envió nada. {PREPARE} y {AGAIN}"));
         }
         Ok(())
     }
@@ -279,13 +332,15 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         if machine.state != "active" { continue; }
         match work {
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
-            Work::Agent { profile, task, handoff } => {
+            Work::Agent { profile, task, handoff, model, effort } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
                 // An explicit choice may name a supported agent outside the automatic order.
                 let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
                 for (rank, id) in preferred.iter().copied().enumerate() {
                     if ready.contains_key(id) {
-                        found.push((rank, machine.clone(), Job::Agent { profile: id, task: task.clone(), handoff: handoff.clone() }));
+                        found.push((rank, machine.clone(), Job::Agent {
+                            profile: id, task: task.clone(), handoff: handoff.clone(), model: model.clone(), effort: effort.clone(),
+                        }));
                     }
                 }
             }
@@ -347,10 +402,10 @@ fn nobody(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resul
     Ok(format!("{wanted} no está listo en tus máquinas; {ready}. Para añadirlo, ejecuta otra vez el instalador en la VM e inicia sesión con él"))
 }
 
-fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, job: Job, machine: &Machine, io: &Io<'_>) -> Result<Plan, String> {
+fn survey(db: &mut Store, repo: &Checkout<'_>, source: &Source, mut job: Job, machine: &Machine, io: &Io<'_>) -> Result<Plan, String> {
     let name = &machine.id;
     let checked = check_available(db, machine, &source.project, io)?;
-    job.check_caps(name, &checked.caps)?;
+    job.resolve_for_node(name, &checked.caps, &checked.agents)?;
     let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
     match target.capacity(&db.conn, &source.project)? {
         Capacity::Clear => {}
@@ -387,8 +442,8 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 /// What a job would use now, when it has to be over, and whether that is before the usual.
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
-        Job::Agent { profile, task, handoff } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
+        Job::Agent { profile, task, handoff, model, effort } => {
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -478,8 +533,8 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {
-        Job::Agent { profile, task, handoff } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false };
+        Job::Agent { profile, task, handoff, model, effort } => {
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
             let r = continuity::propose(db, repo, &source.project, &task, now)?;
             let target = continuity::target(&r)?;
             (r, target)

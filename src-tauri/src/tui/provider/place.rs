@@ -61,9 +61,9 @@ pub(super) static PLACES: [Place; 2] = [
     Place {
         key: VM,
         name: "Máquina virtual",
-        says: ["Trabaja en la nube, con el modelo de allí.", "Antes te enseño el encargo y te pido permiso."],
-        short: "En la nube. Antes te pido permiso.",
-        hint: "Enter pide permiso · Esc cancela",
+        says: ["Trabaja en la nube, desde tu último commit.", "Ahora eliges el modelo."],
+        short: "En la nube. Ahora eliges el modelo.",
+        hint: "Enter elige el modelo · Esc cancela",
         works: Some("en la máquina virtual, desde tu último commit; aquí no se crea rama ni carpeta y tus cambios sin commitear no entran"),
         // The agent rides it, over the hollow that its two first rows leave.
         picture: [

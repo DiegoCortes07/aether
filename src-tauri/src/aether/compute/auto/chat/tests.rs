@@ -157,7 +157,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 
     let view = proposed(&h, &cloud, "Falla con «comillas»\ny con dos líneas");
     assert!(view.cloud_available, "{:?}", view.cloud_note);
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap();
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap();
     assert!(question.contains("lanzar Claude con su handoff en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
     let shown = card(&h);
     assert!(shown.contains("Tarea para Claude: Arregla el parser") && shown.contains("Handoff que sale de este PC: "), "{shown}");
@@ -182,7 +182,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 #[test]
 fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
     let (h, cloud, _) = rig();
-    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude")).unwrap_err();
+    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap_err();
     let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
     assert!(why.contains("no recibe handoffs") && why.contains("no se envió nada") && !why.starts_with("refused"), "{why}");
 
@@ -196,6 +196,39 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
     h.aether.set_plan_mode(true);
     assert_eq!(refused(&view), PLAN_REFUSAL);
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
+    cloud.states.set(vec![(0, "completed")]);
+    let started = Arc::new(Mutex::new(None::<String>));
+    let (far, kept) = (cloud.clone(), started.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_start" { *kept.lock().unwrap() = body["spec"].as_str().map(str::to_owned); }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+
+    let view = proposed(&h, &cloud, "Usa el modelo elegido");
+    let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
+    let chosen_effort = view.efforts.first().and_then(|e| e.first()).cloned();
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), None).unwrap();
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    let shown = card(&h);
+    assert!(shown.contains(&chosen_model), "{shown}");
+    if let Some(effort) = &chosen_effort {
+        assert!(shown.contains(&format!("esfuerzo {effort}")), "{shown}");
+    }
+
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Claude en «nube»"), "{said}");
+    idle(&h);
+    let wire = started.lock().unwrap().take().expect("the agent started");
+    let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
+    assert_eq!(spec.model.as_deref(), Some(chosen_model.as_str()));
+    assert_eq!(spec.effort.as_deref(), chosen_effort.as_deref());
 }
 
 #[test]
