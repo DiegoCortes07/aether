@@ -8,6 +8,7 @@ Usa **`/processes`** o escribe «qué procesos están activos». Cada operación
 | Consultar la salida reciente de un proceso local | `/processes p1` |
 | Detener exactamente ese trabajo | `/kill p1` o «cancela el proceso p1» |
 | Detener un servidor sin recordar su identificador | «mata el servidor»; si hay varios, elige uno de los identificadores que muestra el chat. |
+| Quitar una espera del modelo (la respuesta de un agente o unos minutos), que sale en la lista como `espera` | `/kill p3` |
 
 Estos controles no inician una conversación con el modelo, no responden a una confirmación pendiente y no aceptan un PID externo. No uses `/stop`: ese comando es para agentes.
 

@@ -280,5 +280,8 @@ impl Aether {
         } else { format!("{} procesos · /processes", live.len()) })
     }
 
-    pub(crate) fn shutdown_processes(&self) { self.processes.shutdown(); }
+    pub(crate) fn shutdown_processes(&self) {
+        self.close_waits();
+        self.processes.shutdown();
+    }
 }

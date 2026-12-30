@@ -197,6 +197,17 @@ fn a_job_that_is_stopped_takes_its_own_news_back_and_no_others() {
 }
 
 #[test]
+fn an_agent_that_stops_is_told_once_in_each_chat_until_it_works_again() {
+    let (state, here) = working();
+    let there = state.origin(Some(&"other".into()));
+    assert!(!state.knows(&here, "s1", 5) && state.first(&here, "s1", 5));
+    assert!(state.knows(&here, "s1", 5) && !state.first(&here, "s1", 5), "a mission, a wait and a goal see the same end");
+    assert!(state.first(&here, "s2", 5) && state.first(&there, "s1", 5), "another agent, and another chat");
+    let again = crate::collector::now_ms() + 1_000;
+    assert!(!state.knows(&here, "s1", again) && state.first(&here, "s1", again));
+}
+
+#[test]
 fn it_promises_nothing_once_it_opened_every_turn_it_may() {
     let (state, origin) = working();
     let here = chat();

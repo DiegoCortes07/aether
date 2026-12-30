@@ -5316,8 +5316,9 @@ impl Aether {
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
         let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
-        format!("{}{pulse}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now, self.goes_on_alone()),
-            self.integrator_world_missions(), budget, world::world_with_waits_and_rows(&input, &waits, precomputed_rows, scope))
+        format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now, self.goes_on_alone()),
+            self.waits.world_text(self.conversation_key().as_ref(), now), self.integrator_world_missions(), budget,
+            world::world_with_waits_and_rows(&input, &waits, precomputed_rows, scope))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }

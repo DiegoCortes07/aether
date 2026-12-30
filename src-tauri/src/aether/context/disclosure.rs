@@ -1,7 +1,7 @@
 //! Current, trusted routing and fitting facts. Never parse instructions or cut
 //! markers out of user data, or store these notices in the reusable history.
 
-use crate::aether::{backlog::OwnedToolGate, chat_history, image_reading, purpose, turn_progress::TOOL_TIMEOUT, visible_context, Aether};
+use crate::aether::{backlog::OwnedToolGate, chat_history, image_reading, purpose, turn_progress::TOOL_TIMEOUT, visible_context, waits, Aether};
 
 // Reserve the longest route before fitting, including when a retry hops to
 // another engine. Engine IDs come from the registry; model IDs are bounded.
@@ -46,7 +46,10 @@ impl Aether {
         // Configuration only. A health check would introduce I/O and a live
         // client can still report unavailable; memory_status is diagnostic.
         let engram = self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        // Without a terminal chat nothing opens a turn by itself, so there is nothing to wait with.
+        let alone = self.goes_on_alone();
         move |name| gate.advertises(name) && web(name) && match name {
+            waits::wait_for::TOOL => alone,
             chat_history::TOOL => history,
             "conversation_recall" => recall,
             purpose::TOOL | purpose::RECORD_TOOL => purposes,

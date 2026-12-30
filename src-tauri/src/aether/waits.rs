@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+pub(super) mod wait_for;
+
 /// Turns opened here in a row while the user writes nothing. Past them only the lines of text go on arriving.
 const MAX_ALONE: u32 = 12;
 /// What one turn takes of what arrived; the rest is for the next one.
@@ -100,6 +102,8 @@ struct Chat {
     live: Arc<()>,
     /// The servers that are up hold this one instead (`Origin::up`).
     up: Arc<()>,
+    /// When each agent, by its session, was last told here to have stopped (`State::first`).
+    told: HashMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -134,6 +138,8 @@ pub(super) struct State {
     waking: AtomicBool,
     /// The id after the newest line of the conversation that turn read; 0 until it is known.
     unread_from: AtomicI64,
+    /// What the model waits for by itself (`wait_for`).
+    waits: Mutex<Vec<Weak<wait_for::Wait>>>,
 }
 
 /// Ends the turn that opened alone, however it ends.
@@ -203,6 +209,21 @@ impl State {
         chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request });
         let extra = chat.arrived.len().saturating_sub(KEPT);
         chat.arrived.drain(..extra);
+        true
+    }
+
+    /// Whether the chat of `origin` already went on from how the agent of `session` stands, which last worked at `worked`.
+    /// A mission, a wait and what the user asked to be told of (`attention`) see the same agent stop, each in its own time.
+    fn knows(&self, origin: &Origin, session: &str, worked: u64) -> bool {
+        self.book().open(origin).and_then(|chat| chat.told.get(session)).is_some_and(|told| *told >= worked)
+    }
+
+    /// The opposite of `knows`, for who is about to tell it: from now on it does.
+    fn first(&self, origin: &Origin, session: &str, worked: u64) -> bool {
+        let mut book = self.book();
+        let Some(chat) = book.open(origin) else { return true };
+        if chat.told.get(session).is_some_and(|told| *told >= worked) { return false; }
+        chat.told.insert(session.to_owned(), crate::collector::now_ms());
         true
     }
 

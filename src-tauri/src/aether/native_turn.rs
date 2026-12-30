@@ -43,6 +43,13 @@ pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 
+/// What makes a promise to come back true (`waits::wait_for`), and what the chat left running. Neither changes anything.
+pub(crate) const WAIT_FOR: &str = super::waits::wait_for::TOOL;
+pub(crate) const BACKGROUND_STATUS: &str = "background_status";
+
+/// The tools only a native turn has, in the order its catalog lists them (`TurnTools::effect_free_tools`).
+pub(crate) const TURN_TOOLS: [&str; 6] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS];
+
 /// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
 fn is_local_refusal(text: &str) -> bool {
     text.starts_with("refused: ")
@@ -51,12 +58,12 @@ fn is_local_refusal(text: &str) -> bool {
             && text.trim_end().split_once('\n').is_some_and(|(_, body)| body.starts_with("refused: ") && !body.contains('\n'))
 }
 
-/// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies`), with or
-/// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
-/// user-facing answer, not an intermediate tool-search note.
+/// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies` /
+/// `wait_for`), with or without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these
+/// tools is part of the user-facing answer, not an intermediate tool-search note.
 pub(crate) fn is_presentation_tool(name: &str) -> bool {
     let bare = name.strip_prefix("mcp__aether__").unwrap_or(name);
-    matches!(bare, ASK_USER | OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES)
+    matches!(bare, ASK_USER | OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES | WAIT_FOR)
 }
 
 /// Combines substantive assistant text emitted alongside `offer_options`/`propose_tasks` (`preserved`) with the
@@ -482,7 +489,41 @@ impl TurnTools {
                 },
                 "annotations": {"readOnlyHint": true},
             }),
+            json!({
+                "name": WAIT_FOR,
+                "description": "Deja en marcha una espera real antes de decir que quedas pendiente: de un agente (agent), de un rato (minutes) o de las dos cosas. Vuelve enseguida; termina tu respuesta con normalidad y el usuario sigue conversando. Cuando el agente cierre su turno, pregunte, falle o termine, o pase el tiempo, este chat te abre un turno solo con lo que llegó y sigues con la petición. No hace falta para lo que este chat inicia: procesos, operaciones en segundo plano, misiones, tareas en la nube y mensajes a un agente ya te devuelven el turno al terminar o al contestar. Sin nada de eso en marcha, no digas que vas a esperar, vigilar ni avisar.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "description": "El agente: su ref t-..., el id o nombre corto de su misión, o la #etiqueta de su sesión"},
+                        "minutes": {"type": "integer", "minimum": 1, "maximum": super::waits::wait_for::MAX_MINUTES, "description": "Sin agent, cuánto esperar; con agent, cuánto como mucho"},
+                        "then": {"type": "string", "maxLength": super::waits::wait_for::NOTE_CHARS, "description": "Qué harás cuando llegue, en una frase"},
+                    },
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
+            json!({
+                "name": BACKGROUND_STATUS,
+                "description": "Dice qué dejó en marcha este chat (procesos, operaciones y esperas) y desde cuándo; con «id», las últimas líneas de ese proceso. Para cuando el usuario pregunta cómo va; nunca para esperar a que termine, porque su final te abre un turno solo.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "description": "El proceso: p1, p2..."}},
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
         ]
+    }
+
+    /// `wait_for`. A turn that only starts a second agent speaks to nobody, so it has nothing to come back to.
+    fn wait_for(&self, args: &Value) -> (String, bool) {
+        if self.delegation_only.is_some() {
+            return (format!("refused: {WAIT_FOR} no se usa en este paso: termina con lo que tienes."), true);
+        }
+        Self::told(self.aether.wait_for(args))
+    }
+
+    fn told(result: Result<String, String>) -> (String, bool) {
+        match result { Ok(text) => (text, false), Err(why) => (format!("refused: {why}."), true) }
     }
 
     /// Records the questions the turn ends on. Several calls of one turn add up to one form.
@@ -599,7 +640,7 @@ impl TurnTools {
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
         let mut names = native_tools::turn_names_for(plan, extra);
         let split = native_tools::turn_stable_prefix_len(plan).min(names.len());
-        names.splice(split..split, [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER].map(str::to_owned));
+        names.splice(split..split, TURN_TOOLS.map(str::to_owned));
         if !plan {
             if let Some(access) = window {
                 names.extend(super::computer::tools(access).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
@@ -658,7 +699,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     };
                 }
                 let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH);
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -747,6 +788,8 @@ impl TurnTools {
             ASK_USER => return self.ask_user(&args),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
+            WAIT_FOR => return self.wait_for(&args),
+            BACKGROUND_STATUS => return Self::told(self.aether.background_status(&args)),
             PROPOSE_TASKS => {
                 if self.aether.web_tainted() {
                     return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
