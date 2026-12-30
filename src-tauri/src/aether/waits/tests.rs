@@ -249,10 +249,10 @@ fn only_a_turn_that_opened_alone_reads_past_the_users_last_line() {
     let state = State::default();
     state.read_up_to(Some(7));
     assert_eq!((state.waking(), state.boundary()), (false, None));
-    let awake = state.begin();
+    state.waking.store(true, Ordering::SeqCst);
     assert_eq!((state.waking(), state.boundary()), (true, None));
     state.read_up_to(Some(7));
     assert_eq!(state.boundary(), Some(8));
-    drop(awake);
+    state.ended(None);
     assert_eq!((state.waking(), state.boundary()), (false, None));
 }

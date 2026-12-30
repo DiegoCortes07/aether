@@ -817,6 +817,20 @@ fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
     assert!(cloud.seen.borrow().is_empty());
 }
 
+/// What opens, or is written, without a card waits until the user asks for it.
+#[test]
+fn a_turn_nobody_wrote_opens_no_terminal_and_writes_no_installer() {
+    let (h, cloud, _) = rig();
+    for args in [json!({"action":"terminal"}), json!({"action":"prepare","mode":"script"})] {
+        match h.aether.as_nobodys(|| direct(&h, &cloud, args.clone())) {
+            Direct::Refused(why) => assert!(why.contains(UNASKED_REFUSAL), "{args}: {why}"),
+            other => panic!("{args}: {other:?}"),
+        }
+    }
+    assert!(!sent(&cloud));
+    assert!(!h.aether.as_nobodys(|| answered(&h, &cloud, json!({"action":"status"}))).is_empty(), "it may look");
+}
+
 #[test]
 fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
     let (h, cloud, _) = rig();

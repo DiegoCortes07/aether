@@ -7,10 +7,11 @@
 //!
 //! That turn is nobody's message. None is invented in the conversation, it answers no question, and nothing in it counts
 //! as an order of the user's: every action it proposes asks with its own card, also the ones autonomy lets pass in a turn
-//! the user opened (`State::waking`).
+//! the user opened. So does what goes on after their answer to that card (`State::unasked`).
 use super::questionnaire::{self, Answered, BETWEEN, DECIDED};
 use super::{protocol, record_turn, Aether, AssistantError, EventSink, TurnOutcome};
 use crate::persistence::Memory;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -142,14 +143,26 @@ pub(super) struct State {
     waits: Mutex<Vec<Weak<wait_for::Wait>>>,
 }
 
-/// Ends the turn that opened alone, however it ends.
-struct Awake<'a>(&'a State);
-impl Drop for Awake<'_> {
+thread_local! {
+    /// The chat this thread acts for, when that may not be the open one (`Aether::acting_for`).
+    static ACTING: RefCell<Option<Origin>> = const { RefCell::new(None) };
+    /// This thread carries out a call of a turn nobody wrote (`Aether::nobodys_call`).
+    static CALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, what this thread does is a call of a turn nobody wrote. Antigravity leaves one halfway when its turn
+/// ends: what that one does by then is still nobody's order, and so is the card it opens, which nobody else would remember.
+pub(super) struct Called<'a>(&'a Aether);
+impl Drop for Called<'_> {
     fn drop(&mut self) {
-        self.0.waking.store(false, Ordering::SeqCst);
-        self.0.unread_from.store(0, Ordering::SeqCst);
+        CALLED.set(false);
+        if !self.0.waits.unasked() { *self.0.waits.card() = self.0.question_identity(); }
     }
 }
+    /// What goes on after the user's answer to `card` runs now.
+    carrying: AtomicBool,
+    /// The card such a turn left, by what stays the same in it (`Aether::question_identity`).
+    card: Mutex<Option<String>>,
 
 impl State {
     fn book(&self) -> MutexGuard<'_, Book> { self.book.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -165,6 +178,13 @@ impl State {
             (Some(label), _) => chat.asked = line(&format!("{} {label}", chat.asked), REQUEST_CHARS),
             (None, Some(said)) if matches!(protocol::parse_answer(said), protocol::Answer::Other) => {
                 chat.asked = line(&questionnaire::chosen(said), REQUEST_CHARS);
+/// While it lives, what runs is nobody's order (`State::unasked`), however it ends. It looks at the slot of the open
+/// question when it is dropped, so whoever holds that one lets go of it before.
+pub(super) struct Unasked<'a>(&'a Aether);
+impl Drop for Unasked<'_> {
+    fn drop(&mut self) { self.0.waits.ended(self.0.question_identity()); }
+}
+
             }
             _ => {}
         }
@@ -297,11 +317,6 @@ impl State {
     pub(super) fn boundary(&self) -> Option<i64> {
         Some(self.unread_from.load(Ordering::SeqCst)).filter(|id| *id > 0 && self.waking())
     }
-
-    fn begin(&self) -> Awake<'_> {
-        self.waking.store(true, Ordering::SeqCst);
-        Awake(self)
-    }
 }
 
 impl Arrival {
@@ -316,6 +331,20 @@ impl Arrival {
             let size = count(&line);
             if size > left { break; }
             left -= size;
+    /// Whether what the model does now is no order of the user's: it is such a turn, or it goes on after a card that one
+    /// left. They answered that card, and asked for nothing else.
+    pub(super) fn unasked(&self) -> bool { self.waking() || self.carrying.load(Ordering::SeqCst) || CALLED.get() }
+
+    fn card(&self) -> MutexGuard<'_, Option<String>> { self.card.lock().unwrap_or_else(PoisonError::into_inner) }
+
+    /// What nobody asked for is over. The `card` it leaves open is as little of the user's.
+    fn ended(&self, card: Option<String>) {
+        self.waking.store(false, Ordering::SeqCst);
+        self.carrying.store(false, Ordering::SeqCst);
+        self.unread_from.store(0, Ordering::SeqCst);
+        *self.card() = card;
+    }
+
             lines.push(line);
         }
         if lines.is_empty() { return head; }
@@ -429,7 +458,7 @@ impl Aether {
         let Some((arrivals, last)) = self.waits.take(self.conversation_key().as_ref()) else { return quiet() };
         // A question that expired waits for nothing: closed like any message closes it.
         self.drop_pending();
-        let _awake = self.waits.begin();
+        let _unasked = self.unasked(&self.waits.waking);
         let _latency = self.latency.start();
         let turn = turn(&arrivals, last, self.context_limits().0);
         let result = self.say_locked_with_context(&turn.shown, &[], false, None, None, None, None, Some(&turn));
@@ -440,3 +469,27 @@ impl Aether {
 
 #[cfg(test)]
 mod tests;
+
+    fn unasked(&self, why: &AtomicBool) -> Unasked<'_> {
+        why.store(true, Ordering::SeqCst);
+        Unasked(self)
+    }
+
+    /// Marks what this thread does as a call of the turn that runs, when nobody wrote it (`Called`).
+    pub(super) fn nobodys_call(&self) -> Called<'_> {
+        CALLED.set(true);
+        Called(self)
+    }
+
+    /// `work`, as a turn nobody wrote would do it.
+    #[cfg(test)]
+    pub(super) fn as_nobodys<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _unasked = self.unasked(&self.waits.waking);
+        work()
+    }
+
+    /// The user answers `question`. While the value lives, what goes on after it asks too, if a turn nobody wrote left it.
+    pub(super) fn answers_unasked(&self, question: Option<&str>) -> Option<Unasked<'_>> {
+        let left = self.waits.card().take();
+        left.filter(|card| Some(card.as_str()) == question).map(|_| self.unasked(&self.waits.carrying))
+    }

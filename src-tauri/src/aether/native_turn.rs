@@ -387,6 +387,8 @@ struct TurnTools {
     aether: Arc<Aether>,
     user: String,
     original: Option<String>,
+    /// Nobody asked for what the turn does (`waits::State::unasked`), whenever each of its calls ends.
+    unasked: bool,
     profile: Option<String>,
     delegation_only: Option<PathBuf>,
     save_transcript: bool,
@@ -686,6 +688,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
         let total_calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.idle.message.received();
+        let _call = self.unasked.then(|| self.aether.nobodys_call());
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if self.asked_flag.load(Ordering::Acquire) {
             if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1037,6 +1040,7 @@ impl Aether {
             aether: engine,
             user: questionnaire::chosen(input.user),
             original: original.map(str::to_owned),
+            unasked: self.waits.unasked(),
             profile: input.profile.map(str::to_owned),
             delegation_only: input.delegation_only.map(Path::to_path_buf),
             save_transcript: input.save_transcript,

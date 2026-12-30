@@ -17,7 +17,7 @@ use crate::{
         },
         agents::handoff_pointer,
         dispatch::{router::brief, tools::{task_without_closing_instruction, Mission, MissionRequest}},
-        waits, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL,
+        waits, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL, UNASKED_REFUSAL,
     },
     assistant::clean,
     collector::now_ms,
@@ -542,6 +542,8 @@ impl Aether {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        // It opens at once, and nobody asked for it.
+        if req.action == Action::Terminal && self.waits.unasked() { return self.refuse(TOOL, UNASKED_REFUSAL); }
         if req.action == Action::Deliver {
             if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
                 return self.refuse(TOOL, "en deliver no indiques task, level, id ni agent (usa repair_agent para elegir el agente de reparación)");
@@ -799,11 +801,7 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
 
-        if mode == Some("script") {
-            let text = vm::installer(&db, &repo, &project, false)?;
-            self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
-            return Ok(ToolOutcome::Result(text));
-        }
+        if mode == Some("script") { return self.cloud_installer(&db, &repo, &project); }
 
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
@@ -820,13 +818,17 @@ impl Aether {
             Err(why) if mode == Some("auto") => Err(format!(
                 "no pude usar gcloud CLI automáticamente ({why}). Si prefieres el archivo manual, usa mode=\"script\"."
             )),
-            Err(_) => {
-                // Default mode gracefully falls back to generating the offline installer script when gcloud is absent.
-                let text = vm::installer(&db, &repo, &project, false)?;
-                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
-                Ok(ToolOutcome::Result(text))
-            }
+            // Default mode gracefully falls back to generating the offline installer script when gcloud is absent.
+            Err(_) => self.cloud_installer(&db, &repo, &project),
         }
+    }
+
+    /// The script that prepares a machine by hand. It is written at once, so only for whoever asked for it.
+    fn cloud_installer(&self, db: &Store, repo: &Checkout, project: &str) -> Result<ToolOutcome, String> {
+        if self.waits.unasked() { return Err(UNASKED_REFUSAL.into()); }
+        let text = vm::installer(db, repo, project, false)?;
+        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
+        Ok(ToolOutcome::Result(text))
     }
 
     fn cloud_status(&self, req: &Request) -> Result<String, String> {
