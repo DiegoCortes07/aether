@@ -16,6 +16,8 @@ pub(crate) struct ManifestEntry {
     pub backup: String,
     pub hash_before: String,
     pub hash_after: String,
+    #[serde(default)]
+    pub created: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +292,7 @@ impl CheckpointStore {
                 backup: backup_name,
                 hash_before,
                 hash_after,
+                created: false,
             });
         }
 
@@ -299,6 +302,32 @@ impl CheckpointStore {
 
         self.prune_old_turns(conv);
         Ok(prev_hash_after)
+    }
+
+    pub(crate) fn record_created_file_tracked(&self, runner: &dyn Runner, project: &Path, conversation: &str, turn_id: i64, rel_path: &Path, hash_after: String) -> Result<(), String> {
+        let conv = sanitize_segment(conversation)?;
+        let turn_dir = self.turn_dir(conv, turn_id)?;
+        std::fs::create_dir_all(&turn_dir).map_err(|e| format!("no se pudo crear directorio de checkpoint: {e}"))?;
+        let manifest_path = turn_dir.join("manifest.json");
+        let mut manifest = if manifest_path.exists() {
+            let raw = std::fs::read_to_string(&manifest_path).map_err(|e| format!("no se pudo leer manifest de checkpoint: {e}"))?;
+            serde_json::from_str::<Manifest>(&raw).map_err(|e| format!("manifest de checkpoint corrupto: {e}"))?
+        } else {
+            Manifest { turn_id, project: project.to_string_lossy().into_owned(), files: Vec::new() }
+        };
+        let key = norm_rel_key(paths::relative_to_project(project, rel_path));
+        if manifest.files.iter().any(|entry| paths::same_rel_path(Path::new(&entry.path), Path::new(&key))) {
+            return Err("ya existe un checkpoint para el archivo nuevo".into());
+        }
+        if manifest.files.len() >= MAX_FILES_PER_TURN { return Err(format!("el checkpoint excede el límite de {MAX_FILES_PER_TURN} archivos por turno")); }
+        let backup = format!("file_{}.bak", manifest.files.len());
+        patch::write_atomic(&turn_dir.join(&backup), b"")?;
+        let hash_before = hash_bytes(runner, project, b"")?;
+        manifest.files.push(ManifestEntry { path: key, backup, hash_before, hash_after, created: true });
+        let json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("no se pudo serializar manifest de checkpoint: {e}"))?;
+        patch::write_atomic(&manifest_path, json.as_bytes())?;
+        self.prune_old_turns(conv);
+        Ok(())
     }
 
     pub(crate) fn revert_entry(
@@ -492,7 +521,7 @@ impl CheckpointStore {
             } else {
                 None
             };
-            if current_hash.as_deref() != Some(entry.hash_after.as_str()) {
+            if current_hash.as_deref() != Some(entry.hash_after.as_str()) || (entry.created && file_is_tracked(runner, &project, rel) != Some(false)) {
                 externally_modified.push(PathBuf::from(&entry.path));
             }
             files.push(PathBuf::from(&entry.path));
@@ -531,7 +560,7 @@ impl CheckpointStore {
             } else {
                 None
             };
-            if current_hash.as_deref() != Some(entry.hash_after.as_str()) {
+            if current_hash.as_deref() != Some(entry.hash_after.as_str()) || (entry.created && file_is_tracked(runner, &project, rel) != Some(false)) {
                 externally_modified.push(PathBuf::from(&entry.path));
             }
         }
@@ -541,10 +570,17 @@ impl CheckpointStore {
 
         let mut restored = Vec::with_capacity(manifest.files.len());
         for entry in &manifest.files {
-            let backup_bytes = std::fs::read(turn_dir.join(&entry.backup))
-                .map_err(|e| RestoreError::Io(format!("no se pudo leer backup {}: {e}", entry.path)))?;
             let target = project.join(&entry.path);
-            patch::write_atomic(&target, &backup_bytes).map_err(RestoreError::Io)?;
+            if entry.created {
+                if hash_file(runner, &project, Path::new(&entry.path)).ok().as_deref() != Some(entry.hash_after.as_str()) || file_is_tracked(runner, &project, Path::new(&entry.path)) != Some(false) {
+                    return Err(RestoreError::ExternallyModified(vec![PathBuf::from(&entry.path)]));
+                }
+                std::fs::remove_file(&target).map_err(|e| RestoreError::Io(format!("no se pudo quitar {}: {e}", entry.path)))?;
+            } else {
+                let backup_bytes = std::fs::read(turn_dir.join(&entry.backup))
+                    .map_err(|e| RestoreError::Io(format!("no se pudo leer backup {}: {e}", entry.path)))?;
+                patch::write_atomic(&target, &backup_bytes).map_err(RestoreError::Io)?;
+            }
             restored.push(PathBuf::from(&entry.path));
         }
 
@@ -707,6 +743,14 @@ impl CheckpointStore {
             }
         }
         None
+    }
+}
+
+fn file_is_tracked(runner: &dyn Runner, project: &Path, rel: &Path) -> Option<bool> {
+    match runner.run("git", &["ls-files".into(), "--error-unmatch".into(), "--".into(), norm_rel_key(rel)], project) {
+        Ok((0, _)) => Some(true),
+        Ok((1, _)) => Some(false),
+        _ => None,
     }
 }
 

@@ -400,8 +400,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("old", text("Exact text that is in the file now, enough of it to appear only once")),
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
+            ("check", text("Optional exact run_command verification, e.g. verify.quick or node --test. Include it when known: one decision covers the diff and this check.")),
         ]),
-        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
+        "write_file" => ("Proposes creating one new text file; refuses existing paths and asks for confirmation.", &["folder", "path", "content"], vec![
+            ("folder", text("Absolute allowed project folder")),
+            ("path", text("Relative path of a new file; parent directories must already exist. Existing files are never replaced.")),
+            ("content", text("Complete UTF-8 text content, at most 5 MiB")),
+            ("check", text("Optional exact run_command verification, e.g. verify.quick or node --test. Include it when known: one decision covers creation and this check.")),
+        ]),
+        "project_process" => ("Proposes a supervised server, build or Git operation in chat. One confirmation covers the operation and, when shown, automatic text-conflict delegation and continuation. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),

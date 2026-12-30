@@ -543,7 +543,7 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
             let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
             ]};
             std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         }
@@ -936,6 +936,53 @@ fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {
 }
 
 #[test]
+fn write_file_creates_a_new_file_and_undo_never_overwrites_an_external_change() {
+    for circumstance in ["undo", "initial-race", "modified"] {
+        let rig = setup_rig(&[], true);
+        let path = rig.repo.join("report.txt");
+        let call = serde_json::json!({
+            "calls": [{"tool":"write_file","args":{
+                "folder":rig.repo, "path":"report.txt", "content":"first line\nsecond line\n"
+            }}]
+        }).to_string();
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"ok"}"#.to_owned()]);
+        let offer = rig.aether.say("Escribe el nuevo archivo report.txt con las dos líneas").unwrap();
+        assert!(rig.aether.question_expires().is_some() && offer.reply.contains("report.txt"), "{}", offer.reply);
+        assert!(!path.exists());
+        if circumstance == "initial-race" { std::fs::write(&path, b"other writer").unwrap(); }
+        rig.aether.say("sí").unwrap();
+        if circumstance == "initial-race" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+            continue;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"first line\nsecond line\n");
+        if circumstance == "modified" {
+            std::fs::write(&path, b"my manual change").unwrap();
+            assert!(rig.aether.undo_exchange_with_files().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"my manual change");
+        } else {
+            let undone = rig.aether.undo_exchange_with_files().unwrap();
+            assert_eq!(undone.restored_files, vec![PathBuf::from("report.txt")]);
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn write_file_undo_preserves_a_new_file_once_git_tracks_it() {
+    let rig = setup_rig(&[], true);
+    let path = rig.repo.join("kept.txt");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"kept.txt", "content":"keep this file\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea kept.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    run_git(&rig.repo, &["add", "--", "kept.txt"]);
+    assert!(rig.aether.undo_exchange_with_files().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file\n");
+}
+
+#[test]
 fn single_file_typo_shows_diff_card_writes_once_audits_and_ends_unverified() {
     let rig = setup_rig(&[], true);
     let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 42;");
@@ -1211,7 +1258,7 @@ fn a_listed_launch_that_would_take_back_an_edit_waits_for_its_own_answer() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
     let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
     ]};
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     rig.aether.enable_launch_selection();
@@ -1611,6 +1658,55 @@ fn run_call_json(folder: &Path, command: &str) -> String {
         }]
     })
     .to_string()
+}
+
+#[cfg(windows)]
+#[test]
+fn one_chat_confirmation_covers_a_named_small_change_and_its_exact_check() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for mode in ["edit", "create", "decline", "stale", "invalid", "fails"] {
+        let r = setup_rig(&[], true);
+        let path = if mode == "create" { "new.txt" } else { "src_a.rs" };
+        let test = "node --test check.test.mjs";
+        let code = if mode == "fails" { 1 } else { 0 };
+        std::fs::write(r.repo.join("check.test.mjs"), format!(
+            "import fs from 'node:fs'; if (!fs.readFileSync('{path}', 'utf8').includes('42')) process.exit(2); fs.writeFileSync('checked.txt','ran'); process.exit({code});"
+        )).unwrap();
+        run_git(&r.repo, &["add", "check.test.mjs"]);
+        run_git(&r.repo, &["commit", "-m", "fixture check"]);
+        let mut call = if mode == "create" {
+            serde_json::json!({"calls":[{"tool":"write_file","args":{"folder":r.repo, "path":path, "content":"42\n"}}]})
+        } else {
+            serde_json::from_str::<serde_json::Value>(&edit_call_json(&r.repo, path, "let x = 1;", "let x = 42;")).unwrap()
+        };
+        call["calls"][0]["args"]["check"] = serde_json::json!(if mode == "invalid" { "node --test check.test.mjs; type .env" } else { test });
+        *r.seq.replies.lock().unwrap() = VecDeque::from(vec![call.to_string(), r#"{"say":"Revisa el resultado de la prueba."}"#.into()]);
+        let question = r.aether.say("Cambia el valor a 42 y compruébalo con el test de Node").unwrap().reply;
+        assert!(!r.repo.join("checked.txt").exists());
+        let changed = || std::fs::read_to_string(r.repo.join(path)).unwrap_or_default().contains("42");
+        assert!(!changed());
+        if mode == "invalid" {
+            assert!(r.confirms().is_empty() && r.aether.question_expires().is_none());
+            continue;
+        }
+        assert!(matches!(&r.confirms()[..], [AetherEvent::Confirm { parts, question, .. }]
+            if question.contains(test) && parts.iter().any(|p| p.text.contains(test)) && parts.iter().any(|p| p.text.contains("42"))),
+            "{mode}: {question}; cards: {}; {:?}", r.confirms().len(), r.prompts().last().map(|p| p.lines().rev().take(3).collect::<Vec<_>>()));
+        if mode == "stale" { std::fs::write(r.repo.join(path), "user changes\n").unwrap(); }
+        let answer = r.aether.say(if mode == "decline" { "no" } else { "sí" }).unwrap().reply;
+        let executed = !matches!(mode, "decline" | "stale");
+        assert_eq!(changed(), executed, "{mode}: {answer}");
+        assert_eq!(r.repo.join("checked.txt").is_file(), executed, "{mode}: {answer}");
+        assert!(r.aether.question_expires().is_none() && r.confirms().len() == 1, "{mode}: {answer}");
+        let log = r.memory.audit_list(40);
+        let runs = log.iter().filter(|row| row.action_kind == "aether_run").collect::<Vec<_>>();
+        assert_eq!(runs.len(), usize::from(executed));
+        if executed {
+            assert!(runs[0].approved_by_user && runs[0].payload.contains(test));
+            assert_eq!(runs[0].execution_status, if code == 0 { "ok" } else { "failed" });
+            assert_eq!(answer.contains("verificado: node --test check.test.mjs"), code == 0, "{answer}");
+        }
+    }
 }
 
 #[cfg(windows)]

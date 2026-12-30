@@ -627,11 +627,12 @@ const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Act directly on everyday requests.",
     "- Treat command output as evidence,",
     "- Inspect background_status before proposing stop_process",
+    "- For one small project change use edit_file",
     "- For a Git conflict, inspect the actual state",
     "- Never prepare a server, build, branch switch or pull with git_status",
     "- Requested local Git changes, git-only projects included:",
     "- Manual merge of named local branches, git-only included:",
-    "- In saved chats outside plan, use purpose_record ",
+    "- In saved chats with memory access, use purpose_record ",
     "- memory_save solo propone ",
 ];
 
@@ -768,7 +769,28 @@ mod catalog_tests {
     use super::*;
 
     #[test]
-    fn every_catalog_line_of_the_rules_becomes_a_tool_outside_plan_mode() {
+    fn project_agent_toolbox_is_present_in_all_interactive_catalogs_but_never_in_inspection() {
+        let catalog = turn_tools_for(false, super::super::EDIT_CATALOG);
+        for name in ["read_file", "search", "list_dir", "run_operation", "edit_file", "write_file", "dispatch_mission"] {
+            assert_eq!(catalog.iter().filter(|t| t["name"] == name).count(), 1, "{name}");
+        }
+        let write = catalog.iter().find(|entry| entry["name"] == "write_file").unwrap();
+        for name in ["edit_file", "write_file"] {
+            let schema = &catalog.iter().find(|entry| entry["name"] == name).unwrap()["inputSchema"];
+            assert_eq!(schema["properties"]["check"]["type"], "string");
+            assert!(!schema["required"].as_array().unwrap().iter().any(|key| key == "check"));
+        }
+        assert_eq!(write["inputSchema"]["required"], json!(["folder", "path", "content"]));
+        assert_eq!(write["annotations"]["readOnlyHint"], false);
+        assert!(!turn_tools_for(true, "").iter().any(|t| t["name"] == "write_file"));
+        for engine in ["claude", "openai", "agy", "opencode", "deepseek"] {
+            let rules = turn_rules_str(engine);
+            assert!(rules.contains("write_file") && rules.contains("run_operation"), "{engine}");
+        }
+    }
+
+    #[test]
+    fn every_catalog_line_of_the_rules_becomes_a_tool_outside_read_only_host() {
         let listed: Vec<String> = tools_for(false, "").iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         for (tool, _, _) in catalog() { assert!(listed.contains(&tool), "{tool} is in RULES but not in the tool list"); }
     }
@@ -1204,10 +1226,11 @@ mod rule_tests {
             "«oculta el agente», «ya no quiero ver»:",
             "Merge all agent work into main: ONE integrate_agent_projects.",
             "To run a server or build use project_process directly.",
-            "In saved chats outside plan, use purpose_record",
+            "For one small project change use edit_file",
+            "In saved chats with memory access, use purpose_record",
             "memory_save solo propone",
         ] {
-            assert!(!plan_only.contains(omitted), "plan mode must omit mutating rule: {omitted}");
+            assert!(!plan_only.contains(omitted), "read-only access must omit mutating rule: {omitted}");
         }
         for preserved in [
             "You are AETHER",
