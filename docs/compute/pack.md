@@ -14,14 +14,14 @@ Every outgoing commit is inspected, because history cannot be edited afterwards:
 
 Text about credentials is not a credential, so this passes:
 
-- a private-key header quoted in code, a comment or a document, when nothing on that line or the sixteen below reads as key material. A header that takes its whole line is how a key file starts, so it only leaves as a sample: closed, with no key inside;
+- a private-key header quoted in code, a comment or a document, when nothing on that line or the sixteen below reads as key material; the names of types and functions do not. A header that takes its whole line is how a key file starts, so it only leaves as a sample: closed, with no key inside;
 - in test code, a token or a password that is visibly made up: counts, alphabets, or words such as `fake` or `fixture`;
 - a name that only starts like a token, such as a function called `npm_…`;
-- in comments, documents and test code, an address with a placeholder password, or one for a name reserved for examples. For this PC the password has to be the user's own name or visibly made up, because a tunnel may end there.
+- in comments, documents and test code, an address with a placeholder password, or one for a name reserved for examples, such as `db.example.com` or `db.test`; a machine called just `test` may be a real one. For this PC the password has to be the user's own name or visibly made up, because a tunnel may end there.
 
 A commit message is read like a document.
 
-A private key is also recognized by its first bytes, in the forms OpenSSL, OpenSSH and OpenPGP write it, locked with a password or not. So it is stopped without its header too: when that is in another file, or in an earlier or later commit.
+A private key is also recognized by its first bytes, in the forms OpenSSL, OpenSSH and OpenPGP write it, locked with a password or not. So it is stopped without its header too: when that is in another file, or in an earlier or later commit. JSON may escape its slashes or its plus signs. Nobody reads the bytes of a binary file, so there the match alone decides, and an OpenPGP key is only recognized by its header: a picture inside a PDF may start like one by chance.
 
 A test applies these rules to every tracked file of this repository, so text that would stop a send is noticed before it reaches the history. Write such fixtures in pieces, with `concat!` or `format!`.
 

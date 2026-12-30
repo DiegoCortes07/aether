@@ -21,18 +21,22 @@ const MORE_PREFIXES: [(&str, usize); 3] = [("npm_", 36), ("GOCSPX-", 28), ("glsa
 const PRIVATE_KEY_RULE: &str = "private-key-pem";
 /// How a private key starts in base64. Neither public keys nor certificates start like this. In a text it only says
 /// where to look, since `opens_private_key` reads the bytes; in a binary it is all there is, so it has to be too long to
-/// come up by chance.
+/// come up by chance. A backslash is part of it because JSON may write one before a slash.
 const KEY_START: &str = concat!(
     // DER, one form for each way of writing its length: a sequence that opens with version 0 or 1 (PKCS#1, PKCS#8, SEC1)
     // or with the algorithm that locks it.
-    "(M[A-H].CAQ[A-H]|MI[GH].AgE[AB]|MII[A-Za-z]..IBA[ADQT]",
+    "(M[A-H].CAQ[A-H]|MI[GH].AgE[AB]|MII[A-Za-z]..IBA[ADQT]|M[A-H].w..Y[JK]KoZIhvcNAQ[Uw]",
     "|MI[GH].M[A-P].GC(SqGSIb3DQEF|iqGSIb3DQEM)|MII[A-Za-z].[DTjz][A-D].Bg(kqhkiG9w0BBQ|oqhkiG9w0BDA)",
     // The magic of OpenSSH.
-    "|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/]{8}",
-    // The packet of OpenPGP, but not after a dash: that is where the hashes of a lock file are.
-    "|(^|[^A-Za-z0-9+/-])((l[Q-Za-f]|x[cd])[A-Za-z0-9+/]{2}B[A-Za-v]|(l[A-P]|x[Q-Zab])[A-Za-z0-9+/][EFG])[A-Za-z0-9+/]{40}",
+    "|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/\\]{8}",
     // An old PEM locked with a password: the field that names its cipher.
     "|DEK-Info:[^,]*,[0-9A-Fa-f]{16}"
+);
+/// The same for the packet of OpenPGP. It is too short to prove anything by itself: a picture inside a PDF, which is also
+/// base64, may open like this by chance. Not after a dash: that is where the hashes of a lock file are.
+const PGP_KEY_START: &str = concat!(
+    "(^|[^A-Za-z0-9+/-])((l[Q-Za-f]|x[cd])[A-Za-z0-9+/]{2}B[A-Za-v]",
+    "|(l[A-P]|x[Q-Zab])[A-Za-z0-9+/][EFG])[A-Za-z0-9+/\\]{40}"
 );
 
 /// Structured, actionable failure from inspecting outgoing commits.
@@ -249,6 +253,13 @@ fn secret_pattern() -> String {
     parts.join("|")
 }
 
+/// What an added line has to match to be read: a known credential, or how a private key starts. In a binary the match is
+/// the verdict, so there it leaves out what only the bytes can confirm.
+fn line_pattern(binary: bool) -> String {
+    let proof = format!("{}|{KEY_START}", secret_pattern());
+    if binary { proof } else { format!("{proof}|{PGP_KEY_START}") }
+}
+
 /// What a push of `tips` would send to a remote whose branches point at `known` (odd/tasks/aether-self-sufficient.md
 /// S3): the commits reachable from the tips and from none of `known` (ids this clone lacks are ignored, so an empty or
 /// unknown remote means the whole history). Fail closed: at most `MAX_COMMITS` leave; none adds or changes a sensitive
@@ -326,9 +337,8 @@ fn inspect_up_to(
     )?;
     check_sensitive_paths(&paths, commits[0])?;
 
-    let pattern = secret_pattern();
     // A header without its key may leave, so a key is also looked for by how it starts: it may come in a later commit.
-    let lines_arg = format!("-G{pattern}|{KEY_START}");
+    let lines_arg = format!("-G{}", line_pattern(false));
     let hits = run("secret-scan", &["log", "--format=%H", "--text", "-m", "--no-ext-diff", "--no-textconv", &lines_arg], &mut budget)?;
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -343,7 +353,7 @@ fn inspect_up_to(
         inspect_commit_added_lines(runner, dir, commit, &lines_arg, &mut budget, &mut blob_cache)?;
     }
 
-    let message_arg = format!("--grep={pattern}");
+    let message_arg = format!("--grep={}", secret_pattern());
     let msg_hits = run("message-scan", &["log", "--format=%H", "-E", &message_arg], &mut budget)?;
     for commit in msg_hits.lines().map(str::trim).filter(|l| oid(l)) {
         // A message that cannot be read is not known to be clean.
@@ -389,6 +399,34 @@ fn check_sensitive_paths(paths: &str, fallback_commit: &str) -> Result<(), Outgo
     Ok(())
 }
 
+/// The files a commit leaves whose changes match a pattern, binary ones included.
+fn matching_files(
+    runner: &dyn Runner,
+    dir: &Path,
+    commit: &str,
+    lines_arg: &str,
+    budget: &mut usize,
+) -> Result<Vec<String>, OutgoingFailure> {
+    let listed = git_outgoing(
+        runner,
+        dir,
+        "secret-files",
+        &[
+            "-c", "core.quotepath=false", "log", "-1", "--format=", "--name-only", "-z",
+            "-m", "--no-renames", "--diff-filter=d", "--text", lines_arg, commit,
+        ],
+        budget,
+    )?;
+    let mut files: Vec<String> = Vec::new();
+    for entry in listed.split(['\0', '\n']) {
+        let p = entry.trim_end_matches('\r');
+        if !p.is_empty() && !files.iter().any(|existing| existing == p) {
+            files.push(p.to_owned());
+        }
+    }
+    Ok(files)
+}
+
 fn inspect_commit_added_lines(
     runner: &dyn Runner,
     dir: &Path,
@@ -399,23 +437,7 @@ fn inspect_commit_added_lines(
 ) -> Result<(), OutgoingFailure> {
     // First list non-deleted files matching `-G --text` so binary files carrying secrets cannot slip past
     // the text-only patch inspection (even in a mixed commit that also touches a test fixture).
-    let matched_files_raw = git_outgoing(
-        runner,
-        dir,
-        "secret-files",
-        &[
-            "-c", "core.quotepath=false", "log", "-1", "--format=", "--name-only", "-z",
-            "-m", "--no-renames", "--diff-filter=d", "--text", lines_arg, commit,
-        ],
-        budget,
-    )?;
-    let mut matched_files: Vec<String> = Vec::new();
-    for entry in matched_files_raw.split(['\0', '\n']) {
-        let p = entry.trim_end_matches('\r');
-        if !p.is_empty() && !matched_files.iter().any(|existing| existing == p) {
-            matched_files.push(p.to_owned());
-        }
-    }
+    let matched_files = matching_files(runner, dir, commit, lines_arg, budget)?;
     if matched_files.is_empty() {
         // Every `-G` match in this commit belonged to deleted files (`D`).
         return Ok(());
@@ -522,18 +544,22 @@ fn inspect_commit_added_lines(
         check_hunk_added(runner, dir, commit, path, is_new_file, hunk_start, &hunk_added, budget, blob_cache)?;
     }
 
-    // Any non-deleted file matched by `--text -G` that did not appear as a text diff is a binary match: fail closed.
-    for path in matched_files {
-        if !inspected_text_paths.contains(&path) {
-            return Err(OutgoingFailure::SecretMatch {
-                commit: short_oid(commit),
-                path,
-                line: None,
-                rule: "binary-secret-match",
-            });
-        }
+    // Any non-deleted file matched by `--text -G` that did not appear as a text diff is a binary: nobody reads its bytes,
+    // so whatever proves a credential by itself fails closed.
+    let binaries: Vec<String> = matched_files.into_iter().filter(|path| !inspected_text_paths.contains(path)).collect();
+    if binaries.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let proven = matching_files(runner, dir, commit, &format!("-G{}", line_pattern(true)), budget)?;
+    match binaries.into_iter().find(|path| proven.contains(path)) {
+        Some(path) => Err(OutgoingFailure::SecretMatch {
+            commit: short_oid(commit),
+            path,
+            line: None,
+            rule: "binary-secret-match",
+        }),
+        None => Ok(()),
+    }
 }
 
 fn parse_binary_added_path(line: &str) -> Option<String> {
@@ -615,7 +641,10 @@ fn finding(
             HitKind::Name => true,
             HitKind::PemHeader => !comes_with_key(&whole()?, text, n, &hit),
             HitKind::UrlPassword => {
-                let example = is_example_login(&text[..hit.end], hit.token, host_of(&text[hit.end..]));
+                // What looks like a password with an `@` may be a whole address and the start of the next one.
+                let mut earlier = hit.token.match_indices('@').map(|(at, _)| host_of(&hit.token[at + 1..]));
+                let example = is_example_login(&text[..hit.end], hit.token, host_of(&text[hit.end..]))
+                    && earlier.all(|host| !host.contains('.') || is_example_host(host));
                 (example && is_prose(path, text))
                     || ((example || is_synthetic_test_fixture(hit.token)) && in_test_code(path, n, whole)?)
             }
@@ -811,6 +840,8 @@ const KEY_MATERIAL: usize = 24;
 const KEY_SHORTEST: usize = 40;
 /// The shortest line a key is wrapped at.
 const KEY_WRAP: usize = 24;
+/// Shorter than this, a run of base64 may be the name of a type or a function.
+const KEY_RUN: usize = 32;
 /// No private key needs more characters than this to be told from one line of it.
 const KEY_ENOUGH: usize = 256;
 /// Counts and alphabets written out: neither a token nor a key has them.
@@ -864,17 +895,20 @@ fn closes_without_key<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
 
 /// Whether the first of these lines or the `KEY_LINES` below carry a key: enough base64 that reads as random.
 fn key_follows<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
-    let mut material: Vec<&str> = Vec::new();
+    let mut material: Vec<String> = Vec::new();
     for text in lines.take(KEY_LINES + 1) {
         // A key ends at its footer, and the next block is judged by its own header.
         let end = ["-----END ", "-----BEGIN "].into_iter().filter_map(|mark| text.find(mark)).min();
-        for run in base64_runs(&text[..end.unwrap_or(text.len())]) {
+        let runs = base64_runs(&text[..end.unwrap_or(text.len())]);
+        // Among plain words, what is short is one more name.
+        let least = if runs.iter().any(|run| is_plain_word(run)) { KEY_RUN } else { 12 };
+        for run in runs {
             // What comes twice is a name, not more of a key.
-            if run.len() >= 12 && reads_as_random(run) && !material.contains(&run) {
+            if run.len() >= least && reads_as_random(&run) && !material.contains(&run) {
                 material.push(run);
             }
         }
-        if material.iter().map(|run| run.len()).sum::<usize>() >= KEY_MATERIAL {
+        if material.iter().map(String::len).sum::<usize>() >= KEY_MATERIAL {
             return true;
         }
         if end.is_some() {
@@ -893,7 +927,8 @@ fn after_key_cipher(line: &str) -> Option<&str> {
 
 /// Whether a private key may start on a line (see `KEY_START`).
 fn opens_private_key(line: &str) -> bool {
-    after_key_cipher(line).is_some() || base64_runs(line).any(|run| run.len() >= 32 && private_key_size(run).is_some())
+    after_key_cipher(line).is_some()
+        || base64_runs(line).iter().any(|run| run.len() >= KEY_RUN && private_key_size(run).is_some())
 }
 
 /// Whether a private key, whole or nearly so, starts on the first of these lines. One line of a long key, as tests write
@@ -903,12 +938,12 @@ fn key_starts<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
     if let Some(rest) = after_key_cipher(first) {
         return key_follows(std::iter::once(rest).chain(lines));
     }
-    let mut runs = base64_runs(first).skip_while(|run| private_key_size(run).is_none());
+    let mut runs = base64_runs(first).into_iter().skip_while(|run| private_key_size(run).is_none());
     let Some(opening) = runs.next() else { return false };
-    let need = private_key_size(opening).unwrap_or(KEY_ENOUGH).min(KEY_ENOUGH) * 3 / 4;
-    let mut have = opening.len() + runs.map(str::len).filter(|len| *len >= KEY_WRAP).sum::<usize>();
+    let need = private_key_size(&opening).unwrap_or(KEY_ENOUGH).min(KEY_ENOUGH) * 3 / 4;
+    let mut have = opening.len() + runs.map(|run| run.len()).filter(|len| *len >= KEY_WRAP).sum::<usize>();
     for line in lines {
-        let more: usize = base64_runs(line).map(str::len).filter(|len| *len >= KEY_WRAP).sum();
+        let more = base64_runs(line).iter().map(String::len).filter(|len| *len >= KEY_WRAP).sum::<usize>();
         if have >= need || more == 0 {
             break;
         }
@@ -943,34 +978,54 @@ fn is_key_der(body: &[u8]) -> bool {
     )
 }
 
-/// Whether these bytes open the OpenPGP packet of a secret key: its tag and its length, then version 4 to 6, a date and
-/// an algorithm.
+/// Whether these bytes open the OpenPGP packet of a secret key: its tag and its length, then version 4 to 6, a date, an
+/// algorithm and how its numbers start: the bits of the first one, the name of a curve, or how long they all are.
 fn is_pgp_secret_key(head: &[u8]) -> bool {
     let body = match head {
         [0x94, _, body @ ..] | [0xc5, 0..=191, body @ ..] => body,
         [0x95, _, _, body @ ..] | [0xc5, 192..=223, _, body @ ..] => body,
         _ => return false,
     };
-    matches!(body, [4..=6, _, _, _, _, 1..=3 | 16..=36, ..])
+    matches!(
+        body,
+        [4, _, _, _, _, 1..=3 | 16 | 17 | 20, 2..=64, ..]
+            | [4, _, _, _, _, 18 | 19 | 22, 3..=10, 0x2a | 0x2b, ..]
+            | [4, _, _, _, _, 25..=28, ..]
+            | [5 | 6, _, _, _, _, 1..=3 | 16..=36, 0, 0, ..]
+    )
 }
 
-/// The runs of base64 of a line, which may be code: quotes and written line breaks (`\n`) end one. A link and the
-/// fingerprint of a public key are left out: they read as random, and no key is written like them.
-fn base64_runs(text: &str) -> impl Iterator<Item = &str> {
-    text.split("\\n")
+/// The runs of base64 of a line, which may be code: quotes and written line breaks (`\n`) end one, but JSON may write
+/// `/` as `\/` and `+` as `\u002B`. A link and the fingerprint of a public key are left out: they read as random, and no
+/// key is written like them.
+fn base64_runs(text: &str) -> Vec<String> {
+    let plain = text.replace("\\/", "/").replace("\\u002B", "+");
+    plain
+        .split("\\n")
         .flat_map(|part| part.split("\\r"))
         .flat_map(|part| part.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | '<' | '>' | '(' | ')')))
         .filter(|word| !word.contains("://") && !word.contains("SHA256:"))
         .flat_map(|word| word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/')))
         .filter(|run| !run.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A word of code or prose, such as `const` or `List`.
+fn is_plain_word(run: &str) -> bool {
+    run.len() >= 4 && run.as_bytes()[0].is_ascii_alphabetic() && run.bytes().skip(1).all(|b| b.is_ascii_lowercase())
 }
 
 /// Whether a run of base64 reads as random bytes: both cases and a digit, few slashes (a path has many), and neither
 /// JSON in base64 (`eyJ`), a public SSH key (`AAAA`), a count, an alphabet nor a name with whole words in it, such as
-/// `Ed25519PrivateKey`.
+/// `Ed25519PrivateKey` or, longer, `ExportEncryptedPkcs8PrivateKeyPem`.
 fn reads_as_random(run: &str) -> bool {
-    let has_words = run.as_bytes().windows(4).any(|four| four.iter().all(u8::is_ascii_lowercase));
-    (run.len() >= 32 || !has_words)
+    let has_words = if run.len() < KEY_RUN {
+        run.as_bytes().windows(4).any(|four| four.iter().all(u8::is_ascii_lowercase))
+    } else {
+        run.bytes().filter(u8::is_ascii_lowercase).count() * 5 > run.len() * 3
+    };
+    !has_words
         && run.bytes().any(|b| b.is_ascii_uppercase())
         && run.bytes().any(|b| b.is_ascii_lowercase())
         && run.bytes().any(|b| b.is_ascii_digit())
@@ -998,20 +1053,31 @@ fn host_of(rest: &str) -> &str {
     rest[..end].trim_end_matches('.')
 }
 
+/// Whether a host is `name` or a part of it.
+fn is_within(host: &str, name: &str) -> bool {
+    host.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Whether a host is a name reserved for examples. A machine of the local network may be called just `test`, so the
+/// reserved endings only count after a dot.
+fn is_example_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    ["example.com", "example.net", "example.org"].into_iter().any(|name| is_within(&host, name))
+        || [".example", ".test", ".invalid"].into_iter().any(|end| host.ends_with(end))
+}
+
 /// Whether an address with a password (`login` is all of it up to its `@`) is an example: the password is a placeholder,
 /// or the host is a name reserved for examples. This PC is not enough, since a tunnel may end there: its password has to
 /// be the user's own name or visibly made up.
 fn is_example_login(login: &str, password: &str, host: &str) -> bool {
-    const RESERVED: [&str; 6] = ["example.com", "example.net", "example.org", "example", "test", "invalid"];
     let host = host.to_ascii_lowercase();
-    let within = |name: &str| host.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
-    let this_pc = within("localhost")
+    let this_pc = is_within(&host, "localhost")
         || matches!(host.as_str(), "[::1]" | "0.0.0.0")
         || (host.starts_with("127.") && host.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
     matches!(
         password.to_lowercase().as_str(),
         "password" | "passwd" | "pass" | "pwd" | "private" | "secret" | "token" | "contraseña" | "clave" | "hunter2" | "changeme"
-    ) || RESERVED.into_iter().any(within)
+    ) || is_example_host(&host)
         || (this_pc && (login.ends_with(&format!("//{password}:{password}@")) || is_synthetic_test_fixture(password)))
 }
 

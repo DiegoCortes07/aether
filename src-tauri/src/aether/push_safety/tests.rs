@@ -324,6 +324,16 @@ fn binary_secret_in_mixed_commit_fails_closed() {
     assert!(!err.compute_message(true).contains("línea"));
 }
 
+/// A PDF may hold the picture of its first page in base64, where one line in a few thousand opens like an OpenPGP key.
+/// Nobody reads the bytes of a binary, so there only what cannot come up by chance counts.
+#[test]
+fn a_picture_inside_a_binary_is_not_a_key() {
+    let pdf = |line: &str| format!("%PDF-1.6\r\0<xmpGImg:image>/9j/4AAQSkZJRgABAgEBLAEsAAD&#xA;{line}&#xA;</xmpGImg:image>");
+    let picture = key_body(&[0x95, 0x05, 0x86, 4, 0x65, 0x1f, 0x2e, 0x3d, 1, 0x0c, 0], 57);
+    assert_eq!(stopped("docs/informe.pdf", &pdf(&picture)), None);
+    assert_eq!(stopped("docs/informe.pdf", &pdf(&rsa_body())), Some((None, "binary-secret-match")));
+}
+
 #[test]
 fn structured_failures_cover_shallow_too_many_commits_and_output_limit() {
     struct Stub {
@@ -543,7 +553,7 @@ fn ed25519_body() -> String {
 }
 
 /// The other ways a private key is written: longer, locked with a password, in DER of another kind, or not in DER.
-fn other_bodies() -> [(&'static str, String); 9] {
+fn other_bodies() -> [(&'static str, String); 10] {
     [
         ("PKCS#8 of RSA", key_body(&[0x30, 0x82, 0x04, 0xbd, 2, 1, 0, 0x30, 0x0d, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1], 1217)),
         ("PKCS#1 of 8192 bits", key_body(&[0x30, 0x82, 0x12, 0x27, 2, 1, 0, 2, 0x82, 4, 1, 0], 4651)),
@@ -551,6 +561,7 @@ fn other_bodies() -> [(&'static str, String); 9] {
         ("SEC1 of P-384", key_body(&[0x30, 0x81, 0xa4, 2, 1, 1, 4, 0x30], 167)),
         ("locked PKCS#8", key_body(&[0x30, 0x82, 0x05, 0x0e, 0x30, 0x40, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0d], 1298)),
         ("locked PKCS#8, short", key_body(&[0x30, 0x81, 0x9b, 0x30, 0x57, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0d], 158)),
+        ("locked PKCS#8, the old way", key_body(&[0x30, 0x57, 0x30, 0x1b, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 3], 89)),
         ("OpenSSH", key_body(b"openssh-key-v1\0\0\0\0\x04none", 260)),
         ("OpenPGP of RSA", key_body(&[0x95, 0x05, 0x86, 4, 0x65, 0x1f, 0x2e, 0x3d, 1, 0x0c, 0], 1415)),
         ("OpenPGP of Ed25519", key_body(&[0x94, 0x58, 4, 0x65, 0x1f, 0x2e, 0x3d, 22, 9, 0x2b], 420)),
@@ -585,9 +596,13 @@ fn text_about_credentials_is_not_a_credential() {
         "let body = \"{first_line}\";\n{}let out = \"{header}\";\nlet key: Ed25519PrivateKey = Ed25519PrivateKey::new(X509Name::new());\n",
         "let _ = 0;\n".repeat(20)
     );
+    // More names: the short ones go among other words, and the long one is mostly lower case.
+    let keys_test = format!(
+        "assert!(text.contains(\"{header}\"));\nlet sign = Ed25519KeyPair::generate();\nlet seal = X25519KeyPair::generate();\nassert_eq!(names(), [\"PBKDF2WithHmacSHA256\", \"PBEWithSHA1AndDESede\"]);\nlet pem = key.ExportEncryptedPkcs8PrivateKeyPem(how);\n"
+    );
     // Made up in plain sight, whatever the machine.
     let net_test = format!(
-        "let cases = [\n    \"postgres://admin:{0}-fake@db/app\",\n    \"https://bot:{0}-dummy@github.com/o/r.git\",\n    \"https://a:{0}@cluster.example.net/x\",\n    \"{1}-syntheticCredential987654321\",\n];\n",
+        "let cases = [\n    \"postgres://admin:{0}-fake@db/app\",\n    \"https://bot:{0}-dummy@github.com/o/r.git\",\n    \"https://a:{0}@cluster.example.net/x\",\n    \"https://a:{0}@db.test/x\",\n    \"{1}-syntheticCredential987654321\",\n];\n",
         "s3cretpw9", "sk"
     );
     let files = [
@@ -596,6 +611,7 @@ fn text_about_credentials_is_not_a_credential() {
         ("docs/claves.md", guide.as_str()),
         ("src/pem.rs", template.as_str()),
         ("src/window/tests.rs", window_test.as_str()),
+        ("src/keys/tests.rs", keys_test.as_str()),
         ("src/net/tests.rs", net_test.as_str()),
     ];
     for (path, text) in files {
@@ -621,15 +637,17 @@ fn every_tracked_file_of_this_repository_could_be_sent() {
         matches!(out.status.code(), Some(0 | 1))
             .then(|| String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
     };
-    let pattern = format!("{}|{KEY_START}", secret_pattern());
-    let (Some(tracked), Some(matching)) = (listed(&["ls-files", "-z"]), listed(&["grep", "-z", "-l", "-E", "-e", &pattern])) else {
+    let matching = |binary: bool| listed(&["grep", "-z", "-l", "-E", "-e", &line_pattern(binary)]);
+    let (Some(tracked), Some(matched), Some(proven)) = (listed(&["ls-files", "-z"]), matching(false), matching(true)) else {
         return;
     };
     let mut stopped: Vec<String> = tracked.into_iter().filter(|path| sensitive(path)).collect();
-    for path in matching {
+    for path in matched {
         let Ok(bytes) = fs::read(root.join(&path)) else { continue };
         if bytes.contains(&0) {
-            stopped.push(format!("{path} (binary)"));
+            if proven.contains(&path) {
+                stopped.push(format!("{path} (binary)"));
+            }
             continue;
         }
         let source: Rc<str> = String::from_utf8_lossy(&bytes).into();
@@ -692,15 +710,25 @@ fn a_private_key_is_blocked_without_its_header() {
         let lines = wrapped(&body).replace('\n', "\n    ");
         assert_eq!(stopped("config/app.yml", &format!("private-key: |\n    {lines}\n")), key, "{label}, in lines");
     }
+    // JSON may escape the slashes of a key, as PHP does, or its plus signs, as .NET does.
+    let head = [0x30u8, 0x82, 0x04, 0xa4, 2, 1, 0, 2, 0x82, 1, 1, 0];
+    let slashes = key_body(&[head.as_slice(), &[0xff; 3]].concat(), 1192).replace('/', "\\/");
+    let pluses = key_body(&[head.as_slice(), &[0xfb, 0xef, 0xbe]].concat(), 1192).replace('+', "\\u002B");
+    for (label, body) in [("slashes", slashes), ("plus signs", pluses)] {
+        assert_eq!(stopped("config/pay.json", &format!("{{\n  \"private_key\": \"{body}\"\n}}\n")), key, "escaped {label}");
+    }
     // An old locked key starts with its fields, and nothing in its bytes says what it is.
     let locked = wrapped(&key_body(&[0x5a], 600));
     let text = format!("Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{}\n\n{locked}", "0F".repeat(16));
     assert_eq!(stopped("keys/old.txt", &text), key, "locked PEM");
 
-    // What is public starts otherwise: a public key and a certificate.
+    // What is public starts otherwise: a public key and a certificate. A picture may start like an OpenPGP key by chance,
+    // but not go on like one: no number has that many bits.
     let public = key_body(&[0x30, 0x82, 1, 0x22, 0x30, 0x0d, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1, 5, 0], 294);
     let certificate = key_body(&[0x30, 0x82, 3, 0x4d, 0x30, 0x82, 2, 0x35, 0xa0, 3, 2, 1, 2, 2], 849);
-    assert_eq!(stopped("config/app.yml", &format!("jwt:\n  public-key: {public}\n  certificate: {certificate}\n")), None);
+    let picture = key_body(&[0x95, 0x05, 0x86, 4, 0x65, 0x1f, 0x2e, 0x3d, 1, 0xff], 1415);
+    let text = format!("jwt:\n  public-key: {public}\n  certificate: {certificate}\npicture: {picture}\n");
+    assert_eq!(stopped("config/app.yml", &text), None);
 }
 
 #[test]
@@ -736,6 +764,11 @@ fn an_address_with_a_password_only_passes_as_an_example() {
         ("comment, this PC", "src/db.rs", format!("// {}\n", address(real, "localhost"))),
         ("document, this PC", "docs/db.md", format!("{}\n", address(real, "127.0.0.1"))),
         ("test, this PC", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "localhost"))),
+        // One word may be a machine of the local network, even one reserved for examples.
+        ("test, a machine called just test", "src/db/tests.rs", format!("let u = \"{}\";\n", address(real, "test"))),
+        ("document, a machine called just test", "docs/db.md", format!("{}\n", address(real, "test"))),
+        // The last `@` belongs to something else.
+        ("document, next to a mail", "docs/db.md", format!("|postgres://admin:{real}@db.corp.internal|ops@example.com|\n")),
         ("code, a placeholder", "src/db.rs", format!("const U: &str = \"{}\";\n", address("password", "db.corp.internal"))),
         // Code that starts like a comment.
         ("an option of a script", "deploy.sh", format!("  --env URL={} \\\n", address("password", "db.corp.internal"))),
