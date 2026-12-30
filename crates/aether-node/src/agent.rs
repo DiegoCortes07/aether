@@ -181,6 +181,7 @@ impl AgentNode {
             "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
             aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
+            aether_run::agent::CONCURRENCY_CAPABILITY,
             aether_run::deliver::REPAIR_CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
@@ -450,7 +451,6 @@ impl AgentNode {
         };
         let Ok(guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
         if let Some(result) = self.existing(rid, &run, &digest) { return result; }
-        if self.unresolved_exists() { return failure(rid, "refused", "agent_worker_busy"); }
         let now = match budget.effective_ms() { Ok(now) => now, Err(reason) => return failure(rid, "denied", crate::budget::denial(&reason)) };
         if !approval.matches(frozen.as_bytes(), &binding, now) {
             return failure(rid, "denied", "permit_expired");

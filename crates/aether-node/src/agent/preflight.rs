@@ -68,10 +68,7 @@ pub(super) fn inspect(node: &AgentNode, query: &Query) -> Result<Value, &'static
     let systemd = super::agent_systemd_persistent();
     let codex = super::installed_version(&query.profile, &program).is_some_and(|version| version == query.codex_version);
     let source = source_ready(node, project, query);
-    let busy = match node.guard() {
-        Ok(_guard) => node.unresolved_exists(),
-        Err(_) => true,
-    };
+    let busy = node.guard().is_err();
     let body = ResultBody {
         run: &query.run, attempt: query.attempt, epoch: query.epoch,
         machine: &node.policy.machine, project: &query.project, source_sha: &query.source_sha,

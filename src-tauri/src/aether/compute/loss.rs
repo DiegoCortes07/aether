@@ -36,13 +36,15 @@ pub(super) fn allow_offer(db: &Connection, run: &Run) -> Result<(), String> {
         name if recipe_profile(name).is_some() => true,
         _ => return Ok(()),
     };
+    let agent_scoped = agent
+        && machines::has_cap(db, &run.destination, aether_run::agent::CONCURRENCY_CAPABILITY).unwrap_or(false);
     let held: bool = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM runs r JOIN run_events e ON r.run_id=e.run_id
          WHERE r.project_id=?1 AND r.state IN ('offered','active','uncertain')
            AND e.kind=?2 AND e.revision<=r.revision
-           AND ((?3 AND {AGENT_FILTER}) OR
+           AND ((?3 AND {AGENT_FILTER} AND (NOT ?5 OR r.commit_sha=?4)) OR
                 (NOT ?3 AND r.recipe IN ('full','release','release-windows','deliver') AND r.commit_sha=?4)))"),
-        params![run.project, DECLARED, agent, run.source_sha], |row| row.get(0),
+        params![run.project, DECLARED, agent, run.source_sha, agent_scoped], |row| row.get(0),
     ).map_err(|_| UNKNOWN)?;
     if held {
         Err("Hay un intento sin conciliar tras una pérdida de contacto. Revisa /ausencia y /equipos perdida; no se lanzó otro.".into())

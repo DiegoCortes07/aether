@@ -171,6 +171,7 @@ impl Ask {
 
     pub(in crate::aether) fn target(&self) -> String {
         match &self.0 {
+            Approval::Start { plan, .. } if plan.concurrent => run_row(&plan.run_id),
             Approval::Start { plan, .. } => row(plan.machine()),
             Approval::Deliver { plan, .. } => plan.target_lock(),
             Approval::VmManage { plan, .. } => plan.target_lock(),
@@ -227,8 +228,25 @@ impl Ask {
         };
         if plan.source.dirty { code.push_str(". Lo que no está en un commit se queda aquí"); }
         facts.push(("Código que sale de este PC", code));
-        let hours = if matches!(plan.job, Job::Agent { .. }) { "4 h" } else { "2 h y media" };
-        facts.push(("Límite", if plan.cut_short { format!("hasta las {until}, porque la máquina se apaga sola") } else { format!("{hours} de trabajo") }));
+        let limit = if plan.cut_short {
+            format!("hasta las {until}, porque la máquina se apaga sola")
+        } else {
+            match plan.job {
+                Job::Agent { .. } => "4 h de trabajo".into(),
+                Job::Build { .. } if plan.concurrent => "2 h y media de trabajo (+ hasta 6 h en cola)".into(),
+                Job::Build { .. } => "2 h y media de trabajo".into(),
+            }
+        };
+        facts.push(("Límite", limit));
+        if let Some(active) = plan.build_queue_active.filter(|n| *n >= aether_run::MAX_CONCURRENT_BUILDS) {
+            facts.push((
+                "Cola en la VM",
+                format!(
+                    "{active} en curso o en cola; entrará en cola FIFO (máx. {} a la vez)",
+                    aether_run::MAX_CONCURRENT_BUILDS
+                ),
+            ));
+        }
         if plan.outdated {
             facts.push(("Aviso", "la máquina tiene otra versión del programa de Aether; conviene ejecutar otra vez el instalador".into()));
         }
@@ -283,8 +301,33 @@ impl Ask {
 
 fn agent(profile: &str) -> &'static str { profile_name(profile).unwrap_or("el agente") }
 
-/// Two jobs of one account never run at once.
+/// Legacy target key for single-slot accounts without concurrency/queue capabilities.
 fn row(machine: &str) -> String { format!("nube:{machine}") }
+
+/// Per-run target key so concurrent agents and queued builds on one account each hold their own background ticket.
+fn run_row(id: &str) -> String { format!("nube-run:{id}") }
+
+fn target_for_record(db: &Store, r: &Record) -> String {
+    let cap = if r.agent().is_some() {
+        aether_run::agent::CONCURRENCY_CAPABILITY
+    } else {
+        aether_run::BUILD_QUEUE_CAPABILITY
+    };
+    if machines::has_cap(&db.conn, &r.plan.run.destination, cap).unwrap_or(false) {
+        run_row(r.id())
+    } else {
+        row(&r.plan.run.destination)
+    }
+}
+
+fn find_followed<'a>(followed: &'a [(String, String)], r: &Record) -> Option<&'a str> {
+    let per_run = run_row(r.id());
+    if let Some((_, step)) = followed.iter().find(|(target, _)| *target == per_run) {
+        return Some(step.as_str());
+    }
+    let legacy = row(&r.plan.run.destination);
+    followed.iter().find(|(target, _)| *target == legacy).map(|(_, step)| step.as_str())
+}
 
 fn many(n: u64, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
 
@@ -345,6 +388,13 @@ fn overview(
     let known = registered(db, None)?;
     if known.is_empty() { return nobody(db, "", &Work::Build { level: "full" }, None); }
     let mut lines = vec!["Máquinas".to_owned()];
+    let mut active_by_machine: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let _ = Store::visit_occupied(&db.conn, |r| {
+        if r.plan.run.recipe.name != "source-pack" {
+            *active_by_machine.entry(r.plan.run.destination.clone()).or_default() += 1;
+        }
+        Ok(())
+    });
     let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
     let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
     for machine in &known {
@@ -366,6 +416,27 @@ fn overview(
                 None => "",
             },
         });
+        let active = active_by_machine.get(&machine.id).copied().unwrap_or(0);
+        if active > 0 {
+            match role {
+                Some(Role::Build)
+                    if machines::has_cap(&db.conn, &machine.id, aether_run::BUILD_QUEUE_CAPABILITY)
+                        .unwrap_or(false) =>
+                {
+                    line.push_str(&format!(
+                        " · {active} en curso/cola (máx. {})",
+                        aether_run::MAX_CONCURRENT_BUILDS
+                    ));
+                }
+                Some(Role::Agent)
+                    if machines::has_cap(&db.conn, &machine.id, aether_run::agent::CONCURRENCY_CAPABILITY)
+                        .unwrap_or(false) =>
+                {
+                    line.push_str(&format!(" · {active} en marcha"));
+                }
+                _ => {}
+            }
+        }
         if let Some((_, project)) = repo {
             let grant = machines::get_grant(&db.conn, &machine.id, project)?;
             if !(grant.build || grant.agent) { line.push_str(" · no conoce este proyecto"); }
@@ -385,7 +456,7 @@ fn overview(
         for r in open(db, project)? {
             if owned_runs.contains(r.id()) { continue; }
             let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
-            let watched = followed.iter().any(|(target, _)| *target == row(&r.plan.run.destination));
+            let watched = find_followed(followed, &r).is_some();
             // Whatever goes wrong here, the job stays as it was and its line says so.
             if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
         }
@@ -423,7 +494,7 @@ fn overview(
     if !shown.is_empty() {
         lines.push("Trabajos de este proyecto".into());
         for r in shown {
-            let step = followed.iter().find(|(target, _)| *target == row(&r.plan.run.destination)).map(|(_, step)| step.as_str());
+            let step = find_followed(followed, r);
             let progress = if r.phase != Phase::Ended && on(&r.plan.run.destination) == Some(None) {
                 format!("sin contacto · no se sabe cómo sigue · última noticia a las {}", db.clock(r.changed_ms))
             } else { state(db, r, step, (io.now)()) };
@@ -920,7 +991,7 @@ impl Aether {
                 if r.phase == Phase::Ended && deliver::settled(&db, &r) {
                     if !visits::pending(&db, &r, &io) { continue; }
                 }
-                if self.cloud_resume(&r, root, None).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
+                if self.cloud_resume(&db, &r, root, None).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
             }
         }
         Ok(text)
@@ -1018,12 +1089,13 @@ impl Aether {
         let r = pick(&db, &project, id, |r| r.phase != Phase::Ended || !deliver::settled(&db, r), "")
             .or_else(|why| if id.is_some() { Err(why) } else { pick(&db, &project, None, |_| true, "en este proyecto todavía no se ha enviado ningún trabajo a la nube") })?;
         authorized_origin(&db, &root, r.id())?;
-        let target = row(&r.plan.run.destination);
-        if let Some(job) = self.background.running().into_iter().find(|job| job.target == target) {
+        let per_run = run_row(r.id());
+        let legacy = row(&r.plan.run.destination);
+        if let Some(job) = self.background.running().into_iter().find(|job| job.target == per_run || job.target == legacy) {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
             return Ok(format!("Todavía no: sigo con {}.{step} Te aviso cuando termine.", what(&r)));
         }
-        self.cloud_resume(&r, &root, None)?;
+        self.cloud_resume(&db, &r, &root, None)?;
         Ok(match r.phase {
             Phase::Ended => format!("Voy a traer el resultado de {}. Te aviso aquí.", what(&r)),
             _ => format!("Retomo {}. Te aviso aquí cuando termine.", what(&r)),
@@ -1076,9 +1148,10 @@ impl Aether {
     }
 
     /// Continues with a job that was already approved, from wherever it is.
-    fn cloud_resume(&self, r: &Record, root: &Path, branch: Option<String>) -> Result<(), String> {
+    fn cloud_resume(&self, db: &Store, r: &Record, root: &Path, branch: Option<String>) -> Result<(), String> {
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
-        self.cloud_thread(&r.plan.run.destination, root, &what(r), || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
+        let target = target_for_record(db, r);
+        self.cloud_thread_with_kind(AUDIT, &target, root, &what(r), || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
             let origin = authorized_origin(db, repo.root, &id)?;
             let branch = branch.or(origin.branch);
             attend(db, repo, &project, &id, branch.as_deref(), io)
@@ -1097,8 +1170,9 @@ impl Aether {
                     Job::Build { level: windows_release::RECIPE } => format!("la compilación para Windows en «{}»", plan.machine()),
                     Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),
                 };
-                let (machine, root) = (plan.machine().to_owned(), plan.source.root.clone());
-                let started = self.cloud_thread(&machine, &root, &summary,
+                let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
+                let root = plan.source.root.clone();
+                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary,
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
                     move |line, ticket| line.run(ticket, |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
@@ -1191,13 +1265,6 @@ impl Aether {
             }
             Err(why) => format!("No pude hacerlo: {why}"),
         }
-    }
-
-    fn cloud_thread(
-        &self, machine: &str, root: &Path, summary: &str, admit: impl FnOnce() -> Result<Option<(Arc<Memory>, String)>, String>,
-        work: impl FnOnce(&Line, &Ticket) -> Result<Option<Report>, String> + Send + 'static,
-    ) -> Result<(), String> {
-        self.cloud_thread_with_kind(AUDIT, &row(machine), root, summary, admit, work)
     }
 
     fn cloud_thread_with_kind(

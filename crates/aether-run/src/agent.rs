@@ -57,6 +57,8 @@ pub const HANDOFF_CAPABILITY: &str = "agent_handoff";
 pub const OPTIONS_CAPABILITY: &str = "agent_launch_options";
 const MAX_MODEL_BYTES: usize = 100;
 const MAX_EFFORT_BYTES: usize = 64;
+/// What an agent node announces when it supports multiple concurrent agent runs on the same account.
+pub const CONCURRENCY_CAPABILITY: &str = "agent_concurrency";
 const ACTIVE_SECS: u64 = 4 * 60 * 60;
 const LOG_MB: u32 = 64;
 
@@ -494,5 +496,11 @@ mod tests {
         assert!(opencode.clone().with_model("openai/gpt-6.3-astra").is_ok());
         assert!(opencode.clone().with_model("gpt-6.3-astra").is_err());
         assert!(opencode.with_effort("high").is_err());
+    }
+
+    #[test]
+    fn concurrency_capability_name_is_distinct_from_handoff() {
+        assert_eq!(CONCURRENCY_CAPABILITY, "agent_concurrency");
+        assert_ne!(CONCURRENCY_CAPABILITY, HANDOFF_CAPABILITY);
     }
 }

@@ -172,11 +172,26 @@ pub(in crate::aether::compute) fn prepare_delivery(
     // 3. Survey Role::Agent machine when auto-repair is enabled.
     let (agent_machine, agent_target, repair_agent, agent_ends_ms, agent_cut) = if max_repairs > 0 {
         if let Some(busy) = open(db, project)?.into_iter().find(|r| r.agent().is_some()) {
-            return Err(format!(
-                "{} ya trabaja en la nube en este proyecto (encargo {:.8}); espera a que termine o cancélalo",
-                busy.agent_name(),
-                busy.id()
-            ));
+            let probe_work = Work::Agent {
+                profile: wanted_agent,
+                task: "Cloud Delivery automated repair".into(),
+                handoff: Some("Cloud Delivery automated repair handoff".into()),
+                model: None,
+                effort: None,
+            };
+            let can_parallel = choices(db, project, &probe_work, wanted_machine)?
+                .iter()
+                .any(|(m, _)| {
+                    machines::has_cap(&db.conn, &m.id, aether_run::agent::CONCURRENCY_CAPABILITY)
+                        .unwrap_or(false)
+                });
+            if !can_parallel {
+                return Err(format!(
+                    "{} ya trabaja en la nube en este proyecto (encargo {:.8}); espera a que termine o cancélalo",
+                    busy.agent_name(),
+                    busy.id()
+                ));
+            }
         }
         let stopped_host = vm_preflight
             .as_ref()
@@ -529,6 +544,19 @@ fn survey_agent_machine(
         }
         let attempt = (|| -> Result<_, String> {
             let checked = check_available(db, &machine, project, io)?;
+            if !checked
+                .caps
+                .iter()
+                .any(|cap| cap == aether_run::agent::CONCURRENCY_CAPABILITY)
+            {
+                if let Some(busy) = open(db, project)?.into_iter().find(|r| r.agent().is_some()) {
+                    return Err(format!(
+                        "{} ya trabaja en la nube en este proyecto (encargo {:.8}); espera a que termine o cancélalo",
+                        busy.agent_name(),
+                        busy.id()
+                    ));
+                }
+            }
             let needs = ["sources", "agent_answer", HANDOFF_CAPABILITY];
             if !needs
                 .iter()

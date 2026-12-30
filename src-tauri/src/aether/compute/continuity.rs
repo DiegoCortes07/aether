@@ -130,7 +130,11 @@ pub(super) struct Task<'a> {
 
 /// The exact task the machine would receive. It writes nothing.
 pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<AgentSpec,String> {
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    spec_with_id(db, project, task, None, now)
+}
+
+pub(super) fn spec_with_id(db:&Store, project:&str, task:&Task<'_>, id:Option<&str>, now:u64) -> Result<AgentSpec,String> {
+    let id = id.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
     let latest = now.saturating_add(remote::EXPIRY).saturating_add(4 * 60 * 60 * 1000);
     let deadline = remote::deadline(&db.conn, task.machine, now, latest, 30)?;
     let mut spec = AgentSpec::new(&id, project, task.commit, task.machine, task.profile, task.summary, deadline)
@@ -151,14 +155,24 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
 }
 
 pub(super) fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, now:u64) -> Result<Record,String> {
-    record(db, repo, project, task, None, now)
+    record_with_id(db, repo, project, task, None, None, now)
+}
+
+pub(super) fn propose_with_id(db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, id:Option<&str>, now:u64) -> Result<Record,String> {
+    record_with_id(db, repo, project, task, id, None, now)
 }
 
 fn record(
     db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, previous:Option<(Target, continuation::Binding)>, now:u64,
 ) -> Result<Record,String> {
+    record_with_id(db, repo, project, task, None, previous, now)
+}
+
+fn record_with_id(
+    db:&mut Store, repo:&Checkout<'_>, project:&str, task:&Task<'_>, id:Option<&str>, previous:Option<(Target, continuation::Binding)>, now:u64,
+) -> Result<Record,String> {
     machines::initialize(&db.conn)?;
-    let spec = spec(db, project, task, now)?;
+    let spec = spec_with_id(db, project, task, id, now)?;
     let target = Target::bind(&db.conn,&spec.run,Role::Agent,&remote::encode(&spec)?)?;
     let continuation = if let Some((old, binding)) = previous {
         continuation::check_destination(old, &target)?;

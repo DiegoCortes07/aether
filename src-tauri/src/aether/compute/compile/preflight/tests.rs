@@ -76,3 +76,40 @@ fn reports_independent_blockers_without_certifying_ambiguous_evidence() {
     assert_eq!(machines::get(&db.conn, "lab").unwrap().unwrap().state, "blocked");
     assert_eq!(db.lookup(&project, draft.id()).unwrap().phase, Phase::Proposed);
 }
+
+#[test]
+fn queue_capable_preflight_reports_slot_usage_and_fifo_queue_without_false_busy_blocker() {
+    let (_temp, mut db, project) = fixture(Role::Build);
+    let draft = node::propose(&mut db, &project, &"b".repeat(40), "full", "lab", 1).unwrap();
+
+    let with_slots = |request: &Value, active: u64, queued: u64, max: u64, busy: bool| {
+        let mut answer = ready(request);
+        let result = &mut answer["result"];
+        result["busy"] = json!(busy);
+        result["active_builds"] = json!(active);
+        result["queued_builds"] = json!(queued);
+        result["max_builds"] = json!(max);
+        answer
+    };
+
+    let open = inspect(&db, &draft, draft.challenge(), || 2, &|_, _, req| {
+        Ok(with_slots(req, 1, 0, 2, false))
+    }).unwrap();
+    assert!(open.contains("Sin impedimentos") && open.contains("Capacidad en la VM: 1/2 en curso · 0 en cola."), "{open}");
+    assert!(!open.contains("Equipo ocupado") && !open.contains("cola FIFO"), "{open}");
+
+    let queued = inspect(&db, &draft, draft.challenge(), || 3, &|_, _, req| {
+        Ok(with_slots(req, 2, 1, 2, true))
+    }).unwrap();
+    assert!(queued.contains("Al confirmar entrará en cola FIFO") && queued.contains("Capacidad en la VM: 2/2 en curso · 1 en cola."), "{queued}");
+    assert!(!queued.contains("Equipo ocupado"), "{queued}");
+
+    let corrupt = inspect(&db, &draft, draft.challenge(), || 4, &|_, _, req| {
+        Ok(with_slots(req, 0, 0, 2, true))
+    }).unwrap();
+    assert!(corrupt.contains("Equipo ocupado"), "{corrupt}");
+
+    assert!(inspect(&db, &draft, draft.challenge(), || 5, &|_, _, req| {
+        Ok(with_slots(req, 0, 0, 0, false))
+    }).is_err());
+}

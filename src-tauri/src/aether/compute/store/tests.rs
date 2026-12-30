@@ -214,3 +214,29 @@ fn absence_can_distinguish_an_unregistered_scope_without_registering_or_broadeni
     assert!(db.find_project("").is_err());
     assert_eq!(db.conn.query_row("SELECT count(*) FROM compute_projects", [], |row| row.get::<_,i64>(0)).unwrap(), 1);
 }
+
+#[test]
+fn concurrent_agent_proposals_same_commit_require_agent_concurrency_cap() {
+    use crate::aether::compute::machines;
+    let temp = Fixture::new();
+    let mut db = temp.open();
+    machines::initialize(&db.conn).unwrap();
+    let project = db.project("concurrent-store").unwrap();
+    let mut blob = 11u32.to_be_bytes().to_vec();
+    blob.extend(b"ssh-ed25519");
+    blob.extend(32u32.to_be_bytes());
+    blob.extend([7; 32]);
+    let pin = format!("ssh-ed25519 {}", machines::b64_encode(&blob));
+    machines::begin_pairing(&db.conn, "lab", "lab.invalid", "agent", 22, machines::MachineTrust::Own, &pin, None, 1).unwrap();
+    let make_agent = |summary: &str| {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        aether_run::agent::AgentSpec::new(&id, &project, &"b".repeat(40), "lab", "codex", summary, 10_000).unwrap().run
+    };
+    db.propose(make_agent("First"), json!({}), 10, 500).unwrap();
+    // Without agent_concurrency cap, a second proposal on the same commit/profile/destination is blocked.
+    assert!(db.propose(make_agent("Second"), json!({}), 11, 500).is_err());
+    // Recording agent_concurrency allows concurrent distinct agent proposals on the same commit.
+    machines::record_caps(&db.conn, "lab", &[aether_run::agent::CONCURRENCY_CAPABILITY.into()]).unwrap();
+    db.propose(make_agent("Second"), json!({}), 12, 500).unwrap();
+    assert_eq!(db.history(Some(&project), History::Agent).unwrap().len(), 2);
+}

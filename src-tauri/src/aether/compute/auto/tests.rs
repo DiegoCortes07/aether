@@ -929,3 +929,121 @@ fn warm_survey_reuses_fresh_probe_and_sources_and_invalidates_on_commit_change()
     let _plan2 = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &work, None, io, Some(&slot))).unwrap();
     assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
 }
+
+#[test]
+fn warm_survey_reuses_probe_for_second_concurrent_agent_when_node_supports_concurrency() {
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(OPTIONS_CAPABILITY);
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    let first = Work::agent(Some("claude"), "Primera tarea").unwrap();
+    let p1 = ask(&cloud, &mut db, &first, None).unwrap();
+    assert!(p1.concurrent);
+    let _r1 = start(&cloud, &mut db, &p1).unwrap();
+
+    cloud.seen.take();
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let slot = WarmSurvey::start("sel-concurrent".into());
+    cloud.with(|io| warm_survey(&mut db, &repo, &cloud.project, Some("claude"), io, &slot));
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+
+    cloud.seen.take();
+    let second = Work::agent(Some("claude"), "Segunda tarea").unwrap()
+        .with_launch(Some("claude-opus-5-6".into()), Some("high".into())).unwrap();
+    let p2 = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &second, None, io, Some(&slot))).unwrap();
+    assert!(cloud.seen.borrow().is_empty(), "warmed survey should be reused for concurrent agent: {:?}", *cloud.seen.borrow());
+    assert!(p2.concurrent);
+    assert_eq!(p2.machine(), "nube");
+}
+
+#[test]
+fn concurrent_agents_run_in_parallel_on_same_project_and_balance_across_accounts() {
+    const ACCOUNTS: &[Account] = &[
+        ("nube", HOST, Role::Agent, &[("claude", "opus")]),
+        ("nube-2", HOST, Role::Agent, &[("claude", "opus")]),
+    ];
+    let (cloud, mut db) = lab(ACCOUNTS);
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    let work = Work::agent(Some("claude"), "Trabaja en paralelo").unwrap();
+
+    let p1 = ask(&cloud, &mut db, &work, None).unwrap();
+    assert!(p1.concurrent);
+    let r1 = start(&cloud, &mut db, &p1).unwrap();
+    assert_eq!(r1.id(), p1.run_id);
+
+    let p2 = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_ne!(p2.machine(), p1.machine(), "second concurrent agent should spread to idle account");
+    let r2 = start(&cloud, &mut db, &p2).unwrap();
+    assert_ne!(r1.id(), r2.id());
+
+    let p3 = ask(&cloud, &mut db, &work, None).unwrap();
+    let r3 = start(&cloud, &mut db, &p3).unwrap();
+    assert_eq!(open(&db, &cloud.project).unwrap().len(), 3);
+    assert_ne!(r3.id(), r1.id());
+    assert_ne!(r3.id(), r2.id());
+}
+
+#[test]
+fn queued_build_survives_long_queue_wait_without_timeout_and_reports_position() {
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(aether_run::BUILD_QUEUE_CAPABILITY);
+    cloud.commit(SCRIPT, "// verify\n", "Verificación");
+    let work = Work::Build { level: "full" };
+
+    let plan = ask(&cloud, &mut db, &work, None).unwrap();
+    assert!(plan.concurrent);
+    assert_eq!(plan.build_queue_active, Some(0));
+
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let begun = cloud.now.get();
+    let spec_sha = std::cell::RefCell::new(String::new());
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "start" {
+            assert_eq!(body["queue"], true);
+            *spec_sha.borrow_mut() = body["spec_sha"].as_str().unwrap().to_owned();
+            return Ok(json!({
+                "rid": body["rid"], "ok": true, "result": {
+                    "run": body["run"], "attempt": 1, "epoch": body["epoch"],
+                    "spec_sha": body["spec_sha"], "state": "queued", "duplicate": false,
+                    "queue_position": 1, "active_builds": 2, "max_builds": 2
+                }
+            }));
+        }
+        if body["op"] == "status" {
+            let elapsed = cloud.now.get().saturating_sub(begun);
+            if elapsed < 45 * MINUTES {
+                return Ok(json!({
+                    "rid": body["rid"], "ok": true, "result": {
+                        "run": body["run"], "attempt": 1, "epoch": body["epoch"],
+                        "spec_sha": *spec_sha.borrow(), "state": "queued",
+                        "outcome": null, "exit_code": null,
+                        "queue_position": 1, "active_builds": 2, "max_builds": 2
+                    }
+                }));
+            }
+            if elapsed < 55 * MINUTES {
+                return Ok(json!({
+                    "rid": body["rid"], "ok": true, "result": {
+                        "run": body["run"], "attempt": 1, "epoch": body["epoch"],
+                        "spec_sha": *spec_sha.borrow(), "state": "running",
+                        "outcome": null, "exit_code": null
+                    }
+                }));
+            }
+            return Ok(json!({
+                "rid": body["rid"], "ok": true, "result": {
+                    "run": body["run"], "attempt": 1, "epoch": body["epoch"],
+                    "spec_sha": *spec_sha.borrow(), "state": "ended",
+                    "outcome": "ok", "exit_code": 0, "active_secs": 600
+                }
+            }));
+        }
+        cloud.reply(machine, body)
+    };
+
+    let r = cloud.with(|io| launch(&mut db, &repo, &plan, &Io { request: &request, ..*io })).unwrap();
+    assert_eq!(doing(&r), "en cola (posición 1, 2/2 en curso)");
+    let end = cloud.with(|io| follow(&mut db, &repo, &cloud.project, r.id(), &Io { request: &request, ..*io })).unwrap();
+    let End::Done(done) = end else { panic!("queued build should finish cleanly without timing out") };
+    assert_eq!(done.outcome, Some(Outcome::Passed));
+    assert!(cloud.said.borrow().iter().any(|s| s == "en cola (posición 1, 2/2 en curso)"));
+}

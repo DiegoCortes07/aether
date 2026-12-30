@@ -13,6 +13,7 @@ struct Ranked {
     alias: String,
     trust: &'static str,
     duration_secs: Option<u64>,
+    queue_capacity: Option<(usize, usize)>,
 }
 
 /// Render local destination evidence only. This does not create a plan, choose a
@@ -54,10 +55,16 @@ pub(super) fn summary(
             excluded.push((machine.id.clone(), reason));
             continue;
         }
+        let queue_capacity = if machines::has_cap(&db.conn, &machine.id, aether_run::BUILD_QUEUE_CAPABILITY).unwrap_or(false) {
+            Some((target.active_count(&db.conn)?, aether_run::MAX_CONCURRENT_BUILDS))
+        } else {
+            None
+        };
         ranked.push(Ranked {
             alias: machine.id.clone(),
             trust: trust_label(machine.trust),
             duration_secs: last_success(db, project, &target, &recipe, now)?,
+            queue_capacity,
         });
     }
     rank(&mut ranked);
@@ -77,9 +84,14 @@ pub(super) fn summary(
                 .find(|machine| machine.id == row.alias)
                 .expect("ranked machine came from registry");
             let duration = row.duration_secs.map(format_duration).unwrap_or_else(|| "sin historial comparable en 90 días".into());
+            let capacity = match row.queue_capacity {
+                Some((active, max)) if active >= max => format!(" · cupos: {active}/{max} en curso (entrará en cola FIFO)"),
+                Some((active, max)) => format!(" · cupos: {active}/{max} en curso"),
+                None => String::new(),
+            };
             output.push_str(&format!(
-                "{}. {} · {} · RAM total sondeada: {} MiB · último éxito comparable: {}\n",
-                index + 1, row.alias, row.trust, machine.memory_mib.unwrap_or_default(), duration,
+                "{}. {} · {} · RAM total sondeada: {} MiB · último éxito comparable: {}{}\n",
+                index + 1, row.alias, row.trust, machine.memory_mib.unwrap_or_default(), duration, capacity,
             ));
         }
     }

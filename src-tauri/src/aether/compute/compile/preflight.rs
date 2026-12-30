@@ -55,19 +55,28 @@ pub(super) fn inspect(
     }
     let result = &answer["result"];
     if answer["ok"] != true || !answer.as_object().is_some_and(|o| o.len() == 3)
-        || !result.as_object().is_some_and(|o| o.len() == 13)
         || result["run"] != draft.id() || result["attempt"] != 1 || result["epoch"] != run.epoch
         || result["spec_sha"] != target.wire_sha || result["machine"] != target.machine
         || result["project"] != run.project || result["commit"] != run.source_sha
         || result["recipe"] != run.recipe.name {
         return Err(UNKNOWN.into());
     }
+    let queue_info = match result.as_object().map(serde_json::Map::len) {
+        Some(13) => None,
+        Some(16) => {
+            let active = result["active_builds"].as_u64().filter(|n| *n <= 1024).ok_or(UNKNOWN)?;
+            let queued = result["queued_builds"].as_u64().filter(|n| *n <= 1024).ok_or(UNKNOWN)?;
+            let max = result["max_builds"].as_u64().filter(|n| *n >= 1 && *n <= 1024).ok_or(UNKNOWN)?;
+            Some((active, queued, max))
+        }
+        _ => return Err(UNKNOWN.into()),
+    };
     // An observation that crossed a cancellation or revocation is stale.
     binding(db, draft, key, now(), &wire)?;
-    render(draft, result, target.busy(&db.conn)?)
+    render(draft, result, target.busy(&db.conn)?, queue_info)
 }
 
-fn render(draft: &Record, result: &Value, local_busy: bool) -> Result<String, String> {
+fn render(draft: &Record, result: &Value, local_busy: bool, queue_info: Option<(u64, u64, u64)>) -> Result<String, String> {
     let environment = match result["environment"].as_str() {
         Some("ok") => None,
         Some("tool_missing") => Some("Falta una herramienta fija o no se pudo comprobar su versión."),
@@ -83,13 +92,29 @@ fn render(draft: &Record, result: &Value, local_busy: bool) -> Result<String, St
     if !flag("systemd")? { warnings.push("Falta confirmar systemd persistente y el aislamiento básico."); }
     if !flag("space")? { warnings.push("No se confirmaron 40 GiB libres en el disco de trabajo."); }
     if !flag("source")? { warnings.push("El nodo no confirmó el commit. No se envió código."); }
-    if flag("busy")? || local_busy { warnings.push("Equipo ocupado o con un intento sin cerrar. Revisa /ausencia."); }
+    let node_busy = flag("busy")?;
+    let will_queue = queue_info.is_some_and(|(active, queued, max)| active >= max || queued > 0);
+    let hard_busy = match queue_info {
+        None => node_busy || local_busy,
+        Some((active, queued, max)) => (node_busy && active < max && queued == 0) || local_busy,
+    };
+    if hard_busy { warnings.push("Equipo ocupado o con un intento sin cerrar. Revisa /ausencia."); }
     let run = &draft.plan.run;
     let mut out = format!("Linux · {} · {} · {}\nCommit {}", run.destination, run.recipe.name, draft.id(), run.source_sha);
     if warnings.is_empty() {
-        out.push_str("\nSin impedimentos observados: entorno, caché, systemd, 40 GiB libres y commit. El equipo parece disponible.");
+        if will_queue {
+            out.push_str("\nSin impedimentos observados: entorno, caché, systemd, 40 GiB libres y commit. Al confirmar entrará en cola FIFO.");
+        } else {
+            out.push_str("\nSin impedimentos observados: entorno, caché, systemd, 40 GiB libres y commit. El equipo parece disponible.");
+        }
     } else {
-        for reason in warnings { let _ = write!(out, "\n· {reason}"); }
+        for reason in &warnings { let _ = write!(out, "\n· {reason}"); }
+    }
+    if let Some((active, queued, max)) = queue_info {
+        let _ = write!(out, "\nCapacidad en la VM: {active}/{max} en curso · {queued} en cola.");
+        if will_queue && !warnings.is_empty() {
+            out.push_str(" Al confirmar entrará en cola FIFO.");
+        }
     }
     let _ = write!(out, "\nNo se inició ni se reservó trabajo. El estado puede cambiar. Revisa /compilar ver {}.", draft.id());
     Ok(out)

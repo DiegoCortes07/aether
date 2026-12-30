@@ -113,9 +113,13 @@ fn node_with_projects(root: &Path, state_dir: &Path, projects: &[&str]) -> Node<
 }
 
 fn start(run: &Run, approval: Approval) -> Request {
+    start_with_queue(run, approval, false)
+}
+
+fn start_with_queue(run: &Run, approval: Approval, queue: bool) -> Request {
     let spec = serde_json::to_string(run).unwrap();
     Request::Start { v: 1, rid: 1, run: run.id.clone(), attempt: 1, epoch: 1,
-        spec_sha: aether_run::sha256(spec.as_bytes()), spec, approval }
+        spec_sha: aether_run::sha256(spec.as_bytes()), spec, approval, queue }
 }
 
 #[test]
@@ -231,7 +235,7 @@ fn build_preflight_reports_readiness_without_reserving_or_running_an_attempt() {
     assert_eq!(response["rid"], 17);
     assert_eq!(response["ok"], true);
     let result = &response["result"];
-    assert_eq!(result.as_object().unwrap().len(), 13);
+    assert_eq!(result.as_object().unwrap().len(), 16);
     assert_eq!(result["run"], run.id);
     assert_eq!(result["attempt"], 1);
     assert_eq!(result["epoch"], run.epoch);
@@ -245,6 +249,9 @@ fn build_preflight_reports_readiness_without_reserving_or_running_an_attempt() {
     assert_eq!(result["space"], true);
     assert_eq!(result["source"], true, "the fake backend accepts the fixture source");
     assert_eq!(result["busy"], false);
+    assert_eq!(result["active_builds"], 0);
+    assert_eq!(result["queued_builds"], 0);
+    assert_eq!(result["max_builds"], 2);
 
     node.backend().capacity_ready.set(false);
     node.backend().environment_ready.set(false);
@@ -593,7 +600,7 @@ fn start_is_idempotent_and_mismatched_digest_conflicts() {
         destination: changed.destination.clone(), recipe_sha: aether_run::sha256(&serde_json::to_vec(&changed.recipe).unwrap()),
         limits: changed.permit.limits.clone() }, u64::MAX).unwrap();
     let changed_request = Request::Start { v: 1, rid: 4, run: changed.id, attempt: 1, epoch: 1,
-        spec_sha: aether_run::sha256(changed_spec.as_bytes()), spec: changed_spec, approval: changed_approval };
+        spec_sha: aether_run::sha256(changed_spec.as_bytes()), spec: changed_spec, approval: changed_approval, queue: false };
     assert!(matches!(node.handle(changed_request), Response::Conflict { .. }));
     assert_eq!(node.backend().starts.get(), 1);
     drop(node); let _ = fs::remove_dir_all(root);
@@ -910,7 +917,7 @@ fn terminal_receipt_must_match_the_persisted_owner() {
 }
 
 #[test]
-fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
+fn two_concurrent_builds_share_node_capacity_and_third_legacy_request_is_refused() {
     let (node, root, run) = setup();
     let recipe_sha = aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap());
     let approval = Approval::bind(serde_json::to_string(&run).unwrap().as_bytes(), ApprovalBinding { project: run.project.clone(),
@@ -929,11 +936,168 @@ fn one_unresolved_attempt_blocks_another_project_alias_on_the_node() {
     let config = Config { version: 1, machine: "machine-1".into(), projects: [
         ("a".repeat(64), policy.clone()), ("c".repeat(64), policy)].into_iter().collect() };
     let other_process = Node::new(config, state_dir.clone(), FakeBackend { starts: Cell::new(0), cancels: Cell::new(0), active: Cell::new(false), viable: Cell::new(true), environment_ready: Cell::new(true), capacity_ready: Cell::new(true), idle_timeout: Cell::new(false), deadline_timeout: Cell::new(false), boot: Cell::new(1), state_dir }).unwrap();
-    assert!(matches!(other_process.handle(start(&second, approval)), Response::Refused { reason, .. } if reason == "worker_busy"));
+    // Second build across another project fills slot 2/2.
+    assert!(matches!(other_process.handle(start(&second, approval)), Response::Accepted { .. }));
     assert_eq!(node.backend().starts.get(), 1);
-    assert_eq!(other_process.backend().starts.get(), 0);
+    assert_eq!(other_process.backend().starts.get(), 1);
+
+    // Third legacy request (queue=false) is refused with worker_busy while 2/2 are active.
+    let mut third = run.clone();
+    third.id = "11111111111111111111111111111111".into();
+    third.permit.run = third.id.clone();
+    assert!(matches!(other_process.handle(approved_start(&third)), Response::Refused { reason, .. } if reason == "worker_busy"));
+    assert_eq!(other_process.backend().starts.get(), 1);
     drop(other_process);
     drop(node); let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn fifo_build_queue_caps_at_two_active_promotes_on_finish_cancel_and_reconcile_and_handles_reboots() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    struct QueueBackend {
+        started: RefCell<Vec<String>>,
+        active: RefCell<BTreeSet<String>>,
+        capacity_ready: Cell<bool>,
+        boot: Cell<u8>,
+        state_dir: PathBuf,
+    }
+    impl Backend for QueueBackend {
+        fn boot_identity(&self) -> Result<String, String> { Ok(((b'a' + self.boot.get()) as char).to_string().repeat(32)) }
+        fn systemd_persistent(&self) -> bool { true }
+        fn validate_target_space(&self, _: &Path) -> Result<(), String> {
+            if self.capacity_ready.get() { Ok(()) } else { Err("below 40 GiB".into()) }
+        }
+        fn validate_source(&self, _: &Path, _: &str) -> Result<(), String> { Ok(()) }
+        fn materialize(&self, _: &Path, _: &str, _: &Path) -> Result<(), String> { Ok(()) }
+        fn unit_state(&self, unit: &str) -> Result<aether_node::UnitState, String> {
+            Ok(if self.active.borrow().contains(unit) { aether_node::UnitState::Active } else { aether_node::UnitState::Inactive })
+        }
+        fn start(&self, unit: &str, _: u64, _: &Path, run: &str, _: u32, _: &Path) -> Result<(), String> {
+            assert!(lock_is_available(&self.state_dir), "backend start must not hold serve.lock");
+            self.started.borrow_mut().push(run.to_owned());
+            self.active.borrow_mut().insert(unit.to_owned());
+            assert!(self.active.borrow().len() <= 2, "never exceed 2 active builds");
+            Ok(())
+        }
+        fn cancel(&self, unit: &str, _: u32) -> Result<(), String> {
+            assert!(lock_is_available(&self.state_dir));
+            self.active.borrow_mut().remove(unit);
+            Ok(())
+        }
+        fn run_recipe(&self, run: &Run, attempt: u32, _: &Path, _: u64, _: fs::File) -> Result<aether_node::RecipeOutcome, String> {
+            use std::os::unix::process::ExitStatusExt;
+            let unit = format!("aether-node-{}-{attempt}.service", run.id);
+            self.active.borrow_mut().remove(&unit);
+            Ok(aether_node::RecipeOutcome::Exited(std::process::ExitStatus::from_raw(0)))
+        }
+    }
+
+    let root = temp_dir("fifo-queue");
+    let source = root.join("bare.git"); fs::create_dir(&source).unwrap();
+    let project_a = "a".repeat(64);
+    let project_b = "c".repeat(64);
+    let policy = aether_node::ProjectPolicy { source_bare: source, allow_import: false, full: true, release: true, release_windows: false };
+    let config = Config { version: 1, machine: "machine-1".into(), projects: [(project_a.clone(), policy.clone()), (project_b.clone(), policy)].into_iter().collect() };
+    let state_dir = root.join("state");
+    let node = Node::new(config, state_dir.clone(), QueueBackend {
+        started: RefCell::new(Vec::new()),
+        active: RefCell::new(BTreeSet::new()),
+        capacity_ready: Cell::new(true),
+        boot: Cell::new(1),
+        state_dir,
+    }).unwrap();
+
+    let make_run = |id: &str, project: &str| {
+        let limits = Limits { time_secs: 600, idle_secs: None, log_mb: 16, recheck_secs: None };
+        let recipe = Recipe { recipe: 1, name: "full".into(), title: "full".into(), kind: RecipeKind::Task,
+            source: Some(RecipeSource::Project), steps: vec![Step { run: vec!["node".into(), "scripts/verify.mjs".into(), "full".into()], cwd: ".".into(), name: None, tests: true }],
+            limits: limits.clone(), retry: RetryBudget::default(), effects: Effects::None, recheck: None, outputs: vec![] };
+        let permit = Permit { version: 1, run: id.into(), limits, retries: RetryBudget::default(), effects: Effects::None, deadline_ms: u64::MAX };
+        Run::new(id, project, "b".repeat(40), "machine-1", "owner-1", recipe, permit).unwrap()
+    };
+    let queued_start = |run: &Run| {
+        let spec = serde_json::to_string(run).unwrap();
+        let approval = Approval::bind(spec.as_bytes(), ApprovalBinding {
+            project: run.project.clone(), source_sha: run.source_sha.clone(), destination: run.destination.clone(),
+            recipe_sha: aether_run::sha256(&serde_json::to_vec(&run.recipe).unwrap()), limits: run.permit.limits.clone(),
+        }, u64::MAX).unwrap();
+        start_with_queue(run, approval, true)
+    };
+
+    let r1 = make_run(&"1".repeat(32), &project_a);
+    let r2 = make_run(&"2".repeat(32), &project_b);
+    let r3 = make_run(&"3".repeat(32), &project_a);
+    let r4 = make_run(&"4".repeat(32), &project_b);
+    let r5 = make_run(&"5".repeat(32), &project_a);
+
+    assert!(matches!(node.handle(queued_start(&r1)), Response::Accepted { .. }));
+    assert!(matches!(node.handle(queued_start(&r2)), Response::Accepted { .. }));
+    assert!(matches!(node.handle(queued_start(&r3)), Response::Queued { queue_position: 1, active_builds: 2, max_builds: 2, duplicate: false, .. }));
+    // Idempotent duplicate start while queued returns duplicate=true with same position.
+    assert!(matches!(node.handle(queued_start(&r3)), Response::Queued { queue_position: 1, duplicate: true, .. }));
+    assert!(matches!(node.handle(queued_start(&r4)), Response::Queued { queue_position: 2, active_builds: 2, max_builds: 2, .. }));
+    assert!(matches!(node.handle(queued_start(&r5)), Response::Queued { queue_position: 3, active_builds: 2, max_builds: 2, .. }));
+
+    // Cancel queued r4: r5 shifts from position 3 to position 2 without launching r4.
+    assert!(matches!(node.handle(Request::Cancel { v: 1, rid: 50, run: r4.id.clone(), attempt: 1, epoch: 1, mode: CancelMode::Stop, grace_s: 5 }),
+        Response::Cancelled { state, .. } if state == "ended"));
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 51, run: r5.id.clone(), attempt: 1, epoch: 1 }),
+        Response::QueuedStatus { queue_position: 2, active_builds: 2, max_builds: 2, .. }));
+
+    // Simulate r3's initial 15m approval expiring while queued: binding stays valid so promotion still succeeds.
+    let r3_approval_path = root.join("state/runs").join(&r3.id).join("1/approval.json");
+    let mut r3_approval: Approval = serde_json::from_slice(&fs::read(&r3_approval_path).unwrap()).unwrap();
+    r3_approval.expires_ms = 1;
+    fs::write(&r3_approval_path, serde_json::to_vec(&r3_approval).unwrap()).unwrap();
+
+    // Finishing r1 via exec_attempt promotes FIFO head r3 automatically with its own execution-budget.json.
+    assert_eq!(node.exec_attempt(&r1.id, 1).unwrap(), 0);
+    assert_eq!(*node.backend().started.borrow(), vec![r1.id.clone(), r2.id.clone(), r3.id.clone()]);
+    assert!(root.join("state/runs").join(&r3.id).join("1/execution-budget.json").is_file());
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 52, run: r5.id.clone(), attempt: 1, epoch: 1 }),
+        Response::QueuedStatus { queue_position: 1, active_builds: 2, max_builds: 2, .. }));
+
+    // Promoted r3 executes even though initial approval.expires_ms elapsed while queued.
+    // While disk space is temporarily below 40 GiB and r2 is still active, r5 stays at queue head.
+    node.backend().capacity_ready.set(false);
+    assert_eq!(node.exec_attempt(&r3.id, 1).unwrap(), 0);
+    assert_eq!(node.backend().started.borrow().len(), 3, "low disk holds r5 at head while r2 is active");
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 53, run: r5.id.clone(), attempt: 1, epoch: 1 }),
+        Response::QueuedStatus { queue_position: 1, active_builds: 1, max_builds: 2, .. }));
+
+    // Disk recovers and r2 dies unexpectedly (Inactive): reconcile_and_promote marks r2 lost and launches r5.
+    node.backend().capacity_ready.set(true);
+    let r2_dir = root.join("state/runs").join(&r2.id).join("1");
+    fs::write(r2_dir.join("state.json"), br#"{"version":1,"state":"running","desired":"run","at_ms":1}"#).unwrap();
+    fs::set_permissions(r2_dir.join("state.json"), Permissions::from_mode(0o600)).unwrap();
+    node.backend().active.borrow_mut().remove(&format!("aether-node-{}-1.service", r2.id));
+    node.reconcile_and_promote().unwrap();
+    assert_eq!(*node.backend().started.borrow(), vec![r1.id.clone(), r2.id.clone(), r3.id.clone(), r5.id.clone()]);
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 54, run: r2.id.clone(), attempt: 1, epoch: 1 }),
+        Response::Status { state, outcome: Some(outcome), .. } if state == "ended" && outcome == "lost"));
+
+    // Enqueue r6 and simulate a reboot (boot_id changes): reconcile marks r6 lost and never starts it.
+    let r6 = make_run(&"6".repeat(32), &project_a);
+    let r7 = make_run(&"7".repeat(32), &project_b);
+    assert!(matches!(node.handle(queued_start(&r7)), Response::Accepted { .. }));
+    assert!(matches!(node.handle(queued_start(&r6)), Response::Queued { queue_position: 1, active_builds: 2, max_builds: 2, .. }));
+    assert_eq!(node.exec_attempt(&r5.id, 1).unwrap(), 0);
+    // r6 was promoted onto r5's slot; now enqueue r8 and reboot before promoting r8.
+    let r8 = make_run(&"8".repeat(32), &project_a);
+    assert!(matches!(node.handle(queued_start(&r8)), Response::Queued { queue_position: 1, active_builds: 2, max_builds: 2, .. }));
+    // Finish r7 first while disk holds r8, then reboot and restore disk.
+    node.backend().capacity_ready.set(false);
+    assert_eq!(node.exec_attempt(&r7.id, 1).unwrap(), 0);
+    node.backend().boot.set(2);
+    node.backend().capacity_ready.set(true);
+    node.reconcile_and_promote().unwrap();
+    assert!(matches!(node.handle(Request::Status { v: 1, rid: 55, run: r8.id.clone(), attempt: 1, epoch: 1 }),
+        Response::Status { state, outcome: Some(outcome), .. } if state == "ended" && outcome == "lost"));
+
+    drop(node);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

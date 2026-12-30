@@ -244,3 +244,80 @@ fn permit_expiry_is_not_blame_for_idle_work_or_failed_assertions() {
     let report = compile::absence(&db, Some(&project), 106, true).unwrap();
     assert!(report.contains("venció el plazo del permiso"));
 }
+
+#[test]
+fn queued_build_lifecycle_tracks_position_extends_deadline_and_handles_queue_full() {
+    use crate::aether::{compute::{compile, source::Checkout}, workspace::SystemRunner};
+    let (dir, mut db, project) = fixture(Role::Build);
+    let repo = Checkout::new(&SystemRunner, &dir.0);
+
+    let legacy = propose(&mut db, &project, &"a".repeat(40), "full", "lab", 100).unwrap();
+    assert_eq!(legacy.plan.run.permit.deadline_ms, 100 + remote::EXPIRY + 9000 * 1000);
+
+    machines::record_caps(&db.conn, "lab", &[aether_run::BUILD_QUEUE_CAPABILITY.into()]).unwrap();
+    let draft = propose(&mut db, &project, &"b".repeat(40), "release", "lab", 200).unwrap();
+    assert_eq!(
+        draft.plan.run.permit.deadline_ms,
+        200 + remote::EXPIRY + 9000 * 1000 + MAX_QUEUE_WAIT_MS
+    );
+    let wire_sha = draft.plan.route["wire_sha"].clone();
+
+    let queued = execute(&mut db, &draft, Action::Start(draft.challenge()), || 201, |_, _, body| {
+        assert_eq!(body["op"], "start");
+        assert_eq!(body["queue"], true);
+        Ok(json!({
+            "rid": body["rid"], "ok": true, "result": {
+                "run": draft.id(), "attempt": 1, "epoch": 1, "spec_sha": wire_sha,
+                "state": "queued", "duplicate": false,
+                "queue_position": 2, "active_builds": 2, "max_builds": 2
+            }
+        }))
+    }).unwrap();
+    assert_eq!(queued.phase, Phase::Active);
+    assert_eq!(queue_label(&queued).as_deref(), Some("en cola (posición 2, 2/2 en curso)"));
+
+    let moved = execute(&mut db, &queued, Action::Status, || 202, |_, _, body| {
+        Ok(json!({
+            "rid": body["rid"], "ok": true, "result": {
+                "run": draft.id(), "attempt": 1, "epoch": 1, "spec_sha": wire_sha,
+                "state": "queued", "outcome": null, "exit_code": null,
+                "queue_position": 1, "active_builds": 2, "max_builds": 2
+            }
+        }))
+    }).unwrap();
+    assert_eq!(queue_label(&moved).as_deref(), Some("en cola (posición 1, 2/2 en curso)"));
+    let card = compile::command(&mut db, &repo, &project, &format!("ver {}", moved.id()), || 203).unwrap();
+    assert!(card.contains("en cola (posición 1, 2/2 en curso)"), "{card}");
+
+    let running = execute(&mut db, &moved, Action::Status, || 204, |_, _, body| {
+        Ok(json!({
+            "rid": body["rid"], "ok": true, "result": {
+                "run": draft.id(), "attempt": 1, "epoch": 1, "spec_sha": wire_sha,
+                "state": "running", "outcome": null, "exit_code": null
+            }
+        }))
+    }).unwrap();
+    assert!(queue_label(&running).is_none());
+
+    let done = execute(&mut db, &running, Action::Status, || 205, |_, _, body| {
+        Ok(json!({
+            "rid": body["rid"], "ok": true, "result": {
+                "run": draft.id(), "attempt": 1, "epoch": 1, "spec_sha": wire_sha,
+                "state": "ended", "outcome": "ok", "exit_code": 0, "active_secs": 42
+            }
+        }))
+    }).unwrap();
+    assert_eq!(done.outcome, Some(Outcome::Passed));
+
+    let full_draft = propose(&mut db, &project, &"c".repeat(40), "full", "lab", 210).unwrap();
+    let refused = execute(&mut db, &full_draft, Action::Start(full_draft.challenge()), || 211, |_, _, body| {
+        Ok(json!({
+            "rid": body["rid"], "ok": false,
+            "error": {"code": "refused", "reason": "build_queue_full"}
+        }))
+    }).unwrap();
+    assert_eq!(refused.outcome, Some(Outcome::Refused));
+    assert_eq!(refused.receipt.as_ref().unwrap()["reason"], "build_queue_full");
+    let refused_card = compile::command(&mut db, &repo, &project, &format!("ver {}", refused.id()), || 212).unwrap();
+    assert!(refused_card.contains("cola de compilaciones"), "{refused_card}");
+}

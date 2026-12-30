@@ -109,7 +109,7 @@ impl Aether {
         let r = db.lookup(&project, &tab.run)?;
         if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
         let view = self.open_view(&db, &root, &r)?;
-        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None); }
+        if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None); }
         Ok(view)
     }
 
@@ -121,7 +121,7 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let r = pick(&db, &project, given(&req.id), can_open, "no hay un agente con una terminal disponible en este proyecto")?;
         self.open_view(&db, &root, &r)?;
-        if r.phase != Phase::Ended { let _ = self.cloud_resume(&r, &root, None); }
+        if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None); }
         Ok(format!("La terminal de {} @{} está en la lista del proyecto. Selecciona su fila y pulsa Intro.", r.agent_name(), r.plan.run.destination))
     }
 
@@ -176,7 +176,7 @@ impl Aether {
                     Ok(v) => {
                         if v.complete().is_none_or(|n| n <= deliver::visited(&db, &r)) { break; }
                         if let Some(origin) = Origin::of(&db, &id) {
-                            if engine.cloud_resume(&r, &origin.root, origin.branch).is_ok() { break; }
+                            if engine.cloud_resume(&db, &r, &origin.root, origin.branch).is_ok() { break; }
                         }
                     }
                     Err(_) => {}

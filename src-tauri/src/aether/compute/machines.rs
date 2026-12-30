@@ -151,6 +151,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
            boot_id TEXT NOT NULL CHECK(length(boot_id)=64),
            stops_ms INTEGER NOT NULL CHECK(stops_ms > 0)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS compute_machine_caps (
+           machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+           caps_json TEXT NOT NULL DEFAULT '[]'
          ) STRICT;"
     ).map_err(sql)
 }
@@ -362,7 +366,7 @@ fn no_open_runs(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
 /// Everything someone allowed or a probe reported about the account that was there before.
 fn forget_authorizations(tx: &Transaction<'_>, id: &str, now: i64) -> Result<(), String> {
     for table in ["compute_machine_agent_profiles", "compute_machine_agents", "compute_machine_roles",
-        "compute_machine_projects", "compute_machine_observations", "compute_machine_power"] {
+        "compute_machine_projects", "compute_machine_observations", "compute_machine_power", "compute_machine_caps"] {
         tx.execute(&format!("DELETE FROM {table} WHERE machine_id=?1"), [id]).map_err(sql)?;
     }
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
@@ -433,6 +437,48 @@ pub(super) fn stops_ms(db: &Connection, id: &str) -> Result<Option<u64>, String>
     let at: Option<i64> = db.query_row("SELECT stops_ms FROM compute_machine_power WHERE machine_id=?1", [id], |r| r.get(0))
         .optional().map_err(sql)?;
     at.map(from_db_integer).transpose().map_err(sql)
+}
+
+/// Capabilities advertised by the node's last authenticated `hello`. Missing table/row fails closed to empty.
+pub(super) fn caps(db: &Connection, id: &str) -> Result<Vec<String>, String> {
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_caps')", [], |r| r.get(0),
+    ).map_err(sql)?;
+    if !known { return Ok(Vec::new()); }
+    let raw: Option<String> = db.query_row("SELECT caps_json FROM compute_machine_caps WHERE machine_id=?1", [id], |r| r.get(0))
+        .optional().map_err(sql)?;
+    Ok(raw.and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok()).unwrap_or_default())
+}
+
+pub(super) fn has_cap(db: &Connection, id: &str, cap: &str) -> Result<bool, String> {
+    Ok(caps(db, id)?.iter().any(|item| item == cap))
+}
+
+pub(super) fn record_caps(db: &Connection, id: &str, list: &[String]) -> Result<(), String> {
+    if list.len() > 64 || list.iter().any(|cap| cap.is_empty() || cap.len() > 64 || !cap.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
+        return Err(fail("invalid remote capability list"));
+    }
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_caps')", [], |r| r.get(0),
+    ).map_err(sql)?;
+    if !known {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS compute_machine_caps (
+               machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+               caps_json TEXT NOT NULL DEFAULT '[]'
+             ) STRICT;",
+        ).map_err(sql)?;
+    }
+    let mut normalized = list.to_vec();
+    normalized.sort();
+    normalized.dedup();
+    let encoded = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT INTO compute_machine_caps(machine_id,caps_json) VALUES(?1,?2)
+         ON CONFLICT(machine_id) DO UPDATE SET caps_json=excluded.caps_json",
+        params![id, encoded],
+    ).map_err(sql)?;
+    Ok(())
 }
 
 /// Project ids the authenticated host last reported in its pinned probe.
@@ -603,6 +649,7 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
         params![id, now_ms]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_projects WHERE machine_id=?1", [id]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_caps WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("UPDATE compute_machines SET pinned_host_key=?2,fingerprint=?3,observed_fingerprint=NULL,state='pairing',
         linux=NULL,x64=NULL,systemd_persistent=NULL,memory_mib=NULL,tools_json='[]',seen_ms=?4,revision=revision+1 WHERE machine_id=?1",
         params![id, key, fingerprint, now_ms]).map_err(sql)?;
@@ -1005,5 +1052,19 @@ mod tests {
         let removed = finish_removal(&db, &machine.id, removing.revision, 15).unwrap();
         assert_eq!(removed.state, "removed");
         assert!(get(&db, &machine.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn machine_caps_persist_dedup_and_clear_on_pin_replacement() {
+        let db = db();
+        let machine = paired(&db);
+        assert!(!has_cap(&db, &machine.id, aether_run::BUILD_QUEUE_CAPABILITY).unwrap());
+        let active = record_probe(&db, &machine.id, &probe(key(7)), 11).unwrap();
+        record_caps(&db, &active.id, &["hello".into(), aether_run::BUILD_QUEUE_CAPABILITY.into(), "hello".into()]).unwrap();
+        assert!(has_cap(&db, &active.id, aether_run::BUILD_QUEUE_CAPABILITY).unwrap());
+        assert_eq!(caps(&db, &active.id).unwrap(), vec!["build_queue", "hello"]);
+        let blocked = block_pin(&db, &active.id, active.revision, 12).unwrap();
+        confirm_new_pin(&db, &active.id, blocked.revision, &key(8), 13).unwrap();
+        assert!(!has_cap(&db, &active.id, aether_run::BUILD_QUEUE_CAPABILITY).unwrap());
     }
 }
