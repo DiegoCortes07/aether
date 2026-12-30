@@ -1959,10 +1959,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// What the model goes on with alone (`Engine::wake`), once nothing of the user's waits: no turn, no queued message, no
-    /// question and no form. It is nobody's message, so none is shown, the options of the last answer stay open and a view
-    /// that is scrolled up stays where it was.
+    /// question, no form and no change of autonomy. It is nobody's message, so none is shown, the options of the last answer
+    /// stay open and a view that is scrolled up stays where it was.
     fn wake(&mut self) -> bool {
-        if self.turn.is_some() || !self.queue.is_empty() || self.question_waits() || self.form.is_some() { return false; }
+        let asks = self.question_waits() || self.form.is_some() || self.autonomy_pending.is_some();
+        if self.turn.is_some() || !self.queue.is_empty() || asks { return false; }
         // A thread that could not start is tried again when something else happened, not on every tick.
         if matches!(self.log.entries.back(), Some(Entry::Error(why)) if why == NOT_STARTED) { return false; }
         let Some(engine) = self.engine.clone().filter(|engine| engine.wake_due()) else { return false };
