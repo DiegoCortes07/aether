@@ -44,10 +44,10 @@ Si la máquina admite la vista en vivo, el agente aparece en la lista de su proy
 
 Si el observador se reinicia, Aether vuelve a leer la actividad. Si hay mucho registro puede faltar parte del final. Con una versión anterior de la máquina siguen funcionando el seguimiento por chat y la recogida, sin vista en vivo.
 
-- Un agente tiene 4 horas como máximo y una compilación 2 horas y media. Si la VM se apaga antes, terminan 5 minutos antes que ella.
-- Cada cuenta hace un trabajo a la vez, y cada proyecto tiene un solo agente en la nube.
+- Un agente tiene 4 horas como máximo. Una compilación tiene 2 horas y media de ejecución (y hasta 6 horas adicionales de espera si entra en la cola de la VM). Si la VM se apaga antes, terminan 5 minutos antes que ella.
+- Con el nodo actualizado (`agent_concurrency` y `build_queue`), pueden trabajar muchos agentes a la vez en la VM —tanto en un mismo proyecto como en proyectos distintos—, cada uno con su checkout aislado en la VM y su propia rama y worktree al volver a este PC. Si hay varias cuentas de agente en la VM, Aether reparte los encargos entre las más libres antes de apilarlos. En compilación, la VM ejecuta hasta **2 compilaciones a la vez en total**; la tercera y siguientes entran en cola FIFO y avanzan automáticamente al liberarse un cupo. Los nodos anteriores conservan el límite de un trabajo por cuenta y un agente por proyecto.
 - Si no se confirmó el arranque y la máquina indica explícitamente durante tres minutos que no tiene ese intento, Aether pide cerrarlo para impedir que arranque más tarde. Una respuesta incompleta, un conflicto de identidad o un estado incierto no autorizan una cancelación.
-- Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado.
+- Si deja de responder durante 30 minutos, Aether deja de esperar y te lo dice. El trabajo queda registrado. Mientras una compilación sigue confirmada `en cola`, su seguimiento continúa sin agotarse por silencio ni perderse.
 
 ## Entrar en la terminal
 

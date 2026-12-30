@@ -57,6 +57,15 @@ Nombres exactos: `aether-tui`, `aether-observer`, `agent-radar-history`, `aether
 
 No hay transferencia automática. Solo `recv` con nombre fijo, posición e identidad coincidente de run/attempt/epoch/spec puede leer estas copias después del éxito. Se necesita una [recogida explícita](transfers.md).
 
+## Concurrencia y cola de compilaciones
+
+El protocolo `hello` mantiene su negociación de versión `v1` (`use: 1, min: 1, max: 1`) y anuncia el soporte de concurrencia mediante `caps`:
+
+- **Agentes concurrentes (`agent_concurrency`)**: el nodo de agentes ya no limita a un único intento abierto. Múltiples agentes pueden trabajar simultáneamente en el mismo proyecto o en proyectos distintos; cada intento conserva su propio checkout, unidad systemd, archivo de eventos, registro y PTY aislados. La recepción de paquetes (`incoming`) admite hasta 8 subidas activas y 512 MiB acumulados con jerarquía de bloqueos separada (metadatos breves → bloqueo por subida → bloqueo por `(proyecto, commit)` al importar a Git), permitiendo que subidas simultáneas del mismo commit converjan sin bloquearse ni corromper el almacén bare.
+- **Compilaciones simultáneas y cola FIFO (`build_queue`)**: el nodo de compilación ejecuta hasta **2 compilaciones activas a la vez en total** (entre todos los proyectos de la VM). Si los 2 cupos están ocupados y el cliente envía `queue: true`, los intentos adicionales se materializan y persisten en `~/.local/state/aether-node/queue.json` en orden estricto FIFO (hasta 64 en espera, hasta 6 horas de espera acotadas por `stops_ms - 5 min`). Los clientes antiguos sin `queue: true` siguen recibiendo `worker_busy` (compatibilidad cerrada hacia atrás).
+- **Promoción y presupuesto**: cuando una compilación termina, falla, se cancela o se reconcilia inactiva, el nodo promueve automáticamente la cabeza FIFO (al cierre de `exec_attempt`, mediante `ExecStopPost` ejecutando el verbo local `aether-node reconcile-queue`, y en consultas `status`/`start`/`cancel`). Al promoverse se sella un presupuesto de ejecución fresco (`execution-budget.json`) para que la espera en cola no consuma `time_secs` ni invalide la aprobación inicial de 15 minutos, validando el `boot_id` actual y el `ApprovalBinding` original. Si la VM se reinicia (`boot_id` distinto), los trabajos en cola se marcan `lost`.
+- **Aislamiento preservado**: únicamente la unidad supervisora de confianza (`aether-node-<run>-1.service`) recibe `ReadWritePaths` sobre `state_dir` para actualizar `queue.json` y promover la siguiente entrada; las unidades candidatas no confiables (`aether-node-job-*`) conservan íntegros `ProtectHome=tmpfs`, red aislada y `BindPaths` limitados a su intento.
+
 ## Límites
 
 No se configura SSH ni se habilita red externa, fetch por red, gasto, reemplazo de máquina, ejecución arbitraria, GPU o descarga externa. No se ejecutó una compilación ni una sonda real como parte de este cambio local.
