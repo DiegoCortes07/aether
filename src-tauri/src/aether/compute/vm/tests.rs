@@ -186,7 +186,7 @@ fn administrator_handles_debian13_sudo_exit_zero_and_fails_closed() {
     let functions = &setup[setup.find("administrator() {").unwrap()..setup.find("create_account() {").unwrap()];
     let run_case = |sudo_body: &str| -> i32 {
         let script = format!(
-            "set -euo pipefail\nid() {{ case $1 in -u) echo 1001 ;; -nG) echo aether-build ;; esac; }}\nsudo() {{ {sudo_body} }}\n{functions}\nif administrator aether-build; then echo admin; else echo regular; fi\n"
+            "set -euo pipefail\nid() {{ case $1 in -u) echo 1001 ;; -nG) echo aether-build ;; esac; }}\nsudo() {{ {sudo_body}; }}\n{functions}\nif administrator aether-build; then echo admin; else echo regular; fi\n"
         );
         let out = std::process::Command::new("bash").args(["-c", &script]).output().unwrap();
         assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
