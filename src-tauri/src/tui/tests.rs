@@ -8444,3 +8444,16 @@ fn dragging_in_composer_copies_soft_wrapped_text_without_prompt_and_ctrl_c_prese
 
 #[path = "choices_tests.rs"]
 mod choices_tests;
+
+/// Keys rule 27: while the form of AETHER's questions has the keys, a paste is its own and the bar says its keys.
+#[test]
+fn an_open_form_takes_the_paste_and_the_key_bar() {
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    state.form = chat::FormKeys::Open;
+    assert_eq!(paste_text(&mut state, "los de ayer"), Action::FormPaste("los de ayer".into()));
+    assert_eq!(bar_for(&state, false, false), shortcuts::BAR_CUESTIONARIO);
+    state.form = chat::FormKeys::Hidden;
+    assert!(!matches!(paste_text(&mut state, "los de ayer"), Action::FormPaste(_)));
+    assert_ne!(bar_for(&state, false, false), shortcuts::BAR_CUESTIONARIO);
+}

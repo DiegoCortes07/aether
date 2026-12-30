@@ -194,3 +194,10 @@ fn the_bang_prefix_and_its_ctrl_c_are_in_the_table() {
     assert!(listed("!", ENTRADA) && listed("!", RADAR), "typed first in the input it runs a line; in the radar it opens the Bandeja");
     assert!(SHORTCUTS.iter().any(|s| s.keys == "Ctrl+C" && s.context == ENTRADA && s.about.contains("comando «!»")));
 }
+
+#[test]
+fn the_keys_of_aethers_questions_are_in_the_table() {
+    for keys in ["↑ / ↓", "1 – 4", "Espacio", "Enter", "← / →", "letras", "clic", "Esc", "Ctrl+X"] {
+        assert!(listed(keys, CUESTIONARIO), "{keys} is missing from «{CUESTIONARIO}»");
+    }
+}

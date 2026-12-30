@@ -1,5 +1,6 @@
-use super::{cells, theme, Sent, TEXT, USER_BG};
-use ratatui::style::Style;
+use super::{cells, last, theme, Sent, TEXT, USER_BG};
+use crate::aether::questionnaire::BETWEEN;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 /// Rows of a message of the user's that are always read. Past them the rest folds, unless it is a single row: the label
@@ -67,7 +68,7 @@ pub(super) fn user(sent: &Sent, inner: usize, expanded: bool) -> User {
         let mut spans = Vec::new();
         if quoted { spans.push(Span::styled(QUOTE, surface.fg(theme::LAVENDER))); }
         let ink = if quoted { surface.fg(theme::NEUTRAL) } else { surface };
-        spans.extend(line.spans.into_iter().map(|span| Span::styled(span.content.into_owned(), ink)));
+        spans.extend(line.spans.into_iter().map(|span| Span::styled(span.content.into_owned(), ink.patch(span.style))));
         rows.push(row(at, spans));
     }
     let fold = label.map(|label| {
@@ -85,15 +86,7 @@ const QUOTE: &str = "│ ";
 /// The words of a message in rows of `width` cells, each with whether it is quoted, and the label that folds or opens
 /// the ones past `VISIBLE_USER_ROWS`.
 fn body(sent: &Sent, width: usize, expanded: bool) -> (Vec<(Line<'static>, bool)>, Option<String>) {
-    let mut body = Vec::new();
-    for logical in sent.text.split('\n') {
-        let (text, quoted) = logical.strip_prefix("> ").map_or((logical, false), |text| (text, true));
-        let quote = if quoted { QUOTE } else { "" };
-        body.extend(super::super::layout::wrap_editable(
-            &Line::from(Span::raw(text.to_owned())),
-            width.saturating_sub(cells(quote)).max(1),
-        ).into_iter().map(|(_, row)| (row, quoted)));
-    }
+    let mut body = answers(&sent.text, width).unwrap_or_else(|| words(&sent.text, width));
     if body.is_empty() { body.push((Line::default(), false)); }
     let hidden = Some(body.len().saturating_sub(VISIBLE_USER_ROWS)).filter(|rows| *rows > 1).unwrap_or(0);
     if hidden > 0 && !expanded { body.truncate(VISIBLE_USER_ROWS); }
@@ -102,6 +95,37 @@ fn body(sent: &Sent, width: usize, expanded: bool) -> (Vec<(Line<'static>, bool)
         super::tool_cell_clip(&words, width)
     });
     (body, label)
+}
+
+/// The lines of `text`, wrapped, each row with whether it is quoted.
+fn words(text: &str, width: usize) -> Vec<(Line<'static>, bool)> {
+    let mut rows = Vec::new();
+    for logical in text.split('\n') {
+        let (text, quoted) = logical.strip_prefix("> ").map_or((logical, false), |text| (text, true));
+        let quote = if quoted { QUOTE } else { "" };
+        rows.extend(super::super::layout::wrap_editable(
+            &Line::from(Span::raw(text.to_owned())),
+            width.saturating_sub(cells(quote)).max(1),
+        ).into_iter().map(|(_, row)| (row, quoted)));
+    }
+    rows
+}
+
+/// The answers to a form of AETHER's (`questionnaire::BETWEEN`) as rows of `width` cells: what each one is about in a
+/// column of its own. `None` for any other message, or with no room for two columns.
+fn answers(text: &str, width: usize) -> Option<Vec<(Line<'static>, bool)>> {
+    let pairs = text.lines().map(|line| line.split_once(BETWEEN)).collect::<Option<Vec<_>>>()?;
+    let name = pairs.iter().map(|(topic, _)| cells(topic)).max()? + 3;
+    let room = width.checked_sub(name).filter(|room| *room >= 12)?;
+    let mut rows = Vec::new();
+    for (topic, answer) in pairs {
+        for (at, words) in last::wrap(answer, room).into_iter().enumerate() {
+            let topic = if at == 0 { topic } else { "" };
+            let quiet = Span::styled(format!("{topic}{}", " ".repeat(name - cells(topic))), Style::new().fg(theme::NEUTRAL));
+            rows.push((Line::from(vec![quiet, Span::styled(words, Style::new().add_modifier(Modifier::BOLD))]), false));
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 /// Cells before the words of a message headed by the prompt: the margin and the prompt itself, so they start where the
@@ -134,7 +158,7 @@ pub(super) fn prompted(sent: &Sent, inner: usize, expanded: bool, band: bool) ->
         let mut spans = Vec::new();
         if quoted { spans.push(Span::styled(QUOTE, ground.fg(theme::LAVENDER))); }
         let ink = if quoted { ground.fg(theme::NEUTRAL) } else { ground };
-        spans.extend(line.spans.into_iter().map(|span| Span::styled(span.content.into_owned(), ink)));
+        spans.extend(line.spans.into_iter().map(|span| Span::styled(span.content.into_owned(), ink.patch(span.style))));
         rows.push(row(rows.is_empty(), spans));
     }
     let fold = label.map(|label| {
