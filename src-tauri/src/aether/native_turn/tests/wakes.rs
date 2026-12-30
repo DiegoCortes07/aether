@@ -113,6 +113,53 @@ fn what_it_proposes_waits_for_a_card_and_a_yes_goes_on_with_the_request() {
     assert!(chat.turns()[before].1.contains(&format!("Lo que había pedido{}{ASK}", crate::aether::questionnaire::BETWEEN)), "{}", chat.turns()[before].1);
 }
 
+/// The real MCP host and shell, with only the provider scripted. Completion is evidence for the next
+/// turn, never permission for the correction it proposes.
+#[test]
+fn native_operation_retries_on_its_own_turn_but_waits_for_a_new_exact_approval() {
+    let place = Arc::new(OnceLock::<String>::new());
+    let root = place.clone();
+    let (r, chat) = chat(move |turn, mcp| {
+        let command = match turn {
+            1 if cfg!(windows) => "[Console]::Error.WriteLine('fixture-missing'); exit 9",
+            1 => "echo fixture-missing >&2; exit 9",
+            2 if cfg!(windows) => "Set-Content result.txt 'fixture-ready'; Get-Content result.txt",
+            2 => "echo fixture-ready > result.txt && cat result.txt",
+            _ => return answer("Resultado comprobado."),
+        };
+        let (text, _) = mcp.call("run_operation", json!({"folder":root.get().unwrap(), "command":command}));
+        answer(&text)
+    });
+    let folder = crate::aether::dispatch::worktree_tests::temp_repo();
+    let path = folder.repo.join("result.txt");
+    place.set(folder.repo.to_string_lossy().into_owned()).unwrap();
+    r.memory.aether_add_root(&folder.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled:true, edits:true, ..Default::default() }, 3).unwrap();
+    r.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    let _console = r.aether.console_events();
+    let goal = "Prepara el resultado local y comprueba el valor";
+    r.aether.say(goal).unwrap();
+    for (i, marker) in ["fixture-missing", "fixture-ready"].iter().enumerate() {
+        assert_eq!(pending_op(&r), Some("aether_operation"), "step {i}");
+        assert!(!path.exists());
+        let reply = r.aether.say(crate::aether::MAX_PHRASE).unwrap().reply;
+        assert!(reply.contains("/processes"), "{reply}");
+        let timeout = std::time::Instant::now() + Duration::from_secs(20);
+        while !r.aether.wake_due() {
+            assert!(std::time::Instant::now() < timeout, "no operation receipt: {i}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        r.aether.wake().unwrap();
+        let turns = chat.turns();
+        assert_eq!(turns.len(), i + 2);
+        let (_, input) = &turns[i + 1];
+        assert!(input.contains(goal) && input.contains(*marker) && input.contains(WAKE));
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap().trim(), "fixture-ready");
+    assert_eq!(pending_op(&r), None);
+    rests(&r, "a receipt cannot be replayed");
+}
+
 /// Autonomy covers what the user asks for in a turn of their own, never what one that opened alone thinks of.
 #[test]
 fn it_asks_even_for_what_autonomy_lets_pass() {

@@ -624,6 +624,10 @@ const PLAN_MUTATING_RULE_PREFIXES: &[&str] = &[
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
     "- A plan with managedRestriction is not permission to integrate",
     "- To run a server or build use project_process directly.",
+    "- Act directly on everyday requests.",
+    "- Treat command output as evidence,",
+    "- Inspect background_status before proposing stop_process",
+    "- For a Git conflict, inspect the actual state",
     "- Never prepare a server, build, branch switch or pull with git_status",
     "- Requested local Git changes, git-only projects included:",
     "- Manual merge of named local branches, git-only included:",
@@ -833,6 +837,27 @@ mod schema_tests {
                     assert!(schema["type"] == "string" && values.as_array().is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string)), "{path}");
                 }
                 if path.contains('.') { assert!(schema["description"].as_str().is_some_and(|d| d.len() > 3), "{path} has no description"); }
+            }
+        }
+    }
+
+    #[test]
+    fn operations_are_declared_for_chat_but_never_plan_mode() {
+        let catalog = tools_for(false, "");
+        let operation = tool(&catalog, "run_operation");
+        let stop = tool(&catalog, "stop_process");
+        assert_eq!(stop["inputSchema"]["required"], json!(["id"]));
+        assert_eq!(stop["annotations"]["readOnlyHint"], false);
+        assert!(!tools_for(true, "").iter().any(|t| t["name"] == "stop_process"));
+        assert_eq!(operation["inputSchema"]["required"], json!(["folder", "command"]));
+        assert_eq!(operation["inputSchema"]["properties"]["purpose"]["type"], "string");
+        assert_eq!(operation["annotations"]["readOnlyHint"], false);
+        assert!(!tools_for(true, "").iter().any(|t| t["name"] == "run_operation"));
+        assert!(turn_tools_for(false, "").iter().any(|t| t["name"] == "run_operation"));
+        for engine in crate::assistant::registry::IDS {
+            let rules = turn_rules_for(engine);
+            for name in ["run_operation", "stop_process", "project_process", "cloud_machine", "dispatch_mission"] {
+                assert!(rules.contains(name), "{engine} omitted {name}");
             }
         }
     }

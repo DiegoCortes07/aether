@@ -39,9 +39,9 @@ fn is_means(op: &Op, request: &str) -> bool {
     let request = request.to_lowercase();
     let asks_for = |words: &[&str]| words.iter().any(|w| request.contains(w));
     match op {
-        Op::WorktreeRead { .. } | Op::McpCall(_) | Op::Edit(_) | Op::EditsOn => true,
+        Op::WorktreeRead { .. } | Op::McpCall(_) | Op::Edit(_) | Op::EditsOn | Op::Operation(_) => true,
         Op::AddRoot { .. } => !asks_for(&ADD_FOLDER),
-        Op::Run(_) => asks_for(&FIX) || !asks_for(&RUN_CHECK),
+        Op::Run(_) => asks_for(&FIX) || !asks_for(&RUN_CHECK) || super::processes::delegate_on_failure(&request),
         _ => false,
     }
 }

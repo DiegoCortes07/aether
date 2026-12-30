@@ -24,6 +24,11 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::PushInitial { .. } => vec!["Tu código sale de este equipo y lo ve quien tenga acceso al repositorio."],
         Op::Publish(_) => vec!["Los commits salen de este equipo y los ve quien tenga acceso al repositorio."],
         Op::Process(plan) => plan.consequences(),
+        Op::StopProcess(_) => vec!["Se pedirá detener solo este proceso. Los cambios ya aplicados no se deshacen."],
+        Op::Operation(_) => vec![
+            "Se ejecutará con tu usuario, sin aislamiento de archivos ni de red. Puede afectar a otras carpetas o servicios.",
+            "El modelo recibirá la salida resumida. /undo no deshace los efectos de un comando.",
+        ],
         Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) => vec![GOES_ON],
         // With nobody to wait for, it starts at once.
         Op::ScheduleIntegration(s) if s.waiting_on.is_empty() => vec![GOES_ON],

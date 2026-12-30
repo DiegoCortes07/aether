@@ -47,7 +47,7 @@ pub(super) fn classify(text: &str) -> Destination {
 
 pub(super) fn blocks_tool(destination: Destination, tool: &str) -> bool {
     match tool {
-        "project_process" | "run_command" => destination != Destination::Local,
+        "project_process" | "run_command" | "run_operation" => destination != Destination::Local,
         "cloud_machine" => destination != Destination::Cloud,
         _ => false,
     }

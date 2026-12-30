@@ -29,6 +29,7 @@ mod status_brief;
 mod web_research_tests;
 mod process_tests;
 mod wait_tests;
+mod operations;
 mod web_research_intent_tests;
 mod web_research_answer_tests;
 mod web_research_chat_tests;

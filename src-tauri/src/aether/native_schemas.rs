@@ -408,6 +408,18 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("message", text("Single-line commit message, required only for git commit")),
             ("after", one_of(&["continue", "leave"], "continue (default) when the user asked for something that comes after it, so that you go on once a server answers or the process ends; leave when they only asked to start it, so that it stays on its own and only its state shows in the chat")),
         ]),
+        "stop_process" => ("Requests written approval to stop one running chat job owned by this conversation. Inspect background_status first. Never use OS PIDs or cloud IDs.", &["id"], vec![
+            ("id", text("Exact active process identifier such as p1.")),
+        ]),
+        "run_operation" => ("Proposes a general local operation, not limited to recipes or Git. Requires the user's written approval of the exact command. Use for installation, configuration or troubleshooting when no dedicated tool fits. Never bypass a refusal. Inspect the result, correct errors and verify the goal.", &["folder", "command"], vec![
+            ("folder", text("Absolute existing working directory in the user's authorized roots.")),
+            ("command", text(if cfg!(windows) {
+                "One non-interactive Windows PowerShell command. No secrets or prompts."
+            } else {
+                "One non-interactive /bin/sh command. No secrets or prompts."
+            })),
+            ("purpose", text("Short explanation of the intended effect.")),
+        ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full or an allowed check such as cargo test. Only for an explicit one-time local build in a git-only project: build (the project's .aether/project.json build.steps).")),

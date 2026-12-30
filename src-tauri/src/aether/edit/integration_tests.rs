@@ -657,7 +657,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
 }
 
 #[test]
-fn autonomy_t3_second_failed_check_continues_to_confirmation() {
+fn autonomy_t3_second_failed_check_continues_to_confirmation_when_delegation_was_requested() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -673,7 +673,7 @@ fn autonomy_t3_second_failed_check_continues_to_confirmation() {
     rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
     rig.aether.say("Verifica").unwrap();
     assert!(rig.aether.say("sí").unwrap().reply.contains("verificación fallida:"));
-    rig.aether.say("Verifica otra vez").unwrap();
+    rig.aether.say("Verifica otra vez y si falla crea un agente").unwrap();
     rig.clear_events();
     rig.aether.say("sí").unwrap();
     assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff") && what.contains("verification_failed")));
@@ -1237,6 +1237,27 @@ fn a_check_that_fails_on_the_way_to_a_fix_goes_on_with_it_and_one_that_was_the_r
         assert_eq!(rig.prompts().len(), turns, "{asked}: {reply}");
         if turns == 2 { assert!(rig.prompts()[1].contains(asked) && rig.prompts()[1].contains("tool: run_command -> done") && reply.contains("lo corrijo ahora"), "{reply}"); }
     }
+}
+
+#[test]
+fn a_second_failed_check_can_inform_the_next_step_without_forcing_a_mission() {
+    let rig = setup_rig(&[], true);
+    rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
+    let check = run_call_json(&rig.repo, "node --test");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![
+        check.clone(), check, r#"{"say":"Falló dos veces. Voy a revisar la configuración."}"#.into(),
+    ]);
+    let goal = "Arregla los tests tú mismo";
+    rig.aether.say(goal).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(rig.aether.question_expires().is_some());
+    let answer = rig.aether.say("sí").unwrap().reply;
+    let prompts = rig.prompts();
+    let last = prompts.last().unwrap();
+    assert!(last.contains(goal) && last.contains("verification_failed"), "{answer}");
+    assert!(!last.contains("The second verification failed. Propose dispatch_mission"));
+    assert!(answer.contains("revisar la configuración") && rig.aether.question_expires().is_none(), "{answer}");
+    assert!(!rig.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_dispatch_mission"));
 }
 
 // A spoken yes never turns them on, and neither does one given after plan mode came on.

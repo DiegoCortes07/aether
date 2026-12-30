@@ -57,6 +57,8 @@ pub(super) struct Origin {
 }
 
 impl Origin {
+    pub(super) fn request(&self) -> &str { &self.request }
+
     /// The same place, for something the user asked for in other words than their last ones.
     pub(super) fn about(self, request: &str) -> Self { Self { request: line(request, REQUEST_CHARS), ..self } }
 

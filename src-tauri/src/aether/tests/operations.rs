@@ -1,0 +1,208 @@
+use super::*;
+use dispatch::worktree_tests::temp_repo;
+
+fn operation(folder: &std::path::Path, command: &str) -> String {
+    serde_json::json!({"calls":[{"tool":"run_operation","args":{
+        "folder":folder, "command":command, "purpose":"Comprobar la configuración local"
+    }}]}).to_string()
+}
+
+#[test]
+fn an_explicit_agent_request_does_not_end_in_instructions_for_the_user() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([
+        r#"{"say":"Puedes consultar la versión tú mismo."}"#.into(),
+        start_call(&folder, "comprueba la versión"),
+    ]);
+    let out = b.aether.say("Crea un agente para comprobar la versión").unwrap();
+    assert!(out.reply.contains("iniciar claude en "), "{}", out.reply);
+    assert_eq!(b.seq.prompts.lock().unwrap().len(), 2);
+    assert!(b.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_stop_request_is_only_a_proposal_until_the_owner_confirms() {
+    let r = rig(&[r#"{"calls":[{"tool":"stop_process","args":{"id":"p1"}}]}"#], none());
+    r.aether.bind_conversation("owner");
+    let _console = r.aether.console_events();
+    let task = r.aether.processes.register_for(processes::Kind::Server, "Servidor de pruebas".into(), None, Some("owner".into())).unwrap();
+    let out = r.aether.say("Termina el trabajo que bloquea la prueba").unwrap();
+    assert!(r.aether.question_expires().is_some() && out.reply.contains("p1"), "{}", out.reply);
+    assert!(!task.stopping());
+    r.aether.say("sí").unwrap();
+    assert!(task.stopping());
+}
+
+#[test]
+fn mandatory_delegation_cannot_be_replaced_by_a_direct_operation() {
+    let repo = temp_repo();
+    let r = rig(&[], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("delegate");
+    for request in ["Crea un agente para comprobar la versión", "Implementa un sistema completo desde cero"] {
+        for (tool, command) in [("run_operation", "echo not-delegation"), ("project_process", "git switch main"), ("run_command", "cargo check")] {
+            let call = Call { tool: tool.into(), args: serde_json::json!({"folder":repo.repo, "command":command}) };
+            let outcome = r.aether.dispatch_call(&call, request, None, None, 4000, None);
+            assert!(matches!(outcome, ToolOutcome::Result(text) if text.contains("dispatch_mission")), "{request}: {tool}");
+            assert!(r.aether.question_expires().is_none());
+        }
+    }
+}
+
+#[test]
+fn an_operation_rechecks_local_authority_at_confirmation_including_nested_git_only_paths() {
+    for restriction in ["edits", "plan", "git-only"] {
+        let repo = temp_repo();
+        let sub = repo.repo.join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let r = rig(&[&operation(&sub, "echo no > unauthorized.txt"), r#"{"say":"ok"}"#],
+            AutonomySettings { enabled: true, edits: true, ..none() });
+        save_root(&r, &repo.root);
+        r.aether.bind_conversation("guard");
+        let proposal = r.aether.say("Guarda el resultado local").unwrap().reply;
+        assert!(r.aether.question_expires().is_some(), "{restriction}: {proposal}");
+        match restriction {
+            "edits" => { r.aether.set_edits_enabled(false).unwrap(); }
+            "plan" => { r.aether.set_plan_mode(true); }
+            _ => { r.memory.cloud_enable_for_test(&repo.repo); }
+        }
+        r.aether.say(MAX_PHRASE).unwrap();
+        assert!(!sub.join("unauthorized.txt").exists(), "{restriction}");
+        assert!(!r.memory.audit_list(20).iter().any(|row| row.action_kind == "aether_operation" && row.execution_status == "ok"));
+    }
+}
+
+#[test]
+fn a_non_git_folder_can_run_an_approved_operation_after_edits_are_enabled() {
+    let repo = temp_repo();
+    let folder = repo.root.join("non-repo");
+    std::fs::create_dir(&folder).unwrap();
+    let change = if cfg!(windows) { "Set-Content result.txt 'ready'; Get-Content result.txt" }
+        else { "echo ready > result.txt && cat result.txt" };
+    let request = operation(&folder, change);
+    let r = rig(&[&request, &request, r#"{"say":"Se guardó el resultado."}"#], AutonomySettings { enabled: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("non-git");
+    let goal = "Guarda el resultado y comprueba su valor";
+    r.aether.say(goal).unwrap();
+    assert!(r.aether.question_expires().is_some());
+    let proposal = r.aether.say("sí").unwrap().reply;
+    assert!(r.aether.edits_enabled() && r.aether.question_expires().is_some(), "{proposal}");
+    assert!(!folder.join("result.txt").exists());
+    let answer = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert!(answer.contains("Se guardó el resultado."), "{answer}");
+    assert_eq!(std::fs::read_to_string(folder.join("result.txt")).unwrap().trim(), "ready");
+    assert!(r.prompts().last().is_some_and(|p| p.contains(goal) && p.contains("código 0")));
+}
+
+#[test]
+fn an_operation_needs_its_exact_card_and_a_denial_launches_nothing() {
+    let repo = temp_repo();
+    let command = "echo operation-result > origin.txt";
+    let proposal = operation(&repo.repo, command);
+    let r = rig(&[&proposal], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("tui");
+    let ask = r.aether.say("Guarda el diagnóstico local en origin.txt").unwrap().reply;
+    assert!(r.aether.question_expires().is_some(), "{ask}");
+    assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { parts, .. }
+        if parts.iter().any(|p| p.text.contains(command)))), "{ask}");
+    let path = repo.repo.join("origin.txt");
+    assert!(!path.exists());
+    r.aether.say("sí").unwrap();
+    assert!(r.aether.question_expires().is_some() && !path.exists());
+    r.aether.say("no").unwrap();
+    assert!(r.aether.question_expires().is_none() && !path.exists());
+}
+
+#[test]
+fn the_original_goal_survives_an_error_a_changed_command_and_a_fresh_confirmation() {
+    let repo = temp_repo();
+    let first = if cfg!(windows) {
+        "[Console]::Error.WriteLine('fixture-missing-setting'); exit 9"
+    } else {
+        "echo fixture-missing-setting >&2; exit 9"
+    };
+    let retry = if cfg!(windows) {
+        "Set-Content local.ini 'speed=7'; Get-Content local.ini"
+    } else {
+        "echo 'speed=7' > local.ini && cat local.ini"
+    };
+    let r = rig(&[
+        &operation(&repo.repo, first), &operation(&repo.repo, retry),
+        r#"{"say":"La velocidad quedó en 7."}"#,
+    ], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("fix");
+    let goal = "Configura la velocidad local y comprueba el valor final";
+    r.aether.say(goal).unwrap();
+    let observed = r.aether.say(MAX_PHRASE).unwrap().reply;
+    let prompts = r.prompts();
+    assert!(prompts.last().is_some_and(|p| p.contains(goal) && p.contains("fixture-missing-setting")), "{observed}");
+    let path = repo.repo.join("local.ini");
+    assert!(r.aether.question_expires().is_some() && !path.exists());
+    let answer = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert!(answer.contains("velocidad quedó en 7"), "{answer}");
+    assert!(r.prompts().last().is_some_and(|p| p.contains(goal) && p.contains("speed=7")));
+    assert_eq!(std::fs::read_to_string(path).unwrap().trim(), "speed=7");
+    let audit = r.memory.audit_list(20);
+    let mut operations = audit.iter().filter(|a| a.action_kind == "aether_operation").collect::<Vec<_>>();
+    operations.sort_by_key(|a| a.timestamp);
+    assert_eq!(operations.iter().map(|a| a.execution_status.as_str()).collect::<Vec<_>>(), ["failed", "ok"]);
+    assert!(operations.iter().all(|a| a.approved_by_user && !a.payload.contains("speed=7")));
+    assert!(!audit.iter().any(|a| a.action_kind == "aether_dispatch_mission"));
+}
+
+#[test]
+fn a_terminal_operation_wakes_only_its_own_chat_with_the_error_and_not_a_new_user_message() {
+    let repo = temp_repo();
+    let command = if cfg!(windows) { "[Console]::Error.WriteLine(('x' * 6000) + 'fixture-port-taken'); exit 5" }
+        else { "printf '%06000dfixture-port-taken\\n' 0 >&2; exit 5" };
+    let r = rig(&[&operation(&repo.repo, command), r#"{"say":"El puerto está ocupado."}"#],
+        AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    let _console = r.aether.console_events();
+    r.aether.bind_conversation("port");
+    let goal = "Diagnostica el puerto de la aplicación";
+    r.aether.say(goal).unwrap();
+    let started = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert!(started.contains("/processes"), "{started}");
+    let limit = std::time::Instant::now() + Duration::from_secs(15);
+    while !r.aether.wake_due() {
+        assert!(std::time::Instant::now() < limit, "no completion");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let users = || r.aether.history().into_iter().filter(|t| t.role == "user").count();
+    let before = users();
+    assert_eq!(r.aether.wake().unwrap().reply, "El puerto está ocupado.");
+    assert_eq!(before, users());
+    assert!(r.prompts().last().is_some_and(|p| p.contains(goal) && p.contains("fixture-port-taken") && p.contains(waits::WAKE)));
+    assert!(!r.aether.wake_due());
+}
+
+#[test]
+fn killing_an_operation_suppresses_the_retry_and_releases_the_process_slot() {
+    let repo = temp_repo();
+    let command = if cfg!(windows) { "Start-Sleep 30; Set-Content late.txt late" }
+        else { "sleep 30; echo late > late.txt" };
+    let r = rig(&[&operation(&repo.repo, command)], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    let _console = r.aether.console_events();
+    r.aether.bind_conversation("kill");
+    r.aether.say("Espera para guardar el resultado").unwrap();
+    let started = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert!(started.contains("/kill p1"), "{started}");
+    assert!(r.aether.say("/processes").unwrap().reply.contains("p1"));
+    assert!(r.aether.say("/kill p1").unwrap().reply.contains("Deteniendo"));
+    let limit = std::time::Instant::now() + Duration::from_secs(15);
+    while r.aether.process_indicator().is_some() {
+        assert!(std::time::Instant::now() < limit, "command was not cancelled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!repo.repo.join("late.txt").exists());
+    assert!(!r.aether.wake_due() && r.prompts().len() == 1);
+    assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_operation" && a.execution_status == "failed"));
+}
