@@ -151,7 +151,7 @@ pub(super) fn automatic(name: &str) -> bool {
 impl Aether {
     pub(super) fn propose_batch(&self, outer: &Call, user: &str, profile: Option<&str>, budget: usize, original: Option<&str>) -> ToolOutcome {
         let calls = match calls(outer) { Ok(c) => c, Err(why) => return self.refuse(TOOL, why) };
-        let order = super::dispatch::router::fold(user);
+        let order = super::dispatch::router::fold(&super::questionnaire::chosen(user));
         if ["por separado", "uno por uno", "una por una"].iter().any(|s| order.contains(*s)) {
             return self.refuse(TOOL, "el usuario pidió decisiones separadas");
         }

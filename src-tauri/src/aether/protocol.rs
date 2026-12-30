@@ -72,12 +72,15 @@ pub fn suggested(suggestions: &[String]) -> Vec<String> {
 fn kept(labels: &[String], most: usize, chars: usize) -> Vec<String> {
     labels.iter()
         .take(most)
-        .map(|label| {
-            let visible: String = final_answer(label).chars().filter(|c| !invisible(*c)).collect();
-            crate::assistant::clean(&visible, chars)
-        })
+        .map(|label| plain(label, chars))
         .filter(|label| !label.is_empty() && !matches!(parse_answer(label), Answer::Yes | Answer::Phrase))
         .collect()
+}
+
+/// A short text of the model's as a screen may draw it: one line, no control or invisible characters, `chars` at most.
+pub(super) fn plain(text: &str, chars: usize) -> String {
+    let visible: String = final_answer(text).chars().filter(|c| !invisible(*c)).collect();
+    crate::assistant::clean(&visible, chars)
 }
 
 /// A character that shows nothing by itself and changes how its neighbours are drawn or ordered: the zero-width

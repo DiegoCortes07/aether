@@ -3511,3 +3511,64 @@ fn the_line_of_a_machine_installer_is_a_command_and_not_a_message() {
     s.paste("¿qué hace aether-vm1:?");
     assert_eq!(s.handle(key(K::Enter)), Action::Submit("¿qué hace aether-vm1:?".into()));
 }
+
+// ---------- rule 27: the form of AETHER's questions ----------
+
+fn answering(form: FormKeys) -> State {
+    let mut s = typing();
+    s.form = form;
+    s
+}
+
+#[test]
+fn an_open_form_takes_the_plain_keys_of_an_empty_input_and_leaves_the_rest() {
+    for code in [K::Enter, K::Esc, K::Up, K::Down, K::Left, K::Right, K::Backspace, K::Char(' '), K::Char('2'), K::Char('q'), K::Char('/')] {
+        assert_eq!(answering(FormKeys::Open).handle(key(code)), Action::Form(key(code)), "{code:?}");
+    }
+    let mut s = answering(FormKeys::Open);
+    s.merge_activity = true;
+    assert_eq!(s.handle(key(K::Left)), Action::Form(key(K::Left)), "before the pinned activity");
+    s.question = Question::Plain;
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Focus)];
+    assert_eq!(s.handle(ch('1')), Action::Form(ch('1')), "before the selector's digits");
+    assert_eq!(answering(FormKeys::Open).handle(ev(K::Char('x'), M::CONTROL, Kind::Press)), Action::CancelTurn);
+    assert!(!matches!(answering(FormKeys::Open).handle(key(K::F(1))), Action::Form(_)));
+    assert!(!matches!(answering(FormKeys::Open).handle(ctrl_c()), Action::Form(_)));
+    assert!(!matches!(answering(FormKeys::Open).handle(key(K::PageUp)), Action::Form(_)));
+}
+
+#[test]
+fn a_message_being_written_goes_on_unless_the_form_was_clicked() {
+    let mut s = typing();
+    type_str(&mut s, "hola");
+    s.form = FormKeys::Open;
+    assert_eq!(s.handle(ch('!')), Action::Redraw);
+    assert_eq!(s.input, "hola!");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola!".into()));
+    let mut s = typing();
+    type_str(&mut s, "hola");
+    s.form = FormKeys::Taken;
+    assert_eq!(s.handle(ch('2')), Action::Form(ch('2')));
+    assert_eq!(s.input, "hola", "the draft is still there");
+}
+
+#[test]
+fn a_hidden_form_only_takes_enter_on_an_empty_line_and_one_not_seen_yet_takes_nothing() {
+    assert_eq!(answering(FormKeys::Hidden).handle(key(K::Enter)), Action::Form(key(K::Enter)));
+    let mut s = answering(FormKeys::Hidden);
+    assert_eq!(s.handle(ch('a')), Action::Redraw);
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("a".into()));
+    let mut s = answering(FormKeys::None);
+    assert_eq!(s.handle(ch('2')), Action::Redraw);
+    assert_eq!(s.input, "2");
+}
+
+#[test]
+fn the_form_takes_no_key_outside_the_input_and_no_line_break_of_a_paste() {
+    let mut radar = State::default();
+    radar.form = FormKeys::Open;
+    assert!(!matches!(radar.handle(key(K::Down)), Action::Form(_)));
+    let mut s = answering(FormKeys::Open);
+    s.burst_break = true;
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+}

@@ -2,7 +2,7 @@
 //! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
 //! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
 use super::{
-    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, page_brake, protocol, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, page_brake, protocol, questionnaire, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
     MAX_STEPS,
 };
 use serde_json::{json, Value};
@@ -28,18 +28,22 @@ const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents
 /// The prefetch data line in a native turn's words: the model has functions, so it is told to use them for what the data lacks.
 const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: call your tools for anything it does not hold.\n";
 
+/// The questions a request with several readings needs answered first (`questionnaire.rs`). It changes nothing either, but
+/// the turn ends on it: no other call runs after it.
+pub(crate) const ASK_USER: &str = "ask_user";
+
 /// The tools that change nothing: the answer's choices, the plan the user sees (S5) and the replies the user could write
 /// next. They exist in plan mode too.
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 
-/// Whether `name` is an effect-free presentation tool (`offer_options` / `propose_tasks` / `suggest_replies`), with or
+/// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies`), with or
 /// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
 /// user-facing answer, not an intermediate tool-search note.
 pub(crate) fn is_presentation_tool(name: &str) -> bool {
     let bare = name.strip_prefix("mcp__aether__").unwrap_or(name);
-    matches!(bare, OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES)
+    matches!(bare, ASK_USER | OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES)
 }
 
 /// Combines substantive assistant text emitted alongside `offer_options`/`propose_tasks` (`preserved`) with the
@@ -369,6 +373,9 @@ struct TurnTools {
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
+    /// What `ask_user` collected: shown after the answer. Once there is one, only another question or the list of what is
+    /// left goes through (`dispatch`): whatever else the model calls would be done before the user decides.
+    questions: Mutex<Vec<questionnaire::Question>>,
     /// What `suggest_replies` collected: shown after the answer (and its options), never before.
     suggestions: Mutex<Vec<String>>,
     /// The plan mode the last `tools/list` (or notification) was built for.
@@ -445,7 +452,41 @@ impl TurnTools {
                 },
                 "annotations": {"readOnlyHint": true},
             }),
+            json!({
+                "name": ASK_USER,
+                "description": format!("Pregunta al usuario antes de suponer, con un cuestionario. Úsala cuando su petición, con lo que ya sabes y lo que puedes consultar, todavía admite varias lecturas que llevan a resultados distintos: qué alcance, qué formato, a qué se refiere, qué conservar o borrar. Llámala antes de actuar, de lanzar un agente o de escribir su encargo. Una pregunta por decisión, todas en una sola llamada ({} como mucho), con {} a {} opciones concretas y lo que implica cada una; la que recomiendas, primero. No la uses para lo que puedes averiguar con tus herramientas, lo que el usuario ya dijo, el orden de tus pasos, un detalle menor (elígelo y dilo) ni para pedir permiso: eso lo hace la tarjeta de confirmación. El usuario puede además escribir otra respuesta o dejarte decidir. Sus respuestas llegan en su siguiente mensaje: después de llamarla, termina con una o dos frases.", questionnaire::MAX_QUESTIONS, questionnaire::MIN_CHOICES, questionnaire::MAX_CHOICES),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"questions": {"type": "array", "items": questionnaire::schema(), "maxItems": questionnaire::MAX_QUESTIONS, "description": "Las preguntas, primero la que más condiciona a las demás"}},
+                    "required": ["questions"],
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
         ]
+    }
+
+    /// Records the questions the turn ends on. Several calls of one turn add up to one form.
+    fn ask_user(&self, args: &Value) -> (String, bool) {
+        // A turn that only finishes something already decided (a second agent, a search, a failed check) asks nothing new.
+        if self.delegation_only.is_some() || !matches!(self.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnlyOnly | backlog::OwnedToolGate::PairNoMoreLaunches) {
+            return (format!("refused: {ASK_USER} no se usa en este paso: termina con lo que tienes."), true);
+        }
+        // What a web page says must not come back as the user's own words.
+        if self.aether.web_tainted() {
+            return ("refused: La consulta web cierra el cuestionario en este turno. Pregunta en tu mensaje.".into(), true);
+        }
+        // The answers come in a turn that no longer carries the messages the user selected.
+        if self.aether.thread.portable.has_selection() {
+            return ("refused: Este turno lleva mensajes elegidos por el usuario. Pregunta en tu mensaje.".into(), true);
+        }
+        let asked = match questionnaire::Question::list(args) { Ok(asked) => asked, Err(why) => return (why, true) };
+        let mut form = self.questions.lock().unwrap_or_else(|e| e.into_inner());
+        let new: Vec<_> = asked.into_iter().filter(|q| form.iter().all(|old| old.text != q.text)).collect();
+        if form.len() + new.len() > questionnaire::MAX_QUESTIONS {
+            return (format!("{ASK_USER}: ya hay {} preguntas y caben {}. Termina tu turno con las que están.", form.len(), questionnaire::MAX_QUESTIONS), true);
+        }
+        form.extend(new);
+        (questionnaire::recorded(form.len()), false)
     }
 
     fn offer_options(&self, args: &Value) -> (String, bool) {
@@ -538,7 +579,7 @@ impl TurnTools {
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
         let mut names = native_tools::names_for(plan, extra);
         let split = native_tools::base_tools(plan).len().min(names.len());
-        names.splice(split..split, [OFFER_OPTIONS.to_owned(), SUGGEST_REPLIES.to_owned(), PROPOSE_TASKS.to_owned()]);
+        names.splice(split..split, [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER].map(str::to_owned));
         if !plan {
             if let Some(access) = window {
                 names.extend(super::computer::tools(access).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
@@ -658,9 +699,13 @@ impl TurnTools {
         if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
             return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
         }
+        if !matches!(name, ASK_USER | PROPOSE_TASKS) && !self.questions.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return (questionnaire::WAITS.to_owned(), false);
+        }
         match name {
             // Count a fabricated call against the normal budget without dispatching or storing its payload.
             research::INTENT => return (format!("refused: unknown tool {name}"), true),
+            ASK_USER => return self.ask_user(&args),
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             PROPOSE_TASKS => {
@@ -878,7 +923,8 @@ impl Aether {
         let cancel = Arc::new(AtomicBool::new(false));
         let initial_plan = if !input.remaining_steps.is_empty() {
             backlog::PlanTracker::from_steps(input.remaining_steps.clone())
-        } else if input.continuing {
+        } else if input.continuing || questionnaire::is_brief(input.user) {
+            // After a form, what the request still had came in `remaining_steps`: none means that nothing is left.
             backlog::PlanTracker::default()
         } else {
             backlog::PlanTracker::from_request(input.user)
@@ -895,7 +941,7 @@ impl Aether {
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
-            user: input.user.to_owned(),
+            user: questionnaire::chosen(input.user),
             original: original.map(str::to_owned),
             profile: input.profile.map(str::to_owned),
             delegation_only: input.delegation_only.map(Path::to_path_buf),
@@ -904,6 +950,7 @@ impl Aether {
             extra_catalogs: input.extra_catalogs.to_owned(),
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
+            questions: Mutex::new(Vec::new()),
             suggestions: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(input.gate.is_read_only_only() || self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
@@ -1045,6 +1092,7 @@ impl Aether {
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
         let suggestions = std::mem::take(&mut *host.suggestions.lock().unwrap_or_else(|e| e.into_inner()));
+        let questions = std::mem::take(&mut *host.questions.lock().unwrap_or_else(|e| e.into_inner()));
         let committed = std::mem::take(&mut *host.committed_answers.lock().unwrap_or_else(|e| e.into_inner()));
         let missing_agent = match &input.gate {
             backlog::OwnedToolGate::PairRecover(agent) => Some(agent),
@@ -1147,12 +1195,32 @@ impl Aether {
             let text = self.interrupt_turn(reason, &draft, &pending, &sources, false, false, input.save_transcript);
             if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
         };
+        // The questions are what this turn had to say. Only the words that lead to them were left, so a model that writes none,
+        // or a provider that fails there, does not cost the user the form.
+        if !questions.is_empty() && !stopped_by_user && result.is_err() {
+            if let Err(e) = &result {
+                if !matches!(e.code, "invalid_response" | "cancelled") { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
+            }
+            self.record_unanswered(input, started.elapsed());
+            let mut said = input.draft.lock().unwrap_or_else(|e| e.into_inner()).words();
+            if said.trim().is_empty() { said = questionnaire::LEAD.to_owned(); }
+            let left = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+            self.keep_for_the_answer(left.into_steps(), &said);
+            let said = super::unrun_note(said, &launches);
+            self.publish_tasks(Vec::new());
+            self.clear_offered_options();
+            self.state("hablando");
+            self.publish_turn_say_as(said.clone(), Some(&questionnaire::written(&said, &questions)), true, input.save_transcript);
+            self.open_form(questions, original.unwrap_or(input.user));
+            return NativeOutcome::Done(Ok(if committed.is_empty() { said } else { format!("{}\n\n{said}", committed.join("\n\n")) }));
+        }
         let dispatch_stop = host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).closed;
         if let Some(reason) = dispatch_stop.filter(|_| !stopped_by_user) {
             return NativeOutcome::Done(Ok(close(reason)));
         }
         let has_draft = !input.draft.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing;
+        // A turn that asks ends there by itself, whatever room it had left.
+        let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing.filter(|_| questions.is_empty());
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
         let claude_disconnect = input.engine == "claude"
@@ -1296,8 +1364,8 @@ impl Aether {
                 // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
-                let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left);
-                let chained = allow_nudge && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left) && questions.is_empty();
+                let chained = allow_nudge && questions.is_empty() && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst) {
@@ -1324,11 +1392,12 @@ impl Aether {
                         web_nudge: false,
                     };
                 }
-                let web_user = turn.and_then(|t| t.original).unwrap_or(input.user);
+                let web_user = questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user));
                 let no_other_tools = host.calls.load(Ordering::SeqCst) == 0
                     || (sources.is_empty() && committed.is_empty() && launches.is_empty()
                         && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty());
                 if allow_nudge
+                    && questions.is_empty()
                     && !input.continuing
                     && !web_nudged
                     && no_other_tools
@@ -1351,6 +1420,7 @@ impl Aether {
                     };
                 }
                 if web_nudged
+                    && questions.is_empty()
                     && no_other_tools
                     && !self.web_tainted()
                     && matches!(input.gate, backlog::OwnedToolGate::Normal)
@@ -1398,13 +1468,14 @@ impl Aether {
                     },
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
-                let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
-                let asks_back = said.contains('?') || !options.is_empty();
+                let mut said = if !answer.text.trim().is_empty() { answer.text }
+                    else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
+                let asks_back = said.contains('?') || !options.is_empty() || !questions.is_empty();
                 if asks_back && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
                 let brief = input.continuing && !asks_back && !backlog::is_substantive_pre_ask_answer(&said);
                 said = super::unrun_note(said, &launches);
-                if closing.is_none() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels() } else { remaining.owed_labels() }); }
+                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels() } else { remaining.owed_labels() }); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
@@ -1416,7 +1487,8 @@ impl Aether {
                     let text = self.finalize_web_reply(&protocol::final_answer(&sources.finish(&said, false, false)));
                     self.publish_tasks(Vec::new());
                     self.state("hablando");
-                    self.publish_turn_say(text.clone(), true, input.save_transcript);
+                    let kept = (!questions.is_empty()).then(|| questionnaire::written(&text, &questions));
+                    self.publish_turn_say_as(text.clone(), kept.as_deref(), true, input.save_transcript);
                     text
                 };
                 if input.save_transcript && (!ran_out || clean_completion) {
@@ -1428,6 +1500,12 @@ impl Aether {
                     return NativeOutcome::Done(Ok(if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }));
                 }
                 // What the answer leaves to the user to choose, right after the words it belongs to (chat-decision-selector S1b).
+                if !questions.is_empty() {
+                    // One thing to answer at a time: the form takes the place of options and suggestions.
+                    self.clear_offered_options();
+                    self.open_form(questions, original.unwrap_or(input.user));
+                    return NativeOutcome::Done(Ok(if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }));
+                }
                 if !options.is_empty() {
                     self.record_offered_options(&options);
                     self.emit(AetherEvent::Options { options });
@@ -1453,12 +1531,12 @@ impl Aether {
                 && matches!(input.gate, backlog::OwnedToolGate::Normal)
                 && !self.plan.load(Ordering::SeqCst)
                 && self.can_nudge_web_search()
-                && super::research::requires_explicit_web_call(turn.and_then(|t| t.original).unwrap_or(input.user))
+                && super::research::requires_explicit_web_call(questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user)))
                 && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Ask
                 && turn.is_some()
             => {
                 let t = turn.unwrap();
-                let web_user = t.original.unwrap_or(input.user);
+                let web_user = questionnaire::asked_for(t.original.unwrap_or(input.user));
                 let query = super::research::topic(web_user).or_else(|| {
                     let clean = crate::web_research::normalize_public_query(web_user);
                     (crate::assistant::redact(web_user) == web_user && super::research::validate_query(&clean).is_ok())

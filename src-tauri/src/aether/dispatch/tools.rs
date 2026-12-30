@@ -941,7 +941,7 @@ impl Aether {
         let trusted = original.or(user_request).or_else(||
             (authorization == crate::aether::LaunchAuthorization::Typed).then_some(typed_task.as_str()));
         request.web_policy = crate::aether::mission_web::current(
-            trusted.unwrap_or_default(), brief.as_ref().map_or("", |b| b.constraints.as_str()),
+            &crate::aether::questionnaire::chosen(trusted.unwrap_or_default()), brief.as_ref().map_or("", |b| b.constraints.as_str()),
         ).effective(self.plan_mode());
         let images = if explicit {
             Vec::new()

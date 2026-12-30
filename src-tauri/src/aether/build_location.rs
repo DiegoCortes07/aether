@@ -6,6 +6,15 @@ pub(super) const QUESTION: &str = "¿Llevo la compilación a la nube? También p
 pub(super) const CHOICE_OPTIONS: [&str; 3] = ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"];
 pub(super) const HANDOFF: &str = "If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.";
 
+/// Where the user wants the build of a request that a form may have completed (`questionnaire`): the last answer that
+/// names a place by itself, then their own request. The questions, which the model wrote, never decide.
+pub(super) fn classify_request(original: &str) -> Destination {
+    let named = |text: &str| Some(classify(text)).filter(|place| matches!(place, Destination::Local | Destination::Cloud));
+    let own = super::questionnaire::asked_for(original);
+    let all = super::questionnaire::chosen(original);
+    all[own.len()..].lines().rev().find_map(named).or_else(|| named(own)).unwrap_or_else(|| classify(&all))
+}
+
 pub(super) fn classify(text: &str) -> Destination {
     let folded = super::investigation_intent::fold(text);
     let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();

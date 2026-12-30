@@ -86,6 +86,11 @@
 //! `Pick::Chosen`), when the user sends anything else, when a new turn starts, on `/clear`, and, a card's, when its
 //! question expires or is cancelled; a closed one takes no key and no click.
 //!
+//! The form (`ask.rs`). The questions AETHER leaves when a request can be read in several ways (`AetherEvent::Questions`)
+//! are no entry of the log: they stand under the conversation, over the composer, until they are answered, and the answers
+//! enter the log as a message of the user's. It is drawn from what the engine still holds (`Panel::sync_form`), and it
+//! authorizes nothing: a card of Radar's comes first and hides it.
+//!
 //! The queue (S14). A message sent while a turn runs waits in the panel's queue and is drawn under the conversation as
 //! «en cola (N)», one row per message (its first line), until the turns before it end; `Panel` sends it then.
 //!
@@ -111,6 +116,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 mod panel;
+mod ask;
+pub(super) use ask::{Keys as FormKeys, Step as FormStep};
 mod engine_feedback;
 mod details;
 mod dress;
@@ -1380,6 +1387,13 @@ impl Log {
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
             AetherEvent::Tasks { .. } => return false,
+            // The form itself is not of the log (`ask`): it takes the place of what the answer could be answered with.
+            AetherEvent::Questions { .. } => {
+                let shown = self.open_options().is_some() || self.open_suggestions().is_some();
+                self.close_options(None);
+                self.close_suggestions();
+                return shown;
+            }
             AetherEvent::Options { options } => {
                 // What the answer just said leaves to the user (chat-decision-selector S1b), by the engine's own rule
                 // (`option_labels`); with no label left there is nothing to offer.
@@ -3960,8 +3974,9 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     panel.log().last_view.set(None);
-    if panel.render_integrations(frame, inner) { return; }
+    if panel.render_integrations(frame, inner) { panel.form_unseen(); return; }
     let (inner, spectator) = panel.live_test.areas(inner);
+    let inner = panel.render_form(frame, inner);
     if let Some(area) = spectator {
         panel.live_test.render(frame, area);
     }

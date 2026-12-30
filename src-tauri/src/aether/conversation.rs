@@ -258,7 +258,11 @@ impl Aether {
         }
 
         let removed = match memory.conversation_undo(&bound.current) {
-            Ok(removed) if !removed.is_empty() => removed,
+            Ok(removed) if !removed.is_empty() => {
+                // Its questions went with it.
+                drop(self.take_form());
+                removed
+            }
             Ok(_) => {
                 if let Some(id) = undo_audit_id.as_deref() {
                     let _ = memory.audit_update_status(id, "failed");

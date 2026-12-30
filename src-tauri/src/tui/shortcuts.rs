@@ -32,6 +32,8 @@ pub(crate) const AYUDA: &str = "ayuda";
 pub(crate) const FILTRO: &str = "filtro del radar";
 /// The Ctrl+F search of the conversation.
 pub(crate) const BUSCAR_CHAT: &str = "búsqueda en el chat";
+/// The form of the questions AETHER leaves under its answer.
+pub(crate) const CUESTIONARIO: &str = "preguntas de AETHER";
 /// The suggestions of an `@` word of a message.
 pub(crate) const MENCION: &str = "sugerencias de menciones";
 
@@ -155,6 +157,15 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+R", BUSQUEDA, "la siguiente coincidencia más antigua"),
     row("Enter / →", BUSQUEDA, "poner la coincidencia en la entrada (no envía nada)"),
     row("Esc", BUSQUEDA, "salir sin cambiar el borrador"),
+    row("↑ / ↓", CUESTIONARIO, "elegir una respuesta"),
+    row("1 – 4", CUESTIONARIO, "elegir esa respuesta, o marcarla si puedes marcar varias"),
+    row("Espacio", CUESTIONARIO, "marcar o desmarcar, si puedes marcar varias"),
+    row("Enter", CUESTIONARIO, "responder y seguir; en «Enviar», enviar tus respuestas; con las preguntas escondidas, retomarlas"),
+    row("← / →", CUESTIONARIO, "volver a una pregunta ya respondida o avanzar"),
+    row("letras", CUESTIONARIO, "escribir tu propia respuesta"),
+    row("clic", CUESTIONARIO, "sobre una respuesta, una pregunta o una tecla: elegirla, aunque estés escribiendo un mensaje"),
+    row("Esc", CUESTIONARIO, "esconder las preguntas y escribir en el chat (si estás escribiendo una respuesta, borrarla)"),
+    row("Ctrl+X", CUESTIONARIO, "descartar las preguntas"),
     row("letras", BUSCAR_CHAT, "buscan mientras escribes, sin distinguir mayúsculas; abajo, «N de M»"),
     row("Enter / ↑", BUSCAR_CHAT, "la coincidencia anterior (más antigua)"),
     row("Shift+Enter / ↓", BUSCAR_CHAT, "la coincidencia siguiente (más reciente)"),
@@ -281,6 +292,11 @@ pub(crate) const BAR_ENTRADA: &[Hint] = &[
     hint(ENTRADA, "Esc", "Esc", "radar"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];
+/// The form of AETHER's questions has the keys: it says its own, so here go the ones it does not.
+pub(crate) const BAR_CUESTIONARIO: &[Hint] = &[
+    hint(CUESTIONARIO, "Ctrl+X", "Ctrl+X", "descartar"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
 /// Typing to AETHER in concentration: only the way back to the other columns.
 pub(crate) const BAR_CONCENTRACION: &[Hint] = &[hint(RADAR_Y_ENTRADA, "F7", "F7", "columnas")];
 /// A command with the preview of its suggestions.
@@ -338,4 +354,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_LECTURA, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_CONCENTRACION, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_HANDOFF, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_LECTURA, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_CUESTIONARIO, BAR_CONCENTRACION, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_HANDOFF, BAR_TERMINAL];

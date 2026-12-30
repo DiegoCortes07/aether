@@ -107,6 +107,8 @@ mod budget_tests;
 #[cfg(test)]
 mod benchmarks_tests;
 #[cfg(test)]
+mod form_tests;
+#[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
 mod pipelines_tests;
@@ -148,6 +150,7 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+const FORM_DROPPED_NOTE: &str = "preguntas descartadas";
 /// Esc on the launch screen, also while its choice was being prepared.
 const LAUNCH_CANCELLED: &str = "Inicio cancelado. No hice nada.";
 /// The one note of the first run (aether-install-setup S4): no engine is ready yet.
@@ -314,6 +317,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    /// The questions AETHER left to the user in this conversation, while they wait (`Aether::waiting_form`). Reads a slot.
+    fn waiting_form(&self) -> Option<aether::questionnaire::Form> { None }
+    /// One whole turn that goes on with the answers to the form `id`; `session` as in `say`. They authorize nothing.
+    fn answer_form(&self, _id: u64, _replies: &[aether::questionnaire::Reply], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn reopen_launch_selection(&self, _id: &str) -> bool { false }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
@@ -471,6 +478,10 @@ impl Engine for aether::Aether {
     }
     fn question_expires(&self) -> Option<u64> {
         aether::Aether::question_expires(self)
+    }
+    fn waiting_form(&self) -> Option<aether::questionnaire::Form> { aether::Aether::waiting_form(self) }
+    fn answer_form(&self, id: u64, replies: &[aether::questionnaire::Reply], session: Option<&str>) -> Result<(), String> {
+        aether::Aether::answer_form(self, id, replies, session, None).map(drop).map_err(|e| e.message)
     }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn reopen_launch_selection(&self, id: &str) -> bool { aether::Aether::reopen_launch_selection(self, id) }
@@ -868,6 +879,8 @@ pub(in crate::tui) struct Panel {
     integrations: Option<integrations::View>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    /// The questions that wait under the conversation, with what was answered so far (`sync_form`).
+    form: Option<super::ask::Ask>,
     /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
     waiting: Option<Waiting>,
     /// Last visible counters, not part of the conversation's layout cache.
@@ -1145,7 +1158,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -2499,7 +2512,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2761,7 +2774,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
     pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
         if self.integrations_cover() { return None; }
-        let body = super::pinned_layout(self.live_test.areas(inner).0, self).parts.body;
+        let body = super::pinned_layout(self.over_form(self.live_test.areas(inner).0), self).parts.body;
         let (width, talk) = self.view.get();
         let rows = if self.scroll.get() == 0 {
             self.cached_rendered_len()
@@ -3195,7 +3208,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// answers a question. True when one was sent. One whose turn could not start is dropped, its error in the log (the
     /// message is still in the input's history).
     fn send_queued(&mut self) -> bool {
-        if self.turn.is_some() || self.queue.is_empty() || self.question_waits() {
+        if self.turn.is_some() || self.queue.is_empty() || self.question_waits() || self.form.is_some() {
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
@@ -3256,7 +3269,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The queue waits for the answer to a question, not for a turn (S14).
     pub(in crate::tui) fn queue_paused(&self) -> bool {
-        self.turn.is_none() && !self.queue.is_empty() && self.question_waits()
+        self.turn.is_none() && !self.queue.is_empty() && (self.question_waits() || self.form.is_some())
     }
 
     /// Up on an empty input (S14, `keys` rule 19): the newest queued message leaves the queue, to be edited and sent again.
@@ -3424,6 +3437,96 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed
     }
 
+    /// The form follows the one the engine holds for this conversation once no turn runs. What was answered so far stays
+    /// while it is the same one, also when a turn that could not take the answers gave it back. True when it changed.
+    fn sync_form(&mut self) -> bool {
+        if self.turn.is_some() { return false; }
+        let waiting = self.engine.as_ref().and_then(|engine| engine.waiting_form());
+        if self.form.as_ref().map(super::ask::Ask::id) == waiting.as_ref().map(|form| form.id) { return false; }
+        self.form = waiting.map(super::ask::Ask::new);
+        true
+    }
+
+    /// The form, when it may be on screen: a running turn or a question of Radar's comes first.
+    fn shown_form(&self) -> Option<&super::ask::Ask> {
+        self.form.as_ref().filter(|_| self.turn.is_none() && !self.question_waits())
+    }
+
+    /// What `area`, the conversation's, leaves over the form.
+    fn over_form(&self, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+        self.shown_form().map_or(area, |form| form.split(area).0)
+    }
+
+    /// Draws the form at the foot of `area` and returns the rest, the conversation's.
+    pub(super) fn render_form(&self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+        let Some(form) = self.shown_form() else { self.form_unseen(); return area };
+        form.render(frame, area);
+        form.split(area).0
+    }
+
+    /// This frame does not show the form: it takes no key and no click until one does.
+    pub(in crate::tui) fn form_unseen(&self) {
+        if let Some(form) = &self.form { form.unseen(); }
+    }
+
+    /// The mouse was pressed: a form that had the keys of a message being written gives them back, unless it is on the form.
+    pub(in crate::tui) fn form_released(&self) {
+        if let Some(form) = &self.form { form.released(); }
+    }
+
+    /// Whether the form takes the keys of the input now (`keys` rule 27).
+    pub(in crate::tui) fn form_keys(&self) -> super::FormKeys {
+        self.shown_form().map_or(super::FormKeys::None, super::ask::Ask::keys)
+    }
+
+    /// A key the input gave the form. True when the screen changed.
+    pub(in crate::tui) fn form_key(&mut self, key: crossterm::event::KeyEvent, session: Option<&str>) -> bool {
+        let step = self.form.as_mut().map_or(super::FormStep::Nothing, |form| form.key(key));
+        self.form_step(step, session)
+    }
+
+    /// Text pasted while the form has the keys.
+    pub(in crate::tui) fn form_paste(&mut self, text: &str) -> bool {
+        let step = self.form.as_mut().map_or(super::FormStep::Nothing, |form| form.paste(text));
+        self.form_step(step, None)
+    }
+
+    /// A click at `at`, with `inner` the inside of AETHER's block. False when it is not on the form.
+    pub(in crate::tui) fn form_click(&mut self, inner: ratatui::layout::Rect, at: ratatui::layout::Position, session: Option<&str>) -> bool {
+        if self.integrations_cover() || !self.shown_form().is_some_and(super::ask::Ask::drawn) { return false; }
+        let area = self.live_test.areas(inner).0;
+        let Some(step) = self.form.as_mut().and_then(|form| form.click(area, at)) else { return false };
+        self.form_step(step, session);
+        true
+    }
+
+    fn form_step(&mut self, step: super::FormStep, session: Option<&str>) -> bool {
+        match step {
+            super::FormStep::Nothing => false,
+            super::FormStep::Redraw => true,
+            super::FormStep::Send => { self.send_form(session); true }
+        }
+    }
+
+    /// Sends the answers: a turn of their own, and a message of the user's in the conversation. The form stays, out of
+    /// sight, until the turn ends: if the engine could not take them, it is there again as it was.
+    fn send_form(&mut self, session: Option<&str>) {
+        if self.turn.is_some() { return; }
+        let (Some(engine), Some(form)) = (self.engine.clone(), self.form.as_ref()) else { return };
+        let (id, replies) = (form.id(), form.replies());
+        let Some(said) = form.form().said(&replies) else { return };
+        let scope = session.map(str::to_owned);
+        if !self.start(engine, STATE_HEARD, move |engine| engine.answer_form(id, &replies, scope.as_deref()).map(|()| Finished::default())) { return; }
+        self.form_unseen();
+        self.log.launch_echo = None;
+        self.log.plan_open = false;
+        self.last_submitted = Some(said.clone());
+        self.last_images = Vec::new();
+        if let Some(turn) = &mut self.turn { turn.resendable = true; }
+        self.log.push(Entry::User(super::Sent::at(&said, crate::collector::now_ms())));
+        self.rendered.take();
+    }
+
     /// Whether a question waits for the user's answer: one was shown and not answered, or the engine still holds one.
     fn question_waits(&self) -> bool {
         self.asking || self.engine.as_ref().is_some_and(|engine| engine.question_expires().is_some())
@@ -3440,6 +3543,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
         let desktop = self._backend.as_ref().is_some_and(|b| b.aether.pilot_halt());
+        // The form that waits closes like a question: the engine notes that the user dropped it.
+        if self.turn.is_none() && !self.asking && self.form.is_some() {
+            engine.cancel();
+            self.form = None;
+            self.note = Some(FORM_DROPPED_NOTE.to_owned());
+            return true;
+        }
         if self.turn.is_none() && !self.asking {
             if desktop { self.note = Some("Deteniendo el escritorio…".into()); }
             return desktop;
@@ -3473,6 +3583,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.keep_scrolled_rows(rows);
         if self.turn.is_none() {
             changed |= self.sync_question();
+            changed |= self.sync_form();
         }
         changed
     }
@@ -3534,6 +3645,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.keep_scrolled_rows(rows);
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
+        changed |= self.sync_form();
         changed |= self.send_queued();
         // Its countdown is drawn under the conversation: the frame redraws with it, the laid out rows stay.
         let waiting = self.question.filter(|_| self.asking && self.turn.is_none()).map(|asked| Waiting::at(asked.asked_at, asked.expires_at, crate::collector::now_ms()));

@@ -84,8 +84,30 @@ Con el menú visible, **↑/↓** elige, **Tab** o **Enter** completa la referen
 - Si AETHER sigue respondiendo, puedes enviar otro mensaje para dejarlo en cola. Con el compositor vacío, **↑** retira el último mensaje pendiente para corregirlo. Una pregunta que espera tu decisión pausa la cola: el siguiente mensaje pendiente no se usa como respuesta.
 - Si un mensaje pide varias cosas, AETHER las lleva hasta el final con una confirmación por acción. Si escribes otra cosa en lugar de sí o no, esa pregunta se cierra; cuando la acción se vuelve a proponer, continúa con lo que faltaba. Consulta [cómo pedir varios agentes](aether-dispatch.md#pedir-varios-agentes-en-un-mensaje).
 - Si ves un selector, haz clic en una opción o pulsa su número visible (**1**, **2** o **3**) con la entrada vacía. Con texto ya escrito, esos números se añaden al borrador. Una sugerencia del modelo no sustituye una tarjeta de autorización de Aether.
+- Si tu petición se puede entender de varias formas, Aether te pregunta antes de empezar. Consulta [Cuando Aether te pregunta](#cuando-aether-te-pregunta).
 - **Esc** deja el foco del chat sin cancelar el trabajo. **Ctrl+X** cancela el turno o la confirmación pendiente. Detener la espera no revierte lo que ya se ejecutó.
 - **Ctrl+C** depende del foco: puede quitar una cita, limpiar el borrador, detener primero una línea de shell en curso o cancelar el turno. Si aparece el aviso de salida, repite **Ctrl+C** antes de dos segundos para confirmar. **Ctrl+D** con la entrada vacía también permite solicitar la salida. Dentro de una terminal adjunta, las teclas pertenecen al programa hijo.
+
+### Cuando Aether te pregunta
+
+Si lo que pides admite varias lecturas con resultados distintos y nada de lo que puede consultar lo aclara, Aether no elige por ti: deja de una a cuatro preguntas bajo su respuesta, encima del compositor. Cuando respondes, sigue con tu petición en la misma conversación.
+
+| Tecla | Qué hace |
+|---|---|
+| **↑/↓** y **Enter** | Elegir una respuesta y pasar a la siguiente pregunta |
+| **1** a **4** | Elegir esa respuesta directamente |
+| **Espacio** | Marcar o desmarcar, en las preguntas que admiten varias |
+| Cualquier letra | Escribir tu propia respuesta |
+| **←/→** | Volver a una pregunta anterior, o avanzar por las ya respondidas |
+| **Esc** | Esconder las preguntas para escribir en el chat; **Enter** con la línea vacía las retoma |
+| **Ctrl+X** | Descartarlas |
+
+- La primera opción es la que Aether recomienda. **Decide tú** la acepta, y Aether te dirá que la eligió él.
+- Con varias preguntas, nada se envía hasta **Enviar respuestas**. Con una sola, **Enter** la envía.
+- Si estás escribiendo un mensaje cuando aparecen, las teclas siguen en tu mensaje. Haz clic en las preguntas para responderlas; otro clic fuera de ellas devuelve las teclas a tu mensaje.
+- Si envías otro mensaje en vez de responder, las preguntas se cierran y Aether atiende lo que escribiste. Mientras esperan, los mensajes en cola no se envían.
+- Responder dice cómo quieres algo, pero no autoriza ninguna acción: cada una conserva su propia tarjeta.
+- Las preguntas esperan mientras Aether siga abierto. Si lo cierras, quedan escritas en la conversación y puedes responderlas con un mensaje.
 
 ## Chat: lectura, selección y acciones
 
