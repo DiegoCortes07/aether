@@ -8,7 +8,7 @@
 //! allowed roots, the stop epoch («parar todo») and the rule that nothing is pushed or merged hold in every mode.
 //!
 //! The launches were approved once by the encargo's confirmation; each is audited (`workbench_mission_launch`).
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +20,7 @@ use super::{self as wb, Area, EntryKind, LaunchCheck, Refusal, Status, Workbench
 use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motive};
 use crate::aether::dispatch::worktree;
 use crate::aether::pipeline::{KNOWN_PROGRAMS, TASK_CHARS};
+use crate::aether::waits::Origin;
 use crate::aether::{record_turn, Aether};
 use crate::assistant::actions::launch;
 use crate::assistant::clean;
@@ -68,6 +69,8 @@ pub(in crate::aether) struct State {
     original: Mutex<Option<String>>,
     /// The encargos with a wake thread alive: at most one wake per encargo.
     waking: Mutex<BTreeSet<String>>,
+    /// By encargo, only while it runs: what brings the model back to its chat.
+    origins: Mutex<BTreeMap<String, Origin>>,
     /// `None`: the model call.
     decide: Mutex<Option<Decide>>,
     report_root: Mutex<Option<PathBuf>>,
@@ -78,7 +81,7 @@ pub(in crate::aether) struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            original: Mutex::new(None), tick_lock: Mutex::new(()), waking: Mutex::new(BTreeSet::new()), decide: Mutex::new(None), report_root: Mutex::new(None),
+            original: Mutex::new(None), tick_lock: Mutex::new(()), waking: Mutex::new(BTreeSet::new()), origins: Mutex::default(), decide: Mutex::new(None), report_root: Mutex::new(None),
             retry_wait: Mutex::new(if cfg!(test) { Duration::ZERO } else { Duration::from_secs(20) }),
         }
     }
@@ -104,6 +107,7 @@ impl State {
 
     pub(in crate::aether) fn hold(&self) -> MutexGuard<'_, ()> { self.tick_lock.lock().unwrap_or_else(PoisonError::into_inner) }
     fn waking(&self) -> MutexGuard<'_, BTreeSet<String>> { self.waking.lock().unwrap_or_else(PoisonError::into_inner) }
+    pub(super) fn origins(&self) -> MutexGuard<'_, BTreeMap<String, Origin>> { self.origins.lock().unwrap_or_else(PoisonError::into_inner) }
     /// The folder of the morning reports: the one set, else `<local state>/aether/encargos`; none while testing.
     pub(in crate::aether) fn report_dir(&self) -> Option<PathBuf> {
         let set = self.report_root.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -325,6 +329,13 @@ impl Aether {
     /// Whether the stored encargo is due a wake now.
     fn workbench_due(&self, id: &str) -> bool {
         self.assistant.memory().and_then(|m| m.workbench_load(id).ok().flatten()).is_some_and(|w| w.wants_wake())
+    }
+
+    /// Whether an encargo that runs waits for this mission: it decides what comes next, and brings the model back when it ends.
+    pub(in crate::aether) fn workbench_leads(&self, id: &str) -> bool {
+        let Some(active) = self.assistant.memory().and_then(|memory| memory.workbenches_active().ok()) else { return false };
+        let origins = self.workbenches.origins();
+        active.iter().any(|w| w.status == Status::Running && w.in_flight.as_deref() == Some(id) && origins.contains_key(&w.id))
     }
 
     /// One encargo's wakes: ask, apply, and ask again with the reason while the answer is unusable, up to `MAX_WAKES`.
@@ -627,7 +638,7 @@ impl Aether {
         if w.pause(reason).is_err() { return; }
         self.entry(memory, &w.id, EntryKind::Pause, None, None, reason);
         self.store(memory, w);
-        self.notice(memory, w, format!("Encargo {} en pausa: {}.{} Puedes reanudarlo (workbench_resume) o cambiar los límites (workbench_limits); no hice push ni merge.", w.id, w.pause_reason.as_deref().unwrap_or(reason), self.report_line(&w.id)));
+        self.end_notice(memory, w, format!("Encargo {} en pausa: {}.{} Puedes reanudarlo (workbench_resume) o cambiar los límites (workbench_limits); no hice push ni merge.", w.id, w.pause_reason.as_deref().unwrap_or(reason), self.report_line(&w.id)));
     }
 
     /// Ends the encargo with its summary, journals it and tells the user. The caller holds the lock.
@@ -635,7 +646,14 @@ impl Aether {
         if w.finish(summary).is_err() { return; }
         self.entry(memory, &w.id, EntryKind::Stop, None, None, summary);
         self.store(memory, w);
-        self.notice(memory, w, format!("Encargo {} terminado tras {} iteraciones: {}{} No hice push ni merge.", w.id, w.iterations, clean(w.summary.as_deref().unwrap_or(summary), 600), self.report_line(&w.id)));
+        self.end_notice(memory, w, format!("Encargo {} terminado tras {} iteraciones: {}{} No hice push ni merge.", w.id, w.iterations, clean(w.summary.as_deref().unwrap_or(summary), 600), self.report_line(&w.id)));
+    }
+
+    /// `notice` for an encargo that goes no further by itself: the model goes on from there in its chat.
+    fn end_notice(&self, memory: &Memory, w: &Workbench, text: String) {
+        let origin = self.workbenches.origins().remove(&w.id);
+        self.notice(memory, w, text.clone());
+        if let Some(origin) = origin { Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, ""); }
     }
 
     /// A line for the user: kept in the encargo's conversation and shown now when that conversation is the one open.

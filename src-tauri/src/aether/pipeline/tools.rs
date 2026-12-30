@@ -174,7 +174,11 @@ impl Aether {
                 self.mission_repo_allowed(Path::new(&p.repo))?;
                 let mut approved = p.clone();
                 pl::approve(&mut approved)?;
+                // Under the coordinator's lock: the tick of another mission would move it before it has its chat.
+                let held = self.pipelines.hold();
                 memory.pipeline_create(&approved, "aether", now)?;
+                self.bind_pipeline(&approved);
+                drop(held);
                 self.pipeline_tick();
                 Ok(format!("Pipeline {} iniciado. {} {NO_PUSH}.", p.id, self.launched_text(memory, &p.id)))
             }
@@ -187,12 +191,14 @@ impl Aether {
                     None => pl::resume(&mut p)?,
                 }
                 memory.pipeline_update(&p, "aether", now)?;
+                self.bind_pipeline(&p);
                 drop(held);
                 self.pipeline_tick();
                 Ok(format!("Pipeline {id} reanudado. {} {NO_PUSH}.", self.launched_text(memory, id)))
             }
             PipelineOp::Cancel { id } => {
                 let p = { let _held = self.pipelines.hold(); memory.pipeline_cancel(id, "aether", now)? };
+                self.pipelines.chats().remove(id);
                 let running: Vec<String> = p.steps.iter().filter(|s| s.status == StepStatus::Running).map(|s| format!("«{}»", s.step_id)).collect();
                 Ok(if running.is_empty() { format!("Pipeline {id} cancelado: los pasos pendientes se omitieron.") } else {
                     format!("Pipeline {id} cancelado: los pasos pendientes se omitieron, pero no detuve las misiones de {} que ya corren; para pararlas usa stop_agent.", running.join(", "))

@@ -13,7 +13,7 @@ use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
 use crate::aether::stages::Stage;
-use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConsoleMessage, ConfirmPart, Op, ToolOutcome};
+use crate::aether::{agents, workspace, Aether, AetherEvent, ConsoleMessage, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
@@ -318,6 +318,13 @@ pub(crate) struct Mission {
     /// What the settle read of its branch when the branch could be integrated as it stood (`readiness`): `None` for a
     /// mission still running, one without changes, one already merged, or one whose branch was not ready.
     pub ready: Option<Ready>,
+}
+
+impl Mission {
+    /// Whether the user stopped its agent, also when that came after its result.
+    pub(in crate::aether) fn stopped_by_user(&self) -> bool {
+        self.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER))
+    }
 }
 
 /// A settled mission's branch that can be integrated as it stands, read with the generic tool's facts when it settled.
@@ -1209,6 +1216,7 @@ impl Aether {
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
         let conversation = self.conversation_key();
+        let awake = self.origin();
         let missions = self.missions.clone();
         let user_stops = self.mission_stops.clone();
         let settle = *self.settle.lock().unwrap();
@@ -1249,10 +1257,21 @@ impl Aether {
             };
             let mut last_card = card.clone();
             let mut running: Option<effective::Observed> = None;
-            let say = |text: String| {
-                if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
-                Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text);
+            // Its news go to the chat that launched it. Only while its agent works are they something to wait for: held at
+            // rest, they would make a false «te aviso» of the model's look true (`waits::State::following`).
+            let (rest, awake) = (awake.resting(), std::cell::RefCell::new(Some(awake)));
+            // `output` is what the model reads with the line, to go on from there; with `None` the line is all.
+            let tell = |text: String, output: Option<&str>| {
+                // No mission starts without a store (`launch_mission_in_worktree`).
+                let Some(memory) = assistant.memory() else { return };
+                Aether::arrive(&engine, &sink, &memory, awake.borrow().as_ref().unwrap_or(&rest), text, output);
             };
+            let say = |text: String| tell(text, None);
+            // What it belongs to decides what comes after it, and brings the model back with an end of its own.
+            let is_led = || engine.upgrade().is_some_and(|aether| aether.comparison_leads(&m.id) || aether.pipeline_leads(&m.id) || aether.workbench_leads(&m.id));
+            // Nor is there anything to go on with once the user stopped, discarded or integrated it.
+            let goes_on = |led: bool| !led && missions.lock().unwrap().iter().any(|x| x.request.id == m.id && x.hosted == hosted
+                && x.merged.is_none() && !x.discarded && !x.stopped_by_user());
             let settle_as = |why: String, failed: bool, verdict: Option<&watch::Settled>| {
                 if let Some(aether) = engine.upgrade() {
                     aether.mission_web_brokers.lock().unwrap().remove(&m.id);
@@ -1268,7 +1287,7 @@ impl Aether {
                 }
                 if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted) {
                     // A stop recorded after the first notice keeps its author.
-                    if x.settled.as_deref().is_some_and(|told| told.starts_with(watch::STOPPED_BY_USER)) { return why; }
+                    if x.stopped_by_user() { return why; }
                     x.settled = Some(why.clone());
                     x.settled_ms = Some(now_ms());
                     if failed { x.failed = Some(why.clone()); }
@@ -1351,8 +1370,7 @@ impl Aether {
                         // the old invitation, even before the first file changes.
                         let mut all = missions.lock().unwrap();
                         if let Some(x) = all.iter_mut().find(|x| x.request.id == m.id && x.hosted == hosted
-                            && x.merged.is_none() && !x.discarded && x.failed.is_none()
-                            && !x.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER))) {
+                            && x.merged.is_none() && !x.discarded && x.failed.is_none() && !x.stopped_by_user()) {
                             x.ready = None;
                             x.settled = None;
                             x.settled_ms = None;
@@ -1364,6 +1382,9 @@ impl Aether {
                             card.clean = None;
                             watch.saw_work();
                         }
+                        drop(all);
+                        // There is a result to wait for again.
+                        if told.is_none() { *awake.borrow_mut() = Some(rest.awake(&engine)); }
                     }
                 }
                 if seen.as_ref().is_some_and(|s| s.alive && s.idle_ms.is_some_and(|ms| ms < settle.active_ms))
@@ -1443,6 +1464,24 @@ impl Aether {
                     && seen.as_ref().and_then(|s| s.idle_ms).is_some_and(|ms| ms >= 1_500)
                     && delivery.as_ref().is_some_and(|d| d.phase() == DeliveryPhase::Waiting);
                 if !sent { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
+                // The report takes minutes of silence, and the model need not wait for it: it goes on as soon as the agent
+                // closes its turn. Until the agent works again nothing else brings it back, and the report is only a line.
+                if let Some((aether, id)) = engine.upgrade().zip(linked.as_deref()).filter(|_| told.is_none()) {
+                    let over = || {
+                        let (now, still) = (now_ms(), |ms: Option<u64>| ms.is_some_and(|ms| ms >= settle.active_ms));
+                        let row = sessions().iter().find(|r| r.id == id);
+                        !card.waiting && screen_wait.is_none() && seen.as_ref().is_some_and(|s| s.alive && still(s.idle_ms))
+                            && still(row.map(|r| now.saturating_sub(r.last_ts)))
+                            && watch::Quiet::of(row, events(), watch_started_ms, now) == watch::Quiet::TurnOver && watch::current(progress, now)
+                    };
+                    if !aether.heard_of(&rest, id) && over() && goes_on(is_led()) && aether.goes_on_from(&rest, id) {
+                        let text = format!("Misión «{}» con {}: el agente cerró su turno. Qué cambió y si se puede integrar lo dice mission_status.",
+                            m.plan.slug, clean(&m.label, 40));
+                        Aether::follow(&engine, &rest, &text, &aether.last_words(id));
+                    }
+                    let heard = aether.heard_of(&rest, id);
+                    if heard == awake.borrow().is_some() { awake.replace((!heard).then(|| rest.awake(&engine))); }
+                }
                 match watch.observe(seen.as_ref(), now_ms()) {
                     Some(watch::Settled::Idle) | None if screen_wait.is_some() => {
                         watch.rearm();
@@ -1508,19 +1547,27 @@ impl Aether {
                     .map(|q| crate::assistant::redact(&q)).unwrap_or_default();
                 if told_waiting.as_ref() != Some(&asked) {
                     let words = if asked.is_empty() { String::new() } else { format!(": «{asked}»") };
-                    say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal{words}.", m.plan.slug, clean(&m.label, 40)));
+                    // Without its words the model has nothing to go on with. Whatever leads the mission waits for the user too.
+                    let brings = !asked.is_empty() && goes_on(false)
+                        && engine.upgrade().is_some_and(|aether| aether.first_to_tell(&rest, last_linked.as_deref().unwrap_or(&hosted), 0));
+                    tell(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal{words}.", m.plan.slug, clean(&m.label, 40)), brings.then_some(""));
                     told_waiting = Some(asked);
                 }
             };
             settled_ms = now_ms();
             card.doing = None;
+            // Asked before it settles: from then on its coordinator may have moved on already, and lead it no more.
+            let led = is_led();
+            // What the agent itself said last is the answer the user was waiting for; nothing when the model already went on from it.
+            let closing = || engine.upgrade().filter(|aether| goes_on(led) && aether.goes_on_from(&rest, last_linked.as_deref().unwrap_or(&hosted)))
+                .map(|aether| last_linked.as_deref().map(|id| aether.last_words(id)).unwrap_or_default());
             // The clock bounds the observer, not the work. Do not turn a clean, partial commit
             // into a merge invitation or a ready inbox entry when no result was observed.
             if verdict == watch::Settled::TimedOut {
                 if told.is_none() {
                     let why = settle_as(verdict.describe(), true, Some(&verdict));
                     card.warning = Some(why.clone());
-                    say(format!("Misión «{}» con {}: {why}.", m.plan.slug, clean(&m.label, 40)));
+                    tell(format!("Misión «{}» con {}: {why}.", m.plan.slug, clean(&m.label, 40)), closing().as_deref());
                     tick();
                 }
                 publish_card(&card, &mut last_card);
@@ -1556,10 +1603,10 @@ impl Aether {
                     worktree::FolderReason::NoGit => "sin worktree Git ni rama",
                     worktree::FolderReason::NoCommits => "repositorio Git sin commits todavía, sin worktree ni rama",
                 };
-                say(format!(
+                tell(format!(
                     "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} ({detail}): sus cambios están ahí, no hay nada que integrar ni descartar.",
                     m.plan.slug, clean(&m.label, 40), m.plan.path.to_string_lossy(),
-                ));
+                ), closing().as_deref());
                 tick();
                 return;
             }
@@ -1611,11 +1658,12 @@ impl Aether {
                 card.warning = Some(format!("{why}{ready}"));
             }
             publish_card(&card, &mut last_card);
-            say(format!("Misión «{}» con {}: {notice}", m.plan.slug, clean(&m.label, 40)));
+            tell(format!("Misión «{}» con {}: {notice}", m.plan.slug, clean(&m.label, 40)), closing().as_deref());
             tick();
             // Its agent can still be given more work in the same terminal: what comes of it is said too.
             if !quiet || merged_already { return; }
             told = Some((result_mark(&read), card.clone()));
+            *awake.borrow_mut() = None;
             watch.rearm();
             }
         });
