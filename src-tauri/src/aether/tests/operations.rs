@@ -1,6 +1,8 @@
 use super::*;
 use dispatch::worktree_tests::temp_repo;
 
+mod merge;
+
 fn operation(folder: &std::path::Path, command: &str) -> String {
     serde_json::json!({"calls":[{"tool":"run_operation","args":{
         "folder":folder, "command":command, "purpose":"Comprobar la configuración local"
