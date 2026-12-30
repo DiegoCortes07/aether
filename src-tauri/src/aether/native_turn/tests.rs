@@ -677,7 +677,7 @@ fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
-        continuing: false, mending: false, sent_on: None, max_turns: NATIVE_MAX_TURNS,
+        continuing: false, mending: None, sent_on: None, max_turns: NATIVE_MAX_TURNS,
     }
 }
 

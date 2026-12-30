@@ -4825,7 +4825,7 @@ impl Aether {
                     continue;
                 }
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
-                let promised = delegation_only.is_none() && promises::promises_to_come_back(&said);
+                let promised = delegation_only.is_none() && promises::promise(&said) == Some(promises::Promise::Clear);
                 if delegation_only.is_none() { self.add_unlaunched(&mut unrun); }
                 let said = unrun_note(said, &unrun);
                 let asks_back = said.contains('?') || !reply.choices().is_empty();
@@ -4835,7 +4835,7 @@ impl Aether {
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
                 // An engine without tools of its own has no way to leave a wait (`native_turn::WAIT_FOR`): its answer says so.
-                let said = if promised && activity.closing.is_none() && !self.keeps_word(&said) { format!("{said}\n\n{}", promises::NOTE) } else { said };
+                let said = if promised && activity.closing.is_none() && !self.keeps_word(&said) { format!("{said}\n\n{}", promises::note(self.server_up())) } else { said };
                 if let Some(reason) = activity.closing {
                     if said != "No tengo nada que decir sobre eso." { draft.conclude(&said); }
                     let summary = interrupt(reason, &draft, &plan_tracker, &sources, omitted, shortened);
@@ -6958,13 +6958,19 @@ impl Aether {
         if let Op::CloudMachine(ask) = op { return self.start_cloud_machine(*ask, ran); }
         if matches!(op, Op::AgentIntegration(_)) { return self.start_agent_integration(op, ran); }
         let summary = op_summary(&op);
+        // A card may be accepted in another chat than the one that asked for what it does. That one goes on with what comes
+        // of it, and this one only reads how it ended.
+        let here = self.origin();
+        let asked = match &op { Op::IntegrateWorktrees(w) => w.asked_in.clone().filter(|asked| asked.chat_id() != here.chat_id()), _ => None };
+        let (origin, reads) = match asked { Some(asked) => (asked, Some(here.resting())), None => (here, None) };
+        let goes_on = if reads.is_some() { " y sigo en la conversación que la pidió" } else { "" };
         // One at a time per repository, whatever branches each one names.
         let folder = match &op {
             Op::IntegrateWorktrees(w) => w.repo.to_string_lossy().into_owned(),
             Op::Publish(p) => p.folder.to_string_lossy().into_owned(),
             _ => op.target(),
         };
-        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms(), self.origin().chat_id()) {
+        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms(), origin.chat_id()) {
             Ok(ticket) => ticket,
             Err(why) => return format!("No pude hacerlo: {why}"),
         };
@@ -6986,7 +6992,6 @@ impl Aether {
         *ran = true;
         let runner = self.runner.clone();
         let sink = self.sink.clone();
-        let origin = self.origin();
         let engine = self.me.get().cloned().unwrap_or_default();
         // The question said the whole operation; what starts and ends is named short.
         let label = match &op {
@@ -7045,9 +7050,10 @@ impl Aether {
             // One the user stopped leaves nothing to go on with.
             let stopped = publication.as_ref().is_some_and(|task| task.stopping());
             // An integration already says how it ended on its own card, in the chat that has it.
-            let here = engine.upgrade().is_none_or(|aether| aether.is_open(&origin));
+            let here = engine.upgrade().is_none_or(|aether| aether.is_open(reads.as_ref().unwrap_or(&origin)));
             let shown = !publishes && here && feed.as_ref().is_some_and(|f| f.summary(&text));
-            Aether::tell(&engine, (!shown).then_some(&sink), Some(&*memory), &origin, text, (!stopped).then_some(""));
+            if let Some(reads) = &reads { Aether::tell(&engine, (!shown).then_some(&sink), Some(&*memory), reads, text.clone(), None); }
+            Aether::tell(&engine, (reads.is_some() || !shown).then_some(&sink), Some(&*memory), &origin, text, (!stopped).then_some(""));
         });
         if spawned.is_err() {
             // The closure, its ticket with it, is dropped: nothing ran and nothing is listed.
@@ -7055,7 +7061,7 @@ impl Aether {
             *ran = false;
             return "No pude hacerlo: no se pudo abrir el hilo para trabajar en segundo plano; no se hizo nada".to_owned();
         }
-        format!("Empecé {label} en segundo plano.{controls} Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
+        format!("Empecé {label} en segundo plano.{controls} Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine{goes_on}.")
     }
 
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.

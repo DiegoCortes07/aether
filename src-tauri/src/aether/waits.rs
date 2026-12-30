@@ -456,9 +456,10 @@ impl Aether {
     }
 
     /// `comes_back`, for an `answer` that promises it. A server that is up keeps only what is promised of it.
-    pub(super) fn keeps_word(&self, answer: &str) -> bool {
-        self.comes_back() || self.waits.serving(self.conversation_key().as_ref()) && super::promises::kept_by_a_server(answer)
-    }
+    pub(super) fn keeps_word(&self, answer: &str) -> bool { self.comes_back() || self.server_up() && super::promises::kept_by_a_server(answer) }
+
+    /// Whether a server of this chat is up: its fall opens a turn, and nothing else about it does.
+    pub(super) fn server_up(&self) -> bool { self.waits.serving(self.conversation_key().as_ref()) }
 
     /// The part of this chat's world that says what runs in the background.
     pub(super) fn background_text(&self, now: u64) -> String {

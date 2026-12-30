@@ -275,8 +275,9 @@ pub(super) struct NativeInput<'a> {
     pub gate: backlog::OwnedToolGate,
     /// Whether this turn is already a continuation (disables automatic post-tool nudge loops).
     pub continuing: bool,
-    /// It is the step to keep a promise or take it back (`Again::Promise`): the user has the answer that made it.
-    pub mending: bool,
+    /// It is the step to keep a promise or take it back (`Again::Promise`): the user has the answer that made it, and sees of
+    /// this step only what it adds.
+    pub mending: Option<super::promises::Promise>,
     /// How many agents of the request were left when the model was last sent on with them.
     pub sent_on: Option<usize>,
     /// Turn cap passed to the provider (`NATIVE_MAX_TURNS` normally, smaller for bounded continuations).
@@ -962,8 +963,8 @@ enum Again {
     Steps,
     /// The user asked for a search, and it answered from memory.
     Search,
-    /// Its answer, which the user already has, promises to come back and nothing will bring it back.
-    Promise,
+    /// Its answer, which the user already has, promises to come back, or seems to, and nothing will bring it back.
+    Promise(super::promises::Promise),
 }
 
 enum RetryReason {
@@ -1034,7 +1035,7 @@ impl Aether {
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
-            stream_visible: input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none(),
+            stream_visible: input.save_transcript && input.mending.is_none() && crate::assistant::api::Engine::from_id(input.engine).is_none(),
             idle: idle_timeout.into(),
             window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
@@ -1131,7 +1132,7 @@ impl Aether {
                 if first_words { self.latency.first_text(); }
                 if host.stream_visible {
                     self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                } else if input.save_transcript && first_words {
+                } else if input.save_transcript && first_words && input.mending.is_none() {
                     self.emit_console_block(|| ConsoleMessage::Writing);
                 }
             });
@@ -1395,7 +1396,7 @@ impl Aether {
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         // The user has their answer. The failure of a step added to it says nothing of its own: its caller sees what is left.
-        if input.mending && !stopped_by_user {
+        if input.mending.is_some() && !stopped_by_user {
             if let Err(e) = result { return NativeOutcome::Done(Err(e)); }
         }
         // After bridge shutdown, confirmations and cancellation take priority.
@@ -1564,6 +1565,12 @@ impl Aether {
                     },
                 };
                 self.thread.portable.answered(input.engine, &answer.model, answer.usage.as_ref(), mode);
+                // The step to keep a promise or take it back has nothing to add. Its caller sees how true that answer is.
+                if input.mending.is_some() && closing.is_none() && !stopped_by_user && questions.is_empty() && options.is_empty()
+                    && super::promises::adds_nothing(&answer.text) {
+                    self.publish_tasks(Vec::new());
+                    return NativeOutcome::Done(Ok(committed.join("\n\n")));
+                }
                 self.emit_console_block(|| super::ConsoleMessage::ResponseOrigin {
                     model: answer.model.clone(),
                     effort: input.effort.filter(|_| input.model == Some(answer.model.as_str())).map(str::to_owned),
@@ -1577,7 +1584,7 @@ impl Aether {
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if !answer.text.trim().is_empty() { answer.text }
                     else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
-                let promised = clean_completion && super::promises::promises_to_come_back(&said);
+                let promise = clean_completion.then(|| super::promises::promise(&said)).flatten();
                 let asks_back = said.contains('?') || !options.is_empty() || !questions.is_empty();
                 if asks_back && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
@@ -1588,12 +1595,13 @@ impl Aether {
                     said = format!("{said}\n\n{}", agent.note());
                 }
                 // «Te aviso cuando conteste», with nothing running that would bring it back: one more step, after its answer,
-                // to leave a real wait or take it back. If that step promises again, the answer itself says how it is. What
-                // it says it will do once the user picks an option promises nothing yet.
-                let unkept = promised && closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said);
-                let mend = unkept && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
-                    && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal);
-                if unkept && !mend { said = format!("{said}\n\n{}", super::promises::NOTE); }
+                // to leave a real wait or take it back. Only the model knows what it meant by a doubtful one. If that step
+                // clearly promises again, the answer itself says how it is. What it says it will do once the user picks an
+                // option promises nothing yet.
+                let unkept = promise.filter(|_| closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said));
+                let mend = unkept.filter(|_| allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                    && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal));
+                if mend.is_none() && unkept == Some(super::promises::Promise::Clear) { said = format!("{said}\n\n{}", super::promises::note(self.server_up())); }
                 let text = if let Some(reason) = closing {
                     let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
                     if clean_completion { draft.conclude(&said); }
@@ -1629,20 +1637,20 @@ impl Aether {
                 }
                 // What the user could write next, after the answer and its options: it only fills the user's input.
                 if !suggestions.is_empty() { self.emit(AetherEvent::Suggestions { suggestions }); }
-                if mend {
+                if let Some(sure) = mend {
                     *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
                     let answered = format!("[AETHER] The user already has this answer of yours:\n{}\n", context::tool_text(&text, context::TOOL_RESULT_BYTES));
                     let mut committed = committed;
                     committed.push(text);
                     let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
-                    tool_results.extend([answered, format!("[AETHER] {}\n", super::promises::NUDGE)]);
+                    tool_results.extend([answered, format!("[AETHER] {}\n", super::promises::nudge(self.server_up()))]);
                     return NativeOutcome::Continue {
                         tool_results,
                         remaining: Vec::new(),
                         sources: Default::default(),
                         committed,
                         sent_on: input.sent_on,
-                        why: Again::Promise,
+                        why: Again::Promise(sure),
                     };
                 }
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
@@ -2076,7 +2084,7 @@ impl Aether {
         let mut allow_nudge = !t.continuing;
         let mut web_nudged = false;
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
-        let mut mending = false;
+        let mut mending = None;
         let mut sent_on = None;
         let mut retried = false;
         let mut reduced_history = None;
@@ -2179,10 +2187,11 @@ impl Aether {
                     if let Err(e) = &result { self.record_engine_failure(native.id, &native.model, e); }
                     // Its provider refused the images and answered without them: it is blind from now on.
                     else if refused_images { crate::assistant::vision::refused(native.id, &native.model); }
-                    if mending && result.is_err() {
-                        // That answer stands. What it promised is as true as what the step left running before it failed.
-                        if prior_committed.last().is_some_and(|answer| !self.keeps_word(answer)) {
-                            prior_committed.push(self.finish_turn(super::promises::NOTE, save_transcript));
+                    if let Some(sure) = mending.filter(|_| !result.as_ref().is_ok_and(|reply| !reply.is_empty())) {
+                        // It failed, or had nothing to add. That answer stands, and what it promised is as true as what the
+                        // step left running.
+                        if sure == super::promises::Promise::Clear && prior_committed.last().is_some_and(|answer| !self.keeps_word(answer)) {
+                            prior_committed.push(self.finish_turn(super::promises::note(self.server_up()), save_transcript));
                         }
                         return Some(Ok(prior_committed.join("\n\n")));
                     }
@@ -2218,15 +2227,15 @@ impl Aether {
                     }
                     let read_or_reply_only = !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
+                    mending = if let Again::Promise(sure) = why { Some(sure) } else { None };
                     // To keep a promise it only looks, or leaves a wait: what it did is done.
-                    if read_or_reply_only || why == Again::Promise {
+                    if read_or_reply_only || mending.is_some() {
                         gate = backlog::OwnedToolGate::ReadOnlyOnly;
                     }
                     remaining_steps = remaining;
                     continuing = true;
                     allow_nudge = false;
                     web_nudged |= why == Again::Search;
-                    mending = why == Again::Promise;
                     retried = false;
                     retry_note = None;
                     attempt += 1;

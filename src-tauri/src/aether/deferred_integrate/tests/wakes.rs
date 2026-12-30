@@ -112,6 +112,28 @@ fn a_batch_that_is_ready_asks_where_the_user_is_and_says_so_where_it_was_asked_f
     assert!(lines(&c).last().is_some_and(|text| text.ends_with(" lista: te la pregunté en la conversación que tenías abierta.")), "{:?}", lines(&c));
 }
 
+/// They may accept it wherever they are. What was going to follow from it waits in the chat that asked.
+#[test]
+fn a_batch_accepted_in_another_chat_goes_on_in_the_one_that_asked_for_it() {
+    let (c, _console) = in_a_chat();
+    c.terminal("uno", |t| t.idle_ms = Some(500));
+    c.ask("confirm_when_ready");
+    c.h.aether.new_conversation().unwrap();
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
+    assert_eq!(c.look(), "ready");
+    let started = c.h.aether.say("sí").unwrap().reply;
+    assert!(started.contains("Te aviso aquí cuando termine y sigo en la conversación que la pidió."), "{started}");
+    assert!(!c.h.aether.comes_back(), "no turn is on its way to the open one");
+
+    let start = std::time::Instant::now();
+    let ended = || lines(&c).last().is_some_and(|text| text.starts_with("Terminó la integración"));
+    while !ended() && start.elapsed() < std::time::Duration::from_secs(120) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(ended() && !c.h.aether.wake_due(), "who said yes reads how it ended, and asked for nothing else: {:?}", lines(&c));
+    c.h.aether.resume_conversation("tui").unwrap();
+    assert!(ended() && c.h.aether.wake_due(), "the chat that asked never knew how it ended: {:?}", lines(&c));
+}
+
 #[test]
 fn a_batch_that_waits_for_the_user_opens_no_turn() {
     let c = followed();

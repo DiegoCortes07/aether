@@ -593,6 +593,10 @@ fn a_server_that_answers_brings_the_model_back_once_and_again_if_it_falls() {
     // It may stay up all day: all it can bring the model back for is its fall.
     assert!(!r.aether.keeps_word("Te aviso cuando el agente conteste.") && r.aether.keeps_word("Te aviso si se cae."));
     assert!(r.aether.keeps_word("Si falla algo, te aviso."), "its fall is what may fail");
+    for about_it in ["La rama carrito ya responde en localhost:5173. Te aviso si se detiene.", "The cart branch is up on localhost:5173. I'll let you know if it stops."] {
+        assert!(r.aether.keeps_word(about_it), "{about_it}");
+    }
+    assert!(!r.aether.keeps_word("El agente sigue trabajando. Te aviso si falla."), "that is the agent's failure");
     std::fs::write(repo.repo.join("fall"), "").unwrap();
     until("the server fell and nobody came back", || r.aether.wake_due());
     assert!(line_says(&console, ": terminó con código 3."));

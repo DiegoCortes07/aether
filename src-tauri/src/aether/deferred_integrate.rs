@@ -1315,8 +1315,10 @@ impl Aether {
             let budget = [budget.exceeded, budget.notes].into_iter().flatten().filter(|_| item.mode == Mode::Preauthorized);
             let notes: Vec<String> = doubts.into_iter().chain(budget).chain(out).collect();
             let conflict_note = format_conflict_notice(&prepared.conflicts);
+            // Wherever they accept it, the chat that asked for it is the one that goes on.
+            let op = worktree_tools::IntegrateOp { asked_in: item.origin.clone(), ..prepared.op };
             let outcome = self.ask_op_noted(
-                Op::IntegrateWorktrees(Box::new(prepared.op)),
+                Op::IntegrateWorktrees(Box::new(op)),
                 prepared.danger,
                 (!notes.is_empty()).then(|| notes.join("\n")),
             );

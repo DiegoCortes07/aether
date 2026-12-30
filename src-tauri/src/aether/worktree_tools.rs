@@ -66,6 +66,8 @@ pub(in crate::aether) struct IntegrateOp {
     pub(super) approved_batch: Option<(String, Box<integrate::Plan>)>,
     // Single-branch plans need the same protection against a post-review commit as batches.
     pub(super) reviewed_tips: Vec<(String, String)>,
+    /// The chat that asked for it, when the user may accept it in another one: it goes on from there (`waits`).
+    pub(super) asked_in: Option<super::waits::Origin>,
 }
 
 fn batch_inputs(plan: &integrate::Plan) -> Result<Option<(String, Box<integrate::Plan>)>, String> {
@@ -1148,6 +1150,7 @@ pub(in crate::aether) fn prepare_integrate_op(
         // Even a single branch can change while other projects are being prepared.
         approved_batch: if super::batch::collecting() { Some(exact_inputs(plan)?) } else { batch_inputs(plan)? },
         reviewed_tips: Vec::new(),
+        asked_in: None,
     };
     Ok((op, danger))
 }
@@ -1434,6 +1437,7 @@ pub(in crate::aether) mod tests {
             to_integrate: vec!["feat/slow".into()],
             approved_batch: None,
             reviewed_tips: Vec::new(),
+            asked_in: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -1710,6 +1714,7 @@ pub(in crate::aether) mod tests {
             to_integrate: vec!["feat/a".into()],
             approved_batch: None,
             reviewed_tips: Vec::new(),
+            asked_in: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],

@@ -169,16 +169,19 @@ impl News {
         }
     }
 
-    /// How an agent that does nothing now stands; nothing while it works, or while what it left running does.
-    fn at_rest(row: &SessionRow, events: &[AgentEvent], now: u64) -> Option<Self> {
-        if row.ended { return Some(News::Ended); }
-        if in_turn(row) || left_running::pending(events, &row.id, now).any() { return None; }
-        Some(match row.state {
+    /// How an agent that does nothing now stands, and whether what it left running may give it another turn; nothing
+    /// while it works.
+    fn at_rest(row: &SessionRow, events: &[AgentEvent], now: u64) -> Option<(Self, bool)> {
+        if row.ended { return Some((News::Ended, false)); }
+        if in_turn(row) { return None; }
+        let left = left_running::unfinished(events, &row.id, row.last_ts, now);
+        let news = match row.state {
             "waiting-answer" if !row.open_tools.is_empty() => News::Asking,
             "interrupted" => News::Interrupted,
             "error" => News::Failed,
-            state => News::Rested { asks: state == "waiting-answer", left: Default::default() },
-        })
+            state => News::Rested { asks: state == "waiting-answer", left },
+        };
+        Some((news, left.any()))
     }
 }
 
@@ -228,7 +231,7 @@ impl Look {
             }
             "idle" | "waiting-answer" if own(&|e| e.kind == Kind::TurnEnd) => {
                 // What it left running may give it another turn soon.
-                let left = left_running::pending(events, &row.id, now);
+                let left = left_running::unfinished(events, &row.id, row.last_ts, now);
                 quiet(if left.any() { idle_ms } else { active_ms }).then_some(News::Rested { asks: row.state == "waiting-answer", left })
             }
             "working" | "running-tool" => {
@@ -411,7 +414,7 @@ impl Aether {
         let rest = agent.as_ref().filter(|agent| !self.awaited(agent)).and_then(|agent| self.at_rest(agent));
         let minutes = match (&agent, minutes, &rest) {
             (None, None, _) => return Err("di a qué agente esperas (agent), cuántos minutos (minutes) o las dos cosas".into()),
-            (Some(agent), None, Some(rest)) => return Ok(format!(
+            (Some(agent), None, Some((rest, false))) => return Ok(format!(
                 "No dejé ninguna espera, porque ahora no trabaja. {rest}\nEs {}. Si va a recibir más trabajo por otra vía, repite la llamada con «minutes».", agent.references())),
             (_, minutes, _) => minutes.unwrap_or(AGENT_MINUTES),
         };
@@ -424,7 +427,8 @@ impl Aether {
             None => format!("Dejé un aviso a los {minutes} min ({id}): entonces este chat te abre un turno solo. Cuéntaselo al usuario en una frase y termina tu respuesta."),
         };
         Ok(match rest {
-            Some(rest) => format!("{left}\nAhora no trabaja, así que espero lo próximo que haga. {rest}"),
+            Some((rest, true)) => format!("{left}\nAhora no trabaja, aunque lo que dejó en marcha puede darle otro turno. {rest}"),
+            Some((rest, false)) => format!("{left}\nAhora no trabaja, así que espero lo próximo que haga. {rest}"),
             None => left,
         })
     }
@@ -574,14 +578,15 @@ impl Aether {
         }
     }
 
-    /// How an agent that already finished stands, with its last words: they are there to read now.
-    fn at_rest(&self, agent: &Agent) -> Option<String> {
+    /// How an agent that already finished stands, with its last words, which are there to read now, and whether it may go
+    /// on by itself (`News::at_rest`).
+    fn at_rest(&self, agent: &Agent) -> Option<(String, bool)> {
         let (session, events, now) = (agent.session.as_deref()?, self.assistant.events_arc(), now_ms());
         let rows = assistant::session_rows(&events);
         let row = rows.iter().find(|row| row.id == session)?;
-        let news = News::at_rest(row, &events, now)?;
+        let (news, goes_on) = News::at_rest(row, &events, now)?;
         let said = said(&events, session, 0).map_or_else(|| "No tengo su texto: léelo con session_read o terminal_agents.".to_owned(), |said| format!("Su último mensaje:\n{said}"));
-        Some(format!("{}: {} (hace {}). {said}", agent.label, news.says(), background::elapsed(now.saturating_sub(row.last_ts))))
+        Some((format!("{}: {} (hace {}). {said}", agent.label, news.says(), background::elapsed(now.saturating_sub(row.last_ts))), goes_on))
     }
 }
 
