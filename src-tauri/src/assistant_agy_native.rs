@@ -404,7 +404,7 @@ pub(crate) struct StagedGeminiDir {
 }
 
 impl StagedGeminiDir {
-    fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
+    pub(crate) fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
         validate_aether_only(mcp_config)?;
         Self::create_with_mcp(mcp_config, gemini_source)
     }

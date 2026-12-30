@@ -83,6 +83,7 @@ pub mod native_tools;
 mod native_schemas;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
+pub(crate) mod native_cli;
 pub(crate) mod turn_progress;
 pub mod questionnaire;
 mod benchmark;

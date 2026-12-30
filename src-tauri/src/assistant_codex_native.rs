@@ -229,7 +229,7 @@ impl Stream {
 }
 
 /// Text that can sit inside a TOML literal string (no escapes) and cross the `codex.cmd` shim and `cmd.exe` unchanged.
-fn plain(text: &str) -> bool {
+pub(crate) fn plain(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_control() || "'\"%^&|<>!`".contains(c))
 }
 

@@ -119,6 +119,9 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 /// to run the normal entry. Must run before any terminal-UI or watcher work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
+    if first == aether::native_cli::FLAG {
+        return Some(aether::native_cli::main(&args[2..]));
+    }
     if first == "--aether-cloud-terminal" {
         return Some(aether::compute::attach::main(&args[2..]));
     }
