@@ -946,8 +946,19 @@ enum NativeOutcome {
         sources: response::Sources,
         committed: Vec<String>,
         sent_on: Option<usize>,
-        web_nudge: bool,
+        why: Again,
     },
+}
+
+/// Why a turn that answered takes one more step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// Part of the request is left.
+    Steps,
+    /// The user asked for a search, and it answered from memory.
+    Search,
+    /// Its answer, which the user already has, promises to come back and nothing will bring it back.
+    Promise,
 }
 
 enum RetryReason {
@@ -1475,7 +1486,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: if owed { Some(agents_left) } else { input.sent_on },
-                        web_nudge: false,
+                        why: Again::Steps,
                     };
                 }
                 let web_user = questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user));
@@ -1502,7 +1513,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: input.sent_on,
-                        web_nudge: true,
+                        why: Again::Search,
                     };
                 }
                 if web_nudged
@@ -1556,6 +1567,7 @@ impl Aether {
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if !answer.text.trim().is_empty() { answer.text }
                     else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
+                let promised = clean_completion && super::promises::promises_to_come_back(&said);
                 let asks_back = said.contains('?') || !options.is_empty() || !questions.is_empty();
                 if asks_back && closing.is_none() { self.keep_for_the_answer(remaining.clone().into_steps(), &said); }
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
@@ -1565,6 +1577,13 @@ impl Aether {
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
+                // «Te aviso cuando conteste», with nothing running that would bring it back: one more step, after its answer,
+                // to leave a real wait or take it back. If that step promises again, the answer itself says how it is. What
+                // it says it will do once the user picks an option promises nothing yet.
+                let unkept = promised && closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said);
+                let mend = unkept && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                    && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal);
+                if unkept && !mend { said = format!("{said}\n\n{}", super::promises::NOTE); }
                 let text = if let Some(reason) = closing {
                     let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
                     if clean_completion { draft.conclude(&said); }
@@ -1600,6 +1619,22 @@ impl Aether {
                 }
                 // What the user could write next, after the answer and its options: it only fills the user's input.
                 if !suggestions.is_empty() { self.emit(AetherEvent::Suggestions { suggestions }); }
+                if mend {
+                    *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = Draft::default();
+                    let answered = format!("[AETHER] The user already has this answer of yours:\n{}\n", context::tool_text(&text, context::TOOL_RESULT_BYTES));
+                    let mut committed = committed;
+                    committed.push(text);
+                    let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+                    tool_results.extend([answered, format!("[AETHER] {}\n", super::promises::NUDGE)]);
+                    return NativeOutcome::Continue {
+                        tool_results,
+                        remaining: Vec::new(),
+                        sources: Default::default(),
+                        committed,
+                        sent_on: input.sent_on,
+                        why: Again::Promise,
+                    };
+                }
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
                 NativeOutcome::Done(Ok(combined))
             }
@@ -2153,23 +2188,24 @@ impl Aether {
                         RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
-                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, web_nudge } => {
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, why } => {
                     sent_on = again;
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);
-                    if !web_nudge {
+                    if why == Again::Steps {
                         results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
                     }
                     let read_or_reply_only = !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
-                    if read_or_reply_only {
+                    // To keep a promise it only looks, or leaves a wait: what it did is done.
+                    if read_or_reply_only || why == Again::Promise {
                         gate = backlog::OwnedToolGate::ReadOnlyOnly;
                     }
                     remaining_steps = remaining;
                     continuing = true;
                     allow_nudge = false;
-                    web_nudged |= web_nudge;
+                    web_nudged |= why == Again::Search;
                     retried = false;
                     retry_note = None;
                     attempt += 1;

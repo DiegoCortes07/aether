@@ -51,6 +51,19 @@ La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tan
 
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
+Lo mismo pasa con todo lo que el chat deja en marcha:
+
+| Quedó en marcha… | El modelo vuelve cuando… |
+|---|---|
+| Un mensaje a un agente, o la primera tarea de uno nuevo | contesta, pregunta, falla o termina; a los 120 minutos como tarde. |
+| Una misión, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
+| Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
+| Una integración o una publicación | termina, falla o queda bloqueada. |
+| «Avísame cuando termine #etiqueta» | el agente declara que terminó. |
+| Una espera del modelo | llegan noticias del agente o se cumple el tiempo, hasta 12 horas. |
+
+**La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Si promete avisarte sin nada en marcha, Aether se lo devuelve una vez para que deje la espera o se corrija; si insiste, la respuesta lo aclara. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice.
+
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
 - **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.

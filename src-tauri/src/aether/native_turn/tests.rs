@@ -11,6 +11,7 @@ mod codex_continuity;
 mod message_calls;
 mod several_agents;
 mod opencode;
+mod promises;
 mod source_eval;
 mod wakes;
 

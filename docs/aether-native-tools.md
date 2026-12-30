@@ -58,6 +58,8 @@ No hace falta para lo que ya vuelve por sí mismo: procesos, operaciones en segu
 
 Ninguna de las dos cambia nada, así que existen también en modo plan. `wait_for` solo se ofrece en la terminal, donde un turno puede abrirse solo. Los motores sin adaptador nativo no las tienen, pero todo lo que vuelve por sí mismo también les abre un turno.
 
+Si una respuesta promete volver y no quedó nada en marcha, Aether le da al modelo un paso más para dejar la espera o corregir lo que dijo. Si insiste, la respuesta termina con una nota que lo aclara.
+
 ## Lista de solo lectura
 
 El modo plan admite estos 47 nombres. Es una lista de permisos, no la suma de las filas de arriba: incluye capacidades condicionales y excluye operaciones con efectos. No todos los nombres se presentan en cada turno: `session_list`, `session_read`, `source_coverage`, `list_dir`, `read_file`, `search`, `terminal_tail`, `memory`, `audit`, `project_card`, `list_projects`, `scan_projects`, `agent_status`, `last_failure`, `agent_tree`, `verification_status`, `conversation_recall`, `chat_history`, `purpose_read`, `ui_read`, `memory_status`, `memory_projects`, `memory_search`, `memory_context`, `memory_observation`, `terminal_agents`, `mission_followups`, `recommend_agent`, `mission_status`, `mission_handoff`, `hidden_agents`, `list_workspaces`, `git_status`, `git`, `worktrees_status`, `worktrees_integrate_plan`, `list_scheduled_integrations`, `agent_integration_status`, `pipeline_status`, `workbench_status`, `workbench_report`, `live_test_status`, `pr_status`, `ci_failure_log`, `mcp_list`, `mcp_describe_tool`, `look_at_image`.

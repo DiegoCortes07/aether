@@ -636,6 +636,7 @@ mod several;
 mod unlaunched;
 mod background;
 mod processes;
+mod promises;
 mod waits;
 mod consequences;
 mod resolve;
@@ -4755,6 +4756,7 @@ impl Aether {
                     continue;
                 }
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
+                let promised = delegation_only.is_none() && promises::promises_to_come_back(&said);
                 if delegation_only.is_none() { self.add_unlaunched(&mut unrun); }
                 let said = unrun_note(said, &unrun);
                 let asks_back = said.contains('?') || !reply.choices().is_empty();
@@ -4763,6 +4765,8 @@ impl Aether {
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.iter().any(|launch| tool.starts_with(launch)));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
+                // An engine without tools of its own has no way to leave a wait (`native_turn::WAIT_FOR`): its answer says so.
+                let said = if promised && activity.closing.is_none() && !self.keeps_word(&said) { format!("{said}\n\n{}", promises::NOTE) } else { said };
                 if let Some(reason) = activity.closing {
                     if said != "No tengo nada que decir sobre eso." { draft.conclude(&said); }
                     let summary = interrupt(reason, &draft, &plan_tracker, &sources, omitted, shortened);
