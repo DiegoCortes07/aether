@@ -380,13 +380,9 @@ impl Aether {
             .is_some_and(|(chat, memory)| memory.goal_watches(&chat).is_ok_and(|watches| !watches.is_empty()))
     }
 
-    /// `comes_back`, for an `answer` that promises it. A server that is up keeps only the word of one that speaks of it.
+    /// `comes_back`, for an `answer` that promises it. A server that is up keeps only what is promised of it.
     pub(super) fn keeps_word(&self, answer: &str) -> bool {
-        const OF_IT: [&str; 6] = ["servidor", "server", "proceso", "se cae", "se caiga", "localhost"];
-        self.comes_back() || self.waits.serving(self.conversation_key().as_ref()) && {
-            let answer = answer.to_lowercase();
-            OF_IT.iter().any(|words| answer.contains(words))
-        }
+        self.comes_back() || self.waits.serving(self.conversation_key().as_ref()) && super::promises::kept_by_a_server(answer)
     }
 
     /// What something that starts now in this chat keeps, to come back with (`arrive`).

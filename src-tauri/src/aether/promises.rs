@@ -5,7 +5,8 @@
 //! sentence; whether it is true is for the turn to know.
 //!
 //! Each sentence is read for what AETHER says it does («te aviso», «quedo pendiente», «I'll let you know») and for what has to
-//! come before it. When that is up to the user («cuando me confirmes, lo publico») nothing was promised.
+//! come before it. When that is up to the user («cuando me confirmes, lo publico») nothing was promised, nor when it may
+//! never come and all AETHER would do is work («si vuelve a fallar, reviso el lockfile» is advice).
 use super::backlog::scan_quotes;
 use super::context::work_state::fold;
 use Act::{Stay, Tell, Wait, Work};
@@ -15,19 +16,30 @@ use Act::{Stay, Tell, Wait, Work};
 pub(super) const NUDGE: &str = "Your last answer, which the user has already read, promises to come back by yourself, but nothing is running that would bring you back. Either call wait_for now (an agent's session, or a number of minutes) and say in one sentence what you wait for, or tell the user plainly that you are not waiting for anything and what they have to do to continue. Do not repeat that answer nor anything you already did.";
 
 /// What AETHER adds under an answer that promises it all the same.
-pub(super) const NOTE: &str = "En esta conversación no queda nada en seguimiento, así que no llegará ningún aviso por sí solo. Para continuar, escribe un mensaje.";
+pub(super) const NOTE: &str = "No queda nada en marcha que me haga volver por mi cuenta. Para continuar, escribe un mensaje.";
 
 /// What AETHER says it does, by what makes a promise of it.
 #[derive(Clone, Copy)]
 enum Act {
     /// Tells or hands over something: in the future, or after something else.
     Tell,
-    /// Works or goes on: only after something else.
+    /// Works or goes on: only after something that is to come.
     Work,
     /// Stays: with a word of waiting.
     Stay,
     /// Waits or watches: always.
     Wait,
+}
+
+/// What has to come before what AETHER says it does.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum When {
+    /// Nothing.
+    Now,
+    /// What may never happen: «si falla».
+    If,
+    /// What is to come: «cuando termine», «en un rato».
+    Later,
 }
 
 /// Each verb as «yo» says it now, and its infinitive.
@@ -41,7 +53,8 @@ const VERBS: &[(&str, &str, Act)] = &[
     ("arreglo", "arreglar", Work), ("integro", "integrar", Work), ("lanzo", "lanzar", Work), ("relanzo", "relanzar", Work), ("publico", "publicar", Work),
     ("subo", "subir", Work), ("analizo", "analizar", Work), ("compruebo", "comprobar", Work), ("verifico", "verificar", Work), ("resumo", "resumir", Work),
     ("pruebo", "probar", Work), ("intento", "intentar", Work), ("reintento", "reintentar", Work), ("hago", "hacer", Work), ("leo", "leer", Work),
-    ("miro", "mirar", Work), ("ejecuto", "ejecutar", Work),
+    ("miro", "mirar", Work), ("ejecuto", "ejecutar", Work), ("instalo", "instalar", Work), ("fusiono", "fusionar", Work), ("abro", "abrir", Work),
+    ("corro", "correr", Work),
     ("quedo", "quedar", Stay), ("estoy", "estar", Stay), ("sigo", "seguir", Stay), ("continuo", "continuar", Stay), ("permanezco", "permanecer", Stay),
     ("mantengo", "mantener", Stay), ("tendre", "mantener", Stay), ("voy", "ir", Stay),
     ("espero", "esperar", Wait), ("aguardo", "aguardar", Wait), ("vigilo", "vigilar", Wait), ("superviso", "supervisar", Wait), ("monitoreo", "monitorear", Wait),
@@ -79,27 +92,51 @@ const ENGLISH_TELLS: &[&str] = &["let you know ", "keep you posted ", "keep you 
     "report back ", "come back ", "be back ", "circle back ", "check back ", "follow up ", "notify you ", "alert you ", "ping you ", "message you ",
     "update you ", "write to you ", "be in touch "];
 const ENGLISH_WAITS: &[&str] = &["wait ", "be waiting ", "waiting ", "keep waiting ", "watch ", "be watching ", "watching ", "keep watching ", "monitor ",
-    "be monitoring ", "monitoring ", "keep monitoring ", "keep an eye ", "stand by ", "keep working "];
+    "be monitoring ", "monitoring ", "keep monitoring ", "keep an eye ", "keeping an eye ", "stand by ", "keep working "];
 
 /// Whether the answer promises to come back to the user on its own: to tell, pass or go on with something later without being
 /// asked again, or to stay waiting or watching.
-pub(super) fn promises_to_come_back(answer: &str) -> bool {
-    !asks_for_a_yes(answer) && sentences(answer).iter().any(|sentence| {
-        let words = words(sentence);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        (0..words.len()).any(|at| spanish(&words, at) || english(&words, at))
-    })
+pub(super) fn promises_to_come_back(answer: &str) -> bool { !promised(answer).is_empty() }
+
+/// Whether a server that is up, whose fall is all that would bring the model back, makes what `answer` promises true: it may
+/// never fall, so «te aviso si falla» speaks of it and «te aviso cuando conteste» does not.
+pub(super) fn kept_by_a_server(answer: &str) -> bool {
+    const IT: &str = "servidor servidores server servers proceso procesos process puerto port localhost cae caiga falla falle crash crashes";
+    const OTHERS: &str = "agente agentes agent agents codex claude opencode antigravity gemini deepseek vm nube cloud mision misiones mission compilacion build pruebas tests rama branch respuesta reply mensaje message";
+    let speaks = |of: &str, words: &[String]| words.iter().any(|word| has(of, word));
+    let others = speaks(OTHERS, &words(answer));
+    promised(answer).iter().all(|(sentence, when)| !speaks(OTHERS, sentence) && (speaks(IT, sentence) || (*when != When::Later && !others)))
 }
 
-/// Whether the answer ends asking for the user's yes: «¿Lo lanzo?», «¿Te parece?». What it says it will do waits for that.
+/// The sentences of `answer` that promise to come back, in words, and what has to come before each.
+fn promised(answer: &str) -> Vec<(Vec<String>, When)> {
+    if asks_for_a_yes(answer) { return Vec::new(); }
+    sentences(answer).iter().filter_map(|sentence| {
+        let said = words(sentence);
+        let words: Vec<&str> = said.iter().map(String::as_str).collect();
+        let when = (0..words.len()).filter_map(|at| spanish(&words, at).or_else(|| english(&words, at))).max()?;
+        Some((said, when))
+    }).collect()
+}
+
+/// Whether the answer ends asking for the user's yes: «¿Lo lanzo?», «¿Te parece?», «Dime si empiezo». What it says it will do
+/// waits for that, unless what it asks is something else: «¿Quieres que mientras revise la otra rama?».
 fn asks_for_a_yes(answer: &str) -> bool {
     const GOES: &str = "procedo empiezo comienzo arranco inicio creo borro aplico cambio abro cierro preparo";
     const YES: [&str; 11] = ["te parece", "quieres que", "confirmas", "de acuerdo", "esta bien", "te va bien", "shall i", "should i", "may i", "want me to", "sound good"];
-    let end = answer.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ')' | '"' | '»'));
-    let Some(asked) = end.strip_suffix('?').and_then(|text| text.rsplit(['¿', '?', '.', '!', ';', '\n']).next()) else { return false };
-    let asked = words(asked);
+    const TELL: [&str; 3] = ["dime si ", "avisame si ", "let me know if "];
+    const ELSE: [&str; 9] = ["mientras", "meanwhile", "meantime", "mas", "otra cosa", "tambien", "ademas", "else", "also"];
+    let end = answer.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ')' | '"' | '»' | '.' | '!'));
+    let (end, asks) = end.strip_suffix('?').map_or((end, false), |end| (end, true));
+    let sentence = end.rsplit(['?', '.', '!', ';', '\n']).next().unwrap_or_default();
+    let (before, question) = sentence.rsplit_once('¿').unwrap_or(("", sentence));
+    if words(before).iter().any(|word| word == "mientras") { return false; }
+    let asked = words(question);
+    let said = asked.join(" ");
+    if ELSE.iter().any(|other| format!(" {said} ").contains(&format!(" {other} "))) { return false; }
     let verb = asked.iter().find(|word| !has(CLITICS, word) && *word != "y").map_or("", String::as_str);
-    has(GOES, verb) || known(verb).is_some() || YES.iter().any(|yes| asked.join(" ").contains(yes))
+    if !asks { return TELL.iter().any(|tell| said.starts_with(tell)); }
+    has(GOES, verb) || known(verb).is_some() || YES.iter().any(|yes| said.contains(yes))
 }
 
 fn has(list: &str, word: &str) -> bool { list.split(' ').any(|w| w == word) }
@@ -142,20 +179,25 @@ fn words(sentence: &str) -> Vec<String> {
     words
 }
 
-/// An accent stays where it makes another word: «quedó» is not «quedo», nor is «sí», «si».
+/// An accent stays where it makes another word: «quedó» is not «quedo», «lancé» is over and «sí» is not «si».
 fn plain(word: &str) -> String {
-    if word.ends_with('ó') || matches!(word, "sí" | "cuándo") { word.to_owned() } else { fold(word) }
+    let past = word.ends_with('ó') || (word.ends_with('é') && !matches!(word, "qué" | "sé" | "dé" | "esté"));
+    if past || matches!(word, "sí" | "cuándo") { word.to_owned() } else { fold(word) }
 }
 
 /// What a word says AETHER does («aviso», «avisamos», «avisaré», «avisaremos»), its infinitive and whether it is the future.
 fn known(word: &str) -> Option<(Act, &'static str, bool)> {
+    if word.ends_with('ó') { return None; }
+    // «Procederé»: whatever the verb, that is what AETHER will do.
+    let any = ["aré", "eré", "iré"].iter().any(|end| word.ends_with(end)).then_some((Work, "", true));
+    let word = &fold(word);
     VERBS.iter().find_map(|&(now, verb, act)| {
         let ours = verb.strip_suffix('r').is_some_and(|stem| word.strip_suffix("mos") == Some(stem));
         if word == now || ours { return Some((act, verb, false)); }
         let stem = match verb { "decir" => "dir", "hacer" => "har", "mantener" => "mantendr", regular => regular };
         let later = word.strip_suffix("emos").or_else(|| word.strip_suffix('e')) == Some(stem);
         later.then_some((act, verb, true))
-    })
+    }).or(any)
 }
 
 fn is_infinitive(word: &str) -> bool { word.len() > 2 && ["ar", "er", "ir"].iter().any(|end| word.ends_with(end)) }
@@ -176,9 +218,10 @@ fn condition(words: &[&str], at: usize) -> Option<usize> {
         "cuando" if back(1) != "para" => at + 1,
         "apenas" | "once" => at + 1,
         "when" | "after" if !next.ends_with("ing") => at + 1,
-        "si" | "if" if !has("por como", back(1)) && !has(FINDS_OUT, back(1)) && !has("es hace needed necessary", next) => at + 1,
+        "si" | "if" if !has("por como", back(1)) && (!has(FINDS_OUT, back(1)) || has("quieres prefieres", next)) && !has("es hace needed necessary", next) => at + 1,
         // «En cuanto a los agentes» speaks of them.
         "cuanto" if back(1) == "en" && !has("a al", next) => at + 1,
+        "bien" if back(1) == "ni" => at + 1,
         "pronto" if back(1) == "tan" => at + 1 + usize::from(next == "como"),
         "soon" if back(1) == "as" && next == "as" => at + 2,
         "vez" if back(1) == "una" && !has("que mas", next) => at + 1,
@@ -186,18 +229,28 @@ fn condition(words: &[&str], at: usize) -> Option<usize> {
         "al" if has("terminar acabar finalizar concluir llegar recibir responder confirmar aprobar aceptar", next) => at + 1,
         _ => return None,
     };
-    // What already happened is no condition: «cuando el agente terminó».
-    let mut clause = words.iter().skip(from).take_while(|w| !has(BREAKS, w)).take(3).peekable();
-    (clause.peek().is_some() && !clause.any(|w| w.ends_with('ó') || w.ends_with("aron") || w.ends_with("ieron"))).then_some(from)
+    // What already happened is no condition: «cuando el agente terminó», «cuando lancé el build».
+    let mut clause = opening(words, from).peekable();
+    (clause.peek().is_some() && !clause.any(|w| w.ends_with(['ó', 'é']) || w.ends_with("aron") || w.ends_with("ieron"))).then_some(from)
 }
 
-/// Whether the word at `i` asks the user for something first: «escríbeme», «confirma la tarjeta», «con tu OK».
+/// The first words of a clause, where its verb is.
+fn opening<'a>(words: &'a [&'a str], from: usize) -> impl Iterator<Item = &'a str> { words[from..].iter().copied().take_while(|w| !has(BREAKS, w)).take(4) }
+
+/// Whether the word at `at` opens what always happens: «cuando termina», and not «cuando termine».
+fn habit(words: &[&str], at: usize) -> bool {
+    const ALWAYS: &str = "termina terminan acaba acaban finaliza finalizan contesta contestan responde responden llega llegan falla fallan";
+    !has("si if", words[at]) && condition(words, at).is_some_and(|from| opening(words, from).any(|w| has(ALWAYS, w)))
+}
+
+/// Whether the word at `i` asks the user for something first: «escríbeme», «confirma la tarjeta», «con tu OK», «si está bien».
 fn asks_you(words: &[&str], i: usize) -> bool {
     let word = |n: usize| words.get(i + n).copied().unwrap_or_default();
     let denied = words[..i].iter().rev().take(6).take_while(|w| !has(BREAKS, w)).any(|w| has(NOT, w));
     has(ASKS, word(0)) || (has(ORDERS, word(0)) && (i == 0 || has(BREAKS, words[i - 1])))
         // «Cuando termine con tu rama» asks for nothing.
         || (has("con with", word(0)) && has("tu tus your", word(1)) && (has(YOUR_WORD, word(2)) || has(CONSENT, word(2))))
+        || (word(0) == "si" && ((word(1) == "esta" && word(2) == "bien") || (word(1) == "es" && word(2) == "correcto")))
         || (!denied && (has(WRITES, word(0)) || (has(ENGLISH_WRITES, word(0)) && word(1) == "me")))
 }
 
@@ -209,7 +262,8 @@ fn your_word(words: &[&str], i: usize) -> bool {
 /// Whether the clause that begins at `at` is up to the user: «me confirmes», «quieras», «te parece», «tenga tu OK», «you confirm».
 fn yours(words: &[&str], at: usize) -> bool {
     /// They end like «confirmes» and «quieras».
-    const NOT_YOU: &str = "tres ambas todas ellas esas otras varias algunas antes despues ademas entonces";
+    const NOT_YOU: &str = "tres ambas todas ellas esas estas otras varias algunas antes despues ademas entonces";
+    let english = at.checked_sub(1).is_some_and(|i| has("once when after if as", words[i]));
     let word = |i: usize| words.get(i).copied().unwrap_or_default();
     let mut i = at;
     while has("me se nos ya no tu lo la le", word(i)) || (i > at && has("los las", word(i)) && has("me se nos", word(i - 1))) { i += 1; }
@@ -217,7 +271,7 @@ fn yours(words: &[&str], at: usize) -> bool {
     // «Te aviso cuando puedas probarlo» waits for the thing, not for them.
     if (has("puedas puedes", verb) && infinitive(next).is_some()) || (verb == "you" && next == "can" && word(i + 2).len() > 1) { return false; }
     has("te you usted des das vas ves confirmar aprobar aceptar aprobado aprobada approved", verb) || has("usuario user", next)
-        || (verb.len() > 3 && (verb.ends_with("as") || verb.ends_with("es")) && !has(NOT_YOU, verb))
+        || (!english && verb.len() > 3 && (verb.ends_with("as") || verb.ends_with("es")) && !has(NOT_YOU, verb))
         || (at..words.len()).take_while(|&i| !has(BREAKS, words[i])).any(|i| your_word(words, i))
 }
 
@@ -245,20 +299,32 @@ fn later(words: &[&str], at: usize) -> bool {
     }
 }
 
-/// Whether something else has to come before what AETHER says it does with the words from `from` to `end`. `None` when it is
-/// up to the user, and when those words are the condition themselves («cuando lo reviso, …»).
-fn comes_after(words: &[&str], from: usize, end: usize) -> Option<bool> {
-    if (0..from).any(|i| asks_you(words, i) || condition(words, i).is_some_and(|start| start >= from || yours(words, start))) { return None; }
+/// What has to come before what AETHER says it does with the words from `from` to `end`. `None` when it is up to the user,
+/// and when those words are the condition themselves («cuando lo reviso, …»).
+fn comes_after(words: &[&str], from: usize, end: usize) -> Option<When> {
+    const AND: &str = "y e pero and but";
+    let kind = |i: usize| if has("si if", words[i]) { When::If } else { When::Later };
+    let mut after = When::Now;
+    for i in 0..from {
+        if asks_you(words, i) || habit(words, i) { return None; }
+        let Some(start) = condition(words, i) else { continue };
+        if start >= from || yours(words, start) { return None; }
+        after = after.max(kind(i));
+    }
     let clause = (end..words.len()).find(|&i| has(BREAKS, words[i])).unwrap_or(words.len());
     // «Te aviso cuando termine, si quieres» offers it.
     let tail = clause + 1..words.len();
     if (1..=4).contains(&tail.len()) && condition(words, tail.start).is_some_and(|start| yours(words, start)) { return None; }
-    if (0..from).any(|i| condition(words, i).is_some()) { return Some(true); }
-    // «En un rato te digo». «Luego» before it may only number the steps of a plan.
-    let mut after = (1..=4).any(|n| n <= from && !has("luego despues", words[from - n]) && later(words, from - n) && (n == from || has(OPENS, words[from - n - 1])));
-    // «Te paso los errores que da si falla:» is followed by them.
+    // «Te paso los errores que da si falla:» and «enseguida te paso el detalle:» are followed by them.
     if clause + 1 == words.len() && words[clause] == ":" { return Some(after); }
+    // «En un rato te digo». «Luego» before it may only number the steps of a plan.
+    if (1..=4).any(|n| n <= from && !has("luego despues", words[from - n]) && later(words, from - n) && (n == from || has(OPENS, words[from - n - 1]))) {
+        after = When::Later;
+    }
+    let mut joined = false;
     for i in end..clause {
+        if habit(words, i) { return None; }
+        joined |= has(AND, words[i]);
         let event = condition(words, i);
         if event.is_none() && !later(words, i) {
             // «Te cuento qué pasa si falla» tells it now.
@@ -266,41 +332,51 @@ fn comes_after(words: &[&str], from: usize, end: usize) -> Option<bool> {
             continue;
         }
         let opens = match words[i] {
-            "cuanto" | "vez" | "pronto" | "soon" if event.is_some() => i.saturating_sub(1),
+            "cuanto" | "vez" | "pronto" | "soon" | "bien" if event.is_some() => i.saturating_sub(1),
             "que" => i.saturating_sub(2),
             _ => i,
         };
         // «Te paso el resumen y cuando termine…»: that one is of what follows.
-        if opens > end && has("y e pero and but", words[opens - 1]) { break; }
-        if event.is_some_and(|start| yours(words, start)) { return None; }
-        after = true;
+        if opens > end && has(AND, words[opens - 1]) { break; }
+        if event.is_some_and(|start| yours(words, start)) {
+            // «Te aviso y seguimos cuando quieras»: only what follows is up to them.
+            if joined { break; }
+            return None;
+        }
+        after = after.max(event.map_or(When::Later, |_| kind(i)));
     }
     Some(after)
 }
 
-/// Whether a promise is said in Spanish at `at`.
-fn spanish(words: &[&str], at: usize) -> bool {
+/// What has to come before the promise said in Spanish at `at`, when there is one.
+fn spanish(words: &[&str], at: usize) -> Option<When> {
     let word = |i: usize| words.get(i).copied().unwrap_or_default();
+    // «Recibirás un aviso aquí», «te llegará un aviso»: from AETHER, not «un aviso de Windows».
+    if words[at] == "aviso" && word(at + 1) != "de" && at.checked_sub(2).is_some_and(|i| words[i] == "recibiras" || (words[i] == "llegara" && i > 0 && words[i - 1] == "te")) {
+        let from = at - 2 - usize::from(words[at - 2] == "llegara");
+        return comes_after(words, from, at + 1).filter(|_| !from.checked_sub(1).is_some_and(|i| has(NOT, words[i])));
+    }
     // «Voy a avisarte» is «te avisaré».
     let going = has("voy vamos", words[at]) && word(at + 1) == "a";
     let (act, verb, future, end, hangs) = if going {
-        let Some((verb, hangs)) = infinitive(word(at + 2)) else { return false };
+        let (verb, hangs) = infinitive(word(at + 2))?;
         let act = VERBS.iter().find(|known| known.1 == verb).map_or(Work, |known| known.2);
         (act, verb, true, at + 3, hangs)
     } else {
-        let Some((act, verb, future)) = known(words[at]) else { return false };
+        let (act, verb, future) = known(words[at])?;
         (act, verb, future, at + 1, "")
     };
     let from = (0..at).rev().take_while(|&i| has(CLITICS, words[i])).last().unwrap_or(at);
     let (before, clitics, next) = (words[..from].last().copied().unwrap_or_default(), &words[from..at], word(end));
     // «Se quedo esperando», without its accent, is somebody else; «se lo paso» is not.
-    if has(NOT, before) || clitics.last() == Some(&"se") { return false; }
+    if has(NOT, before) || clitics.last() == Some(&"se") { return None; }
     let opens = (before.is_empty() || has(OPENS, before)) && next != ":" && !next.starts_with(|c: char| c.is_ascii_digit());
-    if !future && clitics.is_empty() && has(NOUNS, words[at]) && !opens { return false; }
-    let Some(after) = comes_after(words, from, end) else { return false };
+    if !future && clitics.is_empty() && has(NOUNS, words[at]) && !opens { return None; }
+    let when = comes_after(words, from, end)?;
+    let after = when == When::Later;
     let then = has("luego despues", before);
     let to_you = hangs.starts_with("te") || clitics.iter().any(|w| has("te os", w));
-    match act {
+    let promises = match act {
         Tell => {
             // «Voy a contarte lo que vi» and «te aviso que borra la carpeta» tell it now. «Lo miro y te digo» does not: AETHER
             // does something first, and in «pega el log y te digo» the user does.
@@ -308,39 +384,47 @@ fn spanish(words: &[&str], at: usize) -> bool {
             let alone = if future { !going || has("avisar informar notificar escribir", verb) }
                 else if verb == "avisar" { !has("que de por :", next) }
                 else { before == "y" && (next.is_empty() || next == ",") && first() };
-            after || (to_you && (then || alone))
+            // «Si no funciona, te paso otra opción» and «te digo qué revisar» are advice.
+            let of_it = when == When::If && !has("otra otro otras otros que como cual donde", next);
+            after || of_it || (to_you && (then || alone))
         }
-        Work => after || (has("retomar volver regresar", verb) && (then || has("con contigo", next))),
+        // «Te lo haré saber» tells.
+        Work => after || (has("retomar volver regresar", verb) && (then || has("con contigo", next))) || (verb == "hacer" && to_you && next == "saber"),
         Stay => match (end..words.len()).find(|&i| !has(FILL, words[i])) {
+            // «Quedo atento.» says goodbye.
+            Some(i) if verb == "quedar" && words[i].starts_with("atent") && has(", : ", word(i + 1)) => false,
             Some(i) if has(WAITING, words[i]) || (has(POSTED, words[i]) && !has("estoy estamos", words[at])) => !for_you(words, i + 1),
             _ => (after || then) && has("seguir continuar", verb),
         },
         // «Te espero» waits for the user, and «espero que te sirva» hopes.
         Wait => !to_you && (future || !(next == "que" || infinitive(next).is_some())) && !for_you(words, end),
-    }
+    };
+    promises.then_some(when)
 }
 
-/// Whether a promise is said in English at `at`. «I will» already says who and when, so there any verb after something else
-/// is one.
-fn english(words: &[&str], at: usize) -> bool {
+/// What has to come before the promise said in English at `at`, when there is one. «I will» already says who and when, so
+/// there any verb after something that is to come is one.
+fn english(words: &[&str], at: usize) -> Option<When> {
     let word = |i: usize| words.get(i).copied().unwrap_or_default();
     let back = |n: usize| at.checked_sub(n).map_or("", |i| words[i]);
     let own = has("i we", back(1));
-    let now = own && has("am are", words[at]) && has("waiting watching monitoring", word(at + 1));
+    let now = own && has("am are", words[at]) && has("waiting watching monitoring keeping", word(at + 1));
     let (from, start) = match words[at] {
         _ if now => (at - 1, at + 1),
         "will" if own => (at - 1, at + 1),
         "will" if at == 0 || has(BREAKS, back(1)) => (at, at + 1),
         "going" if word(at + 1) == "to" && has("am are", back(1)) && has("i we", back(2)) => (at - 2, at + 2),
-        _ => return false,
+        _ => return None,
     };
     let start = start + usize::from(has("also then just still", word(start)));
-    if has(NOT, word(start)) { return false; }
-    let Some(after) = comes_after(words, from, start) else { return false };
+    if has(NOT, word(start)) { return None; }
+    let when = comes_after(words, from, start)?;
     let said = words[start..].join(" ");
     // «I'll check the log and let you know».
     let begins = |phrases: &[&str]| said.split(" and ").any(|part| phrases.iter().any(|phrase| format!("{part} ").starts_with(phrase)));
-    (after && !now) || begins(ENGLISH_TELLS) || (begins(ENGLISH_WAITS) && !for_you(words, start))
+    let promises = (when == When::Later && !now) || (when == When::If && begins(&["tell you ", "send you "])) || begins(ENGLISH_TELLS)
+        || (begins(ENGLISH_WAITS) && !for_you(words, start));
+    promises.then_some(when)
 }
 
 #[cfg(test)]
@@ -408,6 +492,34 @@ mod tests {
             "No estoy esperando nada: escríbeme cuando termine y te digo qué falló.", NOTE,
         ].into_iter().flat_map(spellings) {
             assert!(!promises_to_come_back(&said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_something_else_leaves_the_promise_standing() {
+        for said in [
+            "Te aviso cuando termine. ¿Quieres que revise otra cosa mientras?", "Quedo pendiente del resultado. ¿Seguimos mientras tanto con la otra rama?",
+            "En cuanto llegue el error real, te lo paso. ¿Te ayudo con algo más?", "I'll let you know when it finishes. Want me to look at something else meanwhile?",
+            "Quedo pendiente del resultado. Mientras tanto, ¿seguimos con la otra rama?",
+        ].into_iter().flat_map(spellings) {
+            assert!(promises_to_come_back(&said), "{said}");
+        }
+    }
+
+    #[test]
+    fn advice_and_what_always_happens_are_no_promise() {
+        for said in ["Si vuelve a fallar, reviso el lockfile.", "Si eso falla, te digo qué probar.", "Cuando el build termina, copio el resultado a la carpeta."] {
+            assert!(!promises_to_come_back(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_up_keeps_only_what_is_promised_of_it() {
+        for (said, kept) in [
+            ("Te aviso si se cae.", true), ("Si falla algo, te aviso.", true), ("Te aviso si se cae el servidor.", true),
+            ("Te aviso cuando el agente conteste.", false), ("Te aviso cuando termine.", false), ("En cuanto llegue el error real, te lo paso.", false),
+        ] {
+            assert_eq!(kept_by_a_server(said), kept, "{said}");
         }
     }
 

@@ -123,6 +123,19 @@ fn a_card_and_a_form_hold_it_until_they_are_answered() {
     assert_eq!(engine.turns(), [ALONE]);
 }
 
+/// A turn of its own may bring a card, and the yes meant for the change of autonomy would answer that one.
+#[test]
+fn a_change_of_autonomy_that_waits_for_its_yes_holds_it_too() {
+    let (engine, _tx, mut panel) = setup();
+    panel.autonomy_pending = Some(autonomy::Pending::for_test());
+    engine.news.store(1, Ordering::SeqCst);
+    panel.poll();
+    assert!(!panel.busy() && panel.autonomy_pending.is_some(), "the change waits");
+    panel.autonomy_pending = None;
+    rest(&mut panel);
+    assert_eq!(engine.turns(), [ALONE]);
+}
+
 #[test]
 fn the_options_stay_open_and_a_view_that_is_scrolled_up_does_not_move() {
     let (engine, tx, mut panel) = setup();

@@ -592,6 +592,7 @@ fn a_server_that_answers_brings_the_model_back_once_and_again_if_it_falls() {
     assert_eq!(r.aether.process_indicator().as_deref(), Some("p1 servidor · /processes"));
     // It may stay up all day: all it can bring the model back for is its fall.
     assert!(!r.aether.keeps_word("Te aviso cuando el agente conteste.") && r.aether.keeps_word("Te aviso si se cae."));
+    assert!(r.aether.keeps_word("Si falla algo, te aviso."), "its fall is what may fail");
     std::fs::write(repo.repo.join("fall"), "").unwrap();
     until("the server fell and nobody came back", || r.aether.wake_due());
     assert!(line_says(&console, ": terminó con código 3."));
