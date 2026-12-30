@@ -121,7 +121,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         }
     }
     for profile in aether_run::agent::profiles() {
-        let args = arguments(profile, &program(), None, "/sessions").unwrap();
+        let args = arguments(profile, &program(), None, None, None, "/sessions").unwrap();
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
         let sent = String::from_utf8(input(profile, "Fix \"it\"", None, false)).unwrap();
@@ -183,12 +183,38 @@ fn the_longest_handoff_fits_in_the_input_of_every_agent() {
 #[test]
 fn opencode_uses_its_json_cli_protocol_and_never_confuses_session_alias_with_session_id() {
     let config = program();
-    let fresh = arguments(PROFILE_OPENCODE, &config, None, "").unwrap();
+    let fresh = arguments(PROFILE_OPENCODE, &config, None, None, None, "").unwrap();
     assert_eq!(fresh, ["run", "--model", "model-1", "--format", "json"]);
     let id = "ses_0123456789abcdef0123456789abcdef";
-    let resumed = arguments(PROFILE_OPENCODE, &config, Some(id), "").unwrap();
+    let resumed = arguments(PROFILE_OPENCODE, &config, None, None, Some(id), "").unwrap();
     assert_eq!(resumed, ["--session", id]);
-    assert!(arguments(PROFILE_OPENCODE, &config, Some("vm"), "").is_err());
+    assert!(arguments(PROFILE_OPENCODE, &config, None, None, Some("vm"), "").is_err());
+}
+
+#[test]
+fn per_run_model_and_effort_override_apply_exact_cli_flags_per_agent() {
+    let config = program();
+    let codex = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("xhigh"), None, "").unwrap();
+    assert_eq!(codex, ["exec", "--json", "--sandbox", "workspace-write", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=xhigh", "-"]);
+    let codex_resume = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("high"), Some("01900000-0000-7000-8000-000000000000"), "").unwrap();
+    assert!(codex_resume.windows(2).any(|w| w == ["--model", "gpt-6.3-astra"]));
+    assert!(codex_resume.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]));
+
+    let claude = arguments(PROFILE_CLAUDE, &config, Some("claude-opus-5-6"), Some("high"), None, "").unwrap();
+    assert!(claude.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
+    assert!(claude.windows(2).any(|w| w == ["--effort", "high"]));
+
+    let agy = arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), None, None, "").unwrap();
+    assert!(agy.windows(2).any(|w| w == ["--model", "gemini-4-neon-xhigh"]));
+    assert!(arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), Some("high"), None, "").is_err());
+
+    let opencode = arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), None, None, "").unwrap();
+    assert_eq!(opencode, ["run", "--model", "openai/gpt-6.3-astra", "--format", "json"]);
+    assert!(arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), Some("high"), None, "").is_err());
+
+    let gentle = arguments(PROFILE_GENTLE_SHELL, &config, Some("claude-bridge/claude-opus-5-6"), Some("medium"), None, "/sessions").unwrap();
+    assert!(gentle.windows(2).any(|w| w == ["--model", "claude-bridge/claude-opus-5-6"]));
+    assert!(gentle.windows(2).any(|w| w == ["--thinking", "medium"]));
 }
 
 #[test]

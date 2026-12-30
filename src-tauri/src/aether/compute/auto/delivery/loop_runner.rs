@@ -486,6 +486,8 @@ fn survey_agent_machine(
         profile: wanted_agent,
         task: "Cloud Delivery automated repair".into(),
         handoff: Some("Cloud Delivery automated repair handoff".into()),
+        model: None,
+        effort: None,
     };
     let mut candidates = choices(db, project, &probe_work, wanted_machine)?;
     if let Some(host) = preferred_host {
@@ -1750,6 +1752,8 @@ fn recheck_agent_machine(
         summary: "Cloud Delivery automated repair",
         handoff: Some("Cloud Delivery automated repair handoff"),
         repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
+        model: None,
+        effort: None,
     };
     let spec = continuity::spec(db, &plan.project, &task, (io.now)())?;
     let wire = remote::encode(&spec)?;
@@ -1855,6 +1859,8 @@ fn upload_if_missing(
                 summary: "transfer",
                 handoff: None,
                 repair: false,
+                model: None,
+                effort: None,
             };
             let spec = continuity::spec(db, project, &task, now)?;
             Target::bind(&db.conn, &spec.run, Role::Agent, &remote::encode(&spec)?)?
@@ -1951,6 +1957,8 @@ fn start_agent_run(
         summary,
         handoff: Some(handoff),
         repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
+        model: None,
+        effort: None,
     };
     let r = continuity::propose(db, repo, project, &task, now)?;
     let target = continuity::target(&r)?;

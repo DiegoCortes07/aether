@@ -384,13 +384,16 @@ mod finish_tests {
     #[test]
     fn a_failed_restore_on_the_normal_path_is_reported_not_swallowed() {
         let guard = Guard::enter_unhooked(BadRestore).unwrap();
-        assert!(matches!(finish(guard, || Ok(())), Exit::RestoreFailed));
+        assert!(matches!(finish(guard, || Ok(())), Exit::RestoreFailed(None)));
     }
 
     #[test]
-    fn a_failed_restore_wins_over_a_body_error() {
+    fn a_failed_restore_wins_over_a_body_error_while_preserving_the_root_cause() {
         let guard = Guard::enter_unhooked(BadRestore).unwrap();
-        assert!(matches!(finish(guard, || Err(io::Error::other("x"))), Exit::RestoreFailed));
+        match finish(guard, || Err(io::Error::other("x"))) {
+            Exit::RestoreFailed(Some(err)) => assert_eq!(err.to_string(), "x"),
+            other => panic!("expected RestoreFailed(Some(\"x\")), got {other:?}"),
+        }
     }
 
     #[test]

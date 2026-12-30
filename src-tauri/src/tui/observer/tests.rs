@@ -752,6 +752,26 @@ fn the_terminal_never_creates_the_database_to_read_the_hidden_flag() {
     assert!(session.stop());
 }
 
+#[test]
+fn mirror_detects_direct_event_store_pushes_from_cloud_feed_without_observer_ticks() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    let seen = Some(session.mirror(None).key);
+    assert!(session.mirror(seen.as_ref()).events.is_none(), "idle tick does not clone");
+
+    // Simulate live::Feed pushing a cloud-<run> SessionStart directly into the shared EventStore.
+    let shared = session.chat_parts().store;
+    let mut cloud = AgentEvent::new(Agent::Codex, "cloud-e21a59f3", 10, Kind::SessionStart);
+    cloud.source = Some("cloud:Codex@lab-agente".into());
+    shared.push(cloud);
+
+    let updated = session.mirror(seen.as_ref());
+    let events = updated.events.expect("direct push into EventStore must trigger a snapshot");
+    assert!(events.iter().any(|e| e.session_id == "cloud-e21a59f3"), "{events:?}");
+    assert!(session.mirror(seen.as_ref()).events.is_none(), "only once until another push arrives");
+    assert!(session.stop());
+}
+
 #[cfg(unix)]
 #[test]
 fn the_offset_helper_stays_inside_the_real_timezone_range_all_year() {

@@ -1041,8 +1041,13 @@ impl Log {
         // These live rows must not become the last entry over a streaming draft or a confirmation awaiting its Say.
         if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) ||
             (self.asked.is_some() && matches!(self.entries.back(), Some(Entry::Confirm { .. }))) {
-            if matches!(entry, Entry::Aether { is_final: true, .. }) { self.details.replies.push_back(Default::default()); }
-            self.entries.insert(self.entries.len() - 1, entry);
+            let at = self.entries.len() - 1;
+            self.details.entry_shift(at, true);
+            if matches!(entry, Entry::Aether { is_final: true, .. }) {
+                let reply_pos = self.entries.iter().take(at).filter(|e| matches!(e, Entry::Aether { is_final: true, .. })).count();
+                self.details.replies.insert(reply_pos.min(self.details.replies.len()), Default::default());
+            }
+            self.entries.insert(at, entry);
             self.pushed += 1;
             self.bump_revision();
             self.trim();
@@ -1721,7 +1726,7 @@ fn push_cursor(lines: &mut [Line<'static>]) {
     if let Some(padding) = slot {
         last.spans.pop();
         last.spans.push(Span::styled(CURSOR, padding.style.fg(LAVENDER)));
-        last.spans.push(Span::styled(" ".repeat(padding.content.len() - 1), padding.style));
+        last.spans.push(Span::styled(" ".repeat(padding.content.len().saturating_sub(1)), padding.style));
         return;
     }
     if last.spans.len() == 1 { last.spans.push(Span::styled(" ".repeat(INDENT), base())); }
@@ -2095,7 +2100,7 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
             continue;
         }
         let body = line.trim_start();
-        let depth = (cells(line) - cells(body)).min(6);
+        let depth = cells(line).saturating_sub(cells(body)).min(6);
         let heading = body.trim_start_matches('#');
         let level = body.len() - heading.len();
         if (1..=6).contains(&level) && heading.starts_with(' ') {
@@ -2427,14 +2432,19 @@ enum Handed {
 /// Separate a recipient's readable name from its terminal reference without changing the text.
 /// The offsets are in the original line, so a long id stays secondary even across several wraps.
 fn recipient_rows(line: &str, room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
+    let snap = |text: &str, at: usize| {
+        let mut i = at.min(text.len());
+        while i > 0 && !text.is_char_boundary(i) { i -= 1; }
+        i
+    };
     let name = line.find(" · ").map_or(0, |at| at + " · ".len());
     let id = line.rfind("(t-").filter(|&at| at >= name).unwrap_or(line.len());
     let quiet = on.fg(theme::NEUTRAL);
     let mut offset = 0;
     wrap_keeping_spaces(line, room.saturating_sub(2).max(1)).into_iter().map(|row| {
         let mut spans = vec![Span::styled("│ ", on.fg(theme::FAINT))];
-        let start = name.saturating_sub(offset).min(row.len());
-        let end = id.saturating_sub(offset).min(row.len());
+        let start = snap(&row, name.saturating_sub(offset));
+        let end = snap(&row, id.saturating_sub(offset)).max(start);
         for (text, ink) in [(&row[..start], quiet), (&row[start..end], on), (&row[end..], quiet)] {
             if !text.is_empty() { spans.push(Span::styled(text.to_owned(), ink)); }
         }

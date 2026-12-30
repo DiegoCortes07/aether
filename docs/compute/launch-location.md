@@ -10,7 +10,9 @@ La ventana muestra los dos lugares, uno debajo del otro, y el agente aparece den
 
 ## Máquina virtual
 
-**Máquina virtual** conserva el agente, la carpeta absoluta del proyecto y la tarea original. No ofrece modelos locales: el agente usa la configuración de la máquina virtual preparada. AETHER abre la tarjeta de confirmación tipada de `cloud_machine` y espera una respuesta explícita antes de iniciar el trabajo. Rechazar o cerrar esa tarjeta no inicia un agente local ni cambia la elección a otro agente.
+**Máquina virtual** sigue exactamente el mismo flujo de selección de agente, modelo, esfuerzo y perfil que **Este PC**, conservando además la carpeta absoluta del proyecto y la tarea original. Al confirmar el último paso, AETHER abre la tarjeta de confirmación tipada de `cloud_machine` con el agente, modelo y esfuerzo elegidos y espera una respuesta explícita antes de iniciar el trabajo. Rechazar o cerrar esa tarjeta no inicia un agente local ni cambia la elección a otro agente.
+
+Si eliges un modelo distinto al predeterminado de la máquina virtual o un esfuerzo explícito, el nodo de la máquina debe admitir opciones por encargo (`agent_launch_options`); si es anterior, AETHER no envía el trabajo y te indica ejecutar de nuevo el [instalador](vm-installer.md).
 
 Una misión con handoff lo lleva completo, [adaptado al lugar donde se va a leer](../aether-handoffs.md#en-la-máquina-virtual). La tarjeta muestra el texto exacto que recibirá el agente. En este PC no se crea ninguna rama, carpeta ni archivo de handoff para esa misión.
 

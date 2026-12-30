@@ -55,6 +55,12 @@ struct Route {
     /// Marks a non-interactive automated repair turn inside Cloud Delivery.
     #[serde(default, skip_serializing_if = "is_false")]
     repair: bool,
+    /// Optional model override for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Optional reasoning effort for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
@@ -69,7 +75,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
-        handoff: saved.handoff.clone(), repair: saved.repair,
+        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(),
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -116,6 +122,10 @@ pub(super) struct Task<'a> {
     pub handoff: Option<&'a str>,
     /// Non-interactive automated repair turn inside Cloud Delivery.
     pub repair: bool,
+    /// Optional model override chosen for this run.
+    pub model: Option<&'a str>,
+    /// Optional reasoning effort chosen for this run.
+    pub effort: Option<&'a str>,
 }
 
 /// The exact task the machine would receive. It writes nothing.
@@ -130,6 +140,12 @@ pub(super) fn spec(db:&Store, project:&str, task:&Task<'_>, now:u64) -> Result<A
     }
     if task.repair {
         spec = spec.with_repair(true);
+    }
+    if let Some(model) = task.model {
+        spec = spec.with_model(model).map_err(|_| "el modelo elegido no es válido para este agente en la máquina virtual")?;
+    }
+    if let Some(effort) = task.effort {
+        spec = spec.with_effort(effort).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
     }
     Ok(spec)
 }
@@ -148,7 +164,7 @@ fn record(
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -174,7 +190,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.

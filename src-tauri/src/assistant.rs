@@ -474,7 +474,7 @@ pub fn starts_with_inference_marker(text: &str) -> bool {
     text.trim_start().starts_with(INFERENCE_MARKER)
 }
 
-fn norm_workspace(path: &str) -> String {
+pub(crate) fn norm_workspace(path: &str) -> String {
     let stripped = path.strip_prefix(r"\\?\UNC\").map(|rest| format!("//{rest}"))
         .or_else(|| path.strip_prefix(r"\\?\").map(str::to_owned))
         .or_else(|| path.strip_prefix("//?/UNC/").map(|rest| format!("//{rest}")))

@@ -129,38 +129,69 @@ fn search_path(profile: &str) -> String {
     if matches!(profile, PROFILE_GENTLE_SHELL | PROFILE_OPENCODE) { format!("/usr/bin:/bin:{}/.local/bin", super::home()) } else { "/usr/bin:/bin".into() }
 }
 
-fn arguments(profile: &str, program: &AgentProgram, resume: Option<&str>, sessions: &str) -> Result<Vec<String>, String> {
+fn arguments(
+    profile: &str,
+    program: &AgentProgram,
+    model_override: Option<&str>,
+    effort: Option<&str>,
+    resume: Option<&str>,
+    sessions: &str,
+) -> Result<Vec<String>, String> {
     if resume.is_some_and(|id| !session::valid(profile, id)) { return Err("invalid agent session".into()); }
-    let model = program.model.as_str();
-    let args: Vec<&str> = match (profile, resume) {
-        (PROFILE_CODEX, Some(id)) => vec!["resume", id, "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--model", model],
-        (PROFILE_CLAUDE, Some(id)) => vec!["--resume", id, "--permission-mode", "acceptEdits", "--strict-mcp-config",
-            "--settings", CLAUDE_SETTINGS, "--model", model],
-        (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "accept-edits", "--sandbox", "--model", model],
-        (PROFILE_OPENCODE, Some(id)) => vec!["--session", id],
-        (PROFILE_CODEX, None) => vec!["exec", "--json", "--sandbox", "workspace-write", "--model", model, "-"],
-        (PROFILE_CLAUDE, None) => vec!["--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
-            "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--strict-mcp-config",
-            "--settings", CLAUDE_SETTINGS, "--model", model],
+    if let Some(model) = model_override { aether_run::agent::validate_model(profile, model)?; }
+    if let Some(effort) = effort { aether_run::agent::validate_effort(profile, effort)?; }
+    let model = model_override.unwrap_or(program.model.as_str());
+    let args: Vec<String> = match (profile, resume) {
+        (PROFILE_CODEX, Some(id)) => {
+            let mut out = vec!["resume", id, "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--model", model]
+                .into_iter().map(str::to_owned).collect::<Vec<_>>();
+            if let Some(effort) = effort { out.extend(["-c".into(), format!("model_reasoning_effort={effort}")]); }
+            out
+        }
+        (PROFILE_CLAUDE, Some(id)) => {
+            let mut out = vec!["--resume", id, "--permission-mode", "acceptEdits", "--strict-mcp-config",
+                "--settings", CLAUDE_SETTINGS, "--model", model].into_iter().map(str::to_owned).collect::<Vec<_>>();
+            if let Some(effort) = effort { out.extend(["--effort".into(), effort.to_owned()]); }
+            out
+        }
+        (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "accept-edits", "--sandbox", "--model", model]
+            .into_iter().map(str::to_owned).collect(),
+        (PROFILE_OPENCODE, Some(id)) => vec!["--session".into(), id.to_owned()],
+        (PROFILE_CODEX, None) => {
+            let mut out = vec!["exec", "--json", "--sandbox", "workspace-write", "--model", model]
+                .into_iter().map(str::to_owned).collect::<Vec<_>>();
+            if let Some(effort) = effort { out.extend(["-c".into(), format!("model_reasoning_effort={effort}")]); }
+            out.push("-".into());
+            out
+        }
+        (PROFILE_CLAUDE, None) => {
+            let mut out = vec!["--print", "--verbose", "--input-format", "text", "--output-format", "stream-json",
+                "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--strict-mcp-config",
+                "--settings", CLAUDE_SETTINGS, "--model", model].into_iter().map(str::to_owned).collect::<Vec<_>>();
+            if let Some(effort) = effort { out.extend(["--effort".into(), effort.to_owned()]); }
+            out
+        }
         (PROFILE_ANTIGRAVITY, None) => vec!["--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model],
+            "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model]
+            .into_iter().map(str::to_owned).collect(),
         // The Linux OpenCode CLI accepts stdin directly. The v2 assistant's --standalone is not a run flag here.
-        (PROFILE_OPENCODE, None) => vec!["run", "--model", model, "--format", "json"],
+        (PROFILE_OPENCODE, None) => vec!["run", "--model", model, "--format", "json"].into_iter().map(str::to_owned).collect(),
         (PROFILE_GENTLE_SHELL, _) => {
-            let mut args = match &program.home {
-                Some(home) => vec!["--home", home.to_str().ok_or("agent home is not text")?],
-                None => vec!["--isolated"],
+            let mut out: Vec<String> = match &program.home {
+                Some(home) => vec!["--home".into(), home.to_str().ok_or("agent home is not text")?.to_owned()],
+                None => vec!["--isolated".into()],
             };
-            args.push("--");
-            if resume.is_none() { args.extend(["--print", "--mode", "json"]); }
-            args.extend(["--session-dir", sessions]);
-            if let Some(id) = resume { args.extend(["--session", id]); }
-            args.extend(["--no-mcp", "--model", model]);
-            args
+            out.push("--".into());
+            if resume.is_none() { out.extend(["--print".into(), "--mode".into(), "json".into()]); }
+            out.extend(["--session-dir".into(), sessions.to_owned()]);
+            if let Some(id) = resume { out.extend(["--session".into(), id.to_owned()]); }
+            out.extend(["--no-mcp".into(), "--model".into(), model.to_owned()]);
+            if let Some(effort) = effort { out.extend(["--thinking".into(), effort.to_owned()]); }
+            out
         }
         _ => return Err("unknown agent".into()),
     };
-    Ok(args.into_iter().map(str::to_owned).collect())
+    Ok(args)
 }
 
 const BUILD_GUIDANCE: &str = "Aether: elegir un agente en la VM no autoriza una compilación. Si hace falta compilar sin destino explícito, pregunta en tu respuesta «¿Llevo la compilación a la nube?» y ofrece también el PC o cancelar. Espera la decisión del usuario en Aether. Respeta los permisos del proyecto y no inicies otro trabajo por tu cuenta.";
@@ -317,16 +348,39 @@ fn contained(profile: &str, home: &Path, state: &Path, checkout: &Path, runtime:
 }
 
 /// The process of one attempt, still without input or output. No shell, resumed session, key or variable of the client.
-pub(super) fn command(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path) -> Result<Command, String> {
-    build(profile, program, state, checkout, None)
+pub(super) fn command(
+    profile: &str,
+    program: &AgentProgram,
+    model: Option<&str>,
+    effort: Option<&str>,
+    state: &Path,
+    checkout: &Path,
+) -> Result<Command, String> {
+    build(profile, program, model, effort, state, checkout, None)
 }
 
-pub(super) fn interactive(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, id: &str) -> Result<Command, String> {
+pub(super) fn interactive(
+    profile: &str,
+    program: &AgentProgram,
+    model: Option<&str>,
+    effort: Option<&str>,
+    state: &Path,
+    checkout: &Path,
+    id: &str,
+) -> Result<Command, String> {
     if !session::valid(profile, id) { return Err("invalid agent session".into()); }
-    build(profile, program, state, checkout, Some(id))
+    build(profile, program, model, effort, state, checkout, Some(id))
 }
 
-fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, resume: Option<&str>) -> Result<Command, String> {
+fn build(
+    profile: &str,
+    program: &AgentProgram,
+    model: Option<&str>,
+    effort: Option<&str>,
+    state: &Path,
+    checkout: &Path,
+    resume: Option<&str>,
+) -> Result<Command, String> {
     program.validate(profile)?;
     let home = super::home();
     let tty = resume.is_some();
@@ -350,7 +404,7 @@ fn build(profile: &str, program: &AgentProgram, state: &Path, checkout: &Path, r
         command
     } else { Command::new(&program.path) };
     let dir = sessions.as_deref().unwrap_or(Path::new("")).to_str().ok_or(UNSAFE_MOUNT)?;
-    command.args(arguments(profile, program, resume, dir)?).current_dir(checkout).env_clear()
+    command.args(arguments(profile, program, model, effort, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
     if tty { command.env("TERM", "xterm-256color"); }
     if tty && profile == PROFILE_CODEX {

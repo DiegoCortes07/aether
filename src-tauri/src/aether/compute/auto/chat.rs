@@ -3,7 +3,8 @@
 use super::{
     deliver::{self, Landed, Report},
     delivery,
-    doing, follow, guide, jobs, launch, nobody, open, prepare, registered, size, step, End, Io, Job, Origin, Plan, Work,
+    doing, follow, guide, jobs, launch, nobody, open, prepare, prepare_with_warm, registered, size, step, warm_survey,
+    End, Io, Job, Origin, Plan, WarmSurvey, Work,
 };
 use crate::{
     aether::{
@@ -60,6 +61,10 @@ struct Request {
     #[serde(default)]
     agent: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
     task: Option<String>,
     #[serde(default)]
     level: Option<String>,
@@ -115,6 +120,8 @@ fn given(value: &Option<String>) -> Option<&str> { value.as_deref().map(str::tri
 pub(in crate::aether) struct Errand {
     pub folder: String,
     pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     /// What the agent is for, in the words the user knows it by: it names the job, and the branch of its result.
     pub purpose: String,
     pub handoff: String,
@@ -206,8 +213,13 @@ impl Ask {
         if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
         if let Some(handoff) = plan.handoff() { facts.push(("Handoff que sale de este PC", format!("{}, entero", size(handoff.len() as u64)))); }
         facts.extend(notes.iter().cloned());
-        if let (Job::Agent { .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
-            facts.push(("Modelo y sesión", format!("{} · {}", profile.model, profile.session_alias)));
+        if let (Job::Agent { model, effort, .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
+            let shown_model = model.as_deref().unwrap_or(profile.model.as_str());
+            let summary = match effort.as_deref() {
+                Some(effort) => format!("{shown_model} · esfuerzo {effort} · {}", profile.session_alias),
+                None => format!("{shown_model} · {}", profile.session_alias),
+            };
+            facts.push(("Modelo y sesión", summary));
         }
         let mut code = match &plan.send {
             Some(send) => format!("{}, {}, con todo lo que traen", many(send.contents.commits as u64, "commit"), size(send.contents.bytes)),
@@ -532,10 +544,17 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
+        self.cloud_machine_tool_with_warm(call, None)
+    }
+
+    pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
         };
         if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some()) {
+            return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
+        }
         if req.action == Action::Deliver {
             if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
                 return self.refuse(TOOL, "en deliver no indiques task, level, id ni agent (usa repair_agent para elegir el agente de reparación)");
@@ -552,7 +571,7 @@ impl Aether {
         }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
-            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask_with_warm(&req, warm).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Deliver => return self.cloud_deliver(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
@@ -569,15 +588,45 @@ impl Aether {
         }
     }
 
-    /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
-    pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
-        self.cloud_errand_card(errand).unwrap_or_else(|why| self.refuse(TOOL, &why))
+    /// Spawns a read-only background VM pre-survey for the launch picker once the user picks "Máquina virtual".
+    pub(in crate::aether) fn warm_cloud_survey(&self, id: &str, folder: &str, agent: Option<&str>) -> Option<Arc<WarmSurvey>> {
+        if self.plan_mode() { return None; }
+        let engine = self.me.get()?.clone();
+        let data = self.assistant.memory().and_then(|m| m.live_data_dir())?;
+        let link = self.cloud_link();
+        let runner = self.runner.clone();
+        let folder = folder.to_owned();
+        let agent = agent.map(str::to_owned);
+        let slot = WarmSurvey::start(id.to_owned());
+        let slot_bg = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new().name("aether-cloud-warm".into()).spawn(move || {
+            let Some(engine) = engine.upgrade() else { slot_bg.finish(None); return; };
+            let Ok(mut db) = Store::open(&data) else { slot_bg.finish(None); return; };
+            let Ok((root, project)) = engine.cloud_project_of(&mut db, Some(&folder)) else { slot_bg.finish(None); return; };
+            let repo = Checkout::new(runner.as_ref(), &root);
+            let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+            warm_survey(&mut db, &repo, &project, agent.as_deref(), &io, &slot_bg);
+        });
+        if spawned.is_err() {
+            slot.finish(None);
+            return None;
+        }
+        Some(slot)
     }
 
-    fn cloud_errand_card(&self, errand: Errand) -> Result<ToolOutcome, String> {
-        let Errand { folder, agent, purpose, handoff, base, notes } = errand;
-        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?;
+    /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
+    pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
+        self.cloud_errand_with_warm(errand, None)
+    }
+
+    pub(in crate::aether) fn cloud_errand_with_warm(&self, errand: Errand, warm: Option<&WarmSurvey>) -> ToolOutcome {
+        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        self.cloud_errand_card(errand, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
+    }
+
+    fn cloud_errand_card(&self, errand: Errand, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
+        let Errand { folder, agent, model, effort, purpose, handoff, base, notes } = errand;
+        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort)?;
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, Some(&folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
@@ -588,7 +637,7 @@ impl Aether {
         }
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
-        let plan = prepare(&mut db, &repo, &project, &work, None, &io)?;
+        let plan = prepare_with_warm(&mut db, &repo, &project, &work, None, &io, warm)?;
         Ok(self.cloud_card(&db, plan, None, notes))
     }
 
@@ -597,12 +646,12 @@ impl Aether {
     fn cloud_task(&self, agent: Option<&str>, task: &str) -> Result<Work, String> {
         let Some((mission, said)) = handoff_pointer(task_without_closing_instruction(task)) else { return Work::agent(agent, task) };
         // Only the handoff of a mission AETHER launched is read, as `mission_handoff` does.
-        let known = self.missions.lock().unwrap().iter().any(|m| m.request.id == mission)
+        let known = self.missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|m| m.request.id == mission)
             || self.assistant.memory().is_some_and(|memory| memory.mission_briefs().iter().any(|saved| saved.id == mission));
         if !known {
             return Err(format!("la tarea apunta al handoff {mission}, que no está entre las misiones de AETHER, y la máquina virtual no puede abrir una ruta de este PC; escribe la tarea completa"));
         }
-        let store = self.handoff_store.lock().unwrap().clone().ok_or("no hay una carpeta de handoffs en este PC; escribe la tarea completa")?;
+        let store = self.handoff_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().ok_or("no hay una carpeta de handoffs en este PC; escribe la tarea completa")?;
         let (purpose, handoff) = store.for_cloud(mission, said)?;
         Work::agent(agent, &named(&purpose))?.with_handoff(handoff)
     }
@@ -612,10 +661,30 @@ impl Aether {
         self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes }))), danger)
     }
 
-    fn cloud_ask(&self, req: &Request) -> Result<ToolOutcome, String> {
+    fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
-            Action::Agent => Some(self.cloud_task(given(&req.agent), given(&req.task).unwrap_or_default())?),
+            Action::Agent => {
+                let agent = given(&req.agent);
+                let (model, effort) = match (given(&req.model), given(&req.effort)) {
+                    (None, None) => (None, None),
+                    (m, e) => {
+                        let Some(raw_agent) = agent else {
+                            return Err("indica el agente cuando elijas modelo o esfuerzo para la máquina virtual".into());
+                        };
+                        let canonical = continuity::agent_id(&raw_agent.to_lowercase().replace([' ', '_'], "-"))
+                            .ok_or("en la nube trabajan codex, claude, antigravity, opencode y gentle-shell; elige uno de ellos")?;
+                        let validated = crate::assistant::actions::launch::validate(
+                            canonical,
+                            m.unwrap_or_default(),
+                            e.unwrap_or_default(),
+                            "",
+                        )?;
+                        (validated.model, validated.effort)
+                    }
+                };
+                Some(self.cloud_task(agent, given(&req.task).unwrap_or_default())?.with_launch(model, effort)?)
+            }
             _ => Some(Work::Build { level: match given(&req.level) {
                 None if cfg!(windows) => windows_release::RECIPE,
                 None | Some("release") => "release",
@@ -641,7 +710,7 @@ impl Aether {
                 (work, Some(failure))
             }
         };
-        let plan = prepare(&mut db, &repo, &project, &work, given(&req.machine), &io)?;
+        let plan = prepare_with_warm(&mut db, &repo, &project, &work, given(&req.machine), &io, warm)?;
         if let Some(failure) = &repair { failure.plan(&plan)?; }
         Ok(self.cloud_card(&db, plan, repair, Vec::new()))
     }
@@ -1040,8 +1109,22 @@ impl Aether {
                         }
                         let r = launch(db, repo, &plan, io)?;
                         if let Some(engine) = line.engine.upgrade() {
-                            // The terminal is optional; an older host or node cannot invalidate the approved job.
-                            let _ = engine.open_view(db, repo.root, &r);
+                            // The terminal is optional; an older host or node cannot invalidate the approved job,
+                            // but tell the user why it could not open instead of failing silently.
+                            if Origin::of(db, r.id()).is_some_and(|o| o.terminal) {
+                                if let Err(why) = engine.open_view(db, repo.root, &r) {
+                                    Aether::emit_background_notice(
+                                        &line.engine,
+                                        &engine.sink,
+                                        engine.conversation_key().as_deref(),
+                                        format!(
+                                            "El agente {} @{} sigue trabajando en la nube, pero {why}",
+                                            r.agent_name(),
+                                            r.plan.run.destination
+                                        ),
+                                    );
+                                }
+                            }
                         }
                         attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io)
                     }));
@@ -1141,7 +1224,9 @@ impl Aether {
             let text = match done {
                 Ok(None) => return,
                 Ok(Some(report)) => {
-                    if let Some(landed) = report.landed { settle(&mut missions.lock().unwrap(), landed); }
+                    if let Some(landed) = report.landed {
+                        settle(&mut missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner), landed);
+                    }
                     report.text
                 }
                 Err(why) => format!("No pude seguir con {summary}: {why}"),
