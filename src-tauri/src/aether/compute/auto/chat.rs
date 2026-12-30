@@ -1109,8 +1109,22 @@ impl Aether {
                         }
                         let r = launch(db, repo, &plan, io)?;
                         if let Some(engine) = line.engine.upgrade() {
-                            // The terminal is optional; an older host or node cannot invalidate the approved job.
-                            let _ = engine.open_view(db, repo.root, &r);
+                            // The terminal is optional; an older host or node cannot invalidate the approved job,
+                            // but tell the user why it could not open instead of failing silently.
+                            if Origin::of(db, r.id()).is_some_and(|o| o.terminal) {
+                                if let Err(why) = engine.open_view(db, repo.root, &r) {
+                                    Aether::emit_background_notice(
+                                        &line.engine,
+                                        &engine.sink,
+                                        engine.conversation_key().as_deref(),
+                                        format!(
+                                            "El agente {} @{} sigue trabajando en la nube, pero {why}",
+                                            r.agent_name(),
+                                            r.plan.run.destination
+                                        ),
+                                    );
+                                }
+                            }
                         }
                         attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io)
                     }));

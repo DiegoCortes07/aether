@@ -152,6 +152,13 @@ impl EventStore {
     /// The hidden set every reader of this store goes through; hand it to `Memory::attach_hidden`.
     pub fn hidden(&self) -> Hidden { self.hidden.clone() }
 
+    /// Cheap monotonic `(epoch_gen, sequence)` version covering every push, clear and epoch rebase
+    /// (including direct local pushes such as cloud live feeds that bypass the observer pipe).
+    pub fn version(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.epoch_gen, state.sequence)
+    }
+
     /// Shared oldest-first snapshot of visible events, rebuilt only when events or hidden flags change.
     pub fn snapshot_arc(&self) -> Arc<Vec<AgentEvent>> {
         let mut state = self.state.lock().unwrap();

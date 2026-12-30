@@ -754,6 +754,74 @@ fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
 }
 
 #[test]
+fn open_view_surfaces_host_build_mismatch_and_matches_normalized_windows_paths() {
+    use crate::assistant::actions::Terminals;
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+
+    struct MismatchedHost;
+    impl Terminals for MismatchedHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![]) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local") }
+        fn cloud_view(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> {
+            Err(TermError::host_build_mismatch())
+        }
+    }
+
+    let (h, cloud, data) = rig();
+    h.aether.assistant.set_terminals(Arc::new(MismatchedHost));
+    let mut db = Store::open(&data).unwrap();
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let run = cloud.run(&mut db, &Work::agent(Some("codex"), "Revisa").unwrap());
+    let tabs = h.aether.cloud_tabs().unwrap();
+    assert_eq!(tabs.len(), 1);
+    let err = h.aether.open_cloud_tab(&tabs[0]).unwrap_err();
+    assert!(err.contains("misma compilación") && err.contains("sigue registrado"), "{err}");
+
+    // Launch-time open_view failure notifies the user without aborting the approved cloud job.
+    let (h2, cloud2, _) = rig();
+    h2.aether.assistant.set_terminals(Arc::new(MismatchedHost));
+    cloud2.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud2.states.set(vec![(0, "completed")]);
+    asked(&h2, &cloud2, json!({"action":"agent","agent":"codex","task":"Revisa"}));
+    let said = h2.aether.say("sí").unwrap().reply;
+    assert!(said.starts_with("Empecé Codex en «nube»"), "{said}");
+    let warning = notice(&h2, "misma compilación");
+    assert!(warning.contains("sigue trabajando en la nube") && warning.contains("sigue registrado"), "{warning}");
+    idle(&h2);
+
+    // A host reporting a Windows verbatim prefix or different slash style still matches the approved repo root.
+    struct SlashHost(Mutex<Vec<SessionInfo>>);
+    impl Terminals for SlashHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local") }
+        fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+            let bare = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+            let alt = format!(r"\\?\{}", bare.replace('/', "\\"));
+            self.0.lock().unwrap().push(SessionInfo {
+                id: "v-1".into(), program: "cloud".into(), title: title.into(), cwd: alt,
+                linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+                alive: true, exit_code: None, idle_ms: None, agents: vec![],
+            });
+            Ok("v-1".into())
+        }
+    }
+    h.aether.assistant.set_terminals(Arc::new(SlashHost(Mutex::new(Vec::new()))));
+    let opened = h.aether.open_cloud_tab(&tabs[0]).unwrap();
+    assert_eq!(opened.id, "v-1");
+    assert_eq!(opened.linked_session_id, Some(format!("cloud-{}", run.id())));
+}
+
+#[test]
 fn a_terminal_is_not_an_agent_launch_or_a_free_shell() {
     let (h, cloud, _) = rig();
     let refused = |args| match direct(&h, &cloud, args) { Direct::Refused(why) => why, other => panic!("{other:?}") };

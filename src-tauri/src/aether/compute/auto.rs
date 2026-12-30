@@ -748,8 +748,12 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
         let now = (io.now)();
         let since = |start: Option<u64>| start.map_or(0, |start| now.saturating_sub(start));
         if !asked && r.agent().is_some() {
-            live = io.events.filter(|_| Origin::of(db, r.id()).is_some_and(|o| o.steps))
-                .map(|events| live::Feed::new(events, repo.root));
+            let steps = Origin::of(db, r.id()).is_some_and(|o| o.steps);
+            live = io.events.map(|events| {
+                let mut feed = live::Feed::with_steps(events, repo.root, steps);
+                feed.announce(&r, io.now);
+                feed
+            });
         }
         let late = asked && now >= r.plan.run.permit.deadline_ms.saturating_add(LATE_MS);
         if late || since(quiet) >= SILENT_MS || since(lost) >= 3 * LOST_MS { return Ok(End::Silent(r)); }

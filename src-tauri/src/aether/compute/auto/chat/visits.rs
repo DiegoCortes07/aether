@@ -8,6 +8,21 @@ use crate::assistant::actions::Terminals;
 const UNKNOWN: &str = "sin contacto: no se sabe si terminó la visita a la terminal";
 const NO_HOST: &str = "no pude abrir la terminal. Si hay terminales de otra versión, ciérralas y vuelve a pedirla. El encargo sigue registrado";
 
+fn open_host_error(err: &crate::terminal::protocol::TermError) -> String {
+    match err.code.as_str() {
+        "host_build_mismatch" | "host_outdated" | "host_stale" => format!(
+            "no pude abrir la terminal: {} El encargo sigue registrado.",
+            clean(&err.message, 260)
+        ),
+        "unavailable" | "no_host" | "disconnected" | "timeout" => format!(
+            "no pude conectar con el host de terminales ({}). El encargo sigue registrado.",
+            clean(&err.message, 200)
+        ),
+        "bad_cwd" => "no pude abrir la terminal: la carpeta del proyecto no es válida para el host local. El encargo sigue registrado.".into(),
+        _ => format!("no pude abrir la terminal ({}). El encargo sigue registrado.", clean(&err.message, 200)),
+    }
+}
+
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum State { Running, Completed, Unavailable }
@@ -115,11 +130,13 @@ impl Aether {
         let term = self.assistant.terminals().ok_or(NO_HOST)?;
         let title = format!("{} @{}", tab.agent, tab.machine);
         // Reuse and creation go through the same build-checked host transaction.
-        let id = term.cloud_view(root.to_str().ok_or(FOLDER)?, &title, &tab.run).map_err(|_| NO_HOST)?;
+        let id = term.cloud_view(root.to_str().ok_or(FOLDER)?, &title, &tab.run).map_err(|err| open_host_error(&err))?;
         let session = format!("cloud-{}", tab.run);
-        let view = term.list().map_err(|_| NO_HOST)?.into_iter()
+        let expected_root = crate::assistant::norm_workspace(&root.to_string_lossy());
+        let view = term.list().map_err(|err| open_host_error(&err))?.into_iter()
             .find(|s| s.id == id && s.alive && s.program == PROGRAM_CLOUD
-                && Path::new(&s.cwd) == root && s.linked_session_id.as_ref() == Some(&session))
+                && crate::assistant::norm_workspace(&s.cwd) == expected_root
+                && s.linked_session_id.as_ref() == Some(&session))
             .ok_or(NO_HOST)?;
         if self.assistant.internal_terminal(&view) { return Err(NO_HOST.into()); }
         let keys = crate::persistence::hidden::terminal_keys(&view);
@@ -143,8 +160,11 @@ impl Aether {
             while weak.strong_count() > 0 {
                 std::thread::sleep(Duration::from_secs(3));
                 if !closed {
-                    if term.list().is_ok_and(|list| list.iter().any(|s| s.id == host && s.alive)) { continue; }
-                    closed = true;
+                    match term.list() {
+                        Ok(list) if list.iter().any(|s| s.id == host && s.alive) => continue,
+                        Ok(_) => { closed = true; }
+                        Err(_) => continue,
+                    }
                 }
                 let Some(engine) = weak.upgrade() else { break };
                 let Ok(db) = engine.cloud_store() else { break };
