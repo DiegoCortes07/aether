@@ -1040,7 +1040,10 @@ fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Builds the idempotent, non-destructive remote bash script fed to `sudo bash -s`.
+/// Builds the idempotent, non-destructive remote bash script uploaded via `gcloud compute scp`
+/// and executed via `sudo bash /tmp/aether-node-upd-<id>.sh` (never over `stdin`, because
+/// Windows `gcloud compute ssh --quiet` uses PuTTY `plink` with `putty_force_connect`, which
+/// feeds `y\n` into remote `stdin`).
 ///
 /// Guarantees:
 /// - Compiles `aether-node` as `nobody` with `AETHER_NODE_SOURCE=$SOURCE` and swaps
@@ -1051,6 +1054,7 @@ fn lower_hex(s: &str, len: usize) -> bool {
 /// - Never touches SSH keys, `authorized_keys`, `.aether-state-id`, agent logins, or agent policies.
 pub(super) fn surgical_upgrade_script(
     remote_tar: Option<&str>,
+    remote_script: Option<&str>,
     source_hash: &str,
     project_id: &str,
     upgrade_node: bool,
@@ -1059,19 +1063,28 @@ pub(super) fn surgical_upgrade_script(
     if !lower_hex(source_hash, 64) || !lower_hex(project_id, 64) {
         return Err("identificador de origen o proyecto inválido para actualización remota".into());
     }
-    if let Some(tar) = remote_tar {
-        if !tar.starts_with("/tmp/aether-node-src-")
-            || !tar
+    let valid_tmp = |path: &str, prefix: &str| {
+        path.starts_with(prefix)
+            && path
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-        {
+    };
+    if let Some(tar) = remote_tar {
+        if !valid_tmp(tar, "/tmp/aether-node-src-") {
             return Err("ruta temporal remota no válida".into());
+        }
+    }
+    if let Some(script_path) = remote_script {
+        if !valid_tmp(script_path, "/tmp/aether-node-upd-") {
+            return Err("ruta temporal remota de script no válida".into());
         }
     }
 
     let tar_path = remote_tar.unwrap_or("");
+    let script_path = remote_script.unwrap_or("");
     let mut s = String::new();
     let _ = writeln!(s, "set -Eeuo pipefail");
+    let _ = writeln!(s, "exec </dev/null");
     let _ = writeln!(s, "umask 022");
     let _ = writeln!(s, "export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a");
     let _ = writeln!(s, "NODE_BIN=/usr/local/bin/aether-node");
@@ -1079,9 +1092,10 @@ pub(super) fn surgical_upgrade_script(
     let _ = writeln!(s, "SOURCE='{source_hash}'");
     let _ = writeln!(s, "PROJECT='{project_id}'");
     let _ = writeln!(s, "TAR_FILE='{tar_path}'");
+    let _ = writeln!(s, "SCRIPT_FILE='{script_path}'");
     let _ = writeln!(s, "WORK=$(mktemp -d /var/tmp/aether-node-upd.XXXXXX)");
     let _ = writeln!(s, "chmod 755 \"$WORK\"");
-    s.push_str("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"' EXIT\n");
+    s.push_str("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"; [ -z \"$SCRIPT_FILE\" ] || rm -f -- \"$SCRIPT_FILE\"' EXIT\n");
 
     s.push_str(
         r#"as_user() {
@@ -1305,15 +1319,20 @@ fn reconcile_ip_if_changed(
     if old_ip == Some(new_ip) {
         return Ok(());
     }
-    let ssh_args = gcloud_ssh_args(vm, "cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub")?;
+    let ssh_args = gcloud_ssh_args(vm, "cat /etc/ssh/ssh_host_ed25519_key.pub")?;
     let (code, stdout, _) = runner.run(&ssh_args, None, DISCOVER_TIMEOUT)?;
     if code != 0 {
         return Ok(());
     }
-    let Some(line) = stdout.lines().map(str::trim).find(|l| l.starts_with("ssh-ed25519 ")) else {
+    let Some(line) = stdout.lines().find_map(|l| {
+        let mut parts = l.split_whitespace();
+        let kind = parts.next()?;
+        let key = parts.next()?;
+        (kind == "ssh-ed25519").then(|| format!("{kind} {key}"))
+    }) else {
         return Ok(());
     };
-    let Ok((canonical_pin, fingerprint)) = machines::parse_pin(line) else {
+    let Ok((canonical_pin, fingerprint)) = machines::parse_pin(&line) else {
         return Ok(());
     };
     for m in machines::list(&db.conn)? {
@@ -1354,17 +1373,17 @@ fn run_surgical_upgrade(
         return Ok(());
     }
     let source_hash = node_source();
-    let mut _local_guard = None;
+    let op_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut _local_tar_guard = None;
     let remote_tar = if upgrade_node {
         (io.say)(&format!("subiendo código de aether-node a «{}»", vm.name));
         let tar_bytes = build_sources_tar()?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let local_tar = std::env::temp_dir().join(format!("aether-node-src-{id}.tar"));
+        let local_tar = std::env::temp_dir().join(format!("aether-node-src-{op_id}.tar"));
         fs::write(&local_tar, &tar_bytes)
             .map_err(|e| format!("no se pudo preparar el archivo temporal de aether-node: {e}"))?;
-        let remote = format!("/tmp/aether-node-src-{id}.tar");
+        let remote = format!("/tmp/aether-node-src-{op_id}.tar");
         let scp_args = gcloud_scp_args(vm, &local_tar, &remote)?;
-        _local_guard = Some(TempFileGuard(local_tar));
+        _local_tar_guard = Some(TempFileGuard(local_tar));
         let (code, stdout, stderr) = runner.run(&scp_args, None, START_TIMEOUT)?;
         if code != 0 {
             return Err(format!(
@@ -1377,6 +1396,28 @@ fn run_surgical_upgrade(
         None
     };
 
+    let remote_script = format!("/tmp/aether-node-upd-{op_id}.sh");
+    let script = surgical_upgrade_script(
+        remote_tar.as_deref(),
+        Some(&remote_script),
+        &source_hash,
+        project,
+        upgrade_node,
+        install_windows,
+    )?;
+    let local_script = std::env::temp_dir().join(format!("aether-node-upd-{op_id}.sh"));
+    fs::write(&local_script, script.as_bytes())
+        .map_err(|e| format!("no se pudo preparar el script temporal de actualización: {e}"))?;
+    let _local_script_guard = TempFileGuard(local_script.clone());
+    let scp_script_args = gcloud_scp_args(vm, &local_script, &remote_script)?;
+    let (code, stdout, stderr) = runner.run(&scp_script_args, None, START_TIMEOUT)?;
+    if code != 0 {
+        return Err(format!(
+            "gcloud compute scp falló al subir el script de actualización: {}",
+            brief_err(&stderr, &stdout)
+        ));
+    }
+
     let step_msg = match (upgrade_node, install_windows) {
         (true, true) => format!("compilando aether-node y toolchain Windows x64 en «{}»", vm.name),
         (true, false) => format!("compilando aether-node en «{}»", vm.name),
@@ -1384,15 +1425,8 @@ fn run_surgical_upgrade(
         (false, false) => unreachable!(),
     };
     (io.say)(&step_msg);
-    let script = surgical_upgrade_script(
-        remote_tar.as_deref(),
-        &source_hash,
-        project,
-        upgrade_node,
-        install_windows,
-    )?;
-    let ssh_args = gcloud_ssh_args(vm, "sudo bash -s")?;
-    let (code, stdout, stderr) = runner.run(&ssh_args, Some(script.as_bytes()), SSH_EXEC_TIMEOUT)?;
+    let ssh_args = gcloud_ssh_args(vm, &format!("sudo bash {remote_script}"))?;
+    let (code, stdout, stderr) = runner.run(&ssh_args, None, SSH_EXEC_TIMEOUT)?;
     if code != 0 {
         return Err(format!(
             "falló la actualización quirúrgica en «{}»: {}",
@@ -1429,13 +1463,27 @@ fn run_provision(
         ));
     }
 
-    (io.say)(&format!("ejecutando instalador en «{}»", vm.name));
+    let remote_wrapper = format!("/tmp/aether-vm-run-{id}.sh");
     let flag = if install_windows { " --windows" } else { "" };
     let wrapper = format!(
-        "set -euo pipefail\ntrap 'rm -f -- {remote_sh}' EXIT\nbash {remote_sh}{flag}\n"
+        "set -Eeuo pipefail\nexec </dev/null\ntrap 'rm -f -- {remote_sh} {remote_wrapper}' EXIT\nbash {remote_sh}{flag}\n"
     );
-    let ssh_args = gcloud_ssh_args(vm, "sudo bash -s")?;
-    let (code, stdout, stderr) = runner.run(&ssh_args, Some(wrapper.as_bytes()), SSH_EXEC_TIMEOUT)?;
+    let local_wrapper = std::env::temp_dir().join(format!("aether-vm-run-{id}.sh"));
+    fs::write(&local_wrapper, wrapper.as_bytes())
+        .map_err(|e| format!("no se pudo guardar el lanzador temporal del instalador: {e}"))?;
+    let _wrapper_guard = TempFileGuard(local_wrapper.clone());
+    let scp_wrapper_args = gcloud_scp_args(vm, &local_wrapper, &remote_wrapper)?;
+    let (code, stdout, stderr) = runner.run(&scp_wrapper_args, None, START_TIMEOUT)?;
+    if code != 0 {
+        return Err(format!(
+            "gcloud compute scp falló al subir el lanzador del instalador: {}",
+            brief_err(&stderr, &stdout)
+        ));
+    }
+
+    (io.say)(&format!("ejecutando instalador en «{}»", vm.name));
+    let ssh_args = gcloud_ssh_args(vm, &format!("sudo bash {remote_wrapper}"))?;
+    let (code, stdout, stderr) = runner.run(&ssh_args, None, SSH_EXEC_TIMEOUT)?;
     if code != 0 {
         return Err(format!(
             "el instalador en «{}» falló: {}",
@@ -1818,12 +1866,16 @@ mod tests {
         let proj = "a".repeat(64);
         let script = surgical_upgrade_script(
             Some("/tmp/aether-node-src-abc.tar"),
+            Some("/tmp/aether-node-upd-abc.sh"),
             &src,
             &proj,
             true,
             true,
         )
         .unwrap();
+        assert!(script.contains("exec </dev/null"));
+        assert!(script.contains("SCRIPT_FILE='/tmp/aether-node-upd-abc.sh'"));
+        assert!(!script.contains('\r'));
         assert!(script.contains(&format!("AETHER_NODE_SOURCE=\"$SOURCE\"")));
         assert!(script.contains("install -o root -g root -m 755"));
         assert!(script.contains("mv -f \"$NODE_BIN.new\" \"$NODE_BIN\""));
@@ -1887,6 +1939,8 @@ mod tests {
 
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_flag = started.clone();
+        let uploaded_scripts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let uploaded_scripts_cb = uploaded_scripts.clone();
         let runner = FakeGcloud::new(move |args, stdin| {
             let joined = args.join(" ");
             if joined.starts_with("auth list") {
@@ -1911,17 +1965,23 @@ mod tests {
             } else if joined.starts_with("compute scp") {
                 assert!(args.iter().any(|a| a == "--quiet"));
                 assert!(args.iter().any(|a| a == "--zone=us-central1-f"));
+                assert!(stdin.is_none(), "scp must never rely on stdin");
+                let local = &args[args.len() - 2];
+                let remote = &args[args.len() - 1];
+                if remote.ends_with(".sh") {
+                    let text = fs::read_to_string(local).unwrap();
+                    uploaded_scripts_cb.lock().unwrap().push((remote.clone(), text));
+                }
                 Ok((0, String::new(), String::new()))
             } else if joined.starts_with("compute ssh") {
                 assert!(args.iter().any(|a| a == "--quiet"));
                 assert!(args.iter().any(|a| a == "--zone=us-central1-f"));
-                if let Some(script) = stdin {
-                    let text = std::str::from_utf8(script).unwrap();
-                    assert!(!text.contains("${{"), "must never emit broken double-brace bash substitution: {text}");
-                    assert!(text.contains("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"' EXIT"));
-                    assert!(text.contains("AETHER_NODE_SOURCE="));
-                    assert!(text.contains("gcc-mingw-w64-x86-64"));
-                }
+                // Windows gcloud compute ssh --quiet uses PuTTY plink with putty_force_connect,
+                // which replaces stdin with `y\n`. Remote scripts must NEVER be piped over stdin.
+                assert!(stdin.is_none(), "gcloud compute ssh must never pipe stdin: {args:?}");
+                let cmd = args.iter().find_map(|a| a.strip_prefix("--command=")).unwrap();
+                assert!(!cmd.contains("bash -s"), "must run uploaded script file, not bash -s: {cmd}");
+                assert!(!cmd.contains('\''), "must not rely on single quotes through Windows gcloud.cmd: {cmd}");
                 Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
             } else {
                 panic!("unexpected gcloud call: {args:?}");
@@ -1984,5 +2044,68 @@ mod tests {
         assert!(runner.seen().iter().any(|a| a.starts_with(&["compute".into(), "instances".into(), "start".into()])));
         assert!(runner.seen().iter().any(|a| a.starts_with(&["compute".into(), "scp".into()])));
         assert!(runner.seen().iter().any(|a| a.starts_with(&["compute".into(), "ssh".into()])));
+        let scripts = uploaded_scripts.lock().unwrap();
+        assert_eq!(scripts.len(), 1, "surgical upgrade script must be uploaded via scp");
+        let (remote, text) = &scripts[0];
+        assert!(remote.contains(":/tmp/aether-node-upd-"), "{remote}");
+        assert!(!text.contains('\r'), "uploaded script must use Unix LF endings");
+        assert!(!text.contains("${{"), "must never emit broken double-brace bash substitution: {text}");
+        assert!(text.contains("exec </dev/null"));
+        assert!(text.contains("SCRIPT_FILE='/tmp/aether-node-upd-"));
+        assert!(text.contains("trap 'rm -rf -- \"$WORK\"; [ -z \"$TAR_FILE\" ] || rm -f -- \"$TAR_FILE\"; [ -z \"$SCRIPT_FILE\" ] || rm -f -- \"$SCRIPT_FILE\"' EXIT"));
+        assert!(text.contains("AETHER_NODE_SOURCE="));
+        assert!(text.contains("gcc-mingw-w64-x86-64"));
+    }
+
+    #[test]
+    fn provision_uploads_wrapper_script_and_never_pipes_stdin_to_gcloud_ssh() {
+        let temp = Temp(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        fs::create_dir_all(&temp.0).unwrap();
+        let mut db = Store::open(&temp.0).unwrap();
+        machines::initialize(&db.conn).unwrap();
+        let project = db.project("gcloud-provision-test").unwrap();
+        let repo = Checkout::new(&crate::aether::workspace::SystemRunner, &temp.0);
+        let vm = GceVm {
+            project: "gen-lang-client-0112429518".into(),
+            zone: "us-central1-f".into(),
+            name: "aether-lab".into(),
+            status: "RUNNING".into(),
+            nat_ip: Some("35.188.64.255".into()),
+            machine_type: "e2-standard-8".into(),
+            last_start_ts: None,
+        };
+        let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let uploaded_cb = uploaded.clone();
+        let runner = FakeGcloud::new(move |args, stdin| {
+            let joined = args.join(" ");
+            assert!(stdin.is_none(), "gcloud must never pipe stdin on Windows: {args:?}");
+            if joined.starts_with("compute scp") {
+                let local = &args[args.len() - 2];
+                let remote = &args[args.len() - 1];
+                let text = fs::read_to_string(local).unwrap();
+                uploaded_cb.lock().unwrap().push((remote.clone(), text));
+                Ok((0, String::new(), String::new()))
+            } else if joined.starts_with("compute ssh") {
+                let cmd = args.iter().find_map(|a| a.strip_prefix("--command=")).unwrap();
+                assert!(cmd.starts_with("sudo bash /tmp/aether-vm-run-"), "{cmd}");
+                assert!(!cmd.contains("bash -s"), "{cmd}");
+                // Return sentinel error after checking ssh args so we don't need full connect handshake.
+                Ok((1, String::new(), "stop-after-ssh-check".into()))
+            } else {
+                panic!("unexpected gcloud call: {args:?}");
+            }
+        });
+        let transport = |_: &Path, _: &Machine, _: &Value| -> Result<Value, String> { unreachable!() };
+        let io = Io { events: None, now: &|| 1000, request: &transport, wait: &|_| true, say: &|_| {} };
+
+        let err = run_provision(&mut db, &repo, &vm, &project, true, &io, &runner).unwrap_err();
+        assert!(err.contains("stop-after-ssh-check"), "{err}");
+        let files = uploaded.lock().unwrap();
+        assert_eq!(files.len(), 2, "must upload installer script and wrapper script via scp");
+        assert!(files[0].0.contains(":/tmp/aether-vm-"));
+        assert!(files[1].0.contains(":/tmp/aether-vm-run-"));
+        assert!(files[1].1.contains("exec </dev/null"));
+        assert!(files[1].1.contains("--windows"));
+        assert!(files[1].1.contains("trap 'rm -f -- "));
     }
 }
