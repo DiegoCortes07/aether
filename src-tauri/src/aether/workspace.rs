@@ -146,6 +146,11 @@ pub trait Runner: Send + Sync {
     /// Git for an explicitly confirmed read-only worktree; production overrides this with safer config isolation.
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run("git", args, cwd) }
 
+    /// Read-only Git with a larger output cap (`LONG_LIMIT`, 4 MiB) for bounded history inspections.
+    fn run_readonly_git_long(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        self.run_readonly_git(args, cwd)
+    }
+
     /// `run` for the list of a whole folder's files, which may be much longer than what anything else reads. The default is
     /// plain `run`, so every other runner behaves as before.
     fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run(program, args, cwd) }
@@ -285,6 +290,10 @@ impl Runner for SystemRunner {
     }
 
     fn run_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_readonly_git(args, cwd) }
+
+    fn run_readonly_git_long(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        self.exec_readonly_git_limit(LONG_LIMIT, args, cwd)
+    }
 
     fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, ChildPolicy::Normal, None) }
 
@@ -554,6 +563,10 @@ impl SystemRunner {
     }
 
     fn exec_readonly_git(&self, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        self.exec_readonly_git_limit(OUTPUT_LIMIT, args, cwd)
+    }
+
+    fn exec_readonly_git_limit(&self, limit: usize, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
         // An LF blob checked out as CRLF by Git for Windows otherwise looks
         // modified whenever the index must actually re-read the file. Carry
         // over this one typed setting, never a filter, hook or include.
@@ -561,10 +574,10 @@ impl SystemRunner {
             if let Some(mode) = self.cached_autocrlf(cwd) {
                 let mut adjusted = vec!["-c".to_owned(), format!("core.autocrlf={mode}")];
                 adjusted.extend_from_slice(args);
-                return self.exec_up_to(OUTPUT_LIMIT, "git", &adjusted, cwd, ChildPolicy::ReadOnlyGit, None);
+                return self.exec_up_to(limit, "git", &adjusted, cwd, ChildPolicy::ReadOnlyGit, None);
             }
         }
-        self.exec_up_to(OUTPUT_LIMIT, "git", args, cwd, ChildPolicy::ReadOnlyGit, None)
+        self.exec_up_to(limit, "git", args, cwd, ChildPolicy::ReadOnlyGit, None)
     }
 
     fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, policy: ChildPolicy<'_>, keep_tail: Option<usize>) -> Result<(i32, String), String> {
@@ -1066,6 +1079,35 @@ mod autocrlf_cache_tests {
         assert_eq!(status3.0, 0);
         assert_eq!(AUTOCRLF_LOOKUPS.with(|c| c.get()), 2, "config change must invalidate autocrlf cache");
         assert_eq!(SystemRunner.cached_autocrlf(&dir), Some("input"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_git_long_allows_output_beyond_64kib_while_default_caps_at_64kib() {
+        let dir = std::env::temp_dir().join(format!("aether-readonly-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", null_device())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        let body = "a".repeat(80 * 1024);
+        std::fs::write(dir.join("big.txt"), &body).unwrap();
+        git(&["add", "big.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "big"]);
+
+        let args = vec!["cat-file".into(), "-p".into(), "HEAD:big.txt".into()];
+        assert!(SystemRunner.run_readonly_git(&args, &dir).is_err(), "default readonly git must keep 64 KiB cap");
+        let (code, out) = SystemRunner.run_readonly_git_long(&args, &dir).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), body.len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

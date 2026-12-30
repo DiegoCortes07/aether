@@ -106,14 +106,31 @@ impl<'a> Checkout<'a> {
         self.git(&["log", "-1", "--format=%s", commit]).unwrap_or_default()
     }
 
-    /// Up to 64 commits a machine may already have, the nearest first: the line of the branch and, at the end, the
-    /// point where it left the published one. An upload takes at most 256 commits, so there is no use in going farther.
+    /// Up to 64 commits a machine may already have, the nearest first: dense over the latest 48 commits,
+    /// then stride 8, plus the merge-base with origin's default branch. Matches `aether-node`'s `MAX_SOURCES = 64`.
     pub fn ancestors(&self, commit: &str) -> Vec<String> {
+        const MAX_ANCESTORS: usize = 64;
         let line = self.git(&["rev-list", "--first-parent", "--max-count=257", commit]).unwrap_or_default();
         let line: Vec<_> = line.lines().filter(|s| sha(s)).collect();
-        let mut found: Vec<String> = (0..32).chain((32..=256).step_by(8)).filter_map(|at| line.get(at)).map(|s| (*s).to_owned()).collect();
-        let published = self.oid("refs/remotes/origin/HEAD").and_then(|tip| self.git(&["merge-base", commit, &tip])).filter(|s| sha(s));
-        if let Some(base) = published.filter(|base| !found.contains(base)) { found.push(base); }
+        let mut found: Vec<String> = (0..48)
+            .chain((48..=256).step_by(8))
+            .filter_map(|at| line.get(at))
+            .map(|s| (*s).to_owned())
+            .take(MAX_ANCESTORS)
+            .collect();
+        let published = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
+            .into_iter()
+            .find_map(|reference| {
+                let tip = self.oid(reference)?;
+                self.git(&["merge-base", commit, &tip]).filter(|s| sha(s))
+            });
+        if let Some(base) = published.filter(|base| !found.contains(base)) {
+            if found.len() >= MAX_ANCESTORS {
+                found[MAX_ANCESTORS - 1] = base;
+            } else {
+                found.push(base);
+            }
+        }
         found
     }
 

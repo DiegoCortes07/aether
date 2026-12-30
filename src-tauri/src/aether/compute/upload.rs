@@ -187,8 +187,16 @@ fn propose(db:&mut Store, repo:&Checkout<'_>, project:&str, words:&[&str], now:u
     let run = Run::new(&id,project,&commit,machine,"pc",recipe,permit)?;
     // Reject missing permissions before inspecting a potentially large history.
     Target::bind(&db.conn,&run,role,"")?;
-    let pack = pack::prepare(repo.runner,repo.root,&commit,base)
-        .map_err(|_| "no puedo comprobar el historial o crear el paquete; revisa la base, los límites, los archivos sensibles y Git LFS")?;
+    let pack = pack::prepare_detailed(repo.runner, repo.root, &commit, base).map_err(|err| match err {
+        pack::PackError::Safety(failure) => format!("no puedo enviar el código: {}", failure.compute_message(base.is_some())),
+        pack::PackError::Lfs => "no puedo enviar el código: el proyecto usa Git LFS, que la nube todavía no admite".into(),
+        pack::PackError::TooLarge => "no puedo enviar el código: el código que falta allí ocupa más de 100 MB".into(),
+        pack::PackError::InvalidBase => "no puedo crear el paquete: la base indicada no es un ancestro válido del commit".into(),
+        pack::PackError::NoNewCommits => "no hay commits nuevos que enviar desde esa base".into(),
+        pack::PackError::InvalidIdentity | pack::PackError::Git(_) => {
+            "no puedo comprobar el historial o crear el paquete; revisa la base, los límites, los archivos sensibles y Git LFS".into()
+        }
+    })?;
     let manifest = Manifest {
         run:id, machine:machine.into(), role, project:project.into(), commit,
         base:base.map(str::to_owned),sha256:pack.sha256,bytes:pack.bytes.len() as u64,

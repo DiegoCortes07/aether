@@ -72,12 +72,47 @@ fn invalid_or_non_ancestor_base_is_refused_before_pack_creation() {
 fn sensitive_history_and_git_lfs_pointer_are_refused() {
     let sensitive_repo = repo();
     let sensitive = commit(&sensitive_repo.0, ".env.production", b"PUBLIC_FIXTURE=not-a-secret\n", "sensitive path fixture");
-    assert!(prepare(&SystemRunner, &sensitive_repo.0, &sensitive, None).is_err());
+    let err = prepare_detailed(&SystemRunner, &sensitive_repo.0, &sensitive, None).unwrap_err();
+    assert_eq!(
+        err,
+        PackError::Safety(crate::aether::push_safety::OutgoingFailure::SensitivePath {
+            commit: sensitive[..8].to_owned(),
+            path: ".env.production".into(),
+        })
+    );
+    let rendered = prepare(&SystemRunner, &sensitive_repo.0, &sensitive, None).unwrap_err();
+    assert!(rendered.contains(&sensitive[..8]) && rendered.contains(".env.production"), "{rendered}");
 
     let lfs_repo = repo();
     let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef\nsize 9\n";
     let lfs = commit(&lfs_repo.0, "weights.bin", pointer, "LFS pointer fixture");
-    assert!(prepare(&SystemRunner, &lfs_repo.0, &lfs, None).is_err());
+    assert_eq!(prepare_detailed(&SystemRunner, &lfs_repo.0, &lfs, None).unwrap_err(), PackError::Lfs);
+}
+
+#[test]
+fn pack_prepare_handles_over_64kib_name_only_listing_via_long_readonly_git() {
+    let repo = repo();
+    let base = commit(&repo.0, "base.txt", b"base\n", "base");
+    for i in 0..850 {
+        let rel = format!("dir_long_name_for_listing_{:03}/nested_subpath/file_{:04}.txt", i / 20, i);
+        let full = repo.0.join(&rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, b"ok\n").unwrap();
+    }
+    git(&repo.0, &["add", "."]);
+    let out = Command::new("git")
+        .args(["-c", "user.name=Pack Fixture", "-c", "user.email=pack@example.invalid", "commit", "--quiet", "-m", "many files"])
+        .current_dir(&repo.0)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let head = git(&repo.0, &["rev-parse", "HEAD"]);
+    let pkg = prepare(&SystemRunner, &repo.0, &head, Some(&base)).expect(">64 KiB name-only must succeed");
+    assert_eq!(pkg.commits, 1);
+    assert!(pkg.bytes.starts_with(b"PACK"));
 }
 
 #[test]

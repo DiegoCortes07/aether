@@ -418,17 +418,23 @@ fn missing(db: &Store, repo: &Checkout<'_>, source: &Source, machine: &Machine, 
     }
     let has = |place: &str, commit: &String| result[place].as_array().is_some_and(|list| list.iter().any(|v| v == commit));
     if has("mirror", &source.commit) || has("sent", &source.commit) { return Ok(None); }
-    let base = commits.into_iter().find(|commit| has("mirror", commit));
-    let pack = pack::prepare(repo.runner, repo.root, &source.commit, base.as_deref()).map_err(|why| unsendable(&why, base.is_some()))?;
+    let base = commits.into_iter().find(|commit| has("mirror", commit) || has("sent", commit));
+    let pack = pack::prepare_detailed(repo.runner, repo.root, &source.commit, base.as_deref())
+        .map_err(|err| unsendable(&err, base.is_some()))?;
     Ok(Some(Shipment { base, contents: Contents { sha256: pack.sha256, bytes: pack.bytes.len() as u64, commits: pack.commits } }))
 }
 
-fn unsendable(why: &str, known: bool) -> String {
-    let why = if why.contains("LFS") { "el proyecto usa Git LFS, que la nube todavía no admite" }
-        else if why.contains("100 MiB") { "el código que falta allí ocupa más de 100 MB" }
-        else if !why.contains("safety") { "Git no pudo preparar el código que falta allí" }
-        else if known { "entre los commits que faltan allí hay más de 256, o alguno lleva algo que parece una clave o un archivo privado" }
-        else { "la máquina no tiene nada de este proyecto, y su historial tiene más de 256 commits o lleva algo que parece una clave o un archivo privado" };
+fn unsendable(err: &pack::PackError, known: bool) -> String {
+    let why = match err {
+        pack::PackError::Lfs => "el proyecto usa Git LFS, que la nube todavía no admite".into(),
+        pack::PackError::TooLarge => "el código que falta allí ocupa más de 100 MB".into(),
+        pack::PackError::Safety(failure) => failure.compute_message(known),
+        pack::PackError::NoNewCommits => "no hay commits nuevos que enviar".into(),
+        pack::PackError::InvalidBase => "la base incremental indicada no es un ancestro válido del commit".into(),
+        pack::PackError::InvalidIdentity | pack::PackError::Git(_) => {
+            "Git no pudo preparar el código que falta allí".into()
+        }
+    };
     format!("no puedo enviar el código: {why}")
 }
 
