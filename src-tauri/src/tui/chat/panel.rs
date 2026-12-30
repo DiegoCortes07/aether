@@ -216,14 +216,6 @@ const NO_SENT: &str = "Sin AETHER no hay peticiones enviadas que ver: solo sus m
 const QUESTION_FIRST: &str = "Hay una pregunta pendiente: responde sí o no primero.";
 /// The state a command's job starts in, before the tool reports one.
 const STATE_COMMAND: &str = "actuando";
-/// What `/plan` and Shift+Tab say (S14).
-const PLAN_ON: &str = "Modo plan activado: AETHER solo lee e investiga; cualquier herramienta que escriba, lance, envíe o detenga se rechaza antes de preguntarte. Tus comandos (/send, /new…) siguen funcionando y piden tu «sí». Shift+Tab o /plan lo desactiva.";
-const PLAN_OFF: &str = "Modo plan desactivado: AETHER vuelve a poder actuar, con tu confirmación donde hace falta.";
-const PLAN_WITHDREW: &str = "La pregunta que esperaba tu respuesta quedó cancelada: no se hizo nada.";
-const NO_PLAN_CHAT: &str = "Sin chat no hay modo plan: no hay AETHER que limitar.";
-/// The plan-mode line of `/status` and `/context`.
-const PLAN_LINE_ON: &str = "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)";
-const PLAN_LINE_OFF: &str = "Modo plan: desactivado";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
@@ -360,9 +352,6 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn message_chars(&self) -> Option<usize> { None }
     fn context_limits(&self) -> Option<(usize, usize, usize)> { None }
     fn last_chat_run(&self) -> Option<String> { None }
-    /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
-    /// The default engine has no tools to limit.
-    fn set_plan_mode(&self, _on: bool) {}
     /// The state each session's events last showed (`/watch`), in order; `None` when unknown. Reads memory only: called
     /// on the UI thread. The default engine knows none.
     fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
@@ -517,9 +506,6 @@ impl Engine for aether::Aether {
     }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
-    fn set_plan_mode(&self, on: bool) {
-        aether::Aether::set_plan_mode(self, on)
-    }
     fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
         aether::Aether::session_states(self, sessions)
     }
@@ -916,8 +902,6 @@ pub(in crate::tui) struct Panel {
     picked: Option<Picked>,
     /// What the running turn is at: its calls until their results arrive (S14) and the parts of a long action.
     running: running::Running,
-    /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
-    plan: bool,
     edits: bool,
     /// A `/autonomy preset` that waits for the user's «sí» (`autonomy`).
     autonomy_pending: Option<autonomy::Pending>,
@@ -1001,7 +985,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// What the command selectors list that only the chat knows (`commands::choices::Data`): the state of each engine a
-    /// key can be saved for, edits and plan mode, the roots, the MCP servers, the approved folders, the watched agents,
+    /// key can be saved for, edits, the roots, the MCP servers, the approved folders, the watched agents,
     /// the user's prompts, the hidden agents and, while no turn holds the database, the conversations. Read once, when a
     /// selector opens (a key the user pressed) or its popup is refreshed, never while drawing, and only what `command`
     /// lists. Never reads or returns a key: only whether an engine is ready, as the provider picker says it.
@@ -1089,7 +1073,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             voice: self.voice_folder().filter(|_| of(&["voz"])).map(|dir| crate::voice::Settings::load(&dir)).map(|s| (s.mode, s.muted, s.conversation)),
             motor: engine.filter(|_| of(&["computer"])).and_then(|e| e.live_memory()).and_then(|m| m.desktop_motor()),
             edits: self._backend.is_some().then(|| self.edits_mode()),
-            plan: self._backend.is_some().then(|| self.plan_mode()),
             vision: self._backend.as_ref().filter(|_| of(&["vision"])).map(|b| b.assistant.image_reader_options()).unwrap_or_default(),
             roots: engine.filter(|_| of(&["roots"])).map(|e| e.live_roots()).unwrap_or_default(),
             mcp: engine.filter(|_| of(&["mcp"])).and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
@@ -1182,7 +1165,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1324,7 +1307,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "planet" => self.note = Some(planet_note(arg)),
             "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
             "cuotas" => self.note = Some(crate::tui::quota::shown::command(arg)),
-            "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "synthesis" => self.synthesis_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
@@ -1574,59 +1556,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         )
     }
 
-    /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
-    fn plan_command(&mut self, arg: &str) {
-        let on = match arg.trim().to_lowercase().as_str() {
-            "" => !self.plan,
-            "on" | "sí" | "si" | "activar" => true,
-            "off" | "no" | "desactivar" => false,
-            _ => {
-                self.note = Some(commands::direct::usage_note("plan"));
-                return;
-            }
-        };
-        self.set_plan(on);
-    }
-
-    /// Shift+Tab in the input (S14, `keys` rule 20): plan mode switches, exactly as a bare `/plan`.
-    pub(in crate::tui) fn toggle_plan(&mut self) {
-        self.set_plan(!self.plan);
-    }
-
-    /// Plan mode on or off, told to the engine at once (its next tool call already follows it), said in the note.
-    /// Without a chat there is no AETHER to limit and nothing changes.
-    fn set_plan(&mut self, on: bool) {
-        let Some(engine) = self.engine.as_ref() else {
-            self.note = Some(NO_PLAN_CHAT.to_owned());
-            return;
-        };
-        // Turning plan mode on withdraws a question that still waits (`Aether::set_plan_mode`); the note says so.
-        let withdrawn = on && engine.question_expires().is_some();
-        engine.set_plan_mode(on);
-        self.plan = on;
-        self.note = Some(match (on, withdrawn) {
-            (true, true) => format!("{PLAN_ON} {PLAN_WITHDREW}"),
-            (true, false) => PLAN_ON.to_owned(),
-            (false, _) => PLAN_OFF.to_owned(),
-        });
-        self.sync_question();
-    }
-
-    /// Plan mode is on (S14): AETHER's model may only read.
     pub(in crate::tui) fn edits_mode(&self) -> bool { self.edits }
 
     pub(in crate::tui) fn computer_indicator(&self) -> Option<aether::computer::Indicator> {
         self._backend.as_ref()?.aether.computer_indicator()
     }
 
-    pub(in crate::tui) fn plan_mode(&self) -> bool {
-        self.plan
-    }
-
-    /// `Modo plan: …` of `/status` and `/context`.
-    fn plan_line(&self) -> String {
-        if self.plan { PLAN_LINE_ON.to_owned() } else { PLAN_LINE_OFF.to_owned() }
-    }
 
     /// What commands asked of the loop since the last call (S11 `/open`, S13 `/watch`, S12 `/copy`), oldest first. The
     /// loop takes them after every `poll`.
@@ -1722,8 +1657,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
 
         if arg.eq_ignore_ascii_case("probar") {
-            if self.plan || crate::offline::enabled() {
-                self.note = Some("La prueba no se ejecutó: el modo plan o AETHER_OFFLINE bloquea la red.".into());
+            if crate::offline::enabled() {
+                self.note = Some("La prueba no se ejecutó: AETHER_OFFLINE bloquea la red.".into());
                 return;
             }
             if self.turn.is_some() {
@@ -1798,7 +1733,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
-        lines.push(self.plan_line());
         lines.push(crate::web_research::settings::status());
         if let Some(decision) = self.engine.as_ref().map(|engine| engine.web_decision()).filter(|s| !s.is_empty()) {
             lines.push(format!("Última decisión web: {decision}"));
@@ -2565,7 +2499,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer

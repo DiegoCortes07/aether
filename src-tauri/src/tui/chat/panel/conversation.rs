@@ -173,7 +173,6 @@ impl Panel {
             None => "Sesión seleccionada en el radar: ninguna".to_owned(),
         });
         lines.push(self.question_line());
-        lines.push(self.plan_line());
         lines.extend(self.autonomy_details(session));
         lines.push(engine.last_chat_run().map_or_else(
             || "Última respuesta: todavía no hay datos locales".to_owned(),

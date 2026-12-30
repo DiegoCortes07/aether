@@ -90,22 +90,21 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 }
 
 #[test]
-fn s4_edita_pill_obeys_plan_precedence() {
+fn edita_pill_tracks_the_edits_permission() {
     struct Edits(bool);
     impl chat::Engine for Edits {
         fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
         fn cancel(&self) {}
         fn edits_enabled(&self) -> bool { self.0 }
     }
-    for (edits, plan) in [(false, false), (false, true), (true, false), (true, true)] {
+    for edits in [false, true] {
         let (_tx, rx) = std::sync::mpsc::channel();
-        let mut panel = Panel::new(std::sync::Arc::new(Edits(edits)), rx);
-        if plan { panel.run_command_scoped("plan on", None); }
+        let panel = Panel::new(std::sync::Arc::new(Edits(edits)), rx);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| render_hud(f, None, &Content::default(), Some(&panel), Rect::new(0, 0, 120, 1))).unwrap();
         let buffer = screen(&terminal);
-        assert_eq!(buffer.contains("EDITA"), edits && !plan, "{buffer}");
-        assert_eq!(buffer.contains("PLAN"), plan, "{buffer}");
+        assert_eq!(buffer.contains("EDITA"), edits, "{buffer}");
+        assert!(!buffer.contains("PLAN"), "{buffer}");
     }
 }
 
@@ -6672,28 +6671,8 @@ fn the_drawn_status_bar_leaves_the_chats_engine_to_the_aether_panel_and_the_host
     let text = screen(&terminal);
     let hud = text.lines().next().unwrap().to_owned();
     assert!(!hud.contains(&label) && !hud.contains("alojado"), "{hud:?}");
-    assert!(hud.contains("3 sesiones") && !hud.contains("PLAN"), "the radar's sessions, and plan mode is off: {hud:?}");
+    assert!(hud.contains("3 sesiones") && !hud.contains("PLAN"), "the radar's sessions, and no mode pill is shown: {hud:?}");
     assert!(text.lines().skip(1).any(|row| row.contains(&format!("✦ AETHER · {label}"))), "the AETHER panel is where the engine is named\n{text}");
-}
-
-/// terminal-manager S14: Shift+Tab in the input switches plan mode; the status bar says «PLAN» and the chat says so.
-#[test]
-fn shift_tab_in_the_input_switches_plan_mode_and_the_status_bar_says_plan() {
-    let run = |script: Vec<Option<Event>>| {
-        let (_events, rx) = std::sync::mpsc::channel();
-        let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
-        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
-        run_loop_chat(&mut terminal, scripted([script, vec![None, Some(scripted_quit())]].concat()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
-        screen(&terminal)
-    };
-    let back_tab = || Some(Event::Key(key(KeyCode::BackTab, KeyModifiers::SHIFT, KeyEventKind::Press)));
-    let on = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab()]);
-    assert!(on.lines().next().unwrap().contains(" PLAN "), "{on}");
-    assert!(aether_note(&on).contains("Modo plan activado"), "{on}");
-    let off = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab(), None, back_tab()]);
-    assert!(!off.lines().next().unwrap().contains("PLAN") && aether_note(&off).contains("Modo plan desactivado"), "{off}");
-    let navigation = run(vec![back_tab()]);
-    assert!(!navigation.lines().next().unwrap().contains("PLAN"), "{navigation}");
 }
 
 /// terminal-manager S8: the radar's keys manage its hosted terminals through the typed commands (`/new`, `/stop`,
@@ -7815,8 +7794,7 @@ fn rail_skips_classic_panel_measurement_until_the_screen_needs_it_again() {
     assert_eq!(state.fit.radar, 1);
 }
 
-/// Over the chat «Riel · Órbita» names the engine AETHER runs on and the mode the user turned on, nothing else: with no
-/// observer and Engram not available (what the classic bar says with a chip each), the row says only PLAN.
+/// The rail hides the observer and Engram even when the classic bar would show each with a chip.
 #[test]
 fn over_the_chat_the_rail_says_the_mode_in_force_and_nothing_of_the_observer_or_engram() {
     struct Plain;
@@ -7835,7 +7813,7 @@ fn over_the_chat_the_rail_says_the_mode_in_force_and_nothing_of_the_observer_or_
     };
     assert_eq!(draw(&panel).trim(), "", "nothing to say when no engine is configured: each answer is signed, the row is not");
     panel.run_command_scoped("plan on", None);
-    assert_eq!(draw(&panel).split_whitespace().collect::<Vec<_>>(), ["PLAN"]);
+    assert!(draw(&panel).trim().is_empty(), "obsolete commands never add a badge");
 }
 
 /// Plain typing has no badge in «Riel · Órbita»: the prompt starts the row. One is drawn when the keys do something else.
@@ -7860,18 +7838,17 @@ fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
         fn cancel(&self) {}
     }
     let (_tx, rx) = std::sync::mpsc::channel();
-    let mut panel = Panel::new(std::sync::Arc::new(Plain), rx).with_memory_state("offline");
+    let panel = Panel::new(std::sync::Arc::new(Plain), rx).with_memory_state("offline");
     interface::set(interface::Interface::Rail);
     let _ = layout::columns::select(layout::columns::Preset::Focus);
-    let mut draw = |focus: Focus, plan: bool| {
-        panel.run_command_scoped(if plan { "plan on" } else { "plan off" }, None);
+    let draw = |focus: Focus| {
         let mut state = State::default();
         state.focus = focus;
         let mut terminal = Terminal::new(TestBackend::new(156, 41)).unwrap();
         terminal.draw(|f| render_board_chat(f, &state, None, None, &Picker::default(), Some(&panel))).unwrap();
         screen(&terminal)
     };
-    let (typing, plan, navigating) = (draw(Focus::Input, false), draw(Focus::Input, true), draw(Focus::Navigation, false));
+    let (typing, navigating) = (draw(Focus::Input), draw(Focus::Navigation));
     let _ = layout::columns::select(layout::columns::Preset::Conversation);
     interface::set(interface::Interface::Classic);
     for hidden in ["AGENTES", "CUOTAS", "✦ Aether", "Enter  envía"] {
@@ -7884,7 +7861,7 @@ fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
     let top = typing.lines().find(|row| row.contains('╭')).unwrap();
     let (left, right) = (top.chars().take_while(|c| *c != '╭').count(), top.chars().skip_while(|c| *c != '╮').skip(1).count());
     assert_eq!((left, right), (1, 1), "the composer takes the screen: {left} and {right} columns beside it");
-    assert!(plan.lines().next().unwrap().contains("PLAN"), "what AETHER may do is never hidden: {plan}");
+    assert!(!typing.lines().next().unwrap().contains("PLAN"));
     assert!(navigating.contains(" i  escribir"), "with the keys out of the composer, their hints are there: {navigating}");
 }
 

@@ -116,10 +116,9 @@ fn without_data_a_verb_that_needs_it_is_not_offered() {
 }
 
 #[test]
-fn the_in_use_value_of_on_off_commands_is_marked() {
-    let items = choices("plan", &Data { plan: Some(true), ..Data::default() }).unwrap();
-    assert!(items[0].current && !items[1].current);
+fn the_in_use_value_of_remaining_on_off_commands_is_marked() {
     assert!(choices("edits", &Data::default()).unwrap().iter().all(|c| !c.current), "unknown without a chat");
+    assert!(choices("plan", &Data::default()).is_none(), "the removed command has no selector");
 }
 
 #[test]

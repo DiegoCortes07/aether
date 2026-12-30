@@ -374,16 +374,12 @@ fn with_quota() -> HudModel {
     hud_model(WORD, &usage, None, NOW).with_balance(Some(&Report::Ok { available: true, currency: "USD".into(), total: 5.0, granted: 0.0, topped_up: 5.0, updated_ms: 1 }))
 }
 
-fn chat(plan: bool) -> Chat {
-    Chat { plan, auto: None }
-}
-
 #[test]
 fn the_status_bar_names_a_quota_only_while_it_runs_low_and_nothing_another_panel_says() {
     // S2: «esto se ve con demasiada info: AETHER │ agy · gemini-4-hydrogen-high │ 3 sesiones · 1 agente alojado   • 1 sin
     // leer  │ Claude 28% · Codex 66% · Antigravity 100% · DeepSeek $2.55.» Claude has 25 % left and Codex 5 %:
     // they run low and are named. Antigravity is whole and DeepSeek has money: the quota panel says so, the bar does not.
-    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), 220);
+    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &Chat::default(), 220);
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos │ cuota baja: Claude 25% · Codex 5% ● en línea {VERSION}"));
     // Each share in its level's colour: amber from 30 % down, ruby under 10 %.
     let fg = |part: &str| line.spans.iter().find(|s| s.content == part).unwrap_or_else(|| panic!("{part}")).style.fg;
@@ -420,35 +416,22 @@ fn a_spent_deepseek_balance_is_named_in_ruby_and_one_with_money_is_not() {
 }
 
 #[test]
-fn plan_mode_is_a_pill_after_the_brand_that_never_gives_way() {
-    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), 240);
-    assert!(words(&line).starts_with("✦ AETHER PLAN │ 6 sesiones"), "{:?}", words(&line));
-    let pill = line.spans.iter().find(|s| s.content.contains(PLAN)).unwrap();
-    assert_eq!((pill.content.as_ref(), pill.style), (" PLAN ", theme::pill("x", theme::LAVENDER).style));
-    for width in 0..240 {
-        let line = text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), width));
-        assert!(line.contains(" PLAN ") && line.contains("2 avisos"), "{width}: {line:?}");
-        assert!(!text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width)).contains("PLAN"));
-    }
-}
-
-#[test]
 fn the_status_bar_gives_way_the_low_quotas_first_then_the_sentence_and_never_overflows() {
-    let at = |width: usize| text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width));
+    let at = |width: usize| text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &Chat::default(), width));
     let mut seen = [false; 2];
     for width in 0..240 {
         let line = at(width);
         let (quota, sentence) = (line.contains("cuota baja: Claude 25% · Codex 5%"), line.contains("6 sesiones"));
         assert!(!quota || sentence, "{width}: the quotas go first, then the sentence: {line:?}");
         seen = [seen[0] || quota, seen[1] || sentence];
-        assert!(width < 30 || status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width).width() <= width, "{width}: {line:?}");
+        assert!(width < 30 || status_bar(Some(&with_quota()), fleet(), Some("available"), &Chat::default(), width).width() <= width, "{width}: {line:?}");
     }
     assert_eq!(seen, [true; 2], "each part is shown when it fits");
     assert!(!at(30).contains("cuota") && at(30).contains("2 avisos"), "{:?}", at(30));
 }
 
 #[test]
-fn without_plan_mode_or_a_low_quota_the_status_bar_is_the_quiet_bar_it_always_was() {
+fn without_a_low_quota_the_status_bar_is_the_quiet_bar_it_always_was() {
     assert_eq!(words(&status_bar(Some(&well()), fleet(), None, &Chat::default(), 200)), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
     let failing = text(&status_bar(Some(&well()), Stats::default(), Some("offline"), &Chat::default(), 200));
     assert!(failing.starts_with(" ✦ AETHER │  Engram  ✕ sin conexión  127.0.0.1:7437") && !failing.contains("PLAN") && !failing.contains('%'), "{failing:?}");

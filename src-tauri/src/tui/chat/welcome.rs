@@ -23,7 +23,7 @@ const SECTIONS: [Section; 5] = [
     Section { label: "Seguimiento", example: "«muéstrame qué hace cada agente y quién espera mi permiso»", commands: &["tail", "approve", "watch", "alerts"] },
     Section { label: "Misiones", example: "«despacha una misión en <repo> para …»: rama y worktree aparte, tú decides si se integra", commands: &["mission", "missions", "diff", "merge"] },
     Section { label: "Proyecto", example: "«revisa el README de <carpeta> y dime qué falta» · leo, busco y compruebo", commands: &["project", "recommend", "worktrees", "memory"] },
-    Section { label: "Esta charla", example: "elige el modelo de AETHER, activa el modo plan o deshaz su último cambio", commands: &["model", "plan", "undo", "export"] },
+    Section { label: "Esta charla", example: "elige el modelo de AETHER, deshaz su último cambio", commands: &["model", "undo", "export"] },
 ];
 
 /// What heads the guide, under the line every new chat starts with.

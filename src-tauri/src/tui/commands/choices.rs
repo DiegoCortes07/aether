@@ -248,9 +248,8 @@ pub(crate) struct Data {
     /// The engines a key can be saved for and what the provider picker says of each (`Disponible`, «Sin clave.»…), by
     /// engine id; an engine missing here is said without a state.
     pub(crate) key_states: Vec<(&'static str, String)>,
-    /// Whether AETHER's micro edits and plan mode are on (`None` without a chat).
+    /// Whether AETHER's micro edits are on (`None` without a chat).
     pub(crate) edits: Option<bool>,
-    pub(crate) plan: Option<bool>,
     /// Who can read images for a model that does not see them (`/vision`).
     pub(crate) vision: Vec<crate::assistant::image_reader::Offer>,
     /// The agents of the radar, and the hidden ones the host still has a terminal of.
@@ -299,10 +298,10 @@ pub(crate) const SELECTORS: &[&str] = &[
     "synthesis", "voz", "computer",
 ];
 
-/// Commands whose bare form already does something (`/plan` switches plan mode, `/live` opens or closes its view,
+/// Commands whose bare form already does something (`/live` opens or closes its view,
 /// `/copy` copies the last reply, `/benchmarks` compares the models): alone they keep doing it, and only the preview
 /// lists their values.
-pub(crate) const PREVIEW_ONLY: &[&str] = &["plan", "live", "copy", "benchmarks"];
+pub(crate) const PREVIEW_ONLY: &[&str] = &["live", "copy", "benchmarks"];
 
 /// Whether `word` alone opens a selector.
 pub(crate) fn has_selector(word: &str) -> bool {
@@ -399,7 +398,6 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         }
         ("edits", []) => on_off("edits", data.edits, "ediciones micro de AETHER"),
         ("vision", []) => data.vision.iter().map(|offer| Choice::run(format!("vision {}", offer.word), offer.label.clone(), offer.about.clone()).current(offer.current).brand(offer.brand)).collect(),
-        ("plan", []) => on_off("plan", data.plan, "modo plan: AETHER solo lee y propone"),
         ("cuotas", []) => vec![
             Choice::new("cuotas quitar", "quitar", "oculta una cuota de la pantalla", Then::Next),
             Choice::new("cuotas agregar", "agregar", "vuelve a mostrar una cuota", Then::Next),

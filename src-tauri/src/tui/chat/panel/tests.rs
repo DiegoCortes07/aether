@@ -30,12 +30,9 @@ struct Fake {
     cancel_ends_turn: bool,
     /// When the question the engine holds expires (ms), as the test sets it; `None`: it holds none.
     question: Mutex<Option<u64>>,
-    /// Every plan mode the panel told it, in order.
-    plans: Mutex<Vec<bool>>,
     /// Every `/edits` toggle the panel told it, in order, plus current state.
     edits: Mutex<Vec<bool>>,
     edits_on: AtomicBool,
-    plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
     /// The image paths of every turn said with images, in order.
@@ -54,14 +51,6 @@ impl Engine for Fake {
         self.voiced.lock().unwrap().push(text.to_owned());
         self.say(text, session)
     }
-    fn set_plan_mode(&self, on: bool) {
-        self.plans.lock().unwrap().push(on);
-        self.plan_on.store(on, Ordering::SeqCst);
-        // As `Aether::set_plan_mode`: turning it on withdraws a question that still waits.
-        if on {
-            *self.question.lock().unwrap() = None;
-        }
-    }
     fn edits_enabled(&self) -> bool {
         self.edits_on.load(Ordering::SeqCst)
     }
@@ -75,8 +64,8 @@ impl Engine for Fake {
             return None;
         }
         let project = session.unwrap_or("ninguno");
-        let motivo = if self.plan_on.load(Ordering::SeqCst) { "plan_mode" } else if session.is_some() { "listo" } else { "project_not_allowed" };
-        let carril = if self.plan_on.load(Ordering::SeqCst) || session.is_none() { "T0 · solo lectura" } else { "T1 · micro in-place" };
+        let motivo = if session.is_some() { "listo" } else { "project_not_allowed" };
+        let carril = if session.is_none() { "T0 · solo lectura" } else { "T1 · micro in-place" };
         Some(format!("Autonomía (edits): {carril} · proyecto: {project} · agentes vivos: {} · motivo: {motivo}", terminals.len()))
     }
     fn say_with_images(&self, text: &str, images: &[String], session: Option<&str>, _: Option<&OnceLock<bool>>) -> Result<(), String> {
@@ -127,7 +116,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -368,7 +357,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -2504,7 +2493,6 @@ fn computer_badge_opens_status_without_toggling_plan_or_revoking_access() {
     }
     assert!(!body.contains("fixture-label"));
     assert!(panel.computer_indicator().is_some());
-    assert!(!panel.plan_mode());
     assert_eq!(stored(&db), before);
     panel.run_command("computer off");
     assert!(panel.computer_indicator().is_none());
@@ -2655,12 +2643,7 @@ fn computer_model_refusals_preserve_settings_and_existing_off_and_status_work() 
     panel.turn = None;
     panel.run_command("computer status");
     assert!(panel.note().unwrap().starts_with("Computer Use is off."));
-    panel.run_command("plan");
-    assert!(panel.plan_mode());
-    panel.run_command("computer model opus");
-    assert_eq!(panel.note(), Some("Exit plan mode and resolve pending questions first."));
-    assert_eq!(stored(&db), before);
-    assert!(panel.computer_indicator().is_none());
+
 }
 
 // ---------- the two-step `/model` picker over the panel (T9, S17) ----------
@@ -3562,42 +3545,6 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
     let _ = fake.release.send(Ok(()));
 }
 
-// ---------- terminal-manager S14: plan mode ----------
-
-#[test]
-fn plan_switches_with_the_command_or_shift_tab_tells_the_engine_and_says_so_in_status_and_context() {
-    let (fake, _, mut panel) = fixture(vec![], false);
-    assert!(!panel.plan_mode(), "off at start: nothing is saved");
-    panel.run_command("plan");
-    assert!(panel.plan_mode());
-    assert_eq!(panel.note(), Some(PLAN_ON));
-    panel.run_command("plan off");
-    assert_eq!((panel.plan_mode(), panel.note()), (false, Some(PLAN_OFF)));
-    panel.run_command("plan on");
-    assert!(panel.plan_mode());
-    panel.toggle_plan();
-    assert!(!panel.plan_mode(), "Shift+Tab is a bare /plan");
-    panel.run_command("plan quizá");
-    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("plan").as_str()));
-    assert!(!panel.plan_mode(), "a word it does not know changes nothing");
-    assert_eq!(*fake.plans.lock().unwrap(), [true, false, true, false], "the engine is told every change, at once");
-    panel.run_command("plan on");
-    panel.run_command("status");
-    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
-    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
-    panel.run_command("context");
-    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
-    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
-    panel.run_command("plan off");
-    panel.run_command("status");
-    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!() };
-    assert!(body.lines().any(|l| l == "Modo plan: desactivado"), "{body}");
-    assert!(said(&fake).is_empty(), "nothing reaches the model");
-    // Without a chat there is nothing to limit.
-    let mut bare = Panel::no_session();
-    bare.run_command("plan");
-    assert_eq!((bare.plan_mode(), bare.note()), (false, Some(NO_PLAN_CHAT)));
-}
 
 #[test]
 fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_result() {
@@ -3853,21 +3800,6 @@ fn an_approved_launch_shows_its_parts_as_they_begin_and_folds_into_what_it_did()
     begins(Stage::Brief, 9_000);
     panel.poll();
     assert!(panel.running.is_empty());
-}
-
-#[test]
-fn turning_plan_mode_on_says_the_waiting_question_was_withdrawn() {
-    // Verifier T5a A1: the engine withdraws it (`Aether::set_plan_mode`); the note says nothing was done.
-    let (fake, _, mut panel) = fixture(vec![], false);
-    *fake.question.lock().unwrap() = Some(u64::MAX);
-    panel.run_command("plan on");
-    assert_eq!(panel.note(), Some(format!("{PLAN_ON} {PLAN_WITHDREW}").as_str()));
-    assert!(fake.question.lock().unwrap().is_none());
-    // With nothing waiting, or switching it off, the notes are as before.
-    panel.run_command("plan off");
-    assert_eq!(panel.note(), Some(PLAN_OFF));
-    panel.run_command("plan on");
-    assert_eq!(panel.note(), Some(PLAN_ON));
 }
 
 // ---------- terminal-manager S14: the chat search (Ctrl+F) ----------
@@ -5220,12 +5152,7 @@ fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when
     let Some(Entry::Output { body: on_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
     assert!(on_status.contains("Autonomía (edits): T1 · micro in-place · proyecto: C:/repo · agentes vivos: 0 · motivo: listo"), "{on_status}");
 
-    panel.run_command("plan on");
-    panel.run_command_scoped("status", Some("C:/repo"));
-    let Some(Entry::Output { body: plan_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
-    assert!(plan_status.contains("Autonomía (edits): T0 · solo lectura · proyecto: C:/repo · agentes vivos: 0 · motivo: plan_mode"), "{plan_status}");
 
-    panel.run_command("plan off");
     panel.run_command("edits off");
     assert!(!fake.edits_enabled());
     assert!(panel.note().unwrap().contains("apagadas"));

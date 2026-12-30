@@ -2695,19 +2695,14 @@ fn up_on_an_empty_input_takes_the_newest_queued_message_back_and_otherwise_keeps
 }
 
 #[test]
-fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_does_nothing_in_navigation() {
-    // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code» (rule 20).
+fn shift_tab_does_not_toggle_a_chat_mode_or_hide_command_completion() {
     let mut s = typing();
-    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
-    assert_eq!(s.handle(ev(K::BackTab, M::NONE, Kind::Press)), Action::TogglePlan);
-    assert_eq!(s.handle(ev(K::Tab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None);
     type_str(&mut s, "/pl");
-    assert!(s.preview().is_some());
-    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
-    assert_eq!(s.input, "/pl", "nothing was completed");
-    assert_eq!(s.handle(key(K::Tab)), Action::Redraw, "plain Tab still completes");
-    assert_eq!(s.input, "/plan ");
-    assert_eq!(State::default().handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None, "navigation: nothing, as before");
+    assert_eq!(listed(&s), ["planet"], "plan was removed while the unrelated planet command remains");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "/planet ");
+    assert_eq!(State::default().handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None);
     assert_eq!(State::default().handle(key(K::Tab)), Action::ToggleGroup, "and Tab still folds a group there");
 }
 
@@ -2958,13 +2953,9 @@ fn the_slash_preview_and_enter_on_a_message_keep_their_rules() {
 
 // ---- terminal-manager S14: own commands in the `/` preview, and `/prompt`'s fill --------------------------------------
 
-// planet-ornaments: `/planet` shares `/plan`'s first letters; the whole `/plan` still runs on Enter, never `/planet`.
+// planet-ornaments: `/planet` remains an independent command.
 #[test]
-fn plan_typed_whole_still_runs_on_enter_now_that_planet_shares_its_letters() {
-    let mut s = typing();
-    type_str(&mut s, "/plan");
-    assert_eq!(listed(&s), ["plan", "planet"]);
-    assert_eq!(s.handle(key(K::Enter)), Action::Command("plan".to_owned()));
+fn the_planet_command_remains_available() {
     let mut s = typing();
     type_str(&mut s, "/planet");
     // Alone, /planet opens its selector (command selectors): the ornaments, each on or off.
@@ -2978,7 +2969,7 @@ fn own_commands_complete_after_the_built_ins_and_a_complete_one_runs_on_enter() 
     assert!(!s.wants_own_commands());
     type_str(&mut s, "/pl");
     assert!(s.wants_own_commands());
-    assert_eq!(listed(&s), ["plan", "planet"], "the built-ins first");
+    assert_eq!(listed(&s), ["planet"], "the remaining built-ins first");
     assert!(matches!(s.preview(), Some(Preview::List { ref own, .. }) if own == &["plantilla".to_owned()]));
     s.handle(key(K::Down));
     s.handle(key(K::Down));

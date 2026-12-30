@@ -6,7 +6,7 @@
 //! - `/prompt <nombre>` leaves the prompt's text for the loop to put into the input (`Request::Fill`); nothing is sent.
 //! - `/prompt guardar <nombre>` saves the last message the user sent, which the loop hands over from the input's history.
 //! - `/<nombre> [args]` of a file `commands/<nombre>.md` sends its text, every `$ARGUMENTS` replaced by `args`, as the
-//!   user's own message through the very path of Enter (`submit_scoped`: the radar row, the queue, plan mode). One level
+//!   user's own message through the very path of Enter (`submit_scoped`: the radar row, the queue). One level
 //!   only: the text is a message, so one that starts with `/` or `!` runs no command and no shell. A built-in always
 //!   wins: such a file is never read (`commands::find` first) and `/prompt` lists it as ignored.
 use super::{Panel, Request, Submit};

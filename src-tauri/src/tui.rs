@@ -4294,12 +4294,6 @@ where
                 panel.escape();
             }
         }
-        // Shift+Tab in the input switches plan mode, as a bare `/plan` (keys rule 20).
-        if action == Action::TogglePlan {
-            if let Some(panel) = panel.as_mut() {
-                panel.toggle_plan();
-            }
-        }
         // Up on an empty input takes the newest queued message back to be edited (keys rule 19).
         if action == Action::Unqueue {
             if let Some((text, images)) = panel.as_mut().and_then(Panel::unqueue_last_with_images) {
@@ -4877,7 +4871,7 @@ fn chat_pane(p: &layout::Panels) -> Rect {
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the
 /// brand and the radar's rows, unboxed), the chat in the centre with the engine over it and, at the right of that row,
-/// the mode in force (`hud::modes`: PLAN or EDITA, the autonomy's profile; the observer and Engram are not named),
+/// the edit indicator and autonomy profile; the observer and Engram are not named,
 /// the input box and the quiet key hints under it, and the quotas at the right (or one line over the chat). Every part
 /// is drawn inside the rects `layout::rail` gives, which every click is tested against.
 #[allow(clippy::too_many_arguments)]
@@ -4932,9 +4926,9 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     render_right(frame, p.quota, quota, content, panel);
 }
 
-/// The mode in force at the right of the row `area`: PLAN or EDITA and the autonomy's profile; nothing in any other.
+/// The mode in force at the right of the row `area`: EDITA and the autonomy's profile; nothing in any other.
 fn render_modes(frame: &mut Frame, area: Rect, panel: Option<&Panel>) {
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
+    let chat = hud::Chat { auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
     let mut modes = Vec::new();
     for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
         if !modes.is_empty() {
@@ -5495,10 +5489,10 @@ fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
-/// the chat's cached reading: no chat, no chip. Plan mode is the chat's too (tui-remodel S2: its provider · model · effort is
+/// the chat's cached reading: no chat, no chip. The provider · model · effort is
 /// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
+    let chat = hud::Chat { auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
     let process = panel.and_then(Panel::process_indicator);
     let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), process.as_deref(), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);

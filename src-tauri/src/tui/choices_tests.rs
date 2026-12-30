@@ -309,7 +309,7 @@ fn autonomy_set_walks_flag_then_on_or_off() {
     assert!(flag.contains("│ ❯ on"), "{flag}");
 }
 
-// ---- on/off and toggles: /edits, /interfaz, /planet; and /plan, /live, /copy, which act alone ------------------
+// ---- on/off and toggles: /edits, /interfaz, /planet; plus the existing bare /live and /copy commands ---------
 
 #[test]
 fn on_off_commands_mark_the_state_in_use_and_enter_switches_it() {
@@ -321,17 +321,16 @@ fn on_off_commands_mark_the_state_in_use_and_enter_switches_it() {
     assert_eq!(aether_note(&on), aether_note(&chat_screen(command("edits on"))), "the row is /edits on");
 }
 
-/// `/plan`, `/live` and `/copy` already do something alone (switch plan mode, open the view, copy the reply): they
-/// keep doing it, and only the preview lists their values.
+
 #[test]
-fn commands_whose_bare_form_acts_keep_acting_and_open_no_selector() {
+fn the_removed_plan_command_is_not_offered_and_other_bare_commands_still_act() {
     let plan = chat_screen(command("plan"));
-    assert!(no_selector(&plan) && aether_note(&plan).contains("Modo plan activado"), "{plan}");
+    assert!(no_selector(&plan) && aether_note(&plan).contains("Comando desconocido"), "{plan}");
+    assert!(commands::find("planet").is_some(), "the planet command remains available");
     for word in ["live", "copy"] {
         let frame = chat_screen(command(word));
         assert!(no_selector(&frame), "/{word}:\n{frame}");
     }
-    assert_eq!(suggested("/plan ").unwrap(), ["on", "off"]);
 }
 
 #[test]

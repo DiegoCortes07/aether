@@ -178,7 +178,6 @@ La autorización de una operación se confirma en su tarjeta o, si es un inicio 
 | `/export` | `/export [archivo]` | Guarda una conversación como un archivo Markdown nuevo en `exports`; no sobrescribe un archivo existente. |
 | `/copy` | `/copy [n o código]` | Copia la respuesta más reciente, la respuesta número `n` o su último bloque de código. El portapapeles puede imponer sus propios límites. |
 | `/retry` | `/retry` | Vuelve a enviar el último mensaje. Comprueba que repetir la solicitud no repita una acción que no deseas. |
-| `/plan` | `/plan [on o off]` | Activa o desactiva el modo plan: AETHER solo lee y propone un plan. Sin argumento alterna el modo; también **Shift+Tab**. |
 | `/prompt` | `/prompt [nombre]` o `/prompt guardar <nombre>` | Lista prompts, pone uno en el compositor o guarda el último mensaje como prompt. Los mensajes de API directa no se guardan por esta vía. |
 | `/tree` | `/tree [id]` | Muestra conversaciones relacionadas; `/tree <id>` señala una conversación guardada. Vuelve con `/resume <id>`. |
 | `/fork` | `/fork` o `/fork <número de mensaje>` | Abre la lista de mensajes, el más reciente primero, o crea una rama que contiene el prefijo hasta ese mensaje. La numeración es del historial guardado, no de las líneas visibles. |
@@ -237,7 +236,7 @@ Por ejemplo, si `commands/resumir.md` contiene `Resume $ARGUMENTS en tres puntos
 
 **En el compositor**, teclea el signo `!` al principio de la línea y pulsa **Enter**. Por ejemplo, `!git status --short` consulta el estado del repositorio. En navegación, la tecla **!** abre la bandeja: primero entra al chat con **i**. Pegar el prefijo o generarlo mediante una plantilla no activa la ejecución directa.
 
-Es una orden tuya, no una petición al asistente. Se ejecuta **inmediatamente**, incluso si el modelo está respondiendo, en la carpeta de la fila seleccionada o, si no hay una, la de Aether. No pasa por el modo plan, la cola ni el diálogo de herramientas. Revisa la selección antes de ejecutar una orden que escriba archivos.
+Es una orden tuya, no una petición al asistente. Se ejecuta **inmediatamente**, incluso si el modelo está respondiendo, en la carpeta de la fila seleccionada o, si no hay una, la de Aether. No pasa por la cola ni el diálogo de herramientas. Revisa la selección antes de ejecutar una orden que escriba archivos.
 
 - Windows usa `powershell.exe -NoProfile -NonInteractive -Command`; en otros sistemas se usa `sh -c`. No hay entrada interactiva. Para mantener una consola abierta, usa una [terminal alojada](terminal-host.md).
 - Solo puede correr una línea a la vez. **Ctrl+C** la detiene; el límite es de 30 segundos. La salida reúne ambos canales y muestra la carpeta y el resultado. Se conservan las últimas 200 líneas, hasta 16 KiB.

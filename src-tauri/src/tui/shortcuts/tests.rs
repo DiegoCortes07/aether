@@ -151,9 +151,8 @@ fn the_digits_and_the_click_of_the_chats_selector_are_in_the_table() {
 }
 
 #[test]
-fn shift_tab_and_plan_mode_are_in_the_table() {
-    // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code».
-    assert!(listed("Shift+Tab", ENTRADA));
+fn shift_tab_is_not_advertised_as_a_chat_mode_switch() {
+    assert!(!listed("Shift+Tab", ENTRADA));
 }
 
 #[test]
