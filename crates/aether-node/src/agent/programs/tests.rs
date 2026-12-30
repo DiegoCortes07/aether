@@ -91,7 +91,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
     let state = scratch("flags");
     let folder = scratch_in(&state, "checkout");
     let line = |profile: &str| {
-        let command = command(profile, &program(), &state, &folder).unwrap();
+        let command = command(profile, &program(), None, None, &state, &folder).unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         (command.get_program().to_string_lossy().into_owned(), args)
     };
@@ -392,7 +392,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
     ] {
         let config = AgentProgram { model: model.into(), ..program() };
         let session = if profile == PROFILE_OPENCODE { OPENCODE_ID } else { id };
-        let build = |id: &str| interactive(profile, &config, &state, &checkout, id);
+        let build = |id: &str| interactive(profile, &config, None, None, &state, &checkout, id);
         assert!(build("--help").is_err());
         if !Path::new(BWRAP).is_file() {
             assert!(build(session).is_err());
@@ -406,7 +406,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
             else { format!("-- /usr/local/bin/agent {flags} --model model-1") };
         assert!(args.ends_with(&expected), "{args}");
         let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..config };
-        assert!(interactive(profile, &unsafe_home, &state, &checkout, session).is_err());
+        assert!(interactive(profile, &unsafe_home, None, None, &state, &checkout, session).is_err());
     }
     fs::remove_dir_all(state).unwrap();
 }
@@ -428,7 +428,7 @@ fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let full = checkout.join("full");
     fs::write(&full, b"1234").unwrap();
-    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, &state, &checkout,
+    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, None, None, &state, &checkout,
         "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
     unsafe {
         cmd.pre_exec(|| {
