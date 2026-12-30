@@ -3966,6 +3966,12 @@ fn a_publication_in_the_background_shows_each_part_and_leaves_only_its_report() 
     let part = |detail: &str| ("Publicación en GitHub".to_owned(), detail.to_owned(), false);
     assert_eq!(parts, [part("Revisando los commits que salen"), part("Subiendo feat/a"), part("Abriendo la PR de feat/a"), (String::new(), String::new(), true)]);
     assert!(said.starts_with("Terminó la publicación desde ") && said.contains("Hecho. feat/a: subida"), "{said}");
+    // The model goes on from there by itself (`waits.rs`).
+    assert!(wait_for(|| r.aether.wake_due()));
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"La PR ya está abierta."}"#.to_owned()]);
+    assert_eq!(r.aether.wake().unwrap().reply, "La PR ya está abierta.");
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("sube feat/a y abre su PR") && prompt.contains("- Terminó la publicación desde "), "{prompt}");
 }
 
 /// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the

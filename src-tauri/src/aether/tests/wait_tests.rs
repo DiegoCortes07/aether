@@ -232,6 +232,51 @@ fn the_turn_a_message_interrupts_is_not_its_answer() {
     assert!(wait_for(|| r.aether.wake_due()));
 }
 
+/// A new agent and its first task, in a chat that is open in its terminal. `asks`: it stands at a question of its own.
+fn first_task(asks: bool) -> Build2 {
+    let mut b = build(vec![], none());
+    if asks {
+        Arc::get_mut(&mut b.aether).unwrap().task_wait = Duration::from_millis(200);
+        *b.host.tail.lock().unwrap() = vec!["Do you trust the files in this folder?".into(), "1. Yes, proceed".into()];
+    }
+    let _ = b.aether.me.set(Arc::downgrade(&b.aether));
+    drop(b.aether.console_events());
+    b.aether.bind_conversation("tui");
+    *b.aether.settle.lock().unwrap() = S;
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, "crea el esqueleto"), QUIET.into()]);
+    b.aether.say("crea un Claude que haga el esqueleto").unwrap();
+    b.aether.say("sí").unwrap();
+    b
+}
+
+/// What the conversation keeps of AETHER.
+fn kept(b: &Build2) -> Vec<String> { b.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect() }
+
+#[test]
+fn a_new_agent_is_waited_for_from_its_first_task() {
+    let b = first_task(false);
+    let told = |s: &String| s.starts_with("Ya le pasé la tarea al agente nuevo") && s.ends_with("Espero su respuesta (p1) y sigo aquí en cuanto llegue.");
+    assert!(wait_for(|| kept(&b).iter().any(told)), "{:?}", kept(&b));
+    assert!(b.aether.comes_back() && !b.aether.wake_due());
+    for (kind, text) in [(Kind::Message, Some("El esqueleto está listo")), (Kind::TurnEnd, None)] {
+        b.store.push(ev(Agent::Claude, "radar-n1", kind, now_ms(), None, text));
+    }
+    assert!(wait_for(|| b.aether.wake_due()), "{:?}", kept(&b));
+    b.aether.wake().unwrap();
+    let prompt = b.seq.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains("crea un Claude que haga el esqueleto") && prompt.contains("  | El esqueleto está listo"), "{prompt}");
+}
+
+#[test]
+fn a_first_task_that_never_got_there_brings_the_model_back() {
+    let b = first_task(true);
+    assert!(wait_for(|| b.aether.wake_due()), "{:?}", kept(&b));
+    assert!(kept(&b).last().unwrap().contains("parece estar preguntándote algo") && b.aether.process_indicator().is_none(), "{:?}", kept(&b));
+    b.aether.wake().unwrap();
+    assert!(b.seq.prompts.lock().unwrap().last().unwrap().contains("- El agente nuevo parece estar preguntándote algo"));
+}
+
 #[test]
 fn a_watch_that_rests_promises_nothing_until_its_agent_works_again() {
     let (r, _console) = chat(&[QUIET], none());

@@ -48,7 +48,7 @@ Una acción larga muestra además **sus partes**, cada una cuando empieza. Al la
 - Una búsqueda en la web dice qué busca y con quién. Si el proveedor lo informa, también cuántos resultados llegaron: `Claude Code resume 8 resultados`.
 - Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta.
 - Antes de integrar una misión, dice qué motor revisa sus cambios: `Claude revisa los cambios de «parser»`.
-- Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat.
+- Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat. Desde ahí [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas.
 
 **Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
 

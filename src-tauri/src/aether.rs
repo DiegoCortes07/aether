@@ -6447,21 +6447,21 @@ impl Aether {
         let pace = first_task::Pace::of(wait);
         let epoch = self.epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        let conversation = self.conversation_key();
+        let origin = self.origin();
         let engine = self.me.get().cloned().unwrap_or_default();
         // The mission's card already shows that its agent got the task and works: the chat says only what went wrong.
         let carded = mission.is_some() && self.console_events.lock().unwrap().is_some();
         std::thread::spawn(move || {
-            let say = |text: &str| {
-                if let Some(m) = assistant.memory() { let _ = record_turn(&m, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
-                Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text.to_owned());
-            };
+            let tell = |text: &str, output: Option<&str>| Aether::tell(&engine, Some(&sink), assistant.memory().as_deref(), &origin, text.to_owned(), output);
+            let say = |text: &str| tell(text, None);
             let cancelled = || epoch.load(Ordering::SeqCst) != born
                 || (automatic && !assistant.memory().is_some_and(|m| m.settings().effective().auto_message));
+            // A task that did not get there is something to go on from: the model says why, and how to put it right.
+            let fail = |text: &str| tell(text, (!cancelled()).then_some(""));
             let set_phase = |phase| { if let Some(m) = &mission { m.set(phase); } };
             let retry = |message: String| {
                 set_phase(Phase::Retryable);
-                if !cancelled() { say(&message); }
+                if !cancelled() { fail(&message); }
             };
             let Some(term) = assistant.terminals() else {
                 retry("No pude pasarle la tarea al agente nuevo: el host de terminales no está activo.".into());
@@ -6618,7 +6618,7 @@ impl Aether {
                 let delivered = outcome.sent() && !matches!(outcome, ExitedAfterEnter(_) | EnterUnverified);
                 let _ = memory.audit_update_status(&row, if delivered { "ok" } else { "failed" });
                 if let ExitedAfterEnter(code) = outcome {
-                    say(&format!("{} {}", outcome.report(&t.agent), exit_reason(code)));
+                    fail(&format!("{} {}", outcome.report(&t.agent), exit_reason(code)));
                     return;
                 }
                 // Once text may have reached the PTY, never put the mission back into Retryable.
@@ -6629,13 +6629,18 @@ impl Aether {
                         _ => first_task::opencode_exit(&*term, current),
                     };
                     if let Some(code) = exited {
-                        say(&format!("La tarea pudo quedar escrita, pero no confirmé su envío y no la reenviaré. {}", exit_reason(code)));
+                        fail(&format!("La tarea pudo quedar escrita, pero no confirmé su envío y no la reenviaré. {}", exit_reason(code)));
                         return;
                     }
                 }
                 // Text is in the terminal: the user is told what became of it even after «parar todo».
-                if !(carded && matches!(outcome, first_task::Delivery::Started(_))) {
-                    say(&outcome.report(&clean(&t.agent, 30)));
+                let report = outcome.report(&clean(&t.agent, 30));
+                if !delivered { fail(&report); }
+                else if !(carded && matches!(outcome, first_task::Delivery::Started(_))) {
+                    // The watch of a mission tells how it ends; what an agent on its own answers is waited for here.
+                    let awaited = engine.upgrade().filter(|_| mission.is_none() && !cancelled())
+                        .and_then(|aether| aether.await_answer(origin.clone(), &hosted, typed_at));
+                    say(&awaited.map_or_else(|| report.clone(), |awaited| format!("{report} {awaited}")));
                 }
                 return;
             }
@@ -6893,7 +6898,7 @@ impl Aether {
         *ran = true;
         let runner = self.runner.clone();
         let sink = self.sink.clone();
-        let conversation = self.conversation_key();
+        let origin = self.origin();
         let engine = self.me.get().cloned().unwrap_or_default();
         // The question said the whole operation; what starts and ends is named short.
         let label = match &op {
@@ -6949,10 +6954,11 @@ impl Aether {
                 Ok(msg) => format!("Terminó {said} (en segundo plano). Hecho. {msg}"),
                 Err(why) => format!("Terminó {said} (en segundo plano). No pude hacerlo: {why}"),
             };
-            let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-            if publishes || !feed.as_ref().is_some_and(|f| f.summary(&text)) {
-                Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text);
-            }
+            // One the user stopped leaves nothing to go on with.
+            let stopped = publication.as_ref().is_some_and(|task| task.stopping());
+            // An integration already says how it ended on its own card.
+            let shown = !publishes && feed.as_ref().is_some_and(|f| f.summary(&text));
+            Aether::tell(&engine, (!shown).then_some(&sink), Some(&*memory), &origin, text, (!stopped).then_some(""));
         });
         if spawned.is_err() {
             // The closure, its ticket with it, is dropped: nothing ran and nothing is listed.
