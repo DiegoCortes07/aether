@@ -25,6 +25,15 @@ impl Aether {
             return self.ask_edits_on(TOOL);
         }
         match Plan::prepare(self, call) {
+            Ok(plan) if plan.diagnostic().is_some() => {
+                let op = Op::Operation(Box::new(plan.clone()));
+                let result = self.run_audited(&op, false, |_| {
+                    let diagnostic = plan.diagnostic().ok_or("El diagnóstico cambió.")?;
+                    diagnostic.run(self, plan.project())
+                });
+                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: result.is_ok(), summary: status(&result) });
+                ToolOutcome::Result(observation(&plan, &result))
+            }
             Ok(plan) => self.ask_op(
                 Op::Operation(Box::new(plan)),
                 vec!["comando con los permisos de tu usuario, sin aislamiento".into()],

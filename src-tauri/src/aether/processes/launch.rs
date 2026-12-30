@@ -62,6 +62,7 @@ impl Plan {
             || chat.conversation_key().as_ref() != Some(&self.conversation) {
             return Err("Necesito tu confirmación escrita en el mismo chat, con ediciones habilitadas.".into());
         }
+        if !chat.project_edits_enabled(&self.project) { return Err("Las operaciones están desactivadas para este proyecto.".into()); }
         let fresh = Self::prepare(chat, &self.folder.to_string_lossy(), self.recipe.clone())?;
         if fresh != *self { return Err("El proyecto o el comando cambió desde la confirmación. Pídemelo de nuevo.".into()); }
         Ok(())

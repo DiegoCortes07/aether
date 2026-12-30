@@ -1,5 +1,5 @@
-//! A general, local command proposal. Nothing in this module makes the command safe or sandboxed:
-//! the exact command is shown and requires the host's dangerous confirmation before it can run.
+//! Shared execution for any model. A recognized project query never needs a
+//! shell. Everything else is an exact, explicitly supervised shell operation.
 use super::{Aether, Call, ConfirmPart};
 use crate::verify::exec::{self, Outcome, Spec};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,23 @@ struct Request {
     folder: String,
     command: String,
     purpose: String,
+}
+
+pub(super) enum Diagnostic {
+    Directory,
+    Git(Vec<String>),
+}
+
+impl Diagnostic {
+    /// No shell, interpolation, alias expansion or second model call.
+    pub(super) fn run(self, chat: &Aether, folder: &Path) -> Result<String, String> {
+        let (code, text) = match self {
+            Self::Directory => (0, folder.display().to_string()),
+            Self::Git(args) => chat.runner.run_readonly_git(&args, folder)?,
+        };
+        let result = format!("Diagnóstico local · código {code}\n{}", crate::assistant::redact(&text));
+        if code == 0 { Ok(result) } else { Err(result) }
+    }
 }
 
 impl Request {
@@ -78,11 +95,77 @@ impl Plan {
         Ok(Self { folder, command: request.command, purpose: request.purpose, conversation })
     }
 
-    /// Re-check the current turn, the exact folder and the user's current scoped permission. Approval is
-    /// deliberately separate: every operation always reaches the host's exact dangerous phrase gate.
+    /// Exact, argument-closed diagnostics: no user-defined aliases, files, hooks,
+    /// command composition or data supplied by a model. An unknown command is not
+    /// necessarily dangerous, but absence of a warning never authorizes a shell.
+    pub(super) fn routine_diagnostic(&self) -> bool {
+        if !matches!(crate::assistant::policy::danger(&self.command), crate::assistant::policy::Danger::None) {
+            return false;
+        }
+        match self.command.as_str() {
+            "Get-Location" if cfg!(windows) => true,
+            "git --version" | "git rev-parse --show-toplevel" | "git rev-parse --is-inside-work-tree"
+            | "git rev-parse --verify HEAD" | "git rev-parse --abbrev-ref HEAD" => {
+                // Some Windows command interpreters search the current directory first.
+                ["git", "git.exe", "git.com", "git.cmd", "git.bat", "git.ps1"].iter().all(|file|
+                    matches!(std::fs::symlink_metadata(self.folder.join(file)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+            }
+            _ => false,
+        }
+    }
+
+    /// A provider may report a read it handled itself, without asking its
+    /// client to approve a shell invocation. This only classifies evidence:
+    /// it must NOT grant future commands or sign an ACP permission response.
+    pub(super) fn provider_read_result(&self) -> bool {
+        self.routine_diagnostic() || self.config_read().is_some()
+    }
+
+    /// This is a file lookup, not permission to run a shell or inspect the
+    /// user's Git configuration. Follow no includes, even for local files.
+    fn config_read(&self) -> Option<Vec<String>> {
+        if !matches!(crate::assistant::policy::danger(&self.command), crate::assistant::policy::Danger::None) {
+            return None;
+        }
+        let words = self.command.split(' ').collect::<Vec<_>>();
+        let ["git", "config", "--file", file, "--get", key] = words.as_slice() else { return None; };
+        // A single ordinary file in the current project, one literal key,
+        // no options, includes, shell punctuation, traversal or indirection.
+        let literal = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !s.contains("..") && !s.ends_with('.') && !crate::assistant::lookups::secretish(s);
+        if !literal(file) || !literal(key) || !key.contains('.') { return None; }
+        let path = self.folder.join(file);
+        (!crate::assistant::lookups::denied_anywhere(&path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+            && super::workspace::real_path(&path).is_ok_and(|real| real == path))
+            .then(|| ["config", "--no-includes", "--file", *file, "--get", *key].map(str::to_owned).to_vec())
+    }
+
+    /// The host can handle more reads than a provider's permission callback:
+    /// it can replace an entire, simple request with the existing isolated Git
+    /// reader. Never approve an equivalent-looking arbitrary command string.
+    pub(super) fn diagnostic(&self) -> Option<Diagnostic> {
+        if self.command == "pwd" || (cfg!(windows) && self.command == "Get-Location") {
+            return Some(Diagnostic::Directory);
+        }
+        if self.command == "git --version" { return Some(Diagnostic::Git(vec!["--version".into()])); }
+        if let Some(args) = self.config_read() { return Some(Diagnostic::Git(args)); }
+        let query = self.command.strip_prefix("git ")?;
+        if !matches!(crate::assistant::policy::danger(&self.command), crate::assistant::policy::Danger::None)
+            || !query.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-/=:^".contains(&b)) {
+            return None;
+        }
+        let mut parts = query.split_ascii_whitespace();
+        let sub = parts.next()?;
+        let args = parts.map(str::to_owned).collect::<Vec<_>>();
+        super::git_tools::read_only_args(sub, &args).ok().map(Diagnostic::Git)
+    }
+
+    /// Re-check the current turn, exact folder and user's scoped permission.
     pub(super) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
-        if !approved { return Err("La operación necesita confirmación explícita.".into()); }
-        if chat.read_only_host() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o servicio de solo lectura.".into()); }
+        if !approved && self.diagnostic().is_none() { return Err("La operación necesita confirmación explícita.".into()); }
+        if chat.read_only_host() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o el servicio es de solo lectura.".into()); }
         // The typed confirmation has its own user row. The pending card, not a row id shared
         // between two different turns, binds the immutable command to this conversation.
         if chat.conversation_key().as_ref() != Some(&self.conversation) {
@@ -130,7 +213,9 @@ impl Plan {
     }
 }
 
-fn checked_folder(chat: &Aether, raw: &str) -> Result<PathBuf, String> {
+pub(super) fn checked_folder(chat: &Aether, raw: &str) -> Result<PathBuf, String> {
+    validate_text(raw, MAX_FOLDER_CHARS, "folder")?;
+    if crate::assistant::redact(raw) != raw { return Err("La ruta parece contener un secreto.".into()); }
     let path = Path::new(raw);
     if !path.is_absolute() { return Err("«folder» debe ser una carpeta local absoluta existente".into()); }
     let allowed = chat.git_folder_allowed(raw)?;
@@ -143,8 +228,13 @@ fn checked_folder(chat: &Aether, raw: &str) -> Result<PathBuf, String> {
 
 fn check_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
     if !chat.turn_edits_frozen() || !chat.edits_enabled() { return Err("Las operaciones locales necesitan la autorización activa de ediciones de este turno.".into()); }
-    let memory = chat.assistant.memory().ok_or("No hay memoria guardada para comprobar los permisos de esta carpeta.")?;
-    if !memory.effective_autonomy_for(Some(&folder.to_string_lossy())).edits { return Err("Las operaciones locales están desactivadas para esta carpeta.".into()); }
+    workspace_permission(chat, folder)
+}
+
+/// A native provider and the shared local execution tool obey the same project checks.
+pub(super) fn workspace_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
+    if !chat.edits_enabled() { return Err("Las operaciones locales están desactivadas en esta sesión.".into()); }
+    if !chat.project_edits_enabled(folder) { return Err("Las operaciones locales están desactivadas para esta carpeta.".into()); }
     if let Some(why) = super::cloud_policy::local_execution_refusal(chat, folder, "ejecutar comandos") { return Err(why); }
     let terminals = chat.assistant.terminals().ok_or("No se puede comprobar si hay agentes activos en esta carpeta.")?;
     let (sessions, connected) = terminals.list_observed().map_err(|_| "No se pudo comprobar el host de terminales; no se ejecutó nada".to_owned())?;

@@ -108,6 +108,55 @@ fn a_non_git_folder_can_run_an_approved_operation_after_edits_are_enabled() {
 }
 
 #[test]
+fn a_failed_local_read_and_corrected_query_need_no_user_reply_or_shell() {
+    let f = temp_repo();
+    std::fs::write(f.repo.join("settings.ini"), "[display]\ncolor = orange\n[include]\npath = elsewhere.ini\n").unwrap();
+    std::fs::write(f.repo.join("elsewhere.ini"), "[display]\nmissing = not_requested\n").unwrap();
+    let lookup = |key: &str| operation(&f.repo, &format!("git config --file settings.ini --get {key}"));
+    let r = rig(&[&lookup("display.missing"), &lookup("display.color"), r#"{"say":"El color es orange."}"#],
+        AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &f.root);
+    r.aether.bind_conversation("correct-query");
+    let result = r.aether.say("Revisa el color de la pantalla y corrige la consulta si hace falta").unwrap().reply;
+    assert!(result.contains("orange"), "{result}");
+    assert!(r.aether.question_expires().is_none() && !r.aether.wake_due());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    let prompts = r.prompts();
+    // A compound request can prompt a final coverage check. Count the
+    // actual tool receipts and user interruptions, not internal model calls.
+    let failed = prompts.iter().position(|p| p.contains("tool: run_operation -> failed")).unwrap();
+    assert!(!prompts.iter().any(|p| p.contains("not_requested")));
+    assert!(prompts[failed + 1..].iter().any(|p| p.contains("tool: run_operation -> completed") && p.contains("orange")));
+    let log = r.memory.audit_list(30);
+    let operations = log.iter().filter(|e| e.action_kind == "aether_operation").collect::<Vec<_>>();
+    assert_eq!(operations.len(), 2);
+    assert!(operations.iter().all(|e| !e.approved_by_user));
+    for status in ["failed", "auto_ok"] { assert!(operations.iter().any(|e| e.execution_status == status)); }
+}
+
+#[test]
+fn routine_diagnostics_return_results_without_an_extra_turn_and_never_authorize_a_suffix() {
+    let f = temp_repo();
+    let query = operation(&f.repo, "git --version");
+    let write = if cfg!(windows) { "git --version; Set-Content added.txt changed" } else { "git --version; echo changed > added.txt" };
+    let update = operation(&f.repo, write);
+    let r = rig(&[&query, &update], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &f.root);
+    r.aether.bind_conversation("routine-checks");
+    let task = "Comprueba la versión de Git y guarda el resultado en added.txt";
+    let proposed = r.aether.say(task).unwrap().reply;
+    assert!(proposed.contains(write), "{proposed}");
+    assert_eq!(r.prompts().len(), 2);
+    let receipt = &r.prompts()[1];
+    assert!(receipt.contains(task) && receipt.contains("git version"),
+        "missing the request or automatic Git result: {}", receipt.rsplit("tool: run_operation").next().unwrap_or("").chars().take(600).collect::<String>());
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+    assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation" && !e.approved_by_user && e.execution_status == "auto_ok"));
+    r.aether.say("no").unwrap();
+    assert!(!f.repo.join("added.txt").exists());
+}
+
+#[test]
 fn an_operation_needs_its_exact_card_and_a_denial_launches_nothing() {
     let repo = temp_repo();
     let command = "echo operation-result > origin.txt";

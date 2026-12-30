@@ -258,11 +258,28 @@ impl Memory {
         self.with_overrides_at(&conn, generation, |overrides| overrides.to_vec())
     }
 
+    /// Keep interactive file/terminal access independent from unattended
+    /// automation. Only a *missing* preference gets the first-run default.
+    /// A saved "off", an unreadable row, and an unavailable DB all stay off.
+    pub(crate) fn local_chat_edits(&self, folder: Option<&str>) -> bool {
+        self.autonomy_for(folder, true).edits
+    }
+
     /// What is really allowed in `folder` (global when `None`). Fails closed: an unreadable override means all off.
     pub fn effective_autonomy_for(&self, folder: Option<&str>) -> AutonomySettings {
+        self.autonomy_for(folder, false)
+    }
+
+    fn autonomy_for(&self, folder: Option<&str>, interactive: bool) -> AutonomySettings {
         let Ok(conn) = self.conn.lock() else { return AutonomySettings::default() };
         let Ok(generation) = super::db_generation(&conn) else { return AutonomySettings::default() };
-        let Ok(global) = self.global_autonomy_at(&conn, generation) else { return AutonomySettings::default() };
+        let Ok(mut global) = self.global_autonomy_at(&conn, generation) else { return AutonomySettings::default() };
+        if interactive && !global.enabled {
+            let missing = conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM jarvis_settings WHERE key = 'autonomy')", [], |row| row.get::<_, bool>(0)
+            ).unwrap_or(false);
+            if missing { global = AutonomySettings { enabled: true, edits: true, ..Default::default() }; }
+        }
         if !global.enabled { return AutonomySettings::default(); }
         match folder {
             None => effective_autonomy_for(global, None),

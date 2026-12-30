@@ -29,6 +29,8 @@ Los cambios se guardan y auditan localmente. Revisa el estado efectivo tras un c
 
 ## Ediciones pequeñas del asistente
 
+El chat local de terminal permite proponer ediciones y operaciones desde el primer mensaje escrito si no guardaste preferencias de autonomía. No cambia los ajustes globales ni habilita trabajo desatendido. Si ya desactivaste las ediciones, la autonomía o el acceso del proyecto, se respeta tu decisión.
+
 `/edits on` activa **dos** interruptores: `edits` y `enabled`. Deja intactos los demás, incluidos los que ya estuvieran guardados. `/edits off` desactiva solo `edits` y retira confirmaciones pendientes de edición o ejecución asociadas. **No apaga el maestro**. Si necesitas cortar la autonomía en general, usa `/autonomy stop`.
 
 También puedes pedirlo con tus palabras: si dices «arréglalo tú» con las ediciones apagadas, Aether pregunta una vez si las activa. Un «sí» escrito las enciende, igual que `/edits on`, y sigue con lo que pediste. Cada cambio y cada comprobación mantienen su propia confirmación. No se activan por voz ni en modo plan.

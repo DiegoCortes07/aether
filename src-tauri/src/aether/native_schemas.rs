@@ -411,7 +411,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "stop_process" => ("Requests written approval to stop one running chat job owned by this conversation. Inspect background_status first. Never use OS PIDs or cloud IDs.", &["id"], vec![
             ("id", text("Exact active process identifier such as p1.")),
         ]),
-        "run_operation" => ("Proposes a general local operation, not limited to recipes or Git. Requires the user's written approval of the exact command. Use for installation, configuration or troubleshooting when no dedicated tool fits. Never bypass a refusal. Inspect the result, correct errors and verify the goal.", &["folder", "command"], vec![
+        "run_operation" => ("Proposes a general local operation, not limited to recipes or Git. Runs recognized diagnostic reads directly; a shell command needs written approval in the chat. Use for installation, configuration or troubleshooting when no dedicated tool fits. Never bypass a refusal. Inspect the result, correct errors and verify the goal.", &["folder", "command"], vec![
             ("folder", text("Absolute existing working directory in the user's authorized roots.")),
             ("command", text(if cfg!(windows) {
                 "One non-interactive Windows PowerShell command. No secrets or prompts."

@@ -32,6 +32,9 @@ fn chat_with_project_merge(repo: &TempRepo) -> Rig {
 }
 
 fn conflicting_branches(repo: &TempRepo) {
+    // fixture_git suppresses the user's Git config. Use the same EOL policy
+    // when the supervised real Git checks out the result on Windows.
+    fixture_git(&repo.repo, &["config", "--local", "core.autocrlf", "false"]);
     std::fs::write(repo.repo.join("settings.ini"), "mode=shared\nbase=1\n").unwrap();
     fixture_git(&repo.repo, &["add", "--", "settings.ini"]);
     fixture_git(&repo.repo, &["commit", "-m", "base settings"]);
@@ -67,7 +70,7 @@ fn a_confirmed_conflicting_project_merge_returns_its_path_evidence_to_the_model_
 }
 
 #[test]
-fn individually_approved_operations_resolve_a_local_conflict_preserve_both_sides_and_commit_it() {
+fn only_three_mutations_need_approval_to_finish_and_verify_an_existing_conflict() {
     let repo = temp_repo();
     conflicting_branches(&repo);
     let conflicted = fixture_command(&repo.repo).args(["merge", "--no-commit", "topic"]).output().unwrap();
@@ -99,14 +102,16 @@ fn individually_approved_operations_resolve_a_local_conflict_preserve_both_sides
 
     let goal = "Inspect the local settings conflict, preserve both local and topic values, stage and commit the resolution, then verify the merge parents and clean status.";
     let mut answer = r.aether.say(goal).unwrap().reply;
-    for (index, command) in commands.iter().enumerate() {
-        assert!(r.aether.question_expires().is_some(), "operation {} was not individually approved: {answer}", index + 1);
+    for (index, command) in commands[2..5].iter().enumerate() {
+        assert!(r.aether.question_expires().is_some(), "mutation {} was not individually approved: {answer}", index + 1);
         assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Confirm { parts, .. }
-            if parts.iter().any(|part| part.text.contains(command)))), "missing exact command card: {command}");
+            if parts.iter().any(|part| part.text.contains(command)))), "missing exact command card: {command}; actual response: {answer}");
         answer = r.aether.say(MAX_PHRASE).unwrap().reply;
         let prompts = r.prompts();
-        assert!(prompts.last().is_some_and(|p| p.contains(goal) && p.contains("tool: run_operation -> completed")), "step {}: {answer}", index + 1);
+        assert!(prompts.iter().any(|p| p.contains(goal) && p.contains("tool: run_operation -> completed")), "step {}: {answer}", index + 1);
     }
+    assert!(r.aether.question_expires().is_none(), "{answer}");
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 3);
 
     let resolved = std::fs::read_to_string(repo.repo.join("settings.ini")).unwrap();
     assert_eq!(resolved, "mode=shared\nlocal=1\nremote=1\n");
@@ -117,7 +122,10 @@ fn individually_approved_operations_resolve_a_local_conflict_preserve_both_sides
     let audit = r.memory.audit_list(100);
     let approved = audit.iter().filter(|entry| entry.action_kind == "aether_operation" && entry.approved_by_user
         && entry.execution_status == "ok").count();
-    assert_eq!(approved, commands.len());
+    let direct = audit.iter().filter(|entry| entry.action_kind == "aether_operation" && !entry.approved_by_user
+        && entry.execution_status == "auto_ok").count();
+    assert_eq!((approved, direct), (3, 4));
+    assert_eq!(approved + direct, commands.len());
     assert!(!audit.iter().any(|entry| entry.action_kind == "aether_dispatch_mission"));
     assert!(answer.contains("Resolved settings.ini"), "{answer}");
 }
