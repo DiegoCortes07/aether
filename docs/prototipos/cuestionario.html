@@ -1,0 +1,1052 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AETHER te pregunta: prototipo del cuestionario</title>
+<!-- A prototype to look at before touching the program: one file, no network. The screen is made of terminal cells (one
+     character, its ink and its ground), with the engine of `temas-claros.html`, so all of it can be built in ratatui. -->
+<style>
+:root {
+  color-scheme: dark; --bg: #100c1a; --plate: #1b162a; --line: #382f52; --mute: #a49abf; --soft: #cbc3e0; --text: #f7f3ff; --accent: #bfa6ff;
+  font: 16px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, ul, fieldset { margin: 0; padding: 0; border: 0 }
+body { background: var(--bg); color: var(--text); transition: background-color .25s, color .25s }
+h1, h2 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; line-height: 1.2; font-weight: 600; text-wrap: balance }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+#bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 12px 20px; background: var(--plate); border-bottom: 1px solid var(--line) }
+#bar h1 { font-size: 19px; margin-right: auto }
+#bar form { display: contents }
+fieldset { display: flex; min-width: 0; background: var(--bg); border-radius: 8px }
+label { cursor: pointer }
+label input { position: absolute; opacity: 0 }
+label span { display: block; padding: 5px 12px; border-radius: 8px; color: var(--mute) }
+label:hover span { color: var(--text) }
+label input:checked + span { background: var(--accent); color: var(--bg); font-weight: 600 }
+label input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px }
+button, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer }
+button:hover, select:hover { border-color: var(--accent) }
+#screen { overflow-x: auto; outline: none }
+.tabbed #screen:focus { outline: 2px solid var(--accent); outline-offset: -2px }
+#screen canvas { display: block; margin: 0 auto }
+#notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 32px 44px; padding: 40px 32px 72px; border-top: 1px solid var(--line) }
+#notes h2 { font-size: 19px; margin-bottom: 8px }
+#notes ul { padding-left: 1.1em }
+#notes li + li, #notes p + p, #notes ul + p { margin-top: 7px }
+#notes li, #notes p { color: var(--soft); max-width: 56ch; text-wrap: pretty }
+#notes b { color: var(--text); font-weight: 600 }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+
+<header id="bar">
+  <h1>Aether te pregunta</h1>
+  <form>
+    <fieldset>
+      <legend class="sr">Versión</legend>
+      <label><input type="radio" name="version" value="hoy"><span>Hoy</span></label>
+      <label><input type="radio" name="version" value="trayectoria" checked><span>Trayectoria</span></label>
+      <label><input type="radio" name="version" value="pestanas"><span>Pestañas</span></label>
+    </fieldset>
+    <fieldset>
+      <legend class="sr">Ejemplo</legend>
+      <label><input type="radio" name="scene" value="tres" checked><span>Tres dudas</span></label>
+      <label><input type="radio" name="scene" value="una"><span>Una duda</span></label>
+    </fieldset>
+    <fieldset>
+      <legend class="sr">Interfaz</legend>
+      <label><input type="radio" name="design" value="orbita" checked><span>Órbita</span></label>
+      <label><input type="radio" name="design" value="horizonte"><span>Horizonte</span></label>
+      <label><input type="radio" name="design" value="colonia"><span>Colonia</span></label>
+    </fieldset>
+    <fieldset>
+      <legend class="sr">Tamaño de la ventana</legend>
+      <label><input type="radio" name="size" value="tuya" checked><span>Grande</span></label>
+      <label><input type="radio" name="size" value="chica"><span>120 × 30</span></label>
+    </fieldset>
+    <label><span class="sr">Tema</span><select name="theme" aria-label="Tema">
+      <option value="">Tema de la interfaz</option>
+      <option value="constelacion">Constelación</option>
+      <option value="contraste">Alto contraste</option>
+      <option value="nebulosa">Nebulosa</option>
+      <option value="medianoche">Medianoche</option>
+      <option value="marte">Marte</option>
+      <option value="selene">Selene</option>
+    </select></label>
+  </form>
+  <button type="button" id="again">Empezar de nuevo</button>
+</header>
+
+<div id="screen" tabindex="0" role="application" aria-label="Pantalla de Aether. Responde con las flechas y Enter."><canvas></canvas></div>
+<p id="live" class="sr" aria-live="polite"></p>
+
+<main id="notes">
+  <section>
+    <h2>Pruébalo</h2>
+    <p>Usa el teclado como en Aether: <b>↑ ↓</b> para moverte, el <b>número</b> o <b>Enter</b> para responder, <b>Espacio</b> para marcar varias y <b>←</b> para volver atrás. El ratón también funciona.</p>
+    <p>Si ninguna opción te sirve, <b>escribe</b> sin más: tus palabras van a «Otra respuesta». Con <b>Esc</b> lo dejas para luego.</p>
+  </section>
+  <section>
+    <h2>Cuándo pregunta</h2>
+    <ul>
+      <li>Tu petición se puede entender de varias formas y el resultado cambia según cuál elija.</li>
+      <li>Equivocarse cuesta: borrar algo, lanzar un agente con el encargo equivocado o rehacer trabajo.</li>
+    </ul>
+    <p><b>No pregunta</b> si lo pediste claro, si puede averiguarlo leyendo el proyecto o si es un detalle menor. En ese caso elige y te dice qué eligió.</p>
+  </section>
+  <section>
+    <h2>Qué pasa con tus respuestas</h2>
+    <ul>
+      <li>Vuelven al mismo modelo, que sigue con lo que ya había leído.</li>
+      <li>Quedan en la conversación como un mensaje tuyo.</li>
+      <li>Responder no autoriza nada: lanzar o borrar sigue pidiendo tu confirmación aparte.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Qué empeora</h2>
+    <ul>
+      <li>Algunas peticiones tendrán un paso más antes de empezar.</li>
+      <li>La tarjeta tapa parte de la conversación. En ventanas bajas se encoge y solo explica la opción señalada.</li>
+      <li>«Trayectoria» deja a la vista lo ya respondido, pero es más alta que «Pestañas».</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Para decidir</h2>
+    <p>Contesta en el chat de la misión con «Trayectoria» o «Pestañas» y lo que cambiarías. Yo recomiendo Trayectoria: ves tus respuestas mientras contestas y no hace falta una pantalla de repaso.</p>
+    <p>El programa sigue igual hasta que lo apruebes. Los agentes, las ramas y las cuotas son de ejemplo.</p>
+  </section>
+</main>
+
+<script>
+// ---------- Palettes: `ink` follows `INKS`, below. The dark ones as `theme/palettes.rs` has them ----------
+
+const DARK_AGENTS = 'f0936a 52d0a6 ff6aa8 b79bff 7fb0ff 8b9dff', BRANDS = 'f48c5f 42d6a6 ff2e88 bb96ff 7aa6ff 4d6bfe';
+const LILAC = { planet: '2a2058 5a45a0 9078d8 cdb4ff f0dcd8', ring: '965a8c ffafe1' };
+const PALETTES = {
+  constelacion: { ...LILAC, ink: '05060f 0d0f14 151820 1a2030 30364a 404862 858b9c b0b8d2 e6e8ef b4a0ff ff96d2 75c9a3 e5b567 f08080', gold: 'ffd68c', agents: BRANDS, sky: '0b0d12 1f1b40 4a3a8c 9a6cc8 ffafe1 fff0e6' },
+  contraste: { ...LILAC, ink: '0a0a0c 000000 0e0e12 222a60 9696aa 6e6e7d bebec8 e1e1eb ffffff dcc3ff ffafe1 00f0a0 ffd600 ff6e6e', gold: 'ffe4a0', agents: BRANDS, sky: '000000 1a1040 4a30a0 a070f0 ffafe1 ffffff' },
+  nebulosa: { ink: '0a0712 100c1a 1b162a 2c2345 382f52 5f5480 a49abf cbc3e0 f7f3ff bfa6ff ff9fcb 7fdcb0 ffc774 ff8088', agents: DARK_AGENTS, planet: '1e1440 43307f 7b5fc9 b79cf5 f3e6ff', ring: '8a4a86 ffb3d9', sky: '100c1a 2a1a4a 5b3390 b45fc0 ff9fcb fff0e6' },
+  medianoche: { ink: '060b18 0a1122 131e38 1c2d56 273963 4c6596 93a6ca bfcde8 f2f6ff 8ab8ff ffd08a 78d8b4 ffc46b ff8a8a', agents: DARK_AGENTS, planet: '0c1a3c 1f3f7c 3f74c4 86b6f2 eaf5ff', ring: '8a6d44 ffd9a0', sky: '0a1122 12265a 2456a8 5fa0ea ffd9a0 fffaf0' },
+  marte: { ink: '120908 1b0f0d 2b1915 3d241d 53332a 8a5b4e c6a193 e5cabf fff4ed 8fcbe8 ff9b6b a8d39a ffc861 ff8475', agents: DARK_AGENTS, planet: '3a140c 7c2f1a bb5a30 e99a63 ffe3c4', ring: '4f7f96 b6e1f4', sky: '1b0f0d 4a2118 8f4a34 c98a72 9fcbe0 f2fbff' },
+  selene: {
+    light: true, ink: 'e0e4fb edf0fd fcfcff e8d7ff c0c7eb 8d96d3 555b8d 343a6c 0e1037 373eff b700a1 007149 a34700 c60039', gold: '875800',
+    veils: 'd6deff f7d8f3 c3f5de ffe5c6 ffdcdf', states: '009d67 de6715 ff3c5b 6280ff e83fcf', planet: '332492 6461da b7b6f6 eae8ff fefdff', ring: 'ffb0ed b500c1',
+    sky: 'edf0fd d3d3ff 9eaeff 6d86ff e0befa fffdff', halo: '718fff d4c8ff', logo: '3436fe 922bf6 e22ab7',
+    agents: 'bd4500 007c56 d30070 8e32fc 006dc6 4954ff', fills: 'e35604 009669 fe0788 9d61ff 0085ee 6077ff',
+  },
+};
+
+// ---------- Colour ----------
+
+const R = (c) => (c >> 16) & 255, G = (c) => (c >> 8) & 255, B = (c) => c & 255;
+const rgb = (r, g, b) => (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, t) => { t = clamp(t); return rgb(R(a) + (R(b) - R(a)) * t, G(a) + (G(b) - G(a)) * t, B(a) + (B(b) - B(a)) * t); };
+/** The colour at `v` (0 to 1) of evenly spaced stops. */
+const ramp = (stops, v) => { const x = clamp(v) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)); return mix(stops[i], stops[i + 1], x - i); };
+const luminance = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(R(c)) + 0.7152 * f(G(c)) + 0.0722 * f(B(c)); };
+const contrast = (a, b) => { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+
+/** The same value noise as `tui/scene.rs`, so the clouds are the ones of the program. */
+const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const noise = (x, y) => {
+  const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, s = u * u * (3 - 2 * u), t = v * v * (3 - 2 * v);
+  const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+  return a + (b - a) * s + (c - a) * t + (a - b - c + d) * s * t;
+};
+
+// ---------- Cells: one character, its ink and its ground, as a terminal has them ----------
+
+const SPACE = 32, HALF = 0x2580, BRAILLE = 0x2800, MOONS = [0x25cf, 0x25c9];
+/** Line art, half blocks, braille and dots: what `carries_text` leaves alone. */
+const isWord = (c) => c !== SPACE && !(c >= 0x2500 && c <= 0x259f) && !(c >= BRAILLE && c <= 0x28ff) && c !== 0xb7;
+
+class Grid {
+  constructor(w, h, bg) {
+    this.w = w; this.h = h;
+    this.ch = new Uint32Array(w * h).fill(SPACE);
+    this.fg = new Uint32Array(w * h).fill(bg);
+    this.bg = new Uint32Array(w * h).fill(bg);
+    this.bold = new Uint8Array(w * h);
+  }
+  in(x, y) { return x >= 0 && x < this.w && y >= 0 && y < this.h; }
+  /** The ground a word would have here: over pixels, the mean of the two. */
+  under(x, y) { const i = y * this.w + x; return this.ch[i] === HALF ? mix(this.fg[i], this.bg[i], 0.5) : this.bg[i]; }
+  set(x, y, ch, fg, bg, bold) {
+    if (!this.in(x, y)) return;
+    const i = y * this.w + x;
+    this.bg[i] = bg ?? this.under(x, y);
+    this.ch[i] = typeof ch === 'number' ? ch : ch.codePointAt(0);
+    this.fg[i] = fg; this.bold[i] = bold ? 1 : 0;
+  }
+  /** Writes `text`, cut to `max` cells, and returns the column after it. */
+  put(x, y, text, fg, bg, bold, max = Infinity) {
+    let chars = [...text];
+    if (chars.length > max) chars = max > 1 ? [...chars.slice(0, max - 1), '…'] : [];
+    for (const c of chars) this.set(x++, y, c, fg, bg, bold);
+    return x;
+  }
+  right(x, y, text, fg, bg, bold) { const from = x - [...text].length; this.put(from, y, text, fg, bg, bold); return from; }
+  /** Spans side by side: [text, ink, ground, bold]. */
+  spans(x, y, list) { for (const [text, fg, bg, bold] of list) x = this.put(x, y, text, fg, bg, bold); return x; }
+  fill(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) this.set(i, j, SPACE, bg, bg); }
+  /** One half-cell pixel over what is there, `a` of it. */
+  px(x, py, colour, a = 1) {
+    const y = py >> 1;
+    if (a <= 0 || !this.in(x, y)) return;
+    const i = y * this.w + x;
+    if (this.ch[i] !== HALF) { this.ch[i] = HALF; this.fg[i] = this.bg[i]; this.bold[i] = 0; }
+    if (py & 1) this.bg[i] = mix(this.bg[i], colour, a); else this.fg[i] = mix(this.fg[i], colour, a);
+  }
+  bar(x, y, w, share, ink, track) { const n = Math.max(share > 0 ? 1 : 0, Math.round(w * clamp(share))); for (let i = 0; i < w; i++) this.set(x + i, y, '━', i < n ? ink : track); }
+  box(x, y, w, h, ink) {
+    for (let i = x + 1; i < x + w - 1; i++) { this.set(i, y, '─', ink); this.set(i, y + h - 1, '─', ink); }
+    for (let j = y + 1; j < y + h - 1; j++) { this.set(x, j, '│', ink); this.set(x + w - 1, j, '│', ink); }
+    this.set(x, y, '╭', ink); this.set(x + w - 1, y, '╮', ink); this.set(x, y + h - 1, '╰', ink); this.set(x + w - 1, y + h - 1, '╯', ink);
+  }
+  /** `theme::repaint` on a light theme: a word under 4,5 to 1 takes a deeper ink of its own hue. By day a moon needs 3, as any drawing. */
+  legible(T) {
+    for (let i = 0; i < this.ch.length; i++) {
+      const least = T.next && MOONS.includes(this.ch[i]) ? 3 : 4.5, reads = (c) => contrast(c, this.bg[i]) >= least;
+      if (!isWord(this.ch[i]) || reads(this.fg[i])) continue;
+      const read = [mix(this.fg[i], T.text, 0.35), T.soft, T.text, T.bg, T.plate].find(reads);
+      this.fg[i] = read ?? T.text;
+    }
+    return this;
+  }
+}
+
+const TERM_FONT = '"Cascadia Mono","Cascadia Code",Consolas,"DejaVu Sans Mono","Segoe UI Symbol",monospace';
+
+/** Draws a grid on a canvas, with cells of 10 by 21 as in Windows Terminal. */
+class Term {
+  constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d', { alpha: false }); this.fit = new Map(); }
+  size(cols, rows, cssWidth) {
+    const dpr = Math.min(3, window.devicePixelRatio || 1), w = Math.round(cssWidth * dpr), h = Math.round((w * rows * 21) / (cols * 10));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    this.cw = w / cols; this.chh = h / rows; this.fit.clear();
+    this.ctx.font = `100px ${TERM_FONT}`;
+    this.fs = (this.cw * 100) / this.ctx.measureText('M').width;
+  }
+  draw(g) {
+    const { ctx, cw, chh } = this;
+    ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'center';
+    let font = '';
+    for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+      const i = y * g.w + x, c = g.ch[i], f = g.fg[i], b = g.bg[i], bold = g.bold[i];
+      const x0 = Math.round(x * cw), x1 = Math.round((x + 1) * cw), y0 = Math.round(y * chh), y1 = Math.round((y + 1) * chh);
+      ctx.fillStyle = css(b); ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      if (c === SPACE) continue;
+      ctx.fillStyle = css(f);
+      if (this.shape(c, x0, y0, x1 - x0, y1 - y0)) continue;
+      const want = `${bold ? 700 : 400} ${this.fs}px ${TERM_FONT}`;
+      if (want !== font) { ctx.font = want; font = want; }
+      const mid = (x0 + x1) / 2, base = y0 + (y1 - y0) * 0.5 + this.fs * 0.34;
+      let k = 1;
+      if (c > 0x2000) { // a symbol from a wider font keeps near one cell
+        k = this.fit.get(c);
+        if (!k) { const w = ctx.measureText(String.fromCodePoint(c)).width; k = w > cw * 1.3 ? (cw * 1.3) / w : 1; this.fit.set(c, k); }
+      }
+      if (k < 1) { ctx.save(); ctx.translate(mid, base - this.fs * 0.34 * (1 - k)); ctx.scale(k, k); ctx.fillText(String.fromCodePoint(c), 0, 0); ctx.restore(); }
+      else ctx.fillText(String.fromCodePoint(c), mid, base);
+    }
+  }
+  /** Blocks, lines and braille are geometry, so they join from cell to cell. */
+  shape(c, x, y, w, h) {
+    const { ctx, cw, chh } = this, r = (a, b, cc, d) => ctx.fillRect(x + a, y + b, cc, d);
+    // Thickness and place come from the size of every cell, not of this one, which may be a pixel more: a line has no steps.
+    const half = Math.round(h / 2), hw = Math.round(w / 2), t = Math.max(1, Math.round(cw / 9)), mx = Math.floor((cw - t) / 2), my = Math.floor((chh - t) / 2);
+    if (c >= BRAILLE && c <= BRAILLE + 255) {
+      const bits = c - BRAILLE, s = Math.max(1, w * 0.19);
+      for (const [b, i, j] of [[1, 0, 0], [2, 0, 1], [4, 0, 2], [64, 0, 3], [8, 1, 0], [16, 1, 1], [32, 1, 2], [128, 1, 3]]) {
+        if (bits & b) { ctx.beginPath(); ctx.arc(x + w * (0.25 + i * 0.5), y + h * (0.125 + j * 0.25), s / 1.6, 0, 7); ctx.fill(); }
+      }
+      return true;
+    }
+    if (c === HALF) return r(0, 0, w, half), true;
+    if (c >= 0x2581 && c <= 0x2588) { const k = Math.round((h * (c - HALF)) / 8); return r(0, h - k, w, k), true; }
+    if (c >= 0x2589 && c <= 0x258f) return r(0, 0, Math.max(1, Math.round((w * (0x2590 - c)) / 8)), h), true;
+    const heavy = Math.max(2, Math.round(cw / 4.2)), hy = Math.floor((chh - heavy) / 2);
+    switch (String.fromCodePoint(c)) {
+      case '─': return r(0, my, w, t), true;
+      case '│': return r(mx, 0, t, h), true;
+      case '━': return r(0, hy, w, heavy), true;
+      case '├': return r(mx, 0, t, h), r(mx, my, w - mx, t), true;
+      case '└': return r(mx, 0, t, my + t), r(mx, my, w - mx, t), true;
+      case '┼': return r(mx, 0, t, h), r(0, my, w, t), true;
+      case '▞': return r(hw, 0, w - hw, half), r(0, half, hw, h - half), true;
+      case '╭': case '╮': case '╰': case '╯': {
+        const right = c === 0x256d || c === 0x2570, down = c === 0x256d || c === 0x256e, cx = x + mx + t / 2, cy = y + my + t / 2, rad = Math.min(w, h) / 2;
+        ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = t; ctx.beginPath(); ctx.moveTo(cx, down ? y + h : y);
+        ctx.lineTo(cx, cy + (down ? rad : -rad)); ctx.quadraticCurveTo(cx, cy, cx + (right ? rad : -rad), cy); ctx.lineTo(right ? x + w : x, cy); ctx.stroke();
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// ---------- Themes: from a palette to every token the screens are drawn with (`dressed` in `palettes.rs`) ----------
+
+const INKS = ['sunk', 'bg', 'plate', 'user', 'line', 'faint', 'mute', 'soft', 'text', 'accent', 'accent2', 'ok', 'warn', 'err'];
+const AGENT = { claude: 0, codex: 1, rose: 2, agy: 3, opencode: 4, deepseek: 5 };
+const hexes = (list) => list.split(' ').map((h) => parseInt(h, 16));
+
+const dress = (id, p) => {
+  const next = !!p.light; // the light palettes have more tones: `daylight`
+  const T = { id, next };
+  hexes(p.ink).forEach((c, i) => { T[INKS[i]] = c; });
+  for (const k of ['planet', 'ring', 'sky']) T[k] = hexes(p[k]);
+  T.inks = hexes(p.agents);
+  T.fills = hexes(p.fills ?? p.agents);
+  T.logo = next ? hexes(p.logo) : [T.accent, T.accent2];
+  T.halo = next ? hexes(p.halo) : null;
+  // For drawings: the same tones, and by day lighter ones.
+  [T.okFill, T.warnFill, T.errFill, T.accentFill, T.accent2Fill] = next ? hexes(p.states) : [T.ok, T.warn, T.err, T.accent, T.accent2];
+  T.amber = T.warn;
+  T.ruby = T.err;
+  T.gold = p.gold ? parseInt(p.gold, 16) : mix(T.warn, T.text, 0.35);
+  T.pill = mix(T.bg, T.line, 0.55); T.calm = next ? T.accentFill : mix(T.faint, T.accent, 0.35); T.code = mix(T.soft, T.text, 0.5);
+  // The ground of a pill (`tint`) and of a question (`card`): an ink thinned over the canvas, or a clean light of its own.
+  const veil = next ? new Map([T.accent, T.accent2, T.ok, T.warn, T.err].map((c, i) => [c, hexes(p.veils)[i]])) : new Map();
+  T.tint = (c) => veil.get(c) ?? mix(T.bg, c, 0.2);
+  T.card = (c, much = 0.14) => veil.get(c) ?? mix(T.bg, c, much);
+  T.ink = (agent) => T.inks[AGENT[agent]]; T.fill = (agent) => T.fills[AGENT[agent]];
+  return T;
+};
+
+// ---------- Planet (`scene/planet.rs`) ----------
+
+const TILT = -0.36, SQUASH = 0.27, STEPS = 9;
+const RINGS = [[1.38, 1.62, 0.95], [1.69, 1.9, 0.6]];
+const LIGHT = [-0.560224, -0.5002, 0.660264];
+
+const surface = (x, y, spin) => {
+  const z = Math.sqrt(Math.max(0, 1 - x * x - y * y)), day = clamp(x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2]);
+  const lat = y * 0.95 - x * 0.3, lon = Math.atan2(x, z) + spin;
+  const cloud = noise(lon * 1.7 + 40, lat * 7 + 9) * 0.65 + noise(lon * 4 + 11, lat * 15) * 0.35, band = Math.sin(lat * 8 + cloud * 3) * 0.5 + 0.5;
+  return clamp(Math.round((0.05 + day ** 0.85 * (0.68 + band * 0.24 + cloud * 0.12)) * STEPS) / STEPS);
+};
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+const sample = (u, v, spin, T) => {
+  const sin = Math.sin(TILT), cos = Math.cos(TILT), a = u * cos + v * sin, b = (-u * sin + v * cos) / SQUASH, far = Math.hypot(a, b);
+  const inside = u * u + v * v <= 1, on = RINGS.find(([from, to]) => far >= from && far <= to);
+  if (on && (b > 0 || !inside)) return [mix(T.ring[0], T.ring[1], clamp(0.5 - a * 0.28 + (b > 0 ? 0.25 : -0.2))), on[2]];
+  if (!inside) return null;
+  let light = surface(u, v, spin);
+  const shade = Math.hypot(a, (b * SQUASH + 0.24) / SQUASH);
+  if (b > 0 && shade > 1.4 && shade < 1.9) light *= 0.62;
+  return [ramp(T.planet, light), 1];
+};
+
+const planetCache = new Map();
+const planetPixels = (T, radius, spin, dx, dy) => {
+  const id = [T.id, radius, spin, dx, dy].join();
+  if (!planetCache.has(id)) {
+    const out = [], reach = Math.ceil(radius * 1.95);
+    for (let y = -reach; y <= reach; y++) for (let x = -reach; x <= reach; x++) {
+      let r = 0, g = 0, b = 0, solid = 0;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        const s = sample((x + dx + i / 3) / radius, (y + dy + j / 3) / radius, spin, T);
+        if (s) { r += R(s[0]) * s[1]; g += G(s[0]) * s[1]; b += B(s[0]) * s[1]; solid += s[1]; }
+      }
+      if (solid > 0.2) out.push([x, y, rgb(r / solid, g / solid, b / solid), solid / 9]);
+    }
+    if (planetCache.size > 400) planetCache.clear();
+    planetCache.set(id, out);
+  }
+  return planetCache.get(id);
+};
+const planet = (g, cx, cy, radius, T, spin = 0) => {
+  const half = (v) => (Number.isInteger(v) ? 0.5 : 0), turn = Math.floor(spin * 14) / 14;
+  for (const [x, y, c, a] of planetPixels(T, radius, turn, half(cx), half(cy))) g.px(Math.floor(cx) + x, Math.floor(cy) + y, c, a);
+};
+/** The day around a planet: the light sky it stands on, from its edge to the ground of the theme. Only the light themes have it. */
+const halo = (g, cx, cy, radius, reach, T, x0 = 0, x1 = g.w) => {
+  for (let py = Math.max(0, Math.floor(cy - reach)); py < cy + reach; py++) for (let x = Math.max(x0, Math.floor(cx - reach)); x < Math.min(x1, cx + reach); x++) {
+    const d = Math.hypot(x + 0.5 - cx, py + 0.5 - cy), t = (d - radius * 0.9) / (reach - radius * 0.9);
+    if (t < 1) g.px(x, py, ramp([T.halo[0], T.halo[1], T.bg], smooth(0, 1, t)));
+  }
+};
+
+/** Where a moon is on its orbit: `Orbit::centered` and `Orbit::cell`. */
+const orbit = (width, radius) => {
+  const cx = width / 2, cy = radius + 1.5, r = Math.min(radius, cx - 0.5), steps = Math.max(1, Math.round((r * Math.PI) / 4 / 1.15)), wide = r / Math.cos(Math.PI / 4 / steps);
+  return { cx, cy, cell: (turn) => { const a = (turn - 0.25) * Math.PI * 2; return [Math.floor(cx + Math.cos(a) * wide), Math.floor((cy + Math.sin(a) * wide) / 2)]; } };
+};
+
+// ---------- Name and mascots ----------
+
+const LETTERS = { A: ['.##.', '#..#', '####', '#..#', '#..#'], E: ['###', '#..', '##.', '#..', '###'], T: ['###', '.#.', '.#.', '.#.', '.#.'], H: ['#..#', '#..#', '####', '#..#', '#..#'], R: ['###.', '#..#', '###.', '#.#.', '#..#'] };
+const logo = (g, x, py, ink) => {
+  let from = 0;
+  for (const letter of 'AETHER') {
+    LETTERS[letter].forEach((row, j) => [...row].forEach((on, i) => { if (on === '#') g.px(x + from + i, py + j, ink(from + i)); }));
+    from += LETTERS[letter][0].length + 1;
+  }
+};
+const SPRITES = {
+  claude: ['............', '..########..', '..#e####e#..', '############', '############', '..########..', '..#.#..#.#..', '..#.#..#.#..'],
+  codex: ['....a..a....', '...######...', '.##########.', '.##e####e##.', '.####mm####.', '.##########.', '..########..', '...##..##...'],
+  agy: ['....aaaa....', '............', '...######...', '..########..', '.##e####e##.', '.##e####e##.', '..########..', '...aa..aa...'],
+  deepseek: ['....a.......', '..#######...', '.##e#######.', '.#########a.', '.##########.', '..########..', '...######...', '..##....##..'],
+  opencode: ['..########..', '.##########.', '.#ee####ee#.', '.#ee####ee#.', '.##########.', '.##mmmmmm##.', '.##########.', '..##....##..'],
+  rose: ['...rrrrrr...', '..rppppppr..', '.rppcccpppr.', '.rpccpccppr.', '..rppcpppr..', '...rrrrrr...', '.gg..ss.gg..', '..gggsggg...'],
+};
+const PETALS = { r: 0xc2185b, p: 0xff1f7a, c: 0x880e4f, g: 0x3f9d5a, s: 0x2e7d46 };
+const MINI = { codex: ['⢀⣵⣶⣮⡀', '⠏⣧⠿⣼⠹'], agy: ['⢀⣬⣭⣥⡀', '⠻⣼⠿⣧⠟'], claude: ['⢰⡶⣶⢶⡆', '⢻⢷⠿⡾⡟'], deepseek: ['⢀⣼⣶⣄⢠', '⠻⣷⠿⠛⠉'], rose: ['⢰⣞⠭⢷⡆', '⠲⣌⣿⣡⠖'], opencode: ['⣾⢛⠛⡛⣷', '⠻⡖⠒⢲⠟'] };
+const mascot = (g, x, py, agent, T, asleep) => SPRITES[agent].forEach((row, j) => [...row].forEach((part, i) => {
+  if (part === '.') return;
+  const tone = T.fill(agent);
+  g.px(x + i, py + j, PETALS[part] ?? (part === 'e' ? (asleep ? mix(tone, 0, 0.45) : 0x14181e) : part === 'a' ? mix(tone, 0xffffff, T.next ? 0.3 : 0.55) : part === 'm' ? mix(tone, 0, 0.5) : tone));
+}));
+
+// ---------- Horizonte (`scene/horizon.rs`) ----------
+
+const horizon = (g, T, o) => {
+  const W = g.w, sag = 7, radius = ((W * W) / 4 + sag * sag) / (2 * sag), cx = W / 2, cy = o.peak + radius, sun = Math.round(o.sun * W);
+  for (let py = Math.max(0, o.from); py < g.h * 2; py++) for (let x = 0; x < W; x++) {
+    const limb = Math.hypot(x + 0.5 - cx, py + 0.5 - cy) - radius, off = Math.abs(x + 0.5 - sun) / W;
+    const near = Math.exp(-off * off * 60), wide = Math.exp(-off * off * 5), fade = clamp((py - o.from) / 16), out = Math.max(0, limb);
+    const glow = (Math.exp(-out / 1.3) * (0.3 + 0.75 * near) + Math.exp(-out / 6) * (0.1 + 0.42 * wide) + Math.exp(-out / 16) * 0.2 * wide) * o.power * fade;
+    const side = clamp(limb + 0.5);
+    if (side < 1) {
+      const lit = clamp(Math.exp(Math.min(0, limb) / 1.1) * (0.2 + 0.7 * near) * o.power * 0.4);
+      g.px(x, py, mix(mix(T.sunk, ramp(T.sky, 0.62), lit), ramp(T.sky, Math.min(0.97, glow)), side));
+    } else if (glow > 0.012) g.px(x, py, ramp(T.sky, Math.min(0.97, glow)));
+  }
+  return (x) => cy - Math.sqrt(Math.max(0, radius * radius - (x - cx) ** 2));
+};
+
+// ---------- Colonia (`scene/colony.rs`) ----------
+
+const DOME = 8, HUT = 2, TANK = 7;
+const metalOf = (T) => mix(T.planet[4], T.sunk, 0.42);
+const backdrop = (g, T, rows) => {
+  const bottom = rows * 2, level = bottom - 5, W = g.w, sun = [W * (W > 190 ? 0.47 : 0.445), level - 11];
+  const valley = (x) => 1 - 0.8 * Math.exp(-(((x - sun[0]) / (W * 0.13)) ** 2));
+  // By day the air between them pales the hills, the far ones more.
+  const haze = (c, much) => (T.next ? mix(c, T.sky[1], much) : c), soil = haze(T.planet[1], 0.22), hill = haze(mix(T.planet[1], T.sky[2], 0.5), 0.38);
+  for (let x = 0; x < W; x++) {
+    const far = level - 3 - (noise(x * 0.045 + 3, 0) * 11 + noise(x * 0.16, 0) * 3) * valley(x), near = level + 1 - noise(x * 0.07 + 60, 0) * 6 - noise(x * 0.3 + 9, 0) * 1.4;
+    for (let y = 0; y < bottom; y++) {
+      const from = Math.hypot(x - sun[0], y - sun[1]), glow = Math.exp(-from / 22) * 0.46 + Math.exp(-from / 9) * 0.42;
+      let c = ramp(T.sky, Math.min(0.96, 0.02 + Math.max(0, y / level) ** 2.2 * 0.42 + glow));
+      if (from < 3.6) c = mix(c, T.sky[5], clamp(3.6 - from));
+      if (y > far) c = mix(hill, ramp(T.sky, 0.45), 0.25 + clamp((far + 3 - y) / 6) * 0.4);
+      if (y > near) c = mix(soil, T.sunk, 0.25);
+      if (y >= level) c = mix(ramp(T.planet, 0.36), T.sunk, clamp(0.12 + (y - level) * 0.14 + (noise(x * 0.5, y) - 0.5) * 0.16));
+      if (y >= bottom - 2) c = mix(c, T.bg, (y - bottom + 3) * 0.45);
+      g.px(x, y, c);
+    }
+  }
+  return level;
+};
+const dome = (g, cx, ground, radius, tone, lit, T) => {
+  const metal = metalOf(T);
+  for (let y = 0; y <= radius; y++) for (let x = -radius; x <= radius; x++) {
+    const from = Math.hypot(x, y * 1.12);
+    if (from > radius + 0.2) continue;
+    const shell = from > radius - 1.1, light = clamp(0.55 - (x + y) / (2.6 * radius)), rib = Math.abs(x) === Math.round(radius / 2.4) || y === Math.round(radius / 2);
+    const inner = lit ? mix(mix(tone, T.sunk, 0.35), mix(tone, 0xffffff, 0.45), light * light) : mix(T.sunk, tone, 0.16 + light * 0.12);
+    g.px(cx + x, ground - 1 - y, shell ? mix(metal, 0xffffff, lit ? light * 0.5 : 0) : rib ? mix(inner, metal, 0.45) : inner, shell && !lit ? 0.7 : 1);
+  }
+  for (let x = -radius - 1; x <= radius + 1; x++) g.px(cx + x, ground, mix(metal, T.sunk, 0.35));
+};
+const flag = (g, cx, ground, colour, T) => {
+  const top = ground - DOME - 1, tall = clamp(top + 1, 3, 9);
+  for (let y = 0; y < tall; y++) g.px(cx, top - y, metalOf(T));
+  for (let x = 0; x < 6; x++) for (let y = 0; y < 3; y++) g.px(cx + 1 + x, top - tall + 1 + y, colour);
+};
+const tank = (g, x, ground, left, tone, T) => {
+  const metal = metalOf(T), tall = clamp(ground - 2, 4, 14), top = ground - tall, level = ground - Math.round((tall - 2) * left) - 1;
+  for (let py = top; py < ground; py++) for (let col = 0; col < TANK; col++) {
+    const side = col === 0 || col === TANK - 1;
+    if (side && py === top) continue;
+    g.px(x + col, py, side || py === top || py === ground - 1 ? mix(metal, 0xffffff, col < 2 ? 0.25 : 0)
+      : py >= level ? (col === 1 ? mix(tone, 0xffffff, 0.35) : col < 4 ? mix(tone, 0xffffff, 0.05) : mix(tone, T.sunk, 0.22)) : mix(T.sunk, metal, 0.22));
+  }
+};
+
+// ---------- One made-up afternoon, the same in every theme: the story of the earlier gallery ----------
+
+const AGENTS = {
+  claude: { icon: '✻', name: 'Claude', program: 'Claude Code' }, codex: { icon: '⬡', name: 'Codex', program: 'Codex' }, rose: { icon: '❀', name: 'Gentle Shell', program: 'Gentle Shell' },
+  agy: { icon: '✦', name: 'Antigravity', program: 'Antigravity CLI' }, opencode: { icon: 'ϟ', name: 'OpenCode', program: 'OpenCode' }, deepseek: { icon: '◈', name: 'DeepSeek', program: 'DeepSeek' },
+};
+/** What each agent is telling: a mission's stage, that it works, that it needs a look, that it is done, or nothing. */
+const ROSTER = [
+  { project: 'Aether', agents: [
+    { ag: 'claude', name: 'lanzamiento directo', age: '12m', stage: [3, 5], selected: true, turn: 0.13, kids: [['revisor', 'trabajando', 'work'], ['explorador', 'en reposo', 'rest']] },
+    { ag: 'codex', name: 'contraste del tema claro', age: '9m', done: 'Listo para unir', unread: true, turn: 0.36 },
+    { ag: 'rose', name: 'atajos de teclado', age: '2m', alert: 'te pregunta', turn: 0.61 },
+  ] },
+  { project: 'Sitio web', agents: [
+    { ag: 'opencode', name: 'textos de la portada', age: '4m', stage: [1, 5], more: 2, turn: 0.86 },
+    { ag: 'agy', name: 'fotos del catálogo', age: '20m', error: 'con error', turn: 0.48 },
+    { ag: 'deepseek', name: 'limpiar estilos', age: '3h', turn: 0.7 },
+  ] },
+];
+const EVERYONE = ROSTER.flatMap((p) => p.agents);
+const QUOTAS = [
+  { ag: 'claude', plan: 'Max', windows: [['5h', 64, '15:10'], ['Sem', 82, '30/12']] },
+  { ag: 'codex', plan: 'Plus', windows: [['Sem', 23, '01/01']] },
+  { ag: 'agy', plan: 'Pro', windows: [['5h', 100, '18:55'], ['Sem', 7, '31/12']] },
+  { ag: 'opencode', plan: 'Go', windows: [['Mes', 66, '08/01']] },
+  { ag: 'deepseek', money: '$4,20' },
+];
+
+// ---------- Rows of a conversation: each one a list of spans, [text, ink, ground, bold] ----------
+
+const S = (text, fg, bg, bold) => [text, fg, bg, bold];
+const len = (text) => [...text].length;
+const cells = (spans) => spans.reduce((n, [text]) => n + len(text), 0);
+const air = (n) => S(' '.repeat(Math.max(0, n)));
+const cut = (text, room) => (len(text) <= room ? text : room > 1 ? [...text].slice(0, room - 1).join('') + '…' : '');
+
+/** «**bold**» and «`code`» in rows of `room` cells, broken between words. */
+const wrap = (text, room, T, ink = T.text, ground) => {
+  const chars = [], rows = [];
+  let bold = false, code = false, from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!code && text.startsWith('**', i)) { bold = !bold; i++; } else if (text[i] === '`') code = !code; else chars.push([text[i], code ? 2 : bold ? 1 : 0]);
+  }
+  while (from < chars.length) {
+    let to = Math.min(chars.length, from + room);
+    if (to < chars.length) { let j = to; while (j > from && chars[j][0] !== ' ') j--; if (j > from) to = j; }
+    const row = [];
+    for (const [c, kind] of chars.slice(from, to)) {
+      if (row.length && row.at(-1).kind === kind) row.at(-1)[0] += c;
+      else row.push(Object.assign(kind === 2 ? S(c, T.accent2, T.plate) : kind === 1 ? S(c, T.gold, ground, true) : S(c, ink, ground), { kind }));
+    }
+    rows.push(row);
+    for (from = to; from < chars.length && chars[from][0] === ' ';) from++;
+  }
+  return rows.length ? rows : [[]];
+};
+const LEAD = 3; // a margin and the indent of the answer
+const said = (text, inner, T) => {
+  const bullet = text.startsWith('- '), body = bullet ? text.slice(2) : text;
+  return wrap(body, inner - 2 - (bullet ? 2 : 0), T).map((row, i) => [air(LEAD), ...(bullet ? [i ? air(2) : S('• ', T.accent)] : []), ...row]);
+};
+const bubble = (text, at, inner, T) => {
+  const rows = wrap(text, Math.floor(inner * 0.8) - 4, T, T.text, T.user), w = Math.max(...rows.map(cells)) + 4, lead = 1 + inner - w, edge = (c) => [air(lead), S(c.repeat(w), T.user)];
+  return [edge('▄'), ...rows.map((row, i) => [...(i ? [air(lead)] : [air(lead - 7), S(at, T.mute), air(2)]), S('  ', T.text, T.user), ...row, S(' '.repeat(w - 2 - cells(row)), T.text, T.user)]), edge('▀')];
+};
+const signature = (model, T) => [air(1), S('✦ Aether', T.accent, undefined, true), S(`  ${model}`, T.mute)];
+const steps = (words, T) => [air(1), S('▸ ', T.mute), ...words.flatMap((w, i) => [...(i ? [S(' · ', T.faint)] : []), S(w, T.mute)])];
+
+const card = (title, body, answers, inner, T, danger) => { // `body`: rows of spans
+  const accent = danger ? T.ruby : T.amber, edge = danger ? T.ruby : T.warnFill, band = T.card(accent), on = T.plate, room = inner - 3;
+  const barred = (spans, bg) => [air(1), S('▌ ', edge, bg), ...spans, S(' '.repeat(Math.max(0, inner - 2 - cells(spans))), T.text, bg)];
+  const needs = 'necesita tu autorización', hues = danger ? [T.ruby, T.accent] : [T.accent, T.accent, T.accent2];
+  const keys = answers.flatMap((a, i) => [...(i ? [S('   ', T.text, band)] : []), S(` ${i + 1} `, danger && !i ? T.accent : hues[i], T.tint(danger && !i ? T.accent : hues[i]), true), S(` ${a}`, T.text, band)]);
+  return [
+    ...(danger ? [[air(1), S('▞'.repeat(inner), mix(T.bg, accent, 0.7), band)]] : []),
+    barred([S(`◆ ${title}`, accent, band, true), S(' '.repeat(Math.max(1, room - len(title) - 2 - len(needs))), T.text, band), S(needs, accent, band, true)], band),
+    barred([], on), ...body.map((r) => barred(r, on)), barred([], on),
+    barred(keys, band),
+  ];
+};
+
+// ---------- The two examples: what was asked, what is in doubt, and what follows each answer ----------
+
+const quoted = (text) => `«${text}»`;
+const SCENES = {
+  tres: {
+    user: 'quiero poder exportar mis chats', steps: ['3 pasos', 'código y sesiones', '4,2 s'],
+    lead: 'Se puede hacer de varias formas y el resultado cambia bastante. **Dime cómo lo quieres** y preparo el encargo.',
+    questions: [
+      { head: 'Formato', text: '¿En qué formato los quieres?', options: [
+        ['Markdown', 'Se abre en cualquier editor y conserva el código y las tablas.'],
+        ['PDF', 'Listo para enviar o imprimir, pero ya no se puede editar.'],
+        ['JSON', 'Para procesarlos después con otro programa.'],
+      ] },
+      { head: 'Contenido', text: '¿Qué incluyo de cada chat?', multi: true, options: [
+        ['Tus mensajes y mis respuestas', 'La conversación tal como la lees.'],
+        ['Los pasos de cada respuesta', 'Qué archivos leí y qué órdenes ejecuté. Alarga bastante el archivo.'],
+        ['Las imágenes que adjuntaste', 'Se guardan en una carpeta junto al archivo.'],
+      ] },
+      { head: 'Alcance', text: '¿Qué chats exporto?', options: [
+        ['El que tienes abierto', 'Uno cada vez, desde el propio chat.'],
+        ['Todos los de un proyecto', 'Un archivo por chat, en una sola carpeta.'],
+        ['Los que elijas de una lista', 'Más control, pero hay que hacer una pantalla nueva.'],
+      ] },
+    ],
+    supposed: '**Preparo la exportación de tus chats.** He supuesto que los quieres en Markdown, solo con los mensajes, y que basta con el chat abierto.',
+    follow: () => ["**Queda claro.** Ya tengo el encargo listo; confírmalo y lanzo al agente."],
+    card: (inner, T, answers) => launch(inner, T, answers),
+  },
+  una: {
+    user: 'borra las ramas viejas', steps: ['2 pasos', 'git', '1,8 s'],
+    lead: 'Hay 9 ramas sin cambios desde hace un mes. **Tres tienen commits que no están en** `develop`.',
+    questions: [{ head: 'Ramas', text: '¿Cuáles borro?', options: [
+      ['Solo las 6 ya unidas', 'Todo su trabajo está en develop: no se pierde nada.'],
+      ['Las 9', 'Se pierden 5 commits que no están en ninguna otra parte.'],
+      ['Ninguna por ahora', 'Te enseño la lista y decides rama por rama.'],
+    ] }],
+    supposed: '**Preparo el borrado de las ramas viejas.** He supuesto que te refieres a las 9 que llevan un mes sin cambios.',
+    follow: ([[, value, i]]) => [['**De acuerdo.** Dejo las otras 3 como están.', '**De acuerdo, las 9.** Fíjate en el aviso antes de autorizarlo.', 'No he borrado nada. Estas son las 3 que tienen trabajo sin unir:'][i] ?? `**De acuerdo.** Me quedo con lo que has escrito: ${quoted(value)}.`,
+      ...(i === 2 ? ['- `prueba-colores`, 3 commits', '- `atajos-viejos`, 1 commit', '- `voz-experimental`, 1 commit'] : [])],
+    card: (inner, T, answers) => { const i = answers?.[0][2] ?? 1; return i < 2 ? removal(inner, T, i) : null; },
+  },
+};
+const launch = (inner, T, answers) => {
+  const on = T.plate, fact = (name, value) => [S(name.padEnd(11), T.mute, on), S(cut(value, inner - 15), T.text, on, true)];
+  return card('Lanzar un agente', [
+    [S('✻ Claude Code', T.ink('claude'), on, true), S('  opus-5.6, alto', T.mute, on)],
+    fact('Para qué', 'Añadir la exportación de chats'), ...(answers ?? [['Supuesto', 'Markdown, solo mensajes, chat abierto']]).map(([head, value]) => fact(head, value)),
+  ], ['Confirmar', 'Cancelar', 'Modificar'], inner, T);
+};
+const removal = (inner, T, i) => card(i ? 'Borrar 9 ramas' : 'Borrar 6 ramas', [
+  ...(i ? [[S('peligro: 5 commits no se pueden recuperar', T.ruby, T.plate, true)]] : wrap('Las 6 están unidas a `develop`. No toco nada más.', inner - 3, T, T.text, T.plate)),
+], i ? ['Autorizar', 'No'] : ['Sí', 'No', 'Otra respuesta'], inner, T, !!i);
+
+// ---------- The questionnaire: what it remembers, and what a key or a click does ----------
+
+const OTHER = 'otra', LEAVE = 'decide';
+/** `at` is the question open now, and one past the last is «Enviar». Each question keeps its cursor, what was marked and what was written. */
+const fresh = (scene) => ({ phase: 'asking', at: 0, marks: SCENES[scene].questions.map(() => ({ row: 0, picked: new Set(), draft: '', done: false })) });
+const state = { version: 'trayectoria', scene: 'tres', design: 'orbita', size: 'tuya', theme: '' };
+let form = fresh(state.scene), timer = 0;
+
+const asked = () => SCENES[state.scene].questions;
+const rowsOf = (q) => [...q.options.map((_, i) => i), OTHER, LEAVE];
+/** What a question is answered with: [its name, the words, the option when it is one]. */
+const answer = (q, m) => {
+  if (m.picked.has(OTHER)) return [q.head, m.draft.trim()];
+  if (m.picked.has(LEAVE)) return [q.head, `${q.options[0][0]} (lo decide Aether)`, 0];
+  const list = [...m.picked].sort();
+  return [q.head, list.map((i) => q.options[i][0]).join(' + '), list[0]];
+};
+const answers = () => asked().map((q, i) => answer(q, form.marks[i]));
+
+const send = () => {
+  form.phase = 'thinking';
+  clearTimeout(timer);
+  timer = setTimeout(() => { form.phase = 'done'; draw(); }, 1400);
+};
+const forward = () => {
+  form.marks[form.at].done = true;
+  if (asked().length === 1) return send();
+  // To the next one without an answer, or to «Enviar» when there is none left.
+  const left = form.marks.findIndex((m, i) => i > form.at && !m.done);
+  form.at = left >= 0 ? left : form.marks.findIndex((m) => !m.done);
+  if (form.at < 0) form.at = asked().length;
+};
+const pick = (row, stay) => {
+  const q = asked()[form.at], m = form.marks[form.at];
+  m.row = rowsOf(q).indexOf(row);
+  if (row === OTHER && !m.draft.trim()) return;
+  if (q.multi && typeof row === 'number') {
+    m.picked.delete(OTHER); m.picked.delete(LEAVE);
+    if (!m.picked.delete(row)) m.picked.add(row);
+    return;
+  }
+  m.picked = new Set([row]);
+  if (!stay) forward();
+};
+const enter = () => {
+  if (form.at === asked().length) return send();
+  const q = asked()[form.at], m = form.marks[form.at], row = rowsOf(q)[m.row];
+  // Enter on a list of several goes on with what is marked, or with the row it is on when nothing is.
+  if (q.multi && typeof row === 'number') { if (!m.picked.size || m.picked.has(OTHER) || m.picked.has(LEAVE)) pick(row); return forward(); }
+  pick(row);
+};
+const open = (at) => { if (at >= 0 && (at < asked().length ? at <= form.at || form.marks[at].done || form.marks.slice(0, at).every((m) => m.done) : form.marks.every((m) => m.done))) form.at = at; };
+
+const ACTS = {
+  row: (i) => pick(rowsOf(asked()[form.at])[i]), open, enter, send, back: () => open(form.at - 1), close: () => { form.phase = 'closed'; }, reopen: () => { form.phase = 'asking'; },
+  mark: () => pick(rowsOf(asked()[form.at])[form.marks[form.at].row]), wipe: () => { form.marks[form.at].draft = ''; },
+};
+/** A key as the terminal gives it; false when the screen has no use for it. */
+const press = (key) => {
+  if (state.version === 'hoy') return false;
+  if (form.phase === 'closed') return key === 'Enter' ? (ACTS.reopen(), true) : false;
+  if (form.phase !== 'asking') return false;
+  if (key === 'Enter') return enter(), true;
+  if (form.at === asked().length) {
+    if (key === 'Escape') return ACTS.close(), true;
+    if (key === 'ArrowLeft' || key === 'ArrowUp') return ACTS.back(), true;
+    return false;
+  }
+  const q = asked()[form.at], m = form.marks[form.at], rows = rowsOf(q), writing = rows[m.row] === OTHER, free = !(writing && m.draft);
+  if (key === 'Escape') return free ? ACTS.close() : ACTS.wipe(), true;
+  if (key === 'ArrowDown' || key === 'ArrowUp') { m.row = (m.row + (key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length; return true; }
+  if (key === 'ArrowLeft' && free) return ACTS.back(), true;
+  if (key === 'ArrowRight' && free) return open(form.at + 1), true;
+  if (key === 'Backspace') { m.draft = [...m.draft].slice(0, -1).join(''); return true; }
+  if ([...key].length !== 1) return false;
+  if (!writing && key === ' ') return ACTS.mark(), true;
+  if (!writing && /[1-9]/.test(key) && +key <= q.options.length) return pick(+key - 1), true;
+  // Any other letter is the start of an answer in the user's own words.
+  if (!writing) { m.row = rows.indexOf(OTHER); if (key === ' ') return true; }
+  m.draft += key;
+  return true;
+};
+
+// ---------- Its drawing ----------
+
+const act = (row, name, ...args) => Object.assign(row, { act: [name, ...args] });
+
+/** The card, as tall as `room` allows with the words that explain it still in sight: first without air, then explaining only
+    the row one is on, then with its path on one line. */
+const questionnaire = (inner, T, room) => {
+  for (let tight = 0; ; tight++) { const rows = drawForm(inner, T, tight); if (rows.length <= room - 6 || tight === 3) return rows; }
+};
+const drawForm = (inner, T, tight) => {
+  const qs = asked(), many = qs.length > 1, at = form.at, sending = at === qs.length, path = many && state.version === 'trayectoria' && tight < 3;
+  const band = T.card(T.accent), on = T.plate, edge = T.accentFill, width = inner - 3;
+  const barred = (spans, bg = on) => [air(1), S('▌ ', edge, bg), ...spans, S(' '.repeat(Math.max(0, inner - 2 - cells(spans))), T.text, bg)];
+  const rows = [], add = (...list) => rows.push(...list), gap = (from = 1) => { if (tight < from) add(barred(path ? [S('│', T.faint, on)] : [])); };
+  const place = !many ? '' : sending ? 'listo para enviar' : `${at + 1} de ${qs.length}`, title = '✦ Aether te pregunta';
+  add(barred([S(title, T.accent, band, true), S(' '.repeat(Math.max(1, width - len(title) - len(place))), T.text, band), S(place, T.soft, band)], band));
+  if (tight < 1) add(barred([]));
+
+  const star = (i) => (i === at ? S('◉ ', T.accent, on, true) : form.marks[i]?.done ? S('✦ ', T.gold, on, true) : S('○ ', T.mute, on));
+  const name = Math.max(...qs.map((q) => len(q.head))) + 3;
+  const past = (q, i) => act(barred([star(i), S(q.head.padEnd(name), T.mute, on), ...(form.marks[i].done ? [S(cut(answer(q, form.marks[i])[1], width - name - 2), T.text, on, true)] : [])]), 'open', i);
+  const body = () => {
+    const q = qs[at], m = form.marks[at], lead = path ? [S('│ ', T.faint, on)] : [], left = cells(lead), hint = q.multi ? 'puedes marcar varias' : '';
+    const words = wrap(q.text, width - 2 - (hint ? len(hint) + 2 : 0), T, T.text, on).map((r) => r.map(([t, , g]) => S(t, T.text, g, true)));
+    words.forEach((r, i) => add(barred([...(path ? [i ? S('│ ', T.faint, on) : star(at)] : []), ...r, ...(i || !hint ? [] : [S(' '.repeat(Math.max(2, width - left - cells(r) - len(hint))), T.text, on), S(hint, T.mute, on)])])));
+    gap();
+    const hues = [T.accent, T.accent2, T.ok, T.amber];
+    rowsOf(q).forEach((row, i) => {
+      if (row === OTHER) gap();
+      const here = m.row === i, chosen = m.picked.has(row) && (m.done || q.multi), own = row === OTHER, leave = row === LEAVE;
+      const hue = own || leave ? T.soft : hues[i], bg = here ? (T.next ? T.tint(T.accent) : mix(T.plate, T.accent, 0.15)) : on;
+      const cap = own ? '✎' : leave ? '✦' : String(i + 1);
+      const mark = q.multi && !own && !leave ? [chosen ? S('✓ ', T.ok, bg, true) : S('○ ', T.mute, bg)] : [];
+      const head = [...(here ? [S(' ─', mix(bg, hue, 0.6), bg), S('●', hue, bg, true), S('─ ', mix(bg, hue, 0.6), bg)] : [S('  · ', T.mute, bg), S(' ', T.mute, bg)]),
+        chosen && !q.multi ? S(` ${cap} `, T.bg, hue, true) : S(` ${cap} `, hue, own || leave ? bg : here ? mix(T.bg, hue, T.next ? 0.12 : 0.32) : T.tint(hue), true), S(' ', T.text, bg), ...mark];
+      const indent = cells(head), wide = width - left - indent, fill = (spans) => [...lead, ...spans, S(' '.repeat(Math.max(0, width - left - cells(spans))), T.text, bg)];
+      let label, about = '';
+      if (own) {
+        const shown = [...m.draft].slice(-Math.max(1, wide - 1)).join('');
+        label = here ? [S(shown, T.text, bg, true), S('▏', T.accent, bg), ...(m.draft ? [] : [S('escribe tu respuesta', T.mute, bg)])] : [S(m.draft ? cut(m.draft, wide) : 'Otra respuesta', m.draft ? T.text : T.soft, bg, chosen)];
+      } else if (leave) {
+        label = [S('Decide tú', here ? T.text : T.soft, bg, here)];
+        about = here ? `Sigo con lo que recomiendo: ${q.options[0][0]}.` : '';
+      } else {
+        const best = i === 0 && wide > len(q.options[i][0]) + 13;
+        label = [S(cut(q.options[i][0], wide), T.text, bg, here || chosen), ...(best ? [S('  recomendada', T.gold, bg)] : [])];
+        about = here || tight < 2 ? q.options[i][1] : '';
+      }
+      add(act(barred(fill([...head, ...label])), 'row', i));
+      if (about) wrap(about, wide, T, here ? T.soft : T.mute, bg).forEach((r) => add(act(barred(fill([S(' '.repeat(indent), T.text, bg), ...r])), 'row', i)));
+    });
+  };
+
+  if (path) {
+    qs.forEach((q, i) => { if (i) gap(); if (i === at) body(); else add(past(q, i)); });
+    gap();
+    add(act(barred([sending ? S('◉ ', T.accent, on, true) : S('○ ', T.mute, on), S(sending ? 'Enviar respuestas' : 'Enviar', sending ? T.text : T.mute, on, sending)]), sending ? 'send' : 'open', qs.length));
+  } else {
+    if (many) {
+      const stops = [...qs.map((q) => q.head), 'Enviar'], spell = stops.reduce((n, s) => n + len(s) + 6, 0) <= width, spans = [], acts = [];
+      stops.forEach((s, i) => {
+        if (i) spans.push(S(' ── ', T.faint, on));
+        const x = 3 + cells(spans), one = [i < qs.length ? star(i) : sending ? S('◉ ', T.accent, on, true) : S('○ ', T.mute, on), ...(spell || i === at ? [S(s, i === at ? T.accent : form.marks[i]?.done ? T.text : T.mute, on, i === at)] : [])];
+        spans.push(...one); acts.push({ x, w: cells(one), act: ['open', i] });
+      });
+      add(Object.assign(barred(spans), { acts }));
+      if (tight < 1) add(barred([]));
+    }
+    if (sending) qs.forEach((q, i) => add(past(q, i))); else body();
+  }
+  if (tight < 1) add(barred([]));
+
+  const q = qs[at], row = q && rowsOf(q)[form.marks[at].row], writing = row === OTHER && form.marks[at].draft;
+  const keys = sending ? [['Enter', 'enviar', 'send'], ['←', 'cambiar algo', 'back'], ['Esc', 'ahora no', 'close']]
+    : [...(writing ? [] : [['↑↓', 'elegir']]), ...(q.multi && typeof row === 'number' ? [['Espacio', 'marcar', 'mark']] : []), ['Enter', many ? 'seguir' : 'responder', 'enter'],
+      ...(at && !writing ? [['←', 'anterior', 'back']] : []), writing ? ['Esc', 'borrar', 'wipe'] : ['Esc', 'ahora no', 'close']];
+  // Where they do not all fit, what goes is what one would try anyway: never Enter, never Esc.
+  for (const cap of ['↑↓', '←', 'Espacio']) if (keys.reduce((n, [c, word]) => n + len(c) + len(word) + 6, -3) > width) { const i = keys.findIndex(([c]) => c === cap); if (i >= 0) keys.splice(i, 1); }
+  const spans = [], acts = [];
+  for (const [cap, word, does] of keys) {
+    if (spans.length) spans.push(S('   ', T.text, band));
+    const x = 3 + cells(spans), one = [S(` ${cap} `, T.accent, T.next ? T.plate : T.tint(T.accent), true), S(` ${word}`, T.soft, band)];
+    spans.push(...one);
+    if (does) acts.push({ x, w: cells(one), act: [does] });
+  }
+  add(Object.assign(barred(spans, band), { acts }));
+  return rows;
+};
+
+/** The answers, once sent: a message of the user's, one row for each question. */
+const sentBubble = (inner, T) => {
+  const list = answers(), name = list.length > 1 ? Math.max(...list.map(([h]) => len(h))) + 3 : 0, most = Math.floor(inner * 0.8) - 4 - name;
+  const body = list.flatMap(([head, value]) => wrap(value, most, T, T.text, T.user).map((r, i) => [...(name ? [S((i ? '' : head).padEnd(name), T.soft, T.user)] : []), ...r.map(([t, f, g]) => S(t, f, g, !!name))]));
+  const w = Math.max(...body.map(cells)) + 4, lead = 1 + inner - w, rim = (c) => [air(lead), S(c.repeat(w), T.user)];
+  return [rim('▄'), ...body.map((r, i) => [...(i ? [air(lead)] : [air(lead - 7), S('12:02', T.mute), air(2)]), S('  ', T.text, T.user), ...r, S(' '.repeat(w - 2 - cells(r)), T.text, T.user)]), rim('▀')];
+};
+
+/** The conversation of the example, for `room` rows. */
+const talk = (inner, T, room) => {
+  const scene = SCENES[state.scene], hoy = state.version === 'hoy', block = (...rows) => { rows[0].start = true; return [...rows, []]; };
+  const before = [
+    ...block(...bubble('cómo va el lanzamiento?', '11:48', inner, T)),
+    ...block(signature('opus-5.6', T), steps(['2 pasos', 'agentes y git', '6,1 s'], T), ...said('**Va por la mitad.** El agente ya guarda la elección del modelo; le falta quitar la segunda pregunta del chat.', inner, T)),
+    ...block(...bubble(scene.user, '12:01', inner, T)),
+  ];
+  const opening = block(signature('opus-5.6', T), steps(scene.steps, T), ...said(hoy ? scene.supposed : scene.lead, inner, T));
+  if (hoy) return [...before, ...opening, ...block(...scene.card(inner, T, null))];
+  if (form.phase === 'asking') return [...before, ...opening, ...block(...questionnaire(inner, T, room - 1))];
+  if (form.phase === 'closed') {
+    const n = asked().length, left = [air(1), S('◆ ', T.amber), S(n > 1 ? `${n} preguntas sin responder` : 'Una pregunta sin responder', T.amber)], x = cells(left) + 3;
+    const again = [...left, S('   ', T.text), S(' Enter ', T.accent, T.tint(T.accent), true), S(' retomar', T.soft)];
+    return [...before, ...opening, ...block(Object.assign(again, { acts: [{ x: 1, w: cells(again) - 1, act: ['reopen'] }] }))];
+  }
+  const sent = [...before, ...opening, ...block(...sentBubble(inner, T))];
+  if (form.phase === 'thinking') return [...sent, ...block(signature('opus-5.6', T), [air(1), S('▸ ', T.accent), S('Sigo con tus respuestas…', T.soft)])];
+  const list = answers(), last = scene.card(inner, T, list);
+  return [...sent, ...block(signature('opus-5.6', T), steps(['1 paso', '3,0 s'], T), ...scene.follow(list).flatMap((t) => said(t, inner, T))), ...(last ? block(...last) : [])];
+};
+
+/** The last of `rows` that fit between two rows of the screen, and where each of its buttons is. */
+let SPOTS = [];
+const paint = (g, x, y0, y1, rows) => {
+  const first = Math.max(0, rows.length - (y1 - y0 + 1));
+  let from = first;
+  while (from > 0 && from < rows.length && !rows[from].start) from++;
+  if (from >= rows.length) from = first;
+  rows.slice(from).forEach((r, i) => {
+    const y = y1 - (rows.length - from) + 1 + i;
+    g.spans(x, y, r);
+    if (r.act) SPOTS.push({ y, x: x + 1, w: cells(r) - 1, act: r.act });
+    for (const spot of r.acts ?? []) SPOTS.push({ ...spot, y, x: x + spot.x });
+  });
+};
+
+// ---------- What the three designs share ----------
+
+const composer = (g, x, y, w, T, boxed) => { // x, y, w: the box
+  const asking = state.version !== 'hoy' && form.phase === 'asking';
+  if (boxed) g.box(x, y, w, 3, T.faint);
+  g.put(g.put(x + 2, y + 1, '❯ ', asking ? T.mute : T.accent, undefined, true), y + 1, asking ? 'Responde arriba, o Esc para escribir aquí' : 'Pregúntale a Aether…', T.mute, undefined, false, w - 6);
+  g.put(x + 2, y + 2, ' + Adjuntar  Ejecución  Contexto ', T.mute);
+  g.right(x + w - 2, y + 2, ' ↵ ', T.mute);
+  g.right(x + w - 5, y + 2, 'alto ', T.accent, undefined, true);
+  g.right(x + w - 10, y + 2, ' opus-5.6 ', T.soft);
+};
+const KEYS = [['i', 'escribir'], ['Enter', 'terminal'], ['o', 'detalle'], ['n', 'nueva'], ['d', 'quitar'], ['f', 'filtrar'], ['?', 'ayuda'], ['q', 'salir']];
+const hints = (g, x, y, room, T) => { for (const [cap, word] of KEYS) { if (len(cap) + len(word) + 3 > room) break; const at = g.put(x, y, ` ${cap} `, T.accent, T.pill, true); x = g.put(at, y, ` ${word}`, T.mute) + 2; room -= len(cap) + len(word) + 5; } };
+const sayOf = (a, T) => (a.error ? [a.error, T.err] : a.alert ? [a.alert, T.warn] : a.done ? [a.done, T.ok] : a.stage ? [`${a.stage[0]} de ${a.stage[1]}`, T.accent] : ['en reposo', T.mute]);
+const rests = (a) => !a.stage && !a.done && !a.alert && !a.error;
+const least = (q) => q.windows?.reduce((a, b) => (b[1] < a[1] ? b : a));
+const quotaInk = (left, T, calm) => (left < 10 ? T.err : left < 25 ? T.warn : calm);
+
+// ---------- Órbita (`designs/orbit.rs`, `roster.rs`, `quota.rs`) ----------
+
+const roster = (g, x, y, w, T) => {
+  for (const { project, agents } of ROSTER) {
+    g.put(x, y++, project, T.mute);
+    for (const a of agents) {
+      const marks = [...(a.unread ? [air(1), S('•', T.accent, undefined, true)] : []), ...(a.more ? [air(1), S(`+${a.more}`, T.mute)] : [])], tone = T.fill(a.ag), quiet = a.selected ? T.soft : T.mute;
+      MINI[a.ag].forEach((row, n) => { if (a.selected) g.put(x - 1, y + n, '▎', T.accent); g.put(x, y + n, row, T.ink(a.ag)); });
+      g.spans(g.put(x + 6, y, cut(a.name, w - 7 - cells(marks)), a.selected ? T.accent : T.text, undefined, true), y, marks);
+      if (a.stage) {
+        g.bar(x + 6, y + 1, 12, a.stage[0] / a.stage[1], tone, T.line);
+        if (w > 30) g.put(x + 19, y + 1, ` ${a.stage[0]}/${a.stage[1]} `, T.soft, T.tint(T.accent), true);
+      } else { const [word, ink] = sayOf(a, { ...T, err: T.ruby, warn: T.amber }); g.put(x + 6, y + 1, word, rests(a) ? quiet : ink, undefined, !!(a.alert || a.error)); }
+      g.right(x + w - 1, y + 1, a.age, quiet);
+      y += 2;
+      (a.kids ?? []).forEach(([role, word, state], i) => {
+        g.put(x + 2, y, i === a.kids.length - 1 ? '└ ' : '├ ', T.mute);
+        g.put(x + 4, y, cut(`${role} · ${word}`, w - 8), state === 'work' ? T.soft : T.mute);
+        g.set(x + w - 2, y++, '•', state === 'work' ? T.accent : T.mute);
+      });
+      y++;
+    }
+  }
+  return y;
+};
+const peek = (g, x, y, w, room, a, T) => {
+  for (let i = 0; i < w; i++) g.set(x + i, y, '─', i < 6 ? T.fill(a.ag) : mix(T.calm, T.bg, 0.55 + 0.4 * ((i - 6) / (w - 7))));
+  if (room < 8) return;
+  mascot(g, x, (y + 2) * 2, a.ag, T);
+  g.put(x + 13, y + 3, `${AGENTS[a.ag].icon} ${a.ag}`, T.ink(a.ag), undefined, true);
+  g.put(x + 13, y + 4, '12 min', T.mute);
+  g.put(x, y + 7, 'trabajando', T.ok);
+  g.spans(x, y + 8, [S('Aether', T.soft), S(' · ', T.faint), S('opus-5.6', T.mute)]);
+  if (room < 14) return;
+  wrap('«La elección ya se guarda; falta quitar el segundo sí del chat.»', w, T, T.mute).slice(0, 3).forEach((r, i) => g.spans(x, y + 10 + i, r));
+  if (room >= 15) g.spans(x, y + 14, [S('Enter', T.accent, undefined, true), S(' terminal ', T.mute), S('o', T.accent, undefined, true), S(' detalle', T.mute)]);
+};
+const quotas = (g, x, y, w, end, T) => {
+  for (const q of QUOTAS) {
+    if (y + (q.windows?.length ?? 0) > end) return;
+    const at = g.put(x, y, `${AGENTS[q.ag].icon} ${AGENTS[q.ag].name}`, T.ink(q.ag), undefined, true);
+    if (q.plan) g.put(at + 1, y, ` ${q.plan} `, T.soft, T.pill);
+    if (q.money) g.right(x + w, y, q.money, T.soft);
+    y++;
+    for (const [label, left, reset] of q.windows ?? []) {
+      const bar = w - 17, ink = quotaInk(left, { ...T, err: T.errFill, warn: T.warnFill }, T.calm);
+      g.put(x, y, label, T.mute);
+      const n = Math.min(bar, Math.max(1, Math.round((left * bar) / 100)));
+      for (let i = 0; i < bar; i++) g.set(x + 4 + i, y, i < n ? '━' : '─', i < n ? ink : T.faint);
+      g.right(x + 4 + bar + 5, y, `${left}%`, left < 25 ? (left < 10 ? T.ruby : T.amber) : T.soft, undefined, left < 25);
+      g.put(x + 4 + bar + 6, y, `↻ ${reset}`, T.mute);
+      y++;
+    }
+    y++;
+  }
+};
+const orbita = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), content = W - 7, narrow = W < 139 || H < 28, left = narrow ? 26 : Math.max(32, Math.floor(content * 0.14)), right = narrow ? -3 : Math.max(28, Math.floor(content * 0.2) - left); // no right column on a small screen
+  const chatX = left + 4, chatW = W - left - 4 - right - 3, box = { x: chatX, y: H - 5, w: chatW }, colX = W - 1 - right, seams = narrow ? [chatX - 2] : [chatX - 2, colX - 2];
+  // The seams come first: a scene over them wins.
+  const big = right >= 40 && H >= 50, r = big ? 20 : 13, body = big ? 9.7 : 6.2, o = orbit(right, r);
+  if (T.halo && !narrow) halo(g, colX + o.cx, 2 + o.cy, body, big ? 22 : 14.6, T, colX - 1, W);
+  seams.forEach((x, n) => { for (let y = 1; y < H - 1; y++) g.set(x, y, '│', mix(T.bg, n ? T.line : T.accent, Math.min(1, Math.sin((y / (H - 1)) * Math.PI) * 1.6))); });
+  logo(g, 1, 3, (i) => ramp(T.logo, i / 26));
+  const y = roster(g, 1, 7, left, T);
+  if (H - y > 9) peek(g, 1, y, left, H - y - 1, EVERYONE.find((a) => a.selected), T);
+  paint(g, chatX, 1, box.y - 2, talk(chatW - 2, T, box.y - 2));
+  composer(g, box.x, box.y, box.w, T, true);
+  hints(g, box.x + 2, H - 2, box.w - 4, T);
+  if (narrow) {
+    let x = chatX + 1;
+    for (const q of QUOTAS) { const l = least(q); x = g.put(g.put(x, 0, `${AGENTS[q.ag].icon} `, T.ink(q.ag)), 0, l ? `${l[1]}%` : q.money, l ? quotaInk(l[1], T, T.soft) : T.soft) + 3; }
+    return g.legible(T);
+  }
+  planet(g, colX + o.cx, 2 + o.cy, body, T);
+  for (const a of EVERYONE.filter((a) => !rests(a))) {
+    const [mx, my] = o.cell(a.turn);
+    g.set(colX + mx, 1 + my, a.error ? '×' : a.alert ? '◆' : a.selected ? '◉' : '●', a.error ? T.err : a.alert ? T.warn : a.done ? T.okFill : T.fill(a.ag), undefined, true);
+  }
+  const below = 1 + r + 2, mid = (text) => colX + Math.floor((right - len(text)) / 2);
+  g.put(mid('Nikolsita ♥'), below, 'Nikolsita ♥', T.accent2, undefined, true);
+  const caption = 'Aether · lanzamiento';
+  g.spans(mid(caption), below + 1, [S('Aether', T.text, undefined, true), S(' · lanzamiento', T.mute)]);
+  quotas(g, colX + 2, below + 3, right - 4, H - 2, T);
+  return g.legible(T);
+};
+
+// ---------- Horizonte (`designs/horizon.rs`) ----------
+
+const restWords = (T) => S('1 en reposo', T.soft);
+const horizonte = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), margin = Math.max(5, Math.round(W * 0.035)), band = H >= 46 ? 7 : 5, prompt = H - 4, limb = horizon(g, T, { from: (prompt - band - 10) * 2, peak: (prompt - ((band + 1) >> 1)) * 2, sun: 0.74, power: 0.92 });
+  let x = margin;
+  x = g.put(x, 1, 'aether', T.accent, undefined, true) + 4;
+  for (const a of EVERYONE.filter((a) => !rests(a)).slice(0, W > 170 ? 5 : 3)) {
+    const [word, ink] = sayOf(a, T), name = cut(a.name, W >= 190 ? 28 : 14);
+    if (x + len(name) + len(word) + 3 > W * 0.62) break;
+    g.set(x, 1, AGENTS[a.ag].icon, T.ink(a.ag));
+    x = g.put(g.put(x + 2, 1, name, T.text, undefined, a.selected) + 1, 1, word, ink) + 3;
+  }
+  g.spans(x, 1, [restWords(T)]);
+  let end = W - margin;
+  for (const q of [...QUOTAS].reverse()) {
+    const l = least(q), value = l ? `${l[1]}%` : q.money, bar = l && W >= 190 ? 9 : 0;
+    let at = g.right(end, 1, value, l ? quotaInk(l[1], T, T.soft) : T.soft, undefined, !!l && l[1] < 25) - 1;
+    if (bar) { at -= 8; g.bar(at, 1, 8, l[1] / 100, quotaInk(l[1], { ...T, err: T.errFill, warn: T.warnFill }, T.next ? T.calm : T.soft), T.line); at--; }
+    g.set(at - 1, 1, AGENTS[q.ag].icon, T.ink(q.ag));
+    end = at - 4;
+  }
+  paint(g, margin - 3, 4, Math.min(prompt - band, H - 6) - 1, talk(W - 2 * margin + 2, T, Math.min(prompt - band, H - 6) - 4));
+  EVERYONE.filter((a) => a.stage).forEach((a, n) => { const at = W * (0.16 + n * 0.13); g.set(Math.floor(at), Math.floor(limb(at) / 2) - 2, a.selected ? '◉' : '●', T.fill(a.ag), undefined, true); });
+  composer(g, margin - 4, H - 5, W - 2 * margin + 6, T, false);
+  return g.legible(T);
+};
+
+// ---------- Colonia (`designs/colony.rs`) ----------
+
+const colonia = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), rows = H >= 46 ? 16 : H >= 38 ? 13 : 10, ground = backdrop(g, T, rows), wide = W > 190, first = wide ? 40 : 29, step = wide ? 38 : 28, gap = wide ? 15 : 12;
+  const name = T.next ? null : mix(T.text, T.accent, 0.2);
+  logo(g, 3, clamp(ground - 16, 0, 5), (i) => name ?? ramp(T.logo, i / 26));
+  const busy = EVERYONE.filter((a) => !rests(a)), room = Math.max(1, Math.floor((W - 2 * gap - 1 - 21 - first) / step) + 1), shown = busy.slice(0, room);
+  shown.forEach((a, n) => {
+    const cx = first + n * step, left = cx - DOME - 1, [word, ink] = sayOf(a, T);
+    dome(g, cx, ground, DOME, T.fill(a.ag), !a.done, T);
+    mascot(g, cx + DOME, ground - 7, a.ag, T, !!a.done);
+    if (a.done) flag(g, cx, ground, T.okFill, T);
+    g.put(left, rows, cut(a.name, step - 2), a.selected ? T.accent : T.text, undefined, true);
+    let x = left;
+    if (a.stage) { g.bar(x, rows + 1, 12, a.stage[0] / a.stage[1], T.fill(a.ag), T.line); x += 14; }
+    g.put(x, rows + 1, word, ink);
+  });
+  EVERYONE.filter(rests).forEach((a, n) => dome(g, 5 + n * 6, ground, HUT, T.fill(a.ag), false, T));
+  g.put(3, rows, `${W > 139 && busy.length > shown.length ? `${busy.length - shown.length} más · ` : ''}1 en reposo`, T.soft);
+  let x = W - 1 - QUOTAS.length * gap;
+  const after = first + (shown.length - 1) * step + DOME + 13, fits = QUOTAS.filter((_, i) => x + i * gap >= after);
+  x = W - 1 - fits.length * gap;
+  for (const q of fits) {
+    const l = least(q);
+    if (l) {
+      const tone = quotaInk(l[1], { ...T, err: T.errFill, warn: T.warnFill }, T.accentFill);
+      tank(g, x, ground, l[1] / 100, tone, T);
+      g.put(g.put(x, rows, `${l[1]}%`, quotaInk(l[1], T, T.text), undefined, true) + 1, rows, l[0], T.mute);
+    } else { g.set(x + 3, (ground >> 1) - 1, AGENTS[q.ag].icon, T.ink(q.ag), undefined, true); g.put(x, rows, q.money, T.text, undefined, true); }
+    g.put(x, rows + 1, AGENTS[q.ag].name, T.mute, undefined, false, gap - 1);
+    x += gap;
+  }
+  paint(g, 2, rows + 3, H - 5, talk(W - 6, T, H - rows - 7));
+  g.fill(0, H - 3, W, 3, T.sunk);
+  composer(g, 2, H - 3, W - 4, T, false);
+  hints(g, 4, H - 3, W - 8, T);
+  return g.legible(T);
+};
+
+// ---------- The page ----------
+
+const SCREENS = { orbita, horizonte, colonia }, OWN = { orbita: 'nebulosa', horizonte: 'medianoche', colonia: 'marte' };
+const $ = (sel) => document.querySelector(sel);
+const canvas = $('canvas'), term = new Term(canvas), cache = {};
+let grid = null;
+
+/** The size of a real window, with cells of 10 by 21 pixels: as many as fit, or the smallest one people use. */
+const measure = () => {
+  const room = document.documentElement.clientWidth;
+  if (state.size === 'chica') return { cols: 120, rows: 30, width: clamp(room, 900, 1200) };
+  const cols = clamp(Math.floor(room / 10), 140, 240), width = Math.max(1120, room);
+  return { cols, rows: clamp(Math.floor((innerHeight - $('#bar').offsetHeight) / ((width / cols) * 2.1)), 40, 62), width };
+};
+const draw = () => {
+  const { cols, rows, width } = measure(), id = state.theme || OWN[state.design], T = (cache[id] ??= dress(id, PALETTES[id]));
+  SPOTS = [];
+  grid = SCREENS[state.design](cols, rows, T);
+  canvas.style.width = `${width}px`; canvas.style.height = `${(rows * width * 21) / (cols * 10)}px`;
+  term.size(cols, rows, width); term.draw(grid);
+  for (const k of ['bg', 'plate', 'line', 'mute', 'soft', 'text', 'accent']) document.documentElement.style.setProperty(`--${k}`, css(T[k]));
+  document.documentElement.style.colorScheme = PALETTES[id].light ? 'light' : 'dark';
+  const q = asked()[form.at], row = q && rowsOf(q)[form.marks[form.at].row];
+  const told = state.version === 'hoy' ? 'Hoy Aether supone y pide confirmar.' : form.phase === 'asking' ? (q ? `${q.text} ${typeof row === 'number' ? q.options[row].join('. ') : row === OTHER ? 'Otra respuesta' : 'Decide tú'}` : 'Listo para enviar.')
+    : { thinking: 'Aether sigue con tus respuestas.', done: 'Aether ha seguido con tus respuestas.', closed: 'Preguntas sin responder. Enter para retomarlas.' }[form.phase];
+  if ($('#live').textContent !== told) $('#live').textContent = told;
+};
+const restart = () => { clearTimeout(timer); form = fresh(state.scene); draw(); };
+
+$('#screen').addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Tab') return;
+  if (press(e.key)) { e.preventDefault(); draw(); } else if (['ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
+});
+const spotAt = (e) => {
+  const box = canvas.getBoundingClientRect(), x = Math.floor(((e.clientX - box.left) / box.width) * grid.w), y = Math.floor(((e.clientY - box.top) / box.height) * grid.h);
+  return SPOTS.find((s) => s.y === y && x >= s.x && x < s.x + s.w);
+};
+canvas.addEventListener('mousemove', (e) => { canvas.style.cursor = spotAt(e) ? 'pointer' : 'default'; });
+canvas.addEventListener('click', (e) => { const spot = spotAt(e); if (spot) { const [name, ...args] = spot.act; ACTS[name](...args); draw(); } });
+
+let pointed = false;
+$('#bar').addEventListener('pointerdown', () => { pointed = true; });
+$('#bar').addEventListener('keydown', () => { pointed = false; });
+$('#bar form').addEventListener('change', ({ target }) => {
+  state[target.name] = target.value;
+  if (target.name === 'scene' || target.name === 'version') restart(); else draw();
+  // A click on a control gives the keyboard back to the screen; with the keyboard, the focus stays where it was.
+  if (pointed) $('#screen').focus({ preventScroll: true });
+});
+$('#again').addEventListener('click', () => { restart(); $('#screen').focus({ preventScroll: true }); });
+addEventListener('keydown', (e) => { if (e.key === 'Tab') document.body.classList.add('tabbed'); }, true);
+let later;
+addEventListener('resize', () => { clearTimeout(later); later = setTimeout(draw, 120); });
+draw();
+$('#screen').focus({ preventScroll: true });
+</script>
+</html>
