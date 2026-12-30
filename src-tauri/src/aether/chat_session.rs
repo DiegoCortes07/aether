@@ -3,7 +3,7 @@
 use super::{native_turn::NativeSession, Aether};
 use crate::persistence::Memory;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::borrow::Cow;
 
 pub(super) struct ChatBinding {
@@ -20,10 +20,35 @@ pub(super) struct ChatBinding {
 }
 
 impl Aether {
+    /// Single source of truth for session-stable capability flags shared by native
+    /// system rules (`native_branch`) and provider cursor scoping (`chat_binding`).
+    pub(super) fn rule_capabilities(&self) -> super::native_tools::RuleCapabilities {
+        let plan = self.plan.load(std::sync::atomic::Ordering::SeqCst);
+        super::native_tools::RuleCapabilities {
+            plan,
+            engram: self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            web: !plan
+                && !crate::offline::enabled()
+                && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Local,
+            purposes: self.thread.portable.has_purpose_access(),
+            ui: self.ui_bridge.is_active(),
+        }
+    }
+
     /// Scope the provider cursor more narrowly than the visible conversation:
     /// a different project, model, profile or policy must not inherit hidden context.
     pub(super) fn chat_binding(
         &self, provider: &str, model: &str, profile: Option<&str>,
+    ) -> Option<ChatBinding> {
+        self.chat_binding_with_caps(provider, model, profile, self.rule_capabilities())
+    }
+
+    fn chat_binding_with_caps(
+        &self,
+        provider: &str,
+        model: &str,
+        profile: Option<&str>,
+        caps: super::native_tools::RuleCapabilities,
     ) -> Option<ChatBinding> {
         if !matches!(provider, "openai" | "claude" | "agy" | "opencode") { return None; }
         let conversation = self.conversation_key()?;
@@ -51,14 +76,16 @@ impl Aether {
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
         (profile, destination, std::env::current_dir().ok()?,
-            self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen()).hash(&mut fingerprint);
+            (caps.plan, caps.engram, caps.web, caps.purposes, caps.ui),
+            self.turn_edits_frozen(),
+            shared_rules_hash()).hash(&mut fingerprint);
         // A model switch keeps other compatible cursors. A changed authority
         // invalidates every parked variant, including a model we just left.
         let scope = fingerprint.finish() as i64;
-        model.hash(&mut fingerprint);
-        // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
-        if provider == "opencode" { "acp".hash(&mut fingerprint); }
-        let slot = format!("{provider}:{:016x}", fingerprint.finish());
+        // Include a deterministic hash of the active engine's capability-gated turn rules in the slot
+        // fingerprint so any rule change forces a fresh CLI thread instead of reusing a stale one,
+        // while keeping `scope` identical across providers so parked cross-provider cursors survive switches.
+        let (slot, mut fingerprint) = slot_for(fingerprint, provider, model, engine_rules_hash(provider, caps));
         let previous = memory.take_chat_session_delta(
             &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
@@ -88,6 +115,63 @@ impl Aether {
             session: Arc::new(session),
         })
     }
+}
+
+/// Deterministic 64-bit FNV-1a hash so rule fingerprints stay stable across builds.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn shared_rules_hash() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let mut hash = fnv1a_64(crate::assistant::INFERENCE_MARKER.as_bytes());
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for &byte in super::RULES.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    })
+}
+
+const fn cap_index(caps: super::native_tools::RuleCapabilities) -> usize {
+    (caps.plan as usize)
+        | ((caps.engram as usize) << 1)
+        | ((caps.web as usize) << 2)
+        | ((caps.purposes as usize) << 3)
+        | ((caps.ui as usize) << 4)
+}
+
+fn engine_rules_hash(provider: &str, caps: super::native_tools::RuleCapabilities) -> u64 {
+    static CACHE: [[OnceLock<u64>; 32]; 5] = [const { [const { OnceLock::new() }; 32] }; 5];
+    let engine_idx = match provider {
+        "claude" => 0,
+        "agy" => 1,
+        "opencode" => 2,
+        "openai" => 3,
+        _ => 4,
+    };
+    *CACHE[engine_idx][cap_index(caps)].get_or_init(|| {
+        fnv1a_64(super::native_tools::turn_rules_for_capabilities(provider, caps).as_bytes())
+    })
+}
+
+fn slot_for(
+    mut fingerprint: DefaultHasher, provider: &str, model: &str, rules_hash: u64,
+) -> (String, DefaultHasher) {
+    model.hash(&mut fingerprint);
+    rules_hash.hash(&mut fingerprint);
+    // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
+    if provider == "opencode" { "acp".hash(&mut fingerprint); }
+    let slot = format!("{provider}:{:016x}", fingerprint.finish());
+    (slot, fingerprint)
 }
 
 fn scoped_memory(value: Option<&std::ffi::OsStr>) -> bool {
@@ -289,6 +373,378 @@ mod tests {
         assert_eq!(b_back.delta()[0], ("user".into(), "Switch a Codex".into()));
         assert_eq!(b_back.delta()[5], ("aether".into(), "OpenCode respondió.".into()));
         drop(b_back);
+    }
+
+    #[test]
+    fn rules_fingerprint_changes_invalidate_cached_provider_slot() {
+        let base_rules = crate::aether::native_tools::turn_rules_str("openai");
+        let h1 = super::fnv1a_64(base_rules.as_bytes());
+        let h2 = super::fnv1a_64(base_rules.as_bytes());
+        assert_eq!(h1, h2, "FNV-1a rule hash must be deterministic");
+        assert_eq!(h1, super::engine_rules_hash("openai", crate::aether::native_tools::RuleCapabilities::all()));
+
+        let mut modified = base_rules.to_owned();
+        modified.push('!');
+        let h_changed = super::fnv1a_64(modified.as_bytes());
+        assert_ne!(h1, h_changed, "any rule edit must change the fingerprint");
+
+        let mut base_fp = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&42u64, &mut base_fp);
+        let (slot_a, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
+        let (slot_b, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
+        let (slot_changed, _) = super::slot_for(base_fp, "openai", "gpt-5.4", h_changed);
+        assert_eq!(slot_a, slot_b);
+        assert_ne!(slot_a, slot_changed, "changed turn_rules_str must produce a distinct slot");
+
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::monitor::Monitor;
+        use crate::persistence::Memory;
+        use crate::store::EventStore;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "openai" }
+            fn model(&self) -> String { "gpt-5.4".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        let aether = Aether::with(
+            assistant,
+            Arc::new(Monitor::new(Arc::new(|_| {}))),
+            Arc::new(|_: &AetherEvent| {}),
+            Arc::new(SystemRunner),
+            Duration::from_secs(1),
+        );
+        aether.bind_conversation("tui");
+
+        let t1 = memory.insert_chat_turn("tui", "user", "hola", 10).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t1);
+        let current = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        let scope = current.scope;
+        let current_slot = current.slot.clone();
+        drop(current);
+        memory.insert_chat_turn("tui", "aether", "respuesta", 11).unwrap();
+
+        let stale_slot = format!("openai:{:016x}", h_changed);
+        assert_ne!(stale_slot, current_slot);
+        let stale_id = uuid::Uuid::new_v4().to_string();
+        assert!(memory.save_chat_session("tui", &stale_slot, scope, t1, &stale_id).unwrap());
+
+        let t2 = memory.insert_chat_turn("tui", "user", "sigue", 20).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t2);
+        let next = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert!(next.session.resume.is_none(), "stale rules slot must force a fresh CLI thread");
+    }
+
+    #[test]
+    fn engine_rules_hash_tracks_capability_gated_rules_deterministically() {
+        use crate::aether::native_tools::{turn_rules_for_capabilities, RuleCapabilities};
+
+        for provider in ["claude", "openai", "agy", "opencode", "other"] {
+            for bits in 0..32usize {
+                let caps = RuleCapabilities {
+                    plan: (bits & 1) != 0,
+                    engram: (bits & 2) != 0,
+                    web: (bits & 4) != 0,
+                    purposes: (bits & 8) != 0,
+                    ui: (bits & 16) != 0,
+                };
+                let expected = super::fnv1a_64(turn_rules_for_capabilities(provider, caps).as_bytes());
+                assert_eq!(super::engine_rules_hash(provider, caps), expected, "{provider} {caps:?}");
+                assert_eq!(super::engine_rules_hash(provider, caps), expected, "{provider} {caps:?} memoized");
+            }
+        }
+
+        let base = RuleCapabilities::all();
+        for provider in ["openai", "agy"] {
+            let base_hash = super::engine_rules_hash(provider, base);
+            for (label, flipped) in [
+                ("plan", RuleCapabilities { plan: !base.plan, ..base }),
+                ("engram", RuleCapabilities { engram: !base.engram, ..base }),
+                ("web", RuleCapabilities { web: !base.web, ..base }),
+                ("purposes", RuleCapabilities { purposes: !base.purposes, ..base }),
+                ("ui", RuleCapabilities { ui: !base.ui, ..base }),
+            ] {
+                assert_ne!(
+                    super::engine_rules_hash(provider, flipped),
+                    base_hash,
+                    "flipping {label} must change engine_rules_hash for {provider}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rule_capabilities_keep_cursor_when_unchanged_and_invalidate_codex_and_agy_when_any_capability_flips() {
+        use crate::aether::native_tools::RuleCapabilities;
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::monitor::Monitor;
+        use crate::persistence::Memory;
+        use crate::store::EventStore;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "claude" }
+            fn model(&self) -> String { "claude-opus-4-6".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        let base = RuleCapabilities::all();
+        let cases = [
+            ("openai", "gpt-5.4", uuid::Uuid::new_v4().to_string()),
+            ("agy", "gemini-3-pro", "agy-session-caps-1".to_owned()),
+        ];
+
+        for (provider, model, session_id) in cases {
+            let memory = Arc::new(Memory::open_in_memory().unwrap());
+            let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+            assistant.set_memory(memory.clone());
+            let aether = Aether::with(
+                assistant,
+                Arc::new(Monitor::new(Arc::new(|_| {}))),
+                Arc::new(|_: &AetherEvent| {}),
+                Arc::new(SystemRunner),
+                Duration::from_secs(1),
+            );
+            aether.bind_conversation("tui");
+
+            let mut ts = 10u64;
+            let t1 = memory.insert_chat_turn("tui", "user", "turn 1", ts).unwrap();
+            ts += 1;
+            *aether.current_turn_id.lock().unwrap() = Some(t1);
+            let mut b1 = aether.chat_binding_with_caps(provider, model, None, base).unwrap();
+            let base_scope = b1.scope;
+            let base_slot = b1.slot.clone();
+            assert!(b1.session.resume.is_none());
+            b1.dispatch();
+            b1.session.observe(&session_id);
+            memory.insert_chat_turn("tui", "aether", "reply 1", ts).unwrap();
+            ts += 1;
+            b1.completed();
+            drop(b1);
+
+            // Same RuleCapabilities keeps exact same scope and slot and resumes cleanly.
+            let t2 = memory.insert_chat_turn("tui", "user", "turn 2", ts).unwrap();
+            ts += 1;
+            *aether.current_turn_id.lock().unwrap() = Some(t2);
+            let b2 = aether.chat_binding_with_caps(provider, model, None, base).unwrap();
+            assert_eq!(b2.scope, base_scope, "{provider}: identical caps must keep scope");
+            assert_eq!(b2.slot, base_slot, "{provider}: identical caps must keep slot");
+            assert_eq!(b2.session.resume.as_deref(), Some(session_id.as_str()), "{provider}: identical caps must resume");
+            drop(b2);
+            memory.insert_chat_turn("tui", "aether", "reply 2", ts).unwrap();
+            ts += 1;
+
+            // Flipping each capability independently changes scope and slot and invalidates the stale cursor.
+            for (label, flipped) in [
+                ("plan", RuleCapabilities { plan: !base.plan, ..base }),
+                ("engram", RuleCapabilities { engram: !base.engram, ..base }),
+                ("web", RuleCapabilities { web: !base.web, ..base }),
+                ("purposes", RuleCapabilities { purposes: !base.purposes, ..base }),
+                ("ui", RuleCapabilities { ui: !base.ui, ..base }),
+            ] {
+                let t_seed = memory.insert_chat_turn("tui", "user", &format!("seed {label}"), ts).unwrap();
+                ts += 1;
+                *aether.current_turn_id.lock().unwrap() = Some(t_seed);
+                let mut b_seed = aether.chat_binding_with_caps(provider, model, None, base).unwrap();
+                assert_eq!(b_seed.scope, base_scope);
+                assert_eq!(b_seed.slot, base_slot);
+                b_seed.dispatch();
+                b_seed.session.observe(&session_id);
+                memory.insert_chat_turn("tui", "aether", &format!("seeded {label}"), ts).unwrap();
+                ts += 1;
+                b_seed.completed();
+                drop(b_seed);
+
+                let t_flip = memory.insert_chat_turn("tui", "user", &format!("flip {label}"), ts).unwrap();
+                ts += 1;
+                *aether.current_turn_id.lock().unwrap() = Some(t_flip);
+                let b_flip = aether.chat_binding_with_caps(provider, model, None, flipped).unwrap();
+                assert_ne!(b_flip.scope, base_scope, "{provider}: flipping {label} must change scope");
+                assert_ne!(b_flip.slot, base_slot, "{provider}: flipping {label} must change slot");
+                assert!(b_flip.session.resume.is_none(), "{provider}: flipping {label} must invalidate stale cursor");
+                drop(b_flip);
+                memory.insert_chat_turn("tui", "aether", &format!("flipped {label}"), ts).unwrap();
+                ts += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn rule_capabilities_helper_drives_live_chat_binding_invalidation() {
+        use crate::aether::portable;
+        use crate::aether::visible_context::UiSnapshot;
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::engram::{Context, Failure, MemoryClient, Page};
+        use crate::monitor::Monitor;
+        use crate::persistence::{purposes::Scope as PurposeScope, Memory};
+        use crate::store::EventStore;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "claude" }
+            fn model(&self) -> String { "claude-opus-4-6".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        struct DummyMemory;
+        impl MemoryClient for DummyMemory {
+            fn search(&self, _: &str, _: &str, _: usize) -> Result<Page, Failure> { Err(Failure::NotFound) }
+            fn context(&self, _: &str) -> Result<Context, Failure> { Err(Failure::NotFound) }
+        }
+
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        let aether = Aether::with(
+            assistant,
+            Arc::new(Monitor::new(Arc::new(|_| {}))),
+            Arc::new(|_: &AetherEvent| {}),
+            Arc::new(SystemRunner),
+            Duration::from_secs(1),
+        );
+        aether.bind_conversation("tui");
+
+        let initial = aether.rule_capabilities();
+        assert!(!initial.plan && !initial.engram && !initial.purposes && !initial.ui);
+        assert_eq!(initial.web, !crate::offline::enabled());
+
+        let agy_id = "agy-live-1".to_owned();
+        let codex_id = uuid::Uuid::new_v4().to_string();
+
+        // Save initial cursors for both AGY and Codex under default capabilities.
+        let t1 = memory.insert_chat_turn("tui", "user", "t1", 10).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t1);
+        let mut b_agy = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        let initial_scope = b_agy.scope;
+        let initial_agy_slot = b_agy.slot.clone();
+        b_agy.dispatch();
+        b_agy.session.observe(&agy_id);
+        memory.insert_chat_turn("tui", "aether", "r1", 11).unwrap();
+        b_agy.completed();
+        drop(b_agy);
+
+        let t2 = memory.insert_chat_turn("tui", "user", "t2", 20).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t2);
+        let mut b_codex = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert_eq!(b_codex.scope, initial_scope);
+        b_codex.dispatch();
+        b_codex.session.observe(&codex_id);
+        memory.insert_chat_turn("tui", "aether", "r2", 21).unwrap();
+        b_codex.completed();
+        drop(b_codex);
+
+        // Unchanged capabilities resume AGY cleanly.
+        let t3 = memory.insert_chat_turn("tui", "user", "t3", 30).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t3);
+        let mut b_same = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        assert_eq!(b_same.scope, initial_scope);
+        assert_eq!(b_same.slot, initial_agy_slot);
+        assert_eq!(b_same.session.resume.as_deref(), Some(agy_id.as_str()));
+        b_same.dispatch();
+        b_same.session.observe(&agy_id);
+        memory.insert_chat_turn("tui", "aether", "r3", 31).unwrap();
+        b_same.completed();
+        drop(b_same);
+
+        // 1) Toggle Engram on -> invalidates AGY cursor and updates scope & slot.
+        aether.set_memory_client(Arc::new(DummyMemory));
+        assert!(aether.rule_capabilities().engram);
+        let t4 = memory.insert_chat_turn("tui", "user", "t4", 40).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t4);
+        let mut b_engram = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        assert_ne!(b_engram.scope, initial_scope);
+        assert_ne!(b_engram.slot, initial_agy_slot);
+        assert!(b_engram.session.resume.is_none());
+        let engram_scope = b_engram.scope;
+        let engram_slot = b_engram.slot.clone();
+        b_engram.dispatch();
+        b_engram.session.observe("agy-live-2");
+        memory.insert_chat_turn("tui", "aether", "r4", 41).unwrap();
+        b_engram.completed();
+        drop(b_engram);
+
+        // 2) Toggle UI bridge on -> invalidates cursor.
+        aether.ui_bridge.publish(UiSnapshot::default());
+        assert!(aether.rule_capabilities().ui);
+        let t5 = memory.insert_chat_turn("tui", "user", "t5", 50).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t5);
+        let mut b_ui = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        assert_ne!(b_ui.scope, engram_scope);
+        assert_ne!(b_ui.slot, engram_slot);
+        assert!(b_ui.session.resume.is_none());
+        let ui_scope = b_ui.scope;
+        let ui_slot = b_ui.slot.clone();
+        b_ui.dispatch();
+        b_ui.session.observe("agy-live-3");
+        memory.insert_chat_turn("tui", "aether", "r5", 51).unwrap();
+        b_ui.completed();
+        drop(b_ui);
+
+        // 3) Toggle Purposes on -> invalidates AGY cursor (same provider, new scope & slot).
+        let t6 = memory.insert_chat_turn("tui", "user", "t6", 60).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t6);
+        let chat_name = "tui".to_owned();
+        let _turn = aether.thread.portable.begin(
+            Some(&chat_name),
+            portable::Scope { roots: vec![], plan: false, permissions: Default::default() },
+            &aether.assistant.engine_snapshot(),
+            false,
+            false,
+            Some(&memory),
+            None,
+        );
+        aether.thread.portable.offer_purposes(
+            &PurposeScope { family: "tui".into(), chat: "tui".into(), project: None, overview: true },
+            t6,
+        );
+        assert!(aether.rule_capabilities().purposes);
+        let b_purposes_agy = aether.chat_binding("agy", "gemini-3-pro", None).unwrap();
+        assert_ne!(b_purposes_agy.scope, ui_scope);
+        assert_ne!(b_purposes_agy.slot, ui_slot);
+        assert!(b_purposes_agy.session.resume.is_none());
+        let purposes_scope = b_purposes_agy.scope;
+        drop(b_purposes_agy);
+
+        // Save a Codex cursor under the active `purposes` scope, then verify Plan Mode invalidates it.
+        let mut b_purposes_codex = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert_eq!(b_purposes_codex.scope, purposes_scope);
+        let purposes_codex_slot = b_purposes_codex.slot.clone();
+        b_purposes_codex.dispatch();
+        b_purposes_codex.session.observe(&codex_id);
+        memory.insert_chat_turn("tui", "aether", "r6", 61).unwrap();
+        b_purposes_codex.completed();
+        drop(b_purposes_codex);
+
+        // 4) Toggle Plan Mode on -> disables web too and invalidates Codex cursor.
+        aether.set_plan_mode(true);
+        let plan_caps = aether.rule_capabilities();
+        assert!(plan_caps.plan && !plan_caps.web);
+        let t7 = memory.insert_chat_turn("tui", "user", "t7", 70).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t7);
+        let b_plan = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
+        assert_ne!(b_plan.scope, purposes_scope);
+        assert_ne!(b_plan.slot, purposes_codex_slot);
+        assert!(b_plan.session.resume.is_none());
+        drop(b_plan);
     }
 
 }

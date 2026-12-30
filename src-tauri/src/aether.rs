@@ -139,7 +139,7 @@ pub(crate) mod stages;
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4), and for a question about how something works in
 /// a project to be read across its files before it is answered.
-pub const MAX_STEPS: usize = 64;
+pub const MAX_STEPS: usize = 96;
 /// Calls one step runs. Every step is a whole model call (5-10 s with a fast CLI model), so independent searches and
 /// reads go together (odd/tasks/aether-haiku-latency-live-detection.md S2).
 const MAX_CALLS_PER_STEP: usize = 6;

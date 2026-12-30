@@ -93,7 +93,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         // Sessions and evidence.
         "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
-            ("source", one_of(SOURCES, "Where the sessions are stored; pi (Gentle Shell) by default")),
+            ("source", one_of(SOURCES, "Where the sessions are stored. Defaults to pi (Gentle Shell); set source explicitly for claude, codex, agy, or opencode")),
             ("query", text("Words that must all appear in the session's id, label or folder (at most 8)")),
             ("folder", text("Only sessions of this folder: a path or a project name")),
             ("sinceHoursAgo", whole(hours_since)),
@@ -173,7 +173,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("compare_previous", flag("With visual mode, compare against the previous captured frame")),
         ]),
         "chat_history" => ("This chat only. Browse with failures or search saved messages. Follow nextBefore even without hits.", &[], vec![
-            ("query", text("Optional literal fragment (1–120 characters). Keep it when paging. Omit for id reads and ordinary history.")),
+            ("query", text("Optional search fragment or space-separated words (1–120 characters; matches exact phrase first, else all words). Keep it when paging. Omit for id reads and ordinary history.")),
             ("before", whole("Older messages: nextBefore of the last page, even if empty. Omit for latest.")),
             ("id", whole("Open one message by id instead of searching or listing")),
             ("offset", whole("With id: character offset (0 from start, matchOffset for a hit or nextOffset to continue)")),
@@ -501,5 +501,19 @@ mod tests {
             assert_eq!(cm.properties[flag]["type"], "boolean", "{flag}");
         }
         assert_eq!(cm.properties["mode"]["enum"], json!(["auto", "script"]));
+    }
+
+    #[test]
+    fn chat_history_query_and_session_list_source_clarify_matching_and_defaults() {
+        let history = declared("chat_history").expect("chat_history schema");
+        let query_desc = history.properties["query"]["description"].as_str().unwrap();
+        assert!(query_desc.contains("words"), "chat_history.query should document word matching: {query_desc}");
+        assert!(!query_desc.starts_with("Optional literal fragment"), "should not imply strictly contiguous literal only: {query_desc}");
+
+        let list = declared("session_list").expect("session_list schema");
+        let source_desc = list.properties["source"]["description"].as_str().unwrap();
+        for expected in ["pi", "claude", "codex", "agy", "opencode"] {
+            assert!(source_desc.contains(expected), "session_list.source missing `{expected}`: {source_desc}");
+        }
     }
 }

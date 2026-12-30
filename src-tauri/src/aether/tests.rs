@@ -5717,7 +5717,7 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
         let (_, after) = rest.split_once('\n').expect("the time is a line of its own");
         let after: Vec<String> = after.split('\n').map(|line| match line.strip_prefix("Inactive this turn: ") {
             Some(tools) => tools.split(',').filter(|tool| !goals.contains(tool)).collect::<Vec<_>>().join(","),
-            None => line.replace("decisions across saved chats: purpose_read(query; cursor=nextCursor); ", ""),
+            None => line.replace("decisions across chats: purpose_read(query; before=nextBefore|cursor=nextCursor); ", ""),
         }).collect();
         format!("{before}## Now\n{}", after.join("\n"))
     };
@@ -7471,7 +7471,7 @@ fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine(
     let prompt = &r.prompts()[0];
     assert!(prompt.starts_with(stable_prompt_prefix()));
     let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
-    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
+    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=96"), "{info}");
     let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
     assert_eq!(tools, "catalog above");
     let routes = prompt.lines().find(|s| s.starts_with("Sources: ")).expect("source routes in the envelope");

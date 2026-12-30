@@ -43,12 +43,87 @@ fn fits(value: &Value, budget: usize) -> Option<String> {
     Some(value.to_string()).filter(|text| block(text, "tool_results").len() <= budget)
 }
 
-/// A byte index in the folded string is not a character offset in the saved
-/// message. Even lowercasing a single character can expand it (e.g. İ).
-fn match_offset(text: &str, needle: &str) -> Option<usize> {
+/// Map folded character positions (`start_pos`, inclusive `last_pos`) back to
+/// original character indices in `text`. Lowercasing a single character can
+/// expand it (e.g. `İ`).
+fn folded_char_span(text: &str, start_pos: usize, last_pos: usize) -> Option<(usize, usize)> {
+    let mut folded_idx = 0usize;
+    let mut start_orig = None;
+    for (orig_idx, ch) in text.chars().enumerate() {
+        for _ in ch.to_lowercase() {
+            if folded_idx == start_pos {
+                start_orig = Some(orig_idx);
+            }
+            if folded_idx == last_pos {
+                return Some((start_orig?, orig_idx + 1));
+            }
+            folded_idx += 1;
+        }
+    }
+    None
+}
+
+/// Match `needle` (already folded) against `text`, returning `(match_offset, span_width)`
+/// in original characters. Tries an exact contiguous folded substring first; otherwise,
+/// when the query has >= 2 distinct whitespace-separated terms and all appear in `text`,
+/// returns the tightest window covering every term.
+fn match_span(text: &str, needle: &str) -> Option<(usize, usize)> {
     let folded = fold(text);
-    let position = folded[..folded.find(needle)?].chars().count();
-    text.chars().enumerate().flat_map(|(index, ch)| ch.to_lowercase().map(move |_| index)).nth(position)
+    if let Some(byte_start) = folded.find(needle) {
+        let start_pos = folded[..byte_start].chars().count();
+        let (at, _) = folded_char_span(text, start_pos, start_pos)?;
+        return Some((at, needle.chars().count()));
+    }
+    let mut terms: Vec<&str> = Vec::new();
+    for term in needle.split_whitespace() {
+        if !term.is_empty() && !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    if terms.len() < 2 || terms.iter().any(|term| !folded.contains(term)) {
+        return None;
+    }
+    let mut events: Vec<(usize, usize, usize)> = Vec::new();
+    for (tid, term) in terms.iter().enumerate() {
+        for (byte_start, matched) in folded.match_indices(term) {
+            events.push((byte_start, byte_start + matched.len(), tid));
+        }
+    }
+    events.sort_unstable_by_key(|&(start, end, tid)| (start, end, tid));
+
+    let k = terms.len();
+    let mut counts = vec![0usize; k];
+    let mut latest_end = vec![0usize; k];
+    let mut covered = 0usize;
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+
+    for &(_, end, tid) in &events {
+        if counts[tid] == 0 {
+            covered += 1;
+        }
+        counts[tid] += 1;
+        latest_end[tid] = end;
+        if covered == k {
+            while counts[events[left].2] > 1 {
+                counts[events[left].2] -= 1;
+                left += 1;
+            }
+            let win_start = events[left].0;
+            let win_end = latest_end.iter().copied().max().unwrap_or(end);
+            let span = win_end.saturating_sub(win_start);
+            if best.is_none_or(|(b_start, b_end)| span < b_end.saturating_sub(b_start)) {
+                best = Some((win_start, win_end));
+            }
+        }
+    }
+
+    let (best_start, best_end) = best?;
+    let start_pos = folded[..best_start].chars().count();
+    let end_pos = folded[..best_end].chars().count();
+    let last_pos = end_pos.saturating_sub(1).max(start_pos);
+    let (at, end_orig) = folded_char_span(text, start_pos, last_pos)?;
+    Some((at, end_orig.saturating_sub(at).max(1)))
 }
 
 /// Search the same projected rows as ordinary history, newest first. Keep
@@ -60,18 +135,19 @@ fn search(rows: &[AetherTurn], query: &str, now: u64, notice: Option<&str>, budg
     let mut scanned = 0;
     for turn in rows.iter().rev().take(SEARCH_TURNS) {
         scanned += 1;
-        if let Some(at) = match_offset(&turn.text, &needle) {
-            hits.push((turn, at, scanned));
+        if let Some((at, span)) = match_span(&turn.text, &needle) {
+            hits.push((turn, at, span, scanned));
             if hits.len() == SEARCH_HITS { break; }
         }
     }
 
     let mut radius = 96;
+    let mut max_span = 320usize;
     loop {
-        let turns: Vec<_> = hits.iter().rev().map(|&(turn, at, _)| {
+        let turns: Vec<_> = hits.iter().rev().map(|&(turn, at, span, _)| {
             let start = at.saturating_sub(radius);
             let mut chars = turn.text.chars().skip(start);
-            let text: String = chars.by_ref().take(at - start + width + radius).collect();
+            let text: String = chars.by_ref().take(at - start + span.min(max_span) + radius).collect();
             json!({"id": turn.id, "role": turn.role, "agoSecs": now.saturating_sub(turn.ts) / 1000,
                 "text": text, "matchOffset": at, "cut": start > 0 || chars.next().is_some()})
         }).collect();
@@ -85,9 +161,11 @@ fn search(rows: &[AetherTurn], query: &str, now: u64, notice: Option<&str>, budg
         if let Some(text) = fits(&page, budget) { return Some(text); }
         if hits.len() > 1 {
             hits.pop();
-            scanned = hits.last()?.2;
+            scanned = hits.last()?.3;
         } else if !hits.is_empty() && radius > 0 {
             radius /= 2;
+        } else if !hits.is_empty() && max_span > width && hits[0].2 > width {
+            max_span = (max_span.min(hits[0].2) / 2).max(width);
         } else {
             return None;
         }
@@ -182,5 +260,129 @@ impl Aether {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::{Assistant, Limits, Provider, ProviderReply};
+    use crate::persistence::Memory;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    struct Quiet;
+    impl Provider for Quiet {
+        fn name(&self) -> &'static str { "quiet" }
+        fn model(&self) -> String { "quiet".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Err(AssistantError::new("provider", "offline"))
+        }
+    }
+
+    fn test_app() -> (Arc<Aether>, Arc<Memory>) {
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(
+            Arc::new(crate::store::EventStore::new(16)),
+            Arc::new(Quiet),
+            None,
+            Limits::default(),
+        ));
+        assistant.set_memory(memory.clone());
+        let app = Aether::new(assistant, Arc::new(crate::monitor::Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+        app.bind_conversation("tui");
+        (app, memory)
+    }
+
+    fn call_history(app: &Aether, args: Value, budget: usize) -> Value {
+        let ToolOutcome::Result(raw) = app.chat_history(&Call { tool: TOOL.into(), args }, budget) else {
+            panic!("chat_history must return ToolOutcome::Result");
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}): {raw}"))
+    }
+
+    #[test]
+    fn multi_word_query_matches_non_contiguous_terms_with_accurate_match_offset_and_excerpt() {
+        let (app, memory) = test_app();
+        let prefix = "İ 🐚 ".repeat(40);
+        let tail = "Referencia de la linterna: REF-12345.";
+        let id = memory.insert_chat_turn("tui", "user", &format!("{prefix}{tail}"), 1).unwrap();
+
+        for query in ["referencia linterna", "linterna referencia", "referencía linterna", "  referencia   linterna  "] {
+            let page = call_history(&app, json!({"query": query}), 4_000);
+            assert_eq!(page["turns"].as_array().unwrap().len(), 1, "query={query} page={page}");
+            let hit = &page["turns"][0];
+            assert_eq!(hit["id"], id);
+            assert_eq!(hit["matchOffset"], prefix.chars().count(), "query={query} hit={hit}");
+            assert!(hit["text"].as_str().unwrap().contains("REF-12345"), "query={query} hit={hit}");
+            let opened = call_history(&app, json!({"id": id, "offset": hit["matchOffset"]}), 4_000);
+            assert_eq!(opened["text"], tail, "opening at matchOffset must start cleanly at the match");
+        }
+
+        // Exact contiguous match remains identical.
+        let exact = call_history(&app, json!({"query": "Referencia de la linterna"}), 4_000);
+        assert_eq!(exact["turns"][0]["matchOffset"], prefix.chars().count());
+        assert!(exact["turns"][0]["text"].as_str().unwrap().contains("REF-12345"));
+
+        // Every term must be present.
+        let absent = call_history(&app, json!({"query": "referencia sonda"}), 4_000);
+        assert_eq!(absent["turns"], json!([]));
+        assert_eq!(absent["state"], "ok");
+    }
+
+    #[test]
+    fn multi_word_query_prefers_tightest_window_over_distant_earlier_term() {
+        let (app, memory) = test_app();
+        let lead = format!("Primera referencia suelta. {}", "relleno ".repeat(40));
+        let target = "Referencia de la linterna: REF-TIGHT.";
+        let id = memory.insert_chat_turn("tui", "aether", &format!("{lead}{target}"), 1).unwrap();
+
+        let page = call_history(&app, json!({"query": "referencia linterna"}), 4_000);
+        assert_eq!(page["turns"].as_array().unwrap().len(), 1, "{page}");
+        let hit = &page["turns"][0];
+        assert_eq!(hit["id"], id);
+        assert_eq!(hit["matchOffset"], lead.chars().count(), "must anchor at tightest span, not distant first term: {hit}");
+        assert!(hit["text"].as_str().unwrap().contains("REF-TIGHT"), "{hit}");
+    }
+
+    #[test]
+    fn multi_word_query_preserves_pagination_and_current_turn_clamp_and_small_budgets() {
+        let (app, memory) = test_app();
+        let target_id = memory.insert_chat_turn("tui", "user", "Referencia de la linterna: REF-OLD", 1).unwrap();
+        for n in 0..130 {
+            memory.conversation_add_turn("tui", "aether", &format!("Apunte {n}."), 2 + n).unwrap();
+        }
+        let current = memory.insert_chat_turn("tui", "user", "¿Qué referencia de la linterna acordamos?", 200).unwrap();
+        *app.current_turn_id.lock().unwrap() = Some(current);
+
+        // First page: empty hits (current turn clamped out), partial with nextBefore cursor.
+        let first = call_history(&app, json!({"query": "referencia linterna"}), 4_000);
+        assert_eq!(first["state"], "partial", "{first}");
+        assert_eq!(first["turns"], json!([]), "current turn must stay clamped out: {first}");
+        let next = first["nextBefore"].as_i64().expect("nextBefore must be set for empty scanned page");
+
+        // Second page: finds older turn and completes scan.
+        let second = call_history(&app, json!({"query": "referencia linterna", "before": next}), 4_000);
+        assert_eq!(second["turns"].as_array().unwrap().len(), 1, "{second}");
+        assert_eq!(second["turns"][0]["id"], target_id);
+        assert!(second["turns"][0]["text"].as_str().unwrap().contains("REF-OLD"));
+        assert!(second["nextBefore"].is_null());
+
+        // Absent multi-word query still paginates cleanly with nextBefore until exhausted.
+        let miss1 = call_history(&app, json!({"query": "referencia sonda"}), 4_000);
+        assert_eq!(miss1["state"], "partial");
+        assert_eq!(miss1["turns"], json!([]));
+        let miss2 = call_history(&app, json!({"query": "referencia sonda", "before": miss1["nextBefore"]}), 4_000);
+        assert_eq!(miss2["state"], "ok");
+        assert_eq!(miss2["turns"], json!([]));
+        assert!(miss2["nextBefore"].is_null());
+
+        // Far-apart terms under a tight budget still succeed instead of returning unavailable.
+        let wide_id = memory.insert_chat_turn("tui", "aether", &format!("Alfa {} Beta", "z".repeat(1500)), 250).unwrap();
+        *app.current_turn_id.lock().unwrap() = None;
+        let tight = call_history(&app, json!({"query": "alfa beta"}), 950);
+        assert_eq!(tight["turns"].as_array().unwrap().len(), 1, "{tight}");
+        assert_eq!(tight["turns"][0]["id"], wide_id);
+        assert_eq!(tight["turns"][0]["matchOffset"], 0);
     }
 }

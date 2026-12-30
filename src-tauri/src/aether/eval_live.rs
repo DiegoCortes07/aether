@@ -8,7 +8,7 @@
 //!
 //! - `AETHER_EVAL_BATTERY`: a JSON array of `{question, model?, expected?}` (required).
 //! - `AETHER_EVAL_OUT`: where the records go (required); a `<out>.trace.jsonl` next to it keeps AETHER's events per question.
-//! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api`, `openai` (the Codex CLI), `openai-api`, `deepseek` or `agy` (Antigravity), keys from the user's
+//! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api`, `openai` (the Codex CLI), `openai-api`, `deepseek`, `agy` (Antigravity) or `opencode` (OpenCode CLI), keys from the user's
 //!   credential store as in the app; `AETHER_EVAL_MODEL` its model (default `claude-haiku-5-5`, DeepSeek's first one for
 //!   `deepseek`); `AETHER_EVAL_EFFORT` its effort (optional).
 //! - `AETHER_EVAL_PRIMARY_TIMEOUT=1`: a primary that times out MID-TURN, with the engine fallback on. The engine chosen
@@ -38,7 +38,7 @@
 //!   `AETHER_EVAL_NATIVE_SEED` fixes the blind order. Writes `AETHER_EVAL_OUT` (one record per answer), `<out>.trace.jsonl`,
 //!   and next to it `native-eval-blind.json` (each pair as `X`/`Y`) and `native-eval-key.json`. It stops when more than 3
 //!   consecutive answers fail with the same provider error. `AETHER_EVAL_ENGINE` is `claude`, `openai` (the Codex CLI),
-//!   `anthropic-api` or `deepseek` (odd/tasks/aether-mcp-native.md T10): the native side stores `native_tools` `on`, the envelope
+//!   `agy`, `opencode`, `anthropic-api` or `deepseek` (odd/tasks/aether-mcp-native.md T10): the native side stores `native_tools` `on`, the envelope
 //!   side `off`; a native answer of an API engine is checked through the runner's own run (it has no bridge), a CLI's through its
 //!   bridge session row. `AETHER_EVAL_MAX_INPUT_TOKENS` caps the input tokens of both sides together, as the providers report
 //!   them: the run stops cleanly after the answer that passes it and writes what it collected. The built `aether-tui` (`AETHER_EVAL_HOST_EXE`, else `target/debug`)
@@ -434,8 +434,8 @@ fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'stati
     }
 }
 
-/// The engines `AETHER_EVAL_NATIVE` can run: the Claude, Codex and AGY CLIs and the API engines that have native function calling.
-const NATIVE_EVAL_ENGINES: [&str; 5] = ["claude", "openai", "agy", "anthropic-api", "deepseek"];
+/// The engines `AETHER_EVAL_NATIVE` can run: the Claude, Codex, AGY and OpenCode CLIs and the API engines that have native function calling.
+const NATIVE_EVAL_ENGINES: [&str; 6] = ["claude", "openai", "agy", "opencode", "anthropic-api", "deepseek"];
 
 /// Whether `engine` has a native path this evaluation can measure.
 fn native_eval_supports(engine: &str) -> bool { NATIVE_EVAL_ENGINES.contains(&engine) }
@@ -540,13 +540,13 @@ impl Probe {
     }
 }
 
-/// The real native runner of the Claude CLI, watched: the rig learns whether a turn started one and how it ended.
+/// The real native runner watched by the rig: forwards every `NativeRunner` method and records runs, usage, model and errors.
 struct Probed { inner: Arc<dyn super::native_turn::NativeRunner>, probe: Arc<Probe> }
-impl super::native_turn::NativeRunner for Probed {
-    fn run_native(&self, req: &super::native_turn::NativeRequest<'_>, cancel: &std::sync::atomic::AtomicBool, on_text: &(dyn Fn(&str) + Sync))
+impl Probed {
+    fn observe(&self, call: impl FnOnce() -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError>)
         -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError> {
         self.probe.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let result = self.inner.run_native(req, cancel, on_text);
+        let result = call();
         match &result {
             Ok(answer) => {
                 *self.probe.usage.lock().unwrap() = answer.usage;
@@ -555,6 +555,24 @@ impl super::native_turn::NativeRunner for Probed {
             Err(e) => *self.probe.error.lock().unwrap() = Some((e.code, e.message.chars().take(160).collect())),
         }
         result
+    }
+}
+impl super::native_turn::NativeRunner for Probed {
+    fn watch_listing(&self, listed: &Arc<std::sync::atomic::AtomicBool>) { self.inner.watch_listing(listed); }
+    fn attach_host(&self, host: Arc<dyn super::mcp_rpc::ToolHost + Send + Sync>) { self.inner.attach_host(host); }
+    fn accepts_history(&self, effort: Option<&str>) -> bool { self.inner.accepts_history(effort) }
+    fn inline_tool_schemas(&self) -> bool { self.inner.inline_tool_schemas() }
+    fn run_native(&self, req: &super::native_turn::NativeRequest<'_>, cancel: &std::sync::atomic::AtomicBool, on_text: &(dyn Fn(&str) + Sync))
+        -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+        self.observe(|| self.inner.run_native(req, cancel, on_text))
+    }
+    fn run_with_history(&self, req: &super::native_turn::NativeRequest<'_>, cancel: &std::sync::atomic::AtomicBool, on_text: &(dyn Fn(&str) + Sync), history: &[super::native_turn::HistoryTurn])
+        -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+        self.observe(|| self.inner.run_with_history(req, cancel, on_text, history))
+    }
+    fn run_chat(&self, req: &super::native_turn::NativeRequest<'_>, cancel: &std::sync::atomic::AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &super::native_turn::NativeSession)
+        -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+        self.observe(|| self.inner.run_chat(req, cancel, on_text, session))
     }
 }
 
@@ -716,6 +734,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let model = env("AETHER_EVAL_MODEL").unwrap_or_else(|| match engine.as_str() {
         "deepseek" | "openai-api" | "openai" => crate::assistant::models::default_model(&engine).unwrap_or_default().to_owned(),
         "agy" => crate::assistant_agy::DEFAULT_MODEL.to_owned(),
+        "opencode" => panic!("AETHER_EVAL_MODEL: set an explicit provider/model for opencode"),
         _ if native_eval => "claude-sonnet-5-5".into(),
         _ => "claude-haiku-5-5".into(),
     });
@@ -779,11 +798,12 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     // The Codex CLI with the user's own ChatGPT login (no API key), always wired as the app wires it: with `auto` a file
     // review asks it first (`engine_snapshot_deeper`); a chosen engine always answers with its own model.
     assistant.set_openai(if primary_timeout && engine == "openai" { recorded(Arc::new(TimesOutAfter::new(real(), ok_calls))) } else { recorded(Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host))) });
+    assistant.set_opencode(recorded(Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine())));
     // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store. An API engine's
     // provider is kept: its native runner is what the native side runs.
     let mut api_provider: Option<Arc<dyn Provider>> = None;
     match engine.as_str() {
-        "claude" | "agy" | "openai" => {}
+        "claude" | "agy" | "openai" | "opencode" => {}
         "openai-api" => {
             let api = crate::assistant::api::Engine::OpenAi;
             let provider = recorded(api.configure_system().expect("the OpenAI API provider"));
@@ -803,7 +823,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
             api_provider = Some(provider.clone());
             assistant.set_deepseek(provider);
         }
-        other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api, openai, openai-api, deepseek or agy, not {other}"),
+        other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api, openai, openai-api, deepseek, agy or opencode, not {other}"),
     }
     // `AETHER_EVAL_HOSTED=1`: a terminal host of its own, wired as AETHER's terminals, where the live agent then runs.
     let hosted = (env("AETHER_EVAL_HOSTED").as_deref() == Some("1")).then(|| {
@@ -849,7 +869,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     }
 
     if native_eval {
-        assert!(native_eval_supports(&engine), "AETHER_EVAL_NATIVE runs claude, openai, anthropic-api or deepseek, not {engine}");
+        assert!(native_eval_supports(&engine), "AETHER_EVAL_NATIVE runs claude, openai, agy, opencode, anthropic-api or deepseek, not {engine}");
         // The native path needs the engine attached, and its bridge relay is the built aether-tui, not this test binary.
         aether.attach();
         if env("AETHER_EVAL_BRIDGE_EXE").is_none() { std::env::set_var("AETHER_EVAL_BRIDGE_EXE", host_exe()); }
@@ -862,6 +882,15 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
                 let ready = crate::assistant::availability::openai(&host);
                 assert_eq!(ready, crate::assistant::availability::Availability::Ready, "the Codex CLI is not ready: {ready:?}");
                 Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner())
+            }
+            "agy" => {
+                let ready = crate::assistant::availability::agy(&host);
+                assert_eq!(ready, crate::assistant::availability::Availability::Ready, "the AGY CLI is not ready: {ready:?}");
+                Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner())
+            }
+            "opencode" => {
+                assert!(crate::assistant_opencode::executable_on(&host.path), "the OpenCode CLI is not ready on PATH");
+                Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner())
             }
             _ => Arc::new(api_provider.as_ref().and_then(|p| p.native_runner()).unwrap_or_else(|| panic!("{engine} has no native runner (key or base not allowed)"))),
         };
@@ -1229,8 +1258,90 @@ fn the_recorded_wrapper_forwards_the_native_runner_of_the_provider_it_wraps() {
 
 #[test]
 fn the_native_eval_runs_the_cli_and_api_engines_that_have_a_native_path_and_no_other() {
-    for engine in ["claude", "openai", "agy", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
+    for engine in ["claude", "openai", "agy", "opencode", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
     for engine in ["openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
+}
+
+#[test]
+fn probed_forwards_native_runner_capabilities_and_records_all_run_modes() {
+    use super::mcp_rpc::ToolHost;
+    use super::native_turn::{HistoryTurn, NativeAnswer, NativeRequest, NativeRunner, NativeSession};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StubHost;
+    impl ToolHost for StubHost {
+        fn tools(&self) -> Vec<serde_json::Value> { vec![] }
+        fn call(&self, _: &str, _: serde_json::Value) -> (String, bool) { (String::new(), false) }
+    }
+
+    struct FakeRunner {
+        watched: AtomicBool,
+        attached: AtomicBool,
+        history_calls: AtomicUsize,
+        chat_calls: AtomicUsize,
+    }
+    impl NativeRunner for FakeRunner {
+        fn inline_tool_schemas(&self) -> bool { true }
+        fn watch_listing(&self, listed: &Arc<AtomicBool>) {
+            self.watched.store(true, Ordering::SeqCst);
+            listed.store(true, Ordering::SeqCst);
+        }
+        fn attach_host(&self, _host: Arc<dyn ToolHost + Send + Sync>) {
+            self.attached.store(true, Ordering::SeqCst);
+        }
+        fn accepts_history(&self, effort: Option<&str>) -> bool { effort == Some("high") }
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, crate::assistant::AssistantError> {
+            Ok(NativeAnswer { text: "native".into(), model: "m-native".into(), usage: None })
+        }
+        fn run_with_history(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), _: &[HistoryTurn]) -> Result<NativeAnswer, crate::assistant::AssistantError> {
+            self.history_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeAnswer {
+                text: "history".into(),
+                model: "m-history".into(),
+                usage: Some(crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() }),
+            })
+        }
+        fn run_chat(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), _: &NativeSession) -> Result<NativeAnswer, crate::assistant::AssistantError> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::assistant::AssistantError::new("timeout", "chat timed out"))
+        }
+    }
+
+    let inner = Arc::new(FakeRunner {
+        watched: AtomicBool::new(false),
+        attached: AtomicBool::new(false),
+        history_calls: AtomicUsize::new(0),
+        chat_calls: AtomicUsize::new(0),
+    });
+    let probe = Arc::new(Probe::default());
+    let probed = Probed { inner: inner.clone(), probe: probe.clone() };
+
+    assert!(probed.inline_tool_schemas(), "Probed must forward inline_tool_schemas");
+    let listed = Arc::new(AtomicBool::new(false));
+    probed.watch_listing(&listed);
+    assert!(inner.watched.load(Ordering::SeqCst) && listed.load(Ordering::SeqCst), "Probed must forward watch_listing");
+    probed.attach_host(Arc::new(StubHost));
+    assert!(inner.attached.load(Ordering::SeqCst), "Probed must forward attach_host");
+    assert!(probed.accepts_history(Some("high")) && !probed.accepts_history(Some("low")), "Probed must forward accepts_history");
+
+    let req = NativeRequest {
+        system: "S", prompt: "P", mcp_config: serde_json::json!({}), max_turns: 2,
+        on_step: &|_| {}, idle: Duration::from_secs(5).into(), model: Some("m"), effort: None, images: &[],
+    };
+    let cancel = AtomicBool::new(false);
+    let ans = probed.run_with_history(&req, &cancel, &|_| {}, &[]).unwrap();
+    assert_eq!(ans.text, "history");
+    assert_eq!(inner.history_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(*probe.model.lock().unwrap(), "m-history");
+    assert_eq!(probe.usage.lock().unwrap().and_then(|u| u.input), Some(120));
+
+    let session = NativeSession::new(None);
+    let err = probed.run_chat(&req, &cancel, &|_| {}, &session).err().unwrap();
+    assert_eq!(err.code, "timeout");
+    assert_eq!(inner.chat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.error.lock().unwrap().as_ref().map(|(c, _)| *c), Some("timeout"));
 }
 
 #[test]
@@ -1239,7 +1350,11 @@ fn an_api_answer_is_verified_by_the_runner_and_a_cli_answer_by_its_bridge_sessio
     assert!(native_verified("anthropic-api", true, 1, 0));
     assert!(native_verified("openai", true, 1, 1));
     assert!(native_verified("claude", true, 1, 1));
+    assert!(native_verified("agy", true, 1, 1));
+    assert!(native_verified("opencode", true, 1, 1));
     assert!(!native_verified("openai", true, 1, 0), "a CLI answer without a bridge session did not go through the bridge");
+    assert!(!native_verified("agy", true, 1, 0), "AGY requires a bridge session");
+    assert!(!native_verified("opencode", true, 1, 0), "OpenCode requires a bridge session");
     assert!(!native_verified("deepseek", false, 0, 0));
     assert!(!native_verified("deepseek", false, 1, 0), "a fallback is not native");
 }

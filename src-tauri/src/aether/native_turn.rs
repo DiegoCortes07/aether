@@ -15,6 +15,11 @@ use super::turn_progress::{self, BeforeAsk, Brake, Draft, IdleClock, IDLE_TIMEOU
 use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
+/// Substantive native tool calls allowed per turn before the host soft checkpoint reserves a final answer step.
+/// Stays strictly below `calls_budget` (`MAX_STEPS * 3`) so the host checkpoint always fires cleanly before CLI `max_turns`.
+pub(crate) const NATIVE_MAX_TOOL_CALLS: usize = MAX_STEPS * 2 - 1;
+/// Hard ceiling on non-substantive (effect-free presentation, guard-skipped, or locally refused) calls excluded from `budget_calls`.
+const MAX_FREE_OVERHEAD_CALLS: usize = 32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
@@ -37,6 +42,14 @@ pub(crate) const ASK_USER: &str = "ask_user";
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
+
+/// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
+fn is_local_refusal(text: &str) -> bool {
+    text.starts_with("refused: ")
+        || text.starts_with(r#"{"state":"refused""#)
+        || text.starts_with("### lookup 1 (")
+            && text.trim_end().split_once('\n').is_some_and(|(_, body)| body.starts_with("refused: ") && !body.contains('\n'))
+}
 
 /// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies`), with or
 /// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
@@ -240,6 +253,8 @@ pub(super) struct NativeInput<'a> {
     pub images: &'a [super::images::ImageInput],
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
+    /// Whether `image_prompt` activated `look_at_image` for this turn.
+    pub has_image_guide: bool,
     pub save_transcript: bool,
     /// The turn's metered provider when its engine is a CLI (`claude`, `openai`): where the envelope counts its calls, and so
     /// where the turn counts its own, once. `None` for the API engines, whose runner counts each request.
@@ -370,6 +385,7 @@ struct TurnTools {
     save_transcript: bool,
     budget: usize,
     extra_catalogs: String,
+    has_image_guide: bool,
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
@@ -392,6 +408,10 @@ struct TurnTools {
     asked_flag: AtomicBool,
     /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
     calls: AtomicUsize,
+    /// Substantive tool calls charged against `tool_steps` (excluding up to `MAX_FREE_OVERHEAD_CALLS` non-substantive calls).
+    budget_calls: AtomicUsize,
+    /// Non-substantive (presentation, guard-skipped, or locally refused) calls exempted from `budget_calls` so far.
+    overhead_calls: AtomicUsize,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
     listed: Arc<AtomicBool>,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
@@ -564,9 +584,9 @@ impl TurnTools {
     /// `desktop`: the tool that takes the user's screen, mouse and keyboard, when there is a model that can (`pilot_tools`).
     fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: Vec<Value>) -> Vec<Value> {
         let mut tools = native_tools::turn_tools_for(plan, extra);
-        // build_tools adds new names at the end. Keep presentation schemas in
-        // the common prefix, but retain any per-turn changes to base schemas.
-        let split = native_tools::base_tools(plan).len();
+        // Keep session-stable schemas + presentation tools in the common prefix, ahead of
+        // per-turn volatile tools (`web_*`, `conversation_recall`) and turn-only `extra` tools.
+        let split = native_tools::turn_stable_prefix_len(plan).min(tools.len());
         tools.splice(split..split, Self::effect_free_tools());
         if !plan {
             if let Some(access) = window { tools.extend(super::computer::tools(access)); }
@@ -577,8 +597,8 @@ impl TurnTools {
 
     /// Names of the active catalog without materializing every JSON schema.
     fn catalog_names(plan: bool, extra: &str, window: Option<&super::computer::Access>, desktop: &[Value]) -> Vec<String> {
-        let mut names = native_tools::names_for(plan, extra);
-        let split = native_tools::base_tools(plan).len().min(names.len());
+        let mut names = native_tools::turn_names_for(plan, extra);
+        let split = native_tools::turn_stable_prefix_len(plan).min(names.len());
         names.splice(split..split, [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER].map(str::to_owned));
         if !plan {
             if let Some(access) = window {
@@ -598,9 +618,8 @@ impl mcp_rpc::ToolHost for TurnTools {
         let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
         let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
         let mut tools = Self::catalog(plan, &self.extra_catalogs, window, desktop);
-        if matches!(self.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) {
-            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| self.gate.advertises(name)));
-        }
+        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
+        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
         tools
     }
 
@@ -624,7 +643,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
-        let before = self.calls.fetch_add(1, Ordering::SeqCst);
+        let total_calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if self.asked_flag.load(Ordering::Acquire) {
@@ -662,18 +681,37 @@ impl mcp_rpc::ToolHost for TurnTools {
             self.cancel.store(true, Ordering::SeqCst);
             return (STOPPED_RESULT.to_owned(), true);
         }
-        if let Some(limit) = self.call_limit {
-            self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(before + 1, limit)));
-        }
         let mut observation = None;
-        let (mut text, failed) = self.dispatch(name, args, &mut observation);
+        let mut skipped = false;
+        let (mut text, failed) = self.dispatch(name, args, &mut observation, &mut skipped);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
         }
+        let non_substantive = is_presentation_tool(name) || skipped || failed || is_local_refusal(&text);
+        let free_overhead = non_substantive && {
+            let mut cur = self.overhead_calls.load(Ordering::SeqCst);
+            loop {
+                if cur >= MAX_FREE_OVERHEAD_CALLS { break false; }
+                match self.overhead_calls.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break true,
+                    Err(observed) => cur = observed,
+                }
+            }
+        };
+        let used = if free_overhead {
+            self.budget_calls.load(Ordering::SeqCst)
+        } else {
+            let next = self.budget_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(limit) = self.call_limit {
+                self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(next, limit)));
+            }
+            next
+        };
         if !self.cancel.load(Ordering::SeqCst) {
-            let left = self.tool_steps.saturating_sub(before + 1);
+            let left = self.tool_steps.saturating_sub(used);
+            let overhead_exhausted = total_calls >= self.tool_steps.saturating_add(MAX_FREE_OVERHEAD_CALLS);
             let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-            if left == 0 {
+            if left == 0 || overhead_exhausted {
                 progress.closing = Some(Brake::Checkpoint);
                 text.push_str(&format!(" {}", turn_progress::CLOSE));
             } else if match observation {
@@ -682,7 +720,8 @@ impl mcp_rpc::ToolHost for TurnTools {
             } {
                 text.push_str(&format!(" {}", turn_progress::WARNING));
             }
-            if let Some(note) = page_brake::left_note(left, "calls") { text.push_str(&format!(" {note}")); }
+            let effective_left = if overhead_exhausted { 0 } else { left };
+            if let Some(note) = page_brake::left_note(effective_left, "calls") { text.push_str(&format!(" {note}")); }
         }
         (text, failed)
     }
@@ -695,7 +734,7 @@ impl TurnTools {
         if !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
     }
 
-    fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>) -> (String, bool) {
+    fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>, skipped: &mut bool) -> (String, bool) {
         if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
             return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
         }
@@ -758,9 +797,10 @@ impl TurnTools {
             && self.guards.lock().unwrap_or_else(|e| e.into_inner()).reads.plain_candidate(&call);
         // Do not hold the guard lock across file validation; check against the records still held after it returns.
         let validation = plain_candidate.then(|| read_progress::ReadProgress::revalidate_plain(&call, &self.aether));
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
+        if let Some(skip_text) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
             .skip(&call, &self.aether, validation.as_ref().map(Option::as_ref), observation) {
-            return (skipped, false);
+            *skipped = true;
+            return (skip_text, false);
         }
         if !non_mutating {
             // The user can only answer once the turn ends: ask when the message is whole.
@@ -931,7 +971,7 @@ impl Aether {
         };
         let max_turns = if input.max_turns == 0 { NATIVE_MAX_TURNS } else { input.max_turns };
         let budget = calls_budget(input.engine);
-        let tool_steps = budget.unwrap_or(usize::MAX).min(MAX_STEPS - 1);
+        let tool_steps = budget.unwrap_or(usize::MAX).min(NATIVE_MAX_TOOL_CALLS);
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
@@ -948,6 +988,7 @@ impl Aether {
             save_transcript: input.save_transcript,
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
+            has_image_guide: input.has_image_guide,
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
@@ -959,6 +1000,8 @@ impl Aether {
             asked: Mutex::new(None),
             asked_flag: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            budget_calls: AtomicUsize::new(0),
+            overhead_calls: AtomicUsize::new(0),
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),
@@ -1921,7 +1964,12 @@ impl Aether {
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
-        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_str(native.id));
+        let rule_caps = self.rule_capabilities();
+        let system = format!(
+            "{}\n{}",
+            crate::assistant::INFERENCE_MARKER,
+            native_tools::turn_rules_for_capabilities(native.id, rule_caps),
+        );
         let attached = t.engine.images();
         let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
@@ -2020,6 +2068,7 @@ impl Aether {
                 unrun: unrun.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
                 system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
+                has_image_guide: !image_guide.is_empty(),
                 save_transcript, meter: native.meter.clone(),
                 sources: Mutex::new(sources),
                 remaining_steps: remaining_steps.clone(),

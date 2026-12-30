@@ -107,6 +107,23 @@ impl Sources {
             } else if v["engineFailures"].is_array() {
                 "turnos guardados y fallos del motor registrados"
             } else { "mensajes guardados" }),
+            "conversation_recall" => {
+                let incomplete = v["incomplete"] == true;
+                let effective = if !unavailable && incomplete { "partial" } else { state };
+                let detail = if unavailable {
+                    "sin contenido consultado"
+                } else if incomplete && state == "partial" {
+                    "extracto original incompleto; quedan páginas sin leer"
+                } else if incomplete {
+                    "extracto original incompleto (recortado o con datos protegidos)"
+                } else if state == "partial" {
+                    "extracto original solicitado; quedan páginas sin leer"
+                } else {
+                    "extracto original solicitado de este chat"
+                };
+                self.push(format!("Originales recordados ({}): {detail}", state_label(effective)));
+                return;
+            },
             super::purpose::TOOL => ("Propósitos y decisiones guardadas", "objetivos y decisiones del usuario, no prueba actual ni autorización"),
             // Local operational memory write: not a consulted evidence source (mirrors memory_save).
             super::purpose::RECORD_TOOL => return,

@@ -153,6 +153,15 @@ impl Lab {
     }
 }
 
+fn input_bytes_for(engine: &str) -> usize {
+    let default = Limits::default().input_bytes;
+    if crate::assistant::registry::get(engine).is_some_and(|row| row.large_context) {
+        default.max(crate::assistant::engine::DEEPSEEK_INPUT_BYTES)
+    } else {
+        default
+    }
+}
+
 /// Hold the portable turn through the last tool call, as in an actual saved
 /// chat. Only synthetic data enters the prompt, not the evaluation host's World.
 fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, run: impl FnOnce(Arc<Lab>, String, String) -> T) -> T {
@@ -196,15 +205,22 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
 
     let names = TurnTools::catalog_names(false, "", None, &[]);
     let active = app.active_tools(&names, &backlog::OwnedToolGate::Normal, false);
-    let tools = TurnTools::catalog(false, "", None, vec![]);
-    let system = format!("{INFERENCE_MARKER}\n{}", native_tools::turn_rules_str(engine));
+    let mut tools = TurnTools::catalog(false, "", None, vec![]);
+    tools.retain(|t| t["name"].as_str().is_some_and(|name| active.contains(name)));
+    let system = format!(
+        "{INFERENCE_MARKER}\n{}",
+        native_tools::turn_rules_for_capabilities(
+            engine,
+            native_tools::RuleCapabilities { plan: false, engram: true, web: false, purposes: true, ui: false },
+        ),
+    );
     let mut history = Vec::new();
     if challenge == Deep {
         history.push(("memory".into(), "Estamos hablando del faro. Faltan los primeros turnos.".into()));
     }
     let initial = aether::build_prompt("Web search: disabled.", &history, &user, "", false);
     let mut prompt = initial.strip_prefix(aether::stable_prompt_prefix()).unwrap().to_owned();
-    prompt.push_str(&context::turn_header(engine, model, Limits::default().input_bytes, super::IDLE_TIMEOUT, 12, 1));
+    prompt.push_str(&context::turn_header(engine, model, input_bytes_for(engine), super::IDLE_TIMEOUT, 12, 1));
     prompt.push_str(&active.native_prompt(inline, || tools.clone()));
     let lab = Arc::new(Lab { app: app.clone(), tools, listed: Arc::new(AtomicBool::new(false)), challenge, proof, reads: Mutex::new(Vec::new()) });
     run(lab, system, prompt)
@@ -212,13 +228,24 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
 
 #[test]
 fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
+    assert_eq!(input_bytes_for("local"), Limits::default().input_bytes, "non-large-context engines keep the default input budget");
     for engine in ENGINES {
         for challenge in CHALLENGES {
             scenario(challenge, engine, "fixture", engine == "agy", |lab, system, prompt| {
                 let tools = lab.tools();
                 assert!(tools.iter().any(|t| t["name"] == challenge.tool()));
                 assert!(tools.iter().any(|t| t["name"] == "start_agent"));
+                for inactive in ["ui_read", "web_search", "web_fetch", "look_at_image", "pipeline_status", "pr_status", "mcp_list"] {
+                    assert!(!tools.iter().any(|t| t["name"] == inactive), "source_eval must omit inactive tool {inactive}");
+                }
+                assert_eq!(tools.iter().any(|t| t["name"] == "conversation_recall"), challenge == Challenge::Original,
+                    "conversation_recall should only be advertised on Challenge::Original");
+                assert!(!system.contains("Never simulate a web search") && !system.contains("UI state: <ui_hint>"),
+                    "source_eval system prompt must omit disabled web/ui sections");
+                assert!(system.contains("Architectural memory:") && system.contains("purpose_read"),
+                    "source_eval system prompt must preserve active engram and purpose rules");
                 assert!(!prompt.contains("PLAN MODE IS ON"));
+                assert!(prompt.contains("input_bytes=262144"), "{engine} must report its large-context input_bytes limit in turn_header");
                 assert!(prompt.contains("Sources: ") && prompt.contains(challenge.tool()), "{engine}: {challenge:?}");
                 assert_eq!(prompt.contains("Tool schemas ("), engine == "agy");
                 if challenge != Challenge::Absent {

@@ -41,8 +41,8 @@ const WARM_IDLE_LIMIT: Duration = Duration::from_secs(60);
 const WARM_MAX_SESSIONS: usize = 16;
 /// How long an open session may take to show that the host served `tools/list` (normally it already did).
 const LISTING_GRACE: Duration = Duration::from_secs(5);
-/// How long a turn waits for OpenCode to delete a session nobody will continue.
-const FORGET_WITHIN: Duration = Duration::from_millis(500);
+/// How long a non-pooled teardown waits for OpenCode to delete a session nobody will continue.
+const FORGET_WITHIN: Duration = Duration::from_millis(100);
 /// The per-turn config folders, inside Radar's own folder for OpenCode.
 const CONFIG_PREFIX: &str = "aether-native-";
 /// No run lasts this long: an older config folder is the leftover of a killed app.
@@ -260,16 +260,22 @@ fn sweep_stale(workspace: &Path, older_than: Duration) {
 }
 
 /// OpenCode's failure in fixed words: its own text can carry private data and is never relayed.
+/// Preserves only a fixed, sanitized sub-code in `AssistantError::detail` so callers and evals
+/// distinguish auth, quota, transport, and invalid-request (e.g. schema-400) failures safely.
 fn failure(kind: &str, status: Option<u64>, message: &str) -> AssistantError {
     if overflow::is_message(message) { return overflow::error(); }
-    provider(match (kind, status) {
-        ("provider.auth" | "provider.go-access", _) | (_, Some(401 | 403)) =>
+    let (msg, detail) = match (kind, status) {
+        ("provider.auth" | "provider.go-access", _) | (_, Some(401 | 403)) => (
             "OpenCode no tiene acceso al proveedor de ese modelo: inicia sesión con `opencode auth login` o elige otro con /model",
-        ("provider.quota", _) | (_, Some(402 | 429)) => "OpenCode informó un límite de uso",
-        (kind, _) if kind.ends_with("-limit") => "OpenCode informó un límite de uso",
-        ("provider.transport", _) => "OpenCode perdió la conexión con el proveedor del modelo",
-        _ => crate::assistant::vision::OPENCODE_UNEXPLAINED,
-    })
+            "provider.auth",
+        ),
+        ("provider.quota", _) | (_, Some(402 | 429)) => ("OpenCode informó un límite de uso", "provider.quota"),
+        (kind, _) if kind.ends_with("-limit") => ("OpenCode informó un límite de uso", "provider.quota"),
+        ("provider.transport", _) => ("OpenCode perdió la conexión con el proveedor del modelo", "provider.transport"),
+        ("provider.invalid-request", _) | (_, Some(400)) => (crate::assistant::vision::OPENCODE_UNEXPLAINED, "provider.invalid-request"),
+        _ => (crate::assistant::vision::OPENCODE_UNEXPLAINED, "provider.error"),
+    };
+    AssistantError { detail: Some(detail.into()), ..provider(msg) }
 }
 
 /// The tokens of one prompt. OpenCode counts the cached part and the reasoning apart, and leaves out what is zero or was not
@@ -347,10 +353,10 @@ impl<'a> Turn<'a> {
         let name = call["name"].as_str().unwrap_or("");
         let (Some(tool), Some(id)) = (own_tool(name), call["toolCallId"].as_str().filter(|id| !id.is_empty())) else { return Err(tool_use(name, "call")) };
         let is_new = self.known.insert(id.to_owned());
-        self.tools.push(tool.to_owned());
-        self.calls += 1;
-        if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
         if is_new {
+            self.tools.push(tool.to_owned());
+            self.calls += 1;
+            if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
             self.in_flight.insert(id.to_owned());
             if let Some(messages) = &self.messages {
                 if !self.batch_open {
@@ -400,18 +406,20 @@ impl<'a> Turn<'a> {
         if !self.tools.is_empty() { self.close_step(); }
         let result = &response["result"];
         let text = merge_presentation_answer(&self.preserved, &self.text);
-        let (code, why) = match result["stopReason"].as_str() {
+        let (code, why, detail) = match result["stopReason"].as_str() {
             Some("end_turn") if crate::aether::protocol::printed_native_call(&text) =>
-                (crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"),
+                (crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta", None),
             Some("end_turn") if !text.is_empty() => return Ok(NativeAnswer { text, model: model.to_owned(), usage: parse_usage(&result["usage"]) }),
-            Some("end_turn") => ("invalid_response", "OpenCode terminó sin dar una respuesta"),
-            Some("cancelled") => ("cancelled", "Cancelado"),
-            Some("max_turn_requests") => ("max_turns", "OpenCode llegó al límite de pasos de la consulta"),
-            Some("max_tokens") => ("truncated", "OpenCode cortó la respuesta por el límite de tokens"),
-            Some("refusal") => ("provider", "OpenCode rechazó responder la consulta"),
-            _ => ("invalid_response", "OpenCode terminó el turno sin un motivo de cierre válido"),
+            Some("end_turn") => ("invalid_response", "OpenCode terminó sin dar una respuesta", None),
+            Some("cancelled") => ("cancelled", "Cancelado", None),
+            Some("max_turn_requests") => ("max_turns", "OpenCode llegó al límite de pasos de la consulta", None),
+            Some("max_tokens") => ("truncated", "OpenCode cortó la respuesta por el límite de tokens", None),
+            Some("refusal") => ("provider", "OpenCode rechazó responder la consulta", Some("refusal")),
+            _ => ("invalid_response", "OpenCode terminó el turno sin un motivo de cierre válido", None),
         };
-        Err(AssistantError::new(code, why))
+        let mut err = AssistantError::new(code, why);
+        err.detail = detail.map(str::to_owned);
+        Err(err)
     }
 
     fn failed(&self, error: &Value) -> AssistantError {
@@ -496,8 +504,13 @@ impl<'a> Acp<'a> {
             else { "OpenCode no aplicó la configuración aislada del turno, así que no se envió la consulta".to_owned() }))
     }
 
-    /// Deletes a session that no later turn will continue. Best effort: the turn is already over.
-    /// On cancellation (such as an Ask confirmation card), wait briefly so the UI does not stall for 500ms.
+    /// Deletes a session on a warm worker that stays alive, without blocking the caller for the reply.
+    /// Any delayed JSON-RPC reply for this id is ignored by the next turn's `request()` id match.
+    fn forget_async(&mut self, session: &str) -> bool {
+        self.send("session/delete", json!({"sessionId": session})).is_ok()
+    }
+
+    /// Deletes a session before tearing down the process. Best effort: the turn is already over.
     fn forget(&mut self, session: &str, cancelled: bool) {
         let Ok(id) = self.send("session/delete", json!({"sessionId": session})) else { return };
         let wait = if cancelled { Duration::from_millis(50) } else { FORGET_WITHIN };
@@ -533,14 +546,23 @@ pub(crate) fn option_confirmed(options: &Value, option: &str, value: &str) -> bo
         .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value))
 }
 
+fn system_fingerprint(system: &str) -> (u64, usize) {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in system.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash, system.len())
+}
+
 #[derive(PartialEq, Eq)]
 struct WarmKey {
     program: PathBuf,
     prefix: Vec<OsString>,
     workspace: PathBuf,
-    model: String,
     providers: Option<Value>,
-    system: String,
+    system_hash: u64,
+    system_len: usize,
 }
 
 struct WarmWorker {
@@ -643,13 +665,14 @@ impl OpenCodeNativeRunner {
         if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
         let servers = session_servers(&req.mcp_config)?;
         let providers = self.user_config.as_deref().and_then(own_providers);
+        let (system_hash, system_len) = system_fingerprint(req.system);
         let warm_key = self.pooled.then(|| WarmKey {
             program: self.program.clone(),
             prefix: self.prefix.clone(),
             workspace: self.workspace.clone(),
-            model: model.to_owned(),
             providers: providers.clone(),
-            system: req.system.to_owned(),
+            system_hash,
+            system_len,
         });
 
         let (mut acp, config_dir, hello, sessions) = if let Some(worker) = warm_key.as_ref().and_then(take_warm_worker) {
@@ -667,16 +690,20 @@ impl OpenCodeNativeRunner {
         let mut session = None;
         let mut init_hello = hello;
         let result = self.converse(&mut acp, &mut init_hello, req, model, &servers, on_text, chat, &mut session);
-        // A failed turn never saves its session, so nothing would resume it.
-        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) {
-            acp.forget(&session, cancel.load(Ordering::SeqCst));
-        }
-
         let reusable = result.is_ok()
             && !cancel.load(Ordering::SeqCst)
             && sessions + 1 < WARM_MAX_SESSIONS
             && acp.child.is_alive();
-        if let (Some(key), Some(hello), true) = (warm_key, init_hello, reusable) {
+        let mut can_park = warm_key.is_some() && init_hello.is_some() && reusable;
+        // A failed turn never saves its session, so nothing would resume it.
+        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) {
+            if can_park {
+                can_park = acp.forget_async(&session);
+            } else {
+                acp.forget(&session, cancel.load(Ordering::SeqCst));
+            }
+        }
+        if let (Some(key), Some(hello), true) = (warm_key, init_hello, can_park) {
             let Acp { child, next_id, .. } = acp;
             park_warm_worker(WarmWorker {
                 key,

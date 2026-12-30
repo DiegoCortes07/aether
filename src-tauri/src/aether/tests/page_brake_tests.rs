@@ -92,7 +92,7 @@ fn a_subagent_of_the_same_session_id_is_another_reader() {
 }
 
 #[test]
-fn the_steps_left_note_shows_in_the_last_three_steps_and_not_before() {
+fn the_steps_left_note_shows_in_the_last_six_steps_and_not_before() {
     let r = rig(&[END], none());
     r.on_the_claude_code_engine();
     let mut replies = progressing_reads(&r);
@@ -103,12 +103,14 @@ fn the_steps_left_note_shows_in_the_last_three_steps_and_not_before() {
     let notes = |prompt: &str| prompt.matches(" left this turn:").count();
     assert_eq!(prompts.len(), MAX_STEPS, "steps 1..=MAX_STEPS ask the model");
     // Tool steps left after step s are MAX_STEPS - 1 - s (the last step takes no calls); the note of step s is read in prompt s + 1.
-    assert!(prompts[..MAX_STEPS - 4].iter().all(|p| !p.contains(" left this turn")), "no countdown while more than three tool steps are left");
-    assert!(prompts[MAX_STEPS - 4].contains("[AETHER: 3 steps left this turn: answer with what you have unless one more read is essential.]"), "{}", &prompts[MAX_STEPS - 4]);
-    assert!(prompts[MAX_STEPS - 3].contains("[AETHER: 2 steps left this turn"), "step 18 reads the note of step 17");
-    assert!(prompts[MAX_STEPS - 2].contains("[AETHER: 1 step left this turn"), "step 19 reads the note of step 18");
+    assert!(prompts[..MAX_STEPS - 7].iter().all(|p| !p.contains(" left this turn")), "no countdown while more than six tool steps are left");
+    assert!(prompts[MAX_STEPS - 7].contains("[AETHER: 6 steps left this turn: answer with what you have unless one more read is essential.]"), "{}", &prompts[MAX_STEPS - 7]);
+    assert!(prompts[MAX_STEPS - 6].contains("[AETHER: 5 steps left this turn"), "{}", &prompts[MAX_STEPS - 6]);
+    assert!(prompts[MAX_STEPS - 4].contains("[AETHER: 3 steps left this turn"), "{}", &prompts[MAX_STEPS - 4]);
+    assert!(prompts[MAX_STEPS - 3].contains("[AETHER: 2 steps left this turn"), "{}", &prompts[MAX_STEPS - 3]);
+    assert!(prompts[MAX_STEPS - 2].contains("[AETHER: 1 step left this turn"), "{}", &prompts[MAX_STEPS - 2]);
     assert!(prompts[MAX_STEPS - 1].contains("These are all the tool steps you get") && notes(&prompts[MAX_STEPS - 1]) == notes(&prompts[MAX_STEPS - 2]), "the answer-only last step is told nothing new: no '0 left', no '1 step left' next to 'no calls'");
-    assert_eq!(notes(&prompts[MAX_STEPS - 1]) - notes(&prompts[MAX_STEPS - 5]), 3, "steps 16, 17 and 18: one line each, nothing more");
+    assert_eq!(notes(&prompts[MAX_STEPS - 1]) - notes(&prompts[MAX_STEPS - 8]), 6, "six tool steps left through one left: one line each, nothing more");
 }
 
 #[test]

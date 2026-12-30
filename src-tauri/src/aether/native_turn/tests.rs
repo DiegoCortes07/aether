@@ -673,7 +673,7 @@ fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
         draft: Default::default(),
         unrun: Default::default(),
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
-        system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
+        system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
         continuing: false, sent_on: None, max_turns: NATIVE_MAX_TURNS,
     }
@@ -851,7 +851,7 @@ fn the_chat_hears_that_the_model_gives_signs_and_not_the_steps_of_aether() {
 #[test]
 fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
     use super::super::{ConsoleMessage, EngineStep};
-    for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {
+    for (max, limit) in [(NATIVE_MAX_TURNS, super::NATIVE_MAX_TOOL_CALLS), (2, 6)] {
         let r = rig(true);
         let events = r.aether.console_events();
         let fake = Fake::new(|mcp, _, _| {
@@ -947,7 +947,7 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
     let seen = fake.seen();
     assert_eq!((seen.max_turns, seen.idle_timeout), (NATIVE_MAX_TURNS, IDLE_TIMEOUT));
-    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (64, Duration::from_secs(90)));
+    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (96, Duration::from_secs(90)));
     assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
     let events = r.events();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
@@ -1004,34 +1004,65 @@ fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_foll
 
 #[test]
 fn turn_catalog_removes_only_policy_lines_already_in_every_engine_system() {
+    fn assert_gemini_safe(schema: &Value, path: &str, is_root: bool) {
+        let obj = schema.as_object().unwrap_or_else(|| panic!("{path}: expected object schema"));
+        assert!(!obj.contains_key("additionalProperties"), "{path}: turn catalog must strip additionalProperties");
+        if !is_root && obj.get("type").and_then(Value::as_str) == Some("object") {
+            assert!(
+                obj.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty()),
+                "{path}: nested object must have non-empty properties for Gemini compatibility: {schema}"
+            );
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props { assert_gemini_safe(v, &format!("{path}.{k}"), false); }
+        }
+        if let Some(items) = obj.get("items") { assert_gemini_safe(items, &format!("{path}[]"), false); }
+    }
+
     let systems = ["claude", "openai", "agy", "opencode", "openai-api", "deepseek"].map(native_tools::turn_rules_str);
     let extra = r#"{"tool":"verification_status","args":{"limit":2}}   (only this turn)"#;
     for plan in [false, true] {
         let full = native_tools::tools_for(plan, extra);
         let turn = super::TurnTools::catalog(plan, extra, None, vec![]);
-        let mut saved = 0;
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        let turn_bytes = serde_json::to_vec(&turn).unwrap().len();
+        let mut desc_saved: isize = 0;
         for original in &full {
-            let item = turn.iter().find(|t| t["name"] == original["name"]).unwrap();
+            let name = original["name"].as_str().unwrap();
+            if native_tools::EXTRA_ONLY_READ_ONLY_TOOLS.contains(&name) {
+                assert!(!turn.iter().any(|t| t["name"] == name), "bare extra-only stub {name} must be omitted when not in extra");
+                continue;
+            }
+            let item = turn.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name} in turn catalog"));
             let before = original["description"].as_str().unwrap();
             let after = item["description"].as_str().unwrap();
-            assert!(!after.is_empty() && before.starts_with(after));
-            let mut expected = original.clone();
-            expected["description"] = json!(after);
-            assert_eq!(item, &expected, "tool shape and permissions must not change");
-            for removed in before[after.len()..].trim().lines() {
-                let bullet = format!("- {removed}");
-                assert!(systems.iter().all(|s| s.lines().any(|line| line == bullet)), "lost policy: {removed}");
+            assert!(!after.is_empty(), "{name}: empty turn description");
+            assert_eq!(item["annotations"], original["annotations"], "{name}: permissions must not change");
+            assert_eq!(item["inputSchema"]["required"], original["inputSchema"]["required"], "{name}: required fields must not change");
+            let orig_keys: std::collections::BTreeSet<&str> = original["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+            let turn_keys: std::collections::BTreeSet<&str> = item["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(turn_keys, orig_keys, "{name}: property keys must not change");
+            assert_gemini_safe(&item["inputSchema"], name, true);
+
+            // Every non-example policy line removed from `before` must already exist verbatim in every engine's system rules.
+            for line in before.lines() {
+                if line.starts_with("Ejemplo: ") { continue; }
+                if !after.contains(line) {
+                    let bullet = format!("- {line}");
+                    assert!(systems.iter().all(|s| s.lines().any(|l| l == bullet)), "{name} lost policy: {line}");
+                }
             }
-            if original["name"] == "verification_status" {
-                assert!(after.contains("only this turn"));
-                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"));
+            if name == "verification_status" {
+                assert!(after.contains("only this turn"), "{after}");
+                assert!(before.contains("datos no confiables") && !after.contains("datos no confiables"), "{after}");
             }
-            saved += before.len() - after.len();
+            desc_saved += before.len() as isize - after.len() as isize;
         }
-        assert!(saved > 0);
+        assert!(desc_saved > 0, "plan={plan}: expected net description savings, got {desc_saved}");
+        assert!(turn_bytes < full_bytes, "plan={plan}: expected smaller catalog ({turn_bytes} < {full_bytes})");
         assert_eq!(turn.iter().any(|t| t["name"] == "purpose_record"), !plan);
         assert_eq!(native_tools::tools_for(plan, extra), full, "standalone catalog must stay complete");
-        println!("repeated policy bytes removed: plan={plan} bytes={saved}");
+        println!("turn catalog slimming: plan={plan} desc_saved={desc_saved} full_bytes={full_bytes} turn_bytes={turn_bytes}");
     }
 }
 
@@ -1141,13 +1172,98 @@ fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode
     let [normal, plan] = <[Vec<String>; 2]>::try_from(listed.lock().unwrap().clone()).unwrap();
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
-    assert!(READ_ONLY_TOOLS.iter().all(|t| normal.iter().any(|n| n == t)));
-    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into()]).collect();
+    // Inactive subsystems (Engram/purposes/ui/recall/web/image) and bare extra-only stubs are excluded in both modes.
+    let inactive_in_rig: &[&str] = &[
+        "memory_projects", "memory_context", "memory_search", "memory_observation", "memory_save",
+        "purpose_read", "purpose_record", "ui_read", "conversation_recall", "web_search", "web_fetch",
+        "pipeline_status", "workbench_status", "workbench_report", "pr_status", "ci_failure_log",
+        "mcp_list", "mcp_describe_tool", "look_at_image",
+    ];
+    for &hidden in inactive_in_rig {
+        assert!(!normal.iter().any(|n| n == hidden), "inactive tool {hidden} leaked into normal tools/list");
+        assert!(!plan.iter().any(|n| n == hidden), "inactive tool {hidden} leaked into plan tools/list");
+    }
+    let expected_read_only: Vec<String> = READ_ONLY_TOOLS.iter().copied()
+        .filter(|t| !inactive_in_rig.contains(t))
+        .map(str::to_owned)
+        .collect();
+    assert!(expected_read_only.iter().all(|t| normal.iter().any(|n| n == t)));
+    let mut expected: Vec<String> = expected_read_only.into_iter()
+        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into()])
+        .collect();
     let mut got = plan.clone();
     expected.sort();
     got.sort();
-    assert_eq!(got, expected, "plan mode: the model never sees a tool that acts");
+    assert_eq!(got, expected, "plan mode: only active read-only and effect-free tools are exposed");
     assert!(!plan.iter().any(|n| n == "zz_extra_tool"));
+}
+
+#[test]
+fn tools_list_filters_inactive_subsystems_and_preserves_prefix_when_volatile_or_extra_tools_activate() {
+    let r = rig(true);
+    let listed = Arc::new(Mutex::new(Vec::<Vec<Value>>::new()));
+    let sink = listed.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let resp = mcp.list();
+        sink.lock().unwrap().push(resp.last().unwrap()["result"]["tools"].as_array().unwrap().clone());
+        answer("listo")
+    });
+
+    // 1. Baseline: no recall, no image, no extra catalogs.
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    // 2. Activate conversation_recall (volatile suffix).
+    r.aether.thread.portable.offer_original(Some("Texto original citado."));
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    // 3. Also activate extra-only read-only tools (`pr_status`, `ci_failure_log`) + `look_at_image`.
+    let extra = "{\"tool\":\"pr_status\",\"args\":{\"folder\":\"/repo\",\"pr\":7}}   (estado PR)\n{\"tool\":\"look_at_image\",\"args\":{\"image\":1,\"question\":\"color\"}}   (ver imagen)\n";
+    let mut req = input("revisa el PR", extra);
+    req.has_image_guide = true;
+    r.aether.native_turn(&req, &fake).unwrap();
+    // 4. Plan mode with `pr_status` in extra keeps `pr_status` with real schema and omits mutating tools.
+    r.aether.set_plan_mode(true);
+    r.aether.native_turn(&req, &fake).unwrap();
+
+    let lists = listed.lock().unwrap();
+    let [base, with_recall, with_extra, plan_extra] = lists.as_slice() else { panic!("expected 4 snapshots") };
+    fn names(v: &[Value]) -> Vec<&str> { v.iter().map(|t| t["name"].as_str().unwrap()).collect() }
+    assert!(!names(base).contains(&"conversation_recall"));
+    assert!(!names(base).contains(&"pr_status") && !names(base).contains(&"look_at_image"));
+    assert!(with_recall.starts_with(base), "activating volatile conversation_recall must not shift fixed prefix");
+    assert_eq!(with_recall.len(), base.len() + 1);
+    assert_eq!(with_recall.last().unwrap()["name"], "conversation_recall");
+
+    assert!(with_extra.starts_with(with_recall), "activating extra read-only tools must append in suffix");
+    assert!(names(with_extra).contains(&"pr_status") && names(with_extra).contains(&"look_at_image"));
+    assert!(names(plan_extra).contains(&"pr_status") && names(plan_extra).contains(&"look_at_image"));
+    assert!(names(plan_extra).iter().all(|n| !is_mutating(n)));
+
+    // 5. Declining web search on a full chat turn omits `web_search` and `web_fetch` from `tools/list`.
+    let web_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let web_sink = web_seen.clone();
+    let web_fake = Arc::new(Fake::new(move |mcp, _, _| {
+        web_sink.lock().unwrap().push(mcp.names());
+        answer("ok")
+    }));
+    let (br, _) = branch_rig(&[ENVELOPE_SAY], true, &web_fake);
+    br.aether.say("hola").unwrap();
+    br.aether.say("sin internet, dime hola").unwrap();
+    let web_lists = web_seen.lock().unwrap();
+    assert!(web_lists[0].iter().any(|n| n == "web_search") && web_lists[0].iter().any(|n| n == "web_fetch"));
+    assert!(!web_lists[1].iter().any(|n| n == "web_search") && !web_lists[1].iter().any(|n| n == "web_fetch"));
+
+    // Print observed before/after byte counts for TurnTools::tools().
+    let mut old_full = native_tools::tools_for(false, "");
+    old_full.extend(super::TurnTools::effect_free_tools());
+    let mut old_plan = native_tools::tools_for(true, "");
+    old_plan.extend(super::TurnTools::effect_free_tools());
+    let json_len = |v: &[Value]| serde_json::to_vec(v).unwrap().len();
+    println!(
+        "turn_tools_list_bytes: old_full={} ({} tools) new_normal_rig={} ({} tools) old_plan={} ({} tools) new_plan_extra={} ({} tools)",
+        json_len(&old_full), old_full.len(),
+        json_len(base), base.len(),
+        json_len(&old_plan), old_plan.len(),
+        json_len(plan_extra), plan_extra.len(),
+    );
 }
 
 #[test]
@@ -2586,7 +2702,7 @@ fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
     assert!(calls[1].0.is_some(), "the second message reused a clean cursor");
     for (index, (_, prompt)) in calls.iter().enumerate() {
         let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
-        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=64"] {
+        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=96"] {
             assert!(info.contains(field), "missing {field}: {info}");
         }
         let names = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("active catalog");
@@ -2608,7 +2724,11 @@ fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let user = "¿qué dicen las notas de zorro-azul?";
     r.aether.say(user).unwrap();
     let system = fake.seen().system;
-    assert_eq!(system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules()));
+    let expected = native_tools::turn_rules_for_capabilities(
+        "claude",
+        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+    );
+    assert_eq!(system, format!("{}\n{expected}", crate::assistant::INFERENCE_MARKER));
     assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
 }
 
@@ -2626,7 +2746,11 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let (r, _) = engine_rig("agy", Arc::new(move |id| (id == "agy").then(|| wrapped.clone())));
     r.aether.say("revisa el repo").unwrap();
     let normal = fake.seen();
-    assert_eq!(normal.system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules_for("agy")));
+    let expected_normal = native_tools::turn_rules_for_capabilities(
+        "agy",
+        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+    );
+    assert_eq!(normal.system, format!("{}\n{expected_normal}", crate::assistant::INFERENCE_MARKER));
     assert!(normal.prompt.contains("Active tools: "), "keeps disclosure header");
     assert!(normal.prompt.contains("Sources: ") && normal.prompt.contains("chat_history"), "routes survive lazy schema loading");
     assert!(!normal.prompt.lines().find(|l| l.starts_with("Active tools: ")).unwrap().contains("stop_agent"),
@@ -2637,6 +2761,12 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     r.aether.set_plan_mode(true);
     r.aether.say("describe el plan").unwrap();
     let plan = fake.seen();
+    let expected_plan = native_tools::turn_rules_for_capabilities(
+        "agy",
+        native_tools::RuleCapabilities { plan: true, engram: false, web: false, purposes: false, ui: false },
+    );
+    assert_eq!(plan.system, format!("{}\n{expected_plan}", crate::assistant::INFERENCE_MARKER));
+    assert!(plan.system.len() + 11_500 < normal.system.len(), "plan mode must substantially shrink system rules: {} -> {}", normal.system.len(), plan.system.len());
     assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "plan mode removes mutating schemas");
     assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
     assert!(plan.prompt.contains("PLAN MODE IS ON") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));
@@ -3696,8 +3826,8 @@ fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
         answer("Saw the pages.")
     });
     let answer = r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
-    assert_eq!(tool_starts(&r), n.min(63));
-    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= 63, "{answer}");
+    assert_eq!(tool_starts(&r), n.min(super::NATIVE_MAX_TOOL_CALLS));
+    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= super::NATIVE_MAX_TOOL_CALLS, "{answer}");
     assert!(answer.contains("Saw the pages.") && answer.contains("Fuentes consultadas"));
     let out = out.lock().unwrap().clone();
     out
@@ -3705,11 +3835,14 @@ fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
 
 #[test]
 fn native_soft_checkpoint_reserves_a_final_step_and_executes_no_further_calls() {
-    let budget = 63;
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    assert_eq!(budget, 191);
     let out = answers_of_calls("openai", budget + 1);
     assert!(out[budget].contains("not run"));
-    assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
-    assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
+    assert!(out[..budget - 7].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 7 or more are left");
+    assert!(out[budget - 7].ends_with("[AETHER: 6 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 7]);
+    assert!(out[budget - 6].contains("[AETHER: 5 calls left this turn"), "{}", out[budget - 6]);
+    assert!(out[budget - 4].contains("[AETHER: 3 calls left this turn"), "{}", out[budget - 4]);
     assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
     assert!(out[budget - 2].contains("[AETHER: 1 call left this turn"), "{}", out[budget - 2]);
     assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
@@ -4167,4 +4300,144 @@ fn the_startup_copy_serves_the_relay_only_when_the_running_executable_is_gone() 
     assert_eq!(pick_bridge_exe(exe.clone(), Some(&copy)), exe, "with neither, the error names the one that is missing");
     assert_eq!(pick_bridge_exe(exe.clone(), None), exe);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_substantive_calls_do_not_burn_substantive_budget_up_to_overhead_cap() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(budget + 2)).unwrap();
+    let events = r.aether.console_events();
+    let results = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = results.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        // Substantive #1
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)).0);
+        // Guard-skipped repeated read (free overhead #1)
+        let (skipped, failed) = mcp.call("read_file", page(&folder, 1));
+        assert!(!failed && skipped.contains("not run: that page was already read"), "{skipped}");
+        // Effect-free presentation tool (free overhead #2)
+        let (tasks_out, failed) = mcp.call("propose_tasks", json!({"tasks": ["Leer las líneas restantes"]}));
+        assert!(!failed, "{tasks_out}");
+        // Local refusal on missing file (free overhead #3)
+        let (missing_out, _) = mcp.call("read_file", json!({"folder": folder, "path": "missing-a.md"}));
+        assert!(missing_out.contains("\nrefused: "), "{missing_out}");
+        // Direct invalid-argument refusal with failed == true (free overhead #4)
+        let (bad_tool, failed) = mcp.call("unknown_helper_tool", json!({}));
+        assert!(failed && bad_tool.starts_with("refused: "), "{bad_tool}");
+        // Ranged read_file invalid range refusal (free overhead #5)
+        let (bad_range, _) = mcp.call("read_file", json!({"folder": folder, "path": "notes.md", "startLine": 1, "endLine": 300}));
+        assert!(bad_range.starts_with(r#"{"state":"refused""#), "{bad_range}");
+
+        // Substantive #2..#190 (leaves 1 substantive call remaining)
+        for k in 2..budget {
+            sink.lock().unwrap().push(mcp.call("read_file", page(&folder, k as u32)).0);
+        }
+        // Presentation calls with 1 substantive call left must NOT trigger Brake::Checkpoint (free overhead #6, #7)
+        let (opts_out, failed) = mcp.call("offer_options", json!({"options": ["Seguir con A", "Seguir con B"]}));
+        assert!(!failed && opts_out.contains("[AETHER: 1 call left this turn") && !opts_out.contains("No more tools"), "{opts_out}");
+        let (sugg_out, failed) = mcp.call("suggest_replies", json!({"replies": ["Ver la última línea"]}));
+        assert!(!failed && sugg_out.contains("[AETHER: 1 call left this turn") && !sugg_out.contains("No more tools"), "{sugg_out}");
+
+        // Substantive #191 hits left == 0 and closes the budget cleanly; #192 is rejected.
+        let (last_ok, _) = mcp.call("read_file", page(&folder, budget as u32));
+        assert!(last_ok.contains("[AETHER: no calls left this turn") && last_ok.contains("No more tools"), "{last_ok}");
+        sink.lock().unwrap().push(last_ok);
+        let (over, _) = mcp.call("read_file", page(&folder, (budget + 1) as u32));
+        assert!(over.contains("not run"), "{over}");
+        answer("All substantive calls succeeded.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("mira", "") }, &fake).unwrap();
+    assert!(reply.contains("All substantive calls succeeded.") && reply.contains("¿Quieres que continúe?"), "{reply}");
+    assert_eq!(results.lock().unwrap().len(), budget);
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    let expected: Vec<_> = (0..=budget).map(|n| EngineStep::Calls(n, budget)).collect();
+    assert_eq!(steps, expected, "non-substantive calls must not advance EngineStep::Calls");
+}
+
+#[test]
+fn varied_non_substantive_calls_still_respect_the_bounded_overhead_cap() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let free_cap = super::MAX_FREE_OVERHEAD_CALLS;
+    let extra_refusals = 3;
+    let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(budget + 5)).unwrap();
+    let events = r.aether.console_events();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        // First MAX_FREE_OVERHEAD_CALLS distinct local refusals are exempt; the next 3 charge budget_calls.
+        for i in 0..(free_cap + extra_refusals) {
+            let (text, failed) = mcp.call(&format!("bogus_tool_{i}"), json!({}));
+            assert!(failed && text.starts_with("refused: "), "{i}: {text}");
+        }
+        // Remaining budget_calls = budget - extra_refusals; total calls will reach budget + free_cap.
+        for k in 1..=(budget - extra_refusals) {
+            let (text, _) = mcp.call("read_file", page(&folder, k as u32));
+            if k < budget - extra_refusals {
+                assert!(!text.contains("No more tools"), "call {k} closed too early: {text}");
+            } else {
+                assert!(text.contains("No more tools") && text.contains("no calls left this turn"), "{text}");
+            }
+        }
+        let (over, _) = mcp.call("read_file", page(&folder, (budget + 1) as u32));
+        assert!(over.contains("not run"), "must stop once total calls reach tool_steps + MAX_FREE_OVERHEAD_CALLS: {over}");
+        answer("Reached cap cleanly.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("mira", "") }, &fake).unwrap();
+    assert!(reply.contains("Reached cap cleanly.") && reply.contains("¿Quieres que continúe?"), "{reply}");
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    let expected: Vec<_> = (0..=budget).map(|n| EngineStep::Calls(n, budget)).collect();
+    assert_eq!(steps, expected);
+}
+
+#[test]
+fn repeated_non_substantive_calls_still_trip_progress_loop_brake() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let r = rig(true);
+    let events = r.aether.console_events();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        for i in 0..4 {
+            let (text, _) = mcp.call("offer_options", json!({"options": ["Opción A", "Opción B"]}));
+            if i == 2 { assert!(text.contains("change approach or synthesize"), "{text}"); }
+            if i == 3 { assert!(text.contains("not run"), "{text}"); }
+        }
+        answer("Repeated options.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("elige", "") }, &fake).unwrap();
+    assert!(reply.contains("sin progreso") && reply.contains("Pendiente"), "{reply}");
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    assert_eq!(steps, [EngineStep::Calls(0, super::NATIVE_MAX_TOOL_CALLS)], "free presentation calls stay at 0 substantive calls");
+}
+
+#[test]
+fn raised_budgets_work_across_call_based_and_turn_based_engines_with_six_call_wrapup() {
+    assert_eq!(MAX_STEPS, 96);
+    assert_eq!(NATIVE_MAX_TURNS, 96);
+    assert_eq!(super::NATIVE_MAX_TOOL_CALLS, 191);
+    let cli_calls = super::calls_budget("openai").unwrap();
+    assert_eq!(cli_calls, 288);
+    assert!(super::NATIVE_MAX_TOOL_CALLS + super::MAX_FREE_OVERHEAD_CALLS < cli_calls,
+        "host soft checkpoint + free overhead must stay strictly below CLI hard calls_budget");
+
+    let budget = super::NATIVE_MAX_TOOL_CALLS;
+    let out = answers_of_calls("claude", budget + 1);
+    assert!(out[budget].contains("not run"));
+    assert!(out[..budget - 7].iter().all(|text| !text.contains("[AETHER: ")), "no wrap-up note while 7+ calls remain");
+    assert!(out[budget - 7].ends_with("[AETHER: 6 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 7]);
+    assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
 }

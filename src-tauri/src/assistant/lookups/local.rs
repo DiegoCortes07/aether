@@ -342,8 +342,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{collections::VecDeque, io::{Seek, SeekFrom}, sync::Mutex, time::{Duration, Instant, UNIX_EPOCH}};
 
-/// File bytes inspected per call: `SCAN_BYTES` + 1 EOF probe + `BEHIND` bytes of redaction context stay under 32 KiB.
-const SCAN_BYTES: usize = 31 * 1024;
+/// File bytes inspected per chunk: `SCAN_BYTES` + 1 EOF probe + `BEHIND` bytes of redaction context stay under 32 KiB.
+pub(super) const SCAN_BYTES: usize = 31 * 1024;
+/// Maximum file bytes stream-scanned per call before emitting a `scan_budget` cursor.
+pub(super) const MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const BEHIND: usize = 512;
 const JSON_CAP: usize = 8192;
 const MAX_WIDTH: u64 = 200;
@@ -567,12 +569,20 @@ const SIZING_CURSOR: &str = "c-00000000000000000000000000000000";
 
 struct Cand { body: usize, off: usize, last_line: u32, ends_mid: bool, next_line: u32, next_mid: bool, forced: bool }
 
-/// One page of the range from `pos`, over the bytes read at that point. `bind` keeps the continuation and returns its id.
-fn page(range: (u32, u32), pos: Pos, behind: &[u8], data: &[u8], budget: usize, bind: &dyn Fn(Pos) -> String) -> Result<String, Fail> {
-    let (start, end) = range;
-    let requested = || Lines { start_line: start, end_line: end };
-    let json = |p: Page| serde_json::to_string(&p).expect("page serializes");
-    let past_eof = || json(Page { state: "ok", requested: requested(), covered: None, text: "", eof: true, next: None, coverage: "complete", reason: None });
+/// Retain the exact last `BEHIND` bytes of `behind ++ bytes` for redaction context.
+fn push_behind(behind: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() >= BEHIND {
+        behind.clear();
+        behind.extend_from_slice(&bytes[bytes.len() - BEHIND..]);
+    } else {
+        let drop_n = (behind.len() + bytes.len()).saturating_sub(BEHIND);
+        if drop_n > 0 { behind.drain(..drop_n); }
+        behind.extend_from_slice(bytes);
+    }
+}
+
+/// Validates one chunk read from disk (`SCAN_BYTES` + 1 EOF probe byte) and trims its tail to a safe UTF-8/delimiter boundary.
+fn window(data: &[u8]) -> Result<(&str, bool, bool), Fail> {
     let eof = data.len() <= SCAN_BYTES;
     let main = &data[..data.len().min(SCAN_BYTES)];
     if main.contains(&0) { return Err(Fail::NotText); }
@@ -588,6 +598,16 @@ fn page(range: (u32, u32), pos: Pos, behind: &[u8], data: &[u8], budget: usize, 
         match cut { Some(c) => valid = &valid[..c], None => { forced_tail = true; valid = valid.strip_suffix('\r').unwrap_or(valid); } }
         if valid.is_empty() { return Err(Fail::Budget); }
     }
+    Ok((valid, eof, forced_tail))
+}
+
+/// One page of the range from `pos`, over the bytes read at that point. `bind` keeps the continuation and returns its id.
+fn page(range: (u32, u32), pos: Pos, behind: &[u8], data: &[u8], budget: usize, bind: &dyn Fn(Pos) -> String) -> Result<String, Fail> {
+    let (start, end) = range;
+    let requested = || Lines { start_line: start, end_line: end };
+    let json = |p: Page| serde_json::to_string(&p).expect("page serializes");
+    let past_eof = || json(Page { state: "ok", requested: requested(), covered: None, text: "", eof: true, next: None, coverage: "complete", reason: None });
+    let (valid, eof, forced_tail) = window(data)?;
     let (mut at, mut line, mut mid) = (0usize, pos.line, pos.mid);
     while line < start {
         match valid[at..].find('\n') {
@@ -642,13 +662,22 @@ fn page(range: (u32, u32), pos: Pos, behind: &[u8], data: &[u8], budget: usize, 
     if cands.is_empty() { return if eof { Ok(past_eof()) } else { Err(Fail::NotText) }; }
     done |= eof;
 
+    let mut behind_at;
+    let behind_slice = if first_at == 0 {
+        behind
+    } else {
+        behind_at = behind.to_vec();
+        push_behind(&mut behind_at, &valid.as_bytes()[..first_at]);
+        &behind_at
+    };
+    let carry = if first_at == 0 { pos.run } else { None };
     let ctx = {
-        let skip = behind.iter().take_while(|b| **b & 0xC0 == 0x80).count();
-        cleaned(&String::from_utf8_lossy(&behind[skip..]))
+        let skip = behind_slice.iter().take_while(|b| **b & 0xC0 == 0x80).count();
+        cleaned(&String::from_utf8_lossy(&behind_slice[skip..]))
     };
     let build = |index: usize, next: &str| {
         let c = &cands[index];
-        let (text, changed, run) = render(&ctx, &body[..c.body], pem_first, pos.run, c.forced);
+        let (text, changed, run) = render(&ctx, &body[..c.body], pem_first, carry, c.forced);
         let last = index + 1 == cands.len();
         let finished = last && done;
         let reason = if finished { changed.then_some("redacted") } else if last { Some("scan_budget") } else { Some("page_budget") };
@@ -682,6 +711,18 @@ fn audit_lookup(memory: Option<&Memory>, folder: &str, path: &str, status: &str)
 
 /// `known`: the recognized project folders. `budget`: the bytes the whole JSON may take in the model's context.
 pub(crate) fn run_ranged(args: &Value, known: &[String], budget: usize, cursors: &Cursors, memory: Option<&Memory>) -> Ranged {
+    run_ranged_with_scan_limit(args, known, budget, cursors, memory, MAX_SCAN_BYTES)
+}
+
+/// Stream-scans in bounded `SCAN_BYTES` chunks up to `max_scan_bytes` per call before falling back to a `scan_budget` cursor.
+pub(super) fn run_ranged_with_scan_limit(
+    args: &Value,
+    known: &[String],
+    budget: usize,
+    cursors: &Cursors,
+    memory: Option<&Memory>,
+    max_scan_bytes: usize,
+) -> Ranged {
     let budget = budget.min(JSON_CAP);
     let invalid = |reason: &str| Ranged { json: refusal("refused", reason), validated: false };
     let request = match parse(args) { Ok(request) => request, Err(reason) => return invalid(reason) };
@@ -700,28 +741,74 @@ pub(crate) fn run_ranged(args: &Value, known: &[String], budget: usize, cursors:
         }
     };
     let mut located = match locate(&folder, &path, known) { Ok(located) => located, Err(fail) => return done(Err(fail), "refused") };
-    let pos = match &held {
+    let mut pos = match &held {
         Some(entry) if entry.root != located.root || entry.file != located.real => return done(Err(Fail::Cursor), "refused"),
         Some(entry) if (entry.size, entry.mtime) != (located.size, located.mtime) => return done(Err(Fail::Stale), "refused"),
         Some(entry) => entry.pos,
         None => Pos { offset: 0, line: 1, mid: false, run: None, pem: Pem::Out },
     };
-    let (behind, data) = {
-        use std::io::Read;
-        let file = &mut located.file;
-        let from = pos.offset.saturating_sub(BEHIND as u64);
-        let mut behind = vec![0u8; (pos.offset - from) as usize];
-        let mut data = Vec::with_capacity(SCAN_BYTES + 1);
-        let read = file.seek(SeekFrom::Start(from)).and_then(|_| file.read_exact(&mut behind)).and_then(|_| file.by_ref().take(SCAN_BYTES as u64 + 1).read_to_end(&mut data));
-        if read.is_err() { return done(Err(Fail::Io), "failed"); }
-        (behind, data)
-    };
-    if fingerprint(&located.file) != Some((located.size, located.mtime)) { return done(Err(if held.is_some() { Fail::Stale } else { Fail::Io }), "failed"); }
+    let from = pos.offset.saturating_sub(BEHIND as u64);
+    let mut behind = vec![0u8; (pos.offset - from) as usize];
+    if located.file.seek(SeekFrom::Start(from)).and_then(|_| located.file.read_exact(&mut behind)).is_err() {
+        return done(Err(Fail::Io), "failed");
+    }
     let bind = |pos: Pos| cursors.issue(Entry { id: String::new(), root: located.root.clone(), file: located.real.clone(), size: located.size,
         mtime: located.mtime, start: range.0, end: range.1, pos, at: Instant::now() });
-    if pos.offset == 0 && super::documents::sniff(&data, &located.real).is_some() { return done(Err(Fail::Document), "refused"); }
-    let result = page(range, pos, &behind, &data, budget, &bind);
-    let status = if result.is_ok() { "ok" } else { "refused" };
+    let max_scan = max_scan_bytes.max(SCAN_BYTES);
+    let mut scanned = 0usize;
+    let mut data = Vec::with_capacity(SCAN_BYTES + 1);
+    let result = loop {
+        data.clear();
+        let read = located.file.seek(SeekFrom::Start(pos.offset))
+            .and_then(|_| located.file.by_ref().take(SCAN_BYTES as u64 + 1).read_to_end(&mut data));
+        if read.is_err() { break Err(Fail::Io); }
+        if fingerprint(&located.file) != Some((located.size, located.mtime)) {
+            break Err(if held.is_some() { Fail::Stale } else { Fail::Io });
+        }
+        if pos.offset == 0 && super::documents::sniff(&data, &located.real).is_some() {
+            break Err(Fail::Document);
+        }
+        let (valid, eof, forced_tail) = match window(&data) {
+            Ok(w) => w,
+            Err(fail) => break Err(fail),
+        };
+        let (mut at, mut line, mut mid) = (0usize, pos.line, pos.mid);
+        while line < range.0 {
+            match valid[at..].find('\n') {
+                Some(k) => { at += k + 1; line += 1; mid = false; }
+                None => { if at < valid.len() { mid = true; } at = valid.len(); break; }
+            }
+        }
+        if at >= valid.len() {
+            if !eof && scanned + valid.len() + SCAN_BYTES <= max_scan {
+                let run = forced_tail.then(|| {
+                    let tail = valid.char_indices().rev().find(|(_, c)| crate::assistant::is_delim(*c)).map_or(0, |(i, c)| i + c.len_utf8());
+                    advance(if tail == 0 { pos.run } else { None }, &valid[tail..])
+                });
+                push_behind(&mut behind, valid.as_bytes());
+                pos = Pos { offset: pos.offset + valid.len() as u64, line, mid, run, pem: pem_track(pos.pem, valid) };
+                scanned += valid.len();
+                continue;
+            }
+            break page(range, pos, &behind, &data, budget, &bind);
+        }
+        if at > 0 && !eof {
+            let needed = (range.1 - range.0) as usize + 1;
+            let has_all = valid.as_bytes()[at..].iter().filter(|&&b| b == b'\n').take(needed).count() == needed;
+            if !has_all && scanned + at + SCAN_BYTES <= max_scan {
+                push_behind(&mut behind, &valid.as_bytes()[..at]);
+                pos = Pos { offset: pos.offset + at as u64, line, mid: false, run: None, pem: pem_track(pos.pem, &valid[..at]) };
+                scanned += at;
+                continue;
+            }
+        }
+        break page(range, pos, &behind, &data, budget, &bind);
+    };
+    let status = match &result {
+        Ok(_) => "ok",
+        Err(Fail::Io) => "failed",
+        Err(_) => "refused",
+    };
     if result.is_ok() { audit_lookup(memory, &folder, &path, "ok"); }
     done(result, status)
 }
