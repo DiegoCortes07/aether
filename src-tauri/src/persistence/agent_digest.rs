@@ -8,6 +8,8 @@ pub const INVALID_INPUT: &str = "Invalid agent evidence";
 const UNAVAILABLE: &str = "Agent evidence store unavailable";
 /// Hard read ceiling for the I-04 queries, independent of the store's row cap.
 const MAX_QUERY_ROWS: usize = 1_000;
+/// Default per-session row limit used by `Memory::agent_digest_status_batch` (matches `aether::EVIDENCE_MAX_LIMIT`).
+pub const BATCH_PER_SESSION_LIMIT: usize = 50;
 /// Column order consumed by `row_from`; every read of the store uses this exact list.
 const ROW_COLUMNS: &str = "id,source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence";
 /// Failure evidence, and nothing else: an explicit nonzero exit, or a nonempty error excerpt.
@@ -273,8 +275,8 @@ impl Memory {
     /// Zero limit returns no rows. Retention is applied by successful inserts, not a hidden clock.
     pub fn agent_store_rows(&self, limit: usize) -> Result<Vec<AgentDigestRow>, String> {
         if limit == 0 { return Ok(vec![]); }
-        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let mut stmt = conn.prepare(&format!(
+        let conn = self.read_lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {ROW_COLUMNS} FROM agent_digest ORDER BY timestamp_ms DESC,id DESC LIMIT ?1",
         )).map_err(|_| UNAVAILABLE.to_owned())?;
         let mapped = stmt.query_map([limit.min(20_000) as i64], row_from)
@@ -289,6 +291,66 @@ impl Memory {
     /// rather than an error. Reads the derived store alone: no file, terminal or transcript access.
     pub fn agent_digest_status(&self, filter: DigestFilter<'_>, limit: usize) -> Result<Vec<AgentDigestRow>, String> {
         self.digest_query(filter, limit, false)
+    }
+
+    /// Batched `agent_digest_status` for multiple exact `session_id`s in a single read lock / snapshot,
+    /// returning up to `BATCH_PER_SESSION_LIMIT` (50) newest rows per session via the
+    /// `agent_digest_session_recent` index. Sessions with no rows or invalid identities are omitted.
+    pub fn agent_digest_status_batch(&self, session_ids: &[&str]) -> std::collections::HashMap<String, Vec<AgentDigestRow>> {
+        self.agent_digest_status_batch_limited(session_ids, BATCH_PER_SESSION_LIMIT).unwrap_or_default()
+    }
+
+    /// Batched exact-session lookup with an explicit per-session row limit (hard ceiling `MAX_QUERY_ROWS`).
+    /// Acquires the dedicated WAL read-only connection once and runs one cached index range scan per unique
+    /// valid `session_id` inside a single read snapshot. Invalid identities are skipped rather than failing
+    /// the whole batch.
+    pub fn agent_digest_status_batch_limited(
+        &self,
+        session_ids: &[&str],
+        per_session_limit: usize,
+    ) -> Result<std::collections::HashMap<String, Vec<AgentDigestRow>>, String> {
+        use std::collections::{HashMap, HashSet};
+        if session_ids.is_empty() || per_session_limit == 0 {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(session_ids.len());
+        let mut unique: Vec<&str> = Vec::with_capacity(session_ids.len());
+        for &id in session_ids {
+            if valid_identity(id) && seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let limit_i64 = per_session_limit.min(MAX_QUERY_ROWS) as i64;
+        let conn = self.read_lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        struct ReadSnap<'a>(&'a rusqlite::Connection, bool);
+        impl Drop for ReadSnap<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        let _snap = ReadSnap(&conn, conn.execute_batch("BEGIN").is_ok());
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {ROW_COLUMNS} FROM agent_digest WHERE session_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT ?2",
+            ))
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut out = HashMap::with_capacity(unique.len());
+        for sid in unique {
+            let rows = stmt
+                .query_map(params![sid, limit_i64], row_from)
+                .map_err(|_| UNAVAILABLE.to_owned())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| UNAVAILABLE.to_owned())?;
+            if !rows.is_empty() {
+                out.insert(sid.to_owned(), rows);
+            }
+        }
+        Ok(out)
     }
 
     /// `last_failure`: the same bounded newest-first read restricted to failures, meaning an exit
@@ -340,8 +402,8 @@ impl Memory {
         let narrowing = if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) };
         let sql = format!("SELECT {ROW_COLUMNS} FROM agent_digest{narrowing} ORDER BY timestamp_ms DESC,id DESC LIMIT ?");
         binds.push(Value::Integer(limit.min(MAX_QUERY_ROWS) as i64));
-        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let mut stmt = conn.prepare(&sql).map_err(|_| UNAVAILABLE.to_owned())?;
+        let conn = self.read_lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(|_| UNAVAILABLE.to_owned())?;
         let mapped = stmt.query_map(params_from_iter(binds), row_from)
             .map_err(|_| UNAVAILABLE.to_owned())?;
         mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())
@@ -454,4 +516,76 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDigestRow> {
         timestamp_ms, command_head: r.get(7)?, exit_code: r.get(8)?, summary: r.get(9)?,
         error_excerpt: r.get(10)?, files_modified, confidence,
     })
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn sample_input(session_id: &str, seq: u64, ts: u64, cmd: &str) -> AgentDigestInput {
+        AgentDigestInput {
+            pointer: SourcePointer {
+                source: Source::Claude,
+                session_id: session_id.to_owned(),
+                actor_id: None,
+                call_id: None,
+                sequence: seq,
+            },
+            timestamp_ms: ts,
+            record: Record {
+                source: Source::Claude,
+                session_id: session_id.to_owned(),
+                call_id: None,
+                command: Some(cmd.to_owned()),
+                exit_code: Some(0),
+                errors: Vec::new(),
+                traces: Vec::new(),
+                files_modified: Vec::new(),
+                confidence: Confidence::Structured,
+            },
+        }
+    }
+
+    #[test]
+    fn batch_status_matches_single_queries_caps_per_session_skips_invalid_ids_and_reads_via_wal_ro() {
+        let dir = std::env::temp_dir().join(format!("aether-digest-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(super::super::DB_FILE);
+        {
+            let m = Memory::open(&db).unwrap();
+            let policy = AgentDigestPolicy::default();
+            for seq in 0..5u64 {
+                m.agent_store_insert(&sample_input("sess-a", seq, 1_000 + seq * 10, &format!("cmd-a-{seq}")), 2_000, policy).unwrap();
+            }
+            for seq in 0..2u64 {
+                m.agent_store_insert(&sample_input("sess-b", seq, 1_500 + seq * 10, &format!("cmd-b-{seq}")), 2_000, policy).unwrap();
+            }
+
+            // Deduplicates IDs, skips invalid IDs (like `host:xyz` with colon) and absent sessions.
+            let batch = m.agent_digest_status_batch(&["sess-a", "sess-a", "sess-b", "host:synthetic", "missing"]);
+            assert_eq!(batch.len(), 2);
+            let single_a = m.agent_digest_status(DigestFilter { session_id: Some("sess-a"), ..Default::default() }, BATCH_PER_SESSION_LIMIT).unwrap();
+            let single_b = m.agent_digest_status(DigestFilter { session_id: Some("sess-b"), ..Default::default() }, BATCH_PER_SESSION_LIMIT).unwrap();
+            assert_eq!(batch["sess-a"], single_a);
+            assert_eq!(batch["sess-b"], single_b);
+            assert_eq!(batch["sess-a"][0].pointer.sequence, 4, "newest first");
+
+            // Explicit per-session limit caps each session independently.
+            let limited = m.agent_digest_status_batch_limited(&["sess-a", "sess-b"], 2).unwrap();
+            assert_eq!(limited["sess-a"].len(), 2);
+            assert_eq!(limited["sess-a"][0].pointer.sequence, 4);
+            assert_eq!(limited["sess-a"][1].pointer.sequence, 3);
+            assert_eq!(limited["sess-b"].len(), 2);
+            assert!(m.agent_digest_status_batch_limited(&["sess-a"], 0).unwrap().is_empty());
+            assert!(m.agent_digest_status_batch(&[]).is_empty());
+
+            // Reads succeed concurrently via read_conn while write conn is locked.
+            let _write_lock = m.conn.lock().unwrap();
+            let concurrent = m.agent_digest_status_batch(&["sess-a", "sess-b"]);
+            assert_eq!(concurrent["sess-a"].len(), 5);
+            assert_eq!(concurrent["sess-b"].len(), 2);
+            drop(_write_lock);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

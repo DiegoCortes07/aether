@@ -350,6 +350,7 @@ CREATE TABLE IF NOT EXISTS agent_digest (
   UNIQUE(source, session_id, actor_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS agent_digest_recent ON agent_digest(timestamp_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS agent_digest_session_recent ON agent_digest(session_id, timestamp_ms DESC, id DESC);
 CREATE TABLE IF NOT EXISTS verify_receipts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_ms INTEGER NOT NULL,
@@ -743,6 +744,10 @@ struct Acc {
 }
 
 pub struct Memory {
+    /// Dedicated WAL read-only connection for file-backed stores (`None` for `:memory:` stores),
+    /// keeping hot read queries off the write mutex (`observe`, `FeedWorker`, flushes).
+    /// Declared BEFORE `conn` so it always closes before `conn` (allowing SQLite WAL checkpoint on close).
+    read_conn: Option<Mutex<Connection>>,
     conn: Mutex<Connection>,
     /// The single startup-recovery owner for this connection. The OS lock is
     /// scoped to this Memory handle, not a process-global path cache.
@@ -761,6 +766,16 @@ pub struct Memory {
     autonomy_cache: Mutex<autonomy::AutonomyCache>,
     /// Exact row-count and oldest-timestamp bounds for `agent_digest` pruning (`agent_digest.rs`).
     digest_prune: Mutex<agent_digest::DigestPruneState>,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // Close the read-only WAL handle first so `conn` is the last handle in this process
+        // and can checkpoint/truncate WAL frames cleanly into the main database file on close.
+        self.read_conn.take();
+        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
 }
 
 pub(crate) enum PipelineRecovery {
@@ -965,7 +980,7 @@ fn migrate_followup_v1(conn: &Connection) -> Result<(), String> {
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-        Self::with(Connection::open(path).map_err(|e| e.to_string())?, true)
+        Self::with_path(Connection::open(path).map_err(|e| e.to_string())?, true, Some(path))
     }
 
     /// How many session writes failed since opening (busy beyond the timeout or any database error). Monotonic.
@@ -978,7 +993,18 @@ impl Memory {
         )
     }
 
+    /// Acquires the dedicated WAL read-only connection when file-backed, falling back to the primary
+    /// connection for `:memory:` databases. Never acquire `self.conn` while holding this guard.
+    pub(super) fn read_lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        let mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        mutex.lock().map_err(|_| "database read lock unavailable".to_owned())
+    }
+
     fn with(conn: Connection, file_backed: bool) -> Result<Self, String> {
+        Self::with_path(conn, file_backed, None)
+    }
+
+    fn with_path(conn: Connection, file_backed: bool, path: Option<&Path>) -> Result<Self, String> {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         // Set busy_timeout first so concurrent openers wait cleanly while negotiating WAL.
         conn.execute_batch(
@@ -1008,8 +1034,10 @@ impl Memory {
             .map_err(|e| e.to_string())?;
         conn.execute_batch(cloud::TABLE)
             .map_err(|e| e.to_string())?;
+        let read_conn = path.and_then(open_read_only_conn).map(Mutex::new);
         let this = Self {
             conn: Mutex::new(conn),
+            read_conn,
             pipeline_recovery: Mutex::new(PipelineRecovery::Unclaimed),
             acc: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -1167,13 +1195,13 @@ impl Memory {
     }
 
     pub fn project(&self, key: &str) -> Option<ProjectMemory> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return None };
         load_project(&conn, &norm(key))
     }
 
     /// The most recently updated projects, newest first.
     pub fn top_projects(&self, n: usize) -> Vec<ProjectMemory> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return vec![] };
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT project_key, summary, learnings, difficulties, updated_at FROM project_memory ORDER BY updated_at DESC, project_key LIMIT ?1",
         ) else { return vec![] };
@@ -1211,7 +1239,7 @@ impl Memory {
 
     /// Distinguishes an absent session from an unreadable store; callers can fail closed.
     pub(crate) fn session_result(&self, id: &str) -> Result<Option<SessionRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "session lookup unavailable".to_owned())?;
+        let conn = self.read_lock().map_err(|_| "session lookup unavailable".to_owned())?;
         conn.query_row(
             "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
             [id],
@@ -1646,7 +1674,7 @@ impl Memory {
 
     /// Like `audit_list`, with each row's transport. Newest first.
     pub fn audit_list_with_transport(&self, limit: usize) -> Vec<(AuditEntry, String)> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return vec![] };
         let Ok(mut stmt) = conn.prepare("SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status, transport FROM action_audit_log ORDER BY timestamp DESC, id LIMIT ?1") else { return vec![] };
         stmt.query_map([limit as i64], |r| Ok((AuditEntry {
             id: r.get(0)?, timestamp: r.get::<_, i64>(1)? as u64, action_kind: r.get(2)?, target_session: r.get(3)?,
@@ -1692,7 +1720,7 @@ impl Memory {
 
     /// Newest first.
     pub fn audit_list(&self, limit: usize) -> Vec<AuditEntry> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return vec![] };
         let Ok(mut stmt) = conn.prepare("SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status FROM action_audit_log ORDER BY timestamp DESC, id LIMIT ?1") else { return vec![] };
         stmt.query_map([limit as i64], |r| Ok(AuditEntry {
             id: r.get(0)?, timestamp: r.get::<_, i64>(1)? as u64, action_kind: r.get(2)?, target_session: r.get(3)?,
@@ -1772,6 +1800,7 @@ impl Memory {
 
     pub fn aether_clear_turns(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        let _ro = self.read_conn.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
         conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; DELETE FROM aether_engine_failures WHERE conversation = ''; VACUUM;").map_err(|e| e.to_string())?;
         checkpoint_wal_truncate(&conn)
     }
@@ -1838,7 +1867,7 @@ impl Memory {
     }
 
     fn turn_page(&self, conversation: &str, before: i64, n: usize, projected: bool) -> rusqlite::Result<Vec<AetherTurn>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.as_ref().unwrap_or(&self.conn).lock().unwrap();
         let source = if projected { "aether_context_turns" } else { "aether_conversation_turns" };
         let mut stmt = conn.prepare(&format!("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM {source} WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC"))?;
         let rows = stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))?;
@@ -1849,6 +1878,7 @@ impl Memory {
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
+        let _ro = self.read_conn.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         purposes::retire_turns(&tx, conversation, None)?;
         for sql in [
@@ -1868,7 +1898,7 @@ impl Memory {
 
     /// Folders where AETHER may create things without asking again, oldest first.
     pub fn aether_roots(&self) -> Vec<String> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return vec![] };
         let Ok(mut stmt) = conn.prepare("SELECT path FROM aether_roots ORDER BY added_at, path") else { return vec![] };
         stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
@@ -1915,7 +1945,7 @@ impl Memory {
     /// Folders outside the working roots where the user already said yes to starting an agent, oldest first
     /// (`assistant::actions::folders`). Only the folder itself counts, never what lies below it.
     pub fn aether_launch_folders(&self) -> Vec<String> {
-        let conn = self.conn.lock().unwrap();
+        let Ok(conn) = self.read_lock() else { return vec![] };
         let Ok(mut stmt) = conn.prepare("SELECT path FROM aether_launch_folders ORDER BY added_at, path") else { return vec![] };
         stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
@@ -1960,11 +1990,28 @@ impl Memory {
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
+        let _ro = self.read_conn.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
         live_journal::clear(&mut conn)?;
         conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM aether_compaction_state; DELETE FROM aether_work_state; DELETE FROM aether_memory_syntheses; DELETE FROM aether_followup_claims; DELETE FROM aether_purpose_exclusions; DELETE FROM aether_purpose_focus; DELETE FROM aether_purpose_entries; DELETE FROM aether_purpose_deps; DELETE FROM aether_purpose_parts; DELETE FROM aether_purposes; DELETE FROM aether_context_origins; DELETE FROM aether_context_withheld; DELETE FROM aether_goal_watches; DELETE FROM aether_agent_notices; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())?;
         self.digest_prune_invalidate();
         checkpoint_wal_truncate(&conn)
     }
+}
+
+/// Opens a dedicated read-only WAL connection for file-backed stores. Returns `None` on failure so
+/// callers transparently fall back to the primary connection.
+fn open_read_only_conn(path: &Path) -> Option<Connection> {
+    use rusqlite::OpenFlags;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 2000; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192;",
+    )
+    .ok()?;
+    Some(conn)
 }
 
 /// The stored `engine` row of `jarvis_settings`, if any.
@@ -2520,5 +2567,54 @@ mod perf_tests {
             p.learnings,
             vec!["src/core.rs was modified in 2 different sessions".to_owned()]
         );
+    }
+
+    #[test]
+    fn agent_digest_session_recent_index_and_wal_read_conn_avoid_write_lock_stalls() {
+        let dir = std::env::temp_dir().join(format!("aether-wal-ro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(DB_FILE);
+        {
+            let m = Memory::open(&db).unwrap();
+            assert!(m.read_conn.is_some(), "file-backed Memory must open a dedicated WAL read_conn");
+            assert!(Memory::open_in_memory().unwrap().read_conn.is_none(), ":memory: must fall back to self.conn");
+
+            // Confirm additive composite index exists and is used by session-scoped digest reads.
+            let has_idx: i64 = m.read_lock().unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'agent_digest_session_recent'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_idx, 1, "agent_digest_session_recent index must exist");
+            let plan: String = m.read_lock().unwrap()
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT id FROM agent_digest WHERE session_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT ?2",
+                    params!["s1", 50i64],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(plan.contains("agent_digest_session_recent"), "query plan must use composite index: {plan}");
+
+            // Seed data and prove read queries do NOT block while the writer mutex (`self.conn`) is held.
+            let mut e = AgentEvent::new(Agent::Claude, "sess-concurrent", 100, Kind::TurnEnd);
+            e.project = Some("C:/w/ReadConnProj".into());
+            m.observe(&e);
+
+            let _writer_guard = m.conn.lock().unwrap();
+            let sess = m.session("sess-concurrent").expect("read_conn reads while conn is locked");
+            assert_eq!(sess.session_id, "sess-concurrent");
+            let proj = m.project("C:/w/ReadConnProj").expect("project read via read_conn while conn is locked");
+            assert!(proj.summary.contains("1 sessions recorded"));
+            let _ = m.agent_digest_status_batch(&["sess-concurrent"]);
+            drop(_writer_guard);
+
+            // Privacy clear (VACUUM + WAL truncate) still succeeds cleanly with read_conn present.
+            m.clear().unwrap();
+            assert!(m.session("sess-concurrent").is_none());
+            assert!(m.agent_digest_status_batch(&["sess-concurrent"]).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -15,19 +15,21 @@ use super::protocol::{
 use super::sys::{self, InstanceLock, Job};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_IDLE_MS: u64 = 60_000;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Frames queued for one client before it is considered stuck and dropped.
-const CLIENT_QUEUE: usize = 512;
+/// High-priority control/RPC frames queued per client before it is considered stuck and dropped.
+const RPC_QUEUE: usize = 256;
+/// Best-effort PTY output frames queued per client; oldest output is dropped on flood so RPC replies never stall.
+const OUTPUT_QUEUE: usize = 256;
 /// Authenticated connections served at once (Radar normally holds one).
 const MAX_CLIENTS: usize = 32;
 const DSR_REQUEST: &[u8] = b"\x1b[6n";
@@ -232,8 +234,83 @@ struct Lifecycle {
     exiting: bool,
 }
 
+struct ClientQueueState {
+    control: VecDeque<Arc<str>>,
+    output: VecDeque<Arc<str>>,
+    closed: bool,
+}
+
+/// Decouples high-priority control/RPC frames (`rid` replies, `hello`, `snapshot`, `exit`, `sessions`)
+/// from noisy PTY `ev: output` broadcasts. `pop` always drains `control` ahead of `output`, and an
+/// output burst drops the oldest queued output frame instead of stalling RPC replies or disconnecting.
+struct ClientQueue {
+    state: Mutex<ClientQueueState>,
+    wake: Condvar,
+}
+
+impl ClientQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ClientQueueState {
+                control: VecDeque::new(),
+                output: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn push_control(&self, line: Arc<str>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.closed || st.control.len() >= RPC_QUEUE {
+            st.closed = true;
+            self.wake.notify_all();
+            return false;
+        }
+        st.control.push_back(line);
+        self.wake.notify_one();
+        true
+    }
+
+    fn push_output(&self, line: Arc<str>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return false;
+        }
+        if st.output.len() >= OUTPUT_QUEUE {
+            st.output.pop_front();
+        }
+        st.output.push_back(line);
+        self.wake.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<Arc<str>> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(line) = st.control.pop_front() {
+                return Some(line);
+            }
+            if st.closed {
+                return None;
+            }
+            if let Some(line) = st.output.pop_front() {
+                return Some(line);
+            }
+            st = self.wake.wait(st).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.closed = true;
+        st.output.clear();
+        self.wake.notify_all();
+    }
+}
+
 struct Client {
-    tx: SyncSender<Arc<str>>,
+    queue: Arc<ClientQueue>,
     stream: TcpStream,
 }
 
@@ -369,17 +446,25 @@ fn event_line(value: &Value) -> Arc<str> {
 impl Host {
     // ---- clients -------------------------------------------------------------------------
 
-    /// Queues one line for a client. A client whose queue is full is cut off rather than
-    /// letting it stall every session; its reader thread then cleans up.
+    /// Queues one high-priority control/RPC line for a client. A client whose control queue is full
+    /// is cut off rather than letting it stall every session; its reader thread then cleans up.
     fn send(&self, client: u64, line: &Arc<str>) {
         let mut clients = self.clients.lock().unwrap();
         let Some(c) = clients.get(&client) else { return };
-        match c.tx.try_send(line.clone()) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                let _ = c.stream.shutdown(Shutdown::Both);
-                clients.remove(&client);
-            }
+        if !c.queue.push_control(line.clone()) {
+            let _ = c.stream.shutdown(Shutdown::Both);
+            clients.remove(&client);
+        }
+    }
+
+    /// Queues one PTY `ev: output` frame on the droppable low-priority lane so heavy output never
+    /// head-of-line blocks RPC replies or disconnects the client stream.
+    fn send_output(&self, client: u64, line: &Arc<str>) {
+        let mut clients = self.clients.lock().unwrap();
+        let Some(c) = clients.get(&client) else { return };
+        if !c.queue.push_output(line.clone()) {
+            let _ = c.stream.shutdown(Shutdown::Both);
+            clients.remove(&client);
         }
     }
 
@@ -408,7 +493,7 @@ impl Host {
         let _ = stream.set_read_timeout(None);
 
         let id = self.next_client.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = sync_channel::<Arc<str>>(CLIENT_QUEUE);
+        let queue = ClientQueue::new();
         let Ok(mut write_half) = stream.try_clone() else { return };
         let Ok(control) = stream.try_clone() else { return };
         {
@@ -418,12 +503,13 @@ impl Host {
                 let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
-            clients.insert(id, Client { tx, stream: control });
+            clients.insert(id, Client { queue: queue.clone(), stream: control });
             life.idle_since = None;
         }
         std::thread::spawn(move || {
-            for line in rx {
+            while let Some(line) = queue.pop() {
                 if write_half.write_all(line.as_bytes()).and_then(|_| write_half.write_all(b"\n")).is_err() {
+                    queue.close();
                     let _ = write_half.shutdown(Shutdown::Both);
                     break;
                 }
@@ -456,7 +542,10 @@ impl Host {
     }
 
     fn drop_client(&self, id: u64) {
-        self.clients.lock().unwrap().remove(&id);
+        let removed = self.clients.lock().unwrap().remove(&id);
+        if let Some(c) = removed {
+            c.queue.close();
+        }
         for s in self.sessions.lock().unwrap().iter() {
             s.state.lock().unwrap().attached.remove(&id);
         }
@@ -622,7 +711,8 @@ impl Host {
             "tail" => {
                 let session = self.find(request)?;
                 let lines = request.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let data = session.state.lock().unwrap().ring.contents();
+                // Copy at most TAIL_SCAN_BYTES + 1 so `tail_lines` detects truncation and aligns to UTF-8/newline boundaries.
+                let data = session.state.lock().unwrap().ring.tail_bytes(protocol::TAIL_SCAN_BYTES + 1);
                 Ok(json!({ "lines": protocol::tail_lines(&data, lines) }))
             }
             "screen" => {
@@ -933,7 +1023,7 @@ impl Host {
         for piece in data.chunks(OUTPUT_CHUNK) {
             let line = event_line(&json!({ "ev": "output", "id": id, "data": base64::encode(piece) }));
             for &client in &st.attached {
-                self.send(client, &line);
+                self.send_output(client, &line);
             }
         }
     }
@@ -961,7 +1051,7 @@ impl Host {
         let diagnostic = {
             let mut st = session.state.lock().unwrap();
             self.flush_locked(&session.id, &mut st);
-            diagnostic.map(|tx| (tx, st.ring.contents()))
+            diagnostic.map(|tx| (tx, st.ring.tail_bytes(protocol::TAIL_SCAN_BYTES + 1)))
         };
         if let Some((tx, output)) = diagnostic {
             let _ = tx.send(protocol::tail_lines(&output, 24));
@@ -1474,5 +1564,35 @@ mod tests {
         assert!(!send_now(OUTPUT_CHUNK - 1, interval - Duration::from_millis(1)));
         // A full chunk never waits.
         assert!(send_now(OUTPUT_CHUNK, Duration::ZERO));
+    }
+
+    #[test]
+    fn rpc_control_frames_bypass_output_flood_and_overflow_drops_oldest_output_without_closing() {
+        let q = ClientQueue::new();
+        // Flood far beyond OUTPUT_QUEUE; queue stays open and retains the newest OUTPUT_QUEUE frames.
+        for i in 0..(OUTPUT_QUEUE + 50) {
+            assert!(q.push_output(Arc::from(format!("out-{i}"))));
+        }
+        // Enqueue two RPC control replies after the output flood.
+        assert!(q.push_control(Arc::from("rpc-1")));
+        assert!(q.push_control(Arc::from("rpc-2")));
+
+        // Control replies must drain BEFORE any queued output frame (zero head-of-line blocking).
+        assert_eq!(q.pop().as_deref(), Some("rpc-1"));
+        assert_eq!(q.pop().as_deref(), Some("rpc-2"));
+
+        // Remaining output frames start at 50 (oldest 50 dropped) and preserve newest order.
+        assert_eq!(q.pop().as_deref(), Some("out-50"));
+        for _ in 1..(OUTPUT_QUEUE - 1) {
+            assert!(q.pop().is_some());
+        }
+        assert_eq!(q.pop().as_deref(), Some(format!("out-{}", OUTPUT_QUEUE + 49).as_str()));
+
+        // A genuinely stuck control queue still closes and returns false so dead clients are evicted.
+        for i in 0..RPC_QUEUE {
+            assert!(q.push_control(Arc::from(format!("ctrl-{i}"))));
+        }
+        assert!(!q.push_control(Arc::from("ctrl-overflow")));
+        assert!(!q.push_output(Arc::from("after-close")));
     }
 }

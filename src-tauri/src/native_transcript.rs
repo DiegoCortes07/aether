@@ -226,6 +226,105 @@ const SHORT_WALK_SETTLE: Duration = Duration::from_millis(250);
 const SHORT_WALK_SLOTS: usize = 8;
 const SHORT_WALK_MAX_DIRS: usize = 512;
 
+/// Short-lived path cache keyed by `(source, roots, session_id, actor_id)` eliminating repeated
+/// 4096-file walks on both known paths (re-verified via `still_confined`) and missing sessions.
+const PATH_CACHE_SLOTS: usize = 256;
+const PATH_POSITIVE_TTL: Duration = Duration::from_secs(30);
+const PATH_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const PATH_NEG_MAX_DIRS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PathCacheKey {
+    source: NativeSource,
+    roots: Vec<PathBuf>,
+    session_id: String,
+    actor_id: Option<String>,
+}
+
+enum PathCacheEntry {
+    Hit {
+        path: PathBuf,
+        full_id: String,
+        at: Instant,
+    },
+    Miss {
+        at: Instant,
+        dir_stamps: Vec<(PathBuf, SystemTime)>,
+    },
+}
+
+static PATH_CACHE: LazyLock<Mutex<HashMap<PathCacheKey, PathCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+enum PathLookup {
+    Hit(PathBuf, String),
+    Miss(Vec<(PathBuf, SystemTime)>),
+    Absent,
+}
+
+fn path_cache_get(key: &PathCacheKey) -> PathLookup {
+    let mut cache = PATH_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = cache.get(key) else { return PathLookup::Absent };
+    match entry {
+        PathCacheEntry::Hit { path, full_id, at } if at.elapsed() < PATH_POSITIVE_TTL => {
+            PathLookup::Hit(path.clone(), full_id.clone())
+        }
+        PathCacheEntry::Miss { at, dir_stamps } if at.elapsed() < PATH_NEGATIVE_TTL => {
+            PathLookup::Miss(dir_stamps.clone())
+        }
+        _ => {
+            cache.remove(key);
+            PathLookup::Absent
+        }
+    }
+}
+
+fn path_cache_put(key: PathCacheKey, entry: PathCacheEntry) {
+    let mut cache = PATH_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.len() >= PATH_CACHE_SLOTS {
+        cache.retain(|_, v| match v {
+            PathCacheEntry::Hit { at, .. } => at.elapsed() < PATH_POSITIVE_TTL,
+            PathCacheEntry::Miss { at, .. } => at.elapsed() < PATH_NEGATIVE_TTL,
+        });
+        if cache.len() >= PATH_CACHE_SLOTS {
+            cache.clear();
+        }
+    }
+    cache.insert(key, entry);
+}
+
+fn path_cache_evict(key: &PathCacheKey) {
+    PATH_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+}
+
+fn neg_stamps_unchanged(stamps: &[(PathBuf, SystemTime)]) -> bool {
+    !stamps.is_empty()
+        && stamps.iter().all(|(dir, saved)| fs::metadata(dir).and_then(|m| m.modified()).ok() == Some(*saved))
+}
+
+fn sorted_subdirs_desc(dir: &Path, base: &Path) -> Vec<PathBuf> {
+    let Ok(read) = fs::read_dir(dir) else { return Vec::new() };
+    let mut dirs: Vec<(String, PathBuf)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if entry_is_link(&ft) || !ft.is_dir() { return None; }
+            let name = entry.file_name().to_str()?.to_owned();
+            let path = entry.path();
+            if !regular(&path) || !path.canonicalize().is_ok_and(|c| c.starts_with(base)) { return None; }
+            Some((name, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.into_iter().map(|(_, p)| p).collect()
+}
+
+fn is_hyphenated_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
+}
+
 struct CachedWalk {
     source: NativeSource,
     roots: Vec<PathBuf>,
@@ -305,6 +404,132 @@ impl NativeTranscriptStore {
             }
         }
         found.pop()
+    }
+
+    /// O(1) direct lookup for an Antigravity transcript (`<root>/<id>/.system_generated/logs/transcript.jsonl`),
+    /// enforcing the same confinement checks as `scan_with_stamps`. Returns `None` on short/missing ids or >1 match.
+    fn agy_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+        if source != NativeSource::Agy || actor_id.is_some() || !safe_id(session_id) { return None; }
+        let mut found = Vec::new();
+        for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
+            if network(root) || !root.is_dir() || !regular(root) { continue; }
+            let Ok(base) = root.canonicalize() else { continue };
+            if network(&base) { continue; }
+            let conv = root.join(session_id);
+            let sys_gen = conv.join(".system_generated");
+            let logs = sys_gen.join("logs");
+            let candidate = logs.join("transcript.jsonl");
+            let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
+            if !meta.is_file() || !meta_is_regular(&meta)
+                || !regular(&logs) || !regular(&sys_gen) || !regular(&conv)
+            {
+                continue;
+            }
+            if let Some(canonical) = candidate.canonicalize().ok().filter(|c| c.starts_with(&base)) {
+                if !is_own_inference_file(source, &candidate) {
+                    found.push((candidate, canonical));
+                }
+            }
+            if found.len() > 1 { return None; }
+        }
+        found.pop()
+    }
+
+    /// Newest-date-first lookup for a full Codex session UUID across only the newest 3 day directories
+    /// (`<root>/YYYY/MM/DD/rollout-*-<uuid>.jsonl`) before any full directory walk.
+    fn codex_recent_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf, String)> {
+        const RECENT_DAYS: usize = 3;
+        if source != NativeSource::Codex || actor_id.is_some() || !safe_id(session_id) || !is_hyphenated_uuid(session_id) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
+            if network(root) || !root.is_dir() || !regular(root) { continue; }
+            let Ok(base) = root.canonicalize() else { continue };
+            if network(&base) { continue; }
+            let mut checked_days = 0usize;
+            'days: for y in sorted_subdirs_desc(root, &base) {
+                for m in sorted_subdirs_desc(&y, &base) {
+                    for d in sorted_subdirs_desc(&m, &base) {
+                        if checked_days >= RECENT_DAYS { break 'days; }
+                        checked_days += 1;
+                        let Ok(read) = fs::read_dir(&d) else { continue };
+                        for entry in read.flatten() {
+                            let Ok(ft) = entry.file_type() else { continue };
+                            if entry_is_link(&ft) || !ft.is_file() { continue; }
+                            let name = entry.file_name();
+                            let Some(file_stem) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else { continue };
+                            let Some(id) = rollout_uuid(file_stem) else { continue };
+                            if id != session_id { continue; }
+                            let candidate = d.join(&name);
+                            let Ok(meta) = entry.metadata() else { continue };
+                            if !meta_is_regular(&meta) { continue; }
+                            if let Some(canonical) = candidate.canonicalize().ok().filter(|c| c.starts_with(&base)) {
+                                if !is_own_inference_file(source, &candidate) {
+                                    found.push((candidate, canonical, id.to_owned()));
+                                }
+                            }
+                            if found.len() > 1 { return None; }
+                        }
+                    }
+                }
+            }
+        }
+        found.pop()
+    }
+
+    fn direct_fast_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf, String)> {
+        match source {
+            NativeSource::Claude => self.claude_main_file(source, session_id, actor_id).map(|(p, c)| (p, c, session_id.to_owned())),
+            NativeSource::Agy => self.agy_main_file(source, session_id, actor_id).map(|(p, c)| (p, c, session_id.to_owned())),
+            NativeSource::Codex => self.codex_recent_file(source, session_id, actor_id),
+        }
+    }
+
+    fn source_roots(&self, source: NativeSource) -> Vec<PathBuf> {
+        self.roots.iter().filter(|(s, _)| *s == source).map(|(_, p)| p.clone()).collect()
+    }
+
+    /// Collects root + hot directory mtimes so a 5s negative `PATH_CACHE` entry invalidates as soon as
+    /// a new session folder or rollout file appears on disk.
+    fn neg_dir_stamps(&self, source: NativeSource) -> Vec<(PathBuf, SystemTime)> {
+        let mut stamps = Vec::new();
+        for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
+            if network(root) || !root.is_dir() || !regular(root) { continue; }
+            let Ok(base) = root.canonicalize() else { continue };
+            if network(&base) { continue; }
+            if let Ok(modified) = fs::metadata(root).and_then(|m| m.modified()) {
+                stamps.push((root.clone(), modified));
+            }
+            match source {
+                NativeSource::Claude => {
+                    if let Ok(read) = fs::read_dir(root) {
+                        for entry in read.flatten() {
+                            if stamps.len() >= PATH_NEG_MAX_DIRS { break; }
+                            if entry.file_type().is_ok_and(|ft| !entry_is_link(&ft) && ft.is_dir()) {
+                                let p = entry.path();
+                                if let Ok(modified) = fs::metadata(&p).and_then(|m| m.modified()) {
+                                    stamps.push((p, modified));
+                                }
+                            }
+                        }
+                    }
+                }
+                NativeSource::Codex => {
+                    if let Some(y) = sorted_subdirs_desc(root, &base).into_iter().next() {
+                        if let Ok(modified) = fs::metadata(&y).and_then(|m| m.modified()) { stamps.push((y.clone(), modified)); }
+                        if let Some(m) = sorted_subdirs_desc(&y, &base).into_iter().next() {
+                            if let Ok(modified) = fs::metadata(&m).and_then(|m| m.modified()) { stamps.push((m.clone(), modified)); }
+                            if let Some(d) = sorted_subdirs_desc(&m, &base).into_iter().next() {
+                                if let Ok(modified) = fs::metadata(&d).and_then(|m| m.modified()) { stamps.push((d, modified)); }
+                            }
+                        }
+                    }
+                }
+                NativeSource::Agy => {}
+            }
+        }
+        stamps
     }
 
     /// `None` when no configured root of this source exists: that is "sin datos", not zero sessions.
@@ -567,24 +792,66 @@ impl NativeTranscriptStore {
     /// World prints). For AETHER's own use (`aether::resume`): the path never goes to a caller of the session tools.
     pub(crate) fn locate(&self, source: NativeSource, session_id: &str) -> Result<(String, PathBuf, u64), String> {
         if !safe_id(session_id) { return Err("session not found".into()); }
-        if let Some((path, _)) = self.claude_main_file(source, session_id, None) {
+        if let Some((path, _, full_id)) = self.direct_fast_file(source, session_id, None) {
             let updated = fs::metadata(&path).map_or(0, |m| modified_ms(&m));
-            return Ok((session_id.to_owned(), path, updated));
+            return Ok((full_id, path, updated));
+        }
+        let cache_key = self.feed.is_none().then(|| PathCacheKey {
+            source,
+            roots: self.source_roots(source),
+            session_id: session_id.to_owned(),
+            actor_id: None,
+        });
+        if let Some(ref key) = cache_key {
+            match path_cache_get(key) {
+                PathLookup::Hit(path, full_id) => {
+                    if self.still_confined(source, &path).is_some() && !is_own_inference_file(source, &path) {
+                        if let Ok(meta) = fs::metadata(&path) {
+                            return Ok((full_id, path, modified_ms(&meta)));
+                        }
+                    }
+                    path_cache_evict(key);
+                }
+                PathLookup::Miss(stamps) => {
+                    if neg_stamps_unchanged(&stamps) {
+                        return Err("session not found".into());
+                    }
+                    path_cache_evict(key);
+                }
+                PathLookup::Absent => {}
+            }
         }
         let walk = if self.feed.is_none() { self.walked(source) } else { self.scan(source).map(Arc::new) };
         let Some(walk) = walk else { return Err("session not found".into()) };
-        let found = resolve_session(
+        let found = match resolve_session(
             walk.0.iter()
                 .filter(|e| e.actor.is_none() && id_candidate(&e.id, session_id) && !is_own_inference_file(source, &e.path))
                 .map(|e| (e.id.clone(), e)),
             session_id,
-        )?;
+        ) {
+            Ok(found) => found,
+            Err(e) => {
+                if e == "session not found" {
+                    if let Some(key) = cache_key {
+                        let stamps = self.neg_dir_stamps(source);
+                        if !stamps.is_empty() {
+                            path_cache_put(key, PathCacheEntry::Miss { at: Instant::now(), dir_stamps: stamps });
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
         self.still_confined(source, &found.path).ok_or("session not found")?;
+        if let Some(key) = cache_key {
+            path_cache_put(key, PathCacheEntry::Hit { path: found.path.clone(), full_id: found.id.clone(), at: Instant::now() });
+        }
         Ok((found.id.clone(), found.path.clone(), found.updated_ms))
     }
 
     /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
-    /// A feed-scoped store first tries the file its recent walk names (`walked_path`); anything else goes the usual way.
+    /// A feed-scoped store first tries the file its recent walk names (`walked_path`); anything else tries O(1) direct
+    /// lookups (`claude_main_file`, `agy_main_file`, `codex_recent_file`) and `PATH_CACHE` before falling back to a walk.
     fn open(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Opened, String> {
         if let Some((path, canonical)) = self.walked_path(source, session_id, actor_id) {
             if let Some((file, meta)) = fs::File::open(&path).ok().and_then(|f| f.metadata().ok().map(|m| (f, m))) {
@@ -593,7 +860,9 @@ impl NativeTranscriptStore {
                 return Ok(Opened::File(file, version, Some(canonical)));
             }
         }
-        if let Some((path, canonical)) = self.claude_main_file(source, session_id, actor_id) {
+        // Direct O(1) / newest-3-days lookups always run before the negative path cache so a newly created
+        // file on disk is found immediately (even inside the same NTFS timestamp tick).
+        if let Some((path, canonical, _)) = self.direct_fast_file(source, session_id, actor_id) {
             let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
             let meta = file.metadata().map_err(|_| "source unreadable")?;
             let len = meta.len();
@@ -601,7 +870,39 @@ impl NativeTranscriptStore {
             let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
             return Ok(Opened::File(file, version, Some(canonical)));
         }
-        let resolve = |entries: &[Entry]| -> Result<(PathBuf, PathBuf), String> {
+        let cache_key = self.feed.is_none().then(|| PathCacheKey {
+            source,
+            roots: self.source_roots(source),
+            session_id: session_id.to_owned(),
+            actor_id: actor_id.map(str::to_owned),
+        });
+        if let Some(ref key) = cache_key {
+            match path_cache_get(key) {
+                PathLookup::Hit(path, _) => {
+                    if let Some(canonical) = self.still_confined(source, &path) {
+                        if !is_own_inference_file(source, &path) {
+                            if let Ok(file) = fs::File::open(&path) {
+                                if let Ok(meta) = file.metadata() {
+                                    let len = meta.len();
+                                    if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
+                                    let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
+                                    return Ok(Opened::File(file, version, Some(canonical)));
+                                }
+                            }
+                        }
+                    }
+                    path_cache_evict(key);
+                }
+                PathLookup::Miss(stamps) => {
+                    if neg_stamps_unchanged(&stamps) {
+                        return Err("session not found".into());
+                    }
+                    path_cache_evict(key);
+                }
+                PathLookup::Absent => {}
+            }
+        }
+        let resolve = |entries: &[Entry]| -> Result<(PathBuf, PathBuf, String), String> {
             // The id may be the full one or the short tag World prints (see `resolve_session`).
             let found = resolve_session(
                 entries.iter()
@@ -611,18 +912,28 @@ impl NativeTranscriptStore {
                 session_id,
             )?;
             let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
-            Ok((found.path.clone(), canonical))
+            Ok((found.path.clone(), canonical, found.id.clone()))
         };
-        let (path, canonical) = if self.feed.is_none() {
+        let (path, canonical, full_id) = if self.feed.is_none() {
             let Some(walk) = self.walked(source) else { return Ok(Opened::NoRoot) };
             match resolve(&walk.0) {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(e) if e == "source unreadable" => {
                     // Cached entry moved or vanished since the short-TTL walk; rescan once directly.
                     let Some((fresh, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
                     resolve(&fresh)?
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if e == "session not found" {
+                        if let Some(key) = cache_key {
+                            let stamps = self.neg_dir_stamps(source);
+                            if !stamps.is_empty() {
+                                path_cache_put(key, PathCacheEntry::Miss { at: Instant::now(), dir_stamps: stamps });
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
             }
         } else {
             let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
@@ -632,6 +943,9 @@ impl NativeTranscriptStore {
         let meta = file.metadata().map_err(|_| "source unreadable")?;
         let len = meta.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
+        if let Some(key) = cache_key {
+            path_cache_put(key, PathCacheEntry::Hit { path, full_id, at: Instant::now() });
+        }
         let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
         Ok(Opened::File(file, version, Some(canonical)))
     }
@@ -1642,6 +1956,75 @@ mod fast_open_tests {
         let listed3 = store2.list("codex", None, 50).unwrap();
         assert_eq!(listed3["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(WALK_SCANS.with(|c| c.get()), 2, "new file in day directory must invalidate walk cache");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_direct_and_codex_recent_fast_paths_avoid_walks_and_negative_cache_eliminates_repeat_miss_scans() {
+        let root = std::env::temp_dir().join(format!("aether-native-fastpath-{}", uuid::Uuid::new_v4()));
+        let agy_root = root.join("agy");
+        let codex_root = root.join("codex");
+        let agy_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let agy_logs = agy_root.join(agy_id).join(".system_generated").join("logs");
+        fs::create_dir_all(&agy_logs).unwrap();
+        let agy_line = "{\"type\":\"USER_INPUT\",\"content\":\"hola\"}\n";
+        fs::write(agy_logs.join("transcript.jsonl"), agy_line).unwrap();
+
+        let codex_recent_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let codex_old_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let codex_line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hola\"}]}}\n";
+        for (y, m, d, id) in [
+            ("2026", "12", "30", codex_recent_id),
+            ("2026", "12", "29", "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+            ("2026", "12", "28", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+            ("2026", "12", "01", codex_old_id),
+        ] {
+            let dir = codex_root.join(y).join(m).join(d);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("rollout-{y}-{m}-{d}T00-00-00-{id}.jsonl")), codex_line).unwrap();
+        }
+
+        let store = NativeTranscriptStore::new(vec![
+            (NativeSource::Agy, agy_root.clone()),
+            (NativeSource::Codex, codex_root.clone()),
+        ]);
+
+        // 1. O(1) AGY direct open + locate triggers 0 full walks.
+        WALK_SCANS.with(|c| c.set(0));
+        assert_eq!(store.read("agy", agy_id, None, None, 200).unwrap()["state"], "available");
+        assert_eq!(store.locate(NativeSource::Agy, agy_id).unwrap().0, agy_id);
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 0, "AGY direct path must bypass full walk");
+
+        // 2. Codex newest-3-days open + locate triggers 0 full walks.
+        assert_eq!(store.read("codex", codex_recent_id, None, None, 200).unwrap()["state"], "available");
+        assert_eq!(store.locate(NativeSource::Codex, codex_recent_id).unwrap().0, codex_recent_id);
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 0, "Codex recent 3-day lookup must bypass full walk");
+
+        // 3. Older Codex rollout (>3 days) falls back once, populates positive PATH_CACHE, and repeats with 0 walks.
+        assert_eq!(store.read("codex", codex_old_id, None, None, 200).unwrap()["state"], "available");
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1);
+        assert_eq!(store.read("codex", codex_old_id, None, None, 200).unwrap()["state"], "available");
+        assert_eq!(store.locate(NativeSource::Codex, codex_old_id).unwrap().0, codex_old_id);
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1, "positive PATH_CACHE hit must skip repeat walk");
+
+        // 4. Repeated misses hit 5s negative PATH_CACHE with 0 extra walks (even across fresh stores).
+        let missing_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        WALK_SCANS.with(|c| c.set(0));
+        assert_eq!(store.read("agy", missing_id, None, None, 200).err().as_deref(), Some("session not found"));
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1);
+        for _ in 0..5 {
+            assert_eq!(store.read("agy", missing_id, None, None, 200).err().as_deref(), Some("session not found"));
+            assert_eq!(store.locate(NativeSource::Agy, missing_id).err().as_deref(), Some("session not found"));
+        }
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1, "negative PATH_CACHE must short-circuit repeat misses");
+
+        // 5. Creating the missing AGY file later is found immediately via direct fast path (0 extra walks).
+        let new_logs = agy_root.join(missing_id).join(".system_generated").join("logs");
+        fs::create_dir_all(&new_logs).unwrap();
+        fs::write(new_logs.join("transcript.jsonl"), agy_line).unwrap();
+        assert_eq!(store.read("agy", missing_id, None, None, 200).unwrap()["state"], "available");
+        assert_eq!(WALK_SCANS.with(|c| c.get()), 1, "direct fast path must find newly created session immediately");
 
         let _ = fs::remove_dir_all(&root);
     }
