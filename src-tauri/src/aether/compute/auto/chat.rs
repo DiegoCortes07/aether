@@ -1380,7 +1380,7 @@ impl Aether {
                                         &line.engine,
                                         Some(&engine.sink), None, &line.chat,
                                         format!(
-                                            "El agente {} @{} sigue trabajando en la nube, pero {why}",
+                                            "Solicitud en la nube: {} @{}. Sin terminal: {why}",
                                             r.agent_name(),
                                             r.plan.run.destination
                                         ), None,
@@ -1391,7 +1391,7 @@ impl Aether {
                         attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io, Some(trace))
                     }));
                 match started {
-                    Ok(()) => { *ran = true; format!("Empecé {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
+                    Ok(()) => { *ran = true; format!("Solicitud registrada: {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
                     Err(why) => format!("No pude hacerlo: {why}"),
                 }
             }

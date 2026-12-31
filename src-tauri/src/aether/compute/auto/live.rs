@@ -22,6 +22,21 @@ struct Step { kind: ActionKind, text: String }
 #[serde(rename_all = "lowercase")]
 enum ActionKind { Says, Thinks, Runs, Edits, Prints, Fails }
 
+/// Edits can contain prose or a patch instead of a path. Show at most the
+/// basename of a recognizable source file, never an arbitrary payload.
+fn edit_label(text: &str) -> String {
+    let name = crate::assistant::base_name(text);
+    let source = matches!(name.rsplit_once('.').map(|(_, ext)| ext),
+        Some("rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "vue" | "svelte" | "html" |
+            "css" | "scss" | "md" | "c" | "h" | "cpp" | "java" | "kt" | "swift" | "rb" | "cs"));
+    if source && name.len() <= 60 && !name.starts_with('.')
+        && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '\\')) {
+        format!("Edit · {name}")
+    } else {
+        "Edit · archivo".into()
+    }
+}
+
 impl Page {
     fn checked(value: Value, after: u64) -> Option<Self> {
         let steps = value["steps"].as_array()?;
@@ -162,7 +177,7 @@ impl<'a> Feed<'a> {
             let label = if tool == "Bash" {
                 format!("$ {}", crate::aether::activity::command_label(&text))
             } else {
-                "Edit · archivo".to_owned()
+                edit_label(&text)
             };
             if self.recent.len() == 3 { self.recent.remove(0); }
             self.recent.push(label);

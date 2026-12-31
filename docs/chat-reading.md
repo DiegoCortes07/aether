@@ -55,11 +55,12 @@ El plegado cambia solo la presentación. `/copy`, `/export` y el historial no us
 
 ## Seguir una ejecución
 
-El chat separa lo que Aether propone de lo que el equipo confirma. Por ejemplo:
+El chat separa lo que Aether propone de lo que el equipo confirma. **Solicitud registrada** indica que Aether recibió el encargo, no que la VM ya lo esté ejecutando. Cuando llega la señal de inicio, verás algo así:
 
 ```text
 ● Codex · VM lab-agente               cloud_machine   01:12
 ├─ $ git status --short
+├─ Edit · app.rs
 ├─ $ cargo test …
 ╰─ En ejecución · Sesión 34fe1a70c292
 
