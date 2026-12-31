@@ -137,14 +137,14 @@ pub(crate) const COMMANDS: [Command; 90] = [
     Command { name: "gasto", usage: "/gasto [status|manual|recovery|google-plan|help …]", about: "topes y créditos; pide confirmación para cambios locales; sin gasto real", takes_args: true },
     Command { name: "ausencia", usage: "/ausencia [@carpeta] [informe | avisos [visto <número>]]", about: "actividad local y avisos; pide confirmación para marcarlos; sin contactar equipos", takes_args: true },
     Command { name: "llevar", usage: "/llevar <equipo> <agente> [commit] -- <resumen> | ver|comprobar|confirmar|continuar|resultado|recoger|parche|…", about: "sesión remota y cambios en cuarentena; pide confirmación para actuar", takes_args: true },
-    Command { name: "nube", usage: "/nube [carpeta]", about: "tus máquinas y sus trabajos; para lanzar uno, pídelo en el chat («compila en la nube»)", takes_args: true },
+    Command { name: "nube", usage: "/nube [carpeta]", about: "tus máquinas virtuales: si están encendidas, CPU, memoria, disco y sus trabajos", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
     Command { name: "prs", usage: "/prs", about: "PRs abiertos del proyecto con semáforo de CI: verde, rojo o pendiente (solo lectura)", takes_args: false },
     Command { name: "integrations", usage: "/integrations [show <ruta>|refresh <ruta>|cancel <ruta>]", about: "panel local de integraciones; refresh y cancel piden confirmación", takes_args: true },
     Command { name: "interfaz", usage: "/interfaz [riel|órbita|horizonte|colonia|clásica]", about: "cambia el diseño de la pantalla (se guarda)", takes_args: true },
-    Command { name: "cuotas", usage: "/cuotas [agregar|quitar <nombre>]", about: "elige qué cuotas se muestran en pantalla (se guarda)", takes_args: true },
+    Command { name: "cuotas", usage: "/cuotas [equipos|ver|agregar|quitar <nombre>]", about: "cambia entre las cuotas y tus equipos (F8), y elige qué cuotas se muestran", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
     Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
@@ -196,9 +196,10 @@ fn closest(word: &str) -> Option<&'static Command> {
     let letters = word.chars().count();
     if letters < 3 { return None; }
     // The Spanish word for a command that has an English name.
-    const SAID: [(&str, &str); 13] = [("estado", "status"), ("ayuda", "help"), ("modelo", "model"), ("agentes", "agents"), ("misiones", "missions"),
+    const SAID: [(&str, &str); 18] = [("estado", "status"), ("ayuda", "help"), ("modelo", "model"), ("agentes", "agents"), ("misiones", "missions"),
         ("coste", "cost"), ("costo", "cost"), ("deshacer", "undo"), ("nuevo", "new"), ("memoria", "memory"), ("alertas", "alerts"),
-        ("proyecto", "project"), ("carpetas", "folders")];
+        ("proyecto", "project"), ("carpetas", "folders"), ("maquina", "nube"), ("maquinas", "nube"), ("máquina", "nube"),
+        ("máquinas", "nube"), ("vms", "nube")];
     if let Some((_, name)) = SAID.iter().find(|(said, _)| *said == word) { return COMMANDS.iter().find(|c| c.name == *name); }
     if let [only] = COMMANDS.iter().filter(|c| c.name.starts_with(&word)).collect::<Vec<_>>()[..] { return Some(only); }
     let near = COMMANDS.iter().map(|c| (apart(&word, c.name), c)).min_by_key(|(apart, _)| *apart)?;
@@ -333,6 +334,8 @@ impl Preview {
                     None => {
                         add("quitar".to_owned(), "oculta una cuota".to_owned());
                         add("agregar".to_owned(), "vuelve a mostrar una cuota".to_owned());
+                        add("equipos".to_owned(), "muestra tus equipos en su lugar".to_owned());
+                        add("ver".to_owned(), "vuelve a las cuotas".to_owned());
                     }
                     Some((verb, _)) => {
                         if let Some(show) = super::quota::shown::shows(verb) {

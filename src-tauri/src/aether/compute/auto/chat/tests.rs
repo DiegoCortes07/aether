@@ -804,6 +804,42 @@ fn the_state_says_what_each_machine_does_and_whether_it_answers() {
     assert!(matches!(alone, Direct::Answer(text) if text.contains("- nube · ") && !text.contains("proyecto")));
 }
 
+/// 2026-12-31: with the VM linked, nothing in Aether said whether it was on, what it had or how much of it was in use.
+#[test]
+fn the_state_says_whether_the_vm_is_on_what_it_has_and_how_much_it_uses() {
+    use vm::gcloud::inventory::tests::{vm as instance, Google};
+    let (h, cloud, data) = rig();
+    let db = Store::open(&data).unwrap();
+    db.conn.execute("UPDATE compute_machines SET trust='google', host='35.1.2.3'", []).unwrap();
+    machines::record_caps(&db.conn, "nube-compila", &[aether_run::usage::CAPABILITY.to_owned()]).unwrap();
+    let google = Arc::new(Google::of(json!([instance("aether-lab", "RUNNING", Some("35.1.2.3")), instance("vieja", "TERMINATED", None)])));
+    let on = vm::gcloud::TestGcloudScope::install(&data, google);
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    for line in ["«aether-lab» · encendida desde hace 5 h 12 min",
+        "Equipo: e2-standard-8 · 8 vCPU · 32 GB de memoria · disco de 120 GB · Debian GNU/Linux 13 · us-central1-f",
+        "Uso ahora: CPU 12 % · memoria 6,1 de 31,3 GB (19 %) · disco 45 de 98 GB (53 GB libres)",
+        "- nube-compila · compila y prueba · responde",
+        "En tu Google, sin vincular a Aether: «vieja» (apagada, e2-standard-8, us-central1-f)"] {
+        assert!(status.lines().any(|shown| shown.starts_with(line)), "{line}: {status}");
+    }
+    // The address of a machine of the person does not go to the model.
+    assert!(!status.contains("35.1.2.3") && !status.contains("my-project"), "{status}");
+    // One question for both accounts, and the use through the one that knows how to measure it.
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "usage nube-compila"]);
+    drop(on);
+
+    // Off, it has no address and nobody answers there: what was measured stays, with its age.
+    cloud.states.set(vec![(0, "off")]);
+    let google = Arc::new(Google::of(json!([instance("aether-lab", "TERMINATED", None), instance("vieja", "TERMINATED", None)])));
+    let _off = vm::gcloud::TestGcloudScope::install(&data, google);
+    let status = answered(&h, &cloud, json!({"action":"status"}));
+    for line in ["«aether-lab» · apagada", "Apagada no usa CPU ni memoria, pero su disco puede seguir costando",
+        "Último uso medido, hace menos de un minuto: CPU 12 %", "- nube · "] {
+        assert!(status.lines().any(|shown| shown.starts_with(line)), "{line}: {status}");
+    }
+    assert!(!status.contains("Uso ahora"), "{status}");
+}
+
 #[test]
 fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     let (h, _, _) = rig();

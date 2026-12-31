@@ -579,7 +579,7 @@ fn a_provider_without_windows_never_gets_a_bar_and_every_number_comes_from_the_i
         }
         for entry in &q.entries {
             if let Body::Missing { .. } = entry.body {
-                let lines = Quota { entries: vec![entry.clone()] }.lines(60, 10);
+                let lines = Quota { entries: vec![entry.clone()], machines: None }.lines(60, 10);
                 let rows = lines.iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
                 let bar = lines.iter().flat_map(|l| &l.spans).any(|s| s.style.bg == Some(theme::TRACK));
                 assert!(rows.contains("sin lectura") && !bar && !rows.contains('█'), "{rows}");

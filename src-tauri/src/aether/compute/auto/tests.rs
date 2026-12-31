@@ -185,7 +185,7 @@ impl Cloud {
         }
         Ok(match self.result(machine, op, state, body) {
             Ok(mut result) => {
-                if !matches!(op, "hello" | "probe" | "sources" | "put") {
+                if !matches!(op, "hello" | "probe" | "sources" | "put" | "usage") {
                     let hash = if body["spec_sha"].is_null() { self.admitted.borrow().clone() } else { body["spec_sha"].clone() };
                     let mut named = vec![("run", body["run"].clone()), ("attempt", json!(1))];
                     // The first answer to a build only says that it was accepted.
@@ -205,6 +205,8 @@ impl Cloud {
         let build = |state: &str, outcome: Value, exit: Value| Ok(json!({"state":state, "outcome":outcome, "exit_code":exit}));
         match op {
             "hello" | "probe" => Ok(self.describe(machine, op)),
+            "usage" => Ok(json!({"machine":machine.id, "os":"Debian GNU/Linux 13", "cpus":8, "cpu_percent":12, "memory_mib":32_099,
+                "memory_free_mib":25_856, "disk_mib":100_352, "disk_free_mib":54_272, "up_ms":312 * MINUTES})),
             "sources" => {
                 let asked = |known: &Shared<Vec<String>>| -> Vec<Value> {
                     body["commits"].as_array().unwrap().iter().filter(|c| known.borrow().iter().any(|k| k == c.as_str().unwrap())).cloned().collect()

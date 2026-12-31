@@ -310,7 +310,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
         "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "log" | "put"
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
-        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "sources"
+        | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "sources" | "usage"
     ) {
         return Err("request must be an aether-node v1 operation".into());
     }

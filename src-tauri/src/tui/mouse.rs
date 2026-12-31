@@ -23,7 +23,8 @@
 //!    a click on any row of a sub-agent of the Subagentes list opens its sheet, and the wheel anywhere over the panel moves
 //!    the open window (the cursor of the list, the scroll of the others). The geometry is the frame's own (`detail::click`,
 //!    `detail::plan`). With no window open the wheel does nothing there; a project header's summary takes no click.
-//! 7. Cuotas, the HUD and the empty cells do nothing.
+//! 7. Cuotas, the HUD and the empty cells do nothing. The names over the quotas (`CUOTAS`, `EQUIPOS`, or the title of the
+//!    classic panel) change what is under them; the loop takes that click before these rules (`tui::corner_click`).
 //! 8. While the user types (`View::typing`) the wheel is the chat's wherever the pointer rests: over the input, the
 //!    suggestions, the radar or anything else. Only a modal and the detail window on screen keep it (rules 2 and 6).
 

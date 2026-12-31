@@ -228,6 +228,32 @@ fn orbit_quota_details_show_each_window_and_explain_overflow() {
     assert!(screen.contains("líneas") && screen.contains("/usage"), "overflow needs guidance:\n{screen}");
 }
 
+/// The machines take the place of the quotas in every design and theme, each one in its own way (F8), and only Órbita has
+/// a row with the names of the two.
+#[test]
+fn every_design_shows_the_machines_in_the_place_of_the_quotas() {
+    let machines = quotas().with_machines(Some(quota::fleet::tests::sample()));
+    let area = Rect::new(0, 0, 200, 50);
+    for design in DESIGNS {
+        interface::set(design);
+        let content = content();
+        for theme in theme::theme_names() {
+            assert!(theme::wear(theme));
+            let screen = cells(&paint_with_quota(area, &writing(), &content, &machines, 1), area);
+            for word in ["paleta", "Este PC", "aether-lab", "34%", "12%"] { assert!(screen.contains(word), "{design:?} {theme}: no {word} in\n{screen}"); }
+            assert!(!screen.contains("62%"), "{design:?} {theme}: a quota is still there\n{screen}");
+        }
+        let names = corner_names(area, &panels(area, true, 1).unwrap());
+        assert_eq!(names.is_some(), design == Interface::Orbit);
+        if let Some(names) = names {
+            assert!(cells(&paint(area, &writing(), &content, 1), names).starts_with("CUOTAS  EQUIPOS"), "both names are over the quotas");
+        }
+        for (width, height) in [(100, 30), (101, 31), (133, 37), (191, 46), (300, 90)] {
+            for state in [State::default(), writing()] { paint_with_quota(Rect::new(0, 0, width, height), &state, &content, &machines, 1); }
+        }
+    }
+}
+
 /// From the smallest screen of each to a very wide one, with a long draft and with the list open: nothing is painted out
 /// of its place, which would panic.
 #[test]

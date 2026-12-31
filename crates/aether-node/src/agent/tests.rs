@@ -84,6 +84,18 @@ fn agent_events_request_requires_full_frozen_identity_and_cursor() {
 }
 
 #[test]
+fn the_use_of_the_machine_is_measured_without_asking_the_agents() {
+    let f = Fixture::new("usage");
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 1 });
+    assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == aether_run::usage::CAPABILITY));
+    let ask = |v: u8| f.0.handle(serde_json::from_value(json!({"op":aether_run::usage::CAPABILITY,"v":v,"rid":2})).unwrap());
+    let answer = ask(1);
+    assert_eq!((&answer["ok"], &answer["result"]["machine"]), (&json!(true), &hello["result"]["machine"]));
+    assert!(answer["result"]["memory_mib"].as_u64().is_some_and(|mib| mib > 0), "{answer}");
+    assert_eq!(ask(2)["error"]["reason"], "unsupported_version");
+}
+
+#[test]
 fn preflight_needs_the_version_two_gate_and_never_reserves_an_attempt() {
     let f = Fixture::new("preflight-gate");
     let hello = f.0.handle(Request::Hello { v: 1, rid: 11 });

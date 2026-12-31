@@ -18,6 +18,7 @@
 //! interface, so a narrow terminal always has a screen that fits it. The full-screen live run and an attached terminal
 //! are the same with every design.
 use super::interface::Interface;
+use super::quota::fleet::{Card, Load};
 use super::scene::{self, Sheet};
 use super::*;
 
@@ -86,6 +87,12 @@ pub(super) fn agents_at(area: Rect, p: &layout::Panels, content: &Content) -> Ve
         Some(Interface::Colony) => colony::agents_at(area, p, content),
         _ => Vec::new(),
     }
+}
+
+/// The row with the names of what the corner of the quotas can show, in the design that writes them. In the other two
+/// the corner is part of a scene, and F8 changes it.
+pub(super) fn corner_names(area: Rect, p: &layout::Panels) -> Option<Rect> {
+    (drawn(area) == Some(Interface::Orbit)).then(|| orbit::names(p.quota)).flatten()
 }
 
 /// One root session as the designs draw it.
@@ -242,6 +249,27 @@ fn left_ink(short: quota::Short, calm: ratatui::style::Color) -> ratatui::style:
 fn left_fill(short: quota::Short, calm: ratatui::style::Color) -> ratatui::style::Color {
     let fills = &theme::tones().fills;
     left_in(short, [calm, fills.warn, fills.err])
+}
+
+/// The same two for what a machine has in use, which is worse the more there is: `ink` for a number, `fill` for a bar.
+/// An old measurement is only `past`.
+fn load_ink(card: &Card, used: u8, calm: ratatui::style::Color) -> ratatui::style::Color {
+    let tones = theme::tones();
+    load_in(card, used, [calm, tones.warn, tones.err], tones.mute)
+}
+
+fn load_fill(card: &Card, used: u8, calm: ratatui::style::Color) -> ratatui::style::Color {
+    let tones = theme::tones();
+    load_in(card, used, [calm, tones.fills.warn, tones.fills.err], tones.mute)
+}
+
+fn load_in(card: &Card, used: u8, [calm, high, full]: [ratatui::style::Color; 3], past: ratatui::style::Color) -> ratatui::style::Color {
+    match quota::fleet::load(used) {
+        _ if !card.live => past,
+        Load::Calm => calm,
+        Load::High => high,
+        Load::Full => full,
+    }
 }
 
 fn left_in(short: quota::Short, [calm, low, critical]: [ratatui::style::Color; 3]) -> ratatui::style::Color {

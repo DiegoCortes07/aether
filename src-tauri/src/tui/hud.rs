@@ -129,6 +129,13 @@ impl HudModel {
         self
     }
 
+    /// The same model with the machines of the person in the corner of the quotas, while they are what it shows
+    /// (`quota::fleet`). Part of the model, so a change in one of them redraws the frame.
+    pub(super) fn with_machines(mut self, machines: Option<super::quota::fleet::Fleet>) -> Self {
+        self.quota = self.quota.with_machines(machines);
+        self
+    }
+
     /// The quota windows under `LOW_SHARE` (bandeja S2).
     pub(super) fn lows(&self) -> &[Low] { &self.lows }
 

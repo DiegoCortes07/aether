@@ -35,6 +35,7 @@ use crate::collector::{self, Sink};
 use crate::model::AgentEvent;
 use super::balance::Balance;
 use super::hud::{hud_model, HudModel};
+use super::quota::fleet;
 use super::radar::Coverage;
 use super::{FeedKey, Mirror};
 use crate::observer::api::Response;
@@ -184,6 +185,8 @@ pub(super) struct Session {
     balance: Option<Balance>,
     /// The reader of the OpenCode Go subscription's usage, like the balance: only the real session has one.
     opencode_go: Option<Balance<crate::opencode_go_usage::Report>>,
+    /// The machines of the person, asked only while the board shows them; the same.
+    fleet: Option<fleet::Watch>,
     /// The hidden ids the last mirror was read with. The set is shared with the chat's own `Memory` (`tui::assistant`),
     /// so an agent hidden from this client (`/hide`, `d` on the radar, AETHER's `hide_agent`) is in it before the
     /// database is read again: comparing with what the panels last saw is what tells them to read the events again.
@@ -293,6 +296,8 @@ pub(super) fn start_real(root: &DataRoot) -> Session {
     let mut session = start(root, |r| launch_current(r, BUILD_ID, startup::launch_real, &Live::new(r)));
     session.balance = Some(Balance::system());
     session.opencode_go = Some(Balance::opencode_go());
+    // It asks nobody until the person looks at their machines (F8).
+    session.fleet = root.memory_path().parent().map(|data| fleet::Watch::system(data.to_owned()));
     session
 }
 
@@ -340,7 +345,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>> = Arc::default();
     let db_poller = start_db_poller(root.memory_path(), events.clone(), spend.clone());
 
-    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, hidden_seen: Mutex::default(), events_seen: Mutex::new((0, 0)), spend, db_poller, clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, fleet: None, hidden_seen: Mutex::default(), events_seen: Mutex::new((0, 0)), spend, db_poller, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -432,6 +437,7 @@ impl Session {
         hud.with_build(facts.as_ref(), BUILD_ID)
             .with_balance(balance.as_ref())
             .with_spend(&read(&self.spend))
+            .with_machines(self.fleet.as_ref().filter(|_| fleet::showing()).map(fleet::Watch::fleet))
             .shown()
     }
 
@@ -441,6 +447,7 @@ impl Session {
         // The balance reader is not joined (see `balance`): dropping it ends it, and it never writes to the terminal.
         self.balance = None;
         self.opencode_go = None;
+        self.fleet = None;
         if let Some(poller) = &self.db_poller { let _ = poller.tx.send(DbPollCmd::Stop); }
         if let Some(mirror) = &self.mirror { mirror.stop(); }
         if let Some(usage) = &self.usage_mirror { usage.stop(); }

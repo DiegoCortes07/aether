@@ -98,7 +98,8 @@ fn a_live_view_can_follow_and_reopen_the_rolling_tail_before_eof_without_replayi
         "type":"item.completed","item":{"type":"agent_message","text":text}
     }));
     // A small main-log limit forces early eviction; crossing the physical ring also exercises wraparound.
-    let block = format!("{:width$}\n", "{}", width = 256 * 1024 - 1);
+    // A width in the format string stops at 65,535.
+    let block = format!("{{}}{}\n", " ".repeat(256 * 1024 - 3));
     let running = block.repeat(32) + &message("still running");
     let ending = message("last reply") + "{\"type\":\"turn.completed\"}\n";
     let mut cursor = 0;

@@ -5,6 +5,7 @@
 | Quiero… | Empieza por | ¿Sale algo del PC? |
 |---|---|---|
 | Compilar o usar un agente en mi máquina, hablando | [Pídelo en el chat](ask.md): «compila en la nube», «lanza a Claude en la nube para…» | Sí: los commits que muestra la tarjeta, después de tu «sí» |
+| Ver si mis equipos están encendidos, qué tienen y cuánto usan | [**F8**](ask.md#verlo-en-pantalla), en el sitio de las cuotas, o [`/nube`](ask.md#cómo-está-la-máquina) | No: solo consulta la máquina por SSH y, si es de Google, `gcloud` |
 | Ver trabajos y recuperar una descarga | `/compilar` o `/compilar buscar <SHA>`, después `/compilar ver <id>` | No, hasta consultar o recoger |
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Preparar una VM de Google o de otro proveedor | `/equipos instalador`: [un archivo y una línea](vm-installer.md) | No al crear el archivo. Pegar la línea consulta la máquina por SSH |

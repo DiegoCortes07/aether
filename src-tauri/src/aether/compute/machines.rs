@@ -155,6 +155,11 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS compute_machine_caps (
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
            caps_json TEXT NOT NULL DEFAULT '[]'
+         ) STRICT;
+         -- The last that was known of a machine, for when it cannot be asked.
+         CREATE TABLE IF NOT EXISTS compute_machine_vitals (
+           machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+           rented_json TEXT, usage_json TEXT, usage_ms INTEGER, contact_ms INTEGER
          ) STRICT;"
     ).map_err(sql)
 }
@@ -385,7 +390,8 @@ fn no_open_runs(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
 /// Everything someone allowed or a probe reported about the account that was there before.
 fn forget_authorizations(tx: &Transaction<'_>, id: &str, now: i64) -> Result<(), String> {
     for table in ["compute_machine_agent_profiles", "compute_machine_agents", "compute_machine_roles",
-        "compute_machine_projects", "compute_machine_observations", "compute_machine_power", "compute_machine_caps"] {
+        "compute_machine_projects", "compute_machine_observations", "compute_machine_power", "compute_machine_caps",
+        "compute_machine_vitals"] {
         tx.execute(&format!("DELETE FROM {table} WHERE machine_id=?1"), [id]).map_err(sql)?;
     }
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
@@ -669,6 +675,7 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
     tx.execute("DELETE FROM compute_machine_roles WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_projects WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_caps WHERE machine_id=?1", [id]).map_err(sql)?;
+    tx.execute("DELETE FROM compute_machine_vitals WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("UPDATE compute_machines SET pinned_host_key=?2,fingerprint=?3,observed_fingerprint=NULL,state='pairing',
         linux=NULL,x64=NULL,systemd_persistent=NULL,memory_mib=NULL,tools_json='[]',seen_ms=?4,revision=revision+1 WHERE machine_id=?1",
         params![id, key, fingerprint, now_ms]).map_err(sql)?;

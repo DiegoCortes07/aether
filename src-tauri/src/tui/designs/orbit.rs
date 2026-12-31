@@ -143,8 +143,17 @@ fn render_column(frame: &mut Frame, view: &View) {
             frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), row);
         }
     }
+    if let Some(names) = names(column) {
+        frame.render_widget(Paragraph::new(quota::fleet::tabs(view.quota.machines.is_some(), usize::from(names.width))), names);
+    }
     let used = render_quotas(frame, view, below + 3);
     render_monitor(frame, column, u16::try_from(i32::from(column.height) - used - 1).unwrap_or(0));
+}
+
+/// The names of what the corner can show, in the row of air over the quotas.
+pub(super) fn names(column: Rect) -> Option<Rect> {
+    if column.height <= 1 { return None; }
+    cells_of(column, INSET, globe(column).below + 2, i32::from(column.width) - 2 * INSET, 1)
 }
 
 /// Every quota window from `from`, using the shared rail layout. If the column cannot show them all, the last visible
@@ -153,8 +162,11 @@ fn render_quotas(frame: &mut Frame, view: &View, from: i32) -> i32 {
     let column = view.p.quota;
     let inset = (INSET as u16).min(column.width / 2);
     let body = Rect::new(column.x + inset, column.y, column.width.saturating_sub(inset * 2), column.height);
-    let mut rows = view.quota.orbit_lines(usize::from(body.width));
     let available = (i32::from(body.height) - from).max(0) as usize;
+    let mut rows = match &view.quota.machines {
+        Some(machines) => machines.column(usize::from(body.width), available),
+        None => view.quota.orbit_lines(usize::from(body.width)),
+    };
     if rows.len() > available { rows.retain(|line| line.width() > 0); }
     let visible = if rows.len() > available { available.saturating_sub(1) } else { rows.len() };
     let overflow = rows.len().saturating_sub(visible);

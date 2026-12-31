@@ -115,6 +115,37 @@ pub(in crate::tui) fn flag(sheet: &mut Sheet, cx: i32, ground: i32, colour: Colo
     for (x, y) in (0..6).flat_map(|x| (0..3).map(move |y| (x, y))) { sheet.px(cx + 1 + x, top - tall + 1 + y, colour, 1.0); }
 }
 
+/// The rack of a machine, whose left wall is at the column `x`: its processor, its memory and its disk are three columns
+/// of light, each as high as the share of it in use, and `lamp` is the light of its state over them. A column that
+/// nobody measured stays dark.
+pub(in crate::tui) fn rack(sheet: &mut Sheet, x: i32, ground: i32, columns: [Option<(f64, Color)>; 3], lamp: Color) {
+    let (_, tones) = dress();
+    let metal = metal(tones);
+    let tall = TANK_PIXELS.min(ground - 2).max(4);
+    let top = ground - tall;
+    for py in top..ground {
+        for col in 0..TANK_COLS {
+            let wall = col == 0 || col == TANK_COLS - 1 || py == top || py == ground - 1;
+            let colour = if wall {
+                mix(metal, WHITE, if col < 2 { 0.25 } else { 0.0 })
+            } else {
+                // The columns are at 1, 3 and 5, with the dark between them.
+                let column = columns[(col / 2).min(2) as usize].filter(|_| col % 2 == 1);
+                let lit = column.filter(|(share, _)| {
+                    let height = (f64::from(tall - 2) * share.clamp(0.0, 1.0)).round() as i32;
+                    ground - 1 - py <= height.max(i32::from(*share > 0.0))
+                });
+                match lit {
+                    Some((_, tone)) => mix(tone, WHITE, 0.1),
+                    None => mix(tones.sunk, metal, if col % 2 == 1 { 0.3 } else { 0.12 }),
+                }
+            };
+            sheet.px(x + col, py, colour, 1.0);
+        }
+    }
+    for col in 2..TANK_COLS - 2 { sheet.px(x + col, top, lamp, 1.0); }
+}
+
 /// A tank whose left wall is at the column `x`, `left` (0 to 1) full of `tone`; empty when nobody could read it.
 pub(in crate::tui) fn tank(sheet: &mut Sheet, x: i32, ground: i32, left: Option<f64>, tone: Color) {
     let (_, tones) = dress();

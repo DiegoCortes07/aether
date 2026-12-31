@@ -33,6 +33,10 @@ let candidates = machines::eligible(
 
 La referencia `identity_file_ref` se valida como ruta local absoluta y se almacena como texto. Este módulo no comprueba si existe, no la abre y no busca claves del agente SSH. El pin y el fingerprint solo contienen la clave pública del host; no se acepta material privado.
 
+## Última ficha conocida
+
+`compute_machine_vitals` guarda por cuenta lo último que dijo Google de su VM, la última medida de uso con su hora y el último contacto. La escribe `/nube` después de preguntar; `/equipos` solo la lee. No decide dónde se trabaja ni concede nada, no guarda la dirección y se borra si la cuenta pasa a tener otra clave de servidor. Véase [qué muestra](ask.md#cómo-está-la-máquina).
+
 ## Estados y retención
 
 `pairing → active` requiere una sonda con pin coincidente y persistencia systemd confirmada. `active → paused → active` es explícito. Una huella distinta lleva a `blocked`; confirmar un pin nuevo regresa a `pairing`. La baja pasa por `removing → removed` durable. No se borran registros de máquinas ni filas de auditoría de permisos; al iniciar la baja se revocan los permisos locales vigentes. La confirmación queda ligada a la revisión y huella exactas y rechaza todo intento enviado, activo o incierto dirigido a la máquina. Una propuesta local sin confirmar no bloquea la baja: ya no puede enviarse tras revocar sus permisos. Si el proceso se interrumpe entre ambas transiciones, la baja confirmada se puede reanudar desde `removing`; la transición final vuelve a comprobar el trabajo pendiente dentro de una transacción. Es una operación del registro local, no apaga la VM ni cambia cuentas, revoca claves o limpia archivos remotos. El operador debe inspeccionar esos elementos por separado.

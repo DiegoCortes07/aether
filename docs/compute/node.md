@@ -35,6 +35,7 @@ Los ejemplos siguientes son las peticiones interiores. El límite de 1 MiB inclu
 | `cancel` | `run`, `attempt`, `epoch`, `mode: "stop"`, `grace_s` (1–300) | `stopping`, `refused` o `uncertain` |
 | `sources` | `project`, `commits` (de 1 a 64 SHA completos) | cuáles tiene el espejo (`mirror`) y cuáles se recibieron ya (`sent`) |
 | `log` | `run`, `attempt`, `epoch`, `spec_sha` | el final del registro de un intento terminado |
+| `usage` | ninguno | qué tiene la máquina y cuánto usa ahora |
 
 Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Run` tal como los congela el cliente. `spec_sha` es SHA-256 hexadecimal minúsculo de los bytes UTF-8 de ese string. `approval` conserva el JSON de `aether_run::Approval`; su `binding` debe coincidir con proyecto, SHA completo de commit, destino, huella de receta y límites del permiso. El cliente calcula `recipeSha` con `aether_run::sha256(&serde_json::to_vec(&run.recipe)?)` para compartir la serialización del contrato.
 
@@ -44,7 +45,9 @@ Todas incluyen `v: 1`. `spec` es un string con los bytes JSON de `aether_run::Ru
 
 `log` devuelve como mucho 256 KiB, en líneas completas y sin caracteres de control, y `cut` dice si falta el principio. Es texto del proyecto y de sus herramientas: puede contener cualquier cosa que imprimieran, no prueba el resultado y el cliente lo muestra como cita. Exige la identidad completa del intento, su recibo final y el permiso vigente.
 
-`hello` anuncia ambas capacidades. Un nodo anterior no las tiene y el resto del protocolo no cambia.
+`usage` existe en las dos cuentas y solo lee. Mide la CPU entre dos lecturas de `/proc/stat` separadas 300 ms; el resto sale de `/proc/meminfo`, del volumen donde la cuenta guarda su trabajo, de `/etc/os-release` y del reloj de arranque. Devuelve `machine` y, si se pudieron leer, `os`, `cpus`, `cpu_percent`, `memory_mib`, `memory_free_mib`, `disk_mib`, `disk_free_mib`, `up_ms` y `stops_ms`. Un dato que no se pudo leer falta; nunca es cero. No ejecuta los agentes, así que contesta aunque estén trabajando.
+
+`hello` anuncia las tres capacidades. Un nodo anterior no las tiene y el resto del protocolo no cambia. El cliente no envía `usage` a un nodo que no la anunció.
 
 ## Inicio y recuperación
 

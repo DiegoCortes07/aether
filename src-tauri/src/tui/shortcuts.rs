@@ -110,6 +110,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Alt+1…5", RADAR_Y_ENTRADA, "Riel: Conversación, Concentración, Supervisión, Lectura o Desarrollo"),
     row("F7", RADAR_Y_ENTRADA, "Riel: Concentración, solo la conversación, a toda la pantalla; otra vez (o Alt+2), vuelve a las columnas que tenías"),
     row("Alt+[ / Alt+]", RADAR_Y_ENTRADA, "Riel: plegar o restaurar izquierda / derecha; arrastra los separadores para ajustar"),
+    row("F8", RADAR_Y_ENTRADA, "en el sitio de las cuotas, ver tus equipos (este PC y tus máquinas: si están encendidos, CPU, memoria y disco); otra vez, las cuotas"),
     row("F4", ENTRADA, "alternar Órbita: general, agente y memoria"),
     row("F6", ENTRADA, "leer código; Tab cambia de bloque, F2 numera, z pliega, F11 amplía, Ctrl+C copia y Esc cierra"),
     row("←", ENTRADA, "con entrada vacía, abrir, recorrer o cerrar la actividad de integración"),

@@ -11,6 +11,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Entregar una sola rama con reparación automática | «integra mi rama en main desde la VM, prueba y compila Windows y Linux con hasta 2 reparaciones de Codex» |
 | Elegir dónde compilar | «compila el proyecto» |
 | Pasar todas las pruebas | «pasa las pruebas en la VM» |
+| Ver si la VM está encendida, qué tiene y cuánto usa | **F8** ([en pantalla](#verlo-en-pantalla)), `/nube` ([qué muestra](#cómo-está-la-máquina)) o «¿está encendida mi VM?» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
 | Ver qué quedó en este PC sin reconectar | «¿Qué trabajos de la VM tengo en este PC?» y luego «¿Dónde están los archivos de la VM 1234abcd?» |
@@ -20,6 +21,60 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Preparar, encender, reconectar o actualizar la máquina (automático con `gcloud` o script) | «prepara la máquina de la nube» / «actualiza la VM con gcloud» |
 
 Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
+
+## Cómo está la máquina
+
+`/nube` empieza por una ficha de cada máquina y sigue con sus cuentas y los trabajos del proyecto. Solo consulta: no enciende, apaga ni cambia nada.
+
+```text
+Máquinas
+«aether-lab» · encendida desde hace 5 h 12 min · se apaga sola a las 23:40
+Equipo: e2-standard-8 · 8 vCPU · 32 GB de memoria · disco de 100 GB · Debian GNU/Linux 13 (trixie) · us-central1-f
+Uso ahora: CPU 12 % · memoria 6,1 de 31,3 GB (19 %) · disco 45 de 98 GB (53 GB libres)
+- lab-agente · Claude, Codex · responde
+- nube-compila · compila y prueba · responde
+```
+
+| Dato | Quién lo dice |
+|---|---|
+| Encendida, apagada o arrancando; tipo, vCPU, memoria y disco contratados; zona | Google, con `gcloud` en este PC. Solo se le pregunta si tienes una máquina registrada como `google` |
+| CPU, memoria y disco en uso, sistema y tiempo encendida | La propia máquina, por SSH, en ese momento. El disco es el volumen donde la cuenta guarda su trabajo |
+
+- **Lo que nadie sabe se dice.** Si Google no contesta y la máquina tampoco, no se sabe si está encendida. Un dato que falta no se muestra como cero.
+- **Apagada o sin contacto**, se muestra el último uso medido y hace cuánto se midió. Una VM apagada no usa CPU ni memoria, pero su disco puede seguir costando.
+- **Encendida sin contestar** es distinto de apagada. Si Google le dio otra dirección, «prepara la máquina de la nube» la vuelve a vincular.
+- **El uso necesita el programa de la máquina actualizado.** Con uno anterior, la ficha lo avisa: pide «actualiza la VM».
+- Las otras VM de ese proyecto de Google solo se nombran. La dirección de la máquina no se muestra ni se da al modelo.
+
+`/equipos` enseña lo último que se supo, sin preguntar a nadie.
+
+### Verlo en pantalla
+
+**F8** cambia las cuotas por tus equipos: este PC, tus máquinas vinculadas y, debajo, las otras VM de ese proyecto de Google. Otra vez **F8** devuelve las cuotas. También sirve un clic en **CUOTAS** o **EQUIPOS** (Riel y Órbita), en el título del panel (clásica), o escribir `/cuotas equipos` y `/cuotas ver`.
+
+```text
+CUOTAS  EQUIPOS               F8
+▣ Este PC            ● encendido
+CPU   ▁▁▂▃▅▇▅▃▂▂▃▂▁▂▃        34%
+RAM   ━━━━━━━────────   14/32 GB
+Disco ━━━━━━━━━━━──── 352/477 GB
+Windows · 16 CPU
+
+▤ aether-lab         ● encendida
+CPU   ▁▁▁▁▂▂▁▁▁▁▃▂▁▁▂        12%
+RAM   ━━━────────────  6,1/31 GB
+Disco ━━━━━━━────────   45/98 GB
+e2-standard-8 · 8 vCPU
+Debian GNU/Linux 13 (trixie)
+desde hace 5 h
+```
+
+- **Las barras son lo que está en uso**, al revés que en las cuotas, donde son lo que queda. Desde el 75 % pasan a ámbar y desde el 90 %, a rojo. La CPU se dibuja en el tiempo, con lo más reciente a la derecha.
+- **El estado va con su palabra:** `●` encendida, `○` apagada o suspendida, `◐` arrancando o deteniéndose, `◆` encendida sin contestar o con otra dirección, `◌` consultando, `◇` sin respuesta.
+- **Una medida antigua se ve apagada** y dice cuándo se tomó. Una máquina apagada no lleva barras.
+- **Solo pregunta mientras lo miras.** Este PC se mide cada 2 segundos y las máquinas, cada 20, o cada minuto si no hay ninguna encendida. A Google se le pregunta cada 5 minutos, y antes si una máquina deja de contestar. Al volver a las cuotas, plegar la columna o pasar 30 minutos sin tocar Aether, deja de preguntar.
+- Mirar no enciende la máquina ni retrasa la hora a la que se apaga sola. Aether siempre se abre con las cuotas: la elección no se guarda.
+- Con poco espacio, cada equipo queda en una línea con su CPU y su memoria. El resto está en `/nube`.
 
 ## Antes del «sí»
 

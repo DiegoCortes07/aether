@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::aether::compute) mod inventory;
 pub(in crate::aether::compute) mod restart;
 
 /// Audit / background-process kind for `gcloud`-driven VM lifecycle actions.

@@ -152,17 +152,19 @@ enum Request {
     Answer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "sources")]
     Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
+    #[serde(rename = "usage")]
+    Usage { v: u8, rid: u64 },
 }
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
-        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
+        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } | Self::Usage { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
-        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
+        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } | Self::Usage { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -197,7 +199,7 @@ impl AgentNode {
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
             aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
             aether_run::agent::CONCURRENCY_CAPABILITY,
-            aether_run::deliver::REPAIR_CAPABILITY];
+            aether_run::deliver::REPAIR_CAPABILITY, aether_run::usage::CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -228,6 +230,7 @@ impl AgentNode {
                 }),
                 Err(_) => failure(rid, "denied", "state_changed"),
             },
+            Request::Usage { .. } => super::usage::reply(rid, &self.policy.machine, &self.root),
             Request::Probe { .. } => {
                 // An agent that does not answer, or is not the approved version, is not offered.
                 // Probe every configured CLI concurrently so a slow tool (e.g. gentle-shell) does not serialize the rest.
