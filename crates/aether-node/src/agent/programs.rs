@@ -195,7 +195,7 @@ fn arguments(
     Ok(args)
 }
 
-const BUILD_GUIDANCE: &str = "Aether: elegir un agente en la VM no autoriza una compilación. Si hace falta compilar sin destino explícito, pregunta en tu respuesta «¿Llevo la compilación a la nube?» y ofrece también el PC o cancelar. Espera la decisión del usuario en Aether. Respeta los permisos del proyecto y no inicies otro trabajo por tu cuenta.";
+const BUILD_GUIDANCE: &str = "Aether: ya estás en la nube, dentro de la máquina virtual y del checkout de este encargo. Es obligatorio: compila y ejecuta las pruebas pertinentes aquí para completar el trabajo; no preguntes dónde compilar ni esperes otra elección de destino. Al cerrar, informa los comandos que realmente ejecutaste y sus resultados, o el bloqueo concreto; no presentes como hecho el trabajo que no ejecutaste. Respeta las restricciones explícitas, la política del proyecto y las aprobaciones que sigan aplicando. No inicies otros trabajos por tu cuenta.";
 
 /// Non-interactive guidance for automated Cloud Delivery repair rounds (`AgentSpec::repair == true`).
 const REPAIR_GUIDANCE: &str = "Aether: esta es una ronda automática de reparación no interactiva. Aplica únicamente el arreglo mínimo y exacto en los archivos del checkout para resolver el fallo descrito y termina sin hacer preguntas ni esperar respuesta del usuario. No lances compilaciones ni otros trabajos por tu cuenta: Aether volverá a compilar y verificar automáticamente al cerrar este turno.";

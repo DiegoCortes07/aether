@@ -835,7 +835,11 @@ impl Aether {
     /// The task someone wrote for an agent. One that only points to a handoff of this PC takes its text along, because no
     /// path of this PC opens in the machine.
     fn cloud_task(&self, agent: Option<&str>, task: &str) -> Result<Work, String> {
-        let Some((mission, said)) = handoff_pointer(task_without_closing_instruction(task)) else { return Work::agent(agent, task) };
+        let Some((mission, said)) = handoff_pointer(task_without_closing_instruction(task)) else {
+            // The local task closer asks where to build. Keep any web policy before it.
+            let task = task.strip_suffix(crate::aether::edit::handoff::TASK_DONE_INSTRUCTION).unwrap_or(task);
+            return Work::agent(agent, task);
+        };
         // Only the handoff of a mission AETHER launched is read, as `mission_handoff` does.
         let known = self.missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|m| m.request.id == mission)
             || self.assistant.memory().is_some_and(|memory| memory.mission_briefs().iter().any(|saved| saved.id == mission));

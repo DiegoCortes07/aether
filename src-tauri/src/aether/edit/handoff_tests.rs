@@ -617,6 +617,9 @@ fn a_handoff_for_another_machine_keeps_the_brief_and_names_no_place_of_this_pc()
         "sin crear ramas ni hacer commits", "No integres ni publiques nada: de eso se encarga el usuario."] {
         assert!(there.contains(text), "«{text}» is missing in {there}");
     }
+    assert!(there.contains("Ya estás en la nube"), "{there}");
+    assert!(there.contains("compila y ejecuta las pruebas pertinentes"), "{there}");
+    assert!(!there.contains("pregunta dónde compilar"), "{there}");
     for text in [r"C:\Work", "aether/login-1a2b3c", "aether/cache-de-sesion", "RAMA LISTA PARA INTEGRAR", "Haz commit", "## build_location", RELATED_INTRO] {
         assert!(here.contains(text) && !there.contains(text), "«{text}» only means something in this PC: {there}");
     }
@@ -659,7 +662,10 @@ fn a_stored_handoff_is_read_again_for_another_machine_after_what_changes_there()
     assert_eq!(name, "Arreglar el login");
     let (first, stored) = brief.split_once("\n\n---\n\n").unwrap();
     assert_eq!(stored, built.markdown());
-    for text in ["en otra máquina", "sin crear ramas ni hacer commits", "el usuario añadió: empieza por las pruebas"] { assert!(first.contains(text), "{text}: {first}"); }
+    for text in ["en otra máquina", "build_location", "sin crear ramas ni hacer commits", "Ya estás en la nube",
+        "compila y ejecuta las pruebas pertinentes", "el usuario añadió: empieza por las pruebas"] {
+        assert!(first.contains(text), "{text}: {first}");
+    }
     assert_eq!(danger(&brief), Danger::None);
     assert!(!store.for_cloud("abc123", "").unwrap().1.contains("el usuario añadió"));
 

@@ -126,7 +126,8 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
         let sent = String::from_utf8(input(profile, "Fix \"it\"", None, false)).unwrap();
         let expected = format!("Fix \"it\"\n\n{BUILD_GUIDANCE}");
-        assert!(expected.contains("¿Llevo la compilación a la nube?"));
+        assert!(expected.contains("ya estás en la nube"));
+        assert!(expected.contains("compila y ejecuta las pruebas pertinentes"));
         if profile == "agy" {
             assert_eq!(sent.matches('\n').count(), 1);
             assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":expected}}));
@@ -145,6 +146,9 @@ fn every_agent_receives_the_whole_handoff_and_not_its_short_name() {
             serde_json::from_str::<Value>(&sent).unwrap()["message"]["content"].as_str().unwrap().to_owned()
         } else { sent };
         assert_eq!(text, format!("{HANDOFF_LEAD}\n\n{brief}\n\n{BUILD_GUIDANCE}"), "{profile}");
+        assert!(text.contains("ya estás en la nube"), "{profile}");
+        assert!(text.contains("compila y ejecuta las pruebas pertinentes"), "{profile}");
+        assert!(!text.contains("¿Llevo la compilación a la nube?"), "{profile}");
         assert!(!text.contains("Nombre corto"), "{profile}");
     }
 }

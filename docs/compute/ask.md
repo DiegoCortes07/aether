@@ -25,7 +25,7 @@ Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]`
 
 Si eliges **Máquina virtual** en el [selector de lanzamiento](launch-location.md), **Enter lanza** autoriza ese envío sin otro «sí». Si pides el envío directamente en el chat, Aether muestra la tarjeta de `cloud_machine` antes de enviarlo.
 
-Elegir dónde trabaja el agente no decide [dónde se compila](build-location.md). Si no lo indicas, Aether ofrece **Compila en mi PC**, **Compila en la nube (VM)** o **Cancelar (no compilar)**. Una respuesta no cambia la política del proyecto ni aprueba las operaciones posteriores.
+Elegir dónde trabaja el agente no decide [dónde se compila](build-location.md) cuando el agente trabaja en este PC. En ese caso, si no indicas destino, Aether ofrece **Compila en mi PC**, **Compila en la nube (VM)** o **Cancelar (no compilar)**. El agente enviado a la VM ya está en la nube: debe compilar y ejecutar las pruebas pertinentes en su checkout sin preguntar por otro destino. Una respuesta no cambia la política del proyecto ni aprueba operaciones posteriores.
 
 La tarjeta muestra el commit, cuánto código sale de este PC y el límite de tiempo. Si es un agente, también su modelo, su sesión y la tarea completa. Si lleva un [handoff](../aether-handoffs.md#en-la-máquina-virtual), muestra su tamaño y el texto entero que se envía.
 

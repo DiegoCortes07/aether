@@ -242,6 +242,14 @@ fn task_picker(h: &Harness, cloud: &Cloud, task: &str) -> crate::aether::LaunchS
 }
 
 #[test]
+fn a_plain_vm_task_drops_the_local_closing_instruction_but_not_the_web_policy() {
+    let (h, _, _) = rig();
+    let task = format!("Revisa el parser {}", Policy::No.notice(""));
+    let local = format!("{task} {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert_eq!(h.aether.cloud_task(Some("claude"), &local).unwrap(), Work::agent(Some("claude"), &task).unwrap());
+}
+
+#[test]
 fn only_the_final_vm_choice_sends_the_plain_task() {
     let (h, cloud, _) = rig();
     cloud.states.set(vec![(0, "completed")]);
