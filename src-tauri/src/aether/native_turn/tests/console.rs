@@ -129,3 +129,70 @@ fn native_console_first_use_never_overrides_a_saved_denial_or_enables_automation
     r.memory.autonomy_emergency_stop(5).unwrap();
     assert!(!chat.edits_enabled() && !chat.project_edits_enabled(&project));
 }
+
+#[test]
+fn native_console_resumes_same_folder_cursor_and_isolates_other_folders_and_plain_turns() {
+    struct ResumeProbe {
+        resumes: Mutex<Vec<(Option<String>, bool, Option<PathBuf>)>>,
+    }
+
+    impl NativeRunner for ResumeProbe {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected chat session binding");
+        }
+
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _ = Mcp::open(&req.mcp_config).names();
+            self.resumes.lock().unwrap().push((
+                session.resume.clone(),
+                session.console_resumable,
+                session.console.as_ref().map(|a| a.folder().to_path_buf()),
+            ));
+            let next_id = session.resume.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            session.observe(&next_id);
+            answer("ok")
+        }
+    }
+
+    let (r, _) = saved_chat();
+    let chat = &r.aether;
+    chat.assistant.set_terminals(Arc::new(NoTerminals));
+    let _console = chat.console_events();
+    chat.set_edits_enabled(true).unwrap();
+
+    let repo_a = dispatch::worktree_tests::temp_repo();
+    let folder_a = workspace::real_path(&repo_a.repo).unwrap();
+    let repo_b = dispatch::worktree_tests::temp_repo();
+    let folder_b = workspace::real_path(&repo_b.repo).unwrap();
+    r.memory.aether_add_root(&repo_a.root.to_string_lossy(), 1).unwrap();
+    r.memory.aether_add_root(&repo_b.root.to_string_lossy(), 2).unwrap();
+
+    let probe = Arc::new(ResumeProbe { resumes: Mutex::new(Vec::new()) });
+    let runner: Arc<dyn NativeRunner> = probe.clone();
+    chat.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+
+    // Turn 1 plain turn before any folder is bound -> non-console session.
+    chat.say("Hola, ¿cómo estás?").unwrap();
+    // Turn 2 in folder A -> fresh console-resumable session (must not inherit plain cursor).
+    chat.say(&format!("Revisa el estado en {}", folder_a.display())).unwrap();
+    // Turn 3 in same folder A -> resumes Turn 2's console-scoped cursor.
+    chat.say(&format!("Dime el commit actual en {}", folder_a.display())).unwrap();
+    // Turn 4 in different folder B -> fresh cursor (never inherits folder A).
+    chat.say(&format!("Revisa el estado en {}", folder_b.display())).unwrap();
+    // Turn 5 plain turn after disabling edits -> non-console session (never inherits console cursor).
+    chat.set_edits_enabled(false).unwrap();
+    chat.say("Hola, resume lo anterior.").unwrap();
+
+    let seen = probe.resumes.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5);
+    assert!(seen[0].0.is_none() && !seen[0].1 && seen[0].2.is_none(),
+        "initial plain turn must not attach console: {seen:?}");
+    assert!(seen[1].0.is_none() && seen[1].1 && seen[1].2.as_deref() == Some(folder_a.as_path()),
+        "first console turn in folder A must not inherit plain cursor: {seen:?}");
+    assert!(seen[2].0.is_some() && seen[2].1 && seen[2].2.as_deref() == Some(folder_a.as_path()),
+        "same console folder must resume its cursor: {seen:?}");
+    assert!(seen[3].0.is_none() && seen[3].1 && seen[3].2.as_deref() == Some(folder_b.as_path()),
+        "switching to another console folder must invalidate prior cursor: {seen:?}");
+    assert!(seen[4].0.is_none() && !seen[4].1 && seen[4].2.is_none(),
+        "plain turn without console grant must not inherit a console cursor: {seen:?}");
+}

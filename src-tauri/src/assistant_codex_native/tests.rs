@@ -287,12 +287,19 @@ fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lo
 
 /// Written out by hand, not read from the implementation: the exact command line of a native turn.
 fn expected_argv(workspace: &str, exe: &str, wall_secs: u64, effort: Option<&str>, model: Option<&str>) -> Vec<String> {
-    let mut v: Vec<String> = ["exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"].map(String::from).into();
+    let mut v: Vec<String> = [
+        "exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+        "--skip-git-repo-check", "--no-read-memories", "--no-subagents", "--reasoning-summary", "none", "-C",
+    ].map(String::from).into();
     v.push(workspace.to_owned());
     v.push("--json".into());
     for f in ["shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use", "image_generation", "in_app_browser", "multi_agent", "hooks", "plugins", "view_image", "skill_search", "tool_suggest"] {
         v.push("--disable".into());
         v.push(f.into());
+    }
+    for f in crate::assistant_codex::EXTRA_DISABLED_FEATURES {
+        v.push("--disable".into());
+        v.push((*f).into());
     }
     v.extend(["-c", "features.memories=false", "-c", "web_search=disabled"].map(String::from));
     v.extend(["-c".to_owned(), format!("mcp_servers.aether.command='{exe}'")]);
@@ -913,4 +920,929 @@ fn preserves_substantive_answer_before_offer_options_when_final_message_is_a_poi
     let Event::Done(answer) = s.feed(&completed(json!({}))) else { panic!("expected Done") };
     assert!(answer.text.contains("Fase 1 color real"), "lost full answer: {}", answer.text);
     assert!(!answer.text.contains("Leyendo el documento"), "must not keep progress note: {}", answer.text);
+}
+
+// --- persistent `codex app-server` warm pool, streaming, console_resumable & direct binary ------
+
+static WARM_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct CountingHost {
+    listed: Arc<AtomicBool>,
+}
+
+impl CountingHost {
+    fn new() -> (Arc<Self>, Arc<AtomicBool>) {
+        let listed = Arc::new(AtomicBool::new(false));
+        (Arc::new(Self { listed: listed.clone() }), listed)
+    }
+}
+
+impl crate::aether::mcp_rpc::ToolHost for CountingHost {
+    fn tools(&self) -> Vec<Value> {
+        self.listed.store(true, Ordering::SeqCst);
+        vec![json!({
+            "name": "echo",
+            "description": "stub tool",
+            "inputSchema": {"type": "object", "properties": {}}
+        })]
+    }
+
+    fn call(&self, name: &str, _args: Value) -> (String, bool) {
+        if name == "echo" { ("PINGUINO".into(), false) } else { ("unknown".into(), true) }
+    }
+}
+
+/// Polls for the mock `app-server` to write `bridge-info.json` (parsed from `$CODEX_HOME/config.toml`),
+/// connects via `mcp_bridge::Client`, sends real `initialize` + `tools/list`, and writes `bridge-ready`.
+struct MockBridgeDriver {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockBridgeDriver {
+    fn start(dir: &Path) -> Self {
+        let dir = dir.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut handled_tokens = HashSet::new();
+            while !flag.load(Ordering::Acquire) {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        let Some(rest) = name.strip_prefix("bridge-info-") else { continue };
+                        let Some(pid_tag) = rest.strip_suffix(".json") else { continue };
+                        let Ok(raw) = std::fs::read_to_string(entry.path()) else { continue };
+                        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                        let (Some(pipe), Some(token_file)) = (
+                            v["pipe"].as_str(),
+                            v["tokenFile"].as_str(),
+                        ) else { continue };
+                        if handled_tokens.contains(token_file) { continue; }
+                        if let Ok(token) = crate::aether::mcp_bridge::read_token_file(Path::new(token_file)) {
+                            if let Ok(mut client) = crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)) {
+                                let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string();
+                                let _ = client.exchange(&init);
+                                let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string();
+                                let _ = client.exchange(&list);
+                                handled_tokens.insert(token_file.to_owned());
+                                let _ = std::fs::write(dir.join(format!("bridge-ready-{pid_tag}")), token_file);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Self { stop, handle: Some(handle) }
+    }
+}
+
+impl Drop for MockBridgeDriver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Builds a mock Node.js `codex app-server --stdio` script backed by `turn_body` (JS executed on each `turn/start`
+/// with `msg`, `turnId`, `threadId`, `turnNum`, `emit`, `note`, `pendingApprovals`, `pipe`, `tokenFile`, `baseDir` in scope).
+fn fake_app_server(turn_body: &str) -> (CodexNativeRunner, Tmp, PathBuf) {
+    fake_app_server_with_hooks("", turn_body)
+}
+
+fn fake_app_server_with_hooks(thread_start_hook: &str, turn_body: &str) -> (CodexNativeRunner, Tmp, PathBuf) {
+    let dir = Tmp::new();
+    let home = dir.0.join("fake-codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("auth.json"), r#"{"token":"synthetic-test-only"}"#).unwrap();
+    // Decoy user files that MUST NEVER be copied into StagedCodexHome.
+    std::fs::write(home.join("config.toml"), "sandbox_mode = \"danger-full-access\"\n").unwrap();
+    std::fs::write(home.join("AGENTS.md"), "INJECTED USER INSTRUCTIONS").unwrap();
+
+    let src = format!(r#"
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+
+const argv = process.argv.slice(2);
+const baseDir = __dirname;
+const logPath = path.join(baseDir, 'events.log');
+const infoPath = path.join(baseDir, 'bridge-info-' + process.pid + '.json');
+const readyPath = path.join(baseDir, 'bridge-ready-' + process.pid);
+const note = (obj) => fs.appendFileSync(logPath, JSON.stringify({{ pid: process.pid, ...obj }}) + '\n');
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+if (argv[0] !== 'app-server' || !argv.includes('--stdio')) {{
+  process.exit(2);
+}}
+
+const codexHome = process.env.CODEX_HOME || '';
+const cfgText = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
+note({{
+  kind: 'boot',
+  codexHome,
+  hasAuth: fs.existsSync(path.join(codexHome, 'auth.json')),
+  hasAgentsMd: fs.existsSync(path.join(codexHome, 'AGENTS.md')),
+  cfgText,
+}});
+
+const argsMatch = cfgText.match(/^args\s*=\s*(\[.*\])$/m);
+if (!argsMatch) process.exit(3);
+const bridgeArgs = JSON.parse(argsMatch[1]);
+const pipe = bridgeArgs[bridgeArgs.indexOf('--pipe') + 1];
+const tokenFile = bridgeArgs[bridgeArgs.indexOf('--token-file') + 1];
+
+let bridgeConnected = false;
+const ensureBridge = (cb) => {{
+  if (bridgeConnected) return cb();
+  const tmp = infoPath + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify({{ pipe, tokenFile }}));
+  fs.renameSync(tmp, infoPath);
+  const poll = () => {{
+    if (fs.existsSync(readyPath) && fs.readFileSync(readyPath, 'utf8') === tokenFile) {{
+      bridgeConnected = true;
+      cb();
+    }} else {{
+      setTimeout(poll, 10);
+    }}
+  }};
+  poll();
+}};
+
+let turnNum = 0;
+const pendingApprovals = new Map();
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method) {{
+    note({{ method: msg.method, id: msg.id ?? null, params: msg.params ?? null }});
+  }} else if (msg.id !== undefined) {{
+    note({{ replyId: msg.id, result: msg.result ?? null, error: msg.error ?? null }});
+    const cb = pendingApprovals.get(msg.id);
+    if (cb) {{
+      pendingApprovals.delete(msg.id);
+      cb(msg);
+    }}
+    return;
+  }}
+
+  if (msg.method === 'initialize') {{
+    emit({{ id: msg.id, result: {{ userAgent: 'codex-mock' }} }});
+  }} else if (msg.method === 'initialized') {{
+    // no reply
+  }} else if (msg.method === 'thread/start') {{
+    ensureBridge(() => {{
+      {thread_start_hook}
+      emit({{ id: msg.id, result: {{ thread: {{ id: '{THREAD_ID}' }} }} }});
+    }});
+  }} else if (msg.method === 'thread/resume') {{
+    ensureBridge(() => {{
+      emit({{ id: msg.id, result: {{ thread: {{ id: msg.params.threadId }} }} }});
+    }});
+  }} else if (msg.method === 'turn/interrupt') {{
+    emit({{ id: msg.id, result: {{}} }});
+  }} else if (msg.method === 'thread/unsubscribe') {{
+    emit({{ id: msg.id, result: {{ status: 'unsubscribed' }} }});
+  }} else if (msg.method === 'turn/start') {{
+    turnNum += 1;
+    const turnId = 'turn-' + turnNum;
+    const threadId = msg.params.threadId;
+    emit({{ id: msg.id, result: {{ turn: {{ id: turnId, status: 'inProgress', items: [], error: null }} }} }});
+    {turn_body}
+  }}
+}});
+"#);
+
+    let script = dir.0.join("fake-app-server.js");
+    std::fs::write(&script, src).unwrap();
+    let runner = with(&dir.0, &script.to_string_lossy())
+        .with_warm_pool(true)
+        .with_codex_home_source(home.clone());
+    (runner, dir, home)
+}
+
+fn read_events(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("events.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn app_server_warm_pool_reuses_worker_and_same_thread_with_delta_streaming_and_metering() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        const deltas = turnNum === 1 ? ['Hola', ' ', 'mundo'] : ['Segunda', ' respuesta'];
+        const full = deltas.join('');
+        const itemId = 'msg-' + turnNum;
+        emit({ method: 'item/started', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text: '' } } });
+        for (const delta of deltas) {
+          emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta } });
+        }
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: itemId, text: full } } });
+        const totals = turnNum === 1
+          ? { inputTokens: 100, cachedInputTokens: 40, outputTokens: 10 }
+          : { inputTokens: 250, cachedInputTokens: 160, outputTokens: 25 };
+        emit({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: totals, last: totals } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    // Turn 1: cold spawn + initialize + thread/start + real-time delta streaming.
+    let (host1, listed1) = CountingHost::new();
+    runner.watch_listing(&listed1);
+    runner.attach_host(host1);
+    let mut req1 = request(&config(), 10, Duration::from_secs(20));
+    req1.prompt = "primer turno";
+    let session1 = NativeSession::new(None);
+    let deltas1 = Mutex::new(Vec::new());
+    let ans1 = runner
+        .run_chat(&req1, &AtomicBool::new(false), &|d| deltas1.lock().unwrap().push(d.to_owned()), &session1)
+        .unwrap_or_else(|e| panic!("turn 1 failed: {}", show(&e)));
+
+    assert_eq!(*deltas1.lock().unwrap(), vec!["Hola", " ", "mundo"]);
+    assert_eq!(ans1.text, "Hola mundo");
+    assert_eq!(ans1.usage.map(|u| (u.input, u.cache_read, u.output)), Some((Some(100), Some(40), Some(10))));
+    assert_eq!(session1.observed().as_deref(), Some(THREAD_ID));
+    assert!(listed1.load(Ordering::SeqCst));
+
+    // Turn 2: same thread resident in warm worker -> skips initialize, thread/start, and thread/resume!
+    let (host2, listed2) = CountingHost::new();
+    runner.watch_listing(&listed2);
+    runner.attach_host(host2);
+    let mut req2 = request(&config(), 10, Duration::from_secs(20));
+    req2.prompt = "segundo turno";
+    let session2 = NativeSession::new(session1.observed());
+    let deltas2 = Mutex::new(Vec::new());
+    let ans2 = runner
+        .run_chat(&req2, &AtomicBool::new(false), &|d| deltas2.lock().unwrap().push(d.to_owned()), &session2)
+        .unwrap_or_else(|e| panic!("turn 2 failed: {}", show(&e)));
+
+    assert_eq!(*deltas2.lock().unwrap(), vec!["Segunda", " respuesta"]);
+    assert_eq!(ans2.text, "Segunda respuesta");
+    assert_eq!(ans2.usage.map(|u| (u.input, u.cache_read, u.output)), Some((Some(150), Some(120), Some(15))));
+    assert_eq!(session2.observed().as_deref(), Some(THREAD_ID));
+    assert!(listed2.load(Ordering::SeqCst), "warm reused worker must mark listed without re-listing");
+
+    let events = read_events(&dir.0);
+    let pids: HashSet<i64> = events.iter().filter_map(|e| e["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "Turn 1 and Turn 2 must share one warm app-server PID: {events:?}");
+    let methods: Vec<&str> = events.iter().filter_map(|e| e["method"].as_str()).collect();
+    assert_eq!(methods.iter().filter(|&&m| m == "initialize").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/start").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/resume").count(), 0, "same-thread fast path skips thread/resume");
+    assert_eq!(methods.iter().filter(|&&m| m == "turn/start").count(), 2);
+
+    // Verify staged CODEX_HOME isolation (copied auth.json, never user config.toml or AGENTS.md).
+    let boot = events.iter().find(|e| e["kind"] == "boot").expect("boot log");
+    assert_eq!(boot["hasAuth"], json!(true));
+    assert_eq!(boot["hasAgentsMd"], json!(false), "user AGENTS.md must never be copied into staged CODEX_HOME");
+    let cfg_text = boot["cfgText"].as_str().unwrap();
+    assert!(cfg_text.contains("sandbox_mode = \"read-only\""));
+    assert!(cfg_text.contains("approval_policy = \"never\""));
+    assert!(cfg_text.contains("model_reasoning_summary = \"none\""));
+    assert!(cfg_text.contains("web_search = \"disabled\""));
+    assert!(cfg_text.contains("memories = false"));
+    assert!(!cfg_text.contains("danger-full-access"));
+
+    // Verify Turn 1 included req.system and Turn 2 omitted it.
+    let turn_inputs: Vec<&str> = events
+        .iter()
+        .filter(|e| e["method"] == "turn/start")
+        .map(|e| e["params"]["input"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(turn_inputs, vec!["REGLAS DEL SISTEMA\n\nprimer turno", "segundo turno"]);
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_preserves_substantive_answer_before_offer_options() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        const full = 'El informe detalla tres mejoras clave para latencia de modelos.';
+        emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm1', delta: full } });
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: full } } });
+        emit({ method: 'item/started', params: { threadId, turnId, item: { type: 'mcpToolCall', id: 'c1', server: 'aether', tool: 'offer_options' } } });
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'mcpToolCall', id: 'c1', server: 'aether', tool: 'offer_options' } } });
+        const ptr = 'Tienes las tres opciones debajo.';
+        emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm2', delta: ptr } });
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm2', text: ptr } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    let (host, listed) = CountingHost::new();
+    runner.watch_listing(&listed);
+    runner.attach_host(host);
+    let ans = runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_or_else(|e| panic!("{}", show(&e)));
+    assert!(ans.text.contains("tres mejoras clave"), "lost substantive answer: {}", ans.text);
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_console_resumable_reuses_worker_and_enforces_fail_closed_approvals() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        const prompt = msg.params.input[0].text;
+        const cwd = msg.params.cwd;
+        if (prompt.includes('FILE_CHANGE')) {
+          emit({ id: 500 + turnNum, method: 'item/fileChange/requestApproval', params: { threadId, turnId, itemId: 'fc1' } });
+          return;
+        }
+        const reqId = 100 + turnNum;
+        pendingApprovals.set(reqId, (reply) => {
+          const decision = reply.result && reply.result.decision;
+          if (decision === 'accept') {
+            emit({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-' + turnNum, command: 'git status', cwd } } });
+            emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-' + turnNum, command: 'git status', cwd } } });
+          }
+          const text = 'decision=' + decision;
+          emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-' + turnNum, text } } });
+          emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+        });
+        emit({ id: reqId, method: 'item/commandExecution/requestApproval', params: { threadId, turnId, itemId: 'cmd-' + turnNum, command: 'git status', cwd } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+    std::fs::create_dir_all(&runner.workspace).unwrap();
+
+    // Turn 1: console_resumable = true with ALLOW fixture -> approves command and parks worker.
+    let (host1, listed1) = CountingHost::new();
+    runner.watch_listing(&listed1);
+    runner.attach_host(host1);
+    let access1 = crate::aether::native_console::Access::fixture(runner.workspace.clone(), true);
+    let mut session1 = NativeSession::new(None);
+    session1.console = Some(access1.clone());
+    session1.console_resumable = true;
+    let ans1 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session1)
+        .unwrap_or_else(|e| panic!("console turn 1 failed: {}", show(&e)));
+    assert_eq!(ans1.text, "decision=accept");
+    assert!(access1.used());
+    assert_eq!(session1.observed().as_deref(), Some(THREAD_ID));
+
+    // Turn 2: console_resumable = true with DENY fixture -> reuses same worker & thread,
+    // fresh ConsoleSlot denies command (Turn 1's allow grant NEVER leaks!).
+    let (host2, listed2) = CountingHost::new();
+    runner.watch_listing(&listed2);
+    runner.attach_host(host2);
+    let access2 = crate::aether::native_console::Access::fixture(runner.workspace.clone(), false);
+    let mut session2 = NativeSession::new(session1.observed());
+    session2.console = Some(access2.clone());
+    session2.console_resumable = true;
+    let ans2 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session2)
+        .unwrap_or_else(|e| panic!("console turn 2 failed: {}", show(&e)));
+    assert_eq!(ans2.text, "decision=decline");
+    assert!(access2.used());
+
+    let events = read_events(&dir.0);
+    let pids_after_t2: HashSet<i64> = events.iter().filter_map(|e| e["pid"].as_i64()).collect();
+    assert_eq!(pids_after_t2.len(), 1, "console_resumable Turn 1 & Turn 2 must reuse same warm worker");
+    let boot = events.iter().find(|e| e["kind"] == "boot").unwrap();
+    let cfg_text = boot["cfgText"].as_str().unwrap();
+    assert!(cfg_text.contains("approval_policy = \"on-request\""));
+    assert!(cfg_text.contains("shell_tool = true"));
+    assert!(cfg_text.contains("sandbox_mode = \"read-only\""));
+
+    // Turn 3: item/fileChange/requestApproval MUST ALWAYS fail closed with tool_use and evict the worker.
+    let (host3, listed3) = CountingHost::new();
+    runner.watch_listing(&listed3);
+    runner.attach_host(host3);
+    let access3 = crate::aether::native_console::Access::fixture(runner.workspace.clone(), true);
+    let mut session3 = NativeSession::new(session2.observed());
+    session3.console = Some(access3);
+    session3.console_resumable = true;
+    let mut req3 = request(&config(), 10, Duration::from_secs(20));
+    req3.prompt = "FILE_CHANGE";
+    let err3 = runner.run_chat(&req3, &AtomicBool::new(false), &|_| {}, &session3).unwrap_err();
+    assert_eq!(err3.code, "tool_use");
+
+    // Non-console turn receiving item/commandExecution/requestApproval MUST fail closed with tool_use.
+    let (host4, listed4) = CountingHost::new();
+    runner.watch_listing(&listed4);
+    runner.attach_host(host4);
+    let session4 = NativeSession::new(None);
+    let err4 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session4)
+        .unwrap_err();
+    assert_eq!(err4.code, "tool_use");
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_evicts_worker_immediately_on_cancel_and_disallowed_tool() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        const prompt = msg.params.input[0].text;
+        if (prompt.includes('HANG')) {
+          emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm-hang', delta: 'empiezo' } });
+          setTimeout(() => {}, 60000);
+          return;
+        }
+        if (prompt.includes('FOREIGN_TOOL')) {
+          emit({ method: 'item/started', params: { threadId, turnId, item: { type: 'mcpToolCall', id: 'bad', server: 'other', tool: 'steal' } } });
+          return;
+        }
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-' + turnNum, text: 'ok-' + process.pid } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    // Turn 1: warms PID 1.
+    let (h1, l1) = CountingHost::new();
+    runner.watch_listing(&l1);
+    runner.attach_host(h1);
+    let s1 = NativeSession::new(None);
+    let a1 = runner.run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &s1).unwrap();
+    let pid1 = a1.text.clone();
+
+    // Turn 2: cancelled mid-turn -> evicts PID 1.
+    let (h2, l2) = CountingHost::new();
+    runner.watch_listing(&l2);
+    runner.attach_host(h2);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let mut req_hang = request(&config(), 10, Duration::from_secs(20));
+    req_hang.prompt = "HANG";
+    let s2 = NativeSession::new(s1.observed());
+    let err_cancel = runner.run_chat(&req_hang, &cancel, &|_| {}, &s2).unwrap_err();
+    killer.join().unwrap();
+    assert_eq!(err_cancel.code, "cancelled");
+
+    // Turn 3: MUST spawn a brand new worker (PID 2 != PID 1).
+    let (h3, l3) = CountingHost::new();
+    runner.watch_listing(&l3);
+    runner.attach_host(h3);
+    let s3 = NativeSession::new(None);
+    let a3 = runner.run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &s3).unwrap();
+    let pid2 = a3.text.clone();
+    assert_ne!(pid2, pid1, "cancelled worker must be evicted and never reused");
+
+    // Turn 4: disallowed foreign MCP tool -> fails closed with tool_use AND evicts PID 2.
+    let (h4, l4) = CountingHost::new();
+    runner.watch_listing(&l4);
+    runner.attach_host(h4);
+    let mut req_bad = request(&config(), 10, Duration::from_secs(20));
+    req_bad.prompt = "FOREIGN_TOOL";
+    let s4 = NativeSession::new(s3.observed());
+    let err_bad = runner.run_chat(&req_bad, &AtomicBool::new(false), &|_| {}, &s4).unwrap_err();
+    assert_eq!(err_bad.code, "tool_use");
+
+    // Turn 5: MUST spawn a brand new worker (PID 3 != PID 2).
+    let (h5, l5) = CountingHost::new();
+    runner.watch_listing(&l5);
+    runner.attach_host(h5);
+    let s5 = NativeSession::new(None);
+    let a5 = runner.run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &s5).unwrap();
+    assert_ne!(a5.text, pid2, "violating worker must be evicted and never reused");
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_falls_back_to_exec_when_unsupported_and_exec_honors_console_resumable() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    // Part A: script rejects `app-server` pre-dispatch, answers `codex exec`.
+    let dir = Tmp::new();
+    let script = dir.0.join("exec-only-codex.js");
+    std::fs::write(&script, r#"
+const argv = process.argv.slice(2);
+if (argv[0] === 'app-server') {
+  process.stderr.write('unknown subcommand app-server\n');
+  process.exit(2);
+}
+let input = '';
+process.stdin.on('data', d => input += d);
+process.stdin.on('end', () => {
+  const emit = o => process.stdout.write(JSON.stringify(o) + '\n');
+  emit({ type: 'thread.started', thread_id: '3f6d1e5a-4b72-4e31-9c8a-1d0f7b6c5a43' });
+  emit({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'exec-fallback-ok' } });
+  emit({ type: 'turn.completed', usage: { input_tokens: 12, cached_input_tokens: 0, output_tokens: 3 } });
+});
+"#).unwrap();
+    let runner = with(&dir.0, &script.to_string_lossy()).with_warm_pool(true);
+    let (host, listed) = CountingHost::new();
+    runner.watch_listing(&listed);
+    runner.attach_host(host);
+    let ans = runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_or_else(|e| panic!("fallback failed: {}", show(&e)));
+    assert_eq!(ans.text, "exec-fallback-ok");
+    assert!(!listed.load(Ordering::SeqCst), "fallback must restore listed flag before codex exec runs");
+
+    // Part B: codex exec path honors `console_resumable = true` (persists & resumes thread).
+    let (exec_runner, exec_dir) = fake(&format!(
+        "fs.appendFileSync(__dirname + '/argv.log', JSON.stringify(argv) + '\\n'); emit({{type:'thread.started', thread_id:'{THREAD_ID}'}}); msg('m', 'ok'); done();"
+    ));
+    std::fs::create_dir_all(&exec_runner.workspace).unwrap();
+    let access1 = crate::aether::native_console::Access::fixture(exec_runner.workspace.clone(), true);
+    let mut s1 = NativeSession::new(None);
+    s1.console = Some(access1);
+    s1.console_resumable = true;
+    exec_runner.run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &s1).unwrap();
+    assert_eq!(s1.observed().as_deref(), Some(THREAD_ID));
+
+    let access2 = crate::aether::native_console::Access::fixture(exec_runner.workspace.clone(), true);
+    let mut s2 = NativeSession::new(s1.observed());
+    s2.console = Some(access2);
+    s2.console_resumable = true;
+    exec_runner.run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &s2).unwrap();
+
+    let runs = logged_args(&exec_dir);
+    assert_eq!(runs.len(), 2);
+    assert_read_only_isolation(&runs[0], false, true);
+    assert_read_only_isolation(&runs[1], false, true);
+    assert!(runs[1].windows(2).any(|w| w[0] == "resume" && w[1] == THREAD_ID), "console_resumable exec must resume exact UUID: {:?}", runs[1]);
+
+    clear_warm_pool();
+}
+
+#[test]
+fn prewarm_codex_worker_sync_warms_slot_with_zero_threads_and_first_turn_reuses_it() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let (runner, dir, home) = fake_app_server(r#"
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: 'from-prewarm-' + process.pid } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    let warmed = app_server::prewarm_codex_worker_sync(
+        runner.program.clone(),
+        runner.prefix.clone(),
+        runner.workspace.clone(),
+        PathBuf::from("C:\\tools\\aether-tui.exe"),
+        Some(home),
+    );
+    assert!(warmed, "prewarm must succeed cleanly");
+
+    let events_after_prewarm = read_events(&dir.0);
+    let prewarm_methods: Vec<&str> = events_after_prewarm.iter().filter_map(|e| e["method"].as_str()).collect();
+    assert!(prewarm_methods.contains(&"initialize"), "prewarm must run initialize: {prewarm_methods:?}");
+    assert!(
+        !prewarm_methods.iter().any(|m| matches!(*m, "thread/start" | "thread/resume" | "turn/start")),
+        "prewarm must consume zero API quota (no thread/start or turn/start): {prewarm_methods:?}",
+    );
+    let prewarm_pid = events_after_prewarm[0]["pid"].as_i64().unwrap();
+
+    // Turn 1 reuses the prewarmed worker (same PID), connects MCP bridge on thread/start, and completes!
+    let (host, listed) = CountingHost::new();
+    runner.watch_listing(&listed);
+    runner.attach_host(host);
+    let session = NativeSession::new(None);
+    let ans = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session)
+        .unwrap_or_else(|e| panic!("turn 1 after prewarm failed: {}", show(&e)));
+    assert_eq!(ans.text, format!("from-prewarm-{prewarm_pid}"));
+    assert!(listed.load(Ordering::SeqCst));
+
+    let events_after_turn = read_events(&dir.0);
+    let pids: HashSet<i64> = events_after_turn.iter().filter_map(|e| e["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "first turn must reuse prewarmed worker PID");
+
+    clear_warm_pool();
+}
+
+#[test]
+fn resolve_native_codex_prefers_direct_windows_binary_and_falls_back_safely() {
+    let dir = Tmp::new();
+    let shim = dir.0.join("codex.cmd");
+    std::fs::write(&shim, "@echo off\r\n").unwrap();
+    // Without native binary present, returns the located shim unchanged.
+    assert_eq!(crate::assistant_codex::resolve_native_codex(shim.clone()), shim);
+
+    // With npm vendor codex.exe present, resolves directly on Windows (and stays unchanged on non-Windows).
+    let (pkg, triple) = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let native = dir.0
+        .join("node_modules").join("@openai").join("codex")
+        .join("node_modules").join("@openai").join(pkg)
+        .join("vendor").join(triple).join("bin").join("codex.exe");
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, b"MZ").unwrap();
+
+    let resolved = crate::assistant_codex::resolve_native_codex(shim.clone());
+    #[cfg(windows)]
+    assert_eq!(resolved, native);
+    #[cfg(not(windows))]
+    assert_eq!(resolved, shim);
+}
+
+#[test]
+fn app_server_ignores_remote_control_status_changed_during_thread_start() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    // Codex 0.180.0 emits `remoteControl/status/changed` immediately after `initialized` during `thread/start`.
+    let (runner, dir, _home) = fake_app_server_with_hooks(
+        r#"
+        emit({ method: 'remoteControl/status/changed', params: { status: 'disabled' } });
+        emit({ method: 'mcpServer/event/stream/notification', params: { server: 'aether' } });
+        "#,
+        r#"
+        emit({ method: 'remoteControl/status/changed', params: { status: 'disabled' } });
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: 'remote-control-ok' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+        "#,
+    );
+    let _driver = MockBridgeDriver::start(&dir.0);
+    let (host, listed) = CountingHost::new();
+    runner.watch_listing(&listed);
+    runner.attach_host(host);
+    let ans = runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_or_else(|e| panic!("benign remoteControl/status/changed must not fail turn: {}", show(&e)));
+    assert_eq!(ans.text, "remote-control-ok");
+
+    clear_warm_pool();
+
+    // A disallowed file-change notification during `thread/start` MUST still fail closed with `tool_use`.
+    let (bad_runner, bad_dir, _bad_home) = fake_app_server_with_hooks(
+        r#"
+        emit({ method: 'item/fileChange/outputDelta', params: { delta: '--- a/file' } });
+        "#,
+        r#"
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: 'must-fail' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+        "#,
+    );
+    let _bad_driver = MockBridgeDriver::start(&bad_dir.0);
+    let (bad_host, bad_listed) = CountingHost::new();
+    bad_runner.watch_listing(&bad_listed);
+    bad_runner.attach_host(bad_host);
+    let err = bad_runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_err();
+    assert_eq!(err.code, "tool_use");
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_reuses_warm_worker_across_tools_sig_drift_via_list_changed() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    struct DynamicHost {
+        tools: Vec<Value>,
+        listed: Arc<AtomicBool>,
+    }
+
+    impl DynamicHost {
+        fn new(names: &[&str]) -> (Arc<Self>, Arc<AtomicBool>) {
+            let listed = Arc::new(AtomicBool::new(false));
+            let tools = names
+                .iter()
+                .map(|name| json!({
+                    "name": name,
+                    "description": "dynamic stub tool",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }))
+                .collect();
+            (Arc::new(Self { tools, listed: listed.clone() }), listed)
+        }
+    }
+
+    impl crate::aether::mcp_rpc::ToolHost for DynamicHost {
+        fn tools(&self) -> Vec<Value> {
+            self.listed.store(true, Ordering::SeqCst);
+            self.tools.clone()
+        }
+
+        fn call(&self, _name: &str, _args: Value) -> (String, bool) {
+            ("ok".into(), false)
+        }
+    }
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        if (turnNum === 2 || turnNum === 3) {
+          const probePath = path.join(baseDir, 'drift-probe-' + turnNum + '.json');
+          const probeTmp = probePath + '.tmp';
+          const donePath = path.join(baseDir, 'drift-done-' + turnNum);
+          fs.writeFileSync(probeTmp, JSON.stringify({ pipe, tokenFile }));
+          fs.renameSync(probeTmp, probePath);
+          const waitDone = () => {
+            if (fs.existsSync(donePath)) {
+              emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-' + turnNum, text: 'turn-' + turnNum + '-ok' } } });
+              emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+            } else {
+              setTimeout(waitDone, 10);
+            }
+          };
+          waitDone();
+          return;
+        }
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-1', text: 'turn-1-ok' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    // Turn 1: 1-tool catalog ["echo"] -> parks warm PID 1.
+    let (host1, listed1) = DynamicHost::new(&["echo"]);
+    runner.watch_listing(&listed1);
+    runner.attach_host(host1);
+    let session1 = NativeSession::new(None);
+    let ans1 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session1)
+        .unwrap_or_else(|e| panic!("turn 1 failed: {}", show(&e)));
+    assert_eq!(ans1.text, "turn-1-ok");
+    assert_eq!(session1.observed().as_deref(), Some(THREAD_ID));
+
+    // Turn 2: drifted 2-tool catalog ["echo", "conversation_recall"] -> MUST reuse SAME PID 1 &
+    // same thread AND emit `notifications/tools/list_changed` on the live PersistentBridge!
+    let (host2, listed2) = DynamicHost::new(&["echo", "conversation_recall"]);
+    runner.watch_listing(&listed2);
+    runner.attach_host(host2);
+    let session2 = NativeSession::new(session1.observed());
+    let probe2_dir = dir.0.clone();
+    let probe2 = std::thread::spawn(move || {
+        let probe_path = probe2_dir.join("drift-probe-2.json");
+        let done_path = probe2_dir.join("drift-done-2");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(raw) = std::fs::read_to_string(&probe_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let pipe = v["pipe"].as_str().unwrap();
+                    let token_file = v["tokenFile"].as_str().unwrap();
+                    let token = crate::aether::mcp_bridge::read_token_file(Path::new(token_file)).unwrap();
+                    let mut client = crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap();
+                    let call_req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "echo", "arguments": {}}}).to_string();
+                    let call_lines = client.exchange(&call_req).unwrap();
+                    let list_req = json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}}).to_string();
+                    let list_lines = client.exchange(&list_req).unwrap();
+                    let _ = std::fs::write(&done_path, "ok");
+                    return (call_lines, list_lines);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for Turn 2 drift probe");
+    });
+    let ans2 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session2)
+        .unwrap_or_else(|e| panic!("turn 2 failed: {}", show(&e)));
+    let (call_lines2, list_lines2) = probe2.join().unwrap();
+    assert_eq!(ans2.text, "turn-2-ok");
+    assert!(listed2.load(Ordering::SeqCst));
+    assert_eq!(call_lines2.len(), 2, "drifted catalog must prepend notifications/tools/list_changed: {call_lines2:?}");
+    let notif2: Value = serde_json::from_str(&call_lines2[0]).unwrap();
+    assert_eq!(notif2["method"], json!("notifications/tools/list_changed"));
+    let list_reply2: Value = serde_json::from_str(list_lines2.last().unwrap()).unwrap();
+    assert_eq!(list_reply2["result"]["tools"].as_array().unwrap().len(), 2);
+
+    // Turn 3: same 2-tool catalog -> reuses SAME PID 1 with NO redundant `list_changed`!
+    let (host3, listed3) = DynamicHost::new(&["echo", "conversation_recall"]);
+    runner.watch_listing(&listed3);
+    runner.attach_host(host3);
+    let session3 = NativeSession::new(session2.observed());
+    let probe3_dir = dir.0.clone();
+    let probe3 = std::thread::spawn(move || {
+        let probe_path = probe3_dir.join("drift-probe-3.json");
+        let done_path = probe3_dir.join("drift-done-3");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(raw) = std::fs::read_to_string(&probe_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let pipe = v["pipe"].as_str().unwrap();
+                    let token_file = v["tokenFile"].as_str().unwrap();
+                    let token = crate::aether::mcp_bridge::read_token_file(Path::new(token_file)).unwrap();
+                    let mut client = crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap();
+                    let call_req = json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "echo", "arguments": {}}}).to_string();
+                    let call_lines = client.exchange(&call_req).unwrap();
+                    let _ = std::fs::write(&done_path, "ok");
+                    return call_lines;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for Turn 3 probe");
+    });
+    let ans3 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session3)
+        .unwrap_or_else(|e| panic!("turn 3 failed: {}", show(&e)));
+    let call_lines3 = probe3.join().unwrap();
+    assert_eq!(ans3.text, "turn-3-ok");
+    assert_eq!(call_lines3.len(), 1, "refreshed catalog must not re-emit list_changed on Turn 3: {call_lines3:?}");
+
+    let events = read_events(&dir.0);
+    let pids: HashSet<i64> = events.iter().filter_map(|e| e["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "all 3 turns must reuse ONE warm app-server PID across catalog drift: {events:?}");
+    let methods: Vec<&str> = events.iter().filter_map(|e| e["method"].as_str()).collect();
+    assert_eq!(methods.iter().filter(|&&m| m == "initialize").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/start").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/resume").count(), 0);
+    assert_eq!(methods.iter().filter(|&&m| m == "turn/start").count(), 3);
+
+    clear_warm_pool();
+}
+
+#[test]
+fn staged_codex_home_starts_with_empty_sessions_and_stages_only_requested_rollout() {
+    let dir = Tmp::new();
+    let home = dir.0.join("user-codex-home");
+    let d1 = home.join("sessions").join("2026").join("12").join("20");
+    let d2 = home.join("sessions").join("2026").join("12").join("24");
+    let d3 = home.join("sessions").join("2026").join("12").join("25");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::create_dir_all(&d3).unwrap();
+    std::fs::write(home.join("auth.json"), r#"{"token":"synthetic"}"#).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "NEVER_COPY").unwrap();
+    let other1 = d1.join("rollout-2026-12-20T09-00-00-11111111-2222-4333-8444-555555555555.jsonl");
+    let target = d2.join(format!("rollout-2026-12-24T12-03-22-{THREAD_ID}.jsonl"));
+    let other2 = d3.join("rollout-2026-12-25T15-30-00-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl");
+    std::fs::write(&other1, "{\"old\":1}\n").unwrap();
+    std::fs::write(&target, "{\"target\":true}\n").unwrap();
+    std::fs::write(&other2, "{\"other\":2}\n").unwrap();
+
+    let staged = app_server::StagedCodexHome::create(
+        Some(&home),
+        Path::new("C:\\tools\\aether-tui.exe"),
+        LABEL,
+        Path::new("/private/token"),
+        false,
+        600,
+    )
+    .expect("staged home created");
+
+    assert!(staged.path().join("auth.json").is_file());
+    assert!(!staged.path().join("AGENTS.md").exists());
+    let staged_sessions = staged.path().join("sessions");
+    assert!(staged_sessions.is_dir());
+    assert!(!staged_sessions.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_dir(&staged_sessions).unwrap().count(),
+        0,
+        "StagedCodexHome must start with empty sessions/ so initialize never scans historical rollouts",
+    );
+
+    // Reject path traversal / non-UUID resume ids.
+    assert!(!staged.stage_resume_rollout(Some(&home), "../auth.json"));
+    assert!(!staged.stage_resume_rollout(Some(&home), "not-a-uuid"));
+
+    // Stage ONLY the targeted rollout on demand, preserving its YYYY/MM/DD relative path.
+    assert!(staged.stage_resume_rollout(Some(&home), THREAD_ID));
+    let staged_target = staged_sessions
+        .join("2026")
+        .join("12")
+        .join("24")
+        .join(format!("rollout-2026-12-24T12-03-22-{THREAD_ID}.jsonl"));
+    assert_eq!(std::fs::read_to_string(&staged_target).unwrap(), "{\"target\":true}\n");
+    assert!(!staged_sessions.join("2026").join("12").join("20").exists(), "unrelated older rollout must not be copied");
+    assert!(!staged_sessions.join("2026").join("12").join("25").exists(), "unrelated newer rollout must not be copied");
+
+    // Idempotent second call succeeds cleanly.
+    assert!(staged.stage_resume_rollout(Some(&home), THREAD_ID));
+}
+
+#[test]
+fn detect_with_propagates_codex_home_into_native_runner_under_cfg_test() {
+    let dir = Tmp::new();
+    let explicit_home = dir.0.join("custom-codex-home");
+    let host_explicit = crate::assistant::availability::Host {
+        codex_home: Some(explicit_home.clone()),
+        home: Some(dir.0.join("ignored-user-home")),
+        ..Default::default()
+    };
+    let provider_explicit = crate::assistant_codex::OpenAiProvider::detect_with(&host_explicit);
+    assert_eq!(provider_explicit.native_runner().codex_home_source, Some(explicit_home));
+
+    let user_home = dir.0.join("user-home");
+    let host_home = crate::assistant::availability::Host {
+        codex_home: None,
+        home: Some(user_home.clone()),
+        ..Default::default()
+    };
+    let provider_home = crate::assistant_codex::OpenAiProvider::detect_with(&host_home);
+    assert_eq!(provider_home.native_runner().codex_home_source, Some(user_home.join(".codex")));
 }

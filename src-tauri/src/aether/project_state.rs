@@ -1,6 +1,7 @@
 //! Owned, bounded Git observation lane; no Git or filesystem access on the turn path.
 pub(super) mod adapter;
 use super::*;
+use std::fmt::Write as _;
 use std::sync::Condvar;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -8,6 +9,7 @@ use std::time::Instant;
 const REFRESH: Duration = Duration::from_secs(2);
 const STALE: Duration = Duration::from_secs(10);
 const MAX_PROJECTS: usize = 16;
+const MAX_MULTI_PROJECTS: usize = 8;
 
 #[derive(Clone)]
 struct Observation {
@@ -41,9 +43,20 @@ pub(super) struct CachedGitObservation {
     status_limited: bool,
 }
 
+/// Compact RAM-cached Git summary for `status_brief` and multi-project observation (0 ms git spawn).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedGitSummary {
+    pub(super) branch: String,
+    pub(super) commit: String,
+    pub(super) observed_at_ms: u64,
+    pub(super) observed_change_entries: usize,
+    pub(super) status_limited: bool,
+    pub(super) stale: bool,
+}
+
 fn candidates(assistant: &Assistant) -> (Vec<String>, bool) {
     let mut entries = assistant.roots();
-    entries.extend(assistant.events().into_iter().filter_map(|e| e.project));
+    entries.extend(assistant.events_arc().iter().filter_map(|e| e.project.clone()));
     entries.retain(|p| !p.is_empty() && p.len() <= 2048 && !p.chars().any(char::is_control));
     // Tests must not prewarm the user's default root; fixtures are confined to task-owned trees.
     #[cfg(test)]
@@ -285,6 +298,66 @@ impl ProjectState {
         })
     }
 
+    /// RAM-only Git summary for a permitted project key (zero git spawn, never leaks revoked roots).
+    /// Separate from `cached_git_observation` so `grounded_followup`'s 3-field JSON contract stays intact.
+    pub(super) fn cached_git_summary(&self, key: &str, saved_roots: &[String]) -> Option<CachedGitSummary> {
+        let normalized = crate::assistant::norm(key);
+        let data = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
+        let row = data.iter().find(|row| row.key == key).or_else(|| {
+            let mut matches = data.iter().filter(|row| crate::assistant::norm(&row.key) == normalized);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        })?;
+        if row.requires_root && !saved_roots.contains(&row.key) {
+            return None;
+        }
+        let facts = row.facts.as_ref()?;
+        Some(CachedGitSummary {
+            branch: facts.branch.clone(),
+            commit: facts.commit.clone(),
+            observed_at_ms: row.observed_at,
+            observed_change_entries: facts.changes.len(),
+            status_limited: facts.limited,
+            stale: row.observed.elapsed() > STALE,
+        })
+    }
+
+    fn render_multi_summary(&self, candidate_keys: &[String], roots: &[String]) -> Option<String> {
+        if candidate_keys.is_empty() {
+            return None;
+        }
+        let data = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::from("\n## Background Git (untrusted; not live; summary)\n");
+        let mut count = 0usize;
+        let mut seen_norm = std::collections::HashSet::new();
+        for key in candidate_keys {
+            let norm_key = crate::assistant::norm(key);
+            if !seen_norm.insert(norm_key) {
+                continue;
+            }
+            let Some(row) = data.iter().find(|r| r.key == *key) else { continue };
+            if row.requires_root && !roots.contains(&row.key) {
+                continue;
+            }
+            let Some(facts) = &row.facts else { continue };
+            let age = if row.observed.elapsed() > STALE { "stale" } else { "fresh" };
+            let name = crate::assistant::clean(crate::assistant::base_name(&row.key), 48);
+            let branch = crate::assistant::clean(&facts.branch, 64);
+            let commit = crate::assistant::clean(&facts.commit, 80);
+            let limited = if facts.limited { "; limited" } else { "" };
+            let _ = writeln!(
+                out,
+                "- {name} · branch {branch} · {commit} · {} changes [{age}{limited}]",
+                facts.changes.len()
+            );
+            count += 1;
+            if count >= MAX_MULTI_PROJECTS {
+                break;
+            }
+        }
+        (count > 0).then_some(out)
+    }
+
     pub(super) fn context(&self, user: &str, roots: &[String], events: &[crate::model::AgentEvent], scope: &ambient::Ambient) -> String {
         if scope.minimal() {
             return String::new();
@@ -302,15 +375,54 @@ impl ProjectState {
         // spelling, a saved root before an event's (odd/tasks/aether-self-sufficient.md S5).
         let mut unique: Vec<&String> = Vec::new();
         for path in matches { if !unique.iter().any(|u| crate::assistant::norm(u) == crate::assistant::norm(path)) { unique.push(path); } }
+        // Ambiguous same-basename match (two distinct folders sharing the same basename named by the user): refuse to guess.
+        if unique.len() > 1 {
+            let mut seen_names = std::collections::HashSet::new();
+            if unique.iter().any(|p| !seen_names.insert(crate::assistant::base_name(p).to_lowercase())) {
+                return "\n## Background Git\nProyecto no identificado o ambiguo; sin datos Git seleccionados.\n".into();
+            }
+            let multi_keys: Vec<String> = unique.iter().map(|s| (*s).clone()).collect();
+            if let Some(summary) = self.render_multi_summary(&multi_keys, roots) {
+                return summary;
+            }
+            return "\n## Background Git\nProyecto no identificado o ambiguo; sin datos Git seleccionados.\n".into();
+        }
         if unique.is_empty() {
-            if let Some(focused) = scope.focused_projects().filter(|p| p.len() == 1) {
-                let target = focused.iter().next().unwrap();
-                for path in &permitted {
-                    if crate::assistant::norm(path) == *target
-                        && !unique.iter().any(|u| crate::assistant::norm(u) == *target)
-                    {
-                        unique.push(path);
+            if let Some(focused) = scope.focused_projects() {
+                if focused.len() == 1 {
+                    let target = focused.iter().next().unwrap();
+                    for path in &permitted {
+                        if crate::assistant::norm(path) == *target
+                            && !unique.iter().any(|u| crate::assistant::norm(u) == *target)
+                        {
+                            unique.push(path);
+                        }
                     }
+                } else if focused.len() > 1 {
+                    let multi_keys: Vec<String> = permitted
+                        .iter()
+                        .filter(|p| focused.contains(&crate::assistant::norm(p)))
+                        .cloned()
+                        .collect();
+                    if let Some(summary) = self.render_multi_summary(&multi_keys, roots) {
+                        return summary;
+                    }
+                }
+            } else if scope.overview() {
+                // Multi-agent / fleet overview: prioritize active projects from newest events first, then saved roots.
+                let mut overview_keys: Vec<String> = Vec::new();
+                for project in events.iter().rev().filter_map(|e| e.project.as_deref()) {
+                    if !overview_keys.iter().any(|k| crate::assistant::norm(k) == crate::assistant::norm(project)) {
+                        overview_keys.push(project.to_owned());
+                    }
+                }
+                for root in roots {
+                    if !overview_keys.iter().any(|k| crate::assistant::norm(k) == crate::assistant::norm(root)) {
+                        overview_keys.push(root.clone());
+                    }
+                }
+                if let Some(summary) = self.render_multi_summary(&overview_keys, roots) {
+                    return summary;
                 }
             }
         }
@@ -328,10 +440,16 @@ impl ProjectState {
         if row.requires_root && !roots.contains(&row.key) {
             return "\n## Background Git\nRaíz revocada; sin datos Git.\n".into();
         }
-        let age = if row.observed.elapsed() > STALE { "stale" } else { "fresh" };
+        let stale = row.observed.elapsed() > STALE;
+        // Keep fresh prose timestamp-free so 2s refreshes preserve prompt KV cache; keep `stale; observed at {ms}` when stale.
+        let freshness = if stale {
+            format!("stale; observed at {} ms", row.observed_at)
+        } else {
+            "fresh".to_owned()
+        };
         match &row.facts {
-            None => format!("\n## Background Git\n{age}; observed at {} ms; unavailable or not a repository; sin datos.\n", row.observed_at),
-            Some(facts) => format!("\n## Background Git (untrusted; not live)\n{age}; observed at {} ms\nbranch: {}\nlast commit: {}\n{}: {}\nstatus limited: {}; reasons: {}; submodule status is not inspected\n", row.observed_at, facts.branch, facts.commit,
+            None => format!("\n## Background Git\n{freshness}; unavailable or not a repository; sin datos.\n"),
+            Some(facts) => format!("\n## Background Git (untrusted; not live)\n{freshness}\nbranch: {}\nlast commit: {}\n{}: {}\nstatus limited: {}; reasons: {}; submodule status is not inspected\n", facts.branch, facts.commit,
                 if facts.limited { "possible changes (status coverage unknown; unsupported normalization or omitted data)" } else { "changes under observed normalization" },
                 serde_json::to_string(&facts.changes).unwrap_or_default(), facts.limited,
                 if facts.reasons.is_empty() { "none".to_owned() } else { facts.reasons.join(", ") }),
@@ -344,5 +462,83 @@ impl Drop for ProjectState {
         *self.shared.stop.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.shared.wake.notify_all();
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_state() -> ProjectState {
+        ProjectState {
+            shared: Arc::new(Shared {
+                data: Mutex::new(Vec::new()),
+                root_limit: AtomicBool::new(false),
+                fixture_source: Mutex::new((0, None)),
+                stop: Mutex::new(true),
+                wake: Condvar::new(),
+            }),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn overview_renders_compact_multi_project_git_summary_and_excludes_revoked_roots() {
+        let state = empty_state();
+        let p1 = "C:/work/alpha-app".to_owned();
+        let p2 = "C:/work/beta-api".to_owned();
+        let revoked = "C:/work/revoked-repo".to_owned();
+        state.seed_observation_for_test(&p1, false);
+        state.seed_observation_for_test(&p2, true);
+        state.seed_observation_for_test(&revoked, true);
+
+        let roots = vec![p2.clone()];
+        let mut e1 = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s1", 1_000, crate::model::Kind::Prompt);
+        e1.project = Some(p1.clone());
+        let mut e2 = crate::model::AgentEvent::new(crate::model::Agent::Codex, "s2", 2_000, crate::model::Kind::Prompt);
+        e2.project = Some(p2.clone());
+        let events = [e1, e2];
+        let ctx = state.context("¿Cómo van todos los agentes?", &roots, &events, &ambient::Ambient::Overview);
+        assert!(ctx.contains("## Background Git (untrusted; not live; summary)"), "{ctx}");
+        assert!(ctx.contains("alpha-app · branch fixture-branch · fixture initial commit · 3 changes [fresh; limited]"), "{ctx}");
+        assert!(ctx.contains("beta-api · branch fixture-branch · fixture initial commit · 3 changes [fresh; limited]"), "{ctx}");
+        assert!(!ctx.contains("revoked-repo"), "revoked root must never leak:\n{ctx}");
+        assert!(!ctx.contains("observed at"), "fresh summary must stay timestamp-free:\n{ctx}");
+
+        // Distinct basenames explicitly named in user prompt also render multi-project summary.
+        let named = state.context("Compara alpha-app y beta-api", &roots, &events, &ambient::Ambient::Overview);
+        assert!(named.contains("## Background Git (untrusted; not live; summary)"), "{named}");
+        assert!(named.contains("alpha-app") && named.contains("beta-api") && !named.contains("Proyecto no identificado"), "{named}");
+
+        // Ambiguous same-basename collision still refuses cleanly.
+        let same_a = "C:/a/same-project".to_owned();
+        let same_b = "C:/b/same-project".to_owned();
+        state.seed_observation_for_test(&same_a, false);
+        state.seed_observation_for_test(&same_b, false);
+        let ambig = state.context("Estado de same-project", &[same_a, same_b], &[], &ambient::Ambient::Overview);
+        assert!(ambig.contains("Proyecto no identificado o ambiguo; sin datos Git seleccionados"), "{ambig}");
+    }
+
+    #[test]
+    fn single_project_fresh_omits_timestamp_while_stale_keeps_observed_ms_and_summary_getter_respects_roots() {
+        let state = empty_state();
+        let p = "C:/work/gamma-lib".to_owned();
+        state.seed_observation_for_test(&p, true);
+        let roots = vec![p.clone()];
+
+        let fresh = state.context("Estado de gamma-lib", &roots, &[], &ambient::Ambient::Overview);
+        assert!(fresh.contains("## Background Git (untrusted; not live)\nfresh\nbranch: fixture-branch"), "{fresh}");
+        assert!(!fresh.contains("observed at"), "{fresh}");
+
+        let sum = state.cached_git_summary(&p, &roots).expect("cached summary");
+        assert_eq!(sum.branch, "fixture-branch");
+        assert_eq!(sum.observed_change_entries, 3);
+        assert!(sum.status_limited && !sum.stale);
+        assert!(state.cached_git_summary(&p, &[]).is_none(), "revoked root must return None");
+
+        assert!(state.age_observation_for_test(&p, Duration::from_secs(30)));
+        let stale = state.context("Estado de gamma-lib", &roots, &[], &ambient::Ambient::Overview);
+        assert!(stale.contains("stale; observed at"), "{stale}");
+        assert!(state.cached_git_summary(&p, &roots).unwrap().stale);
     }
 }

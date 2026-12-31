@@ -44,7 +44,13 @@ struct InstantNative {
 impl NativeRunner for InstantNative {
     fn run_native(&self, req: &NativeRequest<'_>, _cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         let args: Vec<&str> = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
-        let mut client = mcp_bridge::Client::connect(args[2], args[4], Duration::from_secs(5)).expect("bridge auth");
+        let pipe = args.windows(2).find(|w| w[0] == "--pipe").map(|w| w[1]).unwrap_or(args[2]);
+        let token = if let Some(path) = args.windows(2).find(|w| w[0] == "--token-file").map(|w| w[1]) {
+            mcp_bridge::read_token_file(std::path::Path::new(path)).expect("bridge token file")
+        } else {
+            args[4].to_owned()
+        };
+        let mut client = mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).expect("bridge auth");
         let _ = client.exchange(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}).to_string()).unwrap();
         let _ = client.exchange(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string()).unwrap();
         let _ = client.exchange(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"folder": self.folder, "path": "notes.md"}}}).to_string()).unwrap();

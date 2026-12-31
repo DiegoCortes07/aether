@@ -12,10 +12,10 @@
 //! server stops the CLI. A chat with a host-granted folder adds only Codex's native command events inside that folder; its sandbox
 //! remains read-only. Codex has no `--max-turns` and its stream has no turn marker (see `CALLS_PER_TURN`): the runner counts the model's tool calls against
 //! `max_turns` x `CALLS_PER_TURN` and stops the CLI past that budget.
-use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::mcp_rpc::{ToolHost, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
-use crate::assistant_codex::{parse_usage, provider_error, DEFAULT_MODEL, DISABLED_FEATURES, SCRUBBED_ENV, TOOL_USE};
+use crate::assistant_codex::{parse_usage, provider_error, DEFAULT_MODEL, DISABLED_FEATURES, EXTRA_DISABLED_FEATURES, SCRUBBED_ENV, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -24,11 +24,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(test)]
-use std::sync::Mutex;
 
+mod app_server;
+#[cfg(test)]
+pub(crate) use app_server::clear_warm_pool;
+#[allow(unused_imports)]
+pub(crate) use app_server::prewarm_codex_worker;
 pub(crate) mod metering;
 pub(crate) use metering::Counters;
 use metering::Clock;
@@ -311,7 +314,8 @@ fn strict_uuid(id: &str) -> Option<String> {
     (canonical == id).then_some(canonical)
 }
 
-/// Runs `codex exec` for native turns: the same CLI, folder, model and effort as `OpenAiProvider`.
+/// Runs Codex for native turns: prefers a warm persistent `codex app-server --stdio` worker when
+/// pooled and a per-turn `ToolHost` is attached, with transparent pre-dispatch fallback to `codex exec`.
 pub(crate) struct CodexNativeRunner {
     program: PathBuf,
     prefix: Vec<OsString>,
@@ -319,6 +323,10 @@ pub(crate) struct CodexNativeRunner {
     model: String,
     effort: Option<String>,
     counters: Arc<Counters>,
+    pooled: bool,
+    codex_home_source: Option<PathBuf>,
+    attached_host: Mutex<Option<Arc<dyn ToolHost + Send + Sync>>>,
+    listed: Mutex<Option<Arc<AtomicBool>>>,
     /// What the last run's stream showed, by type (the live test reports it).
     #[cfg(test)]
     pub(crate) trace: Mutex<Vec<String>>,
@@ -328,9 +336,23 @@ impl CodexNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String, effort: Option<String>) -> Self {
         Self {
             program, prefix, workspace, model, effort, counters: Arc::default(),
+            pooled: false,
+            codex_home_source: None,
+            attached_host: Mutex::new(None),
+            listed: Mutex::new(None),
             #[cfg(test)]
             trace: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_warm_pool(mut self, pooled: bool) -> Self {
+        self.pooled = pooled;
+        self
+    }
+
+    pub(crate) fn with_codex_home_source(mut self, dir: PathBuf) -> Self {
+        self.codex_home_source = Some(dir);
+        self
     }
 
     pub(crate) fn with_counters(mut self, counters: Arc<Counters>) -> Self {
@@ -358,12 +380,15 @@ impl CodexNativeRunner {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix).args(["exec", "--sandbox", "read-only"]);
         if ephemeral { cmd.arg("--ephemeral"); }
-        cmd.args(["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
+        cmd.args(["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--no-read-memories", "--no-subagents", "--reasoning-summary", "none", "-C"])
             .arg(workspace)
             .arg("--json");
         for feature in DISABLED_FEATURES {
             let flag = if console && feature == "shell_tool" { "--enable" } else { "--disable" };
             cmd.args([flag, feature]);
+        }
+        for feature in EXTRA_DISABLED_FEATURES {
+            cmd.args(["--disable", feature]);
         }
         if console {
             // Keep --ignore-user-config and --sandbox read-only. With no
@@ -410,7 +435,7 @@ impl CodexNativeRunner {
                     }
                     match event {
                         Event::Ignore => {}
-                        Event::Thread(id) => if let Some(session) = session.filter(|session| session.console.is_none()) {
+                        Event::Thread(id) => if let Some(session) = session.filter(|session| session.console.is_none() || session.console_resumable) {
                             session.observe(&id);
                             if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
                         },
@@ -451,12 +476,21 @@ impl CodexNativeRunner {
 }
 
 impl NativeRunner for CodexNativeRunner {
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) {
+        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone());
+    }
+
+    fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
+        *self.attached_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    }
+
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_with_session(req, cancel, on_text, None, &mut Clock::start(false))
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        let mut clock = Clock::start(session.resume.is_some() && session.console.is_none());
+        let can_resume = session.console.is_none() || session.console_resumable;
+        let mut clock = Clock::start(session.resume.is_some() && can_resume);
         let result = self.run_with_session(req, cancel, on_text, Some(session), &mut clock);
         let mut timing = clock.finish(result.is_err());
         if session.observed().is_none() { timing.resume_us = None; }
@@ -469,9 +503,12 @@ impl CodexNativeRunner {
     fn run_with_session(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
         let console = session.and_then(|session| session.console.as_ref());
+        let console_resumable = session.is_some_and(|session| session.console_resumable);
+        let can_resume = console.is_none() || console_resumable;
         let workspace = console.map_or(self.workspace.as_path(), |access| access.folder());
-        // The console grant is scoped to this chat turn, never to a persisted Codex thread.
-        let resume = if console.is_some() { None } else { match session.and_then(|session| session.resume.as_deref()) {
+        // A non-resumable console grant is scoped strictly to one ephemeral turn; a console_resumable
+        // session whose ChatBinding hashed the folder and console rules may resume its own thread.
+        let resume = if !can_resume { None } else { match session.and_then(|session| session.resume.as_deref()) {
             Some(id) => Some(strict_uuid(id).ok_or_else(|| provider("No se pudo reanudar la sesión guardada de Codex"))?),
             None => None,
         }};
@@ -494,7 +531,41 @@ impl CodexNativeRunner {
         let images = crate::assistant_claude_native::TempFile::of_images(&self.workspace, req.images)
             .map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?;
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
-        let command = self.command_with_images(model, effort, &req.mcp_config, req.idle.limit(), &paths, workspace, resume.as_deref(), session.is_none() || console.is_some(), console.is_some())?;
+
+        if self.pooled && can_resume {
+            let host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(turn_host) = host {
+                let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match app_server::run_pooled(
+                    app_server::RunConfig {
+                        program: &self.program,
+                        prefix: &self.prefix,
+                        workspace: &self.workspace,
+                        model,
+                        effort,
+                        input: &input,
+                        images: &paths,
+                        codex_home_source: self.codex_home_source.as_deref(),
+                        counters: &self.counters,
+                        turn_host,
+                        listed: listed.as_ref(),
+                        #[cfg(test)]
+                        trace: &self.trace,
+                    },
+                    req,
+                    cancel,
+                    on_text,
+                    session,
+                    clock,
+                ) {
+                    app_server::AppServerOutcome::Done(answer) => return Ok(answer),
+                    app_server::AppServerOutcome::Error(err) => return Err(err),
+                    app_server::AppServerOutcome::FallbackToExec => {}
+                }
+            }
+        }
+
+        let command = self.command_with_images(model, effort, &req.mcp_config, req.idle.limit(), &paths, workspace, resume.as_deref(), session.is_none() || !can_resume, console.is_some())?;
         let previous = session.and_then(|s| self.counters.take(resume.as_deref()?, s.meter_scope, model));
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),

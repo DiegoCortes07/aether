@@ -13,6 +13,8 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_EXITED_SESSIONS: usize = 16;
 /// Raw scrollback kept per session, in bytes.
 pub const SCROLLBACK_BYTES: usize = 1024 * 1024;
+/// Maximum trailing bytes copied and ANSI-stripped for a `tail` read (keeps 1 MiB scrollback O(1) to tail).
+pub const TAIL_SCAN_BYTES: usize = 64 * 1024;
 /// Largest `tail` request, in lines.
 pub const MAX_TAIL_LINES: usize = 400;
 /// Output is coalesced into frames of at most this many bytes...
@@ -348,7 +350,28 @@ impl Ring {
         self.buf.is_empty()
     }
     pub fn contents(&self) -> Vec<u8> {
-        self.buf.iter().copied().collect()
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(self.buf.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    }
+    /// Up to the newest `max_bytes` of scrollback, copied directly from the ring slices without cloning the full buffer.
+    pub fn tail_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        let take = self.buf.len().min(max_bytes);
+        if take == 0 {
+            return Vec::new();
+        }
+        let skip = self.buf.len() - take;
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(take);
+        if skip < a.len() {
+            out.extend_from_slice(&a[skip..]);
+            out.extend_from_slice(b);
+        } else {
+            out.extend_from_slice(&b[skip - a.len()..]);
+        }
+        out
     }
 }
 
@@ -420,10 +443,32 @@ pub fn strip_ansi(data: &[u8]) -> Vec<String> {
     lines
 }
 
+/// Slices `data` to at most the trailing `max_bytes`, advancing past any split leading
+/// UTF-8 continuation bytes and partial first line when truncated so ANSI/UTF-8 stays aligned.
+fn tail_window(data: &[u8], max_bytes: usize) -> &[u8] {
+    if data.len() <= max_bytes {
+        return data;
+    }
+    let mut start = data.len() - max_bytes;
+    while start < data.len() && (data[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let slice = &data[start..];
+    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+        if pos + 1 < slice.len() {
+            return &slice[pos + 1..];
+        }
+    }
+    slice
+}
+
 /// The last `n` lines of plain text. Runs of blank lines (ConPTY repaints produce many)
-/// collapse into one, and trailing blank lines are dropped.
+/// collapse into one, and trailing blank lines are dropped. Scans at most `TAIL_SCAN_BYTES`.
 pub fn tail_lines(data: &[u8], n: usize) -> Vec<String> {
-    let mut lines = strip_ansi(data);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut lines = strip_ansi(tail_window(data, TAIL_SCAN_BYTES));
     lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
     while lines.last().map_or(false, |l| l.is_empty()) {
         lines.pop();
@@ -1202,6 +1247,31 @@ mod tests {
         let tail = tail_lines(&many, 10_000);
         assert_eq!(tail.len(), MAX_TAIL_LINES);
         assert_eq!(tail.last().unwrap(), "l999");
+    }
+
+    #[test]
+    fn ring_tail_bytes_and_tail_lines_bound_large_scrollback_on_utf8_and_newline_boundaries() {
+        let mut ring = Ring::new(SCROLLBACK_BYTES);
+        // Push > 200 KiB of multi-byte UTF-8 + ANSI lines so wrap/window cuts fall mid-buffer.
+        for i in 0..4_000usize {
+            let line = format!("\x1b[32mlínea-{i:04}-áéíóú-payload-padding-0123456789\x1b[0m\n");
+            ring.push(line.as_bytes());
+        }
+        assert!(ring.len() > TAIL_SCAN_BYTES * 2);
+        assert_eq!(ring.tail_bytes(0), Vec::<u8>::new());
+        let suffix = ring.tail_bytes(TAIL_SCAN_BYTES + 1);
+        assert_eq!(suffix.len(), TAIL_SCAN_BYTES + 1);
+        let full = ring.contents();
+        assert_eq!(suffix.as_slice(), &full[full.len() - (TAIL_SCAN_BYTES + 1)..]);
+
+        let lines = tail_lines(&suffix, 5);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "línea-3995-áéíóú-payload-padding-0123456789");
+        assert_eq!(lines[4], "línea-3999-áéíóú-payload-padding-0123456789");
+        // Verify lines inside the 64 KiB window are clean (no replacement char or leaked ANSI fragment).
+        let window_lines = tail_lines(&full, MAX_TAIL_LINES);
+        assert_eq!(window_lines.len(), MAX_TAIL_LINES);
+        assert!(window_lines.iter().all(|l| l.starts_with("línea-") && !l.contains('\u{FFFD}') && !l.contains('\x1b')));
     }
 
     #[test]

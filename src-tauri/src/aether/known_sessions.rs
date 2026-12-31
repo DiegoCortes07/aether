@@ -17,6 +17,8 @@ const NATIVE_PAGES: usize = 40;
 const BUILD_CAP: Duration = Duration::from_secs(2);
 /// Short TTL for the disk/store session-id index so repeated turns (or git SHAs in history) skip the 5-thread walk.
 const STORE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Refresh threshold for background prewarming (slightly shorter than `STORE_CACHE_TTL`).
+const PREWARM_REFRESH_AFTER: Duration = Duration::from_secs(25);
 /// Shorter TTL when one or more sources timed out at `BUILD_CAP`, avoiding repeated 2s stalls while recovering sooner.
 const STORE_PARTIAL_TTL: Duration = Duration::from_secs(10);
 /// Bound on distinct root/config entries retained in the process-wide index cache.
@@ -50,6 +52,13 @@ impl StoreIndexCache {
         })
     }
 
+    fn is_warm_within(&self, key: &StoreCacheKey, now: Instant, max_age: Duration) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.key == *key
+                && now.saturating_duration_since(entry.built_at) < max_age.min(entry.ttl)
+        })
+    }
+
     fn put_at(&mut self, key: StoreCacheKey, ids: Arc<HashSet<String>>, now: Instant, ttl: Duration) {
         self.entries.retain(|entry| {
             entry.key != key && now.saturating_duration_since(entry.built_at) < entry.ttl
@@ -74,6 +83,65 @@ fn default_store_roots() -> Vec<PathBuf> {
     roots.extend(crate::codex_watcher::default_roots());
     roots.extend(crate::agy_watcher::default_roots());
     roots
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn default_store_jobs() -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    let pi = crate::pi_transcript::TranscriptStore::default_roots();
+    jobs.push(Box::new(move || pi.list().map(|s| s.into_iter().map(|s| s.id).collect()).unwrap_or_default()));
+    for source in ["claude", "codex", "agy"] {
+        let native = crate::native_transcript::NativeTranscriptStore::default_roots().feed_scoped();
+        jobs.push(Box::new(move || listed(|cursor| native.list(source, cursor, 50), NATIVE_PAGES)));
+    }
+    let opencode = crate::opencode_transcript::OpenCodeTranscriptStore::default();
+    jobs.push(Box::new(move || listed(|cursor| opencode.list(cursor, 50), 1)));
+    jobs
+}
+
+/// Non-blocking background prewarm of the default disk/store session-id cache.
+/// Called from `Snapshot`'s background worker so Turn 1 never pays a cold 2s walk on 40-char git SHAs.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn prewarm_store_session_ids() {
+    static PREWARMING: AtomicBool = AtomicBool::new(false);
+    let key = StoreCacheKey {
+        roots: default_store_roots(),
+        retained_tag: 0,
+        #[cfg(test)]
+        roots_stamp: Vec::new(),
+    };
+    {
+        let guard = store_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_warm_within(&key, Instant::now(), PREWARM_REFRESH_AFTER) {
+            return;
+        }
+    }
+    if PREWARMING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("aether-known-sessions-prewarm".into())
+        .spawn(move || {
+            struct Reset<'a>(&'a AtomicBool);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset(&PREWARMING);
+            let never_stop = AtomicBool::new(false);
+            let (raw, complete) = gather_with_status(default_store_jobs(), BUILD_CAP, &never_stop);
+            let normalized: Arc<HashSet<String>> = Arc::new(raw.into_iter().map(|id| normalize_id(&id)).collect());
+            let ttl = if complete { STORE_CACHE_TTL } else { STORE_PARTIAL_TTL };
+            let mut guard = store_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.put_at(key, normalized, Instant::now(), ttl);
+        });
+    if spawned.is_err() {
+        PREWARMING.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -176,14 +244,14 @@ impl Aether {
         }
     }
 
-    /// Lowercase bare ids of currently observed live sessions (in-memory, excluding own inference & hidden agents).
+    /// Lowercase bare ids of currently observed live sessions (cached `SessionIndex`, excluding own inference & hidden agents).
     fn live_session_ids(&self) -> HashSet<String> {
-        let live = self.assistant.events_arc();
-        let own = crate::assistant::inference_sessions(&live);
+        let index = self.assistant.session_index();
         let hidden: HashSet<String> = self.hidden_session_ids().into_iter().map(|h| h.to_ascii_lowercase()).collect();
-        live.iter()
-            .filter(|e| !own.contains(e.session_id.as_str()))
-            .map(|e| normalize_id(&e.session_id))
+        index
+            .rows
+            .iter()
+            .map(|r| normalize_id(&r.id))
             .filter(|id| !hidden.contains(id))
             .collect()
     }
@@ -222,14 +290,14 @@ impl Aether {
     /// answer adds nothing (the token then redacts as before).
     pub(super) fn known_session_ids(&self) -> HashSet<String> {
         let store_ids = self.cached_store_session_ids();
-        let live = self.assistant.events_arc();
-        let own = crate::assistant::inference_sessions(&live);
+        let index = self.assistant.session_index();
         let hidden: HashSet<String> = self.hidden_session_ids().into_iter().map(|h| h.to_ascii_lowercase()).collect();
         let mut ids: HashSet<String> = store_ids.iter().filter(|id| !hidden.contains(*id)).cloned().collect();
         ids.extend(
-            live.iter()
-                .filter(|e| !own.contains(e.session_id.as_str()))
-                .map(|e| normalize_id(&e.session_id))
+            index
+                .rows
+                .iter()
+                .map(|r| normalize_id(&r.id))
                 .filter(|id| !hidden.contains(id)),
         );
         ids
@@ -505,6 +573,8 @@ mod cost_tests {
 
         cache.put_at(key_a.clone(), Arc::new(HashSet::from(["aaa".into()])), t0, STORE_CACHE_TTL);
         assert_eq!(cache.get_at(&key_a, t0 + Duration::from_secs(29)).unwrap().contains("aaa"), true);
+        assert!(cache.is_warm_within(&key_a, t0 + Duration::from_secs(24), PREWARM_REFRESH_AFTER));
+        assert!(!cache.is_warm_within(&key_a, t0 + PREWARM_REFRESH_AFTER, PREWARM_REFRESH_AFTER), "prewarm threshold must trigger refresh before full TTL expires");
         assert!(cache.get_at(&key_a, t0 + STORE_CACHE_TTL).is_none(), "entry must expire at TTL");
         assert!(cache.get_at(&key_b, t0 + Duration::from_secs(1)).is_none(), "different roots must not share cache");
         assert!(cache.get_at(&key_a_other_tag, t0 + Duration::from_secs(1)).is_none(), "different retained_tag must not share cache");

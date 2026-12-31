@@ -956,6 +956,7 @@ pub(crate) fn short_session(session_id: &str) -> String {
 /// Markdown table cell: one line, no pipes.
 fn cell(s: &str, max: usize) -> String { clean(s, max).replace('|', "/") }
 
+#[derive(Clone)]
 pub(crate) struct SessionRow {
     pub(crate) id: String,
     pub(crate) parent: Option<String>,
@@ -1166,6 +1167,101 @@ fn turn_end_state(e: &AgentEvent, asked_last: bool, child: bool) -> &'static str
 /// its permission waits, never its state, model or tools: the parent's own `Agent` call says it is busy.
 pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     visible_session_rows(events, &inference_sessions(events))
+}
+
+/// Generation-stamped cached projection over the visible event store so repeated per-turn
+/// scans (`session_rows`, `inference_sessions`, `has_gentle`, `session_source_hint`) become O(1).
+pub(crate) struct SessionIndex {
+    pub(crate) rows: Vec<SessionRow>,
+    #[allow(dead_code)]
+    pub(crate) inference_sessions: HashSet<String>,
+    #[allow(dead_code)]
+    pub(crate) newest_event_ts: Option<u64>,
+    #[allow(dead_code)]
+    pub(crate) has_gentle: bool,
+    #[allow(dead_code)]
+    pub(crate) distinct_projects: Vec<String>,
+    pub(crate) session_sources: HashMap<String, String>,
+}
+
+struct CachedSessionIndex {
+    key: (u64, u64, u64),
+    index: Arc<SessionIndex>,
+}
+
+fn canonical_session_source(source: Option<&str>, agent: &str) -> Option<&'static str> {
+    match source {
+        Some("gentle-shell" | "pi") => Some("pi"),
+        Some("claude") => Some("claude"),
+        Some("codex") => Some("codex"),
+        Some("opencode" | "OpenCode CLI") => Some("opencode"),
+        Some("agy") => Some("agy"),
+        Some(_) => None,
+        None => match agent {
+            "claude" => Some("claude"),
+            "codex" => Some("codex"),
+            "opencode" => Some("opencode"),
+            "agy" => Some("agy"),
+            _ => None,
+        },
+    }
+}
+
+fn build_session_index(events: &[AgentEvent]) -> SessionIndex {
+    let own_refs = inference_sessions(events);
+    let rows = visible_session_rows(events, &own_refs);
+    let mut newest_event_ts: Option<u64> = None;
+    let mut has_gentle = false;
+    for e in events {
+        if e.source.as_deref() == Some(crate::pi_session::SOURCE) {
+            has_gentle = true;
+        }
+        if !own_refs.contains(e.session_id.as_str()) && !pi_metadata(e) {
+            newest_event_ts = Some(newest_event_ts.map_or(e.ts, |prev| prev.max(e.ts)));
+        }
+    }
+    let inference_sessions: HashSet<String> = own_refs.into_iter().map(str::to_owned).collect();
+    let mut distinct_projects: Vec<String> = Vec::new();
+    let mut seen_projects: HashSet<String> = HashSet::new();
+    let mut session_sources: HashMap<String, String> = HashMap::new();
+    // Track bare-id collisions separately so two sessions sharing a bare id in different stores never misroute.
+    let mut bare_sources: HashMap<String, Option<&'static str>> = HashMap::new();
+    for r in &rows {
+        if let Some(proj) = r.project.as_deref().filter(|p| !p.trim().is_empty()) {
+            let key = norm(proj);
+            if seen_projects.insert(key) {
+                distinct_projects.push(proj.to_owned());
+            }
+        }
+        if let Some(src) = canonical_session_source(r.source.as_deref(), &r.agent) {
+            let full = r.id.to_ascii_lowercase();
+            session_sources.insert(full.clone(), src.to_owned());
+            let bare = r.id.rsplit(':').next().unwrap_or(&r.id).to_ascii_lowercase();
+            if bare != full {
+                bare_sources
+                    .entry(bare)
+                    .and_modify(|prev| {
+                        if *prev != Some(src) {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(Some(src));
+            }
+        }
+    }
+    for (bare, maybe_src) in bare_sources {
+        if let Some(src) = maybe_src {
+            session_sources.entry(bare).or_insert_with(|| src.to_owned());
+        }
+    }
+    SessionIndex {
+        rows,
+        inference_sessions,
+        newest_event_ts,
+        has_gentle,
+        distinct_projects,
+        session_sources,
+    }
 }
 
 pub(crate) fn pi_metadata(e: &AgentEvent) -> bool {
@@ -1729,6 +1825,8 @@ pub struct Assistant {
     review: Mutex<engine::Reviewer>,
     /// The text recognition of this system (`image_reader`), if it has one.
     ocr: Mutex<Option<image_reader::TextReader>>,
+    /// Generation-stamped cached `SessionIndex` over visible events in `store`.
+    session_index_cache: Mutex<Option<CachedSessionIndex>>,
     #[cfg(test)]
     test_input_cap: std::sync::atomic::AtomicUsize,
 }
@@ -1741,7 +1839,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), opencode: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), ocr: Mutex::new(image_reader::system_text_reader()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), opencode: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), ocr: Mutex::new(image_reader::system_text_reader()), session_index_cache: Mutex::new(None), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     #[cfg(test)]
@@ -1760,6 +1858,50 @@ impl Assistant {
 
     /// Cached shared snapshot of the visible events in memory, oldest first (O(1) clone when unchanged).
     pub fn events_arc(&self) -> Arc<Vec<AgentEvent>> { self.store.snapshot_arc() }
+
+    fn store_cache_key(&self) -> (u64, u64, u64) {
+        let (epoch_gen, seq) = self.store.version();
+        let hidden_ver = self.store.hidden().version();
+        (epoch_gen, seq, hidden_ver)
+    }
+
+    /// Generation-stamped cached session index over the visible event store (O(1) clone when unchanged).
+    pub(crate) fn session_index(&self) -> Arc<SessionIndex> {
+        let key = self.store_cache_key();
+        {
+            let guard = self.session_index_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref() {
+                if cached.key == key {
+                    return Arc::clone(&cached.index);
+                }
+            }
+        }
+        let before = self.store_cache_key();
+        let events = self.store.snapshot_arc();
+        let after = self.store_cache_key();
+        let index = Arc::new(build_session_index(&events));
+        if before == after {
+            let mut guard = self.session_index_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(CachedSessionIndex { key: before, index: Arc::clone(&index) });
+        }
+        index
+    }
+
+    /// O(1) canonical transcript store hint (`"pi" | "claude" | "codex" | "agy" | "opencode"`) for a
+    /// known session id, avoiding multi-store disk fallback probes on `session_read`.
+    pub fn session_source_hint(&self, session_id: &str) -> Option<String> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let index = self.session_index();
+        let full = trimmed.to_ascii_lowercase();
+        if let Some(src) = index.session_sources.get(&full) {
+            return Some(src.clone());
+        }
+        let bare = trimmed.rsplit(':').next().unwrap_or(trimmed).to_ascii_lowercase();
+        index.session_sources.get(&bare).cloned()
+    }
 
     /// Who each session of `ids` is, the hidden ones included (`EventStore::identities`).
     pub(crate) fn identities(&self, ids: &HashSet<&str>) -> HashMap<String, crate::store::Identity> { self.store.identities(ids) }
@@ -2236,6 +2378,65 @@ pub(crate) fn process_failure(who: &str, failure: crate::opencode_process::Failu
 mod tests;
 #[cfg(test)]
 mod states_tests;
+#[cfg(test)]
+mod session_index_tests {
+    use super::*;
+
+    struct NoopProvider;
+    impl Provider for NoopProvider {
+        fn name(&self) -> &'static str { "noop" }
+        fn model(&self) -> String { "noop".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: String::new(), model: "noop".into(), usage: None })
+        }
+    }
+
+    #[test]
+    fn session_index_caches_by_store_generation_and_resolves_source_hints() {
+        let store = Arc::new(EventStore::new(64));
+        let assistant = Assistant::new(store.clone(), Arc::new(NoopProvider), None, Limits::default());
+
+        let mut gs = AgentEvent::new(crate::model::Agent::Codex, "gs-1111", 1_000, Kind::Prompt);
+        gs.source = Some(crate::pi_session::SOURCE.into());
+        gs.project = Some("C:/work/proj-a".into());
+        store.push(gs);
+
+        let mut agy = AgentEvent::new(crate::model::Agent::Agy, "agy:conv-2222", 2_000, Kind::Prompt);
+        agy.project = Some("C:/work/proj-b".into());
+        store.push(agy);
+
+        let mut own = AgentEvent::new(crate::model::Agent::Claude, "own-inf", 9_000, Kind::Prompt);
+        own.text = Some(format!("{INFERENCE_MARKER}\nsummarize"));
+        store.push(own);
+
+        let first = assistant.session_index();
+        let second = assistant.session_index();
+        assert!(Arc::ptr_eq(&first, &second), "unchanged store must reuse Arc<SessionIndex>");
+        assert!(first.has_gentle);
+        assert_eq!(first.newest_event_ts, Some(2_000));
+        assert!(first.inference_sessions.contains("own-inf"));
+        assert_eq!(first.rows.len(), 2);
+        assert_eq!(first.distinct_projects.len(), 2);
+
+        // Gentle Shell with Codex agent still maps to the Pi store; prefixed AGY resolves both full and bare ids.
+        assert_eq!(assistant.session_source_hint("gs-1111").as_deref(), Some("pi"));
+        assert_eq!(assistant.session_source_hint("agy:conv-2222").as_deref(), Some("agy"));
+        assert_eq!(assistant.session_source_hint("conv-2222").as_deref(), Some("agy"));
+        assert_eq!(assistant.session_source_hint("unknown-id"), None);
+        assert_eq!(assistant.session_source_hint("   "), None);
+
+        // Pushing a new event bumps generation and refreshes the index.
+        let mut oc = AgentEvent::new(crate::model::Agent::Opencode, "opencode:ses_3", 3_000, Kind::Prompt);
+        oc.source = Some("OpenCode CLI".into());
+        store.push(oc);
+        let third = assistant.session_index();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.newest_event_ts, Some(3_000));
+        assert_eq!(assistant.session_source_hint("opencode:ses_3").as_deref(), Some("opencode"));
+        assert_eq!(assistant.session_source_hint("ses_3").as_deref(), Some("opencode"));
+    }
+}
 
 /// Sessions whose most recent event is a permission request nobody has answered yet: their agent is
 /// waiting at its own prompt. (Conservative: it stays so until the session emits something else.)

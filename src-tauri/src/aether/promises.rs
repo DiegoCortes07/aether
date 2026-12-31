@@ -535,7 +535,9 @@ fn sounds(words: &[&str]) -> Option<When> {
     let stays = |i: usize| working(i) && !denied(i) && (0..i).rev().find(|&n| !has(FILL, words[n])).is_some_and(|n| {
         (has(STAYS, words[n]) && (n == 0 || words[n - 1] != "se")) || (has("am are still", words[n]) && words[..n].iter().rev().take(2).any(|w| has("i we", w)))
     });
-    let opens = has(AT_IT, word(first)) || ["a la espera de ", "en espera de ", "en ello"].iter().any(|at| begins.starts_with(at)) || (word(first).ends_with("ing") && words.contains(&"now"));
+    // Agent status summaries like "- Esperando permiso para ejecutar..." report a waiting agent, not a promise by AETHER.
+    let agent_perm_status = has("esperando waiting", word(first)) && (words.contains(&"permiso") || words.contains(&"permission"));
+    let opens = !agent_perm_status && (has(AT_IT, word(first)) || ["a la espera de ", "en espera de ", "en ello"].iter().any(|at| begins.starts_with(at)) || (word(first).ends_with("ing") && words.contains(&"now")));
     let here = !words.contains(&"escribas") && words.contains(&"aqui") && any(&|i| has("aparecera llegara", words[i]));
     let from_me = FROM_ME.iter().any(|from| said.contains(from)) && !denies(0..words.len());
     let sounds = any(&will) || any(&stays) || opens || here || from_me || said.contains("me quedo atent")
@@ -709,6 +711,9 @@ mod tests {
             // Answers that are fine as they are.
             "Falló porque el chat 12 no tiene fecha. ¿Lo corrijo?", "No tengo nada pendiente: pídeme el resultado cuando quieras.", "Dejé una espera de 30 min.",
             "No estoy esperando nada: escríbeme cuando termine y te digo qué falló.", note(false),
+            // Active-agent status lines reporting another agent waiting for permission.
+            "- Esperando permiso para ejecutar git push.",
+            "- Waiting for permission to edit src/main.rs.",
         ].into_iter().flat_map(spellings) {
             assert_eq!(promise(&said), None, "{said}");
         }

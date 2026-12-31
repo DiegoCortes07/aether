@@ -480,3 +480,103 @@ fn world_places_alerts_and_project_memory_above_agents_and_reports_overflows_and
     assert!(truncated.contains("[World truncated: limit reached;"), "explicit truncation notice required:\n{truncated}");
     assert!(truncated.contains("## Open alerts") && truncated.contains("## Remembered about projects"), "priority sections survive truncation:\n{truncated}");
 }
+
+#[test]
+fn world_orders_static_then_semi_stable_then_volatile_tail_for_kv_stability() {
+    use crate::monitor::{Alert, AlertKind, AlertState};
+    use crate::persistence::ProjectMemory;
+    let events = vec![prompt("kv111111", 590_000, "check kv cache")];
+    let alerts = [Alert {
+        id: "a1".into(), kind: AlertKind::UnattendedBlock, state: AlertState::Open,
+        ts: NOW, agent: "claude".into(), sessions: vec!["kv111111".into()],
+        project: None, subject: "Bash".into(), count: None,
+    }];
+    let mem = [ProjectMemory {
+        project_key: "C:/w/radar".into(), summary: "Radar workspace".into(),
+        learnings: vec![], difficulties: vec![], updated_at: NOW,
+    }];
+    let roots = ["C:/w/radar".to_owned()];
+    let quota = "## Quota\nCodex · 5 hours: 10% usado\n";
+    let mut w1 = input(&events);
+    w1.alerts = &alerts;
+    w1.memory = &mem;
+    w1.roots = &roots;
+    w1.quota = quota;
+    let mut w2 = input(&events);
+    w2.now = NOW + 5_000;
+    w2.alerts = &alerts;
+    w2.memory = &mem;
+    w2.roots = &roots;
+    w2.quota = quota;
+
+    let a = world_text(&w1);
+    let b = world_text(&w2);
+    let positions = [
+        a.find("## What you may do alone").unwrap(),
+        a.find("## Working roots").unwrap(),
+        a.find("## Programs you can start").unwrap(),
+        a.find("## Observation limits").unwrap(),
+        a.find("## Remembered about projects").unwrap(),
+        a.find("## Open alerts").unwrap(),
+        a.find("## Agents and sessions").unwrap(),
+        a.find("## Terminals Radar hosts").unwrap(),
+        a.find("## What you did recently").unwrap(),
+        a.find("## Quota").unwrap(),
+        a.find("## Now\n").unwrap(),
+    ];
+    for pair in positions.windows(2) {
+        assert!(pair[0] < pair[1], "unexpected world section order {positions:?}:\n{a}");
+    }
+    let (prefix_a, _) = a.split_once("## Now\n").unwrap();
+    let (prefix_b, _) = b.split_once("## Now\n").unwrap();
+    assert_eq!(prefix_a, prefix_b, "everything before trailing ## Now must stay byte-identical across turns");
+}
+
+#[test]
+fn world_tuned_inlines_mission_objective_linked_terminal_edited_files_and_delta_boilerplate() {
+    use crate::terminal::protocol::SessionInfo;
+    let events = vec![
+        prompt("mission-agent", 595_000, r"Lee primero el handoff: C:\Users\ana\AppData\Local\agent-radar\aether/handoffs\dc46ac.md"),
+        tool("mission-agent", 596_000, "Edit", "C:/work/aether/src/aether/world.rs", "e1"),
+        tool("mission-agent", 597_000, "write_file", "C:/work/aether/src/aether/quota.rs", "e2"),
+    ];
+    let term = SessionInfo {
+        id: "term9".into(), program: "claude".into(), title: "m".into(), cwd: "C:/w/radar".into(),
+        linked_session_id: Some("mission-agent".into()), started_ms: T0, alive: true,
+        exit_code: None, idle_ms: None, agents: vec![],
+    };
+    let terminals = [term];
+    let roots = ["C:/w/radar".to_owned()];
+    let mut w = input(&events);
+    w.terminals = &terminals;
+    w.roots = &roots;
+    let hints = [WorldMissionHint {
+        id: "dc46ac".into(),
+        slug: "fix-kv".into(),
+        objective: "Stabilize prompt cache prefixes across turns".into(),
+    }];
+
+    let full = world_with_events_and_rows_tuned(&w, &[], None, &Ambient::Overview, &hints, false);
+    assert!(full.contains("prompt: misión fix-kv (dc46ac): Stabilize prompt cache prefixes across turns"), "{full}");
+    assert!(!full.contains("handoffs") && !full.contains("agent_tree y mission_status"), "{full}");
+    assert!(full.contains("· term t-term9"), "linked terminal ref missing:\n{full}");
+    assert!(full.contains("edited: aether/world.rs, aether/quota.rs"), "edited files missing:\n{full}");
+    assert!(full.contains("## Working roots") && full.contains("## Programs you can start") && full.contains("## Observation limits"));
+
+    let delta = world_with_events_and_rows_tuned(&w, &[], None, &Ambient::Overview, &hints, true);
+    assert!(delta.contains("## What you may do alone"), "autonomy switches remain on delta turns");
+    assert!(!delta.contains("## Working roots"), "static working roots omitted on delta turns:\n{delta}");
+    assert!(!delta.contains("## Programs you can start"), "static programs omitted on delta turns:\n{delta}");
+    assert!(!delta.contains("## Observation limits"), "static observation limits omitted on delta turns:\n{delta}");
+    assert!(delta.len() < full.len(), "delta world must be smaller than full world");
+
+    let mut tailed = delta.clone();
+    let view = crate::aether::visible_context::ChatView {
+        error: Some("E-999".into()),
+        ..Default::default()
+    };
+    append_volatile_tail(&mut tailed, Some("<ui_hint>v</ui_hint>\n"), Some(&view), Some("<purpose_index>p</purpose_index>\n"));
+    assert!(tailed.starts_with(&delta), "append_volatile_tail must preserve static prefix at byte 0");
+    let tail = &tailed[delta.len()..];
+    assert!(tail.contains("<purpose_index>p</purpose_index>") && tail.contains("E-999") && tail.contains("<ui_hint>v</ui_hint>"), "{tail}");
+}

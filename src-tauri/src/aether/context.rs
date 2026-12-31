@@ -139,7 +139,7 @@ pub(super) fn source_name(source: Option<Source>) -> &'static str {
     match source { Some(Source::Claude) => "claude", Some(Source::Codex) => "codex", Some(Source::Pi) => "pi", Some(Source::OpenCode) => "opencode", Some(Source::Agy) => "agy", _ => "unknown" }
 }
 
-const EVIDENCE_MAX_BYTES: usize = 8_000;
+const EVIDENCE_MAX_BYTES: usize = 5_000;
 const LIVE_PROJECTION_LIMIT: usize = 12;
 const HISTORY_PROJECTION_LIMIT: usize = 12;
 
@@ -166,13 +166,15 @@ pub(super) fn evidence_with_rows(
 ) -> String {
     if !scope.has_detail() { return String::new(); }
     let relevant = |id: &str| scope.includes(id);
-    // Compute each session's unique source in one O(N) pass instead of scanning `events` per event (O(N^2)).
+    // Compute each session's unique source and bucket relevant events in a single O(N) pass.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SessionSource { One(Source), Ambiguous }
     let mut source_by_session: HashMap<&str, SessionSource> = HashMap::new();
+    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
     for e in events {
         let src = event_source(e);
-        source_by_session.entry(e.session_id.as_str()).and_modify(|state| {
+        let sid = e.session_id.as_str();
+        source_by_session.entry(sid).and_modify(|state| {
             match (*state, src) {
                 (SessionSource::One(first), Some(s)) if first == s => {}
                 _ => *state = SessionSource::Ambiguous,
@@ -181,6 +183,9 @@ pub(super) fn evidence_with_rows(
             Some(s) => SessionSource::One(s),
             None => SessionSource::Ambiguous,
         });
+        if relevant(sid) {
+            by_session.entry(sid).or_default().push(e);
+        }
     }
     let mut seen_live = HashSet::<(&str, &'static str, Option<&str>)>::new();
     let mut ids = Vec::<(&str, Option<Source>, Option<&str>)>::new();
@@ -206,14 +211,6 @@ pub(super) fn evidence_with_rows(
         }
     }
     let mut omitted_live = seen_live.len() - ids.len();
-    // Group events for the up-to-12 live session ids in one pass instead of rescanning `events` per id.
-    let live_sids: HashSet<&str> = ids.iter().map(|(id, ..)| *id).collect();
-    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-    for e in events {
-        if live_sids.contains(e.session_id.as_str()) {
-            by_session.entry(e.session_id.as_str()).or_default().push(e);
-        }
-    }
     let model_by_session: HashMap<&str, &str> = rows
         .iter()
         .filter_map(|r| r.model.as_deref().map(|m| (r.id.as_str(), m)))
@@ -237,8 +234,8 @@ pub(super) fn evidence_with_rows(
         let handoff = typed.and_then(agents::handoff_mission);
         let mission = handoff.and_then(|id| missions.iter().find(|m| m.id == id));
         let instruction = match handoff {
-            Some(_) => mission.map(|m| m.objective.as_str()).filter(|o| !o.is_empty()).map(|s| clean(s, 1200)),
-            None => typed.map(|s| clean(s, 1200)),
+            Some(_) => mission.map(|m| m.objective.as_str()).filter(|o| !o.is_empty()).map(|s| clean(s, 600)),
+            None => typed.map(|s| clean(s, 600)),
         };
         let status = match (prompt, handoff, mission) {
             (None, _, _) => "sin encargo observado",
@@ -250,25 +247,51 @@ pub(super) fn evidence_with_rows(
         };
         let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
             && (actor.is_some() || !matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)));
-        let current = current.map(|e| json!({"kind": format!("{:?}", e.kind), "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": agents::tool_detail(e).map(|s| clean(s, 300))}));
-        let recent: Vec<Value> = own.iter().rev().filter(|e| matches!(e.kind, Kind::Error | Kind::Message | Kind::TurnEnd | Kind::ToolStart | Kind::ToolEnd)).take(5).map(|e| json!({
-            "kind": format!("{:?}", e.kind), "at": e.ts, "tool": e.tool.as_deref().map(|s| clean(s, 80)),
-            "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
-        })).collect();
-        let mut row = json!({"sessionId": clean(id, 120), "source": source_name(source), "actorId": actor.map(|s| clean(s, 120)), "objective": instruction, "objectiveStatus": status, "latestStateEvidence": current, "recent": recent});
-        if let Some(model) = own.iter().rev().find_map(|e| e.model.as_deref()).or_else(|| model_by_session.get(id).copied()) {
-            row["model"] = json!(clean(model, 40));
+        let current = current.map(|e| {
+            let mut obj = serde_json::Map::with_capacity(5);
+            obj.insert("kind".into(), json!(format!("{:?}", e.kind)));
+            obj.insert("at".into(), json!(e.ts));
+            if let Some(st) = e.status {
+                obj.insert("status".into(), json!(format!("{st:?}")));
+            }
+            if let Some(tool) = e.tool.as_deref() {
+                obj.insert("tool".into(), json!(clean(tool, 80)));
+            }
+            if let Some(detail) = agents::tool_detail(e) {
+                obj.insert("detail".into(), json!(clean(detail, 200)));
+            }
+            Value::Object(obj)
+        });
+        // Omit redundant `recent` event dumps (already rendered in `world::session_tree`) and null optional keys
+        // so evidence stays compact while preserving latestStateEvidence, objective/mission, model, and gap caveats.
+        let mut row = serde_json::Map::with_capacity(9);
+        row.insert("sessionId".into(), json!(clean(id, 120)));
+        row.insert("source".into(), json!(source_name(source)));
+        if let Some(actor) = actor {
+            row.insert("actorId".into(), json!(clean(actor, 120)));
         }
-        // Check this source and actor's full window, not just the five recent entries.
+        if let Some(instruction) = instruction {
+            row.insert("objective".into(), json!(instruction));
+        }
+        row.insert("objectiveStatus".into(), json!(status));
+        if let Some(current) = current {
+            row.insert("latestStateEvidence".into(), current);
+        }
+        if let Some(model) = own.iter().rev().find_map(|e| e.model.as_deref()).or_else(|| model_by_session.get(id).copied()) {
+            row.insert("model".into(), json!(clean(model, 40)));
+        }
+        // Check this source and actor's full window, not just recent entries.
         // A request for permission is not an observed tool invocation.
         if show_gaps && !own.iter().any(|e| matches!(e.kind, Kind::ToolStart | Kind::ToolEnd)) {
-            row["toolEvidence"] = json!("No tool events captured for this actor.");
+            row.insert("toolEvidence".into(), json!("No tool events captured for this actor."));
         }
         if let Some(id) = handoff {
-            row["mission"] = json!(id);
-            row["why"] = json!(mission.and_then(|m| m.why.as_deref()).map(|w| clean(w, 480)));
+            row.insert("mission".into(), json!(id));
+            if let Some(why) = mission.and_then(|m| m.why.as_deref()) {
+                row.insert("why".into(), json!(clean(why, 240)));
+            }
         }
-        row
+        Value::Object(row)
     }).collect();
     let mut relevant_bare_sources: HashMap<&str, Vec<Source>> = HashMap::new();
     for (&sid, &state) in &source_by_session {
@@ -564,5 +587,30 @@ mod tests {
         assert_eq!(kept_live + omitted_live, 20);
         assert_eq!(kept_hist + omitted_hist, 20);
         assert_eq!(v["truncated"], json!(true));
+    }
+
+    #[test]
+    fn evidence_deduplicates_recent_event_dumps_and_null_keys_while_preserving_contracts() {
+        let now = 20_000;
+        let mut p = AgentEvent::new(Agent::Claude, "slim-1", now - 1_000, Kind::Prompt);
+        p.text = Some("Investigar caché KV".into());
+        p.model = Some("claude-sonnet".into());
+        let mut t = AgentEvent::new(Agent::Claude, "slim-1", now - 500, Kind::ToolStart);
+        t.tool = Some("Bash".into());
+        t.detail = Some("cargo check".into());
+        let mut m = AgentEvent::new(Agent::Claude, "slim-1", now - 200, Kind::Message);
+        m.text = Some("LONG_MESSAGE_DUP_PAYLOAD ".repeat(12));
+
+        let raw = evidence(&[p, t, m], &snapshot::Data::default(), None, "¿cómo van todos los agentes?", now, &[]);
+        let json_str = raw.trim().strip_prefix("## First-turn observed agent evidence\n").unwrap();
+        let v: Value = serde_json::from_str(json_str).unwrap();
+        let row = &v["live"][0];
+        assert!(row.get("recent").is_none(), "redundant recent array must be omitted: {row}");
+        assert!(row.get("actorId").is_none() && row["actorId"].is_null(), "null actorId omitted while Value::Null indexing preserved: {row}");
+        assert_eq!(row["sessionId"], "slim-1");
+        assert_eq!(row["model"], "claude-sonnet");
+        assert_eq!(row["latestStateEvidence"]["kind"], "ToolStart");
+        assert_eq!(row["latestStateEvidence"]["detail"], "cargo check");
+        assert!(!json_str.contains("LONG_MESSAGE_DUP_PAYLOAD"), "message dump must not bloat evidence JSON");
     }
 }

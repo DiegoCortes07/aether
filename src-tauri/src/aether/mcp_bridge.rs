@@ -11,10 +11,12 @@
 //! | `Submit { texts, wait_ms }` (read-only `tools/call` lines) | `Ready { count, in_flight }` followed by `count` separate `Lines` frames as calls complete, without blocking behind slower siblings |
 //! | `Poll { wait_ms }` (check/wait for in-flight completions) | `Ready { count, in_flight }` followed by `count` separate `Lines` frames |
 //!
-//! The IPC authenticates the peer user only; the per-turn token is what ties a connection to this turn. The engine
-//! side serves one connection at a time: a second client waits for the first to leave (Windows: `WaitNamedPipe` up to
-//! its connect deadline; Unix: the socket backlog) and is served afterwards. The host call never needs the engine's
-//! turn lock: it only gets an `Arc<dyn ToolHost + Send + Sync>`.
+//! The IPC authenticates the peer user only; the per-turn token is what ties a connection to this bridge. The engine
+//! side serves up to [`MAX_CONCURRENT_RELAYS`] connections concurrently on tracked worker threads (warm multi-thread
+//! providers such as `codex app-server` spawn one stdio relay per live thread against a single persistent bridge);
+//! additional clients wait until a slot frees up. Each connection is independently peer-user-checked and authenticated
+//! against the 256-bit secret within [`AUTH_WINDOW`]. The host call never needs the engine's turn lock: it only gets
+//! an `Arc<dyn ToolHost + Send + Sync>`.
 use super::mcp_rpc::{self, ToolHost};
 use crate::observer::ipc::{self, IpcStream, LocalIpcEndpoint};
 use crate::observer::protocol::Session;
@@ -25,7 +27,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,8 +39,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// Pause after a failed accept, so a persistent error cannot become a busy loop.
 const PACE: Duration = Duration::from_millis(10);
 const RESET_ATTEMPTS: u32 = 3;
-/// A connection that has not authenticated within this long is dropped, so it cannot hold the single slot.
+/// A connection that has not authenticated within this long is dropped, so it cannot hold a relay slot.
 const AUTH_WINDOW: Duration = Duration::from_secs(5);
+/// Maximum simultaneous relay connections served by one bridge endpoint at a time.
+pub(crate) const MAX_CONCURRENT_RELAYS: usize = 8;
 /// Connect and IO deadline of the client side.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest the client waits for the engine to answer one line (a tool call can run for a while).
@@ -284,12 +288,36 @@ pub(crate) fn mcp_config(exe: &Path, label: &str, token_file: &Path) -> Value {
     }}})
 }
 
+/// Combined shutdown signal checked by server connection loops: honors both the caller's `stop`
+/// flag and a bridge-local shutdown flag set if the accept loop exits abnormally, so joining
+/// connection threads can never hang even without mutating the caller's atomic.
+#[derive(Clone)]
+struct StopSignal {
+    external: Arc<AtomicBool>,
+    internal: Option<Arc<AtomicBool>>,
+}
+
+impl StopSignal {
+    fn external_only(external: Arc<AtomicBool>) -> Self {
+        Self { external, internal: None }
+    }
+
+    fn with_internal(external: Arc<AtomicBool>, internal: Arc<AtomicBool>) -> Self {
+        Self { external, internal: Some(internal) }
+    }
+
+    fn is_set(&self) -> bool {
+        self.external.load(Ordering::SeqCst)
+            || self.internal.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
 /// A stream whose idle reads outlive the IPC's own deadline. The endpoint's deadline (short, so `stop` is noticed)
 /// would otherwise end a session while the model thinks; a timed-out read has transferred nothing, so it is retried
 /// until `stop`, the patience, or (before authentication) the auth window runs out.
 struct Patient {
     inner: IpcStream,
-    stop: Arc<AtomicBool>,
+    stop: StopSignal,
     authed: Arc<AtomicBool>,
     patience: Duration,
     started: Instant,
@@ -299,14 +327,14 @@ impl Read for Patient {
         let call = Instant::now();
         loop {
             // Checked before every read, not only after a timed-out one: a peer that trickles a byte at a time never
-            // times out, and would otherwise hold the single slot (and `stop`) for as long as it likes.
-            if self.stop.load(Ordering::SeqCst) || (!self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW) {
+            // times out, and would otherwise hold its relay slot (and `stop`) for as long as it likes.
+            if self.stop.is_set() || (!self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match self.inner.read(out) {
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     let unauthenticated_too_long = !self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW;
-                    if self.stop.load(Ordering::SeqCst) || unauthenticated_too_long || call.elapsed() >= self.patience { return Err(e); }
+                    if self.stop.is_set() || unauthenticated_too_long || call.elapsed() >= self.patience { return Err(e); }
                 }
                 other => return other,
             }
@@ -320,15 +348,33 @@ impl Write for Patient {
 
 /// How far the relay process got with the engine: what tells a relay that never ran from one that ran and was refused.
 #[derive(Default)]
-pub(crate) struct Reach(AtomicU8);
+pub(crate) struct Reach {
+    step: AtomicU8,
+    active_authenticated: AtomicUsize,
+}
 impl Reach {
     const CONNECTED: u8 = 1;
     const AUTHENTICATED: u8 = 2;
-    fn mark(&self, step: u8) { self.0.fetch_max(step, Ordering::SeqCst); }
+    fn mark(&self, step: u8) { self.step.fetch_max(step, Ordering::SeqCst); }
+    fn enter_authenticated(&self) -> AuthLease<'_> {
+        self.mark(Self::AUTHENTICATED);
+        self.active_authenticated.fetch_add(1, Ordering::AcqRel);
+        AuthLease(self)
+    }
     /// Some process opened the turn's endpoint.
-    pub(crate) fn connected(&self) -> bool { self.0.load(Ordering::SeqCst) >= Self::CONNECTED }
+    pub(crate) fn connected(&self) -> bool { self.step.load(Ordering::SeqCst) >= Self::CONNECTED }
     /// That process also proved it holds the turn's token.
-    pub(crate) fn authenticated(&self) -> bool { self.0.load(Ordering::SeqCst) >= Self::AUTHENTICATED }
+    pub(crate) fn authenticated(&self) -> bool { self.step.load(Ordering::SeqCst) >= Self::AUTHENTICATED }
+    /// Number of currently live authenticated relay connections on this bridge.
+    #[cfg(test)]
+    pub(crate) fn active_authenticated(&self) -> usize { self.active_authenticated.load(Ordering::Acquire) }
+}
+
+struct AuthLease<'a>(&'a Reach);
+impl Drop for AuthLease<'_> {
+    fn drop(&mut self) {
+        self.0.active_authenticated.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// [`serve_watched`] for a caller that does not ask how far the relay got.
@@ -337,21 +383,60 @@ pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sy
     serve_watched(label, token, host, stop, Arc::default())
 }
 
-/// Binds `label` now (a bind error is the caller's) and serves the bridge on a thread until `stop` is set. One
-/// connection at a time; a connection that fails authentication is dropped without touching `host`. The label is
-/// released when the thread ends (immediately when [`wake`] follows setting `stop`). `reach` keeps the furthest step.
+fn reap_finished(workers: &mut Vec<std::thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let handle = workers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Binds `label` now (a bind error is the caller's) and serves the bridge on a thread until `stop` is set. Up to
+/// [`MAX_CONCURRENT_RELAYS`] connections are served concurrently on tracked `"aether-mcp-conn"` threads, each
+/// independently peer-user-checked and authenticated against `token`; a connection that fails authentication is
+/// dropped without touching `host`. The label is released and every connection thread is joined before the serve
+/// thread exits (promptly when [`wake`] follows setting `stop`). `reach` keeps the furthest step.
 pub(crate) fn serve_watched(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>, reach: Arc<Reach>) -> io::Result<std::thread::JoinHandle<()>> {
     if token.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bridge needs a token")); }
     let mut endpoint = ipc::bind(label, None)?;
-    let token = token.to_owned();
+    let token = Arc::new(token.to_owned());
     std::thread::Builder::new().name("aether-mcp-bridge".into()).spawn(move || {
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
         while !stop.load(Ordering::SeqCst) {
-            match endpoint.accept(POLL) {
+            reap_finished(&mut workers);
+            if active.load(Ordering::Acquire) >= MAX_CONCURRENT_RELAYS {
+                std::thread::sleep(PACE);
+                continue;
+            }
+            match endpoint.accept_concurrent(POLL) {
                 Ok(stream) => {
                     if stop.load(Ordering::SeqCst) { break; }
                     reach.mark(Reach::CONNECTED);
-                    converse(stream, &token, &host, &stop, &reach);
-                    if stop.load(Ordering::SeqCst) || reset(&mut endpoint).is_err() { break; }
+                    active.fetch_add(1, Ordering::AcqRel);
+                    let token_conn = Arc::clone(&token);
+                    let host_conn = Arc::clone(&host);
+                    let stop_conn = StopSignal::with_internal(Arc::clone(&stop), Arc::clone(&local_stop));
+                    let reach_conn = Arc::clone(&reach);
+                    let active_conn = Arc::clone(&active);
+                    match std::thread::Builder::new().name("aether-mcp-conn".into()).spawn(move || {
+                        struct ActiveGuard(Arc<AtomicUsize>);
+                        impl Drop for ActiveGuard {
+                            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+                        }
+                        let _guard = ActiveGuard(active_conn);
+                        converse(stream, &token_conn, &host_conn, &stop_conn, &reach_conn);
+                    }) {
+                        Ok(handle) => workers.push(handle),
+                        Err(_) => {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
                 Err(_) => {
@@ -359,6 +444,11 @@ pub(crate) fn serve_watched(label: &str, token: &str, host: Arc<dyn ToolHost + S
                     std::thread::sleep(PACE);
                 }
             }
+        }
+        local_stop.store(true, Ordering::SeqCst);
+        drop(endpoint);
+        for handle in workers {
+            let _ = handle.join();
         }
     })
 }
@@ -502,9 +592,9 @@ impl ReadOnlyPool {
         }
     }
 
-    fn drain_all(&mut self, stop: &AtomicBool) -> Result<(), ()> {
+    fn drain_all(&mut self, stop: &StopSignal) -> Result<(), ()> {
         while self.in_flight > 0 {
-            if stop.load(Ordering::SeqCst) { return Err(()); }
+            if stop.is_set() { return Err(()); }
             match self.done_rx.recv_timeout(POLL) {
                 Ok(res) => {
                     self.in_flight -= 1;
@@ -517,9 +607,9 @@ impl ReadOnlyPool {
         Ok(())
     }
 
-    fn submit_texts(&mut self, texts: &[String], stop: &AtomicBool) -> Result<(), ()> {
+    fn submit_texts(&mut self, texts: &[String], stop: &StopSignal) -> Result<(), ()> {
         for text in texts {
-            if stop.load(Ordering::SeqCst) { return Err(()); }
+            if stop.is_set() { return Err(()); }
             match serde_json::from_str::<Value>(text) {
                 Ok(message) if is_parallel_read_only(&message) => {
                     self.enqueue_read_only(message, stop)?;
@@ -538,9 +628,9 @@ impl ReadOnlyPool {
         Ok(())
     }
 
-    fn enqueue_read_only(&mut self, message: Value, stop: &AtomicBool) -> Result<(), ()> {
+    fn enqueue_read_only(&mut self, message: Value, stop: &StopSignal) -> Result<(), ()> {
         while self.in_flight >= MAX_RELAY_BATCH {
-            if stop.load(Ordering::SeqCst) { return Err(()); }
+            if stop.is_set() { return Err(()); }
             match self.done_rx.recv_timeout(POLL) {
                 Ok(res) => {
                     self.in_flight -= 1;
@@ -586,10 +676,10 @@ impl ReadOnlyPool {
 
     /// Returns all currently completed response groups; if none are ready yet and calls remain in
     /// flight, waits up to `wait.min(POLL)` for the first completion and drains any co-finishing ones.
-    fn collect(&mut self, wait: Duration, stop: &AtomicBool) -> Result<Vec<Vec<String>>, ()> {
+    fn collect(&mut self, wait: Duration, stop: &StopSignal) -> Result<Vec<Vec<String>>, ()> {
         let mut out = std::mem::take(&mut self.ready);
         self.drain_ready(&mut out)?;
-        if out.is_empty() && self.in_flight > 0 && !wait.is_zero() && !stop.load(Ordering::SeqCst) {
+        if out.is_empty() && self.in_flight > 0 && !wait.is_zero() && !stop.is_set() {
             match self.done_rx.recv_timeout(wait.min(POLL)) {
                 Ok(res) => {
                     self.in_flight -= 1;
@@ -649,7 +739,7 @@ fn write_ready(session: &mut Session<Patient>, groups: Vec<Vec<String>>, in_flig
 }
 
 /// One connection, from handshake to the end of the stream. Every failure just ends it.
-fn converse(stream: IpcStream, token: &str, host: &Arc<dyn ToolHost + Send + Sync>, stop: &Arc<AtomicBool>, reach: &Reach) {
+fn converse(stream: IpcStream, token: &str, host: &Arc<dyn ToolHost + Send + Sync>, stop: &StopSignal, reach: &Reach) {
     let authed = Arc::new(AtomicBool::new(false));
     let patient = Patient { inner: stream, stop: stop.clone(), authed: authed.clone(), patience: Duration::from_secs(24 * 3600), started: Instant::now() };
     let Ok(mut session) = Session::accept(patient, |p: &Patient| p.inner.verify_peer_user()) else { return };
@@ -658,10 +748,10 @@ fn converse(stream: IpcStream, token: &str, host: &Arc<dyn ToolHost + Send + Syn
         _ => return, // wrong token or a line before auth: nothing is echoed and the host is never called
     }
     authed.store(true, Ordering::SeqCst);
-    reach.mark(Reach::AUTHENTICATED);
+    let _auth_lease = reach.enter_authenticated();
     if session.write(&ServerMsg::AuthOk).is_err() { return; }
     let mut pool = ReadOnlyPool::new(Arc::clone(host));
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.is_set() {
         match session.read::<ClientMsg>() {
             Ok(ClientMsg::Line { text }) => {
                 if pool.in_flight() > 0 { return; }
@@ -695,7 +785,7 @@ impl Client {
     pub(crate) fn connect(label: &str, token: &str, timeout: Duration) -> io::Result<Self> {
         let patient = Patient {
             inner: IpcStream::connect(label, timeout)?,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopSignal::external_only(Arc::new(AtomicBool::new(false))),
             authed: Arc::new(AtomicBool::new(true)),
             patience: CALL_PATIENCE,
             started: Instant::now(),

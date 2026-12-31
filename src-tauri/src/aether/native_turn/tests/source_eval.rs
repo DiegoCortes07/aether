@@ -211,7 +211,17 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
         "{INFERENCE_MARKER}\n{}",
         native_tools::turn_rules_for_capabilities(
             engine,
-            native_tools::RuleCapabilities { read_only: false, engram: true, web: false, purposes: true, ui: false },
+            native_tools::RuleCapabilities {
+                read_only: false,
+                engram: true,
+                web: false,
+                purposes: true,
+                ui: false,
+                cloud: false,
+                worktrees: false,
+                missions_ext: false,
+                hidden_mgmt: false,
+            },
         ),
     );
     let mut history = Vec::new();
@@ -238,8 +248,10 @@ fn every_source_eval_challenge_needs_an_independent_read_on_each_transport() {
                 for inactive in ["ui_read", "web_search", "web_fetch", "look_at_image", "pipeline_status", "pr_status", "mcp_list"] {
                     assert!(!tools.iter().any(|t| t["name"] == inactive), "source_eval must omit inactive tool {inactive}");
                 }
-                assert_eq!(tools.iter().any(|t| t["name"] == "conversation_recall"), challenge == Challenge::Original,
-                    "conversation_recall should only be advertised on Challenge::Original");
+                assert!(tools.iter().any(|t| t["name"] == "conversation_recall"),
+                    "conversation_recall schema must stay session-stable whenever chat_history is active");
+                assert_eq!(prompt.contains("requested originals: conversation_recall"), challenge == Challenge::Original,
+                    "conversation_recall Sources route should only nudge on Challenge::Original");
                 assert!(!system.contains("Never simulate a web search") && !system.contains("UI state: <ui_hint>"),
                     "source_eval system prompt must omit disabled web/ui sections");
                 assert!(system.contains("Architectural memory:") && system.contains("purpose_read"),

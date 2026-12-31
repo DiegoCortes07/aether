@@ -27,6 +27,7 @@ pub(super) fn capability(provider: &OpenAiProvider) -> NativeSearch {
         workspace: provider.workspace.join("web-search"),
         model: provider.model.clone(),
         effort: provider.effort.clone(),
+        codex_home: provider.codex_home.clone(),
     };
     NativeSearch::new("OpenAI Codex", "Codex CLI · búsqueda web", move |query, stop| run(&snapshot, query, stop))
 }

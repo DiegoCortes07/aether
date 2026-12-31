@@ -69,6 +69,18 @@ impl AgyProvider {
             .with_warm_pool(true)
     }
 
+    /// Spawns a non-blocking background warm `agy acp` worker so the first native turn avoids
+    /// cold CLI startup. Zero API quota is consumed (runs `initialize` only). No-op in tests.
+    #[allow(dead_code)]
+    pub(crate) fn prewarm(&self, bridge_exe: PathBuf) {
+        crate::assistant_agy_native::prewarm_agy_worker(
+            self.program.clone(),
+            self.prefix.clone(),
+            self.workspace.clone(),
+            bridge_exe,
+        );
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
         Self {
@@ -244,7 +256,7 @@ struct AcpWorker {
     timer: Option<std::sync::mpsc::Sender<()>>,
 }
 
-const IDLE_LIMIT: Duration = Duration::from_secs(60);
+const IDLE_LIMIT: Duration = crate::aether::warm_slot::WARM_IDLE_LIMIT;
 const MAX_SESSIONS: usize = 64;
 
 impl AcpWorker {
@@ -279,7 +291,13 @@ impl AcpWorker {
     fn spawn(program: &Path, prefix: &[OsString], workspace: &Path, stop: &AtomicBool, limits: &Limits) -> Result<Self, AssistantError> {
         let mut cmd = Command::new(program);
         cmd.args(prefix)
-            .args(["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"])
+            .args([
+                "acp",
+                "--agent",
+                AGENT_NAME,
+                "--include-default-customizations=false",
+                "--disable-telemetry",
+            ])
             .current_dir(workspace)
             // Keep the user's own AGY session: a stray API key must not silently switch the billing.
             .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("AGY_ADC_AUTH")

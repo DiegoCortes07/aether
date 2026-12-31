@@ -1805,3 +1805,126 @@ fn stream_request_pools_custom_timeout_agents_and_stays_bounded() {
         }
     }
 }
+
+#[test]
+fn direct_tool_transport_dispatches_parallel_read_only_calls_and_tracks_list_changed_without_bridge() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DirectHost {
+        list_calls: AtomicUsize,
+        changed: AtomicBool,
+        read_only_host: AtomicBool,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl mcp_rpc::ToolHost for DirectHost {
+        fn tools(&self) -> Vec<Value> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = vec![json!({"name": "read_file", "description": "Read", "inputSchema": schema()})];
+            if !self.read_only_host.load(Ordering::SeqCst) {
+                out.push(json!({"name": "start_agent", "description": "Start", "inputSchema": schema()}));
+            }
+            out
+        }
+
+        fn call(&self, name: &str, args: Value) -> (String, bool) {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if args.get("flip").and_then(Value::as_bool) == Some(true) {
+                self.read_only_host.store(true, Ordering::SeqCst);
+                self.changed.store(true, Ordering::SeqCst);
+            }
+            self.calls.lock().unwrap().push((name.to_owned(), args.clone()));
+            (format!("direct:{name}:{}", args["msg"].as_str().unwrap_or("")), false)
+        }
+
+        fn take_list_changed(&self) -> bool { self.changed.swap(false, Ordering::SeqCst) }
+    }
+
+    let wire = Wire::OpenAi;
+    let first_reply = response("", vec![
+        json!({"type":"function_call","call_id":"d1","name":"read_file","arguments":r#"{"msg":"one"}"#}),
+        json!({"type":"function_call","call_id":"d2","name":"read_file","arguments":r#"{"msg":"two","flip":true}"#}),
+    ], 10, 5);
+    let second_reply = says(wire, "Direct done.", 12, 4);
+    let mock = Mock::new(wire, vec![ok(first_reply), ok(second_reply)]);
+    let host = Arc::new(DirectHost {
+        list_calls: AtomicUsize::new(0),
+        changed: AtomicBool::new(false),
+        read_only_host: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let api = runner(wire, &mock.url, None);
+    assert!(!api.needs_bridge(), "direct API runner bypasses mcp_bridge");
+    api.attach_host(host.clone());
+    let req = NativeRequest {
+        system: "SYSTEM",
+        prompt: "PROMPT",
+        mcp_config: Value::Null, // no bridge config at all!
+        max_turns: 8,
+        on_step: &|_| {},
+        idle: Duration::from_secs(10).into(),
+        model: None,
+        effort: None,
+        images: &[],
+    };
+    let ans = api.run_native(&req, &AtomicBool::new(false), &|_| {}).expect("direct transport succeeds without bridge");
+    assert_eq!(ans.text, "Direct done.");
+    assert!(host.max_in_flight.load(Ordering::SeqCst) >= 2, "read-only batch must run concurrently on Direct transport");
+    assert_eq!(host.list_calls.load(Ordering::SeqCst), 2, "initial list + re-list after take_list_changed");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 1, "start_agent removed after read_only flip");
+}
+
+#[test]
+fn openai_responses_body_sets_stable_prompt_cache_key_per_model_and_system() {
+    let api = runner(Wire::OpenAi, "http://127.0.0.1:1", None);
+    let tools = vec![json!({"type":"function","function":{"name":"read_file","description":"Read","parameters":schema()}})];
+    let msg1 = vec![json!({"role":"user","content":"turn one"})];
+    let msg2 = vec![json!({"role":"user","content":"turn two"})];
+    let body1 = api.body("gpt-6.1-sol", Some("low"), "STABLE_SYSTEM", &tools, &msg1);
+    let body2 = api.body("gpt-6.1-sol", Some("low"), "STABLE_SYSTEM", &tools, &msg2);
+    let body_other_sys = api.body("gpt-6.1-sol", Some("low"), "DIFFERENT_SYSTEM", &tools, &msg1);
+    let body_other_model = api.body("gpt-6.2-sol", Some("low"), "STABLE_SYSTEM", &tools, &msg1);
+    let key1 = body1["prompt_cache_key"].as_str().expect("prompt_cache_key set");
+    assert!(key1.starts_with("aether-") && key1.len() <= 64, "{key1}");
+    assert_eq!(body2["prompt_cache_key"].as_str(), Some(key1), "same (model, system) pins same shard across turns");
+    assert_ne!(body_other_sys["prompt_cache_key"].as_str(), Some(key1));
+    assert_ne!(body_other_model["prompt_cache_key"].as_str(), Some(key1));
+}
+
+#[test]
+fn anthropic_cache_control_anchors_to_last_stable_tool_before_volatile_suffix() {
+    let api = runner(Wire::Anthropic, "http://127.0.0.1:1", None);
+    let stable_tools = vec![
+        json!({"name": "read_file", "description": "Read", "input_schema": schema()}),
+        json!({"name": "web_fetch", "description": "Fetch", "input_schema": schema()}),
+        json!({"name": "conversation_recall", "description": "Recall", "input_schema": schema()}),
+    ];
+    let mut with_suffix = stable_tools.clone();
+    with_suffix.push(json!({"name": "worktrees_integrate_plan", "description": "Plan", "input_schema": schema()}));
+    with_suffix.push(json!({"name": "pr_status", "description": "PR", "input_schema": schema()}));
+    let messages = vec![json!({"role": "user", "content": "turn"})];
+
+    let base_body = api.body("claude-haiku-5-5", Some("low"), "SYSTEM", &stable_tools, &messages);
+    let suffix_body = api.body("claude-haiku-5-5", Some("low"), "SYSTEM", &with_suffix, &messages);
+
+    assert_eq!(base_body["tools"][2]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(suffix_body["tools"][2]["cache_control"], json!({"type": "ephemeral"}),
+        "cache_control must stay anchored on last session-stable tool ahead of suffix tools");
+    assert!(suffix_body["tools"][3].get("cache_control").is_none());
+    assert!(suffix_body["tools"][4].get("cache_control").is_none());
+    assert_eq!(
+        &base_body["tools"].as_array().unwrap()[0..=2],
+        &suffix_body["tools"].as_array().unwrap()[0..=2],
+        "cached tool prefix must remain byte-identical when suffix tools append",
+    );
+}

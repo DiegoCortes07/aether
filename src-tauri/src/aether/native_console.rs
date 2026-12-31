@@ -184,6 +184,20 @@ impl Aether {
         }
     }
 
+    /// Read-only preflight resolving the canonical console folder for an eligible interactive turn
+    /// without mutating `native_console.permissions`, so `chat_binding_for` can include the folder
+    /// in its cursor scope before minting the live turn grant.
+    pub(super) fn console_access_folder(&self, engine: &str, model: &str, user: &str, session: Option<&str>) -> Option<PathBuf> {
+        if self.read_only_host() || !self.turn_edits_frozen() || self.web_tainted()
+            || self.waits.unasked() || self.stop.load(Ordering::SeqCst)
+            || self.console_events.lock().unwrap().is_none() { return None; }
+        let owner = Identity::current(self).ok()?;
+        if owner.engine != engine || owner.model != model { return None; }
+        let folder = self.console_workspace(user, session)?;
+        operation::workspace_permission(self, &folder).ok()?;
+        Some(folder)
+    }
+
     /// The provider's terminal is part of a normal interactive turn, not a
     /// permission held by the chat. Never lend it to a fallback or a wake.
     pub(super) fn console_access(&self, engine: &str, model: &str, user: &str, session: Option<&str>) -> Option<Arc<Access>> {

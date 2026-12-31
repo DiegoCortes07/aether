@@ -308,7 +308,7 @@ fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fix
     assert_eq!(s1["text"], prompt);
     assert_eq!(s1["model"], "test-model");
     let argv: Vec<&str> = s1["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"]);
+    assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false", "--disable-telemetry"]);
     assert!(std::fs::canonicalize(s1["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
 
     let chosen = p.with_model("gemini-4-hydrogen-low").expect("agy can be rebuilt for a model");
@@ -557,7 +557,7 @@ fn an_agy_effort_is_part_of_the_model_id_that_reaches_set_model_unchanged_and_th
         assert_eq!(seen["model"], id, "the id with its effort suffix is what session/set_model receives");
         assert_eq!(reply.model, id);
         let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"], "no effort flag on the command line");
+        assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false", "--disable-telemetry"], "no effort flag on the command line");
     }
     drop(p);
     std::fs::remove_dir_all(&dir).unwrap();

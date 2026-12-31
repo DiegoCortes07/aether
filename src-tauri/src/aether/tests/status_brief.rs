@@ -216,3 +216,127 @@ fn an_inventory_never_dispatches_a_model_action_or_substitutes_a_local_answer() 
     assert!(r.says().is_empty() && r.host.tail_calls().is_empty());
     assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
 }
+
+#[test]
+fn plural_fleet_and_blocker_queries_run_with_selected_card_and_strip_polite_fillers() {
+    for question in [
+        "¿Qué están haciendo los agentes activos ahora mismo y cómo va cada proyecto?",
+        "Por favor dime, ¿qué agentes están bloqueados o esperando permiso?",
+        "Please tell me, what are my active agents doing right now?",
+        "Which agents are blocked or waiting for permission?",
+    ] {
+        let r = roster();
+        let reply = r.aether.say_scoped(question, false, Some("radar-1")).unwrap().reply;
+        assert_eq!(reply, "Mi síntesis: Luna necesita permiso.", "{question}");
+        let prompts = r.prompts();
+        assert_eq!(prompts.len(), 1, "{question}");
+        assert!(prompts[0].contains("<input>") && prompts[0].contains("Luna"), "{question}: {}", prompts[0]);
+        assert!(!prompts[0].contains("## Background discovery"), "{question}: should use scoped status_brief");
+    }
+
+    // Mutating / diff / deep-audit phrasings still stay on the full turn.
+    let r = rig(&[r#"{"say":"full turn"}"#; 4], none());
+    for full_q in [
+        "¿Qué archivos tocó cada agente?",
+        "Revisa el código y el diff de los agentes activos",
+        "Por favor corrige lo que hacen los agentes activos",
+        "¿Qué están haciendo los agentes activos? Haz merge ahora.",
+    ] {
+        assert_eq!(r.aether.say(full_q).unwrap().reply, "full turn", "{full_q}");
+    }
+    assert!(r.prompts().iter().all(|p| !p.contains("<input>") && p.contains("## Background discovery")));
+}
+
+#[test]
+fn linked_screen_waits_surface_as_inferred_pty_and_unlinked_modals_fall_back_to_world() {
+    let seq = Arc::new(Seq {
+        replies: Mutex::new(VecDeque::from([
+            r#"{"say":"Atlas espera permiso por PTY."}"#.to_owned(),
+            r#"{"say":"full turn"}"#.to_owned(),
+        ])),
+        prompts: Mutex::new(vec![]),
+    });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        store.push(ev(Agent::Codex, "codex-live", Kind::Prompt, now - 4_000, Some("C:/demo/Atlas"), Some("Refrescar autenticacion")));
+    });
+    assert!(r.aether.freeze_snapshot_for_test(Duration::from_secs(5)));
+    let mut data = r.aether.snapshot.get();
+    data.host_observed = Some((crate::collector::now_ms(), std::time::Instant::now()));
+    let mut hosted = data.terminals[0].clone();
+    hosted.id = "codex1".into();
+    hosted.program = "codex".into();
+    hosted.cwd = "C:/demo/Atlas".into();
+    hosted.linked_session_id = Some("codex-live".into());
+    hosted.idle_ms = Some(30_000);
+    let signal = crate::aether::live_wait::Signal::for_test(&hosted, &["Allow? (y/n)".into()]);
+    data.terminals.push(hosted.clone());
+    data.waits = vec![signal];
+    r.aether.snapshot.set_for_test(data.clone());
+
+    assert_eq!(r.aether.say_scoped("¿Qué agentes están bloqueados o esperando permiso?", false, Some("radar-1")).unwrap().reply, "Atlas espera permiso por PTY.");
+    let p0 = &r.prompts()[0];
+    assert!(p0.contains("waiting-permission (inferred_pty)") && p0.contains("Atlas") && p0.contains("Refrescar autenticacion"), "{p0}");
+
+    // Unlinked modal on a hosted terminal cannot be represented in session-only inventory -> falls back to full turn.
+    let mut unlinked = hosted;
+    unlinked.id = "unlinked1".into();
+    unlinked.linked_session_id = None;
+    let unlinked_signal = crate::aether::live_wait::Signal::for_test(&unlinked, &["Allow? (y/n)".into()]);
+    data.terminals.push(unlinked);
+    data.waits = vec![unlinked_signal];
+    r.aether.snapshot.set_for_test(data);
+
+    assert_eq!(r.aether.say("¿Qué agentes están bloqueados o esperando permiso?").unwrap().reply, "full turn");
+    assert!(r.prompts()[1].starts_with(stable_prompt_prefix()));
+}
+
+#[test]
+fn status_brief_enriches_ram_git_alerts_edited_files_and_background_jobs() {
+    let seq = Arc::new(Seq {
+        replies: Mutex::new(VecDeque::from([
+            r#"{"say":"Resumen enriquecido."}"#.to_owned(),
+            r#"{"say":"Trabajos en segundo plano."}"#.to_owned(),
+        ])),
+        prompts: Mutex::new(vec![]),
+    });
+    let id = uuid::Uuid::new_v4();
+    let project = std::env::current_dir().unwrap().join(format!("status-git-{id}")).join("Aurora");
+    let key = project.to_str().unwrap().to_owned();
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        store.push(ev(Agent::Claude, "aurora-1", Kind::Prompt, now - 5_000, Some(&key), Some("Implementar token refresh")));
+        let mut edit1 = ev(Agent::Claude, "aurora-1", Kind::ToolStart, now - 3_000, Some(&key), None);
+        edit1.tool = Some("Edit".into());
+        edit1.detail = Some("src/auth.rs".into());
+        edit1.call_id = Some("e1".into());
+        store.push(edit1);
+        let mut edit1_end = ev(Agent::Claude, "aurora-1", Kind::ToolEnd, now - 2_000, Some(&key), None);
+        edit1_end.tool = Some("Edit".into());
+        edit1_end.detail = Some("src/auth.rs".into());
+        edit1_end.call_id = Some("e1".into());
+        store.push(edit1_end);
+        let mut edit2 = ev(Agent::Claude, "aurora-1", Kind::ToolStart, now - 1_000, Some(&key), None);
+        edit2.tool = Some("Edit".into());
+        edit2.detail = Some("src/session.rs".into());
+        edit2.call_id = Some("e2".into());
+        store.push(edit2);
+    });
+    r.memory.aether_add_root(&key, 1).unwrap();
+    r.aether.project_state.seed_observation_for_test(&key, true);
+    let now = crate::collector::now_ms();
+    let alert_ev = ev(Agent::Claude, "aurora-1", Kind::PermissionRequest, now - crate::monitor::BLOCK_MS - 500, Some(&key), None);
+    r.aether.monitor.observe_at(&alert_ev, now - crate::monitor::BLOCK_MS - 500);
+    r.aether.monitor.tick_at(now);
+    let _ticket = r.aether.background.start("aether_worktrees_integrate", &key, "integrar aurora", now - 4_000, 1).unwrap();
+
+    assert_eq!(r.aether.say("¿Qué están haciendo los agentes activos ahora mismo y cómo va cada proyecto?").unwrap().reply, "Resumen enriquecido.");
+    let p0 = &r.prompts()[0];
+    for expected in ["Implementar token refresh", "session.rs", "auth.rs", "fixture-branch", "observed_change_entries", "open_alerts", "background_jobs", "integrar aurora"] {
+        assert!(p0.contains(expected), "missing {expected} in {p0}");
+    }
+
+    assert_eq!(r.aether.say("¿Qué trabajos en segundo plano hay?").unwrap().reply, "Trabajos en segundo plano.");
+    let p1 = &r.prompts()[1];
+    assert!(p1.contains("aether_worktrees_integrate") && p1.contains("integrar aurora"), "{p1}");
+}

@@ -23,16 +23,21 @@ pub(in crate::aether) enum ToolList { Names, InlineSchemas, Envelope }
 pub(in crate::aether) struct ActiveTools<'a> {
     names: Vec<&'a str>,
     hidden: Vec<&'a str>,
+    /// True only when an explicit original/selection recall page is actually active on this turn,
+    /// so `Sources:` only nudges `conversation_recall` when there is a page to read while the
+    /// 300-byte tool schema stays session-stable across Turn 1 -> Turn 2.
+    recall_route: bool,
 }
 
 impl Aether {
     pub(in crate::aether) fn active_tools<'a>(&self, catalog: &'a [String], gate: &OwnedToolGate, image_guide: bool) -> ActiveTools<'a> {
-        if catalog.is_empty() { return ActiveTools { names: Vec::new(), hidden: Vec::new() }; }
+        let recall_route = self.thread.portable.has_recall_page();
+        if catalog.is_empty() { return ActiveTools { names: Vec::new(), hidden: Vec::new(), recall_route }; }
         let allow = self.active_tool_filter(gate, image_guide);
         let (names, hidden) = catalog.iter().map(String::as_str)
             .filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
             .partition(|&name| allow(name));
-        ActiveTools { names, hidden }
+        ActiveTools { names, hidden, recall_route }
     }
 
     /// Single source of truth for whether a tool name is active for this turn (shared by `active_tools` disclosure
@@ -40,21 +45,32 @@ impl Aether {
     pub(in crate::aether) fn active_tool_filter<'a>(&self, gate: &'a OwnedToolGate, image_guide: bool) -> impl Fn(&str) -> bool + 'a {
         let web = self.web_tool_filter();
         let purposes = self.thread.portable.has_purpose_access();
-        let recall = self.thread.portable.has_recall_page();
         let ui = self.ui_bridge.is_active();
         let history = self.assistant.memory().is_some() && !self.is_chat_excluded();
         // Configuration only. A health check would introduce I/O and a live
         // client can still report unavailable; memory_status is diagnostic.
         let engram = self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let requested_wait = self.goes_on_alone() && self.waits.can_wait(self.conversation_key().as_ref());
+        let (_, worktrees_cap, missions_ext, hidden_cap) = self.domain_capabilities();
+        let worktrees = worktrees_cap || self.turn_worktrees_intent.load(std::sync::atomic::Ordering::Acquire);
+        let hidden_mgmt = hidden_cap || self.turn_hidden_intent.load(std::sync::atomic::Ordering::Acquire);
         move |name| gate.advertises(name) && web(name) && match name {
             waits::wait_for::TOOL => requested_wait,
-            chat_history::TOOL => history,
-            "conversation_recall" => recall,
+            chat_history::TOOL | "conversation_recall" => history,
             purpose::TOOL | purpose::RECORD_TOOL => purposes,
             "memory_projects" | "memory_context" | "memory_search" | "memory_observation" | "memory_save" => engram,
             visible_context::TOOL => ui,
             image_reading::TOOL => image_guide,
+            "worktrees_integrate_plan"
+            | "worktrees_integrate_apply"
+            | "resolve_worktree_conflicts"
+            | "integrate_agent_projects"
+            | "agent_integration_status"
+            | "schedule_worktree_integration"
+            | "list_scheduled_integrations"
+            | "cancel_scheduled_integration" => worktrees,
+            "ask_mission_agent" | "mission_followups" | "mission_handoff" => missions_ext,
+            "unhide_agent" | "hidden_agents" => hidden_mgmt,
             _ => true,
         }
     }
@@ -98,7 +114,7 @@ impl ActiveTools<'_> {
         if all_active(&[chat_history::TOOL]) {
             routes.push("this chat (not logs): chat_history (query; repeat before=nextBefore even if empty; id without query, offset=matchOffset|nextOffset)".into());
         }
-        if all_active(&["conversation_recall"]) {
+        if self.recall_route && all_active(&["conversation_recall"]) {
             routes.push("requested originals: conversation_recall (offset=nextOffset)".into());
         }
         if all_active(&[purpose::TOOL]) {
@@ -200,9 +216,17 @@ mod tests {
     use super::*;
 
     fn sources_line(names: &[&str]) -> String {
-        let active = ActiveTools { names: names.to_vec(), hidden: Vec::new() };
+        let active = ActiveTools { names: names.to_vec(), hidden: Vec::new(), recall_route: true };
         let prompt = active.prompt(ToolList::Names);
         prompt.lines().find(|l| l.starts_with("Sources: ")).unwrap_or("").to_owned()
+    }
+
+    #[test]
+    fn recall_route_stays_silent_until_a_recall_page_is_active() {
+        let silent = ActiveTools { names: vec!["conversation_recall"], hidden: Vec::new(), recall_route: false };
+        assert!(!silent.prompt(ToolList::Names).contains("requested originals: conversation_recall"));
+        let active = ActiveTools { names: vec!["conversation_recall"], hidden: Vec::new(), recall_route: true };
+        assert!(active.prompt(ToolList::Names).contains("requested originals: conversation_recall"));
     }
 
     #[test]

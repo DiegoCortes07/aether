@@ -12,12 +12,18 @@ use std::time::{Duration, Instant};
 
 /// The whole status read (`fetch` and `gh` included) stops here; what is left is reported as partial.
 const STATUS_LIMIT: Duration = Duration::from_secs(45);
-/// Short TTL for cached `gh pr list` results per canonical repo + HEAD ref + remote URLs.
-const PR_CACHE_TTL: Duration = Duration::from_secs(45);
+/// Hard cap for `gh pr list` so slow/offline GitHub HTTPS never stalls `git_status` for 45s.
+const GH_PR_TIMEOUT: Duration = Duration::from_secs(2);
+/// TTL for cached `gh pr list` results per canonical repo + HEAD ref + remote URLs.
+const PR_CACHE_TTL: Duration = Duration::from_secs(120);
 /// Brief negative TTL when `gh` is missing, offline, or errors so repeated turns do not stall on every call.
 const PR_ERROR_TTL: Duration = Duration::from_secs(10);
 /// Maximum distinct `(runner, repo, head, remotes)` entries retained in the PR cache.
 const PR_CACHE_CAP: usize = 64;
+/// Short TTL for complete `git_status` (`fetch: false`) snapshots keyed by HEAD + index + refs mtimes.
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum distinct entries retained in the short-TTL status cache.
+const STATUS_CACHE_CAP: usize = 64;
 const MAX_FILES: usize = 60;
 const MAX_COMMITS: usize = 30;
 const MAX_BRANCHES: usize = 30;
@@ -220,23 +226,69 @@ fn has_network_remote(url: &str) -> bool {
 
 /// S1: one repository's state now, typed. `fetch` refreshes remote refs first (network, read-only for the work tree).
 pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &AtomicBool) -> Value {
+    status_with_options(runner, dir, fetch, true, stop, None)
+}
+
+fn status_with_options(
+    runner: &dyn Runner,
+    dir: &Path,
+    fetch: bool,
+    include_prs: bool,
+    stop: &AtomicBool,
+    stop_arc: Option<&std::sync::Arc<AtomicBool>>,
+) -> Value {
     let b = Bounded { runner, deadline: Instant::now() + STATUS_LIMIT, stop, cut: AtomicBool::new(false) };
-    let Some(top) = b.git(dir, &["rev-parse", "--show-toplevel"]).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else {
+    if Instant::now() >= b.deadline || b.stop.load(Ordering::SeqCst) {
+        b.cut.store(true, Ordering::SeqCst);
         return json!({ "origin": "local:git", "state": "unavailable", "note": "no es un repositorio git o git no respondió; sin datos" });
-    };
-    let fetched = if !fetch { json!(false) } else {
-        match b.run("git", dir, &["fetch", "--all", "--prune", "--no-tags", "--quiet"]) {
-            Some((0, _)) => json!(true),
-            Some((_, out)) => json!(format!("falló: {}", first_line(&out))),
-            None => json!("no se pudo ejecutar git fetch"),
+    }
+    let rtag = runner_cache_tag(runner);
+    let guessed_top = (!fetch).then(|| find_repo_top(dir)).flatten();
+    let guessed_key = guessed_top.as_ref().map(|t| {
+        super::workspace::real_path(t)
+            .or_else(|_| super::workspace::real_path(dir))
+            .unwrap_or_else(|_| t.clone())
+    });
+    if let Some(ref key_repo) = guessed_key {
+        let skey = StatusCacheKey {
+            runner_tag: rtag,
+            repo: key_repo.clone(),
+            include_prs,
+            stamp: status_stamp(key_repo),
+        };
+        let now = Instant::now();
+        let guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get_at(&skey, now) {
+            return cached;
         }
+    }
+    let (pre_top, fetched, pre_repo_key) = if fetch || guessed_top.is_none() {
+        let Some(top) = b.git(dir, &["rev-parse", "--show-toplevel"]).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else {
+            return json!({ "origin": "local:git", "state": "unavailable", "note": "no es un repositorio git o git no respondió; sin datos" });
+        };
+        let rk = super::workspace::real_path(Path::new(&top))
+            .or_else(|_| super::workspace::real_path(dir))
+            .unwrap_or_else(|_| PathBuf::from(&top));
+        let fetched = if !fetch { json!(false) } else {
+            status_cache().lock().unwrap_or_else(|e| e.into_inner()).invalidate_repo(rtag, &rk);
+            match b.run("git", dir, &["fetch", "--all", "--prune", "--no-tags", "--quiet"]) {
+                Some((0, _)) => json!(true),
+                Some((_, out)) => json!(format!("falló: {}", first_line(&out))),
+                None => json!("no se pudo ejecutar git fetch"),
+            }
+        };
+        (Some(top), fetched, Some(rk))
+    } else {
+        (None, json!(false), guessed_key)
     };
     let unpushed_limit = format!("--max-count={}", MAX_COMMITS + 1);
-    let repo_key = super::workspace::real_path(Path::new(&top))
-        .or_else(|_| super::workspace::real_path(dir))
-        .unwrap_or_else(|_| PathBuf::from(&top));
-    // Consolidated read-only probes run in parallel: 5–6 git calls instead of ~24.
-    let (parsed_status, (default, branches), (unpushed_count, unpushed), (remotes, prs)) = std::thread::scope(|scope| {
+    let scope_repo_key = pre_repo_key.clone().unwrap_or_else(|| dir.to_path_buf());
+    // Consolidated read-only probes run in parallel (including `rev-parse --show-toplevel` on `!fetch`):
+    // 4–5 git calls total instead of ~24, reusing `for-each-ref` for both `unmergedBranches` and `vsDefault`.
+    let (top_opt, parsed_status, (default, branches, branch_distances), (unpushed_count, unpushed), (remotes, prs)) = std::thread::scope(|scope| {
+        let h_top = pre_top.is_none().then(|| {
+            scope.spawn(|| b.git(dir, &["rev-parse", "--show-toplevel"]).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()))
+        });
         // One `status --porcelain=v2 --branch` replaces symbolic-ref, rev-parse HEAD/@{u}, rev-list HEAD...@{u}, and porcelain=v1.
         // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
         let h_status = scope.spawn(|| {
@@ -245,8 +297,13 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
         });
         let h_default = scope.spawn(|| {
             let default = default_with(&b, dir);
-            let branches = default.as_ref().map(|(_, reference)| unmerged(&b, dir, reference));
-            (default, branches)
+            match default.as_ref() {
+                Some((_, reference)) => {
+                    let (branches, distances) = unmerged_with_distances(&b, dir, reference);
+                    (default, Some(branches), distances)
+                }
+                None => (None, None, std::collections::HashMap::new()),
+            }
         });
         let h_unpushed = scope.spawn(|| {
             match b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &unpushed_limit]) {
@@ -273,27 +330,40 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
                 if has_network_remote(raw_url) { network_urls.push(format!("{name}={raw_url}")); }
                 Some(json!({ "name": name, "url": crate::assistant::redact(raw_url) }))
             }).collect::<Vec<Value>>()).unwrap_or_default();
-            let prs = if !network_urls.is_empty() {
+            let prs = if !include_prs {
+                json!({ "state": "omitted", "note": "PRs omitidos (includePrs: false)" })
+            } else if !network_urls.is_empty() {
                 network_urls.sort();
                 let key = PrCacheKey {
-                    runner_tag: runner_cache_tag(b.runner),
-                    repo: repo_key.clone(),
-                    head_ref: head_ref_stamp(&repo_key),
+                    runner_tag: rtag,
+                    repo: scope_repo_key.clone(),
+                    head_ref: head_ref_stamp(&scope_repo_key),
                     remotes: network_urls,
                 };
-                pull_requests_cached(&b, dir, key, fetch)
+                pull_requests_cached(&b, dir, key, fetch, stop_arc)
             } else {
                 json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" })
             };
             (remotes, prs)
         });
+        let top_opt = match pre_top {
+            Some(t) => Some(t),
+            None => h_top.and_then(|h| h.join().ok().flatten()),
+        };
         (
+            top_opt,
             h_status.join().ok().flatten(),
-            h_default.join().unwrap_or((None, None)),
+            h_default.join().unwrap_or_else(|_| (None, None, std::collections::HashMap::new())),
             h_unpushed.join().unwrap_or((None, Vec::new())),
             h_remotes_prs.join().unwrap_or_else(|_| (Vec::new(), json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" }))),
         )
     });
+    let Some(top) = top_opt else {
+        return json!({ "origin": "local:git", "state": "unavailable", "note": "no es un repositorio git o git no respondió; sin datos" });
+    };
+    let repo_key = super::workspace::real_path(Path::new(&top))
+        .or_else(|_| super::workspace::real_path(dir))
+        .unwrap_or_else(|_| PathBuf::from(&top));
     let tree_ok = parsed_status.is_some();
     let (branch, head, upstream, vs_upstream, changed, files) = match parsed_status {
         Some(s) => (s.branch, s.head, s.upstream, s.vs_upstream, s.changed, s.files),
@@ -302,12 +372,14 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
     let vs_default = default.as_ref().and_then(|(_, reference)| {
         if upstream.as_deref() == Some(reference.as_str()) && vs_upstream.is_some() {
             vs_upstream.clone()
+        } else if let Some(&(ahead, behind)) = branch.as_deref().and_then(|br| branch_distances.get(br)) {
+            Some(json!({ "ahead": ahead, "behind": behind }))
         } else {
             distance(&b, dir, &format!("HEAD...{reference}"))
         }
     });
     let partial = b.cut.load(Ordering::SeqCst) || head.is_none() || !tree_ok;
-    json!({
+    let value = json!({
         "origin": "local:git", "state": if partial { "partial" } else { "available" },
         "repository": crate::assistant::redact(&top),
         "branch": branch, "detached": branch.is_none(), "head": head,
@@ -320,35 +392,56 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
         "unmergedBranches": branches.unwrap_or_else(|| json!({ "count": null, "rows": [], "note": "sin rama por defecto conocida" })),
         "pullRequests": prs,
         "note": STATUS_NOTE,
-    })
+    });
+    let cancelled = b.stop.load(Ordering::SeqCst) || Instant::now() >= b.deadline || crate::tool_time::cancelled();
+    if !fetch && !partial && !cancelled {
+        let skey = StatusCacheKey {
+            runner_tag: rtag,
+            repo: repo_key.clone(),
+            include_prs,
+            stamp: status_stamp(&repo_key),
+        };
+        let mut guard = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.put_at(skey, value.clone(), Instant::now());
+    }
+    value
 }
 
-/// Local branches with commits the default branch does not have, newest first, with their push state.
-fn unmerged(b: &Bounded, dir: &Path, reference: &str) -> Value {
-    let filter = format!("--no-merged={reference}");
+/// Local branches with commits the default branch does not have, newest first, with their push state,
+/// plus `(ahead, behind)` distances for all local branches vs `reference` computed in the same single
+/// `for-each-ref` pass (eliminating the extra `git rev-list --left-right --count HEAD...{reference}` spawn).
+fn unmerged_with_distances(b: &Bounded, dir: &Path, reference: &str) -> (Value, std::collections::HashMap<String, (u64, u64)>) {
     let ab_format = format!("--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)\t%(ahead-behind:{reference})");
-    // Git >= 2.36 computes `ahead-behind` for every unmerged branch in one pass instead of spawning up to 12 `rev-list --count` processes.
-    if let Some(out) = b.git(dir, &["for-each-ref", "--sort=-committerdate", &ab_format, &filter, "refs/heads"]) {
-        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-        let rows: Vec<Value> = lines.iter().take(MAX_BRANCHES).enumerate().map(|(i, line)| {
+    // Git >= 2.36 computes `ahead-behind` for every branch in one pass without `--no-merged`, supplying both
+    // `unmergedBranches` (ahead > 0) and `vsDefault` for the current branch in a single subprocess.
+    if let Some(out) = b.git(dir, &["for-each-ref", "--sort=-committerdate", &ab_format, "refs/heads"]) {
+        let mut distances = std::collections::HashMap::new();
+        let mut unmerged_entries: Vec<(&str, &str, &str, &str, u64)> = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
             let mut f = line.split('\t');
             let name = f.next().unwrap_or("").trim();
             let upstream = f.next().unwrap_or("").trim();
             let track = f.next().unwrap_or("").trim();
             let when = f.next().unwrap_or("").trim();
             let ab = f.next().unwrap_or("").trim();
-            let ahead = if i < COUNTED_BRANCHES {
-                ab.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-            } else {
-                None
-            };
+            let mut nums = ab.split_whitespace().filter_map(|s| s.parse::<u64>().ok());
+            if let (Some(ahead), Some(behind)) = (nums.next(), nums.next()) {
+                distances.insert(name.to_owned(), (ahead, behind));
+                if ahead > 0 {
+                    unmerged_entries.push((name, upstream, track, when, ahead));
+                }
+            }
+        }
+        let rows: Vec<Value> = unmerged_entries.iter().take(MAX_BRANCHES).enumerate().map(|(i, &(name, upstream, track, when, ahead))| {
+            let ahead_val = (i < COUNTED_BRANCHES).then_some(ahead);
             let pushed = if upstream.is_empty() { "sin upstream: nunca se subió" } else if track.contains("gone") { "su rama remota ya no existe" } else if track.contains("ahead") { "tiene commits sin subir" } else { "subida" };
-            json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
+            json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead_val, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
         }).collect();
-        return json!({ "count": lines.len(), "rows": rows });
+        return (json!({ "count": unmerged_entries.len(), "rows": rows }), distances);
     }
+    let filter = format!("--no-merged={reference}");
     let Some(out) = b.git(dir, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)", &filter, "refs/heads"]) else {
-        return json!({ "count": null, "rows": [], "note": "sin datos" });
+        return (json!({ "count": null, "rows": [], "note": "sin datos" }), std::collections::HashMap::new());
     };
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     let parsed: Vec<(&str, &str, &str, &str)> = lines.iter().take(MAX_BRANCHES).map(|line| {
@@ -375,7 +468,7 @@ fn unmerged(b: &Bounded, dir: &Path, reference: &str) -> Value {
         let pushed = if upstream.is_empty() { "sin upstream: nunca se subió" } else if track.contains("gone") { "su rama remota ya no existe" } else if track.contains("ahead") { "tiene commits sin subir" } else { "subida" };
         json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
     }).collect();
-    json!({ "count": lines.len(), "rows": rows })
+    (json!({ "count": lines.len(), "rows": rows }), std::collections::HashMap::new())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -422,6 +515,97 @@ impl PrCache {
 fn pr_cache() -> &'static std::sync::Mutex<PrCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PrCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(PrCache::default()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusStamp {
+    head_ref: String,
+    index: Option<(u64, u128)>,
+    refs_heads: Option<(u64, u128)>,
+    refs_remotes: Option<(u64, u128)>,
+    packed_refs: Option<(u64, u128)>,
+    config: Option<(u64, u128)>,
+    worktree_dir: Option<(u64, u128)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusCacheKey {
+    runner_tag: usize,
+    repo: PathBuf,
+    include_prs: bool,
+    stamp: StatusStamp,
+}
+
+struct StatusCacheEntry {
+    key: StatusCacheKey,
+    at: Instant,
+    value: Value,
+}
+
+#[derive(Default)]
+struct StatusCache {
+    entries: Vec<StatusCacheEntry>,
+}
+
+impl StatusCache {
+    fn get_at(&self, key: &StatusCacheKey, now: Instant) -> Option<Value> {
+        self.entries.iter().find_map(|entry| {
+            (entry.key == *key && now.saturating_duration_since(entry.at) < STATUS_CACHE_TTL)
+                .then(|| entry.value.clone())
+        })
+    }
+
+    fn put_at(&mut self, key: StatusCacheKey, value: Value, now: Instant) {
+        self.entries.retain(|entry| {
+            entry.key != key && now.saturating_duration_since(entry.at) < STATUS_CACHE_TTL
+        });
+        if self.entries.len() >= STATUS_CACHE_CAP {
+            if let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.at) {
+                self.entries.remove(oldest);
+            }
+        }
+        self.entries.push(StatusCacheEntry { key, at: now, value });
+    }
+
+    fn invalidate_repo(&mut self, runner_tag: usize, repo: &Path) {
+        self.entries.retain(|e| !(e.key.runner_tag == runner_tag && e.key.repo.as_path() == repo));
+    }
+}
+
+fn status_cache() -> &'static std::sync::Mutex<StatusCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<StatusCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(StatusCache::default()))
+}
+
+fn meta_stamp(path: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(path).ok()?;
+    let ns = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), ns))
+}
+
+fn find_repo_top(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    for _ in 0..32 {
+        let p = cur?;
+        if std::fs::symlink_metadata(p.join(".git")).is_ok() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn status_stamp(top: &Path) -> StatusStamp {
+    let (git_dir, common_dir) = resolve_git_dir(top).unwrap_or_else(|| (top.join(".git"), top.join(".git")));
+    StatusStamp {
+        head_ref: head_ref_stamp(top),
+        index: meta_stamp(&git_dir.join("index")),
+        refs_heads: meta_stamp(&common_dir.join("refs/heads")),
+        refs_remotes: meta_stamp(&common_dir.join("refs/remotes")),
+        packed_refs: meta_stamp(&common_dir.join("packed-refs")),
+        config: meta_stamp(&common_dir.join("config")),
+        worktree_dir: meta_stamp(top),
+    }
 }
 
 fn runner_cache_tag(runner: &dyn Runner) -> usize {
@@ -481,7 +665,13 @@ fn head_ref_stamp(top: &Path) -> String {
 
 /// Short-TTL cache around `pull_requests` keyed by `(runner, canonical_repo, head_ref, remotes)`.
 /// `bypass_cache` (`fetch: true`) always queries `gh` live and refreshes the cached value.
-fn pull_requests_cached(b: &Bounded, dir: &Path, key: PrCacheKey, bypass_cache: bool) -> Value {
+fn pull_requests_cached(
+    b: &Bounded,
+    dir: &Path,
+    key: PrCacheKey,
+    bypass_cache: bool,
+    stop_arc: Option<&std::sync::Arc<AtomicBool>>,
+) -> Value {
     if !bypass_cache {
         let now = Instant::now();
         let guard = pr_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -489,7 +679,7 @@ fn pull_requests_cached(b: &Bounded, dir: &Path, key: PrCacheKey, bypass_cache: 
             return cached;
         }
     }
-    let value = pull_requests(b, dir);
+    let value = pull_requests(b, dir, stop_arc);
     let cancelled = b.cut.load(Ordering::SeqCst)
         || b.stop.load(Ordering::SeqCst)
         || Instant::now() >= b.deadline
@@ -502,9 +692,25 @@ fn pull_requests_cached(b: &Bounded, dir: &Path, key: PrCacheKey, bypass_cache: 
     value
 }
 
-/// Open PRs through the GitHub CLI; unavailable (never "none") when `gh` is missing, signed out or not GitHub.
-fn pull_requests(b: &Bounded, dir: &Path) -> Value {
-    match b.run("gh", dir, &["pr", "list", "--state", "open", "--limit", "30", "--json", "number,title,headRefName,baseRefName,url,isDraft"]) {
+/// Open PRs through the GitHub CLI, strictly capped to `GH_PR_TIMEOUT` (2s); unavailable (never "none") when `gh`
+/// is missing, slow, signed out or not GitHub.
+fn pull_requests(b: &Bounded, dir: &Path, stop_arc: Option<&std::sync::Arc<AtomicBool>>) -> Value {
+    let gh_limit = GH_PR_TIMEOUT.min(b.deadline.saturating_duration_since(Instant::now()));
+    if gh_limit.is_zero() {
+        return json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" });
+    }
+    let owned_stop;
+    let stop_ref = match stop_arc {
+        Some(arc) => arc,
+        None => {
+            owned_stop = std::sync::Arc::new(AtomicBool::new(b.stop.load(Ordering::SeqCst)));
+            &owned_stop
+        }
+    };
+    let res = crate::tool_time::bounded(gh_limit, stop_ref, || {
+        b.run("gh", dir, &["pr", "list", "--state", "open", "--limit", "30", "--json", "number,title,headRefName,baseRefName,url,isDraft"])
+    });
+    match res {
         Some((0, out)) => match serde_json::from_str::<Value>(out.trim()) {
             Ok(Value::Array(list)) => {
                 let rows: Vec<Value> = list.into_iter().map(|p| json!({
@@ -675,7 +881,8 @@ impl Aether {
         let args = ["status".into(), "--porcelain=v1".into(), "--branch".into()];
         let dir = match self.read_or_ask(access, TOOL, &args, budget) { Ok(d) => d, Err(reply) => return reply };
         let fetch = call.args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
-        let mut value = status(&*self.runner, &dir, fetch, &self.stop);
+        let include_prs = call.args.get("includePrs").and_then(Value::as_bool).unwrap_or(true);
+        let mut value = status_with_options(&*self.runner, &dir, fetch, include_prs, &self.stop, Some(&self.stop));
         // "Unavailable" is either git not answering or a folder with no repository in it: only the second is said so.
         if value["state"] == "unavailable" {
             let top = self.runner.run("git", &["rev-parse".to_owned(), "--show-toplevel".to_owned()], &dir);
@@ -742,5 +949,94 @@ pub(super) mod publish;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fast_status_tests {
+    use super::*;
+    use super::super::workspace::SystemRunner;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingRunner {
+        git_calls: AtomicUsize,
+        gh_calls: AtomicUsize,
+        gh_remaining_ms: std::sync::Mutex<Option<u64>>,
+    }
+
+    impl CountingRunner {
+        fn new() -> Self {
+            Self {
+                git_calls: AtomicUsize::new(0),
+                gh_calls: AtomicUsize::new(0),
+                gh_remaining_ms: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl Runner for CountingRunner {
+        fn run(&self, program: &str, args: &[String], dir: &Path) -> Result<(i32, String), String> {
+            if program == "gh" {
+                self.gh_calls.fetch_add(1, Ordering::SeqCst);
+                let rem = crate::tool_time::remaining(STATUS_LIMIT);
+                *self.gh_remaining_ms.lock().unwrap() = Some(rem.as_millis() as u64);
+                return Ok((0, "[]".to_owned()));
+            }
+            self.git_calls.fetch_add(1, Ordering::SeqCst);
+            SystemRunner.run(program, args, dir)
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn status_cache_hits_with_zero_spawns_include_prs_false_skips_gh_and_gh_timeout_is_capped_to_2s() {
+        let root = std::env::temp_dir().join(format!("aether-git-fast-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init", "-q", "-b", "main"]);
+        run_git(&root, &["config", "user.name", "Test"]);
+        run_git(&root, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        run_git(&root, &["add", "README.md"]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+        run_git(&root, &["remote", "add", "origin", "https://github.com/example/fast.git"]);
+
+        let runner = CountingRunner::new();
+        let stop = AtomicBool::new(false);
+
+        // 1. includePrs: false skips `gh` completely while returning full git state.
+        let no_prs = status_with_options(&runner, &root, false, false, &stop, None);
+        assert_eq!(no_prs["state"], "available");
+        assert_eq!(no_prs["pullRequests"]["state"], "omitted");
+        assert_eq!(runner.gh_calls.load(Ordering::SeqCst), 0);
+        let calls_after_first = runner.git_calls.load(Ordering::SeqCst);
+        assert!(calls_after_first > 0);
+
+        // 2. Immediate repeat hits 5s StatusCache with ZERO additional git spawns.
+        let cached = status_with_options(&runner, &root, false, false, &stop, None);
+        assert_eq!(cached, no_prs);
+        assert_eq!(runner.git_calls.load(Ordering::SeqCst), calls_after_first);
+
+        // 3. includePrs: true misses the includePrs:false entry, runs gh under <= 2s cap, and caches for 120s.
+        let with_prs = status_with_options(&runner, &root, false, true, &stop, None);
+        assert_eq!(with_prs["pullRequests"]["state"], "available");
+        assert_eq!(runner.gh_calls.load(Ordering::SeqCst), 1);
+        let gh_rem = runner.gh_remaining_ms.lock().unwrap().expect("gh bounded timeout recorded");
+        assert!(gh_rem <= GH_PR_TIMEOUT.as_millis() as u64, "gh timeout must be capped at <= 2000ms, got {gh_rem}ms");
+        assert_eq!(PR_CACHE_TTL, Duration::from_secs(120));
+
+        // 4. New commit invalidates StatusCache immediately.
+        let calls_before_commit = runner.git_calls.load(Ordering::SeqCst);
+        std::fs::write(root.join("extra.txt"), "v2\n").unwrap();
+        run_git(&root, &["add", "extra.txt"]);
+        run_git(&root, &["commit", "-q", "-m", "second"]);
+        let after_commit = status_with_options(&runner, &root, false, false, &stop, None);
+        assert_ne!(after_commit["head"], no_prs["head"]);
+        assert!(runner.git_calls.load(Ordering::SeqCst) > calls_before_commit);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
 
 mod worktree;
