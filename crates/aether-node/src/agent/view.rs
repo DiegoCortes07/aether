@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-const WINDOW: usize = 4 * 1024 * 1024;
+const WINDOW: usize = overflow::CAPACITY as usize;
 const MAX_STEPS: usize = 128;
 // Reserve space for the envelope, two cursor fields and array punctuation.
 const BUDGET: usize = 511 * 1024;
@@ -34,9 +34,32 @@ pub(super) struct Page {
 
 /// A reopened terminal starts near the live tip, not the end of a frozen prefix.
 pub(super) fn tail_cursor(dir: &Path) -> u64 {
-    let len = fs::symlink_metadata(dir.join("agent.log")).map_or(0, |m| m.len());
-    let end = overflow::Window::open(dir, len).ok().flatten().map_or(len, |window| window.end);
-    end.saturating_sub(2 * 1024 * 1024)
+    let path = dir.join("agent.log");
+    let Ok(file) = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) else { return 0 };
+    let Ok(before) = file.metadata() else { return 0 };
+    if !private_regular(&before) || before.len() > MAX_LOG_BYTES { return 0; }
+    let Ok(window) = overflow::Window::open(dir, before.len()) else {
+        // A publication or seal can be in progress. Underestimate, never skip to EOF.
+        return before.len().saturating_sub(overflow::CAPACITY);
+    };
+    let end = window.as_ref().map_or(before.len(), |w| w.end);
+    let target = end.saturating_sub(2 * 1024 * 1024);
+    let tail = window.as_ref().filter(|w| target >= w.prefix);
+    let first = tail.map_or(0, |w| w.first);
+    if target <= first { return first; }
+    // Scan back by at most one whole record, without ever crossing an eviction gap.
+    let start = target.saturating_sub(overflow::CAPACITY).max(first);
+    let mut bytes = vec![0; (target - start) as usize];
+    let read = match tail {
+        Some(w) => w.read(dir, &file, start, &mut bytes),
+        None => file.read_exact_at(&mut bytes, start),
+    };
+    let stable = read.is_ok()
+        && file.metadata().is_ok_and(|m| same_file_state(&before, &m))
+        && fs::symlink_metadata(&path).is_ok_and(|m| same_file_state(&before, &m));
+    if !stable { return start; }
+    start + bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) as u64
 }
 
 /// Start at zero or an arbitrary tail offset; subsequent polls use `next`, even for empty pages.
@@ -63,6 +86,7 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
         None => (0, window.as_ref().map_or(before.len(), |w| w.prefix)),
     };
     if after > end { return Err("invalid agent log or offset".into()); }
+    let skipped = after < first;
     let after = after.max(first);
     // Keep a bounded lookbehind for repeated tool updates and the final Antigravity summary.
     let context = match spec.profile.as_str() {
@@ -83,17 +107,30 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
         return Err("agent log changed".into());
     }
     let more = end > after + size as u64 || (window.is_some() && tail.is_none());
-    Ok(page(&spec.profile, &dir.join("checkout").to_string_lossy(), &bytes[prefix..], after, &bytes[..prefix], more))
+    Ok(page_with_gap(&spec.profile, &dir.join("checkout").to_string_lossy(), &bytes[prefix..], after, &bytes[..prefix], more, skipped))
 }
 
+#[cfg(test)]
 fn page(profile: &str, folder: &str, bytes: &[u8], after: u64, previous: &[u8], beyond: bool) -> Page {
+    page_with_gap(profile, folder, bytes, after, previous, beyond, false)
+}
+
+fn page_with_gap(profile: &str, folder: &str, bytes: &[u8], after: u64, previous: &[u8], beyond: bool, skipped: bool) -> Page {
     let mut reader = events::Reader::new(profile, folder);
     let mut skip = !previous.is_empty() && !previous.ends_with(b"\n");
     if !skip { reader.resume(previous); }
     let mut result = Page { steps: Vec::new(), next: after, more: false };
-    let mut consumed = 0;
-    let mut committed = 0;
     let mut budget = BUDGET;
+    if skipped {
+        let notice = Step {
+            kind: "prints",
+            text: "Se perdió actividad anterior; mostrando la actividad que aún se conserva.".into(),
+        };
+        budget -= serde_json::to_vec(&notice).map_or(BUDGET, |bytes| bytes.len());
+        result.steps.push(notice);
+    }
+    let mut consumed = 0;
+    let mut committed = result.steps.len();
     let mut shortened = false;
     for line in bytes.split_inclusive(|b| *b == b'\n') {
         if !line.ends_with(b"\n") { break; }

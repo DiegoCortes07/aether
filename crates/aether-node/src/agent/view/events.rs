@@ -47,6 +47,12 @@ impl<'a> Reader<'a> {
     pub(super) fn pending(&self) -> bool { !self.words.is_empty() }
 
     pub(super) fn read(&mut self, event: &Value, steps: &mut Vec<Step>) {
+        if let Some(message) = crate::agent::programs::capture_diagnostic(event) {
+            // A missing final event cannot complete pending Antigravity text.
+            self.words.clear();
+            push(steps, "prints", message);
+            return;
+        }
         match self.profile {
             PROFILE_CODEX => self.codex(event, steps),
             PROFILE_CLAUDE => self.claude(event, steps),

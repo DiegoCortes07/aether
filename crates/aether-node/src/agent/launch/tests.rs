@@ -106,11 +106,14 @@ fn a_live_view_can_follow_and_reopen_the_rolling_tail_before_eof_without_replayi
         let prefix = steps(0);
         assert!(prefix.more && prefix.next == 1024 * 1024);
         let live = steps(prefix.next);
-        assert_eq!(live.steps.len(), 1);
-        assert_eq!(live.steps[0].text, "still running");
+        assert_eq!(live.steps.len(), 2);
+        assert_eq!(live.steps[0].kind, "prints");
+        assert!(live.steps[0].text.contains("Se perdió actividad anterior"));
+        assert_eq!(live.steps[1].text, "still running");
         assert_eq!(live.next, running.len() as u64);
         assert!(!live.more);
         let reopened = steps(view::tail_cursor(&dir));
+        assert_eq!(reopened.steps.len(), 1);
         assert_eq!(reopened.steps.last().unwrap().text, "still running");
         assert_eq!(reopened.next, live.next);
         assert!(fs::metadata(dir.join(overflow::NAME)).unwrap().len() <= overflow::CAPACITY + overflow::HEADER);

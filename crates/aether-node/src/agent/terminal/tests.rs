@@ -2,6 +2,113 @@ use super::*;
 use crate::agent::tests::{Fixture, RUN};
 
 #[test]
+fn a_transient_final_page_failure_revalidates_then_recovers_without_replaying_cursor() {
+    use std::cell::Cell;
+    let (reads, checks) = (Cell::new(0), Cell::new(0));
+    let page = read_failed_page(12, || { checks.set(checks.get() + 1); Ok(()) }, |cursor| {
+        assert_eq!(cursor, 12);
+        let attempt = reads.get() + 1;
+        reads.set(attempt);
+        if attempt == 1 { Err("changed".into()) }
+        else { Ok(view::Page { steps: vec![], next: 19, more: false }) }
+    }).unwrap().unwrap();
+    assert_eq!((page.next, page.more), (19, false));
+    assert_eq!((reads.get(), checks.get()), (2, 1));
+}
+
+#[test]
+fn a_gap_warning_is_terminal_output_and_does_not_change_run_status() {
+    let (f, digest, mut status) = admitted("gap-output", false);
+    status.state = "running".into();
+    write_status(&f.0.run_dir(RUN, 1), &status).unwrap();
+    let mut viewer = Viewer::default();
+    let mut screen = Vec::new();
+    let frame = viewer.show(&status, false, &mut screen, |_| Some(view::Page {
+        steps: vec![view::Step { kind: "prints", text: "Se perdió actividad anterior; mostrando lo conservado.".into() }],
+        next: 7, more: false,
+    })).unwrap();
+    assert!(matches!(frame, Frame::Listen { changed: true }));
+    assert_eq!(viewer.cursor, 7);
+    let text = String::from_utf8(screen).unwrap();
+    assert!(text.contains("salida │ Se perdió actividad anterior"), "{text}");
+    assert_eq!(status.state, "running", "a gap is activity, not a verdict");
+    assert!(eligible(&status));
+    assert_eq!(digest.len(), 64);
+    assert!(f.0.checked_watch(RUN, &digest, Some(status.visit)).is_ok());
+}
+
+#[test]
+fn exhausted_or_unauthorized_page_retries_never_return_stale_data() {
+    use std::cell::Cell;
+    let (reads, checks) = (Cell::new(0), Cell::new(0));
+    let page = read_failed_page(4, || { checks.set(checks.get() + 1); Ok(()) }, |_| {
+        reads.set(reads.get() + 1);
+        Err("unavailable".into())
+    }).unwrap();
+    assert!(page.is_none());
+    assert_eq!((reads.get(), checks.get()), (PAGE_RETRIES + 1, PAGE_RETRIES));
+
+    let (reads, checks) = (Cell::new(0), Cell::new(0));
+    let error = read_failed_page(4, || {
+        checks.set(checks.get() + 1);
+        Err("authorization changed".into())
+    }, |_| {
+        reads.set(reads.get() + 1);
+        Err("transient".into())
+    }).err().unwrap();
+    assert_eq!(error, "authorization changed");
+    assert_eq!((reads.get(), checks.get()), (1, 1), "authorization is checked before each retry");
+}
+
+#[test]
+fn a_missing_log_does_not_close_a_running_view_and_a_failed_final_miss_is_explicit() {
+    let (f, digest, mut status) = admitted("missing-last-page", false);
+    let dir = f.0.run_dir(RUN, 1);
+    let mut viewer = Viewer::default();
+    let mut screen = Vec::new();
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    let (_, _, frame) = viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
+    assert!(matches!(frame, Frame::Listen { changed: false }));
+    assert!(screen.is_empty());
+    status.state = "ended".into();
+    status.reason = Some("agent_failed".into());
+    status.exit_code = Some(153);
+    write_status(&dir, &status).unwrap();
+    let (_, _, frame) = viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
+    assert!(matches!(frame, Frame::Close));
+    let text = String::from_utf8(screen).unwrap();
+    assert!(text.contains("No se pudo leer la última actividad") && text.contains("código de salida: 153"), "{text}");
+    assert!(viewer.observed.is_none());
+}
+
+#[test]
+fn an_admitted_view_shows_the_observed_signal_and_the_provider_error_together() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (f, digest, mut status) = admitted("last-signal", false);
+    let dir = f.0.run_dir(RUN, 1);
+    let mut viewer = Viewer::default();
+    let mut screen = Vec::new();
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(dir.join(name)).unwrap().write_all(bytes).unwrap();
+    };
+    write("agent.log", b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"provider offline\"}}\n");
+    write(SIGNAL, FILE_SIZE_SIGNAL);
+    status.state = "ended".into();
+    status.reason = Some("agent_failed".into());
+    write_status(&dir, &status).unwrap();
+    let (_, _, frame) = viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
+    assert!(matches!(frame, Frame::Close));
+    let text = String::from_utf8(screen).unwrap();
+    assert!(text.contains("provider offline") && text.contains("SIGXFSZ"), "{text}");
+    assert!(!text.contains("153"));
+}
+
+#[test]
 fn takeover_accepts_only_a_complete_affirmative_line_with_or_without_the_accent() {
     assert!(confirms_takeover("sí\n".as_bytes()));
     assert!(confirms_takeover(b"si\n"));

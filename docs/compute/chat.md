@@ -6,6 +6,10 @@ Mientras el agente trabaja en automático, ves sus pasos sin interrumpirlo. **Ct
 
 Si el nodo ofrece pasos en vivo, Aether empieza a consultarlos desde que acepta el encargo, sin esperar al siguiente informe de estado. La terminal de observación consulta el registro cada segundo y el radar, aproximadamente cada dos segundos; si una lectura falla, el radar espera seis segundos. La red puede añadir demora. Los pasos son mensajes del agente, no una confirmación de éxito.
 
+Si ves «Se perdió actividad anterior», el radar y la terminal continúan desde el primer registro completo que aún se conserva. El aviso no indica éxito ni fallo. Al reabrir una terminal, Aether busca el inicio del mensaje reciente aunque sea grande.
+
+Una lectura fallida mientras el agente trabaja no cierra la vista. Si el agente termina con error y la última página no se puede leer, la terminal lo intenta dos veces más, comprobando en cada intento que sigues autorizado para esa misma sesión. Si aún no puede leerla, te avisa antes de cerrar.
+
 Para usar tu máquina hablando, [pídelo en el chat](ask.md). Esta página es la referencia de las órdenes que hacen cada paso por separado.
 
 Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. También sirve una raíz de trabajo si ella misma es el repositorio Git. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.

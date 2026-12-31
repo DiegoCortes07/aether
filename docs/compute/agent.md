@@ -78,7 +78,7 @@ input or raw argument objects. A matching call ID avoids repeating the command
 when a running tool finishes.
 `agent_steps_unavailable` can mean a concurrent log change, not agent failure.
 
-Each read covers at most 4 MiB plus one boundary byte (up to 64 KiB of
+Each read covers at most 8 MiB plus one boundary byte (up to 64 KiB of
 lookbehind for OpenCode and Antigravity deduplication). Malformed or oversized
 records can be skipped; an event too large for one page can be shortened. A page
 is under 512 KiB with at most 128 steps of up to 6000 characters each. As with
@@ -89,9 +89,12 @@ The supervisor drains both child output pipes concurrently for every profile,
 including Codex. It keeps an append-only prefix of up to 56 MiB in `agent.log`,
 including the session ID. Beyond it, `agent.live` exposes a rolling window of
 the most recent whole records (8 MiB plus a 32-byte header) **before EOF**.
-A slow reader may miss evicted records. Always use the returned `next`: it can
-advance past a gap or exceed the physical log length. Reopening the terminal
-starts near the live end. On completion the ordered tail is appended to the
+A slow reader that missed evicted records receives one `prints` notice per gap
+before the retained activity, in the radar and the terminal. Always use the
+returned `next`: it can advance past a gap or exceed the physical log length.
+Reopening the terminal locates a whole record at or before the usual 2 MiB
+lookback, or starts at the oldest remaining record if that interval was evicted.
+On completion the ordered tail is appended to the
 main log and only the cursor mapping remains in `agent.live`. The live window
 never decides success, quota or which conversation to resume.
 
@@ -119,7 +122,11 @@ or of the error its provider gave (`failed`), without control characters. An
 attempt that failed without telling why in an event gives the end of its error
 output instead, up to 4 KiB of `agent.err`, a private file next to `agent.log`.
 `cut` says that there was more. It is untrusted text that proves nothing about the
-work, and the client shows it as a quote. `sources` says which commits of an
+work, and the client shows it as a quote. An already admitted terminal observer
+also sees a confirmed file-size signal. On a missed final failure page, that
+observer retries twice at the same cursor, checking the original authorization
+and visit each time. A persistent miss gets an explicit notice before closing;
+an active run simply continues polling. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
 Both are listed in `hello.caps`.
 

@@ -146,17 +146,22 @@ impl Fixture {
         })
     }
 
-    fn seed_wait(&self, start: &Request) {
+    pub(super) fn seed_running(&self, start: &Request) -> StatusRecord {
         let Request::Start { spec, approval, .. } = start else { panic!("expected start") };
         let parsed = AgentSpec::parse(spec.as_bytes()).unwrap();
         let mut status = self.0.publish(&parsed, spec, approval).unwrap();
         let dir = self.0.run_dir(RUN, 1);
         status.state = "running".into();
         write_status(&dir, &status).unwrap();
+        status
+    }
+
+    fn seed_wait(&self, start: &Request) {
+        let mut status = self.seed_running(start);
         status.state = "waiting".into();
         status.reason = Some("quota".into());
         status.exit_code = Some(1);
-        write_status(&dir, &status).unwrap();
+        write_status(&self.0.run_dir(RUN, 1), &status).unwrap();
     }
 
     fn request(&self, op: &str, digest: &str) -> Value {
