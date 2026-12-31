@@ -20,7 +20,9 @@ use std::{
 };
 
 pub(super) const BWRAP: &str = "/usr/bin/bwrap";
-const MAX_LINE: u64 = 4 * 1024 * 1024;
+const MAX_LINE: u64 = overflow::CAPACITY;
+pub(super) const CAPTURE_ERROR_TEXT: &str = "No se pudo conservar un registro final del agente; no se puede confirmar su respuesta.";
+const CAPTURE_ERROR: &[u8] = b"{\"type\":\"aether.capture_error\",\"reason\":\"provider_record_unretainable\"}\n";
 
 /// Claude must confine its own commands or refuse to start: writes stay in the checkout and commands have no network.
 const CLAUDE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
@@ -440,46 +442,64 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64, live: &
     let mut room = limit - reserve;
     let (mut prefix, mut end) = (0, 0u64);
     let mut tail = VecDeque::<u8>::new();
+    // The diagnostic takes the same bounded path and logical cursor as a provider record.
+    let mut append = |bytes: &[u8]| -> std::io::Result<bool> {
+        let size = bytes.len() as u64;
+        if size <= room {
+            log.write_all(bytes)?;
+            room -= size;
+            prefix += size;
+            end = prefix;
+            return Ok(true);
+        }
+        room = 0;
+        if size > reserve { return Ok(false); }
+        while tail.len() + bytes.len() > reserve as usize {
+            let count = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
+            tail.drain(..count);
+        }
+        tail.extend(bytes);
+        end = end.checked_add(size).ok_or(std::io::ErrorKind::InvalidData)?;
+        overflow::publish(live, prefix, end, tail.len(), bytes)?;
+        Ok(true)
+    };
     let mut reader = BufReader::new(output);
     let mut line = Vec::new();
-    let mut skipped_last = false;
+    let mut unretainable = false;
+    let mut answer_span: Option<u64> = None;
     'events: loop {
         line.clear();
         if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break; }
         if line.last() != Some(&b'\n') && line.len() as u64 == MAX_LINE {
             // Not an event anybody can read back: skip it whole.
-            skipped_last = true;
+            unretainable = true;
             while line.last() != Some(&b'\n') {
                 line.clear();
                 if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break 'events; }
             }
             continue;
         }
+        // EOF can terminate a JSON record too. Never splice our diagnostic onto that record.
+        if line.last() != Some(&b'\n') { line.push(b'\n'); }
         let event = serde_json::from_slice::<Value>(&line).ok();
         let kind = event.as_ref().and_then(|event| event["type"].as_str().or_else(|| event["event"].as_str()));
         if matches!(kind, Some("message_update" | "message_start" | "tool_execution_update" | "turn_end" | "agent_end")) { continue; }
-        if !line.iter().all(u8::is_ascii_whitespace) { skipped_last = false; }
-        if line.len() as u64 <= room {
-            log.write_all(&line)?;
-            room -= line.len() as u64;
-            prefix += line.len() as u64;
-            end = prefix;
+        if !append(&line)? {
+            unretainable = true;
             continue;
         }
-        room = 0;
-        if line.len() as u64 > reserve {
-            skipped_last = true;
-            continue;
+        if resolves_unretained_record(event.as_ref()) {
+            unretainable = false;
+            answer_span = Some(0);
         }
-        while tail.len() + line.len() > reserve as usize {
-            let count = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
-            tail.drain(..count);
+        // An otherwise valid reply can itself fill the entire final window. A trailing
+        // turn.completed must not make the reader mistake an earlier answer for the last one.
+        if let Some(span) = &mut answer_span {
+            *span = span.saturating_add(line.len() as u64);
+            if *span > reserve { unretainable = true; }
         }
-        tail.extend(&line);
-        end = end.checked_add(line.len() as u64).ok_or(std::io::ErrorKind::InvalidData)?;
-        overflow::publish(live, prefix, end, tail.len(), &line)?;
     }
-    if skipped_last { return Err(std::io::ErrorKind::InvalidData.into()); }
+    if unretainable && !append(CAPTURE_ERROR)? { return Err(std::io::ErrorKind::InvalidData.into()); }
     let (a, b) = tail.as_slices();
     log.write_all(a)?;
     log.write_all(b)?;
@@ -487,6 +507,27 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64, live: &
     // Keep only the cursor mapping once the same complete records are available in the main log.
     if !tail.is_empty() { live.set_len(overflow::HEADER)?; }
     Ok(())
+}
+
+/// A later provider answer or typed error supersedes an omitted tool/progress record. A plain
+/// turn-completed marker does not: it cannot prove that the missing final response was retained.
+fn resolves_unretained_record(event: Option<&Value>) -> bool {
+    let Some(event) = event else { return false };
+    let has_text = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    if event["event"] == "result" { return true; }
+    match event["type"].as_str() {
+        Some("item.completed") => event["item"]["type"] == "agent_message" && has_text(&event["item"]["text"]),
+        Some("turn.failed" | "error" | "result") => true,
+        Some("message_end") => {
+            let message = &event["message"];
+            message["role"] == "assistant" && (message["stopReason"] == "error"
+                || message["content"].as_array().is_some_and(|parts| parts.iter()
+                    .any(|part| part["type"] == "text" && has_text(&part["text"]))))
+        }
+        // OpenCode's answer is streamed as text records; a stop alone cannot replace a lost fragment.
+        Some("text") => event["part"]["type"] == "text" && has_text(&event["part"]["text"]),
+        _ => false,
+    }
 }
 
 /// Drain continuously; keep only the suffix until the supervisor also has the child's termination status.
@@ -518,15 +559,33 @@ pub(super) enum Verdict { Completed, Quota, Failed }
 /// What the attempt achieved. Codex is judged by its exit code; the others may leave with zero after an error, so they
 /// also have to say in their last event that the turn finished.
 pub(super) fn verdict(profile: &str, code: Option<i32>, log: &Path) -> Verdict {
-    if profile == PROFILE_CODEX {
-        return if code == Some(0) { Verdict::Completed } else if quota::is_quota_exit(code, log) { Verdict::Quota } else { Verdict::Failed };
+    if profile == PROFILE_CODEX && code != Some(0) {
+        // Only a final typed quota error can pass this check; a capture diagnostic cannot.
+        return if quota::is_quota_exit(code, log) { Verdict::Quota } else { Verdict::Failed };
     }
     let Ok(tail) = quota::final_tail(log) else { return Verdict::Failed };
+    if profile == PROFILE_CODEX {
+        return if final_capture_diagnostic(&tail).is_some() { Verdict::Failed } else { Verdict::Completed };
+    }
     match (code, closing_event(profile, &tail)) {
         (Some(0), Closing::Done) => Verdict::Completed,
         (Some(1..=255), Closing::Quota) => Verdict::Quota,
         _ => Verdict::Failed,
     }
+}
+
+pub(super) fn capture_diagnostic(event: &Value) -> Option<&'static str> {
+    (event["type"] == "aether.capture_error" && event["reason"] == "provider_record_unretainable")
+        .then_some(CAPTURE_ERROR_TEXT)
+}
+
+pub(super) fn final_capture_diagnostic(tail: &[u8]) -> Option<&'static str> {
+    // Only our fixed-size record can be the supervisor's marker. Avoid decoding a multi-MiB
+    // provider reply twice just to check for it.
+    tail.rsplit(|byte| *byte == b'\n').find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .filter(|line| line.len() + 1 == CAPTURE_ERROR.len())
+        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+        .and_then(|event| capture_diagnostic(&event))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

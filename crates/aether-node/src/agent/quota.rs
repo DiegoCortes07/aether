@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const TAIL_BYTES: usize = 1024 * 1024;
+const TAIL_BYTES: usize = super::overflow::CAPACITY as usize;
 
 /// A signal-only termination is uncertain failure, not provider quota proof.
 pub(super) fn is_quota_exit(exit_code: Option<i32>, path: &Path) -> bool {

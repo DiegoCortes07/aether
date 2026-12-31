@@ -66,3 +66,44 @@ fn the_text_is_cut_and_loses_its_control_characters() {
     assert_eq!((text.chars().count(), cut), (MAX_CHARS, true));
     assert!(!plain(&"ñ".repeat(MAX_CHARS)).1);
 }
+
+#[test]
+fn five_mib_final_answers_are_recovered_and_cut_after_the_real_close() {
+    let text = "x".repeat(5 * 1024 * 1024);
+    for profile in ["codex", "claude", "agy", "gentle-shell", "opencode"] {
+        let events = match profile {
+            "codex" => vec![
+                json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+                json!({"type":"turn.completed"}),
+            ],
+            "claude" => vec![json!({"type":"result","subtype":"success","is_error":false,"result":text})],
+            "agy" => vec![json!({"event":"result","result":{"response":text,"status":"SUCCESS"}})],
+            "gentle-shell" => vec![
+                json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop",
+                    "content":[{"type":"text","text":text}]}}),
+                json!({"type":"agent_settled","aborted":false}),
+            ],
+            "opencode" => vec![
+                json!({"type":"text","part":{"type":"text","text":text}}),
+                json!({"type":"step_finish","part":{"reason":"stop"}}),
+            ],
+            _ => unreachable!(),
+        };
+        let (reply, failed) = answer(profile, &events).expect("missing final message");
+        assert!(!failed && reply == text, "{profile}");
+        assert_eq!(plain(&reply), ("x".repeat(MAX_CHARS), true));
+        if profile == "codex" {
+            assert_eq!(answer(profile, &events[..1]).map(|(s, _)| s.len()), Some(text.len()));
+        }
+    }
+}
+
+#[test]
+fn an_unretainable_final_record_overrides_older_answers_and_close_events() {
+    let bytes = log(&[
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"old answer"}}),
+        json!({"type":"turn.completed"}),
+        json!({"type":"aether.capture_error","reason":"provider_record_unretainable"}),
+    ]);
+    assert_eq!(last_words("codex", &bytes), Some(("No se pudo conservar un registro final del agente; no se puede confirmar su respuesta.".into(), true)));
+}

@@ -102,6 +102,17 @@ reach EOF and their evidence is flushed; if a descendant keeps a pipe open, the
 supervisor waits at most ten seconds for both drains and reports an uncertain
 outcome rather than claiming success.
 
+An individual output record may be up to 8 MiB, including its newline. This
+supports multi-megabyte final answers while keeping the record buffer bounded.
+If a record cannot be retained and no later provider answer or error replaces
+it, the final log records a fixed capture diagnostic; a later ordinary close
+alone cannot turn that into a successful or stale answer. `agent_answer` clips
+long valid replies to 6000 characters and sets `cut`. When the process actually
+terminates with `SIGXFSZ`, the supervisor records it in a separate, exclusively
+created private `agent.signal` file. The answer includes the signal alongside a
+provider error without appending unrelated stderr. Older attempts without that
+file still load. Neither exit code 153 nor stderr text alone proves a signal.
+
 `agent_answer` returns what the agent said last, only once the attempt has ended,
 waits for quota or was suspended: at most 6000 characters of its closing message,
 or of the error its provider gave (`failed`), without control characters. An

@@ -46,7 +46,17 @@ pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const ERRORS: &str = "agent.err";
 /// Keep only the private diagnostic suffix the answer reader can return.
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
+// Only the supervisor writes this file. The child can print any bytes it likes on stderr.
+const SIGNAL: &str = "agent.signal";
+const FILE_SIZE_SIGNAL: &[u8] = b"SIGXFSZ";
+const SIGXFSZ_NOTE: &str = "\nAether: el proceso terminó por SIGXFSZ (señal de límite de tamaño por archivo).";
 const VERSION: u8 = 1;
+
+/// Older attempts have no separate evidence. Never infer a signal from 153 or provider text.
+fn observed_file_limit(dir: &Path, status: &StatusRecord) -> bool {
+    status.state == "ended" && status.reason.as_deref() == Some("agent_failed") && status.exit_code.is_none()
+        && read_private(&dir.join(SIGNAL), FILE_SIZE_SIGNAL.len()).is_ok_and(|bytes| bytes == FILE_SIZE_SIGNAL)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

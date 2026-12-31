@@ -136,14 +136,46 @@ fn only_an_observed_file_size_signal_is_recorded_as_such_and_stderr_remains_boun
     use std::os::unix::process::ExitStatusExt;
     let bytes = vec![b'x'; crate::agent::STDERR_TAIL_BYTES];
     let mut kept = Vec::new();
+    let mut cause = Vec::new();
     let signal = ExitStatus::from_raw(libc::SIGXFSZ);
-    write_errors(&mut kept, &bytes, &signal).unwrap();
+    write_errors(&mut kept, &mut cause, &bytes, &signal).unwrap();
+    assert_eq!(cause, b"SIGXFSZ");
     assert_eq!(signal.code(), None, "do not manufacture a shell exit code");
     assert_eq!(kept.len(), bytes.len());
     assert!(String::from_utf8(kept).unwrap().contains("SIGXFSZ"));
     let mut kept = Vec::new();
-    write_errors(&mut kept, &bytes, &ExitStatus::from_raw(153 << 8)).unwrap();
+    cause.clear();
+    write_errors(&mut kept, &mut cause, &bytes, &ExitStatus::from_raw(153 << 8)).unwrap();
+    assert!(cause.is_empty());
     assert_eq!(kept, bytes, "exit code 153 alone is not proof of a signal");
+}
+
+#[test]
+fn only_the_supervisor_can_add_a_signal_to_an_explicit_provider_error() {
+    use std::{io::Write, os::unix::process::ExitStatusExt};
+    for (raw, observed) in [(libc::SIGXFSZ, true), (153 << 8, false), (libc::SIGTERM, false)] {
+        let f = Fixture::new("running");
+        let dir = f.node.run_dir(RUN, 1);
+        let mut logs = Logs::create(&dir).unwrap();
+        let provider = format!("provider rejected the request\n{}", "details\n".repeat(1000));
+        writeln!(logs.events, "{}", serde_json::json!({"type":"turn.failed","error":{"message":provider}})).unwrap();
+        let exit = ExitStatus::from_raw(raw);
+        // Even an exact copy of our human-readable note is untrusted as process evidence.
+        let spoof = format!("unrelated stderr{SIGXFSZ_NOTE}");
+        write_errors(logs.errors, logs.signal, spoof.as_bytes(), &exit).unwrap();
+        let (mut status, _) = f.node.checked(RUN, Some(&f.digest), false).unwrap();
+        status.state = "ended".into();
+        status.reason = Some("agent_failed".into());
+        status.exit_code = exit.code();
+        write_status(&dir, &status).unwrap();
+        let answer = crate::agent::answer::read(&f.node, RUN, 1, 1, &f.digest).unwrap();
+        let text = answer["text"].as_str().unwrap();
+        assert!(answer["failed"] == true && answer["cut"] == true);
+        assert_eq!(text.contains("SIGXFSZ"), observed);
+        if observed { assert_eq!(text.lines().count(), 1, "the continuation keeps only the last lines"); }
+        assert!(text.starts_with(if observed { "Aether:" } else { "provider rejected" }));
+        assert!(text.contains("provider rejected") && !text.contains("unrelated stderr"));
+    }
 }
 
 #[test]

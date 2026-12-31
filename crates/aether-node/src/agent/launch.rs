@@ -4,17 +4,18 @@
 #[cfg(test)]
 mod tests;
 
-use super::{overflow, programs, write_status, AgentNode, AgentPolicy, ERRORS, MAX_LOG_BYTES, STDERR_TAIL_BYTES};
+use super::{overflow, programs, write_status, AgentNode, AgentPolicy, ERRORS, FILE_SIZE_SIGNAL, MAX_LOG_BYTES,
+    SIGNAL, SIGXFSZ_NOTE, STDERR_TAIL_BYTES};
 use std::{fs::File, io, process::{Child, ExitStatus}, sync::mpsc, thread, time::{Duration, Instant}};
 
 /// Open all outputs exclusively under the original attempt before spawning. No path is reopened to write.
-pub(super) struct Logs { events: File, errors: File, live: File }
+pub(super) struct Logs { events: File, errors: File, signal: File, live: File }
 
 impl Logs {
     pub(super) fn create(dir: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let create = |name: &str| std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join(name));
-        Ok(Self { events: create("agent.log")?, errors: create(ERRORS)?, live: create(overflow::NAME)? })
+        Ok(Self { events: create("agent.log")?, errors: create(ERRORS)?, signal: create(SIGNAL)?, live: create(overflow::NAME)? })
     }
 }
 
@@ -23,11 +24,12 @@ pub(super) struct Drains {
     events: mpsc::Receiver<io::Result<()>>,
     stderr: mpsc::Receiver<io::Result<Vec<u8>>>,
     errors: File,
+    signal: File,
 }
 
 impl Drains {
     pub(super) fn start(child: &mut Child, logs: Logs) -> io::Result<Self> {
-        let Logs { events: log, live, errors } = logs;
+        let Logs { events: log, live, errors, signal } = logs;
         let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let stderr = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let (recorded, events) = mpsc::channel();
@@ -38,23 +40,24 @@ impl Drains {
         thread::Builder::new().name("agent-errors".into()).spawn(move || {
             let _ = captured.send(programs::capture_stderr(stderr));
         })?;
-        Ok(Self { events, stderr: tail, errors })
+        Ok(Self { events, stderr: tail, errors, signal })
     }
 
     pub(super) fn finish(self, timeout: Duration, exit: &ExitStatus) -> bool {
         let deadline = Instant::now() + timeout;
         let Ok(Ok(tail)) = self.stderr.recv_timeout(timeout) else { return false };
-        if write_errors(self.errors, &tail, exit).is_err() { return false; }
+        if write_errors(self.errors, self.signal, &tail, exit).is_err() { return false; }
         matches!(self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())), Ok(Ok(())))
     }
 }
 
-/// A launcher may reset signal handling. Record a real signal in the existing private diagnostic
-/// file, not as a fabricated exit code, provider event or quota receipt. Never reopen the path.
-fn write_errors(mut file: impl io::Write, tail: &[u8], exit: &ExitStatus) -> io::Result<()> {
+/// Keep the human-readable tail, but record the observed cause separately from provider bytes.
+fn write_errors(mut file: impl io::Write, mut signal: impl io::Write, tail: &[u8], exit: &ExitStatus) -> io::Result<()> {
     use std::os::unix::process::ExitStatusExt;
     let note = if exit.signal() == Some(libc::SIGXFSZ) {
-        "\nAether: el proceso terminó por SIGXFSZ (señal de límite de tamaño por archivo)."
+        signal.write_all(FILE_SIZE_SIGNAL)?;
+        signal.flush()?;
+        SIGXFSZ_NOTE
     } else { "" };
     let skip = tail.len().saturating_sub(STDERR_TAIL_BYTES - note.len());
     file.write_all(&tail[skip..])?;

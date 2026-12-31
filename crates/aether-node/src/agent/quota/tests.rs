@@ -67,6 +67,22 @@ fn final_event_must_be_complete_and_at_the_end_of_the_stream() {
 }
 
 #[test]
+fn final_tail_keeps_a_valid_five_mib_record_and_the_following_close() {
+    let root = dir();
+    let path = root.join("events.jsonl");
+    let final_message = format!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}\n", "x".repeat(5 * 1024 * 1024));
+    let close = line(json!({"type":"turn.completed"}));
+    let mut bytes = final_message.into_bytes();
+    bytes.extend_from_slice(&close);
+    write_log(&path, &bytes, 0o600);
+    let tail = final_tail(&path).unwrap();
+    assert_eq!(tail.len(), bytes.len());
+    assert!(tail.ends_with(&close));
+    assert!(!final_quota_event(&tail));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn quota_log_read_is_private_single_link_and_uses_a_complete_tail_boundary() {
     let root = dir();
     let path = root.join("events.jsonl");
@@ -90,13 +106,13 @@ fn quota_log_read_is_private_single_link_and_uses_a_complete_tail_boundary() {
     write_log(&path, &line(json!({"type":"turn.failed","error":{"code":"quota_exceeded"}})), 0o644);
     assert!(!is_quota_exit(Some(1), &path));
 
-    let mut oversized_record = vec![b'x'; 1024 * 1024 + 128];
+    let mut oversized_record = vec![b'x'; TAIL_BYTES + 128];
     oversized_record.push(b'\n');
     oversized_record.extend_from_slice(&line(json!({"type":"turn.failed","error":{"code":"quota_exceeded"}})));
     write_log(&path, &oversized_record, 0o600);
     assert!(is_quota_exit(Some(1), &path));
 
-    // The 1 MiB suffix itself starts with valid JSON, but is a fragment
+    // The bounded suffix itself starts with valid JSON, but is a fragment
     // unless its preceding byte is a record boundary.
     let mut spoofed_tail = b"x".to_vec();
     spoofed_tail.extend_from_slice(br#"{"type":"turn.failed","error":{"code":"quota_exceeded"}}"#);

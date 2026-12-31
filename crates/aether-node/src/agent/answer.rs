@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{quota, AgentNode, STDERR_TAIL_BYTES};
+use super::{observed_file_limit, quota, AgentNode, SIGXFSZ_NOTE, STDERR_TAIL_BYTES};
 use crate::private_state::read_tail;
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde_json::{json, Value};
@@ -18,9 +18,18 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
     let dir = node.run_dir(run, attempt);
     let tail = quota::final_tail(&dir.join("agent.log")).map_err(|()| "agent log unavailable")?;
     let mut words = last_words(&spec.profile, &tail);
-    // What it said before it fell is no reason: one that no event tells is in its error output.
-    if status.reason.as_deref() == Some("agent_failed") && !matches!(words, Some((_, true))) {
-        words = complaint(&dir.join(super::ERRORS)).or(words);
+    if status.reason.as_deref() == Some("agent_failed") {
+        if observed_file_limit(&dir, &status) {
+            // Keep both facts on one line: the chat clips the start, the continuation keeps the last lines.
+            let cause = SIGXFSZ_NOTE.trim_start();
+            let message = match words {
+                Some((error, true)) => format!("{cause} {}", crate::plain::plain(&error).replace('\n', " ")),
+                _ => cause.to_owned(),
+            };
+            words = Some((message, true));
+        } else if !matches!(words, Some((_, true))) {
+            words = complaint(&dir.join(super::ERRORS)).or(words);
+        }
     }
     let (text, failed) = words.unwrap_or_default();
     let (text, cut) = plain(&text);
@@ -35,7 +44,8 @@ fn complaint(path: &std::path::Path) -> Option<(String, bool)> {
 }
 
 /// The closing message, and whether it is an error of the provider instead of an answer.
-fn last_words(profile: &str, tail: &[u8]) -> Option<(String, bool)> {
+pub(super) fn last_words(profile: &str, tail: &[u8]) -> Option<(String, bool)> {
+    if let Some(diagnostic) = super::programs::final_capture_diagnostic(tail) { return Some((diagnostic.into(), true)); }
     if profile == PROFILE_OPENCODE { return opencode_words(tail); }
     tail.split(|byte| *byte == b'\n').rev()
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
@@ -71,7 +81,7 @@ fn opencode_words(tail: &[u8]) -> Option<(String, bool)> {
         match event["type"].as_str()? {
             "text" if event["part"]["type"] == "text" => {
                 let next = event["part"]["text"].as_str()?;
-                if text.len().saturating_add(next.len()) > 256 * 1024 { return None; }
+                if text.len().saturating_add(next.len()) > super::overflow::CAPACITY as usize { return None; }
                 text.push_str(next);
             }
             "error" => return said(&event["error"]["message"], true),
