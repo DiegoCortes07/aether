@@ -246,6 +246,66 @@ fn manual_fast_forward_with_unused_external_lfs_still_requires_written_approval(
 }
 
 #[test]
+fn divergent_manual_merge_with_unused_external_lfs_preserves_two_parents_and_delegates_only_conflicts() {
+    for conflict in [true, false] {
+        let (r, repo) = isolated_git_chat("git merge reports");
+        let path = &repo.repo;
+        fixture_git(path, &["config", "core.autocrlf", "false"]);
+        std::fs::write(path.join("extensions.txt"), "plugins\n").unwrap();
+        fixture_git(path, &["add", "--", "extensions.txt"]);
+        fixture_git(path, &["commit", "-m", "base text"]);
+        fixture_git(path, &["switch", "-c", "reports"]);
+        let source = if conflict { "extensions.txt" } else { "extra.txt" };
+        std::fs::write(path.join(source), "plugins\nreports\n").unwrap();
+        fixture_git(path, &["add", "--", source]);
+        fixture_git(path, &["commit", "-m", "add reports"]);
+        let incoming = fixture_git(path, &["rev-parse", "HEAD"]);
+        fixture_git(path, &["switch", "main"]);
+        std::fs::write(path.join("extensions.txt"), "plugins\nanalytics\n").unwrap();
+        fixture_git(path, &["commit", "-am", "local text"]);
+        let before = fixture_git(path, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.root.join("fixture.system"),
+            "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+        r.aether.attach();
+        if conflict {
+            r.seq.replies.lock().unwrap().push_back(r#"{"replacement":"analytics\nreports\n"}"#.into());
+        }
+        r.seq.replies.lock().unwrap().push_back(r#"{"say":"Revisa el resultado de Git."}"#.into());
+        let ask = r.aether.say("Fusiona la rama reports en main").unwrap().reply;
+        assert!(ask.contains("git merge reports") && ask.contains("subagente"), "{ask} {:?}", r.events());
+        assert_eq!(fixture_git(path, &["rev-parse", "HEAD"]), before);
+        let started = r.aether.say("sí").unwrap().reply;
+        assert!(started.contains("PID"), "{started}");
+        wait_for_git(&r);
+        assert_eq!(r.prompts().iter().filter(|p| p.starts_with("You are a merge-conflict resolution subagent.")).count(), usize::from(conflict));
+        assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+        assert_eq!(fixture_git(path, &["show", "-s", "--format=%P", "HEAD"]), format!("{before} {incoming}"));
+        assert_eq!(fixture_git(path, &["rev-parse", "reports"]), incoming);
+        let merged = fixture_git(path, &["show", "HEAD:extensions.txt"]);
+        assert_eq!(merged, if conflict { "plugins\nanalytics\nreports" } else { "plugins\nanalytics" });
+        if !conflict { assert_eq!(fixture_git(path, &["show", "HEAD:extra.txt"]), "plugins\nreports"); }
+        assert_eq!(fixture_git(path, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn a_newly_required_lfs_filter_stops_a_divergent_merge_before_any_write() {
+    let (r, repo) = isolated_git_chat("git merge topic");
+    let incoming = topic(&repo, "topic", "file.txt");
+    fixture_git(&repo.repo, &["commit", "--allow-empty", "-m", "local"]);
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.root.join("fixture.gitconfig"), "[filter \"lfs\"]\nsmudge = false\nrequired = true\n").unwrap();
+    let ask = r.aether.say("Fusiona la rama topic en main").unwrap().reply;
+    assert!(ask.contains("git merge topic"), "{ask}");
+    std::fs::write(repo.repo.join(".git/info/attributes"), "file.txt filter=lfs\n").unwrap();
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(!answer.contains("PID"));
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "topic"]), incoming);
+    assert!(!repo.repo.join("file.txt").exists());
+}
+
+#[test]
 fn manual_merge_rejects_an_lfs_path_on_the_incoming_branch_and_repository_filters() {
     for local in [false, true] {
         let (r, repo) = isolated_git_chat("git merge topic");

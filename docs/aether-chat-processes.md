@@ -106,7 +106,7 @@ Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma 
 
 La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 
-**Si el PC tiene Git LFS instalado:** AETHER permite el avance rápido cuando los filtros LFS están configurados solo a nivel de usuario o sistema y ninguna ruta afectada necesita filtros en el origen ni en el destino. Lo comprueba antes de preguntar y al confirmar. No ejecuta los comandos de LFS; si Git necesita uno, la operación falla. Los filtros del repositorio y los filtros ejecutables personalizados siguen bloqueados.
+**Si el PC tiene Git LFS instalado:** la instalación por sí sola no impide fusionar dos ramas locales. Aether verifica antes de preguntar y al confirmar que los filtros LFS están configurados solo a nivel de usuario o sistema y que ninguna ruta afectada los necesita. Si las ramas divergieron, exige una base común única y reglas de atributos sin cambios, prepara el commit aparte y vuelve a comprobar las rutas del resultado. Solo entonces avanza la rama al commit exacto. No ejecuta los comandos de LFS; si Git necesita uno, la operación falla. Los filtros del repositorio y los filtros ejecutables personalizados siguen bloqueados.
 
 ## Publicar ramas
 

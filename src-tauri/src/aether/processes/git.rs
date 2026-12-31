@@ -36,8 +36,8 @@ pub(super) struct Snapshot {
     pub(super) target_oid: Option<String>,
     pub(super) origin: Option<String>,
     files: Option<files::Fingerprint>,
-    // Bind the narrower, filter-disabled fast-forward mode to this approval.
-    external_lfs: bool,
+    // Bind the exact filter-free checkout strategy to this approval.
+    lfs_merge: Option<merge::LfsMerge>,
 }
 
 fn git(runner: &dyn Runner, root: &Path, args: &[&str]) -> Result<String, String> {
@@ -123,6 +123,7 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
     let head = git(runner, root, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&head) { return Err("No pude confirmar el commit actual.".into()); }
     let external_lfs = guard_filters(runner, root, action)?;
+    let mut lfs_merge = None;
     if matches!(action, Action::Files(_) | Action::Merge(_)) {
         if let Some(operation) = crate::aether::dispatch::integrate::in_progress(runner, root)? {
             return Err(format!("Hay {operation} en curso. Resuelve esa operación antes de continuar."));
@@ -143,7 +144,7 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
         _ if !status.is_empty() => return Err(DIRTY.into()),
         Action::Merge(source) => {
             let tip = merge::inspect(runner, root, &branch, source)?;
-            if external_lfs { merge::check_lfs_fast_forward(runner, root, &head, &tip)?; }
+            if external_lfs { lfs_merge = Some(merge::lfs_merge(runner, root, &head, &tip)?); }
             (Some(tip), None, None)
         }
         Action::Switch(target) => {
@@ -172,7 +173,7 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, action: &Action) -> Resu
             (None, Some(push), None)
         }
     };
-    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files, external_lfs })
+    Ok(Snapshot { action: action.clone(), branch, head, target_oid, origin, files, lfs_merge })
 }
 
 impl Snapshot {
@@ -185,10 +186,13 @@ impl Snapshot {
     ) -> Result<Option<String>, String> {
         let Action::Merge(source) = &self.action else { return Err(INVALID.into()); };
         let tip = self.target_oid.as_deref().ok_or(INVALID)?;
-        let Some(conflicts) = merge::preflight(runner, root, &self.head, tip, self.external_lfs)? else { return Ok(None); };
-        merge::resolve_commit(&conflicts, executable, root, &self.head, tip, source, stop, resolver)
-            .map(Some)
-            .map_err(|why| format!("{} {}", conflicts.summary(), why))
+        let Some(preview) = merge::preflight(runner, root, &self.head, tip, self.lfs_merge)? else { return Ok(None); };
+        let commit = merge::resolve_commit(&preview, executable, root, &self.head, tip, source, stop, resolver)
+            .map_err(|why| format!("{} {}", preview.summary(), why))?;
+        if let Some(mode) = self.lfs_merge {
+            merge::check_lfs_paths(runner, root, &self.head, &commit, mode)?;
+        }
+        Ok(Some(commit))
     }
 
     pub(super) fn details(&self, root: &Path) -> Vec<(String, String)> {
@@ -203,8 +207,12 @@ impl Snapshot {
         if let (Action::Merge(source), Some(tip)) = (&self.action, &self.target_oid) {
             rows.push(("Fusionar desde".into(), format!("{source} · {tip:.12}")));
             rows.push(("En la rama local".into(), self.branch.clone()));
-            if self.external_lfs {
-                rows.push(("Modo".into(), "Solo avance rápido, sin ejecutar filtros de Git LFS".into()));
+            if let Some(mode) = self.lfs_merge {
+                let text = match mode {
+                    merge::LfsMerge::FastForward => "Solo avance rápido, sin ejecutar filtros de Git LFS",
+                    merge::LfsMerge::PrepareCommit => "Preparar y revisar el commit de fusión antes de avanzar, sin ejecutar filtros de Git LFS",
+                };
+                rows.push(("Modo".into(), text.into()));
             }
         }
         if let Some(origin) = &self.origin {
@@ -220,7 +228,8 @@ impl Snapshot {
     }
 
     pub(super) fn command_with_resolution(&self, executable: &Path, root: &Path, resolution: Option<&str>) -> Result<Command, String> {
-        if resolution.is_some_and(|commit| !matches!(self.action, Action::Merge(_)) || self.external_lfs || !oid(commit)) {
+        if resolution.is_some_and(|commit| !matches!(self.action, Action::Merge(_)) || !oid(commit))
+            || self.lfs_merge.is_some_and(|mode| (mode == merge::LfsMerge::PrepareCommit) != resolution.is_some()) {
             return Err(INVALID.into());
         }
         let mut command = Command::new(executable);
@@ -230,9 +239,9 @@ impl Snapshot {
         }
         match &self.action {
             Action::Files(selection) => selection.configure(&mut command),
-            Action::Merge(_) if resolution.is_some() => merge::configure_resolved(&mut command, resolution.ok_or(INVALID)?, false),
+            Action::Merge(_) if resolution.is_some() => merge::configure_resolved(&mut command, resolution.ok_or(INVALID)?, self.lfs_merge.is_some()),
             Action::Merge(source) => {
-                merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?, self.external_lfs);
+                merge::configure(&mut command, &self.branch, source, self.target_oid.as_deref().ok_or(INVALID)?, self.lfs_merge.is_some());
             }
             Action::Switch(branch) => {
                 command.env("GIT_ALLOW_PROTOCOL", "");
