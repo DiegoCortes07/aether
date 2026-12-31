@@ -115,6 +115,33 @@ fn a_repeated_nonce_stays_immutable_while_a_new_nonce_sees_later_edits_and_recei
 }
 
 #[test]
+fn a_running_record_alone_cannot_export_a_partially_materialized_checkout() {
+    let fixture = Fixture::new();
+    let (node, run, digest) = fixture.preparing(true);
+    assert!(offer(&node, &run, 1, 1, &digest, &nonce(1), None).is_err());
+    assert!(folders(&node, &run).is_empty());
+    put(&node.run_dir(&run, 1).join("agent.log"), b"");
+    assert!(offer(&node, &run, 1, 1, &digest, &nonce(2), None).is_ok());
+}
+
+#[test]
+fn disabled_terminals_and_invalid_permit_clocks_cannot_create_snapshots() {
+    let fixture = Fixture::new();
+    let (node, run, digest) = fixture.preparing(false);
+    put(&node.run_dir(&run, 1).join("agent.log"), b"");
+    assert!(offer(&node, &run, 1, 1, &digest, &nonce(1), None).is_err());
+    assert!(folders(&node, &run).is_empty());
+
+    let other = Fixture::new();
+    let (mut node, run, digest) = other.live(true);
+    let sealed = offer(&node, &run, 1, 1, &digest, &nonce(1), Some(1)).unwrap();
+    node.read_boot = || Ok("e".repeat(32));
+    assert!(offer(&node, &run, 1, 1, &digest, &nonce(2), Some(1)).is_err());
+    assert_eq!(offer(&node, &run, 1, 1, &digest, &nonce(1), None).unwrap(), sealed);
+    assert_eq!(folders(&node, &run), vec![nonce(1)]);
+}
+
+#[test]
 fn only_running_and_attended_agents_are_copied() {
     let fixture = Fixture::new();
     let (node, run, digest) = fixture.live(false);
@@ -163,7 +190,7 @@ fn credential_names_and_changed_policy_keep_their_protection_in_a_live_copy() {
     let good = offer(&node, &run, 1, 1, &digest, &nonce(1), None).unwrap();
     assert_eq!(folders(&node, &run), vec![nonce(1)]);
     // This request never widens authority: a policy that changed after approval stops new copies.
-    node.policy.terminal = true;
+    node.policy.network = !node.policy.network;
     assert!(offer(&node, &run, 1, 1, &digest, &nonce(2), None).is_err());
     assert_eq!(offer(&node, &run, 1, 1, &digest, &nonce(1), None).unwrap(), good);
 }

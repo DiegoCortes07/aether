@@ -23,7 +23,15 @@ fn live(status: &StatusRecord) -> bool {
 fn authorize(node: &AgentNode, run: &str, spec_sha: &str, visit: Option<u64>) -> Result<(StatusRecord, AgentSpec), String> {
     let _guard = node.guard()?;
     let (status, spec) = node.checked_terminal(run, spec_sha)?;
-    if !live(&status) || visit.is_some_and(|expected| expected != status.visit) { return Err(FAILURE.into()); }
+    if !node.policy.terminal || !live(&status) || visit.is_some_and(|expected| expected != status.visit) {
+        return Err(FAILURE.into());
+    }
+    // The launcher marks the attempt running before materializing its checkout.
+    // Logs::create runs afterwards; until then missing files need not be deletions.
+    if status.state == "running" {
+        let log = fs::symlink_metadata(node.run_dir(run, 1).join("agent.log")).map_err(|_| FAILURE)?;
+        if !log.is_file() { return Err(FAILURE.into()); }
+    }
     Ok((status, spec))
 }
 
