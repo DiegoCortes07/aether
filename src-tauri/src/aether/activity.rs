@@ -87,6 +87,14 @@ impl Drop for Trace {
     }
 }
 
+pub(super) fn local_label(command: &str, folder: &std::path::Path) -> String {
+    let label = command_label(command);
+    match folder.file_name().and_then(|s| s.to_str()) {
+        Some(name) => format!("{label} · {}", clean(name, 48)),
+        None => label,
+    }
+}
+
 /// A command is not a free-form display string. Keep recognizable programs,
 /// verbs and switches, not arbitrary shell arguments, inline code or values.
 /// This is a preview, never used to construct or authorize a command.
@@ -123,7 +131,8 @@ pub(crate) fn command_label(command: &str) -> String {
             "run" | "check" | "fmt" | "clippy" | "install" | "update" | "start" | "dev" | "lint" |
             "typecheck" | "version" | "ps" | "compose" | "up" | "down" | "exec" | "logs" | "ci" |
             "--short" | "--branch" | "--stat" | "--cached" | "--check" | "--version" | "--no-edit" |
-            "--porcelain" | "--oneline" | "--release" | "--lib" | "--workspace" | "--files" | "-n" | "-la"
+            "--porcelain" | "--oneline" | "--release" | "--lib" | "--workspace" | "--files" | "-n" | "-la" |
+            "--ff-only" | "server.js" | "index.js" | "app.js" | "server.ts" | "main.py" | "app.py"
         ) {
             name.push_str(" …");
             break;

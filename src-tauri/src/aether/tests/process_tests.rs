@@ -644,10 +644,20 @@ fn a_confirmed_server_runs_without_an_agent_and_can_be_stopped_by_the_user() {
     assert!(r.aether.process_indicator().is_none());
     let started = r.aether.say("sí").unwrap().reply;
     assert!(started.contains("PID") && started.contains("/kill p1"), "{started}");
+    let updates: Vec<_> = console.try_iter().filter_map(|event| match event {
+        ConsoleMessage::Activity { update, .. } if update.tool == "project_process" => Some(update),
+        _ => None,
+    }).collect();
+    assert!(updates.len() >= 2);
+    assert_eq!(updates[0].phase, activity::Phase::Preparing);
+    assert_eq!(updates[1].phase, activity::Phase::Running);
+    assert!(updates[1].detail.contains("p1 · PID ") && updates[1].label.starts_with("node server.js"));
     assert!(r.aether.say("/processes").unwrap().reply.contains("node server.js"));
     assert!(r.aether.say("mata el servidor").unwrap().reply.contains("p1"));
     until("the process did not stop", || r.aether.process_indicator().is_none());
     // The user stopped it: its line is all that comes of it.
+    assert!(console.try_iter().any(|event| matches!(event, ConsoleMessage::Activity { update, .. }
+        if update.id == updates[1].id && update.phase == activity::Phase::Ended(activity::Outcome::Cancelled))));
     until("its line did not arrive", || line_says(&console, ": cancelado por el usuario."));
     assert!(!r.aether.wake_due());
     let audit = r.memory.audit_list(100);

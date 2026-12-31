@@ -29,7 +29,11 @@ impl Aether {
                 let op = Op::Operation(Box::new(plan.clone()));
                 let result = self.run_audited(&op, false, |_| {
                     let diagnostic = plan.diagnostic().ok_or("El diagnóstico cambió.")?;
-                    diagnostic.run(self, plan.project())
+                    let trace = self.activity(TOOL, &plan.activity_label());
+                    let result = diagnostic.run(self, plan.project());
+                    use super::activity::Outcome;
+                    trace.finish(if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, "PC · Diagnóstico");
+                    result
                 });
                 self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: result.is_ok(), summary: status(&result) });
                 ToolOutcome::Result(observation(&plan, &result))
@@ -58,7 +62,8 @@ impl Aether {
         }
         let mut duration = None;
         let result = self.run_audited(op, true, |_| {
-            let result = plan.execute(&self.stop, &mut duration);
+            let trace = self.activity(TOOL, &plan.activity_label());
+            let result = plan.execute(&self.stop, &mut duration, trace, "PC");
             if !self.stop.load(Ordering::SeqCst) {
                 *receipt = Some(observation(plan, &result));
             }
@@ -84,8 +89,9 @@ impl Aether {
             let (memory, audit) = (memory.clone(), audit.clone());
             let engine = self.me.get().cloned().unwrap_or_default();
             let (sink, plan) = (self.sink.clone(), plan.clone());
+            let trace = self.activity(TOOL, &plan.activity_label());
             std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
-                let result = plan.execute(&task.stop, &mut None);
+                let result = plan.execute(&task.stop, &mut None, trace, &format!("PC · {}", task.id()));
                 let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
                 let header = format!("{} · {}", task.id(), status(&result));
                 let output = (!task.stopping()).then(|| observation(&plan, &result));
