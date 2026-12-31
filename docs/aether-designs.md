@@ -21,7 +21,7 @@ Los quince temas sirven para las cinco interfaces. En `/theme`, cada fila muestr
 | Claro | `claro`, `selene` (luna plateada en cielo azul), `alba` (sol dorado al amanecer), `nácar` (perla rosa sobre agua turquesa), `duna` (planeta de arena al atardecer) |
 | Oscuro | `constelación`, `alto-contraste`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `manglar` (verde profundo, nectarina y menta), `prisma` (ciruela, coral y azul hielo) |
 
-`selene`, `alba`, `nácar` y `duna` toman sus colores de su planeta: el de Órbita tiene cielo detrás y el sol de Colonia y el borde de Horizonte son de luz. Lo que se dibuja, como lunas, barras y cúpulas, lleva un tono más vivo que las letras, que mantienen un contraste de 4,5 o más. Las mascotas están hechas de puntos, tan finos como una letra, y llevan el tono de las letras.
+`selene`, `alba`, `nácar` y `duna` toman sus colores de su planeta: el de Órbita tiene cielo detrás y el sol de Colonia y el borde de Horizonte son de luz. Lo que se dibuja, como lunas, barras y cúpulas, lleva un tono más vivo que las letras, que mantienen un contraste de 4,5 o más. Las mascotas tienen una paleta propia que se oscurece sobre fondos claros.
 
 ## Los tres diseños
 
@@ -36,7 +36,8 @@ Con menos espacio, la pantalla se dibuja con Riel y, por debajo de 100 columnas,
 
 ### Qué significa cada cosa
 
-- **Mascotas.** La de la lista, la de la ficha, la de la Bandeja y la de Colonia son la misma, dibujada en puntos en dos tamaños. Un agente que Aether no conoce también tiene una. En Colonia cierra los ojos cuando el agente termina.
+- **[Fauna 02](prototipos/monitos-fauna.svg).** Antigravity es una abeja morada, Codex una rana, Claude un cangrejo, OpenCode un búho, Gentle Shell un caracol y DeepSeek una orca. Si Aether no reconoce al agente, muestra un gato.
+- **Sesiones en la nube.** La mascota del programa que se ejecuta en la máquina virtual se posa sobre una nube. Cada diseño tiene dos tamaños: 5 × 2 celdas en la lista de Órbita y la vista compacta, y 12 × 4 en la ficha, la Bandeja y Colonia. En Colonia cierra los ojos cuando el agente termina. La lámina muestra todas las variantes, no la disponibilidad de cada programa en la nube.
 - **Mascotas en Órbita.** El dibujo del agente ocupa las dos filas de su sesión. Si no hay espacio para el estado, se sustituye por el icono del proveedor. Cada agente conserva su lugar en la lista de su proyecto, incluso en reposo.
 - **Barra o «3 de 5» de un agente.** Las etapas de su misión: lanzada, arrancó, trabajando, verificando y lista. Solo aparece si una misión de esta conversación está enlazada a esa terminal; si no, se dice su estado con palabras.
 - **«Listo para unir».** La misión llegó a su última etapa y el agente ya no trabaja. No une nada: la integración la pides tú.

@@ -1,25 +1,13 @@
-//! The mascots of the agents, drawn in braille dots (monitos). Each is one creature in two sizes: the portrait of a list
-//! (`miniature`, 5 cells × 2 rows) and the sprite of the detail, the Bandeja and Colonia (`Sprite`, 12 cells × 4 rows).
-//! Render layer only: `radar::detail()` text is untouched, the sprite is drawn above it.
-//!
-//! Style. The portrait of Claude sets it: a solid body, eyes left unlit and one trait of its own. A portrait leaves its
-//! first row of dots empty, so two sessions in a row do not touch; the rose, which is older, does not.
-//! `docs/prototipos/monitos.html` shows the local designs; `monitos-nube.html` pairs them with their cloud riders.
-//!
-//! Which one. `kind_of(agent, source)`: source `gentle-shell` → rose; else the agent's own, with the provider aliases
-//! (`openai` is codex, `gemini` is agy; the S19 `identity` has the same ones); an agent nobody knows has one too.
-//!
-//! Colours. A cell of dots has one ink, so a sprite says it cell by cell (`Sprite::inks`): `#` the colour of the agent,
-//! `a` and `m` its light and its dark part (`shades`), and `p r g s` the fixed colours of the rose (`PETALS`). Out of a
-//! scene the colour is the S19 brand and the theme recolours it with its shades (`theme::repaint`).
-//!
-//! Eyes. `e` is an eye left unlit in a body and `o` one that shines on a screen. Asleep, both close down to a line.
+//! Fauna 02: one agent, two sizes and a distinct pose on a cloud. See
+//! `docs/prototipos/monitos-fauna.svg` for the full sheet. The list uses hand-drawn
+//! 5×2 miniatures, not scaled copies of the 12×4 portraits in the detail and scenes.
+//! Braille packs a 2×4 dot grid into one cell, so each cell gets exactly one ink.
 use super::scene::{BRAILLE, DOTS};
 use super::theme;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-mod cloud;
+mod fauna;
 #[cfg(test)]
 mod tests;
 
@@ -29,10 +17,17 @@ pub(super) const ROWS: u16 = 4;
 /// Cells of a row of a portrait, which has two.
 pub(super) const MINI_COLS: usize = 5;
 
-/// Its dots, two by cell and four by row (`.` is none), and the part of the creature each cell is.
+type Dots = &'static [u8; 2 * COLS];
+type Inks = &'static [u8; COLS];
+type MiniRow = (&'static str, &'static [u8; MINI_COLS]);
+/// Letter in the ink map, RGB on dark backgrounds, RGB on light backgrounds.
+type Palette = &'static [(u8, u32, u32)];
+
 pub(super) struct Sprite {
-    dots: [&'static str; 4 * ROWS as usize],
-    inks: [&'static str; ROWS as usize],
+    dots: [Dots; 4 * ROWS as usize],
+    inks: [Inks; ROWS as usize],
+    mini: [MiniRow; 2],
+    palette: Palette,
 }
 
 /// A cell of a sprite where the creature is.
@@ -41,183 +36,33 @@ pub(super) struct Cell {
     pub(super) row: usize,
     /// Its dots, or a blank inside an eye.
     pub(super) glyph: char,
-    /// What `palette` gives its ink for.
-    pub(super) part: char,
+    pub(super) ink: Color,
     /// How much of the cell the creature takes, its eyes included, from 0 to 1.
     pub(super) share: f64,
 }
 
-const CLAUDE: Sprite = Sprite {
-    dots: [
-        "........................",
-        "........................",
-        ".....##############.....",
-        "....################....",
-        "....################....",
-        "....################....",
-        "....####ee####ee####....",
-        "....####ee####ee####....",
-        "..######ee####ee######..",
-        "..######ee####ee######..",
-        "..####################..",
-        "..####################..",
-        "....################....",
-        "....################....",
-        "....##..##....##..##....",
-        "....##..##....##..##....",
-    ],
-    inks: ["############", "############", "############", "############"],
-};
-/// A little martian with its antennae open.
-const CODEX: Sprite = Sprite {
-    dots: [
-        "....##............##....",
-        ".....##..........##.....",
-        "......##........##......",
-        ".......##......##.......",
-        ".....##############.....",
-        "...##################...",
-        "..#####ee######ee#####..",
-        "..#####ee######ee#####..",
-        ".######ee######ee######.",
-        ".######ee######ee######.",
-        ".######################.",
-        ".######################.",
-        "..####################..",
-        "....################....",
-        ".....####......####.....",
-        ".....####......####.....",
-    ],
-    inks: ["aaaaaaaaaaaa", "############", "############", "############"],
-};
-/// Antigravity: it hovers over its shadow.
-const AGY: Sprite = Sprite {
-    dots: [
-        ".........######.........",
-        ".......##########.......",
-        "......############......",
-        ".....##############.....",
-        "....####ee####ee####....",
-        "....####ee####ee####....",
-        "....####ee####ee####....",
-        "....####ee####ee####....",
-        "....################....",
-        "....################....",
-        ".....#####....#####.....",
-        "......###......###......",
-        "........................",
-        "........................",
-        ".......##########.......",
-        ".........######.........",
-    ],
-    inks: ["############", "############", "############", "mmmmmmmmmmmm"],
-};
-/// A whale with its tail up.
-const DEEPSEEK: Sprite = Sprite {
-    dots: [
-        ".................##...##",
-        "...##...##.......#######",
-        "....##.##.........#####.",
-        "......#.............##..",
-        "...##########.......##..",
-        "..##############....##..",
-        ".##################.##..",
-        ".######################.",
-        "#####ee################.",
-        "#####ee################.",
-        "#####ee###############..",
-        "#####ee###############..",
-        "#####################...",
-        ".###################....",
-        "..################......",
-        ".....##########.........",
-    ],
-    inks: ["aaaaaa######", "############", "############", "aaaaaaaaaaaa"],
-};
-/// A screen on two legs, with lit eyes.
-const OPENCODE: Sprite = Sprite {
-    dots: [
-        "....################....",
-        "..####################..",
-        "..####............####..",
-        "..##................##..",
-        "..##....oo....oo....##..",
-        "..##....oo....oo....##..",
-        "..##....oo....oo....##..",
-        "..##....oo....oo....##..",
-        "..##................##..",
-        "..####............####..",
-        "..####################..",
-        "....################....",
-        ".......##......##.......",
-        ".......##......##.......",
-        ".....####......####.....",
-        ".....####......####.....",
-    ],
-    inks: ["############", "####aaaa####", "############", "mmmmmmmmmmmm"],
-};
-/// The rose of Gentle Shell.
-const ROSE: Sprite = Sprite {
-    dots: [
-        "........########........",
-        "......############......",
-        "....######....######....",
-        "....#####......#####....",
-        "....####..##########....",
-        "....####..##########....",
-        "....######......####....",
-        ".....######....####.....",
-        "......############......",
-        "........########........",
-        ".####......##......####.",
-        ".######....##....######.",
-        "...######..##..######...",
-        ".....#####.##.#####.....",
-        ".......##########.......",
-        "...........##...........",
-    ],
-    inks: ["pppppppppppp", "pppppppppppp", "gggrrrrrrggg", "gggggssggggg"],
-};
-/// An agent nobody knows.
-const OTHER: Sprite = Sprite {
-    dots: [
-        "..........####..........",
-        "........########........",
-        "......############......",
-        "....################....",
-        "...####ee######ee####...",
-        "..#####ee######ee#####..",
-        ".######ee######ee######.",
-        ".######ee######ee######.",
-        ".######################.",
-        "..####################..",
-        "...##################...",
-        "....################....",
-        "......############......",
-        "........########........",
-        "..........####..........",
-        "........................",
-    ],
-    inks: ["############", "############", "############", "############"],
-};
-
 impl Sprite {
+    pub(super) fn colour(&self, part: u8, light: bool) -> Option<Color> {
+        let &(_, night, day) = self.palette.iter().chain(fauna::CLOUD_INKS).find(|entry| entry.0 == part)?;
+        let [_, r, g, b] = (if light { day } else { night }).to_be_bytes();
+        Some(Color::Rgb(r, g, b))
+    }
+
     /// The cells it is drawn with, from the first row to the last.
     pub(super) fn cells(&self, asleep: bool) -> Vec<Cell> {
-        let dot = |x: usize, y: usize| self.dots.get(y).map_or(b'.', |row| row.as_bytes()[x]);
+        let dot = |x: usize, y: usize| self.dots.get(y).map_or(b'.', |row| row[x]);
         let lit = |x: usize, y: usize| {
-            // A closed eye keeps only its last row.
-            let closed = asleep && dot(x, y + 1) == dot(x, y);
             match dot(x, y) {
                 b'.' => false,
-                b'e' => closed,
-                b'o' => !closed,
+                // Fill the eye from above, leaving its last row as the closed lid.
+                b'e' => asleep && dot(x, y + 1) == b'e',
                 _ => true,
             }
         };
+        let light = theme::tones().light;
         let mut cells = Vec::new();
         for (row, inks) in self.inks.iter().enumerate() {
-            for (col, part) in inks.chars().enumerate() {
+            for (col, &part) in inks.iter().enumerate() {
                 let (mut bits, mut own) = (0, 0_u8);
                 for (dy, pair) in DOTS.iter().enumerate() {
                     for (dx, bit) in pair.iter().enumerate() {
@@ -228,77 +73,34 @@ impl Sprite {
                 }
                 if own == 0 { continue; }
                 let glyph = char::from_u32(BRAILLE | bits).filter(|_| bits != 0).unwrap_or(' ');
-                cells.push(Cell { col, row, glyph, part, share: f64::from(own) / 8.0 });
+                let ink = self.colour(part, light).unwrap_or(theme::CYAN);
+                cells.push(Cell { col, row, glyph, ink, share: f64::from(own) / 8.0 });
             }
         }
         cells
     }
 }
 
-/// The two rows of a local portrait in the colour of its agent; the leaves of the rose are green.
-fn miniature(kind: Kind, ink: Color) -> [Vec<Span<'static>>; 2] {
-    let body = Style::new().fg(ink);
-    let whole = |head: &'static str, feet: &'static str| [vec![Span::styled(head, body)], vec![Span::styled(feet, body)]];
-    match kind {
-        Kind::Claude => whole("⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"),
-        Kind::Codex => whole("⢐⣤⣤⣤⡂", "⠿⣼⠿⣧⠿"),
-        // Its last row of dots is its shadow: it hovers.
-        Kind::Agy => whole("⢠⡴⣶⢦⡄", "⠘⣓⣛⣚⠃"),
-        Kind::Deepseek => whole("⠠⡠⠀⠰⡴", "⢾⣹⣿⣷⡷"),
-        Kind::Opencode => whole("⣴⢒⠒⡒⣦", "⠻⣬⠤⣥⠟"),
-        Kind::Other => whole("⣀⡤⣶⢤⣀", "⠙⠷⣿⠾⠋"),
-        Kind::Rose => {
-            let leaf = Style::new().fg(LEAF);
-            let [head, _] = whole("⢰⣞⠭⢷⡆", "");
-            [head, vec![Span::styled("⠲⣌", leaf), Span::styled("⣿", body), Span::styled("⣡⠖", leaf)]]
-        }
-    }
-}
-
-/// The green of the leaves of the rose.
-pub(super) const LEAF: Color = Color::Rgb(0x3f, 0x9d, 0x5a);
-/// The fixed colours of the rose: its petals, lit and in the shade, its leaves and its stem.
-const PETALS: [(char, Color); 4] = [
-    ('p', Color::Rgb(0xff, 0x1f, 0x7a)),
-    ('r', Color::Rgb(0xc2, 0x18, 0x5b)),
-    ('g', LEAF),
-    ('s', Color::Rgb(0x2e, 0x7d, 0x46)),
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+enum Kind {
     Claude,
     Codex,
     Agy,
     Deepseek,
     Opencode,
-    Rose,
+    GentleShell,
     Other,
 }
 
-impl Kind {
-    pub(super) fn sprite(self) -> &'static Sprite {
-        match self {
-            Kind::Claude => &CLAUDE,
-            Kind::Codex => &CODEX,
-            Kind::Agy => &AGY,
-            Kind::Deepseek => &DEEPSEEK,
-            Kind::Opencode => &OPENCODE,
-            Kind::Rose => &ROSE,
-            Kind::Other => &OTHER,
-        }
-    }
-}
-
 /// The mascot of a session, with the provider aliases.
-pub(super) fn kind_of(agent: &str, source: Option<&str>) -> Kind {
+fn kind_of(agent: &str, source: Option<&str>) -> Kind {
     match theme::display_name(agent, source) {
         "claude" => Kind::Claude,
         "codex" | "openai" => Kind::Codex,
         "agy" | "gemini" => Kind::Agy,
         "deepseek" => Kind::Deepseek,
         "opencode" | "opencode-go" => Kind::Opencode,
-        "gentle-shell" => Kind::Rose,
+        "gentle-shell" => Kind::GentleShell,
         _ => Kind::Other,
     }
 }
@@ -317,21 +119,10 @@ fn shade((r, g, b): (u8, u8, u8), k: f64) -> Color {
     Color::Rgb(mix(r), mix(g), mix(b))
 }
 
-/// The light and the dark part of a mascot whose body is `tone`. In a light theme (`pale`) the light one is less so: it
-/// would be lost on the ground.
+/// The two brand shades recognised by the theme when repainting a surface.
 pub(super) fn shades(tone: Color, pale: bool) -> [Color; 2] {
     let base = rgb_of(tone);
     [shade(base, if pale { 0.2 } else { 0.55 }), shade(base, -0.5)]
-}
-
-/// The ink of each part of a mascot whose body is `tone`, in a light theme (`pale`) or in a dark one.
-pub(super) fn palette(tone: Color, pale: bool) -> impl Fn(char) -> Color {
-    let [light, dark] = shades(tone, pale);
-    move |part| match part {
-        'a' => light,
-        'm' => dark,
-        _ => PETALS.iter().find(|(petal, _)| *petal == part).map_or(tone, |(_, ink)| *ink),
-    }
 }
 
 /// Both sizes use the same identity. A cloud run's label includes the machine,
@@ -353,31 +144,31 @@ pub(super) fn portrait(agent: &str, source: Option<&str>, cloud_profile: Option<
 
 impl Portrait {
     pub(super) fn sprite(self) -> &'static Sprite {
-        if self.cloud { cloud::sprite(self.kind) } else { self.kind.sprite() }
+        fauna::sprite(self.kind, self.cloud)
     }
 
+    /// Empty cells stay transparent so the location picker can supply its own backdrop.
     pub(super) fn lines(self) -> Vec<Line<'static>> {
-        sprite_lines(self.sprite(), palette(self.who.color, false))
+        let mut lines = vec![vec![Span::raw(" "); COLS]; usize::from(ROWS)];
+        for cell in self.sprite().cells(false).into_iter().filter(|cell| cell.glyph != ' ') {
+            lines[cell.row][cell.col] = Span::styled(cell.glyph.to_string(), Style::new().fg(cell.ink));
+        }
+        lines.into_iter().map(Line::from).collect()
     }
 
     pub(super) fn miniature(self) -> [Vec<Span<'static>>; 2] {
-        if !self.cloud { return miniature(self.kind, self.who.color); }
-        let (head, feet) = cloud::miniature(self.kind);
-        let [light, _] = shades(self.who.color, false);
-        [vec![Span::styled(head, Style::new().fg(self.who.color))], vec![Span::styled(feet, Style::new().fg(light))]]
+        let sprite = self.sprite();
+        let light = theme::tones().light;
+        sprite.mini.map(|(glyphs, inks)| {
+            glyphs.chars().zip(inks).map(|(glyph, &part)| {
+                let ink = sprite.colour(part, light).unwrap_or(self.who.color);
+                Span::styled(glyph.to_string(), Style::new().fg(ink))
+            }).collect()
+        })
     }
 }
 
 /// Local artwork, also used before launch when the location picker supplies its own backdrop.
 pub(super) fn mascot(agent: &str, source: Option<&str>) -> Vec<Line<'static>> {
     portrait(agent, source, None).lines()
-}
-
-/// A sprite as `ROWS` lines of `COLS` spans of one cell. Where the creature is not, the cell is a blank with no style.
-fn sprite_lines(sprite: &Sprite, ink: impl Fn(char) -> Color) -> Vec<Line<'static>> {
-    let mut lines = vec![vec![Span::raw(" "); COLS]; usize::from(ROWS)];
-    for cell in sprite.cells(false).into_iter().filter(|cell| cell.glyph != ' ') {
-        lines[cell.row][cell.col] = Span::styled(cell.glyph.to_string(), Style::new().fg(ink(cell.part)));
-    }
-    lines.into_iter().map(Line::from).collect()
 }

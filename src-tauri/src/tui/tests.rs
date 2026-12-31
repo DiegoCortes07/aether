@@ -2494,9 +2494,10 @@ mod visual {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert!(row_text(&buf, area, 0).starts_with("  ⣠⣤⣤⣤⣤⣤⣤⣄    ✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 0).starts_with("⣴⣿⣠⡆    ⢰⣄⣿⣦  ✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
         let i = inner(area);
-        assert_eq!(buf[(i.x + 2, i.y)].fg, theme::identity("claude").color, "the sprite wears the brand colour");
+        let crab = crate::tui::sprite::mascot("claude", None);
+        assert_eq!(Some(buf[(i.x + 2, i.y)].fg), crab[0].spans[2].style.fg, "the claw keeps its highlight");
         let sprite = Rect::new(i.x, i.y, 12, 4);
         let drawing = |symbol: &str| symbol.contains(|c: char| matches!(c, '▀' | '▄' | '\u{2800}'..='\u{28ff}'));
         assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| sprite.contains(ratatui::layout::Position::new(x, y)) || !drawing(buf[(x, y)].symbol()))));

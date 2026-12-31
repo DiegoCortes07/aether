@@ -32,8 +32,8 @@ fn a_cloud_run_keeps_its_own_portrait_when_the_preview_shrinks() {
     assert_eq!(model.who, theme::identity("gentle-shell"));
     assert_eq!(model.portrait, sprite::portrait("gentle-shell", None, Some("gentle-shell")));
     let compact = peek_header(&model, 48, 4);
-    assert!(compact[0].to_string().starts_with("⡀⢖⣶⡤⢀"));
-    assert!(compact[1].to_string().starts_with("⢤⣊⣉⣒⡦"));
+    assert!(compact[0].to_string().starts_with("⢄⣄⢶⣒⡄"));
+    assert!(compact[1].to_string().starts_with("⢴⣾⣿⣶⡤"));
 }
 
 fn tool(session: &str, kind: Kind, age: u64, name: &str, detail: Option<&str>, call: &str) -> AgentEvent {
@@ -142,8 +142,8 @@ fn the_agent_peek_keeps_the_age_and_model_visible_beside_a_long_project() {
     assert!(tight.iter().any(|row| row.contains("codex") && row.contains('⣿')), "{tight:#?}");
     assert!(tight.iter().any(|row| row == "gpt-6.3-astra"));
     let mini = draw(6);
-    assert!(mini[1].starts_with("⢐⣤⣤⣤⡂ ") && mini[1].contains("codex"), "{mini:#?}");
-    assert_eq!(mini[2], "⠿⣼⠿⣧⠿ <1 min");
+    assert!(mini[1].starts_with("⡴⢦⣀⡴⢦ ") && mini[1].contains("codex"), "{mini:#?}");
+    assert_eq!(mini[2], "⣙⡯⠭⢽⣋ <1 min");
     assert_eq!(mini[5], "gpt-6.3-astra");
     let short = draw(5);
     assert!(short.iter().any(|row| row.contains("codex") && row.ends_with("<1 min")), "{short:#?}");
@@ -428,7 +428,9 @@ fn a_roomy_grid_draws_the_mascot_beside_four_header_rows_and_a_click_on_any_of_t
             assert_eq!((cell.symbol(), span.style.fg.unwrap_or(cell.fg), span.style.bg.unwrap_or(cell.bg)), (span.content.as_ref(), cell.fg, cell.bg), "the cell {x},{y} of the mascot");
         }
     }
-    assert!(buf[(panel.x + 2, panel.y + 1)].symbol() == "⣿" && buf[(panel.x + 2, panel.y + 1)].fg == theme::identity("claude").color, "the sprite wears the brand colour");
+    let claw = &buf[(panel.x + 2, panel.y + 1)];
+    assert_eq!(claw.symbol(), "⣏");
+    assert_ne!(claw.fg, buf[(panel.x + 2, panel.y)].fg, "the claw is lighter at the tip");
     // Two blank cells, then the four rows of text: who, the state, the project with its sub-agents, the key of the sheet.
     assert!((0..4).all(|y| (12..14).all(|x| buf[(panel.x + x, panel.y + y)].symbol() == " ")));
     let words = Rect { x: panel.x + 14, width: panel.width - 14, ..header };
@@ -457,7 +459,7 @@ fn a_roomy_grid_draws_the_mascot_beside_four_header_rows_and_a_click_on_any_of_t
     typing.focus = Focus::Input;
     let (buf, panel) = drawn(&board, 120, 28, &typing);
     assert_eq!((panel.width, panel.height, plan(panel).header.height), (48, 13, 4)); // 13: chatting, the detail runs to the bottom beside the chat's input bar (one row more)
-    assert_eq!(buf[(panel.x + 2, panel.y + 1)].symbol(), "⣿");
+    assert_eq!(buf[(panel.x + 2, panel.y + 1)].symbol(), "⣏");
     assert_eq!(rows(&buf, Rect { x: panel.x + 14, width: 34, height: 4, ..panel }), ["✻ claude · claude-opus-5-5", "ejecutando herramienta · <1 min", "one · 2 subagentes", " 0  ficha de la sesión"]);
     // One column or one row less (47×15, 48×11): the grid keeps the two rows of text, with no mascot.
     for (w, h, inside) in [(119, 32, (47, 15)), (120, 27, (48, 11))] {

@@ -757,13 +757,13 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
     use crate::tui::interface::{self, Interface};
 
     for (agent, head, feet) in [
-        ("codex", "⢐⣤⣤⣤⡂", "⠿⣼⠿⣧⠿"),
-        ("agy", "⢠⡴⣶⢦⡄", "⠘⣓⣛⣚⠃"),
-        ("claude", "⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"),
-        ("deepseek", "⠠⡠⠀⠰⡴", "⢾⣹⣿⣷⡷"),
-        ("opencode", "⣴⢒⠒⡒⣦", "⠻⣬⠤⣥⠟"),
+        ("codex", "⡴⢦⣀⡴⢦", "⣙⡯⠭⢽⣋"),
+        ("agy", "⢐⣄⣶⣰⡆", "⠣⡧⢿⠿⠓"),
+        ("claude", "⢦⢆⣀⡰⡴", "⢚⠯⣶⠽⡓"),
+        ("deepseek", "⢀⣠⣴⡂⣤", "⠻⢾⣭⠟⠁"),
+        ("opencode", "⢰⣤⣀⣤⡆", "⠸⣾⠭⣷⠇"),
         // One nobody knows has a portrait too, and the diamond in the other designs.
-        ("mystery", "⣀⡤⣶⢤⣀", "⠙⠷⣿⠾⠋"),
+        ("mystery", "⣰⣄⣠⣆⢀", "⢻⡞⢳⡿⠼"),
     ] {
         let fleet = [nicked(row("a", 0, agent, "atlas", "working", 2), Some("acceso"), None)];
         let lines = tree(&fleet, &HashSet::new());
@@ -780,7 +780,8 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
             if design == Interface::Orbit && width == 24 {
                 assert!(first.starts_with(head) && second.starts_with(feet), "{first}\n{second}");
                 assert!(second.contains("trabajando"));
-                assert_eq!(rows[0].spans[0].style.fg, Some(theme::identity(agent).color));
+                let face = crate::tui::sprite::portrait(agent, None, None).miniature();
+                assert_eq!(rows[0].spans[0].style.fg, face[0][0].style.fg);
             } else {
                 assert!(first.starts_with(theme::identity(agent).icon), "{first}");
             }
@@ -789,7 +790,7 @@ fn orbit_draws_the_agent_across_both_clickable_rows_without_displacing_the_statu
 }
 
 #[test]
-fn orbit_shows_the_gentle_shell_rose_even_at_rest_regardless_of_provider() {
+fn orbit_shows_the_gentle_shell_snail_even_at_rest_regardless_of_provider() {
     use crate::tui::interface::{self, Interface};
     interface::set(Interface::Orbit);
     for (agent, state, status) in [("codex", "idle", "en reposo"), ("claude", "working", "trabajando")] {
@@ -798,14 +799,15 @@ fn orbit_shows_the_gentle_shell_rose_even_at_rest_regardless_of_provider() {
         let list = brief(&lines, Some(at), &[], 28, false);
         let rows: Vec<_> = list.marks.iter().filter(|m| m.line == Some(at)).collect();
         assert_eq!(rows.len(), 2);
-        assert!(text(rows[0]).starts_with("⢰⣞⠭⢷⡆ gentle-shell"));
+        assert!(text(rows[0]).starts_with("⢄⠄⡔⣒⢢ gentle-shell"));
         let second = text(rows[1]);
-        assert!(second.starts_with(&format!("⠲⣌⣿⣡⠖ {status}")));
+        assert!(second.starts_with(&format!("⢯⣧⣓⣚⣜ {status}")));
         assert!(second.trim_end().ends_with("<1m"));
-        let pink = Some(theme::identity("gentle-shell").color);
-        let leaf = Some(crate::tui::sprite::LEAF);
-        assert_eq!(rows[0].spans[0].style.fg, pink);
-        assert_eq!(rows[1].spans[..3].iter().map(|s| s.style.fg).collect::<Vec<_>>(), [leaf, pink, leaf]);
+        let snail = crate::tui::sprite::portrait("gentle-shell", None, None).miniature();
+        assert_ne!(rows[0].spans[0].style.fg, rows[0].spans[3].style.fg);
+        for (mark, portrait) in rows.iter().zip(&snail) {
+            assert_eq!(&mark.spans[..portrait.len()], portrait.as_slice());
+        }
     }
 }
 
@@ -814,9 +816,9 @@ fn orbit_keeps_the_resting_parent_beside_its_name_when_the_child_opens_or_takes_
     use crate::tui::interface::{self, Interface};
     interface::set(Interface::Orbit);
     for (agent, head, feet) in [
-        ("agy", "⢠⡴⣶⢦⡄", "⠘⣓⣛⣚⠃"),
-        ("gemini", "⢠⡴⣶⢦⡄", "⠘⣓⣛⣚⠃"),
-        ("codex", "⢐⣤⣤⣤⡂", "⠿⣼⠿⣧⠿"),
+        ("agy", "⢐⣄⣶⣰⡆", "⠣⡧⢿⠿⠓"),
+        ("gemini", "⢐⣄⣶⣰⡆", "⠣⡧⢿⠿⠓"),
+        ("codex", "⡴⢦⣀⡴⢦", "⣙⡯⠭⢽⣋"),
     ] {
         let fleet = [
             nicked(row("parent", 0, agent, "atlas", "idle", 1), Some("investigar"), None),
@@ -858,9 +860,9 @@ fn orbit_leaves_room_for_the_portrait_and_child_count_in_a_narrow_rail() {
             assert_eq!(rows.len(), 2);
             assert!(rows.iter().all(|m| m.width() <= width));
             let (name, status) = (text(rows[0]), text(rows[1]));
-            assert!(name.starts_with("⢐⣤⣤⣤⡂ ") && name.contains(UNREAD), "{name}");
+            assert!(name.starts_with("⡴⢦⣀⡴⢦ ") && name.contains(UNREAD), "{name}");
             assert_eq!(name.contains("+1"), selected.is_none());
-            assert!(status.starts_with("⠿⣼⠿⣧⠿ ━") && status.trim_end().ends_with("<1m"), "{status}");
+            assert!(status.starts_with("⣙⡯⠭⢽⣋ ━") && status.trim_end().ends_with("<1m"), "{status}");
         }
     }
 }
@@ -897,7 +899,7 @@ fn orbit_marks_both_rows_in_the_margin_without_tinting_the_portrait_or_shortenin
         for y in 0..area.height {
             assert_eq!(buf[(0, y)].symbol() == "▎", picked && (top..top + 2).contains(&y));
         }
-        assert_eq!(buf[(1, top)].symbol(), "⢐");
+        assert_eq!(buf[(1, top)].symbol(), "⡴");
         assert_eq!(buf[(7, top)].symbol(), "c");
         assert!((7..19).all(|x| buf[(x, top + 1)].symbol() == "━"));
     }

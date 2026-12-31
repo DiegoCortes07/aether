@@ -189,17 +189,16 @@ fn by_day_the_colony_has_a_sun_of_light_and_hills_that_go_pale_with_the_distance
     }
 }
 
-/// The antennae of Codex, its body and the shadow of Antigravity.
 #[test]
-fn a_mascot_has_the_lights_of_a_dark_theme_or_of_a_light_one() {
+fn the_bees_body_wings_and_stripes_follow_the_theme() {
+    let bee = sprite::portrait("agy", None, None).sprite();
     for (name, pale) in [("medianoche", false), ("claro", true), ("selene", true), ("duna", true)] {
         assert!(theme::wear(name));
-        for (agent, (x, y), part) in [("codex", (3_u16, 0_u16), Some(0)), ("codex", (2, 2), None), ("agy", (5, 3), Some(1))] {
-            let mut buf = night(12, 4);
-            let area = buf.area;
-            let tone = theme::agent_tone(agent);
-            mascot(&mut Sheet::new(&mut buf, area), 0, 0, sprite::kind_of(agent, None).sprite(), tone, false);
-            assert_eq!(buf[(x, y)].fg, part.map_or(tone, |part: usize| sprite::shades(tone, pale)[part]), "{name}: {agent} at {x},{y}");
+        let mut buf = night(12, 4);
+        let area = buf.area;
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, bee, false);
+        for (x, y, part) in [(7_u16, 2_u16, b'p'), (5, 0, b'w'), (5, 2, b'd')] {
+            assert_eq!(Some(buf[(x, y)].fg), bee.colour(part, pale), "{name}: bee at {x},{y}");
         }
     }
 }
@@ -216,21 +215,24 @@ fn a_mascot_is_told_from_whatever_it_stands_in_front_of() {
         let area = buf.area;
         let mut sheet = Sheet::new(&mut buf, area);
         for x in 0..14 { for py in 0..8 { sheet.px(x, py, sun, 1.0); } }
-        let tone = theme::agent_tone("claude");
-        mascot(&mut sheet, 1, 0, sprite::Kind::Claude.sprite(), tone, false);
-        let shade = if tones.light { mix(tones.bg, tone, 0.12) } else { mix(tone, tones.sunk, 0.78) };
-        assert_eq!((buf[(4, 1)].symbol(), buf[(4, 1)].fg, buf[(4, 1)].bg), ("⣿", tone, mix(sun, shade, 0.9)), "{name}: a full cell");
-        assert_eq!((buf[(3, 0)].symbol(), buf[(3, 0)].bg), ("⣠", mix(sun, shade, 0.9 * 0.375)), "{name}: a corner");
-        for x in [0, 1, 13] { assert_eq!((buf[(x, 1)].symbol(), buf[(x, 1)].bg), (" ", sun), "{name}: beside it"); }
+        let crab = sprite::portrait("claude", None, None).sprite();
+        mascot(&mut sheet, 1, 0, crab, false);
+        let shade = |ink| if tones.light { mix(tones.bg, ink, 0.12) } else { mix(ink, tones.sunk, 0.78) };
+        let full = crab.colour(b'h', tones.light).unwrap();
+        let corner = crab.colour(b'l', tones.light).unwrap();
+        assert_eq!((buf[(2, 0)].symbol(), buf[(2, 0)].fg, buf[(2, 0)].bg), ("⣿", full, mix(sun, shade(full), 0.9)), "{name}: a full cell");
+        assert_eq!((buf[(1, 0)].symbol(), buf[(1, 0)].bg), ("⣴", mix(sun, shade(corner), 0.9 * 0.625)), "{name}: a corner");
+        for x in [0, 13] { assert_eq!((buf[(x, 1)].symbol(), buf[(x, 1)].bg), (" ", sun), "{name}: beside it"); }
     }
 }
 
 #[test]
 fn a_mascot_asleep_has_its_eyes_closed() {
-    for (asleep, eye) in [(false, ["⠛", "⣤"]), (true, ["⣿", "⣭"])] {
+    let crab = sprite::portrait("claude", None, None).sprite();
+    for (asleep, eye) in [(false, ["⠾", "⢤"]), (true, ["⣾", "⢭"])] {
         let mut buf = night(12, 4);
         let area = buf.area;
-        mascot(&mut Sheet::new(&mut buf, area), 0, 0, sprite::Kind::Claude.sprite(), theme::agent_tone("claude"), asleep);
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, crab, asleep);
         assert_eq!([buf[(4, 1)].symbol(), buf[(4, 2)].symbol()], eye, "asleep: {asleep}");
     }
 }
