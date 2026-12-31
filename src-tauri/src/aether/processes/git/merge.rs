@@ -1,5 +1,5 @@
 //! Safe inspection and execution arguments for a confirmed local branch merge.
-use super::{branch_name, check_config, git};
+use super::{branch_name, check_config, filters::{check_trees, NO_LFS}, git};
 use crate::aether::workspace::{self, Runner};
 use std::{path::Path, process::Command, sync::atomic::AtomicBool, time::Duration};
 
@@ -30,12 +30,6 @@ pub(super) fn inspect(runner: &dyn Runner, root: &Path, current: &str, source: &
     Ok(tip)
 }
 
-// These overrides must be identical for the conflict probe and checkout. A
-// filter that unexpectedly becomes necessary must fail, not copy an LFS pointer.
-const NO_LFS: [&str; 8] = [
-    "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=true",
-];
-
 /// An installed LFS driver is not evidence the project uses it. Neither path
 /// may run filters or ask Git to improvise the tree during checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,60 +42,15 @@ pub(super) fn lfs_merge(runner: &dyn Runner, root: &Path, head: &str, tip: &str)
     let base = git(runner, root, &["merge-base", "--all", head, tip]).map_err(|_| PREFLIGHT)?;
     if !crate::aether::git_tools::publish::oid(&base) { return Err(PREFLIGHT.into()); }
     if base == head || base == tip {
-        check_lfs_paths(runner, root, head, tip, LfsMerge::FastForward)?;
+        check_trees(runner, root, head, tip, false)?;
         return Ok(LfsMerge::FastForward);
     }
     // A single merge base and stable attributes let us inspect both sides
     // before approval. Check the actual result as well before advancing HEAD.
     for side in [head, tip] {
-        check_lfs_paths(runner, root, &base, side, LfsMerge::PrepareCommit)?;
+        check_trees(runner, root, &base, side, true)?;
     }
     Ok(LfsMerge::PrepareCommit)
-}
-
-/// Inspect all affected paths, including both sides of renames.
-pub(super) fn check_lfs_paths(
-    runner: &dyn Runner, root: &Path, head: &str, tip: &str, mode: LfsMerge,
-) -> Result<(), String> {
-    let blocked = super::FILTERS;
-    let names = ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "--no-ext-diff",
-        "--no-textconv", "--ignore-submodules=none", "-r", "-z", head, tip, "--"].map(str::to_owned);
-    let (code, paths) = runner.run_readonly_git(&names, root).map_err(|_| blocked)?;
-    if code != 0 || (!paths.is_empty() && !paths.ends_with('\0')) { return Err(blocked.into()); }
-
-    let mut paths = paths.split_terminator('\0').peekable();
-    while paths.peek().is_some() {
-        // Bound both Windows command lines and the runner's output buffer.
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        while let Some(&path) = paths.peek() {
-            if path.is_empty() || path.len() > 8_000 { return Err(blocked.into()); }
-            if mode == LfsMerge::PrepareCommit && path.rsplit('/').next().is_some_and(|p| p.eq_ignore_ascii_case(".gitattributes")) {
-                return Err("No puedo combinar cambios de .gitattributes con filtros LFS instalados.".into());
-            }
-            bytes += path.len() + 32;
-            if bytes > 12_000 { break; }
-            batch.push(path);
-            paths.next();
-        }
-        for revision in [head, tip] {
-            // check-attr evaluates attributes without running filters. Use the
-            // effective configuration, including system/global and info/attributes.
-            let mut args = vec!["check-attr".to_owned(), format!("--source={revision}"), "-z".into(), "filter".into(), "--".into()];
-            args.extend(batch.iter().map(|p| (*p).to_owned()));
-            let (code, out) = runner.run("git", &args, root).map_err(|_| blocked)?;
-            if code != 0 || !out.ends_with('\0') { return Err(blocked.into()); }
-            let mut fields = out.split_terminator('\0');
-            for path in &batch {
-                if fields.next() != Some(*path) || fields.next() != Some("filter")
-                    || !matches!(fields.next(), Some("unspecified" | "unset")) {
-                    return Err(blocked.into());
-                }
-            }
-            if fields.next().is_some() { return Err(blocked.into()); }
-        }
-    }
-    Ok(())
 }
 
 /// Check the pinned merge without changing the index, worktree, or refs. Git may write loose objects.

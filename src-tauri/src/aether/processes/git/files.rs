@@ -79,6 +79,8 @@ impl Selection {
 
     pub(super) fn is_commit(&self) -> bool { self.message.is_some() }
 
+    pub(super) fn paths(&self) -> &[String] { &self.paths }
+
     pub(in crate::aether::processes) fn display(&self) -> String {
         let unit = if self.paths.len() == 1 { "archivo" } else { "archivos" };
         format!("{} ({} {unit})", self.command, self.paths.len())

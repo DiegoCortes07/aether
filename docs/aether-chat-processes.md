@@ -96,7 +96,10 @@ Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los ca
 
 Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
 
-**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`, incluidos los de Git LFS), AETHER no propone ni inicia el cambio de rama o la actualización. Comprueba la configuración del repositorio, del usuario y del sistema, tanto al preparar la operación como al confirmarla. Para traer cambios también rechaza asistentes de credenciales definidos por el propio repositorio. La aprobación de una operación de Git no autoriza a ejecutar esos programas.
+**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`), la aprobación no autoriza a ejecutarlos. Aether comprueba la configuración del repositorio, del usuario y del sistema al preparar la operación y al confirmarla.
+
+- Si solo está instalado Git LFS a nivel de usuario o sistema, Aether puede cambiar de rama, preparar archivos o crear un commit cuando las rutas afectadas no requieren filtros. Para cambiar de rama comprueba ambos árboles; para `git add` y `git commit` revisa la selección en HEAD, en el índice y en la carpeta de trabajo. Desactiva los comandos de LFS en la operación, sin modificar la configuración guardada.
+- Los filtros ejecutables del repositorio o personalizados siguen bloqueados. Para `git pull` no se conocen de antemano las rutas entrantes, así que se mantienen las restricciones sobre todos los filtros ejecutables y los asistentes de credenciales del propio repositorio.
 
 ## Fusionar ramas locales
 

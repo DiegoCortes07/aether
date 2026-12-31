@@ -162,6 +162,84 @@ fn git_only_commit_excludes_an_unrelated_staged_file_and_preserves_its_index_ent
 }
 
 #[test]
+fn installed_but_unused_lfs_allows_exact_local_staging_and_commit() {
+    let (r, repo) = selected_files_chat("git add", None);
+    std::fs::write(repo.root.join("fixture.system"),
+        "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+    let before = fixture_git(&repo.repo, &["rev-parse", "HEAD"]);
+    let ask = r.aether.say("Prepara README.md, one file.txt y two.txt").unwrap().reply;
+    assert!(ask.contains("git add"), "{ask}");
+    assert_eq!(fixture_git(&repo.repo, &["diff", "--cached", "--name-only"]), "outside.txt");
+    assert!(r.aether.say("sí").unwrap().reply.contains("PID"));
+    wait_for_git(&r);
+    let selected = ["README.md", "one file.txt", "two.txt"];
+    assert_eq!(fixture_git(&repo.repo, &["diff", "--cached", "--name-only"]).lines().collect::<Vec<_>>(),
+        ["README.md", "one file.txt", "outside.txt", "two.txt"]);
+
+    let command = one_call("project_process", serde_json::json!({
+        "folder":repo.repo, "command":"git commit", "paths":selected, "message":"fix: selected files"
+    }));
+    *r.seq.replies.lock().unwrap() = [command].into_iter().collect();
+    let ask = r.aether.say("Haz un commit de README.md, one file.txt y two.txt").unwrap().reply;
+    assert!(ask.contains("git commit"), "{ask}");
+    assert_eq!(fixture_git(&repo.repo, &["rev-parse", "HEAD"]), before);
+    assert!(r.aether.say("sí").unwrap().reply.contains("PID"));
+    wait_for_git(&r);
+    assert_eq!(fixture_git(&repo.repo, &["diff", "--name-only", "HEAD^", "HEAD"]).lines().collect::<Vec<_>>(), selected);
+    assert_eq!(fixture_git(&repo.repo, &["diff", "--cached", "--name-only"]), "outside.txt");
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 2);
+}
+
+#[test]
+fn installed_but_unused_lfs_allows_a_local_branch_switch_unless_the_target_needs_a_filter() {
+    for needs_filter in [false, true] {
+        let (r, repo) = isolated_git_chat("git switch target");
+        fixture_git(&repo.repo, &["switch", "-c", "target"]);
+        std::fs::write(repo.repo.join("target.txt"), "next\n").unwrap();
+        if needs_filter { std::fs::write(repo.repo.join(".gitattributes"), "target.txt filter=lfs\n").unwrap(); }
+        fixture_git(&repo.repo, &["add", "-A"]);
+        fixture_git(&repo.repo, &["commit", "-m", "target files"]);
+        fixture_git(&repo.repo, &["switch", "main"]);
+        std::fs::write(repo.root.join("fixture.gitconfig"), "[filter \"lfs\"]\nprocess = false\nrequired = true\n").unwrap();
+        r.seq.replies.lock().unwrap().push_back(r#"{"say":"No cambié de rama."}"#.into());
+        let ask = r.aether.say("Cambia a la rama target").unwrap().reply;
+        if needs_filter {
+            assert!(r.aether.question_expires().is_none());
+            assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
+                if tool == "project_process" && summary.contains("filtros"))));
+        } else {
+            assert!(ask.contains("git switch target"), "{ask}");
+            assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), "main");
+            assert!(r.aether.say("sí").unwrap().reply.contains("PID"));
+            wait_for_git(&r);
+        }
+        assert_eq!(fixture_git(&repo.repo, &["branch", "--show-current"]), if needs_filter { "main" } else { "target" });
+        assert_eq!(repo.repo.join("target.txt").exists(), !needs_filter);
+    }
+}
+
+#[test]
+fn a_filter_in_the_index_or_worktree_prevents_staging_after_confirmation() {
+    for staged in [true, false] {
+        let (r, repo) = selected_files_chat("git add", None);
+        std::fs::write(repo.root.join("fixture.gitconfig"), "[filter \"lfs\"]\nclean = false\nrequired = true\n").unwrap();
+        let ask = r.aether.say("Prepara README.md, one file.txt y two.txt").unwrap().reply;
+        assert!(ask.contains("git add"), "{ask}");
+        let attributes = repo.repo.join(".gitattributes");
+        std::fs::write(&attributes, "two.txt filter=lfs\n").unwrap();
+        if staged {
+            fixture_git(&repo.repo, &["add", "--", ".gitattributes"]);
+            std::fs::write(&attributes, "").unwrap();
+        }
+        let before = fixture_git(&repo.repo, &["write-tree"]);
+        let refusal = r.aether.say("sí").unwrap().reply;
+        assert!(refusal.contains("filtros") && !refusal.contains("PID"), "{refusal}");
+        assert_eq!(fixture_git(&repo.repo, &["write-tree"]), before);
+        assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "aether_project_process"));
+    }
+}
+
+#[test]
 fn commit_rejects_changed_contents_even_when_the_status_letters_stay_the_same() {
     let (r, repo) = selected_files_chat("git commit", Some("fix: only reviewed files"));
     fixture_git(&repo.repo, &["add", "--", "one file.txt", "two.txt"]);
