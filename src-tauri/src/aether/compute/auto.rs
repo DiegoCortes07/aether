@@ -14,7 +14,7 @@ use super::{
     upload::{self, Contents},
 };
 use crate::assistant::{clean, policy::{launch_danger, Danger}};
-use aether_run::agent::{profile_name, validate_effort, validate_model, HANDOFF_CAPABILITY, MAX_SUMMARY_BYTES, OPTIONS_CAPABILITY, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
+use aether_run::agent::{profile_name, validate_effort, validate_model, HANDOFF_CAPABILITY, LaunchMode, MAX_SUMMARY_BYTES, MODE_CAPABILITY, OPTIONS_CAPABILITY, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, time::{Duration, Instant}};
@@ -67,6 +67,7 @@ pub(super) enum Work {
         handoff: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        mode: Option<LaunchMode>,
     },
     Build { level: &'static str },
 }
@@ -84,18 +85,18 @@ impl Work {
             return Err(format!("la tarea ocupa {} bytes y caben {MAX_SUMMARY_BYTES}; escríbela más corta", task.len()));
         }
         if let Danger::Deny(why) = launch_danger(&task) { return Err(format!("esa tarea no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: None, model: None, effort: None })
+        Ok(Self::Agent { profile, task, handoff: None, model: None, effort: None, mode: None })
     }
 
     /// The same task with its whole brief, already written for a machine that cannot open a path of this PC.
     pub fn with_handoff(self, brief: String) -> Result<Self, String> {
-        let Self::Agent { profile, task, model, effort, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
+        let Self::Agent { profile, task, model, effort, mode, .. } = self else { return Err("solo un agente recibe un handoff".into()) };
         if let Danger::Deny(why) = launch_danger(&brief) { return Err(format!("ese handoff no se envía: {why}")); }
-        Ok(Self::Agent { profile, task, handoff: Some(brief), model, effort })
+        Ok(Self::Agent { profile, task, handoff: Some(brief), model, effort, mode })
     }
 
-    /// Applies an optional per-run model and reasoning effort override.
-    pub fn with_launch(self, model: Option<String>, effort: Option<String>) -> Result<Self, String> {
+    /// Applies the launch options chosen for this run.
+    pub fn with_launch(self, model: Option<String>, effort: Option<String>, mode: Option<LaunchMode>) -> Result<Self, String> {
         let Self::Agent { profile, task, handoff, .. } = self else {
             return Err("solo un agente admite elegir modelo o esfuerzo".into());
         };
@@ -108,7 +109,10 @@ impl Work {
         if let Some(e) = &effort {
             validate_effort(check_profile, e).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
         }
-        Ok(Self::Agent { profile, task, handoff, model, effort })
+        if let Some(mode) = mode {
+            mode.validate(check_profile).map_err(|_| "el modo elegido no corresponde a este agente")?;
+        }
+        Ok(Self::Agent { profile, task, handoff, model, effort, mode })
     }
 
     fn role(&self) -> Role {
@@ -125,6 +129,7 @@ pub(super) enum Job {
         handoff: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        mode: Option<LaunchMode>,
     },
     Build { level: &'static str },
 }
@@ -171,6 +176,11 @@ impl Job {
         // An older one would refuse the message, and its short name alone is not the task.
         if matches!(self, Self::Agent { handoff: Some(_), .. }) && !caps.iter().any(|cap| cap == HANDOFF_CAPABILITY) {
             return Err(format!("el programa de Aether de «{name}» es anterior a este y todavía no recibe handoffs; no se envió nada. {PREPARE} y {AGAIN}"));
+        }
+        if let Self::Agent { mode: Some(mode), .. } = self {
+            if !caps.iter().any(|cap| cap == MODE_CAPABILITY) {
+                return Err(format!("«{name}» no admite el modo /{} por encargo. No se envió nada. {PREPARE} y {AGAIN}", mode.as_str()));
+            }
         }
         if matches!(self, Self::Agent { model: Some(_), .. } | Self::Agent { effort: Some(_), .. })
             && !caps.iter().any(|cap| cap == OPTIONS_CAPABILITY) {
@@ -379,11 +389,11 @@ pub(super) fn warm_survey(
         machines::initialize(&db.conn).ok()?;
         let preferred_work = Work::Agent {
             profile: preferred_agent.and_then(|name| continuity::agent_id(&name.to_lowercase().replace([' ', '_'], "-"))),
-            task: String::new(), handoff: None, model: None, effort: None,
+            task: String::new(), handoff: None, model: None, effort: None, mode: None,
         };
         let mut candidates = choices(db, project, &preferred_work, None).ok()?;
         if candidates.is_empty() && matches!(preferred_work, Work::Agent { profile: Some(_), .. }) {
-            let fallback = Work::Agent { profile: None, task: String::new(), handoff: None, model: None, effort: None };
+            let fallback = Work::Agent { profile: None, task: String::new(), handoff: None, model: None, effort: None, mode: None };
             candidates = choices(db, project, &fallback, None).ok()?;
         }
         if open(db, project).ok()?.into_iter().any(|r| r.agent().is_some()) {
@@ -493,14 +503,14 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         if machine.state != "active" { continue; }
         match work {
             Work::Build { level } => found.push((0, machine, Job::Build { level })),
-            Work::Agent { profile, task, handoff, model, effort } => {
+            Work::Agent { profile, task, handoff, model, effort, mode } => {
                 let ready = machines::agents(&db.conn, &machine.id)?;
                 // An explicit choice may name a supported agent outside the automatic order.
                 let preferred = profile.as_ref().map(std::slice::from_ref).unwrap_or(&PREFERRED);
                 for (rank, id) in preferred.iter().copied().enumerate() {
                     if ready.contains_key(id) {
                         found.push((rank, machine.clone(), Job::Agent {
-                            profile: id, task: task.clone(), handoff: handoff.clone(), model: model.clone(), effort: effort.clone(),
+                            profile: id, task: task.clone(), handoff: handoff.clone(), model: model.clone(), effort: effort.clone(), mode: *mode,
                         }));
                     }
                 }
@@ -686,8 +696,8 @@ fn busy(machine: &str, project: &str, (id, owner): (String, String)) -> String {
 /// What a job would use now, when it has to be over, and whether that is before the usual.
 fn bind(db: &Store, source: &Source, job: &Job, machine: &str, now: u64) -> Result<(Target, u64, bool), String> {
     let (run, wire) = match job {
-        Job::Agent { profile, task, handoff, model, effort } => {
-            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
+        Job::Agent { profile, task, handoff, model, effort, mode } => {
+            let task = Task { machine, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref(), mode: *mode };
             let spec = continuity::spec(db, &source.project, &task, now)?;
             let wire = remote::encode(&spec)?;
             (spec.run, wire)
@@ -789,8 +799,8 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     (io.say)("arrancando el trabajo");
     let now = (io.now)();
     let (r, target) = match job {
-        Job::Agent { profile, task, handoff, model, effort } => {
-            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref() };
+        Job::Agent { profile, task, handoff, model, effort, mode } => {
+            let task = Task { machine: name, profile, commit: &source.commit, summary: task, handoff: handoff.as_deref(), repair: false, model: model.as_deref(), effort: effort.as_deref(), mode: *mode };
             let r = continuity::propose_with_id(db, repo, &source.project, &task, Some(&plan.run_id), now)?;
             let target = continuity::target(&r)?;
             (r, target)

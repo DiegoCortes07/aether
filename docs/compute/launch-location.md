@@ -18,6 +18,8 @@ La lista muestra los agentes que admite AETHER, no las sesiones disponibles en t
 
 Si eliges un modelo distinto al predeterminado de la máquina virtual o un esfuerzo explícito, el nodo de la máquina debe admitir opciones por encargo (`agent_launch_options`); si es anterior, AETHER no envía el trabajo y te indica ejecutar de nuevo el [instalador](vm-installer.md).
 
+Los [modos de despacho](../launch-picker.md#modos-de-despacho) requieren un nodo que anuncie `agent_launch_mode`. Si falta esta capacidad, AETHER detiene el envío. Si hace falta una tarjeta de confirmación, muestra el modo junto al modelo y al esfuerzo. Antigravity recibe `/swarm` delante del encargo completo en un solo mensaje de entrada `stream-json`.
+
 **Para leer el encargo, selecciona el agente en el radar y pulsa `h`.** No hace falta abrir su terminal ni volver a conectarse a la VM. Antes de iniciar el agente, AETHER guarda una copia privada en Markdown para esa ejecución. No crea una rama ni un worktree local para el inicio.
 
 Si la misión lleva un handoff, verás el documento completo [adaptado a la VM](../aether-handoffs.md#en-la-máquina-virtual). Si solo enviaste una tarea breve, AETHER prepara el documento a partir de esa tarea y del commit de origen. El agente ya está en la nube: debe compilar y ejecutar las pruebas pertinentes allí, respetando las restricciones del encargo.

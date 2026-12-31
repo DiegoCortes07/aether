@@ -1,6 +1,7 @@
 //! Pure pieces of the terminal-host protocol: framing limits, the host state file,
 //! the program allowlist, working-directory validation, scrollback and text tails.
 
+use aether_run::agent::LaunchMode;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -39,6 +40,8 @@ pub const HOST_FEATURE_PERMISSIONS: &str = "permissions";
 pub const HOST_FEATURE_SHARED_CARGO: &str = "sharedCargoTarget";
 pub const HOST_FEATURE_GENTLE_CHOICES: &str = "gentleChoices";
 pub const HOST_FEATURE_OPENCODE: &str = "opencodeModel";
+/// Can launch Claude Code in ultracode mode with a separate, explicit effort level.
+pub const HOST_FEATURE_ULTRACODE_EFFORT: &str = "ultracodeEffort";
 /// For clients built before cloud views had hosts of their own (`client::views`): they still ask the shared one.
 pub const HOST_FEATURE_CLOUD: &str = "cloudView";
 /// Everything this host applies beyond the v2 launch baseline (model and effort flags on argv).
@@ -48,6 +51,7 @@ pub const HOST_FEATURES: &[&str] = &[
     HOST_FEATURE_SHARED_CARGO,
     HOST_FEATURE_GENTLE_CHOICES,
     HOST_FEATURE_OPENCODE,
+    HOST_FEATURE_ULTRACODE_EFFORT,
     HOST_FEATURE_CLOUD,
 ];
 
@@ -509,7 +513,7 @@ const RESUME_ID_MAX: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProgram {
     pub argv: Vec<OsString>,
-    /// Variables the program starts with on top of the host's own (the Zsh console's `ZDOTDIR`); empty for everything else.
+    /// Per-process environment additions, such as the Zsh console's `ZDOTDIR` and Claude's explicit effort override.
     pub env: Vec<(OsString, OsString)>,
     pub linked_session_id: Option<String>,
     /// Set for a Gentle Shell launch that chose a profile or a model: the host writes the extension and the one-shot handoff
@@ -806,6 +810,9 @@ pub struct LaunchOptions {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Picker-only intent. A serialized assistant proposal cannot turn on an agent workflow.
+    #[serde(skip)]
+    pub mode: Option<LaunchMode>,
     /// A saved Gentle Shell profile; the host resolves it from its own `profiles.json`, so the caller never supplies its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -825,7 +832,12 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
-    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.profile.is_none() && self.permissions.is_none() && self.mission_web.is_none() }
+    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.mode.is_none() && self.profile.is_none() && self.permissions.is_none() && self.mission_web.is_none() }
+
+    /// Only an explicit level beside ultracode needs the host to apply a child environment override.
+    pub(super) fn ultracode_effort(&self) -> Option<&str> {
+        self.effort.as_deref().filter(|e| self.mode == Some(LaunchMode::Ultracode) && *e != LaunchMode::Ultracode.as_str())
+    }
 
     /// The `model`, `effort`, `profile` and `permissions` fields of a host request: absent or null is "not chosen", anything but text is a bad request.
     pub fn from_request(request: &serde_json::Value) -> Result<Self, TermError> {
@@ -841,7 +853,13 @@ impl LaunchOptions {
                 Some(MissionWeb(config))
             }
         };
-        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, permissions: field("permissions")?, mission_web, ..Self::default() })
+        // Swarm is sent with the first task. The host accepts only Claude's launch-time mode.
+        let mode = match field("mode")?.as_deref() {
+            None => None,
+            Some("ultracode") => Some(LaunchMode::Ultracode),
+            _ => return Err(TermError::bad_request()),
+        };
+        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, mode, profile: field("profile")?, permissions: field("permissions")?, mission_web, ..Self::default() })
     }
 }
 
@@ -920,6 +938,10 @@ fn with_profile(id: &str, options: &LaunchOptions, env: &dyn Fn(&str) -> Option<
 fn launch_flags(id: &str, options: &LaunchOptions) -> Result<Vec<OsString>, TermError> {
     let model = options.model.as_deref().map(validate_model).transpose()?;
     let effort = options.effort.as_deref().map(validate_effort).transpose()?;
+    if let Some(mode) = options.mode {
+        mode.validate(id).map_err(|_| TermError::launch_unsupported())?;
+    }
+    let effort = if options.mode == Some(LaunchMode::Ultracode) { Some(LaunchMode::Ultracode.as_str()) } else { effort };
     let mut out: Vec<OsString> = Vec::new();
     let (model_flag, effort_flag): (&str, Option<&str>) = match id {
         PROGRAM_CLAUDE => ("--model", Some("--effort")),
@@ -1053,10 +1075,14 @@ pub fn resolve_program_launch(
             // and supports model selection. Preserve the original UI when simply resuming without a model.
             if id == PROGRAM_OPENCODE && (resume.is_none() || options.model.is_some()) { args.insert(0, "mini".into()); }
             args.extend(flags);
-            let additions = match &options.mission_web {
+            let mut additions = match &options.mission_web {
                 Some(config) => config.0.configure(id, &mut args, env)?,
                 None => Vec::new(),
             };
+            if let Some(level) = options.ultracode_effort() {
+                // Claude has one --effort flag. The validated level applies to this child alone.
+                additions.push(("CLAUDE_CODE_EFFORT_LEVEL".into(), level.into()));
+            }
             Ok(ResolvedProgram { argv: launch(target, args, env), env: additions, linked_session_id: linked_resume.or(seeded), handoff: None })
         }
     }
@@ -1878,6 +1904,55 @@ mod tests {
         // Only an effort is as valid as only a model.
         let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
         assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);
+    }
+
+    #[test]
+    fn ultracode_uses_one_effort_flag_and_an_explicit_child_level_only_when_chosen() {
+        let fake = FakePath::all();
+        let env = fake.env();
+        for level in [None, Some("low"), Some("max"), Some("ultracode")] {
+            let options = LaunchOptions { mode: Some(LaunchMode::Ultracode), ..opts(Some("claude-opus-5-6"), level) };
+            let resolved = resolve_program_launch("claude", None, &options, &env).unwrap();
+            assert_eq!(resolved.argv[3..], ["--model", "claude-opus-5-6", "--effort", "ultracode"].map(OsString::from));
+            if let Some(level) = level.filter(|s| *s != "ultracode") {
+                assert_eq!(resolved.env, vec![(OsString::from("CLAUDE_CODE_EFFORT_LEVEL"), OsString::from(level))]);
+            } else {
+                assert!(resolved.env.is_empty());
+            }
+        }
+        let normal = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
+        assert!(normal.env.is_empty());
+        let swarm = LaunchOptions { mode: Some(LaunchMode::Swarm), ..opts(Some("claude-opus-5-5-low"), None) };
+        let agy = resolve_program_launch("agy", None, &swarm, &env).unwrap();
+        assert_eq!(agy.argv[1..], ["--model", "claude-opus-5-5-low"].map(OsString::from));
+        assert!(agy.env.is_empty());
+        assert_eq!(resolve_program_launch("claude", None, &swarm, &env).unwrap_err(), TermError::launch_unsupported());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agy_cmd_keeps_the_model_effort_and_leaves_swarm_out_of_the_command_line() {
+        let fake = FakePath::new(&["agy.cmd"]);
+        let model = "gemini-4-hydrogen-xhigh";
+        let options = LaunchOptions { mode: Some(LaunchMode::Swarm), ..opts(Some(model), None) };
+        let resolved = resolve_program_launch("agy", None, &options, &fake.env()).unwrap();
+        let mut expected = cmd_prefix(&fake.dir.join("agy.cmd"));
+        expected.extend(["--model", model].map(OsString::from));
+        assert_eq!(resolved.argv, expected, "/swarm goes only in the first task");
+        assert!(resolved.env.is_empty());
+    }
+
+    #[test]
+    fn only_the_ultracode_mode_and_validated_levels_reach_the_host() {
+        let request = |mode, level| LaunchOptions::from_request(&serde_json::json!({"mode":mode,"effort":level}));
+        for mode in ["swarm", "ultracode --other", "unknown"] {
+            assert_eq!(request(mode, "high").unwrap_err(), TermError::bad_request());
+        }
+        let options = request("ultracode", "low").unwrap();
+        assert_eq!(options.mode, Some(LaunchMode::Ultracode));
+        assert_eq!(resolve_program_launch("agy", None, &options, &no_env).unwrap_err(), TermError::launch_unsupported());
+        let invalid = request("ultracode", "low\nOTHER=1").unwrap();
+        assert_eq!(resolve_program_launch("claude", None, &invalid, &no_env).unwrap_err(), TermError::bad_launch());
     }
 
     #[test]

@@ -161,7 +161,7 @@ fn followed() -> Panel {
         let call = AgentCall { by: by.map(str::to_owned), tool: tool.into(), on: Some(on.into()), ts: now - secs * 1_000, over, failed: over };
         let card = MissionCard {
             id: name.into(), hosted: format!("t-{name}"), branch: Some(format!("aether/{name}")), clean: None, name: name.into(), program: program.into(),
-            chosen_model: None, chosen_effort: None, observed_model: Some(model.into()), observed_effort: Some("high".into()), phase: Phase::Working,
+            chosen_model: None, chosen_effort: None, chosen_mode: None, observed_model: Some(model.into()), observed_effort: Some("high".into()), phase: Phase::Working,
             started_ms: now - minutes * MIN, age_at_ms: now, subagents: Some(subagents), commits: Some(1), files: Some(4), waiting: false, warning: None,
             doing: Some(Doing::Call(call)),
         };

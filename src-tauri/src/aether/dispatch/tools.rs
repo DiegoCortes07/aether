@@ -1228,7 +1228,7 @@ impl Aether {
         let mut card = crate::aether::mission_card::MissionCard {
             id: m.id.clone(), name: m.plan.slug.clone(), program: m.label.clone(),
             hosted: hosted.clone(), branch: (!m.plan.is_folder()).then(|| clean(&m.plan.branch, 120)), clean: None,
-            chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
+            chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(), chosen_mode: m.launch.mode,
             observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
             started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
             doing: has_task.then_some(Doing::Opening),

@@ -97,6 +97,7 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
             Some(dir) => Action::ModalMove(dir),
             // A pending launch choice is only dropped by choosing or by Esc, never by a stray click beside the picker.
             None if !modal.contains(at) => if view.picker.launch_id().is_some() { Action::None } else { Action::ModalClose },
+            None if provider::mode_at(view.picker, modal, at) => Action::ModalMode,
             // A button of a launch choice's filter is above the rows, so a click is one or the other.
             None => provider::chip_at(view.picker, modal, at).map(Action::ModalChip)
                 .or_else(|| provider::row_at(view.picker, modal, at).map(Action::ModalPick)).unwrap_or(Action::None),

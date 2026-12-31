@@ -624,12 +624,17 @@ fn fresh_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+fn validated_launch(program: &str, options: &LaunchOptions) -> Result<LaunchOptions, AssistantError> {
+    launch::validate_with_mode(program, options.model.as_deref().unwrap_or(""), options.effort.as_deref().unwrap_or(""),
+        options.profile.as_deref().unwrap_or(""), options.mode).map_err(|why| invalid(&why))
+}
+
 fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roots: &[String], approved: &[String]) -> Result<(Proposal, String, bool), AssistantError> {
     if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
     let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
     let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
         .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
-    let mut chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+    let mut chosen = validated_launch(&program.id, &raw.launch)?;
     chosen.shared_cargo_target = raw.launch.shared_cargo_target;
     chosen.mission_web = raw.launch.mission_web.clone();
     let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
@@ -756,7 +761,7 @@ impl Registry {
                 let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
                 let program = programs.iter().find(|p| p.id == session.program && spawnable(p))
                     .ok_or_else(|| invalid(&launch::refuse_program(&session.program, &programs)))?;
-                let mut chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+                let mut chosen = validated_launch(&program.id, &raw.launch)?;
                 // Internal restart callers may carry the original session's permission intent; validation still owns
                 // model/profile choices, while serialized proposals cannot supply these skipped fields.
                 chosen.permissions = raw.launch.permissions.clone();

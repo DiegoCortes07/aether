@@ -375,7 +375,7 @@ fn a_card_shows_what_would_run_and_leaves_no_trace_until_its_yes() {
     let plan = ask(&cloud, &mut db, &work, None).unwrap();
 
     assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
-    assert_eq!(plan.job, Job::Agent { profile: "claude", task: "Arregla el parser".into(), handoff: None, model: None, effort: None });
+    assert_eq!(plan.job, Job::Agent { profile: "claude", task: "Arregla el parser".into(), handoff: None, model: None, effort: None, mode: None });
     assert_eq!((plan.machine(), &plan.source.commit, plan.source.dirty), ("nube", &commit, true));
     assert_eq!((plan.source.branch.as_deref(), plan.source.subject.as_str()), (Some("main"), "Añade el parser"));
     let send = plan.send.as_ref().unwrap();
@@ -451,10 +451,10 @@ fn an_unnamed_task_goes_to_the_first_agent_ready_and_a_machine_that_is_off_is_as
     ];
     let (cloud, mut db) = lab(TWO);
     let any = Work::agent(None, "Revisa").unwrap();
-    assert_eq!(ask(&cloud, &mut db, &any, None).unwrap().job, Job::Agent { profile: "gentle-shell", task: "Revisa".into(), handoff: None, model: None, effort: None });
+    assert_eq!(ask(&cloud, &mut db, &any, None).unwrap().job, Job::Agent { profile: "gentle-shell", task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None });
     // By the name of the machine, which is also the start of the name of its accounts.
     let only = ask(&cloud, &mut db, &any, Some("nube")).unwrap();
-    assert_eq!((only.machine(), &only.job), ("nube", &Job::Agent { profile: "claude", task: "Revisa".into(), handoff: None, model: None, effort: None }));
+    assert_eq!((only.machine(), &only.job), ("nube", &Job::Agent { profile: "claude", task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None }));
     let codex = Work::agent(Some("codex"), "Revisa").unwrap();
     assert_eq!(ask(&cloud, &mut db, &codex, None).unwrap().machine(), "nube");
 
@@ -877,9 +877,9 @@ fn nobody_waits_for_ever_for_a_machine_that_is_off() {
 fn a_task_is_one_line_for_a_known_agent_and_never_a_forbidden_one() {
     let named = |name| Work::agent(Some(name), "Revisa");
     for (name, profile) in [("Codex", "codex"), ("claude", "claude"), ("Claude Code", "claude"), ("antigravity", "agy"), ("OpenCode", "opencode"), ("Gentle Shell", "gentle-shell")] {
-        assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into(), handoff: None, model: None, effort: None });
+        assert_eq!(named(name).unwrap(), Work::Agent { profile: Some(profile), task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None });
     }
-    assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into(), handoff: None, model: None, effort: None });
+    assert_eq!(named(" ").unwrap(), Work::Agent { profile: None, task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None });
     assert!(named("gemini").unwrap_err().contains("gentle-shell"));
     assert!(Work::agent(None, " \n ").is_err());
     assert!(Work::agent(None, &"palabra ".repeat(600)).unwrap_err().contains("4096"));
@@ -890,7 +890,7 @@ fn an_explicit_opencode_request_selects_only_a_ready_opencode_profile() {
     let (cloud, mut db) = lab(VM);
     let work = Work::agent(Some("OpenCode"), "Revisa").unwrap();
     let plan = ask(&cloud, &mut db, &work, None).unwrap();
-    assert_eq!(plan.job, Job::Agent { profile: "opencode", task: "Revisa".into(), handoff: None, model: None, effort: None });
+    assert_eq!(plan.job, Job::Agent { profile: "opencode", task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None });
     assert_eq!(plan.target.profile.as_ref().map(|profile| profile.model.as_str()), Some("openai/gpt-test"));
 }
 
@@ -915,13 +915,13 @@ fn per_run_model_and_effort_require_node_capability_and_travel_in_agent_spec() {
     let (cloud, mut db) = lab(VM);
     // Matching the VM's default model without effort keeps v1 compatibility on older nodes.
     let same_default = Work::agent(Some("codex"), "Revisa").unwrap()
-        .with_launch(Some("gpt".into()), None).unwrap();
+        .with_launch(Some("gpt".into()), None, None).unwrap();
     let plan = ask(&cloud, &mut db, &same_default, None).unwrap();
-    assert_eq!(plan.job, Job::Agent { profile: "codex", task: "Revisa".into(), handoff: None, model: None, effort: None });
+    assert_eq!(plan.job, Job::Agent { profile: "codex", task: "Revisa".into(), handoff: None, model: None, effort: None, mode: None });
 
     // A different model or an explicit effort fails closed on nodes without `agent_launch_options`.
     let custom = Work::agent(Some("codex"), "Revisa").unwrap()
-        .with_launch(Some("gpt-6.3-astra".into()), Some("xhigh".into())).unwrap();
+        .with_launch(Some("gpt-6.3-astra".into()), Some("xhigh".into()), None).unwrap();
     let why = ask(&cloud, &mut db, &custom, None).unwrap_err();
     assert!(why.contains("modelo o esfuerzo") && why.contains("no se envió nada"), "{why}");
 
@@ -934,6 +934,7 @@ fn per_run_model_and_effort_require_node_capability_and_travel_in_agent_spec() {
         handoff: None,
         model: Some("gpt-6.3-astra".into()),
         effort: Some("xhigh".into()),
+        mode: None,
     });
     let repo = Checkout::new(&SystemRunner, &cloud.pc);
     let started = std::cell::RefCell::new(None);
@@ -961,7 +962,7 @@ fn warm_survey_reuses_fresh_probe_and_sources_and_invalidates_on_commit_change()
     // Subsequent prepare on the same commit reuses the warmed survey with zero extra SSH calls, even for another agent/model.
     cloud.seen.take();
     let work = Work::agent(Some("claude"), "Revisa").unwrap()
-        .with_launch(Some("claude-opus-5-6".into()), Some("high".into())).unwrap();
+        .with_launch(Some("claude-opus-5-6".into()), Some("high".into()), None).unwrap();
     let plan = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &work, None, io, Some(&slot))).unwrap();
     assert!(cloud.seen.borrow().is_empty(), "warmed survey should avoid duplicate SSH roundtrips: {:?}", *cloud.seen.borrow());
     assert_eq!(plan.machine(), "nube");
@@ -990,7 +991,7 @@ fn warm_survey_reuses_probe_for_second_concurrent_agent_when_node_supports_concu
 
     cloud.seen.take();
     let second = Work::agent(Some("claude"), "Segunda tarea").unwrap()
-        .with_launch(Some("claude-opus-5-6".into()), Some("high".into())).unwrap();
+        .with_launch(Some("claude-opus-5-6".into()), Some("high".into()), None).unwrap();
     let p2 = cloud.with(|io| prepare_with_warm(&mut db, &repo, &cloud.project, &second, None, io, Some(&slot))).unwrap();
     assert!(cloud.seen.borrow().is_empty(), "warmed survey should be reused for concurrent agent: {:?}", *cloud.seen.borrow());
     assert!(p2.concurrent);

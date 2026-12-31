@@ -1,5 +1,5 @@
 //! The agents a policy can allow: how each one is described, started without a screen, contained and judged.
-//! Every flag is fixed here. Nothing in this file comes from the client except the task sent through standard input.
+//! The node chooses all flags. The task and typed launch choices come from the same approved specification.
 
 mod session;
 #[cfg(test)]
@@ -8,7 +8,7 @@ mod tests;
 pub(super) use session::session;
 
 use super::{overflow, quota, AgentPolicy, STDERR_TAIL_BYTES};
-use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
+use aether_run::agent::{swarm_prompt, AgentSpec, LaunchMode, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -131,17 +131,20 @@ fn search_path(profile: &str) -> String {
 }
 
 fn arguments(
-    profile: &str,
+    spec: &AgentSpec,
     program: &AgentProgram,
-    model_override: Option<&str>,
-    effort: Option<&str>,
     resume: Option<&str>,
     sessions: &str,
 ) -> Result<Vec<String>, String> {
+    spec.validate()?;
+    let profile = spec.profile.as_str();
     if resume.is_some_and(|id| !session::valid(profile, id)) { return Err("invalid agent session".into()); }
-    if let Some(model) = model_override { aether_run::agent::validate_model(profile, model)?; }
-    if let Some(effort) = effort { aether_run::agent::validate_effort(profile, effort)?; }
-    let model = model_override.unwrap_or(program.model.as_str());
+    let model = spec.model.as_deref().unwrap_or(&program.model);
+    // Claude's mode occupies --effort. Its independent reasoning level is scoped to this child in build().
+    let effort = match spec.mode {
+        Some(LaunchMode::Ultracode) => Some(LaunchMode::Ultracode.as_str()),
+        _ => spec.effort.as_deref(),
+    };
     let args: Vec<String> = match (profile, resume) {
         (PROFILE_CODEX, Some(id)) => {
             let mut out = vec!["resume", id, "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--model", model]
@@ -172,9 +175,14 @@ fn arguments(
             if let Some(effort) = effort { out.extend(["--effort".into(), effort.to_owned()]); }
             out
         }
-        (PROFILE_ANTIGRAVITY, None) => vec!["--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "accept-edits", "--sandbox", "--no-server", "--disable-slash-commands", "--model", model]
-            .into_iter().map(str::to_owned).collect(),
+        (PROFILE_ANTIGRAVITY, None) => {
+            let mut out = vec!["--input-format", "stream-json", "--output-format", "stream-json",
+                "--mode", "accept-edits", "--sandbox", "--no-server"];
+            // Only an explicitly approved swarm gets a slash command. input() fixes the first token of that message.
+            if spec.mode != Some(LaunchMode::Swarm) { out.push("--disable-slash-commands"); }
+            out.extend(["--model", model]);
+            out.into_iter().map(str::to_owned).collect()
+        }
         // The Linux OpenCode CLI accepts stdin directly. The v2 assistant's --standalone is not a run flag here.
         (PROFILE_OPENCODE, None) => vec!["run", "--model", model, "--format", "json"].into_iter().map(str::to_owned).collect(),
         (PROFILE_GENTLE_SHELL, _) => {
@@ -205,13 +213,14 @@ const HANDOFF_LEAD: &str = "Este es tu encargo completo, preparado por AETHER. L
 
 /// Keep the approved task intact and include the fixed policy guidance for each CLI. A whole brief says everything its
 /// short name says, so it takes its place.
-pub(super) fn input(profile: &str, summary: &str, handoff: Option<&str>, repair: bool) -> Vec<u8> {
-    let guidance = if repair { REPAIR_GUIDANCE } else { BUILD_GUIDANCE };
-    let text = match handoff {
+pub(super) fn input(spec: &AgentSpec) -> Vec<u8> {
+    let guidance = if spec.repair { REPAIR_GUIDANCE } else { BUILD_GUIDANCE };
+    let text = match &spec.handoff {
         Some(handoff) => format!("{HANDOFF_LEAD}\n\n{handoff}\n\n{guidance}"),
-        None => format!("{summary}\n\n{guidance}"),
+        None => format!("{}\n\n{guidance}", spec.summary),
     };
-    if profile != PROFILE_ANTIGRAVITY { return text.into_bytes(); }
+    if spec.profile != PROFILE_ANTIGRAVITY { return text.into_bytes(); }
+    let text = if spec.mode == Some(LaunchMode::Swarm) { swarm_prompt(&text) } else { text };
     let mut line = json!({"event":"user","message":{"role":"user","content":text}}).to_string().into_bytes();
     line.push(b'\n');
     line
@@ -350,38 +359,33 @@ fn contained(profile: &str, home: &Path, state: &Path, checkout: &Path, runtime:
 
 /// The process of one attempt, still without input or output. No shell, resumed session, key or variable of the client.
 pub(super) fn command(
-    profile: &str,
+    spec: &AgentSpec,
     program: &AgentProgram,
-    model: Option<&str>,
-    effort: Option<&str>,
     state: &Path,
     checkout: &Path,
 ) -> Result<Command, String> {
-    build(profile, program, model, effort, state, checkout, None)
+    build(spec, program, state, checkout, None)
 }
 
 pub(super) fn interactive(
-    profile: &str,
+    spec: &AgentSpec,
     program: &AgentProgram,
-    model: Option<&str>,
-    effort: Option<&str>,
     state: &Path,
     checkout: &Path,
     id: &str,
 ) -> Result<Command, String> {
-    if !session::valid(profile, id) { return Err("invalid agent session".into()); }
-    build(profile, program, model, effort, state, checkout, Some(id))
+    if !session::valid(&spec.profile, id) { return Err("invalid agent session".into()); }
+    build(spec, program, state, checkout, Some(id))
 }
 
 fn build(
-    profile: &str,
+    spec: &AgentSpec,
     program: &AgentProgram,
-    model: Option<&str>,
-    effort: Option<&str>,
     state: &Path,
     checkout: &Path,
     resume: Option<&str>,
 ) -> Result<Command, String> {
+    let profile = spec.profile.as_str();
     program.validate(profile)?;
     let home = super::home();
     let tty = resume.is_some();
@@ -405,7 +409,7 @@ fn build(
         command
     } else { Command::new(&program.path) };
     let dir = sessions.as_deref().unwrap_or(Path::new("")).to_str().ok_or(UNSAFE_MOUNT)?;
-    command.args(arguments(profile, program, model, effort, resume, dir)?).current_dir(checkout).env_clear()
+    command.args(arguments(spec, program, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
     if tty { command.env("TERM", "xterm-256color"); }
     if profile == PROFILE_CODEX {
@@ -430,7 +434,14 @@ fn build(
         (PROFILE_CLAUDE, Some(folder)) => { command.env("CLAUDE_CONFIG_DIR", folder); }
         _ => {}
     }
-    if profile == PROFILE_CLAUDE { command.env("DISABLE_AUTOUPDATER", "1"); }
+    if profile == PROFILE_CLAUDE {
+        command.env("DISABLE_AUTOUPDATER", "1");
+        if spec.mode == Some(LaunchMode::Ultracode) {
+            if let Some(level) = spec.effort.as_deref().filter(|e| *e != LaunchMode::Ultracode.as_str()) {
+                command.env("CLAUDE_CODE_EFFORT_LEVEL", level);
+            }
+        }
+    }
     Ok(command)
 }
 

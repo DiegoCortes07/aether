@@ -118,7 +118,7 @@ pub(crate) fn test_launches_started_with_one_choice(aether: Arc<Aether>, request
     assert_eq!(conversation(&panel).matches(WAITS).count(), 1, "{}", conversation(&panel));
     picker.show(120, 50);
     let id = picker.launch_id().expect("the picker is open").to_owned();
-    panel.choose_launch(&id, None, model, None, picker.launch_accepts());
+    panel.choose_launch(&id, provider::Launch { model: model.to_owned(), ..Default::default() }, picker.launch_accepts());
     let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
     for name in names { assert!(text.contains(&format!("✦ {name} ")), "no card of {name}: {text}"); }
     assert!(!text.contains(WAITS), "{text}");
@@ -156,7 +156,7 @@ pub(crate) fn test_launch_from_a_short_screen(aether: Arc<Aether>, events: Recei
     assert!(!aether.cancel_launch_selection(&asked), "the stale approval cannot cancel the new choice");
 
     // The same choice, with all of it on the screen.
-    panel.choose_launch(&reopened, None, &model, None, Some(&danger));
+    panel.choose_launch(&reopened, provider::Launch { model, ..Default::default() }, Some(&danger));
     let text = launched_with_no_question(&mut state, &mut picker, &mut panel, &aether);
     assert_eq!(launches(), 1, "{text}");
     assert!(text.contains(super::chat::CHOICE_TITLE), "what starts is the choice made again, not the card before it: {text}");

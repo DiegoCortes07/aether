@@ -742,6 +742,7 @@ fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
         ("Lee primero el handoff: C:/x/handoffs/abc123.txt", None),
         ("Lee primero el handoff: C:/x/handoffs/abc123.mdx", None),
         ("Lee primero el handoff: C:/x/handoffs/abc123.md y luego sigue", Some("abc123")),
+        ("/swarm-extra Lee primero el handoff: C:/x/handoffs/abc123.md", None),
         ("Lee primero el handoff: C:/x/notes/abc123.md", None),
         ("Revisa C:/x/handoffs/abc123.md y Lee primero el handoff: luego", None),
         ("arregla el build", None),
@@ -749,6 +750,9 @@ fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
         assert_eq!(handoff_mission(text), id, "{text}");
         assert_eq!(handoff_pointer(text).map(|(mission, _)| mission), id, "{text}");
     }
+    let typed = "/swarm Lee primero el handoff: C:/x/handoffs/abc123.md";
+    assert_eq!(handoff_mission(typed), Some("abc123"));
+    assert_eq!(handoff_pointer(typed), None, "a transcript command is not a request to transfer a local file");
 }
 
 #[test]

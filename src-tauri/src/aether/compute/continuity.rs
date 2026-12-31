@@ -8,7 +8,7 @@ use super::{
     store::{Observation, Outcome, Phase, Record, Store},
 };
 use crate::assistant::policy::{content_danger, Danger};
-use aether_run::{agent::{profiles, AgentSpec, MAX_HANDOFF_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
+use aether_run::{agent::{profiles, AgentSpec, LaunchMode, MAX_HANDOFF_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -62,6 +62,8 @@ struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<LaunchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
 
@@ -79,7 +81,7 @@ fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
-        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(),
+        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(), mode: saved.mode,
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -130,6 +132,7 @@ pub(super) struct Task<'a> {
     pub model: Option<&'a str>,
     /// Optional reasoning effort chosen for this run.
     pub effort: Option<&'a str>,
+    pub mode: Option<LaunchMode>,
 }
 
 /// The exact task the machine would receive. It writes nothing.
@@ -154,6 +157,9 @@ pub(super) fn spec_with_id(db:&Store, project:&str, task:&Task<'_>, id:Option<&s
     }
     if let Some(effort) = task.effort {
         spec = spec.with_effort(effort).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+    }
+    if let Some(mode) = task.mode {
+        spec = spec.with_mode(mode).map_err(|_| "el modo elegido no es válido para este agente en la máquina virtual")?;
     }
     Ok(spec)
 }
@@ -182,7 +188,7 @@ fn record_with_id(
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, mode:spec.mode, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -208,7 +214,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None, mode:None }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.
