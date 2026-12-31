@@ -2,7 +2,13 @@
 
 Las herramientas son operaciones que el modelo puede solicitar a AETHER. No son comandos para teclear en la terminal ni servidores que tengas que instalar. Si quieres conectar un programa externo, consulta [servidores MCP](aether-mcp.md).
 
-El catálogo base de 63 nombres se extrae de las líneas `{"tool":"…"}` de `RULES` en `src-tauri/src/aether.rs`.
+**Pide la tarea en el chat.** Si el proyecto local está identificado, el modelo combina las herramientas de Aether con la terminal de su proveedor: [Claude](aether-console-claude.md), [Codex](aether-console-codex.md), [AGY](aether-console-agy.md) u [OpenCode](aether-console-opencode.md). No hay que activar un modo ni abrir otra terminal. Cuando el proveedor no expone una consola compatible, [`run_operation`](aether-operations.md) permite ejecutar comandos desde el mismo chat.
+
+Con `/tools disponibles` ves el número y los nombres del último turno de esta conversación, además de la terminal conectada. Es una consulta, no una activación. La cifra varía con el proyecto, la interfaz, el proveedor y los permisos. Las herramientas nativas del proveedor no se suman a esa cifra.
+
+En un chat local nuevo con un proyecto y sin ajustes previos, las cuatro CLI probadas recibieron **67 herramientas de Aether**, además de su propia terminal. No sumes simplemente los catálogos: el chat filtra y combina las herramientas que corresponden al turno.
+
+El catálogo base de 65 nombres distintos se extrae de las líneas `{"tool":"…"}` de `RULES` en `src-tauri/src/aether.rs`.
 Cada herramienta de este catálogo lleva un esquema JSON declarado en [`native_schemas.rs`](../src-tauri/src/aether/native_schemas.rs): una descripción por argumento, los obligatorios, los valores admitidos y la forma de los anidados. Las líneas de `RULES` siguen siendo el texto que leen los motores que usan el protocolo de mensajes JSON. Las herramientas que solo existen en algunos turnos (PR y CI, cadenas de misiones, servidores MCP) conservan un esquema deducido de su línea de ejemplo. Un esquema describe la llamada, no la autoriza: cada herramienta vuelve a comprobar sus argumentos.
 
 Al añadir una línea a `RULES`, declara también su esquema; una prueba falla si falta la herramienta o uno de sus argumentos.

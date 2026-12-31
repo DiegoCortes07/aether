@@ -103,7 +103,8 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/prs` | `/prs` | Lista PR abiertos del proyecto y su estado de CI; lectura, no abre ni publica un PR. |
 | `/cost` | `/cost` | Muestra tokens, uso de caché y gasto estimado por proveedor y modelo. La estimación depende de datos disponibles y tarifas conocidas. |
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
-| `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
+| `/tools` | `/tools` | Con ediciones habilitadas, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
+| `/tools disponibles` | `/tools disponibles` | Consulta el catálogo del último turno: número, nombres y terminal nativa del proveedor, si la hubo. No cambia permisos. |
 
 ## Compute: trabajo fuera del PC
 

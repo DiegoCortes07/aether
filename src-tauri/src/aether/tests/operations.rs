@@ -4,6 +4,26 @@ use dispatch::worktree_tests::temp_repo;
 mod merge;
 
 #[test]
+fn native_console_follows_the_users_folder_without_a_console_command_or_an_ambient_root() {
+    let repo = temp_repo();
+    let r = rig(&[], AutonomySettings { enabled: true, edits: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.bind_conversation("local-console");
+    let project = repo.repo.display().to_string();
+    let selected = r.aether.console_workspace(&format!("revisa «{project}»"), None).unwrap();
+    assert_eq!(selected, workspace::real_path(&repo.repo).unwrap());
+    assert!(r.aether.console_workspace(&format!("compara {project} con {}", repo.root.display()), None).is_none());
+    assert!(r.aether.console_workspace(&project, Some("missing-terminal")).is_none());
+    assert!(r.aether.process_control(&format!("/consola {project}")).is_none());
+    assert!(r.aether.process_control(MAX_PHRASE).is_none());
+    r.memory.cloud_enable_for_test(&repo.repo);
+    assert!(operation::workspace_permission(&r.aether, &selected).is_err());
+    r.aether.new_conversation().unwrap();
+    assert!(r.aether.console_workspace("hola", None).is_none());
+    assert!(r.prompts().is_empty());
+}
+
+#[test]
 fn auto_is_the_only_aether_chat_mode_in_the_active_prompt() {
     for engine in ["claude", "openai", "agy", "opencode", "deepseek"] {
         let rules = native_tools::turn_rules_str(engine).to_lowercase();

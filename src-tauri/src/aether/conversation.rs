@@ -112,6 +112,7 @@ impl Aether {
     /// Only ever called with the turn lock held.
     fn set_current(&self, id: &str) {
         self.computer.revoke();
+        self.native_console.revoke();
         // The folder the other conversation was about says nothing about this one.
         *self.code_target.lock().unwrap() = None;
         if let Some(bound) = self.conversation.lock().unwrap().as_mut() { bound.current = id.to_owned(); }

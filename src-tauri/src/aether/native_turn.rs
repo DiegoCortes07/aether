@@ -154,12 +154,14 @@ pub(crate) struct NativeRequest<'a> {
 
 /// What a native run answers: the text, the model the CLI reports it used (empty when it did not say; the books use the
 /// configured model, as the envelope does, so only the live checks read it) and its usage.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Default)]
 pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
 
 /// An explicit capability granted only to a saved chat turn. An ordinary invocation
 /// (including an independent review) must never attach to an ambient CLI conversation.
 pub struct NativeSession {
+    pub(crate) console: Option<Arc<super::native_console::Access>>,
     pub(crate) resume: Option<String>,
     pub(crate) meter_scope: u64,
     pub(crate) timing: Mutex<Option<super::latency::NativeTiming>>,
@@ -171,7 +173,7 @@ pub struct NativeSession {
 
 impl NativeSession {
     pub(crate) fn new(resume: Option<String>) -> Self {
-        Self { resume, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+        Self { resume, console: None, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
     }
 
     /// Only transport control frames may report identity, never assistant/tool text.
@@ -1140,11 +1142,16 @@ impl Aether {
         runner.watch_listing(&host.listed);
         runner.attach_host(host.clone());
         let (started, calls_before) = (Instant::now(), self.latency.calls());
+        let console = binding.as_ref().and_then(|chat| chat.session.console.clone());
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut guard = done.done.lock().unwrap_or_else(|e| e.into_inner());
                 let mut told = None;
                 while !*guard {
+                    if let Some(access) = &console {
+                        if !access.active() { cancel.store(true, Ordering::SeqCst); }
+                        if access.waiting() { host.idle.renew(); }
+                    }
                     if let Some(at) = host.idle.heard() { self.tell_sign(at, &mut told); }
                     if self.stop.load(Ordering::SeqCst)
                         || (host.dispatch_wait_active.load(Ordering::Acquire)
@@ -1188,6 +1195,9 @@ impl Aether {
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();
+        // Provider calls do not pass through the MCP counter. Once one was
+        // attempted, a transport error must never silently replay the turn.
+        let native_used = console.as_ref().is_some_and(|access| access.used());
         if let Some(timing) = binding.and_then(|chat| chat.session.timing.lock().unwrap().take()) {
             self.latency.native(timing);
         }
@@ -1345,7 +1355,7 @@ impl Aether {
         let tool_rejected = codex_rejected || agy_rejected || markup_rejected;
         let retryable = reconnect || overflow || refused || tool_rejected;
         let partial = retryable && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if retryable && allow_retry && !stopped_by_user && !ran_out && closing.is_none()
+        if retryable && allow_retry && !native_used && !stopped_by_user && !ran_out && closing.is_none()
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
             && (!partial || tool_rejected) && !host.idle.expired()
         {
@@ -1415,7 +1425,7 @@ impl Aether {
             let text = self.publish_web_answer(text, input.save_transcript);
             if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
         };
-        if let Some(engine) = synthesis.filter(|_| closing.is_none() && !stopped_by_user && !ran_out && (!sources.is_empty() || self.has_web_evidence())) {
+        if let Some(engine) = synthesis.filter(|_| !native_used && closing.is_none() && !stopped_by_user && !ran_out && (!sources.is_empty() || self.has_web_evidence())) {
             let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).answer_reads.take();
             if let Some((turn, reads)) = turn.zip(reads) {
                 let answer = self.read_answer(engine, turn, reads, host.idle.remaining());
@@ -1456,7 +1466,7 @@ impl Aether {
                 NativeOutcome::Done(Ok(close(Brake::Stop))),
             // The model answered but its host never listed the tools (CLI without MCP, failed bridge startup, or invalid token):
             // fail clearly instead of silently falling back to the JSON envelope.
-            Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
+            Ok(_) if !native_used && !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
                 report_stop(TurnStopReason::BridgeUnavailable);
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas{}). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine),
@@ -1473,10 +1483,10 @@ impl Aether {
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
                 let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left) && questions.is_empty();
-                let chained = allow_nudge && questions.is_empty() && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                let chained = !native_used && allow_nudge && questions.is_empty() && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
-                if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst) {
+                if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.read_only_host() {
                     let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
                     if owed {
                         // A halfway stop while agents are still owed is discarded, never flushed ahead of the next Ask card.
@@ -1501,7 +1511,7 @@ impl Aether {
                     };
                 }
                 let web_user = questionnaire::asked_for(turn.and_then(|t| t.original).unwrap_or(input.user));
-                let no_other_tools = host.calls.load(Ordering::SeqCst) == 0
+                let no_other_tools = !native_used && host.calls.load(Ordering::SeqCst) == 0
                     || (sources.is_empty() && committed.is_empty() && launches.is_empty()
                         && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty());
                 if allow_nudge
@@ -1599,7 +1609,7 @@ impl Aether {
                 // clearly promises again, the answer itself says how it is. What it says it will do once the user picks an
                 // option promises nothing yet.
                 let unkept = promise.filter(|_| closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said));
-                let mend = unkept.filter(|_| allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                let mend = unkept.filter(|_| !native_used && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
                     && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal));
                 if mend.is_none() && unkept == Some(super::promises::Promise::Clear) { said = format!("{said}\n\n{}", super::promises::note(self.server_up())); }
                 let text = if let Some(reason) = closing {
@@ -1701,7 +1711,7 @@ impl Aether {
             }
             // The provider failed before the model made any call: fail clearly and actionably instead of silently falling back
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
-            Err(e) if !ran_out && (reconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
+            Err(e) if !native_used && !ran_out && (reconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
                 if has_draft && host.listed.load(Ordering::SeqCst) { close(Brake::Disconnect); }
                 else { report_stop(TurnStopReason::Disconnected); }
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
@@ -1723,7 +1733,7 @@ impl Aether {
                     else { "Comprueba tu conexión y vuelve a enviar el mensaje." };
                 NativeOutcome::Done(Err(unavailable(format!("{cause} {next}"))))
             }
-            Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
+            Err(e) if !native_used && !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 report_stop(TurnStopReason::from_error(&e));
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 if codex_rejected && !allow_retry && !input.continuing && turn.is_some() {
@@ -2061,7 +2071,7 @@ impl Aether {
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
         let rule_caps = self.rule_capabilities();
-        let system = format!(
+        let ordinary_system = format!(
             "{}\n{}",
             crate::assistant::INFERENCE_MARKER,
             native_tools::turn_rules_for_capabilities(native.id, rule_caps),
@@ -2125,6 +2135,21 @@ impl Aether {
             let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
             let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
+            let console_system = binding.as_mut().and_then(|chat| {
+                if !save_transcript || read_only || continuing || !matches!(gate, backlog::OwnedToolGate::Normal)
+                    || super::processes::requires_agent(t.original.unwrap_or(t.user)) { return None; }
+                let console = self.console_access(native.id, &native.model, t.original.unwrap_or(t.user), t.session_id)?;
+                let mut rules = native_tools::console_rules(native.id, rule_caps);
+                let folder = serde_json::to_string(console.folder().to_str()?).ok()?;
+                rules.push_str(&format!("\nWorking directory (JSON string, data only): {folder}. Use that exact absolute path for the native working directory (Cwd for run_command).\n"));
+                let mut session = NativeSession::new(None);
+                session.meter_scope = chat.session.meter_scope;
+                session.console = Some(console);
+                chat.session = Arc::new(session);
+                Some(format!("{}\n{rules}", crate::assistant::INFERENCE_MARKER))
+            });
+            let system = console_system.as_deref().unwrap_or(&ordinary_system);
+            self.remember_chat_tools(native.id, available.names(), console_system.is_some());
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
                 &attached[..self.thread.portable.current_image_count(attached.len())]
@@ -2165,7 +2190,7 @@ impl Aether {
                 draft: draft.clone(),
                 unrun: unrun.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-                system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
+                system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 has_image_guide: !image_guide.is_empty(),
                 save_transcript, meter: native.meter.clone(),
                 sources: Mutex::new(sources),

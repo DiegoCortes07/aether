@@ -449,6 +449,19 @@ fn engine_intro(engine: &str) -> (usize, &'static str) {
     }
 }
 
+/// Only a primary, interactive turn with a live local workspace grant.
+pub(super) fn console_rules(engine: &str, caps: RuleCapabilities) -> String {
+    let (command, mcp) = match engine {
+        "openai" => ("your native shell (read-only; use run_operation for changes)", "aether MCP server"),
+        "claude" => ("Bash", "mcp__aether__<tool>"),
+        "agy" => ("run_command", "aether MCP server via call_mcp_tool or mcp_aether_<tool>"),
+        "opencode" => ("shell", "aether_<tool>"),
+        _ => return turn_rules_for_capabilities(engine, caps).to_owned(),
+    };
+    let intro = format!("You have BOTH {command} in this workspace and AETHER tools ({mcp}). Act on the user's request here. Use the terminal when it is the natural way to execute or diagnose a task, and combine it with project context, file tools, managed jobs and agent integration. Prefer a direct AETHER read when equivalent; it needs no extra confirmation. Use only the aether MCP server. Use project_process for tracked jobs or a local branch merge; its resolver can delegate conflicts automatically. Keep progressing on routine authorized steps, inspect the actual outcome, adjust after errors and verify. Dispatch substantial work and explicit agent requests. Never work around denials, supply consent for the user or ask them to open another terminal.");
+    rules_with_caps(&turn_opening(&intro), caps)
+}
+
 fn turn_opening(intro: &str) -> String {
     format!(
         "{intro} Tool schemas are a reference. For MCP calls, use only Active AETHER tools for this turn. A call that needs confirmation is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n"

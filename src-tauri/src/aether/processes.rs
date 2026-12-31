@@ -280,6 +280,7 @@ impl Drop for Registry {
 impl Aether {
     /// Direct user input only. This deliberately is not a model-callable kill tool.
     pub(crate) fn process_control(&self, text: &str) -> Option<String> {
+        if let Some(reply) = self.console_control(text) { return Some(reply); }
         let answer = self.processes.control(text);
         for job in self.processes.live().iter().filter(|job| job.stopping()) { self.waits.withdraw(job.id()); }
         answer

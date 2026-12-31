@@ -1380,6 +1380,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     fn tools_command(&mut self, arg: &str) {
+        if arg.trim().eq_ignore_ascii_case("disponibles") {
+            if !self.control_process("/tools disponibles") { self.tell(NO_SESSION.into()); }
+            return;
+        }
         if !arg.trim().is_empty() {
             self.note = Some(commands::direct::usage_note("tools"));
             return;
@@ -1593,7 +1597,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(result) = self.engine.as_ref().and_then(|engine| engine.process_control(text)) else { return false };
         if result.contains('\n') || result.chars().count() > 42 {
             let body = result.strip_prefix("Procesos del chat:\n").unwrap_or(&result);
-            self.print(("Procesos del chat".into(), body.to_owned()));
+            let title = if text.eq_ignore_ascii_case("/tools disponibles") {
+                "Herramientas disponibles"
+            } else { "Procesos del chat" };
+            self.print((title.into(), body.to_owned()));
         } else {
             self.tell(result);
         }
@@ -3771,6 +3778,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Diff(diff))) => {
                         self.log.push_diff(&diff);
+                        changed = true;
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ConsolePermission(body))) => {
+                        self.log.push(Entry::ConsolePermission(body));
+                        self.scroll.set(0);
                         changed = true;
                         continue;
                     }

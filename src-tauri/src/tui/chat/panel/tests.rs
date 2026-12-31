@@ -5026,6 +5026,22 @@ fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn(
 }
 
 #[test]
+fn native_console_permission_is_never_shortened_like_test_output() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let command = format!("at 09:30 echo {}  final", "abc de ".repeat(605));
+    let body = format!("Terminal de prueba\nCarpeta: C:/demo\nComando exacto:\n{command}\n\nAUTORIZO PELIGRO");
+    tx.send(aether::ConsoleMessage::ConsolePermission(body)).unwrap();
+    panel.poll();
+    let text = all_text(160, 156, &panel);
+    for expected in ["at 09:30 echo", "  final", "AUTORIZO PELIGRO"] {
+        assert!(text.contains(expected), "missing command or approval instructions: {expected}: {:?}", text.lines().map(str::trim).filter(|l| !l.is_empty()).take(8).collect::<Vec<_>>());
+    }
+    assert!(!text.contains("salida truncada"));
+}
+
+#[test]
 fn s4_check_renders_runtime_header_and_truncation() {
     let (_, _, mut panel) = fixture(vec![], false);
     let (tx, rx) = aether::console_queue::channel();

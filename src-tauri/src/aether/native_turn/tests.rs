@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod ask_user;
 mod codex_continuity;
+mod console;
 mod message_calls;
 mod several_agents;
 mod opencode;

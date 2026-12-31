@@ -62,6 +62,7 @@ impl Aether {
 }
 
 impl ActiveTools<'_> {
+    pub(in crate::aether) fn names(&self) -> &[&str] { &self.names }
     pub(in crate::aether) fn contains(&self, name: &str) -> bool { self.names.contains(&name) }
 
     /// Native turns and the comparison fixture use one reference. Only a

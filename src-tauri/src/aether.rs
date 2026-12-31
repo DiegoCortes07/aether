@@ -84,6 +84,7 @@ mod native_schemas;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
 pub(crate) mod native_cli;
+pub(crate) mod native_console;
 pub(crate) mod turn_progress;
 pub mod questionnaire;
 mod benchmark;
@@ -371,6 +372,8 @@ pub(crate) enum ConsoleMessage {
     BackgroundSay(String),
     Diff(String),
     Check { header: String, body: String, truncated: bool },
+    /// Exact keyboard decision. Never subject to diagnostic output trimming.
+    ConsolePermission(String),
 }
 
 pub(crate) struct ConsoleEvent {
@@ -853,6 +856,7 @@ pub struct Aether {
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
     processes: processes::Registry,
+    native_console: native_console::State,
     /// The news of what the chat left running, until a turn takes them (`waits.rs`).
     waits: waits::State,
     integrators: resolve::Integrators,
@@ -2607,7 +2611,7 @@ impl Aether {
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
         let ui_bridge = Arc::new(visible_context::UiBridge::default());
         ui_bridge.set_visual_enabled(assistant.ui_visual_inspect());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), waits: waits::State::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2818,6 +2822,7 @@ impl Aether {
 
     pub(crate) fn set_chat_model_override(&self, engine: &str, model: Option<&str>) -> bool {
         self.computer.revoke();
+        self.native_console.revoke();
         let Some(conversation) = self.conversation_key() else { return false };
         self.thread.set_model_override(Some(&conversation), engine, model);
         true
@@ -2839,6 +2844,7 @@ impl Aether {
 
     /// "Olvida lo que hablamos": drops the conversation, any pending question and what waited behind it.
     pub fn forget(&self) {
+        self.native_console.revoke();
         self.launch_reset.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
         self.drop_backlog();
@@ -2858,7 +2864,7 @@ impl Aether {
     /// fixtures can simulate losing a grant after a card has been shown.
     #[cfg(test)]
     fn restrict_fixture(&self, on: bool) {
-        if on { self.computer.revoke(); self.pilot.close(); }
+        if on { self.native_console.revoke(); self.computer.revoke(); self.pilot.close(); }
         if self.restricted_fixture.swap(on, Ordering::SeqCst) != on {
             self.thread.leases.invalidate();
         }
@@ -2933,6 +2939,7 @@ impl Aether {
         }
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
+            self.native_console.revoke();
             let mut slot = self.pending.lock().unwrap();
             let needs_edits = |p: &Pending| matches!(p, Pending::Op { op: Op::Edit(_) | Op::Run(_) | Op::Process(_) | Op::Operation(_), .. });
             let clear = match slot.as_ref() {
@@ -3113,6 +3120,7 @@ impl Aether {
 
     /// Cuts what AETHER is doing and switches its autonomy off (audited). The user turns it back on.
     pub fn stop_all(&self) {
+        self.native_console.revoke();
         self.computer.revoke();
         self.pilot.close();
         // A pipeline tick in progress finishes first, so none launches between the stop and the pause below.
@@ -3144,6 +3152,7 @@ impl Aether {
     /// invalidated through the same rejection path a "no" uses, so it can never run afterwards.
     /// "pending" = a question was cancelled, "turn" = work was in progress, "idle" = neither.
     pub fn cancel_turn(&self) -> String {
+        self.native_console.revoke();
         self.computer.revoke();
         self.pilot_halt();
         // The turn lock is held for exactly as long as a turn runs, so failing to take it means work is live.
@@ -4587,7 +4596,9 @@ impl Aether {
             } else {
                 context::ToolList::Names
             };
-            let active = self.active_tools(&names, &gate.to_owned(), !image_guide.is_empty()).prompt(listing);
+            let available = self.active_tools(&names, &gate.to_owned(), !image_guide.is_empty());
+            self.remember_chat_tools(id, available.names(), false);
+            let active = available.prompt(listing);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{cut}{sections}{window_prompt}{seen}{inspection}{autonomy}{progress}{nudge}{chain}{depth}{close}{recovery}{active}");
             let window = reduced_history.as_deref().unwrap_or(history);
