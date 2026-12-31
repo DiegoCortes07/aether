@@ -702,3 +702,279 @@ fn warm_pool_forget_does_not_block_returning_answer_and_next_turn_ignores_late_d
     assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 1, "warm worker must be reused");
     clear_warm_pool();
 }
+
+#[test]
+fn warm_pool_persistent_bridge_reuses_one_bridge_swaps_hosts_and_skips_listing_grace() {
+    use crate::aether::mcp_bridge;
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    struct NamedHost {
+        tag: &'static str,
+        tool_name: &'static str,
+    }
+    impl ToolHost for NamedHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"name": self.tool_name, "description": "stub", "inputSchema": {"type": "object"}})]
+        }
+        fn call(&self, name: &str, _args: Value) -> (String, bool) {
+            (format!("{}:{name}", self.tag), false)
+        }
+    }
+
+    // Use a scenario that pauses on Turn 1's `session/prompt`? Instead, use `preconfigured` and
+    // connect a real `mcp_bridge::Client` during Turn 1 by intercepting the logged persistent bridge
+    // args while `listed` starts false (Turn 1 waits in `await_tools` until the real bridge client
+    // lists tools via `TurnSlot`, proving both `TurnSlot::listed_ever` and `Reach::authenticated`).
+    let mut lab = Lab::new("preconfigured");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let listed1 = Arc::new(AtomicBool::new(false));
+    lab.runner.watch_listing(&listed1);
+    let relay_with = |nonce: &str| json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token-file", format!("/private/aether-mcp-token-{nonce}")]}}});
+    let host1 = Arc::new(NamedHost { tag: "turn1", tool_name: "list_projects" });
+    lab.runner.attach_host(host1);
+
+    let r1 = NativeRequest { on_step: &|_| {}, system: "SYS-PERSIST", prompt: "Q1", mcp_config: relay_with("11111111111111111111111111111111"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+    let chat1 = NativeSession::new(None);
+    let log_path = lab.tmp.0.join("log");
+
+    // Connect a real `mcp_bridge::Client` to the worker's PersistentBridge while Turn 1 waits in `await_tools`.
+    let bridge_endpoint: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        let ep_slot = &bridge_endpoint;
+        let listed_ref = listed1.clone();
+        let log_ref = log_path.clone();
+        let driver = scope.spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            let (pipe, token_path) = loop {
+                if let Ok(raw) = std::fs::read_to_string(&log_ref) {
+                    if let Some((pipe, tok)) = raw.lines().find_map(|line| {
+                        let v: Value = serde_json::from_str(line).ok()?;
+                        if v["method"] != "session/new" { return None; }
+                        let args = v["params"]["mcpServers"][0]["args"].as_array()?;
+                        let p = args.get(2)?.as_str()?.to_owned();
+                        let t = PathBuf::from(args.get(4)?.as_str()?);
+                        Some((p, t))
+                    }) {
+                        break (pipe, tok);
+                    }
+                }
+                assert!(Instant::now() < until, "timed out waiting for session/new persistent bridge args");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            *ep_slot.lock().unwrap() = Some((pipe.clone(), token_path.clone()));
+            let token = mcp_bridge::read_token_file(&token_path).expect("persistent bridge token readable");
+            let mut client = mcp_bridge::Client::connect(&pipe, &token, Duration::from_secs(2)).expect("connect persistent bridge");
+            let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string();
+            let list_reply: Value = serde_json::from_str(&client.exchange(&list_req).unwrap()[0]).unwrap();
+            assert_eq!(list_reply["result"]["tools"][0]["name"], json!("list_projects"));
+            let call_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}}).to_string();
+            let call_reply: Value = serde_json::from_str(&client.exchange(&call_req).unwrap()[0]).unwrap();
+            assert_eq!(call_reply["result"]["content"][0]["text"], json!("turn1:list_projects"));
+            // Unblock `await_tools` on Turn 1 (mirrors `TurnTools::tools()` setting `host.listed`).
+            listed_ref.store(true, Ordering::SeqCst);
+            client
+        });
+
+        let a1 = lab.runner.run_chat(&r1, &AtomicBool::new(false), &|_| {}, &chat1).unwrap();
+        assert_eq!(a1.text, "Respuesta final.");
+        assert_eq!(chat1.observed().as_deref(), Some(SESSION));
+        let mut client = driver.join().unwrap();
+
+        // Between turns, the persistent bridge's TurnSlot MUST fail closed.
+        let between_req = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}}).to_string();
+        let between_reply: Value = serde_json::from_str(&client.exchange(&between_req).unwrap()[0]).unwrap();
+        assert_eq!(between_reply["result"]["isError"], json!(true), "TurnSlot must fail closed between turns");
+
+        // Turn 2: brand-new per-turn mcp_config token, `watch_listing` starts FALSE,
+        // same tool catalog on host2, resuming SESSION -> skips `session/load`, skips `LISTING_GRACE = 5s`,
+        // and does NOT spawn a second bridge!
+        let listed2 = Arc::new(AtomicBool::new(false));
+        lab.runner.watch_listing(&listed2);
+        lab.runner.attach_host(Arc::new(NamedHost { tag: "turn2", tool_name: "list_projects" }));
+        let r2 = NativeRequest { on_step: &|_| {}, system: "SYS-PERSIST", prompt: "Q2", mcp_config: relay_with("22222222222222222222222222222222"), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &[] };
+        let chat2 = NativeSession::new(Some(SESSION.into()));
+        let t2_start = Instant::now();
+        let a2 = lab.runner.run_chat(&r2, &AtomicBool::new(false), &|_| {}, &chat2).unwrap();
+        assert_eq!(a2.text, "Respuesta final.");
+        assert!(t2_start.elapsed() < Duration::from_secs(2), "Turn 2 must skip LISTING_GRACE (5s): {:?}", t2_start.elapsed());
+        assert!(listed2.load(Ordering::SeqCst), "persistent bridge already-listed marks turn's listed flag");
+
+        // Turn 3: tool catalog drifts (`git_status` instead of `list_projects`) -> keeps the SAME warm worker
+        // and SAME persistent bridge (zero re-initialize!) while refreshing via `session/load`.
+        lab.runner.attach_host(Arc::new(NamedHost { tag: "turn3", tool_name: "git_status" }));
+        let chat3 = NativeSession::new(Some(SESSION.into()));
+        let a3 = lab.runner.run_chat(&r2, &AtomicBool::new(false), &|_| {}, &chat3).unwrap();
+        assert_eq!(a3.text, "Respuesta final.");
+
+        drop(client);
+    });
+
+    let methods = lab.methods();
+    assert_eq!(methods.iter().filter(|m| m.as_str() == "initialize").count(), 1, "all 3 turns reuse 1 warm worker: {methods:?}");
+    assert_eq!(methods.iter().filter(|m| m.as_str() == "session/new").count(), 1, "only Turn 1 opens session/new: {methods:?}");
+    assert_eq!(methods.iter().filter(|m| m.as_str() == "session/load").count(), 1, "Turn 2 skipped session/load; Turn 3 refreshed on catalog drift: {methods:?}");
+    let (pipe, token_path) = bridge_endpoint.into_inner().unwrap().unwrap();
+    let load_args = lab.log().into_iter()
+        .find(|l| l["method"] == "session/load")
+        .unwrap()["params"]["mcpServers"][0]["args"].clone();
+    assert_eq!(load_args[2], json!(pipe), "Turn 3 must keep the exact same persistent bridge pipe");
+    assert_eq!(PathBuf::from(load_args[4].as_str().unwrap()), token_path);
+    clear_warm_pool();
+    assert!(!token_path.exists(), "PersistentBridge secret file must be cleaned up when warm worker drops");
+}
+
+#[test]
+fn warm_pool_console_resumable_reuses_worker_swaps_console_slot_and_isolates_folders() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let mut lab = Lab::new("console_permission");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let folder_a = lab.tmp.0.join("repo-a");
+    let folder_b = lab.tmp.0.join("repo-b");
+    std::fs::create_dir_all(&folder_a).unwrap();
+    std::fs::create_dir_all(&folder_b).unwrap();
+
+    // Turn 1 in folder_a with console_resumable = true and allow = true -> allowed once, worker parked.
+    let access_a1 = Access::fixture(folder_a.clone(), true);
+    let mut s1 = NativeSession::new(None);
+    s1.console = Some(access_a1.clone());
+    s1.console_resumable = true;
+    assert_eq!(lab.ask(Some(&s1)).0.unwrap().text, "Synthetic shell was allowed once.");
+    assert!(access_a1.used());
+    assert_eq!(s1.observed().as_deref(), Some(SESSION));
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 1);
+
+    // Turn 2 in SAME folder_a with console_resumable = true, resume = Some(SESSION), and allow = FALSE!
+    // Must reuse the warm worker (initialize still 1), skip session/load, AND deny the command (proving Turn 1's allow grant never leaked).
+    let access_a2 = Access::fixture(folder_a.clone(), false);
+    let mut s2 = NativeSession::new(Some(SESSION.into()));
+    s2.console = Some(access_a2.clone());
+    s2.console_resumable = true;
+    assert_eq!(lab.ask(Some(&s2)).0.unwrap().text, "Synthetic shell was refused.");
+    assert!(access_a2.used());
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 1, "same folder_a must reuse warm console worker");
+    assert!(!lab.methods().contains(&"session/load".to_owned()), "active session fast path must skip session/load on console Turn 2");
+
+    // Turn 3 in DIFFERENT folder_b -> spawns a second isolated worker (pool holds both folder_a and folder_b).
+    let access_b1 = Access::fixture(folder_b.clone(), true);
+    let mut s3 = NativeSession::new(None);
+    s3.console = Some(access_b1.clone());
+    s3.console_resumable = true;
+    assert_eq!(lab.ask(Some(&s3)).0.unwrap().text, "Synthetic shell was allowed once.");
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 2, "different folder_b must never reuse folder_a worker");
+    assert_eq!(warm_pool_len(), 2, "2-slot LRU pool retains both folder_a and folder_b warm workers");
+
+    // Turn 4 with console_resumable = false -> strictly non-pooled and non-resumable.
+    let access_unscoped = Access::fixture(folder_a.clone(), true);
+    let mut s4 = NativeSession::new(Some(SAVED.into()));
+    s4.console = Some(access_unscoped);
+    s4.console_resumable = false;
+    assert_eq!(lab.ask(Some(&s4)).0.unwrap().text, "Synthetic shell was allowed once.");
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 3, "non-resumable console grant must not reuse pooled worker");
+    assert!(!lab.methods().contains(&"session/load".to_owned()), "non-resumable console grant must never call session/load");
+    clear_warm_pool();
+}
+
+#[test]
+fn active_session_fast_path_skips_session_load_and_config_rpcs_and_consumes_after_replay() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let mut lab = Lab::new("effort");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let make_req = |prompt: &'static str, effort: Option<&'static str>| NativeRequest {
+        on_step: &|_| {},
+        system: "SYS-ACTIVE",
+        prompt,
+        mcp_config: relay(),
+        max_turns: 4,
+        idle: MINUTE.into(),
+        model: Some(MODEL),
+        effort,
+        images: &[],
+    };
+
+    // Turn 1: initializes, opens session, sets mode/model/effort=low, prompts.
+    let s1 = NativeSession::new(None);
+    assert_eq!(lab.runner.run_chat(&make_req("FULL TURN 1", Some("low")), &AtomicBool::new(false), &|_| {}, &s1).unwrap().text, "Respuesta final.");
+    assert_eq!(s1.observed().as_deref(), Some(SESSION));
+    let count_after_t1 = lab.methods().len();
+
+    // Turn 2: resumes same SESSION with unchanged model & effort -> ONLY `session/prompt`!
+    let s2 = NativeSession::new(Some(SESSION.into()));
+    *s2.after_replay.lock().unwrap() = Some("SHORT TURN 2 DELTA".into());
+    assert_eq!(lab.runner.run_chat(&make_req("FULL TURN 2 FALLBACK", Some("low")), &AtomicBool::new(false), &|_| {}, &s2).unwrap().text, "Respuesta final.");
+    assert_eq!(s2.observed().as_deref(), Some(SESSION));
+    assert!(s2.after_replay.lock().unwrap().is_none(), "in-memory active session must consume after_replay short prompt");
+    let t2_methods = &lab.methods()[count_after_t1..];
+    assert_eq!(t2_methods, ["session/prompt"], "Turn 2 active session must skip initialize, session/load, and set_config_option: {t2_methods:?}");
+    assert_eq!(lab.prompts().last().map(String::as_str), Some("SHORT TURN 2 DELTA"));
+
+    // Turn 3: resumes same SESSION with changed effort=high -> skips session/load and sends ONLY effort set_config_option + session/prompt.
+    let count_after_t2 = lab.methods().len();
+    let s3 = NativeSession::new(Some(SESSION.into()));
+    assert_eq!(lab.runner.run_chat(&make_req("TURN 3", Some("high")), &AtomicBool::new(false), &|_| {}, &s3).unwrap().text, "Respuesta final.");
+    let t3_methods = &lab.methods()[count_after_t2..];
+    assert_eq!(t3_methods, ["session/set_config_option", "session/prompt"], "effort change must only update effort before prompting: {t3_methods:?}");
+    clear_warm_pool();
+}
+
+#[test]
+fn warm_pool_two_slot_lru_avoids_thrashing_between_normal_and_observation_systems() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let mut lab = Lab::new("preconfigured");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let make_req = |system: &'static str| NativeRequest {
+        on_step: &|_| {},
+        system,
+        prompt: "Q",
+        mcp_config: relay(),
+        max_turns: 4,
+        idle: MINUTE.into(),
+        model: Some(MODEL),
+        effort: None,
+        images: &[],
+    };
+
+    for sys in ["SYS-NORMAL", "SYS-OBS", "SYS-NORMAL", "SYS-OBS"] {
+        assert_eq!(lab.runner.run_native(&make_req(sys), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    }
+    assert_eq!(lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 2,
+        "alternating 2 system prompts must reuse the 2-slot LRU pool without thrashing");
+    assert_eq!(warm_pool_len(), 2);
+    clear_warm_pool();
+}
+
+#[test]
+fn warm_pool_evicts_worker_immediately_on_error_and_cancel() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    // Error eviction: tool_use failure must drop worker instead of parking it.
+    let mut err_lab = Lab::new("shell");
+    err_lab.runner = err_lab.runner.with_warm_pool(true);
+    assert_eq!(err_lab.ask(None).0.unwrap_err().code, "tool_use");
+    assert_eq!(warm_pool_len(), 0, "failed turn must never park a dirty worker");
+
+    // Cancel eviction: cancelling a warm worker mid-prompt must drop it immediately.
+    let mut hang_lab = Lab::new("hang");
+    hang_lab.runner = hang_lab.runner.with_warm_pool(true);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while hang_lab.prompts().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            cancel.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(hang_lab.ask_within(MODEL, None, &cancel, MINUTE).0.unwrap_err().code, "cancelled");
+    });
+    assert_eq!(warm_pool_len(), 0, "cancelled turn must never park a worker");
+    assert_eq!(hang_lab.leftovers(), 0, "config dir must be removed on evicted worker");
+    clear_warm_pool();
+}

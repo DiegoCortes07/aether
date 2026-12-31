@@ -16,9 +16,12 @@
 //! What OpenCode reports is read by `Turn`, a pure state machine. Without a chat grant every tool that is not AETHER's
 //! ends the turn. With eligible chat access, `shell` still needs its correlated one-use ACP permission and an exact selected-folder scope.
 use crate::aether::images;
-use crate::aether::mcp_rpc::SERVER_NAME;
-use crate::aether::native_console::Access;
+use crate::aether::mcp_rpc::{self, ToolHost, SERVER_NAME};
 use crate::aether::native_turn::{is_presentation_tool, merge_presentation_answer, NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
+use crate::aether::warm_slot::{
+    bridge_exe_from_config, tools_signature, ConsoleSlot, PersistentBridge,
+    WARM_IDLE_LIMIT, WARM_MAX_SESSIONS,
+};
 use crate::assistant::{overflow, usage::Usage, valid_model, AssistantError};
 use crate::assistant_codex_native::CALLS_PER_TURN;
 use crate::assistant_opencode::NO_MODEL;
@@ -36,10 +39,9 @@ use std::time::{Duration, Instant};
 pub(crate) const AGENT_NAME: &str = "radar-native";
 /// How often the run looks at the cancel flag and the clock while OpenCode works.
 const POLL: Duration = Duration::from_millis(25);
-/// How long an idle warm `opencode acp` worker stays alive before being reaped.
-const WARM_IDLE_LIMIT: Duration = Duration::from_secs(60);
-/// Maximum sessions handled by a single warm `opencode acp` worker before recycling.
-const WARM_MAX_SESSIONS: usize = 16;
+/// Number of distinct warm `opencode acp` workers retained simultaneously (LRU).
+/// Two slots keep e.g. plain + console (or normal + scoped observation) warm without thrashing.
+const WARM_POOL_CAPACITY: usize = 2;
 /// How long an open session may take to show that the host served `tools/list` (normally it already did).
 const LISTING_GRACE: Duration = Duration::from_secs(5);
 /// How long a non-pooled teardown waits for OpenCode to delete a session nobody will continue.
@@ -340,7 +342,7 @@ struct Turn<'a> {
     messages: Option<Arc<crate::aether::turn_progress::MessageCalls>>,
     batch_open: bool,
     in_flight: HashSet<String>,
-    console: Option<Arc<Access>>,
+    console_slot: Arc<ConsoleSlot>,
     shell_calls: Option<Arc<Mutex<HashMap<String, NativeShellCall>>>>,
 }
 
@@ -350,7 +352,7 @@ impl<'a> Turn<'a> {
             session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(),
             tools: Vec::new(), preserved: String::new(), compaction_failed: false,
             messages: None, batch_open: false, in_flight: HashSet::new(),
-            console: None, shell_calls: None,
+            console_slot: Arc::new(ConsoleSlot::new()), shell_calls: None,
         }
     }
 
@@ -359,8 +361,8 @@ impl<'a> Turn<'a> {
         self
     }
 
-    fn with_console(mut self, access: Arc<Access>, shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>) -> Self {
-        self.console = Some(access);
+    fn with_console_slot(mut self, console_slot: Arc<ConsoleSlot>, shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>) -> Self {
+        self.console_slot = console_slot;
         self.shell_calls = Some(shell_calls);
         self
     }
@@ -369,7 +371,7 @@ impl<'a> Turn<'a> {
     fn update(&mut self, params: &Value, left: Duration) -> Result<Option<String>, AssistantError> {
         let update = &params["update"];
         match update["sessionUpdate"].as_str() {
-            Some("tool_call") if update["name"] == "shell" && self.console.is_some() && params["sessionId"].as_str() != Some(self.session) => Err(tool_use("shell", "call")),
+            Some("tool_call") if update["name"] == "shell" && self.console_slot.current().is_some() && params["sessionId"].as_str() != Some(self.session) => Err(tool_use("shell", "call")),
             Some("tool_call") => self.tool_call(update).map(|()| None),
             Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.shell_calls.as_ref().is_some_and(|calls| calls.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id))) => {
                 if params["sessionId"].as_str() != Some(self.session) { Err(tool_use("shell", "update")) }
@@ -395,30 +397,33 @@ impl<'a> Turn<'a> {
     fn tool_call(&mut self, call: &Value) -> Result<(), AssistantError> {
         let name = call["name"].as_str().unwrap_or("");
         let Some(id) = call["toolCallId"].as_str().filter(|id| !id.is_empty()) else { return Err(tool_use(name, "call")) };
-        if name == "shell" && self.console.is_some() {
-            let raw = &call["rawInput"];
-            let raw_fields = raw.as_object();
-            let cwd = raw["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty()).map(PathBuf::from);
-            let cwd_is_absolute = cwd.as_deref().is_some_and(Path::is_absolute);
-            let valid_folder = cwd.as_deref().and_then(|path| std::fs::canonicalize(path).ok())
-                .zip(self.console.as_ref().and_then(|access| std::fs::canonicalize(access.folder()).ok()))
-                .is_some_and(|(requested, selected)| requested == selected);
-            if call["kind"] != "execute" || call["status"] != "pending"
-                || !raw_fields.is_some_and(|fields| fields.len() == 1 && fields.contains_key("cwd")) {
-                return Err(tool_use(name, "call"));
+        let active_console = self.console_slot.current();
+        if name == "shell" {
+            if let Some(access) = &active_console {
+                let raw = &call["rawInput"];
+                let raw_fields = raw.as_object();
+                let cwd = raw["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty()).map(PathBuf::from);
+                let cwd_is_absolute = cwd.as_deref().is_some_and(Path::is_absolute);
+                let valid_folder = cwd.as_deref().and_then(|path| std::fs::canonicalize(path).ok())
+                    .zip(std::fs::canonicalize(access.folder()).ok())
+                    .is_some_and(|(requested, selected)| requested == selected);
+                if call["kind"] != "execute" || call["status"] != "pending"
+                    || !raw_fields.is_some_and(|fields| fields.len() == 1 && fields.contains_key("cwd")) {
+                    return Err(tool_use(name, "call"));
+                }
+                let Some(cwd) = cwd.filter(|_| cwd_is_absolute && valid_folder) else { return Err(tool_use(name, "call")); };
+                let Some(calls) = &self.shell_calls else { return Err(tool_use(name, "call")); };
+                let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+                if self.known.contains(id) || calls.contains_key(id) { return Err(tool_use(name, "call")); }
+                calls.insert(id.to_owned(), NativeShellCall { command: None, cwd, state: ShellState::Announced });
+                access.mark_used();
+                return Ok(());
             }
-            let Some(cwd) = cwd.filter(|_| cwd_is_absolute && valid_folder) else { return Err(tool_use(name, "call")); };
-            let Some(calls) = &self.shell_calls else { return Err(tool_use(name, "call")); };
-            let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
-            if self.known.contains(id) || calls.contains_key(id) { return Err(tool_use(name, "call")); }
-            calls.insert(id.to_owned(), NativeShellCall { command: None, cwd, state: ShellState::Announced });
-            self.console.as_ref().unwrap().mark_used();
-            return Ok(());
         }
         let tool = if let Some(tool) = own_tool(name) {
             tool
         } else {
-            if let Some(access) = &self.console { access.mark_used(); }
+            if let Some(access) = &active_console { access.mark_used(); }
             return Err(tool_use(name, "call"));
         };
         let is_new = self.known.insert(id.to_owned());
@@ -562,7 +567,7 @@ struct Acp<'a> {
     cancel: &'a AtomicBool,
     idle: crate::aether::turn_progress::IdleClock,
     workspace: PathBuf,
-    console: Option<Arc<Access>>,
+    console_slot: Arc<ConsoleSlot>,
     active_session: Option<String>,
     shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>,
 }
@@ -570,12 +575,12 @@ struct Acp<'a> {
 type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<bool, AssistantError>;
 
 impl<'a> Acp<'a> {
-    fn spawn(command: Command, cancel: &'a AtomicBool, idle: crate::aether::turn_progress::IdleClock, workspace: PathBuf, console: Option<Arc<Access>>) -> Result<Self, AssistantError> {
+    fn spawn(command: Command, cancel: &'a AtomicBool, idle: crate::aether::turn_progress::IdleClock, workspace: PathBuf, console_slot: Arc<ConsoleSlot>) -> Result<Self, AssistantError> {
         let child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar OpenCode"),
         })?;
-        Ok(Self { child, next_id: 0, cancel, idle, workspace, console, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) })
+        Ok(Self { child, next_id: 0, cancel, idle, workspace, console_slot, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -598,7 +603,7 @@ impl<'a> Acp<'a> {
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
         match message["method"].as_str() {
             None => Ok(Some(message)),
-            Some("session/request_permission") if !message["id"].is_null() && self.console.is_some() => {
+            Some("session/request_permission") if !message["id"].is_null() && self.console_slot.current().is_some() => {
                 self.permission(&message)?;
                 Ok(None)
             }
@@ -615,7 +620,9 @@ impl<'a> Acp<'a> {
     }
 
     fn permission(&mut self, message: &Value) -> Result<(), AssistantError> {
-        let access = self.console.as_ref().expect("guarded above").clone();
+        let Some(access) = self.console_slot.current() else {
+            return Err(tool_use(message["params"]["toolCall"]["name"].as_str().unwrap_or(""), "permission"));
+        };
         access.mark_used();
         let params = &message["params"];
         let call = &params["toolCall"];
@@ -634,7 +641,7 @@ impl<'a> Acp<'a> {
         let allow = options.and_then(|items| items.iter().find(|item| item["kind"] == "allow_once" && item["optionId"].as_str().is_some_and(|id| !id.is_empty()))).and_then(|item| item["optionId"].as_str());
         let reject = options.and_then(|items| items.iter().find(|item| item["kind"] == "reject_once" && item["optionId"].as_str().is_some_and(|id| !id.is_empty()))).and_then(|item| item["optionId"].as_str());
         let approved = call["name"] == "shell" && call["kind"] == "execute" && call["status"] == "pending" && session_ok && path_ok && announced
-            && allow.is_some() && command.is_some_and(|cmd| access.approve("shell", cmd, access.folder(), self.cancel).is_ok());
+            && allow.is_some() && command.is_some_and(|cmd| self.console_slot.approve("shell", cmd, folder, self.cancel).is_ok());
         let option = if approved { allow } else { reject };
         let Some(option_id) = option else { return Err(tool_use(call["name"].as_str().unwrap_or(""), "permission")); };
         if let Some(id) = id {
@@ -710,6 +717,39 @@ pub(crate) fn option_confirmed(options: &Value, option: &str, value: &str) -> bo
         .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value))
 }
 
+fn current_option_value(options: &Value, option: &str) -> Option<String> {
+    options.as_array()
+        .and_then(|list| list.iter().find(|o| o["id"] == option))
+        .and_then(|o| o["currentValue"].as_str())
+        .map(str::to_owned)
+}
+
+/// Wraps a turn's `ToolHost` to signal one `notifications/tools/list_changed` on the next MCP RPC
+/// when the active tool catalog drifted on a reused warm worker without restarting the process.
+struct CatalogAwareHost {
+    inner: Arc<dyn ToolHost + Send + Sync>,
+    notify_changed: AtomicBool,
+}
+
+impl ToolHost for CatalogAwareHost {
+    fn tools(&self) -> Vec<Value> {
+        self.notify_changed.store(false, Ordering::Release);
+        self.inner.tools()
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.inner.call(name, args)
+    }
+
+    fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
+        self.inner.call_rich(name, args)
+    }
+
+    fn take_list_changed(&self) -> bool {
+        self.notify_changed.swap(false, Ordering::AcqRel) || self.inner.take_list_changed()
+    }
+}
+
 fn system_fingerprint(system: &str) -> (u64, usize) {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in system.as_bytes() {
@@ -719,53 +759,93 @@ fn system_fingerprint(system: &str) -> (u64, usize) {
     (hash, system.len())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct WarmKey {
     program: PathBuf,
     prefix: Vec<OsString>,
     workspace: PathBuf,
+    /// Canonical console folder when spawned with interactive `shell: ask` config, or `None` for plain MCP-only workers.
+    /// Keeps plain turns and different-folder console turns strictly isolated in separate processes.
+    console_folder: Option<PathBuf>,
     providers: Option<Value>,
     system_hash: u64,
     system_len: usize,
+    /// Bridge executable when backed by a shared `PersistentBridge`, or `None` when using per-turn `req.mcp_config`.
+    bridge_exe: Option<PathBuf>,
+}
+
+/// Active session already open in memory inside a live warm `opencode acp` worker.
+#[derive(Clone)]
+struct ActiveSession {
+    id: String,
+    model: String,
+    effort: Option<String>,
+    mode_confirmed: bool,
+    config_options: Value,
+    servers: Value,
 }
 
 struct WarmWorker {
     key: WarmKey,
-    // Declared before `_config` so Rust always terminates and drops the child before removing its config dir.
+    // Declared BEFORE `bridge` and `_config` so Rust always terminates and drops the child
+    // (and any spawned `aether-tui --mcp-bridge` relay) BEFORE stopping `bridge` and removing `_config`.
     child: PersistentChild,
+    bridge: Option<PersistentBridge>,
+    console_slot: Arc<ConsoleSlot>,
     _config: ConfigDir,
     next_id: u64,
     hello: Value,
     sessions: usize,
     idle_since: Instant,
     generation: u64,
+    active_session: Option<ActiveSession>,
 }
 
-static WARM_POOL: OnceLock<Arc<Mutex<Option<WarmWorker>>>> = OnceLock::new();
+static WARM_POOL: OnceLock<Arc<Mutex<Vec<WarmWorker>>>> = OnceLock::new();
 static WARM_GEN: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(test))]
+static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-fn warm_pool() -> &'static Arc<Mutex<Option<WarmWorker>>> {
-    WARM_POOL.get_or_init(|| Arc::new(Mutex::new(None)))
+fn warm_pool() -> &'static Arc<Mutex<Vec<WarmWorker>>> {
+    WARM_POOL.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
 }
 
 #[cfg(test)]
 pub(crate) fn clear_warm_pool() {
-    let old = warm_pool().lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
+    let evicted: Vec<WarmWorker> = {
+        let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    drop(evicted);
+}
+
+#[cfg(test)]
+pub(crate) fn warm_pool_len() -> usize {
+    warm_pool().lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn worker_alive(w: &mut WarmWorker) -> bool {
+    w.idle_since.elapsed() < WARM_IDLE_LIMIT
+        && w.sessions < WARM_MAX_SESSIONS
+        && w.child.is_alive()
 }
 
 fn take_warm_worker(key: &WarmKey) -> Option<WarmWorker> {
-    let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let stale = guard.as_mut().is_some_and(|w| {
-        w.key != *key || w.idle_since.elapsed() >= WARM_IDLE_LIMIT || w.sessions >= WARM_MAX_SESSIONS || !w.child.is_alive()
-    });
-    if stale {
-        let old = guard.take();
-        drop(guard);
-        drop(old);
-        return None;
-    }
-    guard.take()
+    let mut evicted = Vec::new();
+    let matched = {
+        let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < guard.len() {
+            if !worker_alive(&mut guard[i]) {
+                evicted.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        guard.iter().position(|w| w.key == *key).map(|pos| guard.remove(pos))
+    };
+    drop(evicted);
+    matched
 }
 
 fn park_warm_worker(mut worker: WarmWorker) {
@@ -773,20 +853,130 @@ fn park_warm_worker(mut worker: WarmWorker) {
     worker.idle_since = Instant::now();
     worker.generation = generation;
     let pool = warm_pool().clone();
-    let replaced = {
+    let mut evicted = Vec::new();
+    {
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        guard.replace(worker)
-    };
-    drop(replaced);
+        let mut i = 0;
+        while i < guard.len() {
+            if guard[i].key == worker.key || !worker_alive(&mut guard[i]) {
+                evicted.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        while guard.len() >= WARM_POOL_CAPACITY {
+            evicted.push(guard.remove(0));
+        }
+        guard.push(worker);
+    }
+    drop(evicted);
     let _ = std::thread::Builder::new().name("aether-opencode-reaper".into()).spawn(move || {
         std::thread::sleep(WARM_IDLE_LIMIT);
-        let expired = {
+        let expired: Vec<WarmWorker> = {
             let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            let should_drop = guard.as_ref().is_some_and(|w| w.generation == generation && w.idle_since.elapsed() >= WARM_IDLE_LIMIT);
-            if should_drop { guard.take() } else { None }
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].generation == generation && guard[i].idle_since.elapsed() >= WARM_IDLE_LIMIT {
+                    out.push(guard.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
         };
         drop(expired);
     });
+}
+
+/// Non-blocking standby pre-warm of an initialized `opencode acp` worker (`initialize` only —
+/// zero `session/prompt`, zero API quota consumption). No-op in `#[cfg(test)]`, when OpenCode
+/// or a valid `provider/model` is absent, when already warm, or when another prewarm is in flight.
+pub(crate) fn prewarm_opencode_worker(
+    #[cfg_attr(test, allow(unused_variables))] model: String,
+    #[cfg_attr(test, allow(unused_variables))] system: String,
+    #[cfg_attr(test, allow(unused_variables))] bridge_exe: Option<PathBuf>,
+) {
+    #[cfg(not(test))]
+    {
+        if system.is_empty() || !valid_model(&model) || !model.contains('/') { return; }
+        let Some(program) = crate::assistant_opencode::find_opencode() else { return; };
+        let workspace = crate::assistant_opencode::workspace();
+        let user_config = crate::assistant_opencode::user_config_dir();
+        let providers = user_config.as_deref().and_then(own_providers);
+        let (system_hash, system_len) = system_fingerprint(&system);
+        let key = WarmKey {
+            program: program.clone(),
+            prefix: Vec::new(),
+            workspace: workspace.clone(),
+            console_folder: None,
+            providers: providers.clone(),
+            system_hash,
+            system_len,
+            bridge_exe: bridge_exe.clone(),
+        };
+        if warm_pool().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().any(|w| w.key == key && worker_alive(w)) {
+            return;
+        }
+        if PREWARM_IN_FLIGHT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("aether-opencode-prewarm".into()).spawn(move || {
+            struct ClearFlag;
+            impl Drop for ClearFlag {
+                fn drop(&mut self) { PREWARM_IN_FLIGHT.store(false, Ordering::Release); }
+            }
+            let _clear = ClearFlag;
+            let runner = OpenCodeNativeRunner::new(program, Vec::new(), workspace.clone(), model.clone())
+                .with_user_config(user_config)
+                .with_warm_pool(true);
+            let bridge = match bridge_exe.as_ref() {
+                Some(_) => match PersistentBridge::start() {
+                    Ok(b) => Some(b),
+                    Err(_) => return,
+                },
+                None => None,
+            };
+            let Ok(config_dir) = ConfigDir::create(&workspace, &config_for_console(&model, &system, false), providers.as_ref()) else {
+                drop(bridge);
+                return;
+            };
+            let cancel = AtomicBool::new(false);
+            let console_slot = Arc::new(ConsoleSlot::new());
+            let idle = crate::aether::turn_progress::IdleClock::from(Duration::from_secs(30));
+            let Ok(mut acp) = Acp::spawn(runner.command(&config_dir.0), &cancel, idle, workspace, console_slot.clone()) else {
+                drop(bridge);
+                drop(config_dir);
+                return;
+            };
+            let hello = match acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), &mut |_| Ok(false)) {
+                Ok(h) if h["result"].is_object() => h,
+                _ => {
+                    drop(acp);
+                    drop(bridge);
+                    drop(config_dir);
+                    return;
+                }
+            };
+            let Acp { child, next_id, .. } = acp;
+            park_warm_worker(WarmWorker {
+                key,
+                child,
+                bridge,
+                console_slot,
+                _config: config_dir,
+                next_id,
+                hello,
+                sessions: 0,
+                idle_since: Instant::now(),
+                generation: 0,
+                active_session: None,
+            });
+        });
+        if spawned.is_err() {
+            PREWARM_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
 }
 
 pub(crate) struct OpenCodeNativeRunner {
@@ -798,13 +988,24 @@ pub(crate) struct OpenCodeNativeRunner {
     user_config: Option<PathBuf>,
     /// Whether the host of this turn has served `tools/list`.
     listed: Mutex<Option<Arc<AtomicBool>>>,
-    /// Keep an idle-reaped warm `opencode acp` process across turns with matching config/system.
+    /// Per-turn `ToolHost` attached by `native_turn` so warm workers share one persistent `mcp_bridge`.
+    attached_host: Mutex<Option<Arc<dyn ToolHost + Send + Sync>>>,
+    /// Keep idle-reaped warm `opencode acp` processes across turns with matching config/system.
     pooled: bool,
 }
 
 impl OpenCodeNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String) -> Self {
-        Self { program, prefix, workspace, model, user_config: None, listed: Mutex::new(None), pooled: false }
+        Self {
+            program,
+            prefix,
+            workspace,
+            model,
+            user_config: None,
+            listed: Mutex::new(None),
+            attached_host: Mutex::new(None),
+            pooled: false,
+        }
     }
 
     pub(crate) fn with_user_config(self, dir: Option<PathBuf>) -> Self { Self { user_config: dir, ..self } }
@@ -824,58 +1025,141 @@ impl OpenCodeNativeRunner {
     }
 
     fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+        let attached_host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).take();
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
-        let servers = session_servers(&req.mcp_config)?;
+        let req_servers = session_servers(&req.mcp_config)?;
         let console = chat.and_then(|session| session.console.clone());
-        let workspace = if let Some(access) = &console {
+        let console_resumable = chat.is_some_and(|session| session.console_resumable);
+        // Only plain turns and console turns whose binding hashed canonical folder + console rules
+        // may reuse a warm worker or resume a cursor. Unscoped console grants stay strictly ephemeral.
+        let allow_console_reuse = console.is_none() || console_resumable;
+        let (workspace, canonical_console_folder) = if let Some(access) = &console {
             let folder = access.folder();
             if !folder.is_absolute() || !folder.is_dir() { return Err(provider("OpenCode no pudo abrir la carpeta autorizada de la consola")); }
-            folder.to_path_buf()
+            let canon = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+            (folder.to_path_buf(), Some(canon))
         } else {
-            self.workspace.clone()
+            (self.workspace.clone(), None)
         };
         let providers = self.user_config.as_deref().and_then(own_providers);
         let (system_hash, system_len) = system_fingerprint(req.system);
-        // A granted console is scoped to one turn. Never carry an ACP process across that boundary.
-        let warm_key = (self.pooled && console.is_none()).then(|| WarmKey {
+        let bridge_exe = attached_host.as_ref().and_then(|_| bridge_exe_from_config(&req.mcp_config));
+        let warm_key = (self.pooled && allow_console_reuse).then(|| WarmKey {
             program: self.program.clone(),
             prefix: self.prefix.clone(),
-            workspace: self.workspace.clone(),
+            workspace: workspace.clone(),
+            console_folder: canonical_console_folder,
             providers: providers.clone(),
             system_hash,
             system_len,
+            bridge_exe: bridge_exe.clone(),
         });
 
-        let (mut acp, config_dir, hello, sessions) = if let Some(worker) = warm_key.as_ref().and_then(take_warm_worker) {
-            #[cfg(test)]
-            if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF opencode reused_worker=true"); }
-            let WarmWorker { child, _config, next_id, hello, sessions, .. } = worker;
-            (Acp { child, next_id, cancel, idle: req.idle.clone(), workspace: workspace.clone(), console: None, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) }, _config, Some(hello), sessions)
-        } else {
-            let config = ConfigDir::create(&self.workspace, &config_for_console(model, req.system, console.is_some()), providers.as_ref())
-                .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-            let mut command = self.command(&config.0);
-            command.current_dir(&workspace);
-            let acp = Acp::spawn(command, cancel, req.idle.clone(), workspace.clone(), console)?;
-            (acp, config, None, 0)
+        let (mut acp, bridge, console_slot, config_dir, mut init_hello, sessions, mut active_session, reused_worker) =
+            if let Some(worker) = warm_key.as_ref().and_then(take_warm_worker) {
+                let WarmWorker { child, bridge, console_slot, _config, next_id, hello, sessions, active_session, .. } = worker;
+                let acp = Acp {
+                    child,
+                    next_id,
+                    cancel,
+                    idle: req.idle.clone(),
+                    workspace: workspace.clone(),
+                    console_slot: console_slot.clone(),
+                    active_session: None,
+                    shell_calls: Arc::new(Mutex::new(HashMap::new())),
+                };
+                (acp, bridge, console_slot, _config, Some(hello), sessions, active_session, true)
+            } else {
+                let bridge = match (&warm_key, &bridge_exe) {
+                    (Some(_), Some(_)) => Some(
+                        PersistentBridge::start()
+                            .map_err(|_| provider("No pude abrir el puente MCP persistente para OpenCode"))?,
+                    ),
+                    _ => None,
+                };
+                let console_slot = Arc::new(ConsoleSlot::new());
+                let config = ConfigDir::create(&self.workspace, &config_for_console(model, req.system, console.is_some()), providers.as_ref())
+                    .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
+                let mut command = self.command(&config.0);
+                command.current_dir(&workspace);
+                let acp = Acp::spawn(command, cancel, req.idle.clone(), workspace.clone(), console_slot.clone())?;
+                (acp, bridge, console_slot, config, None, 0, None, false)
+            };
+
+        if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
+            println!("PERF opencode reused_worker={reused_worker}");
+        }
+
+        let servers = match (&bridge, &bridge_exe) {
+            (Some(b), Some(exe)) => session_servers(&b.mcp_config(exe))?,
+            _ => req_servers,
         };
 
-        let mut session = None;
-        let mut init_hello = hello;
-        let result = self.converse(&mut acp, &mut init_hello, req, model, &servers, on_text, chat, &mut session);
+        // Check whether the persistent bridge already served `tools/list` on this live worker
+        // and whether this turn's active tool catalog drifted from the previously listed signature.
+        let bridge_already_listed = bridge.as_ref().is_some_and(|b| b.slot().listed_ever() && b.reach().authenticated());
+        let mut catalog_changed = false;
+        let slot_host: Option<Arc<dyn ToolHost + Send + Sync>> = match (attached_host, bridge.as_ref()) {
+            (Some(host), Some(b)) => {
+                if bridge_already_listed {
+                    let current_tools = host.tools();
+                    let current_sig = tools_signature(&current_tools);
+                    let prev_sig = b.slot().known_tools_sig();
+                    catalog_changed = !prev_sig.is_empty() && !current_sig.is_empty() && current_sig != prev_sig;
+                    if let Some(flag) = self.listed.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                if catalog_changed {
+                    Some(Arc::new(CatalogAwareHost { inner: host, notify_changed: AtomicBool::new(true) }))
+                } else {
+                    Some(host)
+                }
+            }
+            _ => None,
+        };
+
+        let mut opened = None;
+        let result = {
+            let _turn_guard = match (&bridge, slot_host) {
+                (Some(b), Some(h)) => Some(b.attach(h)),
+                _ => None,
+            };
+            let _console_guard = console_slot.attach(console.clone());
+            self.converse(
+                &mut acp,
+                &mut init_hello,
+                req,
+                model,
+                &servers,
+                on_text,
+                chat,
+                allow_console_reuse,
+                bridge_already_listed,
+                catalog_changed,
+                &mut active_session,
+                &mut opened,
+            )
+        };
+        // Both `_console_guard` and `_turn_guard` have dropped: `TurnSlot` and `ConsoleSlot` are fail-closed `None`.
+
+        let in_flight_clean = bridge.as_ref().is_none_or(|b| b.slot().in_flight() == 0);
         let reusable = result.is_ok()
             && !cancel.load(Ordering::SeqCst)
+            && in_flight_clean
             && sessions + 1 < WARM_MAX_SESSIONS
             && acp.child.is_alive();
         let mut can_park = warm_key.is_some() && init_hello.is_some() && reusable;
-        // A failed turn never saves its session, so nothing would resume it.
-        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) {
+        let keep_session_open = chat.is_some() && allow_console_reuse && result.is_ok() && !cancel.load(Ordering::SeqCst);
+        // A failed, cancelled, non-chat, or non-resumable console turn never keeps its session open.
+        if let Some(session_id) = opened.as_deref().filter(|_| !keep_session_open) {
+            active_session = None;
             if can_park {
-                can_park = acp.forget_async(&session);
+                can_park = acp.forget_async(session_id);
             } else {
-                acp.forget(&session, cancel.load(Ordering::SeqCst));
+                acp.forget(session_id, cancel.load(Ordering::SeqCst));
             }
         }
         if let (Some(key), Some(hello), true) = (warm_key, init_hello, can_park) {
@@ -883,23 +1167,41 @@ impl OpenCodeNativeRunner {
             park_warm_worker(WarmWorker {
                 key,
                 child,
+                bridge,
+                console_slot,
                 _config: config_dir,
                 next_id,
                 hello,
                 sessions: sessions + 1,
                 idle_since: Instant::now(),
                 generation: 0,
+                active_session: if keep_session_open { active_session } else { None },
             });
         } else {
-            // The process ends before its config folder goes.
+            // Strict drop order: child dies first, then persistent bridge stops, then config dir is removed.
             drop(acp);
+            drop(bridge);
             drop(config_dir);
         }
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn converse(&self, acp: &mut Acp<'_>, init_hello: &mut Option<Value>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
+    fn converse(
+        &self,
+        acp: &mut Acp<'_>,
+        init_hello: &mut Option<Value>,
+        req: &NativeRequest<'_>,
+        model: &str,
+        servers: &Value,
+        on_text: &(dyn Fn(&str) + Sync),
+        chat: Option<&NativeSession>,
+        allow_console_reuse: bool,
+        bridge_already_listed: bool,
+        catalog_changed: bool,
+        active_session: &mut Option<ActiveSession>,
+        opened: &mut Option<String>,
+    ) -> Result<NativeAnswer, AssistantError> {
         // The isolated live harness measures setup and tool cadence without recording
         // session identifiers, arguments, responses or configuration.
         #[cfg(test)]
@@ -917,54 +1219,95 @@ impl OpenCodeNativeRunner {
         if let Some(start) = probe { eprintln!("chat_live: acp initialized {}ms", start.elapsed().as_millis()); }
         let cwd = acp.workspace.to_string_lossy().into_owned();
 
-        // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
-        let saved = chat.filter(|chat| chat.console.is_none()).and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
-        let (mut session, mut replayed) = (None, false);
-        let saved = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
-        if chat.is_some_and(|chat| chat.console.is_none() && chat.resume.is_some()) && saved.is_none() {
-            eprintln!("{}", load_fallback_diagnostic(false));
-        }
-        if let Some(id) = saved {
-            let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
-                let update = &params["update"];
-                replayed |= params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
-                    && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty());
-                Ok(params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
-                    && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty()))
-            })?;
-            if answer["result"].is_object() {
-                session = Some((id.to_owned(), answer));
+        // A saved conversation resumes when allowed (`console.is_none() || console_resumable`).
+        // If this live worker ALREADY holds that exact session in memory with identical MCP servers
+        // and unchanged tool catalog, skip `session/load` replay and redundant config RPCs completely.
+        let saved = chat
+            .filter(|_| allow_console_reuse)
+            .and_then(|chat| chat.resume.as_deref())
+            .filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
+
+        let (session, replayed, mut options, mode_confirmed, model_confirmed, current_effort) =
+            if let Some(active) = saved.and_then(|id| {
+                (!catalog_changed)
+                    .then(|| active_session.as_ref().filter(|a| a.id == id && a.servers == *servers))
+                    .flatten()
+                    .cloned()
+            }) {
+                if let Some(chat) = chat { chat.observe(&active.id); }
+                (active.id, true, active.config_options, active.mode_confirmed, active.model == model, active.effort)
             } else {
-                eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601)));
-            }
-        }
-        let (session, session_answer) = match session {
-            Some((id, answer)) => {
-                if let Some(chat) = chat { chat.observe(&id); }
-                (id, answer)
-            }
-            None => {
-                replayed = false;
-                let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
-                let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
-                let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned();
-                if let Some(chat) = chat { chat.observe_created(&id); }
-                (id, answer)
-            }
-        };
+                let (mut loaded, mut did_replay) = (None, false);
+                let can_load = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
+                if chat.is_some_and(|chat| allow_console_reuse && chat.resume.is_some()) && can_load.is_none() {
+                    eprintln!("{}", load_fallback_diagnostic(false));
+                }
+                if let Some(id) = can_load {
+                    let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
+                        let update = &params["update"];
+                        let chunk = params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
+                            && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty());
+                        did_replay |= chunk;
+                        Ok(chunk)
+                    })?;
+                    if answer["result"].is_object() {
+                        loaded = Some((id.to_owned(), answer));
+                    } else {
+                        eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601)));
+                    }
+                }
+                match loaded {
+                    Some((id, answer)) => {
+                        if let Some(chat) = chat { chat.observe(&id); }
+                        let opts = answer["result"]["configOptions"].clone();
+                        let mode_ok = option_confirmed(&opts, "mode", AGENT_NAME);
+                        let model_ok = option_confirmed(&opts, "model", model);
+                        let cur_effort = current_option_value(&opts, "effort");
+                        (id, did_replay, opts, mode_ok, model_ok, cur_effort)
+                    }
+                    None => {
+                        let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
+                        let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
+                        let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned();
+                        if let Some(chat) = chat { chat.observe_created(&id); }
+                        let opts = answer["result"]["configOptions"].clone();
+                        let mode_ok = option_confirmed(&opts, "mode", AGENT_NAME);
+                        let model_ok = option_confirmed(&opts, "model", model);
+                        let cur_effort = current_option_value(&opts, "effort");
+                        (id, false, opts, mode_ok, model_ok, cur_effort)
+                    }
+                }
+            };
+
         acp.active_session = Some(session.clone());
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp session {}ms", start.elapsed().as_millis()); }
         *opened = Some(session.clone());
-        // Skip redundant `session/set_config_option` round-trips when the session already confirms the exact mode, model or
-        // effort. Each choice may move the others (another model, another effort), so what counts is the last answer.
-        let mut options = session_answer["result"]["configOptions"].clone();
-        if !option_confirmed(&options, "mode", AGENT_NAME) { options = acp.choose(&session, "mode", AGENT_NAME)?; }
-        if !option_confirmed(&options, "model", model) { options = acp.choose(&session, "model", model)?; }
-        if let Some(effort) = req.effort.filter(|effort| supports_effort(&options, effort) && !option_confirmed(&options, "effort", effort)) {
-            acp.choose(&session, "effort", effort)?;
+
+        // Skip redundant `session/set_config_option` round-trips when the session already confirms
+        // the exact mode, model or effort. Each choice may reset the others, so re-check after model switch.
+        let mut model_changed = false;
+        if !mode_confirmed {
+            options = acp.choose(&session, "mode", AGENT_NAME)?;
         }
-        self.await_tools(acp)?;
+        if !model_confirmed && !option_confirmed(&options, "model", model) {
+            options = acp.choose(&session, "model", model)?;
+            model_changed = true;
+        }
+        let mut final_effort = if model_changed {
+            current_option_value(&options, "effort")
+        } else {
+            current_effort.or_else(|| current_option_value(&options, "effort"))
+        };
+        if let Some(effort) = req.effort {
+            let already_set = !model_changed
+                && (final_effort.as_deref() == Some(effort) || option_confirmed(&options, "effort", effort));
+            if !already_set && supports_effort(&options, effort) {
+                options = acp.choose(&session, "effort", effort)?;
+                final_effort = Some(effort.to_owned());
+            }
+        }
+        self.await_tools(acp, bridge_already_listed)?;
 
         let short = chat.filter(|_| replayed).and_then(|chat| chat.after_replay.lock().unwrap_or_else(|e| e.into_inner()).take());
         let prompt = short.as_deref().unwrap_or(req.prompt);
@@ -973,8 +1316,8 @@ impl OpenCodeNativeRunner {
             else if images::acp_takes_images(&hello) { images::acp_blocks(prompt, req.images) }
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1))
-            .with_messages(req.idle.message.clone());
-        if let Some(access) = acp.console.clone() { turn = turn.with_console(access, acp.shell_calls.clone()); }
+            .with_messages(req.idle.message.clone())
+            .with_console_slot(acp.console_slot.clone(), acp.shell_calls.clone());
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp ready {}ms", start.elapsed().as_millis()); }
@@ -994,11 +1337,22 @@ impl OpenCodeNativeRunner {
             }
             Ok(progress)
         })?;
-        turn.finish(&answer, model)
+        let finished = turn.finish(&answer, model)?;
+        *active_session = Some(ActiveSession {
+            id: session,
+            model: model.to_owned(),
+            effort: final_effort,
+            mode_confirmed: true,
+            config_options: options,
+            servers: servers.clone(),
+        });
+        Ok(finished)
     }
 
     /// Holds the prompt until AETHER's tools reached OpenCode: without them it would answer as if it had looked.
-    fn await_tools(&self, acp: &mut Acp<'_>) -> Result<(), AssistantError> {
+    /// Skipped immediately when the persistent bridge on this warm worker already listed tools.
+    fn await_tools(&self, acp: &mut Acp<'_>, bridge_listed: bool) -> Result<(), AssistantError> {
+        if bridge_listed { return Ok(()); }
         let Some(listed) = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Ok(()) };
         let until = Instant::now() + LISTING_GRACE;
         while !listed.load(Ordering::SeqCst) {
@@ -1015,6 +1369,10 @@ impl OpenCodeNativeRunner {
 
 impl NativeRunner for OpenCodeNativeRunner {
     fn watch_listing(&self, listed: &Arc<AtomicBool>) { *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone()); }
+
+    fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
+        *self.attached_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    }
 
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_turn(req, cancel, on_text, None)

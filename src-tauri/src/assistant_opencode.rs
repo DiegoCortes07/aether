@@ -68,6 +68,11 @@ impl OpenCodeProvider {
             .with_warm_pool(true)
     }
 
+    /// Non-blocking startup/idle pre-warm of a standby `opencode acp` worker (`initialize` only, zero quota).
+    pub(crate) fn prewarm_native(&self, system: String, bridge_exe: Option<PathBuf>) {
+        crate::assistant_opencode_native::prewarm_opencode_worker(self.model.clone(), system, bridge_exe);
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
         Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
@@ -80,21 +85,21 @@ pub(crate) fn executable_on(paths: &[PathBuf]) -> bool {
 }
 
 /// Where OpenCode keeps the user's global config, as it looks for it itself.
-fn user_config_dir() -> Option<PathBuf> {
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
     let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
     dir("OPENCODE_CONFIG_DIR")
         .or_else(|| dir("XDG_CONFIG_HOME").map(|config| config.join("opencode")))
         .or_else(|| dir("USERPROFILE").or_else(|| dir("HOME")).map(|home| home.join(".config").join("opencode")))
 }
 
-fn workspace() -> PathBuf {
+pub(crate) fn workspace() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(dir); }
     crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode")
 }
 
 /// The native executable (`opencode.exe` on Windows, `opencode` elsewhere). A bare `opencode.cmd` shim is never run,
 /// because cmd.exe would interpret arguments.
-fn find_opencode() -> Option<PathBuf> {
+pub(crate) fn find_opencode() -> Option<PathBuf> {
     let paths = std::env::split_paths(&std::env::var_os("PATH")?).collect::<Vec<_>>();
     paths.iter().flat_map(|d| opencode_candidates(d)).find(|p| p.is_file())
 }
