@@ -970,7 +970,7 @@ enum NativeOutcome {
         sources: response::Sources,
         committed: Vec<String>,
         sent_on: Option<usize>,
-        carry_session: Option<String>,
+        carry_session: Option<(String, bool)>,
         why: Again,
     },
 }
@@ -1242,9 +1242,11 @@ impl Aether {
             mcp_bridge::wake(&active.label);
             let _ = active.thread.join();
         }
-        // Observed non-console session id eligible for warm same-turn continuations.
-        let carry_session = if current_lease && console.is_none() {
-            binding.and_then(|chat| chat.session.observed())
+        // Observed session id eligible for warm same-turn continuations (plain or console-resumable).
+        let carry_session = if current_lease {
+            binding
+                .filter(|chat| console.is_none() || chat.session.console_resumable)
+                .and_then(|chat| chat.session.observed().map(|id| (id, chat.session.console_resumable)))
         } else {
             None
         };
@@ -1688,7 +1690,13 @@ impl Aether {
                     text
                 };
                 if input.save_transcript && (!ran_out || clean_completion) {
-                    if let Some(chat) = binding { chat.completed(); }
+                    if let Some(chat) = binding {
+                        // A continuation carried from a console-scoped turn binds a non-console continuation
+                        // slot; keep the already-saved console cursor intact and never persist it into the plain slot.
+                        if !(input.continuing && chat.session.console.is_none() && chat.session.console_resumable) {
+                            chat.completed();
+                        }
+                    }
                 }
                 if stopped_by_user || closing.is_some() {
                     self.thread.portable.preserve_progress();
@@ -1913,7 +1921,7 @@ fn bridge_cause(exe: &Path, reach: &mcp_bridge::Reach) -> String {
 /// The executable the CLI spawns as the bridge relay: this one, which serves `--mcp-bridge` in the app (or its startup copy,
 /// see `pick_bridge_exe`). In a test build `current_exe()` is the test binary, which does not: a live evaluation names the
 /// built `aether-tui` in `AETHER_EVAL_BRIDGE_EXE`.
-fn bridge_exe() -> std::io::Result<PathBuf> {
+pub(crate) fn bridge_exe() -> std::io::Result<PathBuf> {
     #[cfg(test)]
     if let Some(exe) = TEST_EXE.with(|e| e.borrow().clone()) { return Ok(exe); }
     #[cfg(test)]
@@ -2071,6 +2079,22 @@ pub(super) struct NativeTurn<'a> {
 }
 
 impl Aether {
+    /// Builds the default native system prompt for `engine` matching a live TUI saved chat's
+    /// Turn 1 capability flags, used by asynchronous CLI worker pre-warming.
+    #[cfg(not(test))]
+    pub(crate) fn default_native_system(&self, engine: &str) -> String {
+        let mut caps = self.rule_capabilities();
+        caps.ui = true;
+        if !self.is_chat_excluded() {
+            caps.purposes = true;
+        }
+        format!(
+            "{}\n{}",
+            crate::assistant::INFERENCE_MARKER,
+            native_tools::turn_rules_for_capabilities(engine, caps),
+        )
+    }
+
     /// Whether this resolved engine supports native tools over the MCP bridge.
     /// Always covers every supported engine (`claude`, `openai`, `agy`, `opencode`, `anthropic-api`, `openai-api`, `deepseek`, `local`, compat).
     fn native_covers(&self, engine: &str) -> bool {
@@ -2207,7 +2231,7 @@ impl Aether {
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
         let mut mending = None;
         let mut sent_on = None;
-        let mut carry_session: Option<String> = None;
+        let mut carry_session: Option<(String, bool)> = None;
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
@@ -2269,8 +2293,12 @@ impl Aether {
             let (mut binding, console_system) = if !can_bind {
                 (None, None)
             } else if attempt > 0 {
-                let cont = carry_session.as_deref().and_then(|id| {
-                    self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, extra_system_hash, id)
+                let cont = carry_session.as_ref().and_then(|(id, from_console)| {
+                    let mut bound = self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, extra_system_hash, id)?;
+                    if *from_console {
+                        Arc::get_mut(&mut bound.session).expect("fresh continuation session").console_resumable = true;
+                    }
+                    Some(bound)
                 });
                 (cont, None)
             } else {

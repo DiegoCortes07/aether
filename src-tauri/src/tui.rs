@@ -284,7 +284,21 @@ fn say_away(panel: &mut Panel, watch: &mut away::Watch, board: &Board) -> bool {
 /// (no database, unreadable database, no session data). The rest of the terminal works either way.
 fn chat_panel(session: &impl Stop) -> Panel {
     if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
-        return assistant::open_with_feed(&root, parts, session.chat_feed()).map_or_else(Panel::unavailable, Panel::open);
+        return assistant::open_with_feed(&root, parts, session.chat_feed()).map_or_else(Panel::unavailable, |chat| {
+            #[cfg(not(test))]
+            {
+                let aether = chat.backend.aether.clone();
+                let assistant_ref = chat.backend.assistant.clone();
+                let _ = std::thread::Builder::new().name("aether-cli-prewarm".into()).spawn(move || {
+                    let bridge_exe = crate::aether::native_turn::bridge_exe().ok();
+                    assistant_ref.prewarm_active_cli(
+                        |engine| aether.default_native_system(engine),
+                        bridge_exe,
+                    );
+                });
+            }
+            Panel::open(chat)
+        });
     }
     let _ = session;
     Panel::no_session()

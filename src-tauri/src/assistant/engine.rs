@@ -464,6 +464,56 @@ impl Assistant {
     pub fn complete_engine(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         self.engine_snapshot().complete(prompt, stop, sticky)
     }
+
+    /// Best-effort, zero-quota standby pre-warm for the single currently active CLI engine
+    /// (`openai`, `claude`, `agy`, or `opencode`). Strictly a no-op under `#[cfg(test)]` and
+    /// for direct API engines.
+    pub(crate) fn prewarm_active_cli(
+        &self,
+        system_for_engine: impl FnOnce(&str) -> String,
+        bridge_exe: Option<std::path::PathBuf>,
+    ) {
+        #[cfg(test)]
+        {
+            let _ = (system_for_engine, bridge_exe);
+        }
+        #[cfg(not(test))]
+        {
+            match self.engine_info().effective {
+                "openai" => {
+                    if let Some(exe) = bridge_exe {
+                        crate::assistant_codex_native::prewarm_codex_worker(exe);
+                    }
+                }
+                "claude" => {
+                    if let Some(exe) = bridge_exe {
+                        let model = self.engine_model("claude");
+                        let effort = self.memory.lock().unwrap().as_ref()
+                            .and_then(|m| m.engine_efforts().remove("claude"))
+                            .or_else(|| turn_effort("claude", &model).map(str::to_owned));
+                        let system = system_for_engine("claude");
+                        crate::assistant_claude_native::prewarm_claude_worker(exe, model, effort, system);
+                    }
+                }
+                "agy" => {
+                    if let Some(exe) = bridge_exe {
+                        let host = availability::Host::current();
+                        if availability::agy(&host) == availability::Availability::Ready {
+                            crate::assistant_agy::AgyProvider::detect().prewarm(exe);
+                        }
+                    }
+                }
+                "opencode" => {
+                    let model = self.engine_model("opencode");
+                    if !model.is_empty() {
+                        let system = system_for_engine("opencode");
+                        crate::assistant_opencode_native::prewarm_opencode_worker(model, system, bridge_exe);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Owned by one turn; sticky success changes the first attempt, never the frozen fallback policy.
