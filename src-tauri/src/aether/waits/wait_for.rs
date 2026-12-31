@@ -1,6 +1,6 @@
 //! `wait_for`: a wait the model leaves behind, which is what makes «te aviso cuando conteste» true. It looks at an agent or
 //! at the clock from a thread of its own, it is one more row of `/processes`, where the user stops it, and its news come
-//! back like the end of any job (`Aether::arrive`). A message that reaches an agent leaves one too (`await_answer`). It
+//! back like the end of any job (`Aether::arrive`). A message can leave one for a requested reply (`await_answer`). It
 //! only looks: it writes in no terminal and answers nothing.
 use super::{count, Origin, State};
 use crate::aether::changes::in_turn;
@@ -407,6 +407,15 @@ impl Aether {
             return Err("en esta ventana ningún turno se abre solo: el resultado de lo que quede en marcha se dice en el chat y lo lees con el siguiente mensaje del usuario. No prometas volver por tu cuenta".into());
         }
         let (named, minutes) = (text(args, "agent"), minutes(args)?);
+        let origin = self.origin();
+        let unasked = self.waits.unasked();
+        if !unasked && !named.is_empty() && origin.follow_up.timer && !origin.follows_agent() {
+            return Err("el usuario pidió una revisión por tiempo, no un aviso al responder el agente. Usa solo minutes con el plazo solicitado".into());
+        }
+        let requested = if named.is_empty() { origin.follow_up.timer } else { origin.follows_agent() };
+        if unasked || !requested {
+            return Err("el usuario no pidió este seguimiento. No programes consultas ni prometas volver; responde solo a lo que pidió".into());
+        }
         // What a web page says must not come back later as the model's own plan.
         let note = if self.web_tainted() { String::new() } else { clean(&text(args, "then"), NOTE_CHARS) };
         let agent = if named.is_empty() { None } else { Some(self.waited_agent(&named)?) };
@@ -419,7 +428,7 @@ impl Aether {
             (_, minutes, _) => minutes.unwrap_or(AGENT_MINUTES),
         };
         let whom = agent.as_ref().map(|agent| agent.label.clone());
-        let id = self.leave_wait(self.origin(), agent, minutes, &note, None)?;
+        let id = self.leave_wait(origin, agent, minutes, &note, None)?;
         let about = whom.clone().unwrap_or_else(|| format!("{minutes} min"));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: format!("{id} · {about}") });
         let left = match whom {
@@ -445,7 +454,7 @@ impl Aether {
     /// A message of the chat `origin` reached the agent of the terminal `hosted` at `sent_ms`: what it answers brings the
     /// model back. The words that say so, or nothing where no such turn would come, and then nothing is promised.
     pub(in crate::aether) fn await_answer(&self, origin: Origin, hosted: &str, sent_ms: u64) -> Option<String> {
-        if !self.goes_on_alone() { return None; }
+        if !origin.follows_agent() || !self.goes_on_alone() { return None; }
         let agent = Agent::in_terminal(&terminals(self)?, hosted.strip_prefix("t-").unwrap_or(hosted))?;
         let id = self.leave_wait(origin, Some(agent), AGENT_MINUTES, "", Some(sent_ms)).ok()?;
         Some(format!("Espero su respuesta ({id}) y sigo aquí en cuanto llegue."))

@@ -25,9 +25,9 @@ pub(super) fn nudge(up: bool) -> String {
         ("nothing is running that would bring you back", "only advises, explains or waits for their yes")
     };
     format!("Your last answer, which the user has already read, seems to say that you will come back or go on working by yourself, and {what}. \
-        If it does say so, do one of these now: find out what it announced, if these tools can, and tell them; call wait_for (an agent's session, \
-        or a number of minutes) and say in one sentence what you wait for; or say plainly that you are not waiting for anything and what they \
-        have to do to continue. If it {fine}, answer just {NOTHING}. Do not repeat that answer nor anything you already did.")
+        If so, correct the promise plainly. Only check what the user asked to know now. Only call wait_for for a future check they explicitly requested; \
+        never because you dispatched an agent or promised an update. If accepted, say what you wait for. Otherwise say you are not waiting. \
+        If it {fine}, answer just {NOTHING}. Do not repeat that answer nor anything you already did.")
 }
 
 /// What the model answers then when there is nothing to add.

@@ -46,10 +46,9 @@ impl Aether {
         // Configuration only. A health check would introduce I/O and a live
         // client can still report unavailable; memory_status is diagnostic.
         let engram = self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        // Without a terminal chat nothing opens a turn by itself, so there is nothing to wait with.
-        let alone = self.goes_on_alone();
+        let requested_wait = self.goes_on_alone() && self.waits.can_wait(self.conversation_key().as_ref());
         move |name| gate.advertises(name) && web(name) && match name {
-            waits::wait_for::TOOL => alone,
+            waits::wait_for::TOOL => requested_wait,
             chat_history::TOOL => history,
             "conversation_recall" => recall,
             purpose::TOOL | purpose::RECORD_TOOL => purposes,

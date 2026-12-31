@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+mod request;
 pub(super) mod wait_for;
+use request::FollowUp;
 
 /// Turns opened here in a row while the user writes nothing. Past them only the lines of text go on arriving.
 const MAX_ALONE: u32 = 12;
@@ -48,6 +50,7 @@ pub(super) const WAKE: &str = "[AETHER: el usuario no ha escrito nada nuevo. Est
 pub(super) struct Origin {
     conversation: Option<String>,
     request: String,
+    follow_up: FollowUp,
     project_followup: bool,
     /// `Chat::id`, which goes along when the conversation goes on under another name.
     chat: u64,
@@ -67,6 +70,11 @@ impl Origin {
     }
 
     pub(super) fn request(&self) -> &str { &self.request }
+
+    /// Decided at dispatch, not when the delivery thread eventually reaches the agent.
+    pub(super) fn follows_agent(&self) -> bool { self.follow_up.reply }
+
+    pub(super) fn follows_updates(&self) -> bool { self.follow_up.ongoing }
 
     /// The same place, for something the user asked for in other words than their last ones.
     pub(super) fn about(self, request: &str) -> Self { Self { request: line(request, REQUEST_CHARS), ..self } }
@@ -109,6 +117,7 @@ struct Chat {
     id: u64,
     /// What the conversation is about, in one line: the user's last request, or the one a turn opened here went on with.
     asked: String,
+    follow_up: FollowUp,
     arrived: Vec<Arrival>,
     /// Turns opened here since the user last wrote.
     alone: u32,
@@ -210,9 +219,14 @@ impl State {
         let chat = book.chat(conversation);
         chat.alone = 0;
         match (choice, said) {
-            (Some(label), _) => chat.asked = line(&format!("{} {label}", chat.asked), REQUEST_CHARS),
+            (Some(label), _) => {
+                chat.asked = line(&format!("{} {label}", chat.asked), REQUEST_CHARS);
+                chat.follow_up = FollowUp::requested(&chat.asked);
+            }
             (None, Some(said)) if matches!(protocol::parse_answer(said), protocol::Answer::Other) => {
-                chat.asked = line(&questionnaire::chosen(said), REQUEST_CHARS);
+                let request = questionnaire::chosen(said);
+                chat.follow_up = FollowUp::requested(&request);
+                chat.asked = line(&request, REQUEST_CHARS);
             }
             _ => {}
         }
@@ -224,7 +238,7 @@ impl State {
         let stopped = book.stopped;
         let chat = book.chat(conversation);
         Origin {
-            conversation: conversation.cloned(), request: chat.asked.clone(), project_followup: false,
+            conversation: conversation.cloned(), request: chat.asked.clone(), follow_up: chat.follow_up, project_followup: false,
             chat: chat.id, stopped, forgotten: chat.forgotten, undone: chat.undone, _live: chat.live.clone(),
         }
     }
@@ -242,6 +256,12 @@ impl State {
 
     /// Whether the news of `origin` may still open a turn.
     fn stands(&self, origin: &Origin) -> bool { self.book().open(origin).is_some() }
+
+    /// A status question still has read tools, but does not offer a way to schedule another turn.
+    pub(super) fn can_wait(&self, conversation: Option<&String>) -> bool {
+        !self.unasked() && self.book().chats.get(&conversation.cloned())
+            .is_some_and(|chat| chat.follow_up.reply || chat.follow_up.timer)
+    }
 
     /// Whether the model will be back in this conversation by itself: a job of it still runs, or its news wait for their turn.
     pub(super) fn following(&self, conversation: Option<&String>) -> bool {
@@ -315,6 +335,8 @@ impl State {
         let taken = chat.arrived.iter().take(PER_TURN).take_while(|a| a.launch.is_none()).count().max(1);
         let arrivals: Vec<Arrival> = chat.arrived.drain(..taken).collect();
         chat.alone += 1;
+        // The arrival can finish a requested check, never commission the next one.
+        chat.follow_up = FollowUp::default();
         // What this turn leaves running, and the «sí» to a card of its own, belong to the same request.
         if let Some(request) = arrivals.iter().rev().map(|arrival| &arrival.request).find(|request| !request.is_empty()) {
             chat.asked = request.clone();
@@ -328,6 +350,7 @@ impl State {
         book.stopped += 1;
         for chat in book.chats.values_mut() {
             chat.arrived.clear();
+            chat.follow_up = FollowUp::default();
             chat.live = Arc::default();
             chat.up = Arc::default();
         }
@@ -346,6 +369,7 @@ impl State {
         let chat = book.chat(conversation);
         chat.undone += 1;
         chat.asked.clear();
+        chat.follow_up = FollowUp::default();
         chat.arrived.retain(|a| a.launch.is_none());
         for arrival in &mut chat.arrived { arrival.request.clear(); }
     }

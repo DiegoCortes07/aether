@@ -498,7 +498,7 @@ impl TurnTools {
             }),
             json!({
                 "name": WAIT_FOR,
-                "description": "Deja en marcha una espera real antes de decir que quedas pendiente: de un agente (agent), de un rato (minutes) o de las dos cosas. Vuelve enseguida; termina tu respuesta con normalidad y el usuario sigue conversando. Cuando el agente cierre su turno, pregunte, falle o termine, o pase el tiempo, este chat te abre un turno solo con lo que llegó y sigues con la petición. No hace falta para lo que este chat inicia: procesos, operaciones en segundo plano, misiones, tareas en la nube y mensajes a un agente ya te devuelven el turno al terminar o al contestar. Sin nada de eso en marcha, no digas que vas a esperar, vigilar ni avisar.",
+                "description": "Solo si el usuario pide expresamente un aviso futuro: espera la respuesta de un agente (agent) o el plazo solicitado (minutes). No se usa por despachar, para consultar el estado actual ni para repetir una espera. No dupliques un aviso ya confirmado. Vuelve enseguida; si se acepta, termina tu respuesta. Las noticias o el vencimiento abren un turno para cumplir solo lo pedido.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

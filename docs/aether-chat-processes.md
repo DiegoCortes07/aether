@@ -53,18 +53,20 @@ Si confirmaste un trabajo local desde el chat, su respuesta conserva las herrami
 
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
-Lo mismo pasa con todo lo que el chat deja en marcha:
+**Despachar un agente no activa el seguimiento.** Puedes ver su actividad en la interfaz. Si preguntas «¿cómo va?», Aether consulta lo que pediste una vez, sin programar otra revisión. Para recibir noticias más adelante, pide «avísame cuando termine» o «revisa el avance en cinco minutos». Esto no cambia las mediciones que le encargaste al propio agente.
+
+Estos son los casos en que el chat puede continuar por sí solo:
 
 | Quedó en marcha… | El modelo vuelve cuando… |
 |---|---|
-| Un mensaje a un agente, o la primera tarea de uno nuevo | contesta, pregunta, falla o termina; a los 120 minutos como tarde. |
-| Una misión, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
+| Una tarea o mensaje **con aviso solicitado** | el agente contesta, pregunta, falla o termina; la espera de respuesta vence a los 120 minutos. |
+| Una misión **con seguimiento solicitado**, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
 | Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
 | Una integración o una publicación | termina, falla o queda bloqueada. |
 | «Avísame cuando termine #etiqueta» | el agente declara que terminó. |
 | Una espera del modelo | llegan noticias del agente o se cumple el tiempo, hasta 12 horas. |
 
-**La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Si su respuesta suena a que volverá y no hay nada en marcha, Aether se la devuelve una vez, sin mostrarlo: el modelo deja la espera, mira ya lo que anunció o te dice que no espera nada. Si la promesa era clara y sigue sin nada que la cumpla, la respuesta lo aclara. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice. Un trabajo en la nube sigue en su máquina: al volver, pregunta por él y el modelo lo retoma.
+**La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Una promesa del modelo no activa una espera por sí sola, ni se renueva automáticamente al vencer. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice. Un trabajo en la nube sigue en su máquina: al volver, pregunta por él y el modelo lo retoma.
 
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
 - **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet. Lo que sigue a tu «sí» a una de esas tarjetas también la pide. Lo que normalmente se hace sin tarjeta, como ocultar un agente o pausar un encargo, solo te lo propone.

@@ -1214,10 +1214,12 @@ impl Aether {
         let console = self.console_events.lock().unwrap().clone();
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        // Its news go to the chat that launched it. Only while its agent works are they something to wait for: held at
-        // rest, they would make a false «te aviso» of the model's look true (`waits::State::following`).
-        let awake = self.origin();
-        let rest = awake.resting();
+        // Every mission keeps its card, delivery checks and result. Only a requested follow-up
+        // counts as a reason for the model to come back (`waits::State::following`).
+        let origin = self.origin();
+        let ongoing = origin.follows_updates();
+        let rest = origin.resting();
+        let awake = origin.follows_agent().then_some(origin);
         let missions = self.missions.clone();
         let user_stops = self.mission_stops.clone();
         let settle = *self.settle.lock().unwrap();
@@ -1258,7 +1260,9 @@ impl Aether {
             };
             let mut last_card = card.clone();
             let mut running: Option<effective::Observed> = None;
-            let awake = std::cell::RefCell::new(Some(awake));
+            let awake = std::cell::RefCell::new(awake);
+            // Only “keep me posted” follows later turns in the same terminal.
+            let follow = || ongoing || awake.borrow().is_some();
             // `output` is what the model reads with the line, to go on from there; with `None` the line is all.
             let tell = |text: String, output: Option<&str>| {
                 // No mission starts without a store (`launch_mission_in_worktree`).
@@ -1269,7 +1273,7 @@ impl Aether {
             // What it belongs to decides what comes after it, and brings the model back with an end of its own.
             let is_led = || engine.upgrade().is_some_and(|aether| aether.comparison_leads(&m.id) || aether.pipeline_leads(&m.id) || aether.workbench_leads(&m.id));
             // Nor is there anything to go on with once the user stopped, discarded or integrated it.
-            let goes_on = |led: bool| !led && missions.lock().unwrap().iter().any(|x| x.request.id == m.id && x.hosted == hosted
+            let goes_on = |led: bool| follow() && !led && missions.lock().unwrap().iter().any(|x| x.request.id == m.id && x.hosted == hosted
                 && x.merged.is_none() && !x.discarded && !x.stopped_by_user());
             let settle_as = |why: String, failed: bool, verdict: Option<&watch::Settled>| {
                 if let Some(aether) = engine.upgrade() {
@@ -1383,7 +1387,7 @@ impl Aether {
                         }
                         drop(all);
                         // There is a result to wait for again.
-                        if told.is_none() { *awake.borrow_mut() = Some(rest.awake(&engine)); }
+                        if ongoing && told.is_none() { *awake.borrow_mut() = Some(rest.awake(&engine)); }
                     }
                 }
                 if seen.as_ref().is_some_and(|s| s.alive && s.idle_ms.is_some_and(|ms| ms < settle.active_ms))
@@ -1465,7 +1469,7 @@ impl Aether {
                 if !sent { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
                 // The report takes minutes of silence, and the model need not wait for it: it goes on as soon as the agent
                 // closes its turn. Until the agent works again nothing else brings it back, and the report is only a line.
-                if let Some((aether, id)) = engine.upgrade().zip(linked.as_deref()).filter(|_| told.is_none()) {
+                if let Some((aether, id)) = engine.upgrade().zip(linked.as_deref()).filter(|_| follow() && told.is_none()) {
                     let over = || {
                         let (now, still) = (now_ms(), |ms: Option<u64>| ms.is_some_and(|ms| ms >= settle.active_ms));
                         let row = sessions().iter().find(|r| r.id == id);
@@ -1527,7 +1531,9 @@ impl Aether {
                             let why = watch::Settled::Idle.describe();
                             card.warning = Some(why.clone());
                             publish_card(&card, &mut last_card);
-                            say(format!("Misión «{}» con {}: {why}. Sigo pendiente de su resultado.", m.plan.slug, clean(&m.label, 40)));
+                            if ongoing {
+                                say(format!("Misión «{}» con {}: {why}. Sigo pendiente de su resultado.", m.plan.slug, clean(&m.label, 40)));
+                            }
                             continue;
                         }
                         Some(verdict) => {
