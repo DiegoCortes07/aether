@@ -13,4 +13,6 @@ La carpeta debe estar permitida y el padre del archivo debe existir ya dentro de
 
 ## Deshacer
 
-`/undo` elimina un archivo creado por Aether únicamente si el contenido sigue igual y el archivo continúa sin seguimiento en Git. Si alguien lo modificó, lo preparó o lo confirmó en Git, Aether conserva el archivo y el intercambio para evitar borrar trabajo ajeno.
+`/undo` elimina un archivo creado por Aether únicamente si la ruta sigue apuntando al mismo sitio, el contenido sigue igual y el archivo continúa sin seguimiento en Git. Si alguien lo modificó, lo preparó o lo confirmó en Git, Aether conserva el archivo y el intercambio para evitar borrar trabajo ajeno.
+
+Mientras no lo añadas a Git, el archivo que creó Aether figura en el resumen de cambios del chat. Otros archivos tuyos sin seguimiento quedan fuera. Si la ruta se preparó en Git mientras esperabas para confirmar, Aether no la vuelve a crear.

@@ -324,9 +324,10 @@ pub(crate) fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = parent.join(format!(".aether-new-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
+    let mut file = options.open(&tmp).map_err(|e| format!("no se pudo crear archivo temporal: {e}"))?;
     let result = (|| {
-        let mut file = options.open(&tmp).map_err(|e| format!("no se pudo crear archivo temporal: {e}"))?;
         file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("no se pudo completar el archivo nuevo: {e}"))?;
+        drop(file);
         std::fs::hard_link(&tmp, path).map_err(|e| format!("no se pudo crear el archivo nuevo sin reemplazarlo: {e}"))
     })();
     let _ = std::fs::remove_file(&tmp);

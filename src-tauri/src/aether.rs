@@ -7393,12 +7393,13 @@ impl Aether {
             .checkpoint_store()
             .ok_or_else(|| "no hay almacenamiento de checkpoints; no se escribió nada".to_owned())?;
         if let Some(content) = &e.new_content {
+            let parent = e.project.join(e.rel_path.parent().ok_or("falta la carpeta del archivo nuevo")?);
+            let _pin = workspace::protect_existing_directory(&parent)?;
             if std::fs::symlink_metadata(&e.canon_path).is_ok() {
                 return Err(format!("{} ({})", edit::Reason::ChangedSinceProposal.code(), edit::Reason::ChangedSinceProposal.message()));
             }
             let (path, rel) = edit::paths::validate_new_file_with_rel(&e.project, &e.rel_path).map_err(|r| format!("{} ({})", r.code(), r.message()))?;
             if path != e.canon_path || rel != e.rel_path { return Err("changed_since_proposal: la ruta del archivo nuevo cambió".into()); }
-            let store = self.checkpoint_store().ok_or_else(|| "no hay almacenamiento de checkpoints; no se escribió nada".to_owned())?;
             let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(e.turn_id);
             let hash_after = edit::checkpoint::hash_bytes(&*self.runner, &e.project, content.as_bytes())?;
             store.record_created_file_tracked(&*self.runner, &e.project, &e.conversation, turn_id, &e.rel_path, hash_after)?;

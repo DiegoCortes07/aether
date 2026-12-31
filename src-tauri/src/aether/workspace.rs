@@ -871,7 +871,13 @@ pub(crate) fn unchanged_path(path: &Path) -> bool {
     real_path(path).is_ok_and(|real| norm(&real) == norm(path))
 }
 
-fn protect_root(root: &Path) -> Result<Vec<std::fs::File>, String> {
+/// Like project creation, but never recreate a directory while applying
+/// a checkpoint or undoing a file creation.
+pub(super) fn protect_existing_directory(root: &Path) -> Result<Vec<std::fs::File>, String> {
+    protect_root(root, false)
+}
+
+fn protect_root(root: &Path, create: bool) -> Result<Vec<std::fs::File>, String> {
     if !root.is_absolute() { return Err("la raíz debe ser absoluta".into()); }
     let mut handles = Vec::new();
     let mut current = PathBuf::new();
@@ -879,7 +885,7 @@ fn protect_root(root: &Path) -> Result<Vec<std::fs::File>, String> {
         current.push(component.as_os_str());
         // A Windows drive prefix alone is not a directory yet.
         if !current.has_root() { continue; }
-        if !current.exists() {
+        if create && !current.exists() {
             std::fs::create_dir(&current).map_err(|_| "no se pudo crear la carpeta raíz".to_owned())?;
         }
         pin_directory(&current, &mut handles)?;
@@ -901,7 +907,7 @@ pub fn create_project_with(runner: &dyn Runner, root: &str, name: &str, descript
     valid_name(name)?;
     let root_path = Path::new(root);
     let existed = root_path.exists();
-    let mut guards = protect_root(root_path)?;
+    let mut guards = protect_root(root_path, true)?;
     let dir = root_path.join(name);
     if dir.exists() { return Err(format!("ya existe «{name}» en esa carpeta; no lo toco")); }
     let undo_root = || {

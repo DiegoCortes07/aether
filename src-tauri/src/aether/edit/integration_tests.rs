@@ -969,6 +969,67 @@ fn write_file_creates_a_new_file_and_undo_never_overwrites_an_external_change() 
 }
 
 #[test]
+fn write_file_rechecks_git_ownership_when_accepted() {
+    let rig = setup_rig(&[], true);
+    let path = rig.repo.join("report.txt");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"report.txt", "content":"generated\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea report.txt").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    std::fs::write(&path, b"user version\n").unwrap();
+    run_git(&rig.repo, &["add", "--", "report.txt"]);
+    std::fs::rename(&path, rig.root.join("user.txt")).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(!path.exists(), "a staged file missing from disk is not a new file");
+    assert_eq!(std::fs::read(rig.root.join("user.txt")).unwrap(), b"user version\n");
+}
+
+#[test]
+fn write_file_counts_only_its_own_pending_creation_in_the_project() {
+    let rig = setup_rig(&[], true);
+    std::fs::write(rig.repo.join("personal.txt"), b"unrelated\n").unwrap();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"report.txt", "content":"first\nsecond\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea report.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    let store = rig.aether.checkpoint_store().unwrap();
+    let ledger = store.reconstruct_ledger(&SystemRunner, &rig.repo, "tui");
+    assert_eq!(ledger.files.len(), 1);
+    assert_eq!(ledger.files.get(Path::new("report.txt")), Some(&2));
+    let diff = store.pending_diff(&SystemRunner, "tui", &rig.repo).unwrap().unwrap();
+    assert!(diff.contains("report.txt") && diff.contains("+first") && !diff.contains("unrelated"), "{diff}");
+    run_git(&rig.repo, &["add", "--", "report.txt"]);
+    assert!(store.reconstruct_ledger(&SystemRunner, &rig.repo, "tui").files.is_empty());
+    assert!(rig.aether.undo_exchange_with_files().is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn write_file_undo_cannot_remove_a_different_file_through_a_replaced_parent() {
+    let rig = setup_rig(&[], true);
+    let sub = rig.repo.join("reports");
+    let other = rig.root.join("other");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"reports/report.txt", "content":"same text\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea reports/report.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    assert_eq!(std::fs::read(sub.join("report.txt")).unwrap(), b"same text\n");
+    std::fs::rename(&sub, rig.root.join("original")).unwrap();
+    std::fs::write(other.join("report.txt"), b"same text\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, &sub).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(&sub).arg(&other).status().unwrap().success());
+    let result = rig.aether.undo_exchange_with_files();
+    assert!(other.join("report.txt").is_file() && result.is_err());
+}
+
+#[test]
 fn write_file_undo_preserves_a_new_file_once_git_tracks_it() {
     let rig = setup_rig(&[], true);
     let path = rig.repo.join("kept.txt");

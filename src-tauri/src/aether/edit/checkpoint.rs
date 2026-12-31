@@ -235,7 +235,25 @@ impl CheckpointStore {
         hash_before: String,
         hash_after: String,
     ) -> Result<Option<String>, String> {
+        self.record_file(project, conversation, turn_id, rel_path, Some(original_bytes), hash_before, hash_after)
+    }
+
+    pub(crate) fn record_created_file_tracked(&self, runner: &dyn Runner, project: &Path, conversation: &str,
+        turn_id: i64, rel_path: &Path, hash_after: String) -> Result<(), String> {
+        // A path can be absent from disk yet staged, deleted or moved by the
+        // user while the confirmation was open. Absence alone is not ownership.
+        if file_is_tracked(runner, project, rel_path) != Some(false)
+            || git_modified_paths(runner, project)?.iter().any(|p| paths::same_rel_path(p, rel_path)) {
+            return Err("changed_since_proposal: la ruta del archivo nuevo tiene cambios en Git".into());
+        }
+        let empty = hash_bytes(runner, project, b"")?;
+        self.record_file(project, conversation, turn_id, rel_path, None, empty, hash_after).map(|_| ())
+    }
+
+    fn record_file(&self, project: &Path, conversation: &str, turn_id: i64, rel_path: &Path,
+        original: Option<&[u8]>, hash_before: String, hash_after: String) -> Result<Option<String>, String> {
         let conv = sanitize_segment(conversation)?;
+        let original_bytes = original.unwrap_or_default();
         let turn_dir = self.turn_dir(conv, turn_id)?;
         std::fs::create_dir_all(&turn_dir)
             .map_err(|e| format!("no se pudo crear directorio de checkpoint: {e}"))?;
@@ -254,6 +272,9 @@ impl CheckpointStore {
             }
         };
 
+        if manifest.turn_id != turn_id || !paths::same_rel_path(Path::new(&manifest.project), project) {
+            return Err("el checkpoint pertenece a otro proyecto o turno".into());
+        }
         let key = norm_rel_key(paths::relative_to_project(project, rel_path));
         let mut prev_hash_after = None;
         if let Some(existing) = manifest
@@ -261,6 +282,9 @@ impl CheckpointStore {
             .iter_mut()
             .find(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key)))
         {
+            if original.is_none() || existing.created {
+                return Err("ya existe un checkpoint para el archivo nuevo".into());
+            }
             prev_hash_after = Some(existing.hash_after.clone());
             existing.hash_after = hash_after;
         } else {
@@ -292,7 +316,7 @@ impl CheckpointStore {
                 backup: backup_name,
                 hash_before,
                 hash_after,
-                created: false,
+                created: original.is_none(),
             });
         }
 
@@ -302,32 +326,6 @@ impl CheckpointStore {
 
         self.prune_old_turns(conv);
         Ok(prev_hash_after)
-    }
-
-    pub(crate) fn record_created_file_tracked(&self, runner: &dyn Runner, project: &Path, conversation: &str, turn_id: i64, rel_path: &Path, hash_after: String) -> Result<(), String> {
-        let conv = sanitize_segment(conversation)?;
-        let turn_dir = self.turn_dir(conv, turn_id)?;
-        std::fs::create_dir_all(&turn_dir).map_err(|e| format!("no se pudo crear directorio de checkpoint: {e}"))?;
-        let manifest_path = turn_dir.join("manifest.json");
-        let mut manifest = if manifest_path.exists() {
-            let raw = std::fs::read_to_string(&manifest_path).map_err(|e| format!("no se pudo leer manifest de checkpoint: {e}"))?;
-            serde_json::from_str::<Manifest>(&raw).map_err(|e| format!("manifest de checkpoint corrupto: {e}"))?
-        } else {
-            Manifest { turn_id, project: project.to_string_lossy().into_owned(), files: Vec::new() }
-        };
-        let key = norm_rel_key(paths::relative_to_project(project, rel_path));
-        if manifest.files.iter().any(|entry| paths::same_rel_path(Path::new(&entry.path), Path::new(&key))) {
-            return Err("ya existe un checkpoint para el archivo nuevo".into());
-        }
-        if manifest.files.len() >= MAX_FILES_PER_TURN { return Err(format!("el checkpoint excede el límite de {MAX_FILES_PER_TURN} archivos por turno")); }
-        let backup = format!("file_{}.bak", manifest.files.len());
-        patch::write_atomic(&turn_dir.join(&backup), b"")?;
-        let hash_before = hash_bytes(runner, project, b"")?;
-        manifest.files.push(ManifestEntry { path: key, backup, hash_before, hash_after, created: true });
-        let json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("no se pudo serializar manifest de checkpoint: {e}"))?;
-        patch::write_atomic(&manifest_path, json.as_bytes())?;
-        self.prune_old_turns(conv);
-        Ok(())
     }
 
     pub(crate) fn revert_entry(
@@ -464,6 +462,12 @@ impl CheckpointStore {
         let dirty = git_modified_paths(runner, project)?;
         candidates.retain(|(_, _, f)| {
             let path = Path::new(&f.path);
+            // An empty backup is not a tracked baseline to restore before
+            // dispatch. Only the diff viewer may use it for a new file.
+            if f.created {
+                return owned.is_some_and(|files| files.iter().any(|p| paths::same_rel_path(p, path)))
+                    && creation_owned(runner, project, path);
+            }
             dirty.iter().any(|p| paths::same_rel_path(p, path))
                 && owned.is_none_or(|files| files.iter().any(|p| paths::same_rel_path(p, path)))
         });
@@ -514,14 +518,7 @@ impl CheckpointStore {
         let mut externally_modified = Vec::new();
         let mut files = Vec::with_capacity(manifest.files.len());
         for entry in &manifest.files {
-            let rel = Path::new(&entry.path);
-            let abs = project.join(rel);
-            let current_hash = if abs.is_file() {
-                hash_file(runner, &project, rel).ok()
-            } else {
-                None
-            };
-            if current_hash.as_deref() != Some(entry.hash_after.as_str()) || (entry.created && file_is_tracked(runner, &project, rel) != Some(false)) {
+            if !still_owned(runner, &project, entry) {
                 externally_modified.push(PathBuf::from(&entry.path));
             }
             files.push(PathBuf::from(&entry.path));
@@ -553,14 +550,7 @@ impl CheckpointStore {
         let project = PathBuf::from(&manifest.project);
         let mut externally_modified = Vec::new();
         for entry in &manifest.files {
-            let rel = Path::new(&entry.path);
-            let abs = project.join(rel);
-            let current_hash = if abs.is_file() {
-                hash_file(runner, &project, rel).ok()
-            } else {
-                None
-            };
-            if current_hash.as_deref() != Some(entry.hash_after.as_str()) || (entry.created && file_is_tracked(runner, &project, rel) != Some(false)) {
+            if !still_owned(runner, &project, entry) {
                 externally_modified.push(PathBuf::from(&entry.path));
             }
         }
@@ -572,8 +562,12 @@ impl CheckpointStore {
         for entry in &manifest.files {
             let target = project.join(&entry.path);
             if entry.created {
-                if hash_file(runner, &project, Path::new(&entry.path)).ok().as_deref() != Some(entry.hash_after.as_str()) || file_is_tracked(runner, &project, Path::new(&entry.path)) != Some(false) {
-                    return Err(RestoreError::ExternallyModified(vec![PathBuf::from(&entry.path)]));
+                let rel = Path::new(&entry.path);
+                let changed = || RestoreError::ExternallyModified(vec![rel.to_path_buf()]);
+                let parent = target.parent().ok_or_else(changed)?;
+                let _pin = crate::aether::workspace::protect_existing_directory(parent).map_err(|_| changed())?;
+                if !still_owned(runner, &project, entry) {
+                    return Err(changed());
                 }
                 std::fs::remove_file(&target).map_err(|e| RestoreError::Io(format!("no se pudo quitar {}: {e}", entry.path)))?;
             } else {
@@ -621,6 +615,7 @@ impl CheckpointStore {
             rel: PathBuf,
             earliest_backup: PathBuf,
             latest_hash_after: String,
+            created: bool,
         }
         let mut tracked: Vec<TrackedFile> = Vec::new();
         for (_, turn_dir) in turns {
@@ -636,16 +631,21 @@ impl CheckpointStore {
             }
             for entry in manifest.files {
                 let rel = PathBuf::from(&entry.path);
+                // Git status deliberately ignores unrelated untracked files.
+                // Recognize only our own, still untracked, exact creation.
+                if entry.created && !creation_owned(runner, project, &rel) { continue; }
                 if let Some(existing) = tracked
                     .iter_mut()
                     .find(|t| paths::same_rel_path(&t.rel, &rel))
                 {
                     existing.latest_hash_after = entry.hash_after;
+                    existing.created = entry.created;
                 } else {
                     tracked.push(TrackedFile {
                         rel,
                         earliest_backup: turn_dir.join(&entry.backup),
                         latest_hash_after: entry.hash_after,
+                        created: entry.created,
                     });
                 }
             }
@@ -659,7 +659,7 @@ impl CheckpointStore {
             return ledger;
         };
         for item in tracked {
-            if !dirty_paths
+            if !item.created && !dirty_paths
                 .iter()
                 .any(|d| paths::same_rel_path(d, &item.rel))
             {
@@ -681,6 +681,7 @@ impl CheckpointStore {
                 strip_bom(&backup_raw),
                 strip_bom(&current_raw),
             );
+            let changed = if item.created { changed.max(1) } else { changed };
             if changed > 0 {
                 ledger.record(item.rel, changed);
             }
@@ -746,8 +747,26 @@ impl CheckpointStore {
     }
 }
 
+/// Creation is tied to the original plain file *and* its location. A
+/// junction replaced after a write must not redirect a read or an undo.
+fn creation_owned(runner: &dyn Runner, project: &Path, rel: &Path) -> bool {
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) { return false; }
+    let target = project.join(rel);
+    paths::validate_existing_file_with_rel(project, rel).is_ok_and(|(actual, inside)|
+        paths::same_rel_path(&actual, &target) && paths::same_rel_path(&inside, rel))
+        && std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES_PER_TURN)
+        && file_is_tracked(runner, project, rel) == Some(false)
+}
+
+fn still_owned(runner: &dyn Runner, project: &Path, entry: &ManifestEntry) -> bool {
+    let rel = Path::new(&entry.path);
+    (!entry.created || creation_owned(runner, project, rel))
+        && project.join(rel).is_file()
+        && hash_file(runner, project, rel).ok().as_deref() == Some(entry.hash_after.as_str())
+}
+
 fn file_is_tracked(runner: &dyn Runner, project: &Path, rel: &Path) -> Option<bool> {
-    match runner.run("git", &["ls-files".into(), "--error-unmatch".into(), "--".into(), norm_rel_key(rel)], project) {
+    match runner.run("git", &["--literal-pathspecs".into(), "ls-files".into(), "--error-unmatch".into(), "--".into(), norm_rel_key(rel)], project) {
         Ok((0, _)) => Some(true),
         Ok((1, _)) => Some(false),
         _ => None,
