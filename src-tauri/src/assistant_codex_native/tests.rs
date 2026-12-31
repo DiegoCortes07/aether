@@ -450,7 +450,7 @@ fn logged_args(dir: &Tmp) -> Vec<Vec<String>> {
         .map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
-fn assert_read_only_isolation(args: &[String], ephemeral: bool) {
+fn assert_read_only_isolation(args: &[String], ephemeral: bool, console: bool) {
     assert!(args.windows(2).any(|a| a == ["-c", "features.memories=false"]));
     assert!(args.windows(2).any(|a| a[0] == "--sandbox" && a[1] == "read-only")
         || args.windows(2).any(|a| a[0] == "-c" && a[1] == "sandbox_mode='read-only'"), "{args:?}");
@@ -458,6 +458,11 @@ fn assert_read_only_isolation(args: &[String], ephemeral: bool) {
         assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}");
     }
     for feature in DISABLED_FEATURES {
+        if console && feature == "shell_tool" {
+            assert!(args.windows(2).any(|pair| pair == ["--enable", feature]));
+            assert!(!args.windows(2).any(|pair| pair == ["--disable", feature]));
+            continue;
+        }
         assert!(args.windows(2).any(|a| a[0] == "--disable" && a[1] == *feature), "missing disabled feature {feature}: {args:?}");
     }
     assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--cloud" | "--worktree" | "--dangerously-bypass-approvals-and-sandbox")));
@@ -494,8 +499,8 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
 
     let runs = logged_args(&dir);
     assert_eq!(runs.len(), 2, "a follow-up starts exactly one CLI invocation");
-    assert_read_only_isolation(&runs[0], false);
-    assert_read_only_isolation(&runs[1], false);
+    assert_read_only_isolation(&runs[0], false, false);
+    assert_read_only_isolation(&runs[1], false, false);
     assert!(!runs[0].iter().any(|a| a == "resume"));
     assert!(runs[1].windows(2).any(|a| a[0] == "resume" && a[1] == THREAD_ID), "resume is bound to the explicit UUID: {:?}", runs[1]);
     assert!(!runs[1].iter().any(|a| a == "--last" || a == ASSISTANT_ID));
@@ -507,6 +512,57 @@ fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
     let actual_cwds: Vec<_> = std::fs::read_to_string(dir.0.join("cwd.log")).unwrap().lines()
         .map(|cwd| std::path::PathBuf::from(cwd).canonicalize().unwrap()).collect();
     assert_eq!(actual_cwds, vec![expected_cwd.clone(), expected_cwd], "resume stays scoped to the runner workspace");
+}
+
+#[test]
+fn a_granted_chat_console_keeps_codex_read_only_and_accepts_its_native_workspace_command() {
+    // The fake CLI emits the same native command-execution item shape the runner
+    // must permit only for a chat carrying the host-granted workspace capability.
+    let (runner, dir) = fake("fs.appendFileSync(__dirname + '/argv.log', JSON.stringify(argv) + '\\n'); emit({type:'item.started',item:{id:'cmd1',type:'command_execution',command:'pwd',status:'in_progress'}}); emit({type:'item.completed',item:{id:'cmd1',type:'command_execution',command:'pwd',aggregated_output:'workspace',exit_code:0,status:'completed'}}); msg('m1','done'); done();");
+    let access = crate::aether::native_console::Access::fixture(runner.workspace.clone(), true);
+    let mut session = NativeSession::new(Some("3f6d1e5a-4b72-4e31-9c8a-1d0f7b6c5a43".into()));
+    session.console = Some(access.clone());
+    let req = request(&config(), 20, Duration::from_secs(20));
+
+    let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session)
+        .expect("the granted chat can use Codex's native read-only workspace command");
+
+    assert_eq!(answer.text, "done");
+    assert_eq!(session.observed(), None, "ephemeral console turns do not store a Codex thread id");
+    assert!(access.used(), "native command use suppresses replay of the grant");
+    let runs = logged_args(&dir);
+    assert_eq!(runs.len(), 1);
+    assert_read_only_isolation(&runs[0], true, true);
+    #[cfg(windows)]
+    assert!(runs[0].windows(2).any(|pair| pair == ["-c", "windows.sandbox=unelevated"]));
+    assert!(runs[0].windows(2).any(|arg| arg[0] == "-C" && arg[1] == runner.workspace.to_string_lossy().as_ref()), "Codex stays in the granted folder: {runs:?}");
+    assert!(!runs[0].iter().any(|arg| arg == "resume" || arg == "--last"), "console-enabled turns never reuse a persisted Codex session: {runs:?}");
+    assert!(!runs[0].iter().any(|arg| arg == "--approve-for-me" || arg == "--dangerously-bypass-approvals-and-sandbox"));
+}
+
+#[test]
+fn a_native_workspace_command_without_the_chat_console_grant_keeps_the_strict_refusal() {
+    let (runner, _dir) = fake("emit({type:'item.started',item:{id:'cmd1',type:'command_execution',command:'pwd',cwd:process.cwd(),status:'in_progress'}}); msg('m1','must not be accepted'); done();");
+    let session = NativeSession::new(None);
+    let req = request(&config(), 20, Duration::from_secs(20));
+
+    let error = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+
+    assert_eq!(error.code, "tool_use");
+}
+
+#[test]
+fn a_granted_chat_console_refuses_codex_commands_outside_its_exact_folder() {
+    let (runner, _dir) = fake("emit({type:'item.started',item:{id:'cmd1',type:'command_execution',command:'pwd',cwd:__dirname,status:'in_progress'}}); msg('m1','must not be accepted'); done();");
+    let access = crate::aether::native_console::Access::fixture(runner.workspace.parent().unwrap().to_path_buf(), true);
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let req = request(&config(), 20, Duration::from_secs(20));
+
+    let error = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+
+    assert_eq!(error.code, "tool_use");
+    assert!(access.used(), "an attempted native command consumes replay even when its cwd is outside the grant");
 }
 
 #[test]
@@ -631,7 +687,7 @@ fn each_image_is_one_image_flag_to_a_workspace_file_with_its_bytes_that_is_gone_
     assert!(left.is_empty(), "the image files go with the run: {left:?}");
     // Without images the command line is exactly what it was.
     let wall = Duration::from_secs(180);
-    assert_eq!(args_of(&runner.command_with_images("default", None, &config(), wall, &[], None, true).unwrap()), args_of(&runner.command("default", None, &config(), wall).unwrap()));
+    assert_eq!(args_of(&runner.command_with_images("default", None, &config(), wall, &[], &runner.workspace, None, true, false).unwrap()), args_of(&runner.command("default", None, &config(), wall).unwrap()));
     assert!(!args_of(&runner.command("default", None, &config(), wall).unwrap()).iter().any(|a| a.starts_with("--image")));
 }
 
