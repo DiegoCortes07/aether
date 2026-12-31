@@ -493,6 +493,10 @@ fn console_paths_are_canonical_and_platform_case_rules_do_not_escape_the_grant()
         let differently_cased = root.to_string_lossy().to_uppercase();
         let actual = scoped_existing_path(&root, &differently_cased).expect("Windows path comparison is case-insensitive after canonicalization");
         assert!(same_canonical_path(&actual, &root));
+        for denied in [r"\\?\UNC\server\share\x", r"\\.\C:\x", r"\\server\share\x", r"\\?\GLOBALROOT\Device\x"] {
+            assert!(scoped_existing_path(&root, denied).is_none(), "{denied}");
+        }
+        assert!(scoped_existing_path(&root, &format!(r"{differently_cased}\..\Cargo.toml")).is_none());
     }
 }
 

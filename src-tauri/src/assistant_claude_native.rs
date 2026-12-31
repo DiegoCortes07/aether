@@ -442,6 +442,15 @@ fn authorize_native_permission(
 fn scoped_existing_path(root: &Path, path: &str) -> Option<PathBuf> {
     let input = Path::new(path);
     if input.components().any(|part| matches!(part, std::path::Component::ParentDir)) { return None; }
+    // canonicalize() returns \\?\C:\... on Windows. Recognize only that local
+    // drive form for the network checks; keep the original path for both
+    // containment checks and the filesystem call.
+    #[cfg(windows)]
+    let path = match input.components().next() {
+        Some(std::path::Component::Prefix(p)) if input.is_absolute()
+            && matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)) => path.strip_prefix(r"\\?\")?,
+        _ => path,
+    };
     if path.replace('\\', "/").starts_with("//") { return None; }
     #[cfg(windows)]
     if path.as_bytes().get(1) == Some(&b':') && crate::terminal::sys::is_remote_drive(path.as_bytes()[0] as char) { return None; }
