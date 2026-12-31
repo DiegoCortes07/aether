@@ -16,7 +16,7 @@ pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 const INVALID_QUERY: &str = "Usa palabras clave públicas en texto plano (sin /, \\, =, %, comillas invertidas ni URLs; por ejemplo «HTTP 3» en lugar de «HTTP/3»), sin datos locales ni credenciales.";
-pub(super) const CANCELLED: &str = "La búsqueda web se canceló o el modo plan está activo.";
+pub(super) const CANCELLED: &str = "La búsqueda web se canceló o servicio de solo lectura.";
 
 pub(super) fn is_web_tool(name: &str) -> bool {
     matches!(name, TOOL | FETCH)
@@ -855,7 +855,7 @@ impl Aether {
 
     fn fetch_web<T>(&self, query: &str, target: &NativeSearch, present: impl FnOnce(NativeAnswer) -> Option<T>) -> Result<T, String> {
         self.state("investigando");
-        if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
+        if !web_research::active(&self.stop) || self.read_only_host() { return Err(CANCELLED.into()); }
         // The console already shows the query (`Stage::Web`), and a start of its own would outlive its result there.
         if self.console_events.lock().unwrap().is_none() {
             self.emit(AetherEvent::ToolStart {
@@ -864,7 +864,7 @@ impl Aether {
         }
         let found = |count| self.stage(stages::Stage::Results { provider: target.label.into(), count });
         let result = target.execute_telling(query, &self.stop, &found);
-        if !web_research::active(&self.stop) || self.plan_mode() { return Err(CANCELLED.into()); }
+        if !web_research::active(&self.stop) || self.read_only_host() { return Err(CANCELLED.into()); }
         // Only local classifications are allowed past the transport.
         if let Err(error) = &result {
             if web_research::fallback::transient(error) { return Err(session::TRANSIENT.into()); }

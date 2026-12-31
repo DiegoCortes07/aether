@@ -138,7 +138,7 @@ impl LocalCheck {
     }
 
     pub(super) fn consume(&self, aether: &Aether, project: &Path, command: &str) -> Result<(), String> {
-        if self.used.swap(true, Ordering::SeqCst) || aether.stop.load(Ordering::SeqCst) || aether.plan_mode()
+        if self.used.swap(true, Ordering::SeqCst) || aether.stop.load(Ordering::SeqCst) || aether.read_only_host()
             || command != self.command || binding(aether, project)? != (self.checkout.clone(), self.root.clone(), self.version)
         {
             return Err("La excepción local caducó, se usó o cambió el proyecto. Vuelve a pedirla por escrito.".into());

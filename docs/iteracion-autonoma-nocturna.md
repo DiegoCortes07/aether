@@ -141,7 +141,7 @@ Cada iteración sigue un bucle determinista gobernado por código Rust, donde el
 
 ### 6.1 Coordinador estrictamente limitado a decidir
 
-Para cerrar las fugas encontradas en el código actual (`mcp_call` sin confirmación en `plan_mode`, `git_status(fetch=true)`, `read_file` fuera de raíces, `integrate_agent_projects` generando código con el LLM, y Codex CLI conservando lecturas internas):
+Para cerrar las fugas encontradas en el código actual (`mcp_call` sin confirmación en un contexto de solo lectura, `git_status(fetch=true)`, `read_file` fuera de raíces, `integrate_agent_projects` generando código con el LLM, y Codex CLI conservando lecturas internas):
 
 - El coordinador mantiene el patrón ya existente en [`workbench/coordinator.rs`](../src-tauri/src/aether/workbench/coordinator.rs#L3-L9): **una llamada acotada sin herramientas (o con allowlist positiva mínima de consulta de informes)** que devuelve **JSON estricto validado por Rust**.
 - Se excluye explícitamente a **Codex CLI** como motor del coordinador mientras carezca de flag para deshabilitar sus herramientas internas de lectura ([`assistant_codex.rs`](../src-tauri/src/assistant_codex.rs#L8-L9)).

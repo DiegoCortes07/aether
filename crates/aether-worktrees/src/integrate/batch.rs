@@ -367,7 +367,7 @@ fn ensure_safe_path(root: &Path, path: &Path, file: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn resolve_marked_text(text: &str, branch: &str, file: &str, resolver: &mut ConflictResolver<'_>) -> Result<String, String> {
+pub(super) fn resolve_marked_text(text: &str, branch: &str, file: &str, resolver: &mut ConflictResolver<'_>) -> Result<String, String> {
     if text.contains('\0') { return Err(format!("{file} contiene bytes NUL")); }
     let crlf = text.contains("\r\n");
     let lines: Vec<&str> = text.split_inclusive('\n').collect();

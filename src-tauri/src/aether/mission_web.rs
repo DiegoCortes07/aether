@@ -130,7 +130,7 @@ impl Broker {
         let host: Arc<dyn ToolHost + Send + Sync> = Arc::new(MissionHost {
             allowed: Box::new({
                 let engine = engine.clone();
-                move || engine.upgrade().is_some_and(|a| Policy::Yes.effective(a.plan_mode()) == Policy::Yes)
+                move || engine.upgrade().is_some_and(|a| Policy::Yes.effective(a.read_only_host()) == Policy::Yes)
             }),
             search: configured_search_for(engine),
             fetch: configured_fetch(),

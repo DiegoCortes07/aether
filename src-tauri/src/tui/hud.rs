@@ -10,12 +10,12 @@
 //! carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether to
 //! redraw, and both are built from the same observer view.
 //!
-//! The status bar (`status_bar`) is that bar plus «PLAN» while plan mode is on (`Chat`) and the quotas that run low
+//! The status bar (`status_bar`) is that bar plus the quotas that run low
 //! (`HudModel::left`: the lowest share left of each provider's windows, as the quota panel reads it, and a DeepSeek
 //! balance that is spent). terminal-manager S14 had it say everything («proveedor · modelo · esfuerzo · tokens/cuota ·
 //! agentes · alertas»); tui-remodel S2 took back what another panel already says: the provider · model · effort is the
 //! AETHER panel's title, the hosted agents are rows of the radar, and a quota that does not run low is read in the quota
-//! panel. PLAN never gives way, like the pills; the quotas are the first to give way, then the sentence.
+//! panel. The quotas are the first to give way, then the sentence.
 use super::quota::{quota_model, Balance, Body, Quota};
 use crate::model::Agent;
 use crate::observer::status_view::ObserverFacts;
@@ -184,8 +184,6 @@ fn left_of(w: &UsageWindow, now_ms: u64) -> Option<u8> {
 /// What the status bar adds from AETHER's chat (terminal-manager S14, tui-remodel S2). The default adds nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Chat {
-    /// Plan mode is on: AETHER may only read.
-    pub(super) plan: bool,
     /// The profile of the autonomy in force for the selected project, when an automatic switch is on (`AUTO: dev`).
     pub(super) auto: Option<String>,
 }
@@ -197,8 +195,6 @@ pub(super) const CRITICAL_SHARE: u8 = 10;
 /// What the bar says before the shares that run low.
 const LOW_WORDS: &str = "cuota baja: ";
 
-/// The pill of plan mode (S14).
-pub(super) const PLAN: &str = "PLAN";
 
 /// What the status pill of the bar says. The words come from the fixed tables of `observer` (`badge`):
 /// only an exact known head maps to a signal, so nothing unknown is ever painted as live.
@@ -304,7 +300,7 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
     status_bar(model, stats, memory, &Chat::default(), width)
 }
 
-/// `bar` plus what `chat` says, in this order after the brand: «PLAN» (a pill that never gives way), the named
+/// `bar` plus what `chat` says, in this order after the brand: the named
 /// services, the sentence, the pills, then the quotas that run low (tui-remodel S2: one that does not is read in the
 /// quota panel, never here). A provider's lowest share left is named from `LOW_SHARE` percent down, in amber, and in
 /// ruby under `CRITICAL_SHARE`; a DeepSeek balance is named only once it is spent. What does not fit goes in this order:
@@ -313,14 +309,12 @@ pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<
     status_bar_with_edits(model, stats, memory, chat, false, None, width)
 }
 
-/// The pills of the modes in force, in the bar's order: PLAN or EDITA (plan mode wins), then the autonomy's profile.
+/// The pills of the modes in force: EDITA, then the autonomy's profile.
 /// Empty with none. «Riel · Órbita» has no bar and draws these alone, beside the engine over the chat: the observer's
 /// and Engram's states are not said there.
 pub(super) fn modes(chat: &Chat, edits: bool) -> Vec<Span<'static>> {
     let mut pills = Vec::new();
-    if chat.plan {
-        pills.push(theme::pill(PLAN, theme::LAVENDER));
-    } else if edits {
+    if edits {
         pills.push(theme::pill("EDITA", theme::LAVENDER));
     }
     if let Some(profile) = chat.auto.as_deref() {
@@ -329,7 +323,7 @@ pub(super) fn modes(chat: &Chat, edits: bool) -> Vec<Span<'static>> {
     pills
 }
 
-/// The bar's left part: the brand, PLAN or EDITA, and the observer's and Engram's chips when they are not well; whether
+/// The bar's left part: the brand, EDITA, and the observer's and Engram's chips when they are not well; whether
 /// the observer is well, and Engram's reading when it is not available.
 fn named(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: bool) -> (Vec<Span<'static>>, bool, Option<(&'static str, ratatui::style::Color)>) {
     let (signal, word, stale) = match model {

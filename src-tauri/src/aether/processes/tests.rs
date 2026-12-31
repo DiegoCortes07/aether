@@ -13,7 +13,7 @@ fn server_and_build_recipes_are_argv_not_shell_strings() {
     assert_eq!(Recipe::parse("npm run dev -- --port 5173").unwrap().args,
         ["run", "dev", "--", "--port", "5173"]);
     let http = Recipe::parse("python -m http.server 8080").unwrap();
-    assert_eq!(http.args, ["-I", "-m", "http.server", "8080", "--bind", "127.0.0.1"]);
+    assert_eq!(http.args, ["-I", "-u", "-m", "http.server", "8080", "--bind", "127.0.0.1"]);
     for bad in ["", "sh -c whoami", "npm run dev; rm foo", "npm run dev\nwhoami", "npm exec dev",
                 "npm run dev -- --host 0.0.0.0", "npm run dev -- --port 99999", "npm run preinstall",
                 "node -e alert()", "node ../server.js", "cargo build --config /etc/x", "python -c pass",
@@ -61,6 +61,94 @@ fn file_arguments_cannot_be_attached_to_unrelated_processes_or_used_as_flags() {
 }
 
 #[test]
+fn a_call_tells_whether_the_model_goes_on_with_the_process_or_leaves_it_alone() {
+    use serde_json::json;
+    let plain = Recipe::from_args(&json!({"command":"node server.js"})).unwrap();
+    assert!(!plain.leave);
+    for after in [json!("continue"), json!(null)] {
+        assert_eq!(Recipe::from_args(&json!({"command":"node server.js", "after":after})).unwrap(), plain);
+    }
+    let left = Recipe::from_args(&json!({"command":"node server.js", "after":"leave"})).unwrap();
+    assert!(left.leave && left != plain, "the choice is part of what is confirmed");
+    // Git takes it too: then only its line shows.
+    for args in [json!({"command":"git pull", "after":"leave"}), json!({"command":"git add", "paths":["one"], "after":"leave"})] {
+        assert!(Recipe::from_args(&args).unwrap().leave, "{args}");
+    }
+    for after in [json!("wait"), json!("Leave"), json!(""), json!(true), json!(["leave"])] {
+        let why = Recipe::from_args(&json!({"command":"node server.js", "after":after})).unwrap_err();
+        assert!(why.contains("continue") && why.contains("leave"), "{why}");
+    }
+}
+
+#[test]
+fn the_card_tells_when_the_model_comes_back_and_who_reads_the_output() {
+    use super::launch::afterwards;
+    const LOOKS: &str = "Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles.";
+    for kind in [Kind::Server, Kind::Build] {
+        assert_eq!(afterwards(kind, true, false).unwrap(), format!("Se queda en marcha y el chat solo muestra su estado. {LOOKS}"));
+        // The desktop's window: no turn opens by itself.
+        assert_eq!(afterwards(kind, false, false).unwrap(), LOOKS);
+    }
+    for (kind, when) in [(Kind::Server, "Cuando empiece a responder, o si se cae"), (Kind::Build, "Cuando termine")] {
+        assert_eq!(afterwards(kind, false, true).unwrap(),
+            format!("{when}, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste."));
+    }
+    for (leave, follows) in [(true, false), (false, false), (false, true)] {
+        assert_eq!(afterwards(Kind::Git, leave, follows), None);
+    }
+}
+
+#[test]
+fn a_server_that_answers_is_known_by_its_own_address_or_by_the_usual_words() {
+    const UP: &str = "ya está en marcha";
+    for (output, state) in [
+        ("\n  VITE v5.4.10  ready in 312 ms\n\n  ➜  Local:   http://localhost:5173/\n", "ya responde en http://localhost:5173"),
+        ("  \u{1b}[32m➜\u{1b}[39m  \u{1b}[1mLocal\u{1b}[22m:   \u{1b}[36mhttp://localhost:\u{1b}[1m5173\u{1b}[22m/\u{1b}[39m\r\n", "ya responde en http://localhost:5173"),
+        ("ready - started server on 0.0.0.0:3000, url: http://localhost:3000\n", "ya responde en http://localhost:3000"),
+        ("Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...\n", "ya responde en http://127.0.0.1:8000"),
+        ("      Now listening on: https://[::1]:7001\n", "ya responde en https://[::1]:7001"),
+        ("Server ready at http://localhost:4000/graphql.\n", "ya responde en http://localhost:4000/graphql"),
+        ("INFO  Accepting connections at http://localhost:3000\n", "ya responde en http://localhost:3000"),
+        ("\n> app@1.0.0 start\n> node server.js\n\n> Ready on http://localhost:3000\n", "ya responde en http://localhost:3000"),
+        ("Abre http://localhost:8888/?token=0123\n", "ya responde en http://localhost:8888"),
+        ("Atiende en 127.0.0.1:8080\n", "ya responde en 127.0.0.1:8080"),
+        ("\u{1b}[32mListening\u{1b}[0m and serving HTTP on :8080\n", UP),
+        ("Example app LISTENING on port 3000\n", UP),
+        ("  VITE v5.4.10  ready in 312 ms\n", UP),
+        ("Servidor corriendo en el puerto 3000\n", UP),
+        // Another service comes first, and the server's own line after it.
+        ("Connected to localhost:6379\nServer running on port 3000\n", UP),
+    ] {
+        assert_eq!(super::serving::state(output).as_deref(), Some(state), "{output}");
+    }
+}
+
+#[test]
+fn a_failure_a_quoted_line_or_the_address_of_something_else_is_no_answer() {
+    for output in [
+        "Error: listen EADDRINUSE: address already in use 127.0.0.1:3000\n",
+        "listen tcp 127.0.0.1:8080: bind: Only one usage of each socket address is normally permitted.\n",
+        "Port 3000 is in use, trying another one...\n",
+        "connect ECONNREFUSED 127.0.0.1:5432\n",
+        "MongoDB connected: localhost:27017\n",
+        "Using postgres://me@localhost:5432/app\n",
+        "[HPM] Proxy created: /api  -> http://localhost:4000\n",
+        "Waiting for http://localhost:4000\n",
+        "Debugger listening on ws://127.0.0.1:9229/0f2c936f\n",
+        "See https://nextjs.org/docs and http://localhost.example.com:3000\n",
+        "API_URL=http://localhost:4000\n",
+        "\n> app@1.0.0 dev\n> vite --open http://localhost:4000\n",
+        "$ vite --open http://localhost:4000\n",
+        "12 |     let listener = TcpListener::bind(\"127.0.0.1:3000\");\n",
+        "Dependencies already installed\n",
+        "   Compiling server v0.1.0\n",
+        "",
+    ] {
+        assert_eq!(super::serving::state(output), None, "{output}");
+    }
+}
+
+#[test]
 fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
     let root = std::env::temp_dir().join(format!("aether-recipe-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -75,6 +163,20 @@ fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
     assert_ne!(first, recipe.fingerprint(&root).unwrap());
     std::fs::remove_file(manifest).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn the_model_reads_the_last_whole_lines_without_colours_or_keys() {
+    assert_eq!(last_lines("vite v5\r\n\r\n\u{1b}[31merror\u{1b}[0m: \"falta\" index.html\r\n"), "vite v5\nerror: 'falta' index.html");
+    // A colour in the middle does not hide a key.
+    let shown = last_lines("token ghp_abcdefghij\u{1b}[1mklmnopqrstuvwxyz0123\nlisto\n");
+    assert!(!shown.contains("abcdefghij") && !shown.contains("klmnopqrst") && shown.ends_with("\nlisto"), "{shown}");
+    // A full tail starts anywhere: what is left of its first line may be half a key, which nothing would recognise.
+    let full = format!("mitad-de-una-clave\n{}", "0123456\n".repeat(TAIL_BYTES / 8));
+    let kept = last_lines(&full);
+    assert_eq!(kept.lines().count(), OUTPUT_LINES);
+    assert!(!last_lines(&format!("mitad-de-una-clave\nfin{}", " ".repeat(TAIL_BYTES))).contains("mitad"));
+    assert_eq!(last_lines("  \n\n"), "");
 }
 
 fn running(registry: &Registry, kind: Kind, label: &str) -> Arc<Running> {
@@ -121,6 +223,42 @@ fn ambiguous_server_stop_requires_an_exact_live_id_and_never_reuses_it() {
     registry.shutdown();
     assert!(a.stopping() && c.stopping());
     assert!(registry.register(Kind::Build, "cargo build".into(), None).is_err());
+}
+
+#[test]
+fn a_wait_is_one_more_row_that_only_its_own_id_stops() {
+    let registry = Registry::default();
+    let wait = running(&registry, Kind::Wait, "Claude Code en proyecto");
+    let list = registry.control("/processes").unwrap();
+    assert!(list.contains("\np1 · espera · Claude Code en proyecto · "), "{list}");
+    let detail = registry.control("/processes p1").unwrap();
+    assert!(detail.starts_with("p1 · espera · ") && detail.lines().count() == 1, "{detail}");
+    assert!(registry.control("mata el servidor").unwrap().contains("No hay"));
+    assert!(!wait.stopping());
+    assert_eq!(registry.control("/kill p1").unwrap(), "Dejo de esperar: p1 · Claude Code en proyecto.");
+    assert!(wait.stopping());
+}
+
+#[test]
+fn the_model_reads_what_runs_and_the_output_of_one_but_never_of_git_or_of_a_wait() {
+    let registry = Registry::default();
+    assert_eq!(registry.report(None).unwrap(), "No hay nada en marcha en este chat.");
+    let _jobs = [(Kind::Server, "npm run dev"), (Kind::Git, "git pull --ff-only"), (Kind::Wait, "20 min")]
+        .map(|(kind, label)| running(&registry, kind, label));
+    let all = registry.report(None).unwrap();
+    let rows: Vec<&str> = all.lines().collect();
+    assert_eq!(rows.len(), 3, "{all}");
+    for (row, start) in rows.iter().zip(["p1 · servidor · npm run dev · ", "p2 · Git · git pull --ff-only · ", "p3 · espera · 20 min · "]) {
+        assert!(row.starts_with(start) && !row.contains("PID"), "{row}");
+    }
+    let server = registry.report(Some("p1")).unwrap();
+    assert!(server.starts_with("p1 · servidor · npm run dev · ") && server.ends_with("\nTodavía no escribió nada."), "{server}");
+    for id in ["p2", "p3"] {
+        let row = registry.report(Some(id)).unwrap();
+        assert!(row.starts_with(id) && row.lines().count() == 1, "{row}");
+    }
+    let why = registry.report(Some("p9")).unwrap_err();
+    assert!(why.contains("p9") && why.contains("background_status"), "{why}");
 }
 
 #[test]

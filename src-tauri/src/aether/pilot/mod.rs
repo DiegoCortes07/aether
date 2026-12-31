@@ -46,7 +46,7 @@ const MAX_MINUTES: u32 = 120;
 const GOAL_CHARS: usize = 4_000;
 const USAGE: &str = "Escribe /computer on [30m] y pídeme cosas, o /computer <lo que quieres que haga>. También: pausa, sigue, para, off, motor [alias] y connect <claude|codex|opencode|agy>. Una sola ventana, confirmando cada acción: /computer window.";
 const OPENING: &str = "Abriendo el control del escritorio…";
-const PLAN: &str = "en modo plan no controlo el escritorio; sal antes del modo plan";
+const PLAN: &str = "en un servicio de solo lectura no controlo el escritorio; usa un chat con permiso para actuar";
 
 /// Says something in the chat of whoever opened the session.
 type Notify = Box<dyn Fn(&str) + Send + Sync>;
@@ -248,10 +248,10 @@ impl Aether {
         self.run_op(&Op::Pilot(Box::new(request)), true).unwrap_or_else(|why| why)
     }
 
-    /// The gate of every way in: the user's approval, never plan mode, one session.
+    /// The gate of every way in: the user's approval, never read-only access, one session.
     pub(super) fn pilot_check(&self, request: &Request, approved: bool) -> Result<(), String> {
         if !approved { return Err("controlar el escritorio requiere tu confirmación explícita; no hice nada".into()); }
-        if self.plan_mode() { return Err(PLAN.into()); }
+        if self.read_only_host() { return Err(PLAN.into()); }
         if lock(&self.pilot.opening).is_some() { return Err("el control del escritorio ya se está abriendo".into()); }
         if self.pilot.live().is_some_and(|s| s.working()) { return Err("ya estoy usando el escritorio: dime el cambio y lo aplico".into()); }
         if let (Some(_), Err(why)) = (&request.goal, self.pilot_brain()) { return Err(why); }
@@ -394,10 +394,10 @@ impl Aether {
     /// The tasks that ended since the last time, for the line each one leaves in the chat.
     pub(crate) fn pilot_take_over(&self) -> Vec<Over> { std::mem::take(&mut *lock(&self.pilot.over)) }
 
-    /// The tool of the chat's model, only while it can work: a model that sees is ready, the user is not in plan mode, and the
+    /// The tool of the chat's model, only while it can work: a model that sees is ready, the user is not in read-only access, and the
     /// desktop is not already busy.
     pub(super) fn pilot_tools(&self) -> Vec<Value> {
-        if self.plan_mode() || self.pilot_working() || self.pilot_brain().is_err() { return Vec::new(); }
+        if self.read_only_host() || self.pilot_working() || self.pilot_brain().is_err() { return Vec::new(); }
         tools()
     }
 
@@ -421,8 +421,8 @@ impl Aether {
         if lock(&self.pilot.declined).take_if(|declined| declined.as_str() == text).is_some() { return None; }
         let goal = match wish {
             intent::Wish::Open => None,
-            // In plan mode nothing is done, and a plan can well be about this.
-            intent::Wish::Do { .. } if self.plan_mode() => return None,
+            // In read-only access nothing is done, and a plan can well be about this.
+            intent::Wish::Do { .. } if self.read_only_host() => return None,
             intent::Wish::Do { .. } => Some(text.to_owned()),
         };
         let request = Request { goal, minutes: MINUTES, voice, guessed: Some(text.to_owned()) };

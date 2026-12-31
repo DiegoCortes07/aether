@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 91] = [
+pub(crate) const COMMANDS: [Command; 90] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -117,8 +117,6 @@ pub(crate) const COMMANDS: [Command; 91] = [
     Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
     Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
     Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
-    Command { name: "plan", usage: "/plan [on|off]", about: "modo plan: AETHER solo lee y propone un plan (alterna; también Shift+Tab)", takes_args: true },
-    // After `plan`: `/p`, `/pr` and `/pro` still complete to `/provider`, `/pl` to `/plan` (pinned in the tests).
     Command { name: "prompt", usage: "/prompt [nombre | guardar <nombre>]", about: "tus prompts y comandos propios; pone uno en la entrada o guarda tu último mensaje", takes_args: true },
     Command { name: "cost", usage: "/cost", about: "consumo: tokens, cache hit y gasto estimado por proveedor y modelo", takes_args: false },
     Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
@@ -126,8 +124,8 @@ pub(crate) const COMMANDS: [Command; 91] = [
     Command { name: "hide", usage: "/hide <agente>", about: "quita un agente del radar sin borrar nada (/unhide lo devuelve)", takes_args: true },
     Command { name: "unhide", usage: "/unhide <agente>", about: "vuelve a mostrar un agente oculto", takes_args: true },
     Command { name: "hidden", usage: "/hidden", about: "lista los agentes ocultos", takes_args: false },
-    Command { name: "tools", usage: "/tools", about: "muestra las herramientas y cuándo se registraron en el turno actual (con /edits on)", takes_args: false },
-    Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
+    Command { name: "tools", usage: "/tools [disponibles]", about: "uso del turno con ediciones activas; /tools disponibles muestra el catálogo", takes_args: true },
+    Command { name: "edits", usage: "/edits on|off", about: "crear, editar y ejecutar; ediciones activadas por defecto en chat local sin ajustes", takes_args: true },
     Command { name: "synthesis", usage: "/synthesis [on|off]", about: "síntesis con IA de la memoria: estado; on la activa (gasta cuota), off la apaga", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },

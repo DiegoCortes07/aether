@@ -24,7 +24,7 @@ pub(super) fn prompt_for(user: &str) -> &'static str {
         .filter(|word| !word.is_empty()).collect();
     let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
     let pair = |left: &[&str], right: &[&str]| words.windows(2).any(|pair| left.contains(&pair[0]) && right.contains(&pair[1]));
-    let explicit_vm = has(&["vm", "vms", "gcp", "gce"])
+    let explicit_vm = has(&["vm", "vms", "gcp", "gce", "gcloud"])
         || pair(&["maquina", "máquina", "maquinas", "máquinas", "makina", "equipo", "servidor", "pc"], &["virtual", "virtuales", "remota", "remotas", "remoto"])
         || pair(&["virtual", "remote", "cloud"], &["machine", "machines"])
         || pair(&["aether"], &["compute", "computer"]);

@@ -65,14 +65,14 @@ impl Pair {
 /// is visualization only and never alters the handoff key.
 pub(super) struct Scope {
     pub roots: Vec<String>,
-    pub plan: bool,
+    pub read_only: bool,
     pub permissions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
 }
 
 impl Scope {
     fn key(&self, destination: Option<&std::path::Path>) -> u64 {
         let mut hash = DefaultHasher::new();
-        (destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
+        (destination, &self.roots, self.read_only, self.permissions).hash(&mut hash);
         hash.finish()
     }
 }
@@ -145,7 +145,7 @@ fn measured_input_uses_recent_matching_session_samples_not_another_model_or_one_
 fn scope_key_depends_only_on_destination_roots_plan_and_permissions() {
     let base = Scope {
         roots: vec!["/work/a".into(), "/work/b".into()],
-        plan: false,
+        read_only: false,
         permissions: (true, true, false, false, false, false, false, false, false),
     };
     let dest_a = std::path::Path::new("/work/a");
@@ -154,15 +154,15 @@ fn scope_key_depends_only_on_destination_roots_plan_and_permissions() {
     assert_ne!(base.key(Some(dest_a)), base.key(Some(dest_b)));
     assert_ne!(base.key(Some(dest_a)), base.key(None));
 
-    let plan_on = Scope { plan: true, roots: base.roots.clone(), permissions: base.permissions };
+    let plan_on = Scope { read_only: true, roots: base.roots.clone(), permissions: base.permissions };
     assert_ne!(base.key(Some(dest_a)), plan_on.key(Some(dest_a)));
 
-    let other_roots = Scope { roots: vec!["/work/a".into()], plan: false, permissions: base.permissions };
+    let other_roots = Scope { roots: vec!["/work/a".into()], read_only: false, permissions: base.permissions };
     assert_ne!(base.key(Some(dest_a)), other_roots.key(Some(dest_a)));
 
     let other_perms = Scope {
         roots: base.roots.clone(),
-        plan: false,
+        read_only: false,
         permissions: (true, true, true, false, false, false, false, false, false),
     };
     assert_ne!(base.key(Some(dest_a)), other_perms.key(Some(dest_a)));

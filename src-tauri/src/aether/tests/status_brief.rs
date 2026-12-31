@@ -199,7 +199,7 @@ fn missing_evidence_modifiers_actions_and_scoped_questions_keep_the_full_turn() 
     let q = "¿Cómo van mis agentes?";
     assert_eq!(r.aether.say_scoped(q, false, Some("radar-1")).unwrap().reply, "full turn");
     assert_eq!(r.aether.say_with(q, true).unwrap().reply, "full turn");
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     assert_eq!(r.aether.say(q).unwrap().reply, "full turn");
     assert_eq!(r.prompts().len(), 7);
     assert!(r.prompts().iter().all(|p| p.starts_with(stable_prompt_prefix())));

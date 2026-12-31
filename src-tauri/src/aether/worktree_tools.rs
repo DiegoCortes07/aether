@@ -66,6 +66,8 @@ pub(in crate::aether) struct IntegrateOp {
     pub(super) approved_batch: Option<(String, Box<integrate::Plan>)>,
     // Single-branch plans need the same protection against a post-review commit as batches.
     pub(super) reviewed_tips: Vec<(String, String)>,
+    /// The chat that asked for it, when the user may accept it in another one: it goes on from there (`waits`).
+    pub(super) asked_in: Option<super::waits::Origin>,
 }
 
 fn batch_inputs(plan: &integrate::Plan) -> Result<Option<(String, Box<integrate::Plan>)>, String> {
@@ -1148,6 +1150,7 @@ pub(in crate::aether) fn prepare_integrate_op(
         // Even a single branch can change while other projects are being prepared.
         approved_batch: if super::batch::collecting() { Some(exact_inputs(plan)?) } else { batch_inputs(plan)? },
         reviewed_tips: Vec::new(),
+        asked_in: None,
     };
     Ok((op, danger))
 }
@@ -1331,13 +1334,17 @@ pub(in crate::aether) mod tests {
 
     /// An engine over a database that another one may have used.
     pub(in crate::aether) fn harness_over(replies: &[&str], memory: Arc<Memory>) -> Harness {
-        let store = Arc::new(EventStore::new(100));
         let script = Arc::new(Script {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
         });
+        harness_with_provider(script, memory)
+    }
+
+    pub(in crate::aether) fn harness_with_provider(provider: Arc<dyn Provider>, memory: Arc<Memory>) -> Harness {
+        let store = Arc::new(EventStore::new(100));
         let assistant = Arc::new(Assistant::new(
             Arc::clone(&store),
-            script as Arc<dyn Provider>,
+            provider,
             None,
             Limits::default(),
         ));
@@ -1434,6 +1441,7 @@ pub(in crate::aether) mod tests {
             to_integrate: vec!["feat/slow".into()],
             approved_batch: None,
             reviewed_tips: Vec::new(),
+            asked_in: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -1545,7 +1553,7 @@ pub(in crate::aether) mod tests {
     }
 
     #[test]
-    fn worktrees_integrate_plan_is_dry_run_and_works_in_plan_mode() {
+    fn worktrees_integrate_plan_is_dry_run_and_works_in_read_only_host() {
         let repo = temp_repo();
         write_project_config(
             &repo.repo,
@@ -1561,7 +1569,7 @@ pub(in crate::aether) mod tests {
             json!({ "folder": repo.repo.to_string_lossy(), "rebuild": true }),
         );
         let h = harness(&[&call_json, r#"{"say":"Plan listo."}"#], &repo.root);
-        h.aether.set_plan_mode(true);
+        h.aether.restrict_fixture(true);
         let turn = h.aether.say("muestra el plan de integración").unwrap();
         assert_eq!(turn.reply, "Plan listo.");
         assert_eq!(git_head(&repo.repo), before_head, "dry-run must never mutate base");
@@ -1570,7 +1578,7 @@ pub(in crate::aether) mod tests {
                 e,
                 AetherEvent::Tool { tool, ok: true, .. } if tool == "worktrees_integrate_plan"
             )),
-            "worktrees_integrate_plan must succeed in plan mode"
+            "worktrees_integrate_plan must succeed in read-only access"
         );
 
         // Also check the direct JSON payload includes buildPlan and feat/a action=integrate.
@@ -1648,7 +1656,7 @@ pub(in crate::aether) mod tests {
     }
 
     #[test]
-    fn worktrees_integrate_apply_gates_disallowed_plan_mode_unapproved_and_always_asks() {
+    fn worktrees_integrate_apply_gates_disallowed_read_only_host_unapproved_and_always_asks() {
         let repo = temp_repo();
         write_project_config(
             &repo.repo,
@@ -1673,17 +1681,17 @@ pub(in crate::aether) mod tests {
         };
         assert!(refused.starts_with("refused:") && refused.contains("carpeta no permitida"), "{refused}");
 
-        // 2. Plan mode refuses worktrees_integrate_apply.
+        // 2. Read-only access refuses worktrees_integrate_apply.
         let call_json = one_call(
             "worktrees_integrate_apply",
             json!({ "folder": repo.repo.to_string_lossy() }),
         );
         let h_plan = harness(&[&call_json, r#"{"say":"Solo plan."}"#], &repo.root);
-        h_plan.aether.set_plan_mode(true);
+        h_plan.aether.restrict_fixture(true);
         let _ = h_plan.aether.say("integra todo").unwrap();
         assert!(
             !h_plan.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })),
-            "plan mode must never open confirmation"
+            "read-only access must never open confirmation"
         );
         assert_eq!(git_head(&repo.repo), before_head);
 
@@ -1710,6 +1718,7 @@ pub(in crate::aether) mod tests {
             to_integrate: vec!["feat/a".into()],
             approved_batch: None,
             reviewed_tips: Vec::new(),
+            asked_in: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -2114,7 +2123,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
     }
 
     #[test]
-    fn resolve_worktree_conflicts_refuses_clean_branch_disallowed_plan_mode_and_unapproved() {
+    fn resolve_worktree_conflicts_refuses_clean_branch_disallowed_read_only_host_and_unapproved() {
         let repo = temp_repo();
         let wt = add_worktree(&repo, "wt-clean", "feat/clean");
         commit_file(&wt, "clean.txt", "clean\n");
@@ -2146,7 +2155,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
         };
         assert!(denied.starts_with("refused:") && denied.contains("carpeta no permitida"), "{denied}");
 
-        // 3. Plan mode blocks resolve_worktree_conflicts.
+        // 3. Read-only access blocks resolve_worktree_conflicts.
         commit_file(&repo.repo, "shared.txt", "base-1\n");
         let wt_c = add_worktree(&repo, "wt-conf", "feat/conf");
         commit_file(&wt_c, "shared.txt", "branch-2\n");
@@ -2160,7 +2169,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             &repo.root,
             Arc::clone(&terms),
         );
-        h_plan.aether.set_plan_mode(true);
+        h_plan.aether.restrict_fixture(true);
         let _ = h_plan.aether.say("resuelve el conflicto").unwrap();
         assert!(!h_plan.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
         assert!(terms.spawned.lock().unwrap().is_empty());

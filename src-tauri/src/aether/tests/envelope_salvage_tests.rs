@@ -87,7 +87,7 @@ fn on_the_first_reply_too_the_calls_run_and_no_reminder_is_asked() {
 }
 
 #[test]
-fn an_acting_call_after_markup_still_asks_and_plan_mode_still_refuses_it() {
+fn an_acting_call_after_markup_still_asks_and_read_only_host_still_refuses_it() {
     let (tool, args) = call_of(&msg_call("continúa"));
     let envelope = json!({"say": "Ya se lo envié", "calls": [{"tool": tool, "args": args}]}).to_string();
     let r = rig(&[], none());
@@ -96,13 +96,13 @@ fn an_acting_call_after_markup_still_asks_and_plan_mode_still_refuses_it() {
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })), "the user is asked first");
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing was sent before the yes");
     let r = rig(&[], every_switch());
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     *r.seq.replies.lock().unwrap() = VecDeque::from([MARKUP.to_owned(), fenced(&envelope), r#"{"say":"Este es el plan."}"#.to_owned()]);
     let reply = r.aether.say("envía el mensaje").unwrap().reply;
     assert!(reply.starts_with("Este es el plan."), "{reply}");
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::ToolStart { .. })));
-    assert!(r.prompts()[2].contains(&format!("refused: {PLAN_REFUSAL}")));
+    assert!(r.prompts()[2].contains(&format!("refused: {READ_ONLY_REFUSAL}")));
 }
 
 #[test]

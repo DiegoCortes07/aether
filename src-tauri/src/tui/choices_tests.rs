@@ -309,29 +309,29 @@ fn autonomy_set_walks_flag_then_on_or_off() {
     assert!(flag.contains("│ ❯ on"), "{flag}");
 }
 
-// ---- on/off and toggles: /edits, /interfaz, /planet; and /plan, /live, /copy, which act alone ------------------
+// ---- on/off and toggles: /edits, /interfaz, /planet; plus the existing bare /live and /copy commands ---------
 
 #[test]
 fn on_off_commands_mark_the_state_in_use_and_enter_switches_it() {
     let frame = chat_screen(command("edits"));
-    assert!(frame.lines().any(|l| l.contains("│ ❯ off ") && l.contains("apaga") && l.contains("✓ actual")), "edits start off:\n{frame}");
-    // The cursor starts on the state in use (off); the row above it is on.
-    let on = chat_screen([command("edits"), vec![press(KeyCode::Up), enter()]].concat());
-    assert!(no_selector(&on), "{on}");
-    assert_eq!(aether_note(&on), aether_note(&chat_screen(command("edits on"))), "the row is /edits on");
+    assert!(frame.lines().any(|l| l.contains("│ ❯ on ") && l.contains("enciende") && l.contains("✓ actual")), "fresh chat starts on:\n{frame}");
+    let off = chat_screen([command("edits"), vec![press(KeyCode::Down), enter()]].concat());
+    assert!(no_selector(&off), "{off}");
+    assert_eq!(aether_note(&off), aether_note(&chat_screen(command("edits off"))), "the row is /edits off");
 }
 
-/// `/plan`, `/live` and `/copy` already do something alone (switch plan mode, open the view, copy the reply): they
-/// keep doing it, and only the preview lists their values.
+
 #[test]
-fn commands_whose_bare_form_acts_keep_acting_and_open_no_selector() {
-    let plan = chat_screen(command("plan"));
-    assert!(no_selector(&plan) && aether_note(&plan).contains("Modo plan activado"), "{plan}");
+fn the_removed_plan_command_is_not_offered_and_other_bare_commands_still_act() {
+    // /plan is now only a prefix of /planet, not a command or a mode.
+    assert!(commands::find("plan").is_none());
+    assert_eq!(commands::matching("plan").iter().map(|c| c.name).collect::<Vec<_>>(), ["planet"]);
+    let planet = chat_screen(command("plan"));
+    assert!(planet.contains("/planet") && !planet.contains("/plan "), "{planet}");
     for word in ["live", "copy"] {
         let frame = chat_screen(command(word));
         assert!(no_selector(&frame), "/{word}:\n{frame}");
     }
-    assert_eq!(suggested("/plan ").unwrap(), ["on", "off"]);
 }
 
 #[test]

@@ -467,7 +467,7 @@ impl Bridge {
     }
 
     /// The `result` of the response to `method`; records `notifications/tools/list_changed` so tool schemas are only
-    /// re-listed when plan mode or the host catalog actually changed.
+    /// re-listed when read-only access or the host catalog actually changed.
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
@@ -623,7 +623,7 @@ impl NativeRunner for ApiNativeRunner {
             // Count a batch once, not once per tool or transport retry. A
             // final text-only recovery spends no additional action step.
             if !text_only && tool_turns < req.max_turns { (req.on_step)(tool_turns + 1); }
-            // Re-list only on the first step or after a plan-mode/catalog change (S2), avoiding
+            // Re-list only on the first step or after a read-only/catalog change (S2), avoiding
             // serializing and converting the full tool schema catalog on every loop iteration.
             if cached_tools.is_none() {
                 let listed = bridge.tools()?;

@@ -96,9 +96,9 @@ fn provider_switch_without_active_search_reaches_model_and_after_search_switches
     let reply = r.aether.say("búscalo en Exa").unwrap().reply;
     assert!(reply.contains("Exa") && reply.contains("NASA"), "{reply}");
     assert_eq!(*retried.lock().unwrap(), [DIRECT_QUERY]);
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let blocked = r.aether.say("Reintentar búsqueda").unwrap().reply;
-    assert!(blocked.contains("modo plan"), "{blocked}");
+    assert!(blocked.contains("servicio de solo lectura"), "{blocked}");
     assert_eq!(*sent.lock().unwrap(), [DIRECT_QUERY]);
     assert_eq!(retried.lock().unwrap().len(), 1);
 }

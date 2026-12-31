@@ -1,7 +1,7 @@
 //! One supervised job per chat. Keep a reservation for *every* approved repository
 //! until the last check finishes, including those still waiting for their turn.
 use super::{visible, worker, Aether, Op, ProjectIntegrationPlan, ProjectPlan};
-use crate::aether::{deferred_integrate::targets::in_base, record_turn, recent_turns, worktree_tools};
+use crate::aether::{deferred_integrate::targets::in_base, recent_turns, worktree_tools};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -127,11 +127,12 @@ impl Aether {
             }
         }
         let engine = self.me.get().and_then(|weak| weak.upgrade()).ok_or("el chat no está conectado al ejecutor")?;
+        let (conversation, origin) = (self.conversation_key(), self.origin());
         let mut tickets = Vec::new();
         for p in &plan.projects {
             let Some(work) = &p.operation else { continue };
             let target = work.repo.to_string_lossy();
-            let ticket = self.background.start(op.kind(), &target, &work.summary(), crate::collector::now_ms())?;
+            let ticket = self.background.start(op.kind(), &target, &work.summary(), crate::collector::now_ms(), origin.chat_id())?;
             ticket.step("pendiente de verificación");
             tickets.push(ticket);
         }
@@ -139,7 +140,6 @@ impl Aether {
         if count == 0 { return Err("no hay proyectos listos".into()); }
         let active = self.background.integrations.begin(self.integration_chat_key(), plan)?;
         let (memory, id) = self.admit_op(&op, true)?;
-        let conversation = self.conversation_key();
         let epoch = self.mission_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let audit = (memory.clone(), id.clone());
         let Op::AgentIntegration(plan) = op else { unreachable!() };
@@ -179,8 +179,8 @@ impl Aether {
             }
             drop(tickets);
             drop(active);
-            let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-            Aether::emit_background_notice(&Arc::downgrade(&engine), &engine.sink, conversation.as_deref(), text);
+            // After «parar todo» this origin opens no turn: the report is all.
+            Aether::arrive(&Arc::downgrade(&engine), &engine.sink, &memory, &origin, text, Some(""));
         });
         if spawned.is_err() {
             let _ = audit.0.audit_update_status(&audit.1, "failed");

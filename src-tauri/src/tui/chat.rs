@@ -324,6 +324,7 @@ pub(super) enum Entry {
     Diff(String),
     MissionCard(crate::aether::mission_card::MissionCard),
     Check { header: String, body: String, truncated: bool },
+    ConsolePermission(String),
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
     /// the engine gave only `what`, which is then all the card says. `answered` is the button of its selector the
     /// user's answer lit (chat-decision-selector S2d; 0 is the first), once it was answered with one.
@@ -579,6 +580,7 @@ impl Laid {
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
+            Entry::ConsolePermission(body) => body.hash(&mut hasher),
             Entry::MissionCard(card) => card.hash(&mut hasher),
             Entry::Options { labels, .. } => labels.hash(&mut hasher),
             Entry::Suggestions { labels, open } => (labels, open).hash(&mut hasher),
@@ -994,6 +996,14 @@ impl Log {
             Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
+            // A permission is already bounded, plain text with controls and
+            // secrets rejected. Never shorten it and leave a usable challenge.
+            Entry::ConsolePermission(body) => {
+                let plain = last::sanitize_head(&body, OUTPUT_CHARS);
+                if plain != body || crate::assistant::redact(&body) != body {
+                    Entry::Error("No pude mostrar el permiso completo. Pulsa Esc para cancelarlo.".into())
+                } else { Entry::ConsolePermission(body) }
+            }
             Entry::Integrator { id, title, body } => Entry::Integrator { id, title: clean(title), body: clean(body) },
             Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
             Entry::Benchmarks(card) => Entry::Benchmarks(card.sanitize()),
@@ -3081,6 +3091,15 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         }
         Entry::MissionCard(card) if place.look.is_some() => card.plate(inner, place.beside),
         Entry::MissionCard(card) => card.lines(inner),
+        Entry::ConsolePermission(body) => {
+            let mut lines: Vec<_> = last::wrap("Permiso de consola · una vez", inner).into_iter()
+                .map(|text| Line::from(vec![margin(), Span::styled(text, aether.add_modifier(Modifier::BOLD))])).collect();
+            let width = inner.saturating_sub(INDENT).max(1);
+            for text in body.lines().flat_map(|line| wrap_keeping_spaces(line, width)) {
+                lines.push(Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(TEXT))]));
+            }
+            lines
+        }
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
             let width = inner.saturating_sub(INDENT).max(1);

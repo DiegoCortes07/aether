@@ -16,7 +16,7 @@ Consulta `/web` para ver el modo, el proveedor preferido y el último motivo loc
 | Quitar la referencia al archivo | `/web sin-clave` |
 | Probar la conexión explícitamente | `/web probar` |
 
-La prueba corre en segundo plano y no bloquea la entrada. No se ejecuta en modo plan, con `AETHER_OFFLINE=1` ni en modo local. La respuesta solo indica si la conexión fue útil; los diagnósticos crudos del proveedor y las claves no se muestran.
+La prueba corre en segundo plano y no bloquea la entrada. No se ejecuta con `AETHER_OFFLINE=1` ni en modo local. La respuesta solo indica si la conexión fue útil; los diagnósticos crudos del proveedor y las claves no se muestran.
 
 Después de elegir una respuesta, la banda de acciones ofrece «Buscar en internet»; Alt+W la activa. Para la respuesta más reciente también ofrece «Reintentar búsqueda» y «Cambiar de proveedor» (Alt+Shift+R y Alt+Shift+P). Si eliges una respuesta anterior, «Buscar en internet» solo prepara `Buscar en internet: <pregunta original>` en el borrador para que lo revises: no lo envía ni adjunta imágenes o contexto de voz. También se pueden enviar los textos exactos de decisión en el chat. Aether vuelve a validar la pregunta más reciente apta antes de actuar; no reenvía texto arbitrario ni cambia de proveedor en silencio.
 

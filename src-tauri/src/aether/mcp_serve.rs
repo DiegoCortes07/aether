@@ -2,8 +2,8 @@
 //! `claude --tools "" --mcp-config aether.json --strict-mcp-config` session calls them natively instead of writing them
 //! in the JSON envelope. `aether-tui --mcp-serve --root <folder>`.
 //!
-//! - Every call goes through the engine's own `dispatch_call`, the gate the envelope loop uses, with plan mode on: a
-//!   tool outside `READ_ONLY_TOOLS` is refused before it is even dispatched, and plan mode refuses it again inside.
+//! - Every call goes through the engine's own `dispatch_call`, the gate the envelope loop uses, with read-only access on: a
+//!   tool outside `READ_ONLY_TOOLS` is refused before it is even dispatched, and read-only access refuses it again inside.
 //! - The engine is built as the live evaluation builds it (`eval_live`): an in-process observer over the real agent
 //!   stores, an in-memory AETHER memory whose only root is `--root`, no model calls.
 //! - `AETHER_MCP_LOG=<file>` appends one JSON line per event (`ready`, `call`) for the benchmark.
@@ -122,7 +122,7 @@ pub fn main(args: &[OsString]) -> i32 {
     0
 }
 
-/// One tool call through the engine's own gate. Only read-only tools are served; plan mode is on as a second guard.
+/// One tool call through the engine's own gate. Only read-only tools are served; read-only access is on as a second guard.
 fn call(aether: &Aether, name: &str, args: Value) -> (String, bool) {
     if CHAT_ONLY_TOOLS.contains(&name) {
         return (format!("{name}: esta herramienta solo está disponible dentro de una conversación de Aether"), true);
@@ -136,7 +136,7 @@ fn call(aether: &Aether, name: &str, args: Value) -> (String, bool) {
     }
 }
 
-/// The engine as `eval_live` builds it: the real agent stores, an in-memory AETHER memory rooted at `root`, plan mode on.
+/// The engine as `eval_live` builds it: the real agent stores, an in-memory AETHER memory rooted at `root`, read-only access on.
 fn build(root: &Path) -> Built {
     let scratch = std::env::temp_dir().join(format!("aether-mcp-{}", uuid::Uuid::new_v4()));
     let dir = |name: &str| -> Result<PathBuf, String> {
@@ -157,8 +157,7 @@ fn build(root: &Path) -> Built {
     memory.aether_add_root(&root.to_string_lossy(), 1).map_err(|e| e.to_string())?;
     let assistant = Arc::new(Assistant::new(headless.events_arc(), Arc::new(crate::assistant_claude::ClaudeProvider::detect()), None, Limits::from_env()));
     assistant.set_memory(memory);
-    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
-    aether.set_plan_mode(true);
+    let aether = Aether::for_host(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(60), super::HostAccess::Inspector);
     Ok((aether, headless, scratch))
 }
 
@@ -195,8 +194,8 @@ mod tests {
             }
         }
         let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Dummy), None, Limits::default()));
-        let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(1));
-        aether.set_plan_mode(true);
+        let aether = Aether::for_host(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_: &AetherEvent| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(1), super::super::HostAccess::Inspector);
+        assert!(aether.read_only_host());
         for excluded in ["purpose_read", "purpose_record", "ui_read", "chat_history", "conversation_recall"] {
             let (msg, err) = call(&aether, excluded, json!({}));
             assert!(err && msg.contains("conversación de Aether"), "{excluded}: {msg}");

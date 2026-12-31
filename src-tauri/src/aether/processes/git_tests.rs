@@ -7,6 +7,7 @@ const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ORIGIN: &str = "https://github.com/acme/project.git";
 const REWRITES: &str = r"config --name-only --get-regexp ^url\..*\.(insteadof|pushinsteadof)$";
 const FILTERS: &str = r"config --name-only --get-regexp ^filter\..*\.(clean|process|smudge)$";
+const LOCAL_FILTERS: &str = r"config --null --name-only --get-regexp ^filter\..*\.(clean|process|smudge|required)$";
 const CREDENTIAL_HELPERS: &str = r"config --name-only --get-regexp ^credential(\..*)?\.helper$";
 const STATUS: &str = "status --porcelain=v2 -z --untracked-files=all --no-renames --ignore-submodules=all";
 
@@ -24,6 +25,7 @@ impl Fake {
         runner.answer("rev-parse --verify HEAD", 0, HEAD);
         runner.answer("check-ref-format --branch topic/current", 0, "");
         runner.answer(FILTERS, 1, "");
+        runner.answer(LOCAL_FILTERS, 1, "");
         runner.answer(STATUS, 0, "");
         runner
     }

@@ -275,6 +275,33 @@ pub(crate) fn validate_existing_file_on_disk(project: &Path, rel: &Path) -> Resu
     validate_existing_file_with_rel(project, rel).map(|(canon_file, _)| canon_file)
 }
 
+/// Resolve a new in-project file without following an existing leaf or a symlinked parent.
+pub(crate) fn validate_new_file_with_rel(project: &Path, rel: &Path) -> Result<(PathBuf, PathBuf), Reason> {
+    if let PathGuard::Refuse(reason) = classify_write_path(project, rel) { return Err(reason); }
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) { return Err(Reason::Path); }
+    let canon_project = std::fs::canonicalize(project).map_err(|_| Reason::Path)?;
+    let candidate = canon_project.join(rel);
+    if std::fs::symlink_metadata(&candidate).is_ok() { return Err(Reason::Path); }
+    let mut ancestor = canon_project.clone();
+    if let Some(parent_rel) = rel.parent() {
+        for component in parent_rel.components() {
+            if let Component::Normal(name) = component {
+                ancestor.push(name);
+                let metadata = std::fs::symlink_metadata(&ancestor).map_err(|_| Reason::Path)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() { return Err(Reason::Path); }
+            }
+        }
+    }
+    let parent = candidate.parent().ok_or(Reason::Path)?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|_| Reason::Path)?;
+    if !canon_parent.is_dir() || !canon_parent.starts_with(&canon_project) { return Err(Reason::Path); }
+    let leaf = candidate.file_name().ok_or(Reason::Path)?;
+    let target = canon_parent.join(leaf);
+    let inside = target.strip_prefix(&canon_project).map_err(|_| Reason::Path)?.to_path_buf();
+    if classify_write_path(&canon_project, &inside) != PathGuard::Ok || is_aether_data_path(&target) { return Err(Reason::Secret); }
+    Ok((target, inside))
+}
+
 /// Validates an existing file on disk and returns `(canonical_file, canonical_rel_path)`
 /// stripped from `canonicalize(project)` so in-project symlinks pointing to escalated files
 /// (e.g. `Cargo.toml`, `build.rs`) cannot bypass §3.2.

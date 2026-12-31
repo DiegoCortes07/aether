@@ -56,7 +56,7 @@ pub(crate) enum Reason {
     VerificationFailed,
     UserAsked,
     SwitchOff,
-    PlanMode,
+    ReadOnlyHost,
     ProjectNotAllowed,
     NotGit,
     NoConversation,
@@ -80,7 +80,7 @@ impl Reason {
             Reason::VerificationFailed => "verification_failed",
             Reason::UserAsked => "user_asked",
             Reason::SwitchOff => "switch_off",
-            Reason::PlanMode => "plan_mode",
+            Reason::ReadOnlyHost => "read_only_host",
             Reason::ProjectNotAllowed => "project_not_allowed",
             Reason::NotGit => "not_git",
             Reason::NoConversation => "no_conversation",
@@ -104,7 +104,7 @@ impl Reason {
             Reason::VerificationFailed => "dos comprobaciones seguidas fallaron; conviene delegar o usar /undo",
             Reason::UserAsked => "el usuario pidió delegar este cambio",
             Reason::SwitchOff => "las ediciones de AETHER están apagadas (/edits on para activar)",
-            Reason::PlanMode => "el modo plan está activo: solo se permiten lecturas",
+            Reason::ReadOnlyHost => "servicio de solo lectura",
             Reason::ProjectNotAllowed => "el proyecto no está dentro de las carpetas permitidas",
             Reason::NotGit => "la carpeta no es un repositorio git",
             Reason::NoConversation => "no hay una conversación activa para registrar el turno",
@@ -148,9 +148,9 @@ impl Scope {
         match (reason, self) {
             (Reason::SwitchOff, _) => (
                 "actívalas con /edits on",
-                "asked to change or check something yourself, call edit_file or run_command (the user is asked to turn it on); otherwise never mention this",
+                "when asked to act, call edit_file for source edits, run_command for checks or run_operation for general operations (the user is asked to turn it on); otherwise never mention this",
             ),
-            (Reason::PlanMode, _) => ("sal del modo plan con /plan off", "plan mode is on; the user leaves it with /plan off"),
+            (Reason::ReadOnlyHost, _) => ("se necesita un chat con permiso para actuar", "this service is read-only"),
             (Reason::NoConversation, _) => (
                 "abre una conversación antes de pedir un cambio",
                 "no conversation is open to record the change; the user must open one first",
@@ -410,15 +410,15 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
 /// Computes the T0 ceiling from turn-level switches and project preconditions.
 pub(crate) fn evaluate_ceiling(
     edits_enabled: bool,
-    plan_mode: bool,
+    read_only_host: bool,
     has_conversation: bool,
     project_allowed: bool,
     is_git: bool,
 ) -> (Tier, Option<Reason>) {
     if !edits_enabled {
         (Tier::ReadOnly, Some(Reason::SwitchOff))
-    } else if plan_mode {
-        (Tier::ReadOnly, Some(Reason::PlanMode))
+    } else if read_only_host {
+        (Tier::ReadOnly, Some(Reason::ReadOnlyHost))
     } else if !has_conversation {
         (Tier::ReadOnly, Some(Reason::NoConversation))
     } else if !project_allowed {

@@ -3,7 +3,7 @@
 use super::{
     dispatch::router::fold,
     worktree_tools::{fit_json, projects::{ProjectIntegrationPlan, ProjectPlan}},
-    Aether, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL,
+    Aether, Call, ConfirmPart, Op, ToolOutcome, READ_ONLY_REFUSAL,
 };
 use crate::assistant::{clean, redact};
 use serde_json::{json, Value};
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 mod resolver;
-pub(super) use resolver::Target;
+pub(in crate::aether) use resolver::{Conflict, Target};
 mod run;
 mod scope;
 pub(crate) mod worker;
@@ -155,14 +155,14 @@ impl Aether {
     }
 
     fn propose_selected_agent_integrations(&self, projects: &[ExplicitProject]) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(APPLY, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(APPLY, READ_ONLY_REFUSAL); }
         self.state("investigando");
         let selected: Vec<_> = projects.iter().map(|p| (p.folder.clone(), p.branches.clone())).collect();
         self.offer_integration_plan(self.agent_integration_selected_plan(&selected))
     }
 
     fn propose_agent_integrations(&self, folders: Option<&[String]>) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(APPLY, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(APPLY, READ_ONLY_REFUSAL); }
         self.state("investigando");
         self.offer_integration_plan(self.agent_integration_plan(folders))
     }
@@ -185,7 +185,7 @@ impl Aether {
             for p in &plan.projects { text.push_str(&format!("\n• {}", p.description())); }
             return ToolOutcome::Result(text);
         }
-        if self.stop.load(Ordering::SeqCst) || self.plan_mode() {
+        if self.stop.load(Ordering::SeqCst) || self.read_only_host() {
             return self.refuse(APPLY, "se canceló el plan de integración");
         }
         self.ask_op(Op::AgentIntegration(Box::new(plan)), vec![])

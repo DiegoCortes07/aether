@@ -7,8 +7,11 @@ use crate::aether::{
     mission_web::Policy,
     workspace::SystemRunner,
     worktree_tools::tests::{harness_over, Harness},
+    ConsoleEvent, ConsoleMessage,
 };
+use crate::assistant::actions::Terminals;
 use crate::persistence::{AutonomySettings, MissionBrief};
+use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use serde_json::json;
 use std::{fs, sync::Mutex};
 
@@ -79,6 +82,9 @@ fn notice(h: &Harness, words: &str) -> String {
 
 fn idle(h: &Harness) { until("the job ends", || h.aether.background.running().is_empty().then_some(())) }
 
+/// The news of a job open a turn of the model's own; they arrive right after its line.
+fn wakes(h: &Harness) { until("the job wakes the model", || h.aether.wake_due().then_some(())) }
+
 fn sent(cloud: &Cloud) -> bool { cloud.seen.borrow().iter().any(|op| op.starts_with("put") || op.contains("start")) }
 
 fn audited(h: &Harness) -> Vec<(String, bool)> {
@@ -106,6 +112,7 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)") && said.contains("Te aviso aquí"), "{said}");
     let text = notice(&h, "sin unir a nada");
     idle(&h);
+    wakes(&h);
     let missions = h.aether.missions.lock().unwrap();
     let [mission] = &missions[..] else { panic!("one mission") };
     let plan = &mission.request.plan;
@@ -117,6 +124,76 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert_eq!(audited(&h), [("ok".to_owned(), true)]);
     // The conversation keeps it too, for whoever was not looking.
     assert!(h.aether.history().iter().any(|turn| turn.role == "aether" && turn.text.contains("sin unir a nada")));
+}
+
+/// 2026-12-30: an agent failed in the machine, the chat promised to bring its error and never came back.
+#[test]
+fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
+    use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+    use std::sync::atomic::AtomicBool;
+
+    /// A model that keeps what it was given to read.
+    #[derive(Default)]
+    struct Reader(Mutex<Vec<String>>);
+    impl Provider for Reader {
+        fn name(&self) -> &'static str { "claude" }
+        fn model(&self) -> String { "reader".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.0.lock().unwrap().push(prompt.to_owned());
+            Ok(ProviderReply { response: r#"{"say":"La cuenta de Codex no pudo entrar."}"#.into(), model: "reader".into(), usage: None })
+        }
+    }
+
+    const ASK: &str = "Quiero saber si el parser está bien";
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "failed")]);
+    cloud.answer.set(concat!("unexpected status 401 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz"));
+    h.aether.say(ASK).unwrap();
+    asked(&h, &cloud, json!({"action":"agent","agent":"codex","task":"Revisa el parser"}));
+    h.aether.say("sí").unwrap();
+    wakes(&h);
+    let told = notice(&h, "Codex no terminó en la nube: falló tras");
+    let shown = h.events.lock().unwrap().iter().filter(|event| matches!(event, AetherEvent::Say { text, .. } if *text == told)).count();
+    let kept = h.aether.history().iter().filter(|turn| turn.text == told).count();
+    assert_eq!((shown, kept), (1, 1), "{told}");
+
+    let reader = Arc::new(Reader::default());
+    h.aether.assistant.set_claude(reader.clone());
+    h.aether.assistant.set_engine("claude", false, 1).unwrap();
+    h.aether.wake().unwrap();
+    let prompt = reader.0.lock().unwrap()[0].clone();
+    assert!(prompt.lines().any(|line| line.contains("Lo que había pedido") && line.contains(ASK)), "{prompt}");
+    for text in ["- Codex no terminó en la nube: falló tras", "Error que dio: «unexpected status 401", "  | unexpected status 401"] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    assert!(!prompt.contains("sk-proj-abc"), "{prompt}");
+    assert!(!h.aether.wake_due(), "one turn takes it");
+}
+
+/// Only a terminal chat opens turns by itself, so nowhere else does the card promise one.
+#[test]
+fn the_card_says_who_reads_the_output_where_the_model_goes_on_by_itself() {
+    const READS: &str = "el modelo de este chat lee las últimas líneas de su salida";
+    let (h, cloud, _) = rig();
+    cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
+    let jobs = [json!({"action":"agent","agent":"claude","task":"Revisa"}), json!({"action":"build","level":"full"})];
+    for job in &jobs {
+        asked(&h, &cloud, job.clone());
+        let card = card(&h);
+        assert!(card.contains("te aviso al terminar") && !card.contains(READS), "{card}");
+        h.aether.say("no").unwrap();
+    }
+    let console = h.aether.console_events();
+    for job in jobs {
+        asked(&h, &cloud, job);
+        let card = console.try_iter().find_map(|message| match message {
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Confirm { parts, .. }, .. }) => Some(parts),
+            _ => None,
+        }).unwrap();
+        assert!(card.iter().any(|part| part.text.contains(READS)), "{card:?}");
+        h.aether.say("no").unwrap();
+    }
 }
 
 const ERRAND: &str = "29108f";
@@ -180,7 +257,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 }
 
 #[test]
-fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_plan_mode() {
+fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_read_only_host() {
     let (h, cloud, _) = rig();
     let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap_err();
     let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
@@ -193,8 +270,8 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
     assert!(why.contains("parte del commit") && why.contains("en este PC"), "{why}");
 
     let view = proposed(&h, &cloud, "Falla con tildes");
-    h.aether.set_plan_mode(true);
-    assert_eq!(refused(&view), PLAN_REFUSAL);
+    h.aether.restrict_fixture(true);
+    assert_eq!(refused(&view), READ_ONLY_REFUSAL);
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
 }
 
@@ -273,7 +350,7 @@ fn a_task_that_points_to_a_handoff_of_this_pc_takes_its_text_along() {
 }
 
 #[test]
-fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
+fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_read_only_host() {
     let (h, cloud, _) = rig();
     let task = json!({"action":"agent","task":"Revisa"});
     asked(&h, &cloud, task.clone());
@@ -283,11 +360,11 @@ fn nothing_leaves_this_pc_without_a_typed_yes_nor_in_plan_mode() {
     h.aether.say_with("sí", true).unwrap();
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
 
-    h.aether.set_plan_mode(true);
+    h.aether.restrict_fixture(true);
     cloud.seen.take();
     for args in [task, json!({"action":"build"}), json!({"action":"result"}), json!({"action":"cancel"}), json!({"action":"prepare"}), json!({"action":"terminal"}),
         json!({"action":"repair","agent":"claude","id":"1234abcd"}), json!({"action":"files"})] {
-        assert_eq!(direct(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+        assert_eq!(direct(&h, &cloud, args), Direct::Refused(READ_ONLY_REFUSAL.into()));
     }
     let status = answered(&h, &cloud, json!({"action":"status"}));
     assert!(status.contains("- nube · ") && !status.contains("responde"), "{status}");
@@ -334,6 +411,7 @@ fn a_job_is_stopped_from_the_chat_and_said_only_once() {
     let told = h.events.lock().unwrap().iter().filter(|event| matches!(event, AetherEvent::Say { text, .. } if text.contains("canceló"))).count();
     assert_eq!((told, h.aether.missions.lock().unwrap().len()), (0, 0));
     assert!(answered(&h, &cloud, json!({"action":"status"})).contains("Codex en «nube» («Revisa») · se canceló"));
+    assert!(!h.aether.wake_due(), "nothing goes on from what the person stopped");
 }
 
 #[test]
@@ -349,6 +427,7 @@ fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     assert!(text.contains("cannot find value") && text.contains("FALLÓ rust"), "{text}");
     assert!(text.contains("Codex, Claude, Antigravity, OpenCode o Gentle Shell") && text.contains("elige"), "{text}");
     idle(&h);
+    wakes(&h);
     assert_eq!(audited(&h), [("failed".to_owned(), true)]);
 
     cloud.states.set(vec![(0, "completed")]);
@@ -604,6 +683,8 @@ fn a_job_that_was_left_open_is_taken_up_again_when_someone_asks() {
     assert!(status.contains(&format!("Sigo pendiente de {:.8}", r.id())), "{status}");
     let text = notice(&h, "sin unir a nada");
     idle(&h);
+    // Its record names no conversation: the chat that asked goes on with it.
+    wakes(&h);
     let branch = h.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
     assert!(text.starts_with("Antigravity terminó en la nube") && text.contains(&branch), "{text}");
     let status = answered(&h, &cloud, json!({"action":"status"}));
@@ -654,42 +735,74 @@ fn the_instructions_of_the_tool_come_with_the_conversation_about_the_machine() {
     assert_eq!(h.aether.cloud_machine_prompt("con claude"), guide::GUIDE);
     h.memory.aether_add_turn("aether", "Listo, cambié el título.", now + 1).unwrap();
     assert_eq!(h.aether.cloud_machine_prompt("con claude"), "");
-    let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now).unwrap();
+    let ticket = h.aether.background.start(AUDIT, "nube:nube", "Claude en «nube»", now, 1).unwrap();
     assert_eq!(h.aether.cloud_machine_prompt("para eso"), guide::GUIDE);
     drop(ticket);
+}
+
+/// The host of the terminals, which only shows those of the agents in a machine.
+#[derive(Default)]
+struct Views(Mutex<Vec<SessionInfo>>);
+impl Terminals for Views {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output inspection") }
+    fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local launch") }
+    fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
+        let mut hosts = self.0.lock().unwrap();
+        if let Some(host) = hosts.iter().find(|s| s.alive && s.linked_session_id == Some(format!("cloud-{run}"))) {
+            return Ok(host.id.clone());
+        }
+        let id = format!("view-{}", hosts.len());
+        hosts.push(SessionInfo {
+            id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
+            linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
+            alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        });
+        Ok(id)
+    }
+}
+
+/// The person went on in the agent's terminal, and by the time they leave it another conversation is open.
+#[test]
+fn what_is_done_in_a_terminal_comes_back_to_the_chat_that_sent_the_agent() {
+    let (h, cloud, _) = rig();
+    h.aether.bind_conversation("tui");
+    let (host, visit) = (Arc::new(Views::default()), Arc::new(Mutex::new("running")));
+    h.aether.assistant.set_terminals(host.clone());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let (far, state) = (cloud.clone(), visit.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            return Ok(json!({"rid":body["rid"], "ok":true, "result":{"visit":1, "state":*state.lock().unwrap()}}));
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa"}));
+    h.aether.say("sí").unwrap();
+    notice(&h, "La terminal sigue abierta");
+    // They may do nothing there: until there is work to bring, nobody may promise to come back with it.
+    until("the job is let go", || (!h.aether.comes_back()).then_some(()));
+    assert!(!h.aether.wake_due(), "that is no outcome");
+
+    let sender = h.aether.conversation_id().unwrap();
+    h.aether.new_conversation().unwrap();
+    *visit.lock().unwrap() = "completed";
+    host.0.lock().unwrap()[0].alive = false;
+    until("the work of the visit", || h.memory.conversation_turns(&sender, 20).iter()
+        .any(|turn| turn.text.contains("Visita 1 a la terminal de Claude")).then_some(()));
+    assert!(h.aether.history().is_empty() && !h.aether.wake_due(), "the open chat asked for nothing");
+    h.aether.resume_conversation(&sender).unwrap();
+    wakes(&h);
 }
 
 // A real registry and Git project, with only the terminal transport substituted.
 #[test]
 fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
-    use crate::assistant::actions::Terminals;
-    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct Views(Mutex<Vec<SessionInfo>>);
-    impl Terminals for Views {
-        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.0.lock().unwrap().clone()) }
-        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
-        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { panic!("no automation") }
-        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { panic!("no output inspection") }
-        fn kill(&self, _: &str) -> Result<(), TermError> { panic!("no kill") }
-        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("no local launch") }
-        fn cloud_view(&self, cwd: &str, title: &str, run: &str) -> Result<String, TermError> {
-            let mut hosts = self.0.lock().unwrap();
-            if let Some(host) = hosts.iter().find(|s| s.alive && s.linked_session_id == Some(format!("cloud-{run}"))) {
-                return Ok(host.id.clone());
-            }
-            let id = format!("view-{}", hosts.len());
-            hosts.push(SessionInfo {
-                id: id.clone(), program: "cloud".into(), title: title.into(), cwd: cwd.into(),
-                linked_session_id: Some(format!("cloud-{run}")), started_ms: now_ms(),
-                alive: true, exit_code: None, idle_ms: None, agents: vec![],
-            });
-            Ok(id)
-        }
-    }
-
     let (h, cloud, data) = rig();
     let host = Arc::new(Views::default());
     h.aether.assistant.set_terminals(host.clone());
@@ -751,6 +864,20 @@ fn remote_tabs_drop_expired_or_revoked_runs_even_with_a_cached_choice() {
     assert!(h.aether.cloud_tabs().unwrap().is_empty());
     assert!(h.aether.open_cloud_tab(&tabs[0]).is_err());
     assert!(cloud.seen.borrow().is_empty());
+}
+
+/// What opens, or is written, without a card waits until the user asks for it.
+#[test]
+fn a_turn_nobody_wrote_opens_no_terminal_and_writes_no_installer() {
+    let (h, cloud, _) = rig();
+    for args in [json!({"action":"terminal"}), json!({"action":"prepare","mode":"script"})] {
+        match h.aether.as_nobodys(|| direct(&h, &cloud, args.clone())) {
+            Direct::Refused(why) => assert!(why.contains(UNASKED_REFUSAL), "{args}: {why}"),
+            other => panic!("{args}: {other:?}"),
+        }
+    }
+    assert!(!sent(&cloud));
+    assert!(!h.aether.as_nobodys(|| answered(&h, &cloud, json!({"action":"status"}))).is_empty(), "it may look");
 }
 
 #[test]
@@ -990,7 +1117,7 @@ fn last_confirm_event(h: &Harness) -> (String, Vec<ConfirmPart>, Vec<String>) {
 }
 
 #[test]
-fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() {
+fn cloud_delivery_confirmation_card_gates_read_only_host_voice_and_git_only_policy() {
     let (h, cloud) = delivery_rig();
     h.memory.cloud_enable_for_test(&cloud.pc);
     assert!(h.memory.cloud_git_only(&cloud.pc));
@@ -1040,10 +1167,10 @@ fn cloud_delivery_confirmation_card_gates_plan_mode_voice_and_git_only_policy() 
     h.aether.say("no").unwrap();
     assert!(delivery_audited(&h).is_empty());
 
-    // Plan mode refuses `deliver` without touching the VM.
-    h.aether.set_plan_mode(true);
+    // Read-only access refuses `deliver` without touching the VM.
+    h.aether.restrict_fixture(true);
     cloud.seen.take();
-    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(PLAN_REFUSAL.into()));
+    assert_eq!(direct_deliv(&h, &cloud, args), Direct::Refused(READ_ONLY_REFUSAL.into()));
     assert!(cloud.seen.borrow().is_empty());
 }
 
@@ -1183,8 +1310,13 @@ fn cloud_delivery_status_result_files_cancel_and_restart_resumption() {
     let status = answered_deliv(&h, &cloud, json!({"action": "status"}));
     assert!(status.contains(&deliv_id[..8]) && status.contains("compilando y pasando pruebas en la nube"), "{status}");
 
-    let pending = answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    let look = || answered_deliv(&h, &cloud, json!({"action": "result", "id": &deliv_id[..8]}));
+    let pending = look();
     assert!(pending.contains("Todavía no: sigo con la entrega") && pending.contains(&deliv_id[..8]), "{pending}");
+    assert!(pending.ends_with(" Te aviso cuando termine."), "{pending}");
+    // Another chat may ask how it goes, and nothing will come back there.
+    let elsewhere = Aether::acting_for(Some(h.aether.waits.origin(Some(&"otra".into()))), look);
+    assert!(elsewhere.ends_with(" El aviso llegará al chat que lo pidió."), "{elsewhere}");
 
     let cancel_q = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &deliv_id[..8]}));
     assert!(cancel_q.contains("parar la entrega") && cancel_q.contains(&deliv_id[..8]), "{cancel_q}");
@@ -1356,6 +1488,279 @@ fn gce_list_json(status: &str, ip: &str) -> String {
         "networkInterfaces": [{"accessConfigs": [{"natIP": ip}]}]
     }])
     .to_string()
+}
+
+#[test]
+fn vm_recovery_explicitly_requested_power_cycle_needs_a_linked_alias_and_a_separate_yes() {
+    let (h, cloud, data) = rig();
+    let runner = MockChatGcloud::new(|args, _| {
+        let command = args.join(" ");
+        if command.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if command.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if command.starts_with("compute instances list") {
+            Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
+        } else if command.starts_with("compute ssh") && command.contains("ps -u ") {
+            Ok((0, "AETHER_JOBS\nsystemd\ncargo\n".into(), String::new()))
+        } else { panic!("denied power action: {args:?}") }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner.clone());
+    assert!(matches!(direct(&h, &cloud, json!({"action":"restart","machine":"unknown"})), Direct::Refused(_)));
+    assert!(matches!(direct(&h, &cloud, json!({"action":"restart","machine":"nube"})), Direct::Refused(_)));
+    assert!(runner.seen().is_empty(), "no discovery for unlinked or non-Google accounts");
+    let db = Store::open(&data).unwrap();
+    db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')", []).unwrap();
+    asked(&h, &cloud, json!({"action":"restart","machine":"nube"}));
+    let details = card(&h);
+    assert!(details.contains("nube-compila") && details.contains("aether-lab"), "{details}");
+    h.aether.say("no").unwrap();
+    assert!(!h.aether.wake_due() && h.aether.background.running().is_empty());
+    assert!(runner.seen().iter().all(|args| !args.join(" ").contains("compute ssh")));
+    asked(&h, &cloud, json!({"action":"restart","machine":"nube"}));
+    h.aether.say("sí").unwrap();
+    idle(&h);
+    notice(&h, "procesos activos");
+    assert!(runner.seen().iter().all(|args| !args.join(" ").contains("instances stop")));
+}
+
+#[test]
+fn vm_recovery_moves_only_the_approved_accounts_or_none_on_a_stale_revision() {
+    let (_h, cloud, data) = rig();
+    let db = Store::open(&data).unwrap();
+    let old = "192.0.2.1";
+    let new = "192.0.2.2";
+    db.conn.execute("UPDATE compute_machines SET trust='google', host=?1, fingerprint=(SELECT fingerprint FROM compute_machines WHERE machine_id='nube')", [old]).unwrap();
+    let get = |id| machines::get(&db.conn, id).unwrap().unwrap();
+    let (a, b) = (get("nube"), get("nube-compila"));
+    let grants = machines::get_grant(&db.conn, "nube", &cloud.project).unwrap();
+    let change = |revision| machines::relocate(&db.conn, &[("nube", a.revision), ("nube-compila", revision)], &a.fingerprint, old, new);
+    assert!(change(b.revision + 1).is_err());
+    assert_eq!(get("nube").host, old);
+    change(b.revision).unwrap();
+    assert_eq!(get("nube").host, new);
+    assert_eq!(get("nube-compila").host, new);
+    assert_eq!(machines::get_grant(&db.conn, "nube", &cloud.project).unwrap().revision, grants.revision);
+}
+
+#[test]
+fn cloud_launch_shortage_offers_one_shared_vm_recovery_confirmation_without_power_actions() {
+    let (h, cloud, data) = rig();
+    {
+        let db = Store::open(&data).unwrap();
+        db.conn.execute(
+            "UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')",
+            [],
+        ).unwrap();
+    }
+    // The live probe, not a stale registry entry, is the authority for the boot and deadline.
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let mut reply = far.reply(machine, body)?;
+        if matches!(body["op"].as_str(), Some("hello" | "probe")) {
+            reply["result"]["boot_id"] = json!("b".repeat(64));
+            reply["result"]["stops_ms"] = json!(now_ms() + 23 * 60_000 + 30_000);
+        }
+        Ok(reply)
+    }));
+
+    let gcloud_calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = gcloud_calls.clone();
+    let runner = MockChatGcloud::new(move |args, _| {
+        seen.lock().unwrap().push(args.to_vec());
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") {
+            Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new()))
+        } else if joined.starts_with("config get-value project") {
+            Ok((0, "gen-lang-client-0112429518\n".into(), String::new()))
+        } else if joined.starts_with("compute instances list") {
+            Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
+        } else {
+            panic!("only read-only discovery is permitted before approval: {args:?}");
+        }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner);
+
+    let question = asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa el parser"}));
+    let card = card(&h);
+    for detail in ["nube", "nube-compila", "aether-lab", "us-central1-f", "18", "30", "detener", "iniciar"] {
+        assert!(format!("{question}\n{card}").to_lowercase().contains(&detail.to_lowercase()), "missing {detail}: {question}\n{card}");
+    }
+    let calls = gcloud_calls.lock().unwrap();
+    assert!(calls.iter().all(|args| {
+        let joined = args.join(" ");
+        joined.starts_with("auth list") || joined.starts_with("config get-value project") || joined.starts_with("compute instances list")
+    }), "asking must not stop or start the VM: {calls:?}");
+    assert!(audited(&h).is_empty() && h.aether.background.running().is_empty());
+}
+
+#[test]
+fn confirmed_cloud_recovery_waits_for_terminated_and_ready_then_keeps_launch_separate() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let (h, cloud, data) = rig();
+    {
+        let db = Store::open(&data).unwrap();
+        db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')", []).unwrap();
+    }
+    let stage = Arc::new(AtomicU8::new(0)); // 0 running-short, 1 terminated, 2 restarted
+    let far = cloud.clone();
+    let link_stage = stage.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        // A successful administrative SSH connection can precede an account's
+        // aether-node readiness. Lose its first read, never a power operation.
+        if body["op"] == "probe" && link_stage.compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Err("remote outcome unknown: SSH transport failed".into());
+        }
+        let mut reply = far.reply(machine, body)?;
+        if matches!(body["op"].as_str(), Some("hello" | "probe")) {
+            let restarted = link_stage.load(Ordering::SeqCst) >= 2;
+            reply["result"]["boot_id"] = json!(if restarted { "d".repeat(64) } else { "b".repeat(64) });
+            reply["result"]["stops_ms"] = json!(now_ms() + if restarted { 8 * 60 * 60_000 } else { 23 * 60_000 + 30_000 });
+        }
+        Ok(reply)
+    }));
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = calls.clone();
+    let run_stage = stage.clone();
+    let runner = MockChatGcloud::new(move |args, _| {
+        seen.lock().unwrap().push(args.to_vec());
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") { return Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new())); }
+        if joined.starts_with("config get-value project") { return Ok((0, "gen-lang-client-0112429518\n".into(), String::new())); }
+        if joined.starts_with("compute instances list") { return Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new())); }
+        if joined.starts_with("compute instances stop") { run_stage.store(1, Ordering::SeqCst); return Ok((0, String::new(), String::new())); }
+        if joined.starts_with("compute instances start") { run_stage.store(2, Ordering::SeqCst); return Ok((0, String::new(), String::new())); }
+        if joined.starts_with("compute instances describe") {
+            let state = if run_stage.load(Ordering::SeqCst) == 1 { "TERMINATED" } else { "RUNNING" };
+            return Ok((0, json!({"name":"aether-lab","zone":"https://www.googleapis.com/compute/v1/projects/gen-lang-client-0112429518/zones/us-central1-f","machineType":"e2-standard-8","status":state,"networkInterfaces":[{"accessConfigs":[{"natIP":"35.188.64.255"}]}]}).to_string(), String::new()));
+        }
+        if joined.contains("ps -u ") { return Ok((0, "AETHER_JOBS\nsystemd\n(sd-pam)\ndbus-daemon\n".into(), String::new())); }
+        if joined.starts_with("compute ssh") { return Ok((0, String::new(), String::new())); }
+        panic!("unexpected synthetic GCE operation: {args:?}");
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner);
+
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa el parser"}));
+    assert!(calls.lock().unwrap().iter().all(|args| !args.join(" ").contains(" instances stop") && !args.join(" ").contains(" instances start")));
+    h.aether.say("sí").unwrap();
+    idle(&h);
+    let arrived = notice(&h, "No se lanzó el trabajo");
+    assert_eq!(stage.load(Ordering::SeqCst), 3, "{arrived}");
+    assert!(!arrived.contains("Revisa el parser"), "the handoff is not a public status line");
+    until("restart brings the original launch back", || h.aether.wake_due().then_some(()));
+    let next = h.aether.wake().unwrap().reply;
+    assert!(h.aether.question_expires().is_some(), "{next}");
+    let launch = card(&h);
+    assert!(launch.contains("Revisa el parser") && launch.contains("Claude"), "{launch}");
+    h.aether.say("no").unwrap();
+    assert!(!h.aether.wake_due());
+    let calls = calls.lock().unwrap();
+    let stop = calls.iter().position(|args| args.join(" ").starts_with("compute instances stop")).unwrap();
+    let start = calls.iter().position(|args| args.join(" ").starts_with("compute instances start")).unwrap();
+    assert!(stop < start && calls[start - 1].join(" ").starts_with("compute instances describe"));
+    assert_eq!(calls.iter().filter(|args| args.join(" ").starts_with("compute instances stop")).count(), 1);
+    assert_eq!(calls.iter().filter(|args| args.join(" ").starts_with("compute instances start")).count(), 1);
+    assert!(!cloud.seen.borrow().iter().any(|message| message.starts_with("start nube")));
+    let audit = h.memory.audit_list(20).into_iter().find(|row| row.action_kind == vm::gcloud::AUDIT).unwrap();
+    assert!(audit.approved_by_user && audit.execution_status == "ok");
+}
+
+#[test]
+fn vm_recovery_prevents_concurrent_submission_until_the_alias_lease_is_released() {
+    let (_h, cloud, data) = rig();
+    let mut db = Store::open(&data).unwrap();
+    let alias = "nube-compila";
+    let now = now_ms();
+    let run = crate::aether::compute::node::plan(&db.conn, &cloud.project, &"a".repeat(40), "full", alias, now).unwrap();
+    let lease = crate::aether::compute::store::power_lease(&db.dir, alias).unwrap();
+    assert!(db.propose(run.clone(), json!({}), now, now + 10 * 60_000).is_err());
+    drop(lease);
+    db.propose(run, json!({}), now, now + 10 * 60_000).unwrap();
+}
+
+#[test]
+fn cloud_recovery_refuses_when_another_shared_alias_has_an_open_build() {
+    let (h, cloud, data) = rig();
+    {
+        let mut db = Store::open(&data).unwrap();
+        db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')", []).unwrap();
+        let now = now_ms();
+        let run = crate::aether::compute::node::plan(&db.conn, &cloud.project, &"a".repeat(40), "full", "nube-compila", now).unwrap();
+        db.propose(run, json!({"fixture":"open build"}), now, now + 10 * 60_000).unwrap();
+    }
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let mut reply = far.reply(machine, body)?;
+        if matches!(body["op"].as_str(), Some("hello" | "probe")) {
+            reply["result"]["boot_id"] = json!("b".repeat(64));
+            reply["result"]["stops_ms"] = json!(now_ms() + 23 * 60_000 + 30_000);
+        }
+        Ok(reply)
+    }));
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = calls.clone();
+    let runner = MockChatGcloud::new(move |args, _| {
+        seen.lock().unwrap().push(args.to_vec());
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") { Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new())) }
+        else if joined.starts_with("config get-value project") { Ok((0, "gen-lang-client-0112429518\n".into(), String::new())) }
+        else if joined.starts_with("compute instances list") { Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new())) }
+        else { panic!("busy alias must prevent power actions: {args:?}"); }
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner);
+    let outcome = direct(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa el parser"}));
+    assert!(matches!(&outcome, Direct::Refused(why) if why.contains("trabajo sin cerrar")), "{outcome:?}");
+    assert!(calls.lock().unwrap().iter().all(|args| !args.join(" ").contains(" instances stop") && !args.join(" ").contains(" instances start")));
+    assert!(h.aether.background.running().is_empty());
+}
+
+#[test]
+fn cloud_recovery_revalidates_instance_identity_before_any_power_action() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, cloud, data) = rig();
+    {
+        let db = Store::open(&data).unwrap();
+        db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')", []).unwrap();
+    }
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let mut reply = far.reply(machine, body)?;
+        if matches!(body["op"].as_str(), Some("hello" | "probe")) {
+            reply["result"]["boot_id"] = json!("b".repeat(64));
+            reply["result"]["stops_ms"] = json!(now_ms() + 23 * 60_000 + 30_000);
+        }
+        Ok(reply)
+    }));
+    let stale = Arc::new(AtomicBool::new(false));
+    let stale_runner = stale.clone();
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = calls.clone();
+    let runner = MockChatGcloud::new(move |args, _| {
+        seen.lock().unwrap().push(args.to_vec());
+        let joined = args.join(" ");
+        if joined.starts_with("auth list") { return Ok((0, r#"[{"account":"user@example.com","status":"ACTIVE"}]"#.into(), String::new())); }
+        if joined.starts_with("config get-value project") { return Ok((0, "gen-lang-client-0112429518\n".into(), String::new())); }
+        if joined.starts_with("compute instances list") {
+            let ip = if stale_runner.load(Ordering::SeqCst) { "35.188.64.10" } else { "35.188.64.255" };
+            return Ok((0, gce_list_json("RUNNING", ip), String::new()));
+        }
+        if joined.starts_with("compute instances stop") || joined.starts_with("compute instances start") {
+            panic!("stale identity must be refused before power action: {args:?}");
+        }
+        panic!("unexpected synthetic GCE operation: {args:?}");
+    });
+    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner);
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa el parser"}));
+    stale.store(true, Ordering::SeqCst);
+    h.aether.say("sí").unwrap();
+    idle(&h);
+    assert!(calls.lock().unwrap().iter().all(|args| !args.join(" ").contains(" instances stop") && !args.join(" ").contains(" instances start")));
+    let audit = h.memory.audit_list(20).into_iter().find(|row| row.action_kind == vm::gcloud::AUDIT).unwrap();
+    assert!(audit.approved_by_user && audit.execution_status == "failed");
 }
 
 #[test]
@@ -1572,8 +1977,28 @@ fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_c
 }
 
 #[test]
+fn machine_slot_count_reflects_the_same_refresh_as_the_visible_jobs() {
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    cloud.now.set(now_ms());
+    let repo = Checkout::new(&crate::aether::workspace::SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("codex"), "Comprueba las notas").unwrap();
+    let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, io)).unwrap();
+    let run = cloud.with(|io| launch(&mut db, &repo, &plan, io)).unwrap();
+
+    let status = |db: &mut Store| cloud.with(|io| overview(db, Some((&repo, &cloud.project)), &[], true, io)).unwrap();
+    let running = status(&mut db);
+    assert!(running.contains("1 en marcha"), "{running}");
+    cloud.states.set(vec![(0, "failed")]);
+    let refreshed = status(&mut db);
+    assert!(open(&db, &cloud.project).unwrap().is_empty(), "{refreshed}");
+    assert!(refreshed.contains(&format!("- {:.8} · Codex en «nube»", run.id())), "{refreshed}");
+    assert!(!refreshed.contains("1 en marcha"), "{refreshed}");
+}
+
+#[test]
 fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct_missions() {
-    let (h, cloud, _) = rig();
+    let (h, cloud, data) = rig();
     cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
     cloud.leaves(&[("src/parallel.rs", "pub fn parallel() -> bool { true }\n")]);
 
@@ -1585,10 +2010,16 @@ fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct
 
     asked(&h, &cloud, json!({"action": "agent", "agent": "codex", "task": "Arregla el bug"}));
     h.aether.say("sí").unwrap();
-    until("two concurrent cloud threads", || {
+    // A reserved background ticket is not a confirmed remote start. Do not
+    // race the two writes which persist each simulated agent's admission.
+    let db = Store::open(&data).unwrap();
+    until("two concurrent registered agents", || {
         let running = h.aether.background.running();
-        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:"))).then_some(())
+        let admitted = jobs(&db, Some(&cloud.project)).unwrap().into_iter()
+            .filter(|r| r.phase == Phase::Active).count();
+        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:")) && admitted == 2).then_some(())
     });
+    drop(db);
 
     let status = answered(&h, &cloud, json!({"action": "status"}));
     assert!(status.contains("2 en marcha"), "{status}");

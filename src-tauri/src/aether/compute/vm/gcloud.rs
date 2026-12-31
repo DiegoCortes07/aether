@@ -29,6 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::aether::compute) mod restart;
+
 /// Audit / background-process kind for `gcloud`-driven VM lifecycle actions.
 pub(in crate::aether) const AUDIT: &str = "aether_cloud_vm";
 
@@ -38,6 +40,7 @@ const MAX_STDOUT: usize = 1024 * 1024;
 const MAX_STDERR: usize = 256 * 1024;
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(180);
+const STOP_TIMEOUT: Duration = Duration::from_secs(180);
 const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 const MINGW_TOOL: &str = "x86_64-w64-mingw32-gcc";
 

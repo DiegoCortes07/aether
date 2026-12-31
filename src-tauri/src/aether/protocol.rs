@@ -1180,7 +1180,7 @@ pub fn resolve_option_choice(text: &str, labels: &[String]) -> Option<usize> {
 /// A reply that printed a native call (DSML markup, an `<invoke>` with its `<parameter>`s, a tool tag) AND holds a valid
 /// envelope that carries calls (T22: Claude wrote the markup again on the reminder retry, then «Perdón, corrijo el
 /// formato» and a fenced envelope): the same reply cut down to that envelope's calls, with no say, options or tasks.
-/// The calls are what the model meant to run and they take the usual gate (`dispatch_call`, confirmations, plan mode);
+/// The calls are what the model meant to run and they take the usual gate (`dispatch_call`, confirmations, read-only access);
 /// the reply's words are never kept, since a model that printed a call may believe it ran and describe results that never
 /// existed (see `leaked_native_tools`). A reply whose envelope has only a say, or none, is not salvaged.
 pub fn salvage_calls_after_markup(response: &str) -> Option<String> {

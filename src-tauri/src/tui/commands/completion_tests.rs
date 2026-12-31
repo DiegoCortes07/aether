@@ -191,7 +191,7 @@ fn known_folder_with_spaces_completes_as_the_existing_parser_accepts_it() {
 
 #[test]
 fn existing_commands_still_execute_exactly_as_typed_and_unknown_input_is_not_completed() {
-    for line in ["/help", "/clear", "/theme inexistente", "/profile inexistente", "/new codex @repo tarea", "/zzz"] {
+    for line in ["/help", "/clear", "/theme inexistente", "/profile inexistente", "/new codex @repo tarea", "/tools disponibles", "/zzz"] {
         let mut state = input(line);
         assert_eq!(key(&mut state, KeyCode::Enter), Action::Command(line[1..].to_owned()), "{line}");
         assert!(state.input.is_empty());

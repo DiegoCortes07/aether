@@ -5,12 +5,13 @@
 //!   (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents).
 //! - A per-turn `--gemini-dir` contains `config/mcp_config.json` with ONLY the `aether` stdio bridge relay
 //!   (`aether-tui --mcp-bridge --pipe <label> --token-file <private-path>`) plus read-only auth links/copies from `~/.gemini`
-//!   (no file of `~/.gemini` or `~/.agents` is written by Radar; `antigravity-cli` is a junction/symlink, so AGY's own
+//!   (no file of `~/.gemini` or `~/.agents` is written by Radar; the only opt-in agent file is a separate Radar-owned
+//!   `radar-native-console.md` in Aether's assistant workspace, never a user's profile; `antigravity-cli` is a junction/symlink, so AGY's own
 //!   conversation and cache writes still land in the user's real `~/.gemini/antigravity-cli`, as in any AGY run).
 //! - Every `session/request_permission` and `session/update` (`tool_call` / `tool_call_update`) is validated against a
-//!   strict fail-closed allowlist: only `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with
-//!   a valid lowercase ASCII tool name and a JSON object `Arguments` is permitted. Anything else cancels the session and
-//!   fails closed with `tool_use`.
+//!   strict fail-closed allowlist: `call_mcp_tool` may target only `ServerName == "aether"` (or `mcp_aether_<tool>`),
+//!   and a native `run_command` is available only to a granted chat session after one-shot workspace approval. Anything
+//!   else cancels the session and fails closed with `tool_use`.
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{self, ToolHost};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
@@ -19,7 +20,7 @@ use crate::assistant_agy::{parse_usage, provider_error, unknown_model};
 use crate::opencode_process::{Failure, PersistentChild};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
@@ -32,6 +33,7 @@ use std::{
 };
 
 pub(crate) const NATIVE_AGENT_NAME: &str = "radar-native";
+const NATIVE_CONSOLE_AGENT_NAME: &str = "radar-native-console";
 /// Keep the public error stable while distinguishing a dead ACP pipe from policy, credentials,
 /// configuration and explicit provider refusals.
 pub(crate) const DISCONNECTED: &str = "agy_acp_disconnected";
@@ -71,6 +73,24 @@ tools: []
 ---
 # Radar native analyst
 You are AETHER's assistant. You have no built-in file, shell, web, or subagent tools.
+Call AETHER's tools exclusively through `call_mcp_tool` with `ServerName: \"aether\"` (or `mcp_aether_<tool>` if declared directly), passing a JSON object matching the inline Tool schemas as `Arguments`.
+Use AETHER's own `memory_projects`, `memory_context`, `memory_search`, and `memory_observation` tools (on `ServerName: \"aether\"`) for Engram memory.
+Never attempt to call `list_resources`, `read_resource`, `manage_task`, or any non-`aether` server.
+";
+
+/// A separate Radar-owned definition used only for a chat carrying Aether's one-turn console grant.
+/// Do not broaden or rewrite the ordinary `radar-native` definition.
+const NATIVE_CONSOLE_AGENT_FILE: &str = "---
+name: radar-native-console
+description: Restricted native-MCP analyst for Agent Radar with one approved console command capability.
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+inheritMcp: true
+tools: [run_command]
+---
+# Radar native console analyst
+You are AETHER's assistant. You may use the built-in `run_command` tool only when its exact command and Cwd are approved by AETHER in this chat. Set Cwd to the current workspace's absolute path for each command. You have no built-in file, web, or subagent tools.
 Call AETHER's tools exclusively through `call_mcp_tool` with `ServerName: \"aether\"` (or `mcp_aether_<tool>` if declared directly), passing a JSON object matching the inline Tool schemas as `Arguments`.
 Use AETHER's own `memory_projects`, `memory_context`, `memory_search`, and `memory_observation` tools (on `ServerName: \"aether\"`) for Engram memory.
 Never attempt to call `list_resources`, `read_resource`, `manage_task`, or any non-`aether` server.
@@ -278,6 +298,8 @@ struct AgyWarmKey {
     program: PathBuf,
     prefix: Vec<OsString>,
     workspace: PathBuf,
+    /// Console-capable chat turns never share an ACP worker with ordinary turns.
+    console_enabled: bool,
     gemini_source: Option<PathBuf>,
     auth_stamp: Vec<FileStamp>,
     bridge_exe: PathBuf,
@@ -350,7 +372,7 @@ fn take_agy_warm_worker(key: &AgyWarmKey, turn_host: &dyn ToolHost, listed: Opti
     let worker = guard.take()?;
     drop(guard);
     // Verify the active tool catalog still matches what AGY already listed on this warm worker
-    // (e.g. toggling `/plan` or extra catalogs changes the tool schema and requires a fresh worker).
+    // (e.g. changing the active catalogs changes the tool schema and requires a fresh worker).
     let prev_listed = listed.map(|f| f.load(Ordering::SeqCst));
     let current_sig = tools_signature(&turn_host.tools());
     if !current_sig.is_empty() && current_sig == worker.slot.known_tools_sig() {
@@ -397,6 +419,29 @@ pub(crate) fn ensure_native_agent_file(workspace: &Path) -> Result<(), Assistant
         .map_err(|_| AssistantError::new("provider", "Radar no pudo preparar el agente nativo de AGY en su carpeta del asistente"))
 }
 
+/// Installs the opt-in agent beside the ordinary Radar agent without replacing any existing file.
+/// This prevents a console grant from altering user-owned AGY agent definitions.
+fn ensure_native_console_agent_file(workspace: &Path) -> Result<(), AssistantError> {
+    let dir = workspace.join(".agents").join("agents");
+    let path = dir.join(format!("{NATIVE_CONSOLE_AGENT_NAME}.md"));
+    if std::fs::read_to_string(&path).is_ok_and(|contents| contents == NATIVE_CONSOLE_AGENT_FILE) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar el agente de consola de AGY"))?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => std::io::Write::write_all(&mut file, NATIVE_CONSOLE_AGENT_FILE.as_bytes())
+            .map_err(|_| AssistantError::new("provider", "Radar no pudo preparar el agente de consola de AGY")),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::read_to_string(&path).is_ok_and(|contents| contents == NATIVE_CONSOLE_AGENT_FILE) {
+                Ok(())
+            } else {
+                Err(AssistantError::new("provider", "El agente de consola de AGY existente no pertenece a Radar; no se modificó"))
+            }
+        }
+        Err(_) => Err(AssistantError::new("provider", "Radar no pudo preparar el agente de consola de AGY")),
+    }
+}
+
 /// RAII per-turn `--gemini-dir` containing ONLY `config/mcp_config.json` and read-only
 /// auth links/copies from `~/.gemini`. Dropped AFTER the child process ends so the token file is never left behind.
 pub(crate) struct StagedGeminiDir {
@@ -404,7 +449,7 @@ pub(crate) struct StagedGeminiDir {
 }
 
 impl StagedGeminiDir {
-    fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
+    pub(crate) fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
         validate_aether_only(mcp_config)?;
         Self::create_with_mcp(mcp_config, gemini_source)
     }
@@ -822,6 +867,62 @@ fn pick_option<'a>(options: &'a [Value], kind_prefix: &str) -> Option<&'a str> {
         .and_then(|o| o["optionId"].as_str())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NativeCommand {
+    text: String,
+    wait_ms: Option<u64>,
+}
+
+fn native_console_input(input: &Value, cwd: &str) -> Result<NativeCommand, &'static str> {
+    let raw = input.as_object().ok_or("missing native command input")?;
+    if raw.keys().any(|key| !matches!(key.as_str(), "CommandLine" | "Cwd" | "WaitMsBeforeAsync" | "toolSummary")) {
+        return Err("native command input has unexpected fields");
+    }
+    let command = raw.get("CommandLine").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing native command")?;
+    if command.len() > 16 * 1024 || command.chars().any(char::is_control) { return Err("invalid native command"); }
+    if raw.get("Cwd").is_some_and(|value| value.as_str() != Some(cwd)) { return Err("native command directory changed"); }
+    // The CLI supplies a positive waiting interval even for immediate reads.
+    // This is part of the request, not a flag to launch another command.
+    let wait_ms = raw.get("WaitMsBeforeAsync")
+        .map(|v| v.as_u64().filter(|ms| *ms <= 120_000).ok_or("invalid command wait interval"))
+        .transpose()?;
+    if raw.get("toolSummary").is_some_and(|value| value.as_str().is_none_or(|s| s.len() > 512 || s.chars().any(char::is_control))) {
+        return Err("invalid native command summary");
+    }
+    Ok(NativeCommand { text: command.to_owned(), wait_ms })
+}
+
+fn native_console_call(tool_call: &Value, cwd: &str) -> Result<NativeCommand, &'static str> {
+    if tool_call["name"].as_str() != Some("run_command") || tool_call["kind"].as_str() != Some("execute") {
+        return Err("unsupported native console call");
+    }
+    if tool_call.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(),
+        "args" | "kind" | "name" | "rawInput" | "sessionUpdate" | "status" | "title" | "toolCallId"))) {
+        return Err("native command call has unexpected fields");
+    }
+    if tool_call.get("title").is_some_and(|value| value.as_str().is_none_or(|s| s.len() > 512 || s.chars().any(char::is_control))) {
+        return Err("invalid native command title");
+    }
+    let raw = tool_call.get("rawInput").filter(|v| !v.is_null()).ok_or("missing native command input")?;
+    let command = native_console_input(raw, cwd)?;
+    if let Some(args) = tool_call.get("args").filter(|v| !v.is_null()) {
+        if native_console_input(args, cwd)? != command { return Err("native command arguments differ"); }
+    }
+    Ok(command)
+}
+
+fn native_console_update_matches(update: &Value, command: &NativeCommand, cwd: &str) -> bool {
+    let terminal = matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled"));
+    if update.as_object().is_none_or(|fields| fields.keys().any(|key| !matches!(key.as_str(),
+        "args" | "kind" | "name" | "rawInput" | "sessionUpdate" | "status" | "title" | "toolCallId")
+        && !(terminal && matches!(key.as_str(), "content" | "rawOutput")))) { return false; }
+    if update.get("name").and_then(Value::as_str).is_some_and(|name| name != "run_command")
+        || update.get("kind").and_then(Value::as_str).is_some_and(|kind| kind != "execute") { return false; }
+    if update.get("title").is_some_and(|value| value.as_str().is_none_or(|s| s.len() > 512 || s.chars().any(char::is_control))) { return false; }
+    ["rawInput", "args"].iter().all(|key| update.get(*key).filter(|v| !v.is_null())
+        .is_none_or(|input| native_console_input(input, cwd).is_ok_and(|observed| &observed == command)))
+}
+
 struct AcpSession {
     child: PersistentChild,
     next_id: u64,
@@ -833,21 +934,29 @@ struct AcpSession {
     /// Denied foreign calls are inert even if ACP reports their frames out of order.
     rejected_calls: HashSet<String>,
     rejected_anonymous: usize,
+    /// Native command announcements are not authority. AGY can also return
+    /// recognized read results directly without requesting ACP permission.
+    pending_console_calls: HashMap<String, NativeCommand>,
+    pending_console_updates: HashSet<String>,
+    /// Exact command/cwd pairs whose matching native ACP permission was approved in this turn.
+    approved_console_calls: HashMap<String, (NativeCommand, String)>,
+    finished_console_calls: HashSet<String>,
 }
 
 impl AcpSession {
-    fn spawn(program: &Path, prefix: &[OsString], workspace: &Path, staged: &Path) -> Result<Self, AssistantError> {
+    fn spawn(program: &Path, prefix: &[OsString], workspace: &Path, staged: &Path, agent_name: &str, granted_dir: Option<&Path>) -> Result<Self, AssistantError> {
         let mut cmd = Command::new(program);
         cmd.args(prefix)
             .args([
                 "acp",
                 "--agent",
-                NATIVE_AGENT_NAME,
+                agent_name,
                 "--include-default-customizations=false",
                 "--gemini-dir",
             ])
             .arg(staged)
             .current_dir(workspace);
+        if let Some(folder) = granted_dir { cmd.arg("--add-dir").arg(folder); }
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
         }
@@ -856,8 +965,9 @@ impl AcpSession {
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
         Ok(Self {
-            child, next_id: 1, anonymous_permissions: 0, rejected_calls: HashSet::new(),
-            rejected_anonymous: 0, loading_history: false, replayed_answer: false, close_acked: false,
+            child, next_id: 1, anonymous_permissions: 0, rejected_calls: HashSet::new(), pending_console_calls: HashMap::new(), pending_console_updates: HashSet::new(),
+            rejected_anonymous: 0, approved_console_calls: HashMap::new(), finished_console_calls: HashSet::new(),
+            loading_history: false, replayed_answer: false, close_acked: false,
         })
     }
 
@@ -891,6 +1001,10 @@ impl AcpSession {
         self.anonymous_permissions = 0;
         self.rejected_calls.clear();
         self.rejected_anonymous = 0;
+        self.pending_console_calls.clear();
+        self.pending_console_updates.clear();
+        self.approved_console_calls.clear();
+        self.finished_console_calls.clear();
     }
 
     fn rejected_count(&self) -> usize { self.rejected_calls.len().max(self.rejected_anonymous) }
@@ -926,6 +1040,26 @@ impl AcpSession {
         self.send_raw(&json!({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": outcome}}))
     }
 
+    /// A native console command is accepted only in the exact approved workspace and only with a typed,
+    /// unambiguous ACP execute request. Access owns the human confirmation and its one-shot semantics.
+    fn approve_console_command(
+        tool_call: &Value,
+        expected_command: &NativeCommand,
+        access: &crate::aether::native_console::Access,
+        cancel: &AtomicBool,
+    ) -> Result<(NativeCommand, String), String> {
+        let cwd = access.folder();
+        let cwd_text = cwd.to_str().ok_or("native command directory is not valid UTF-8")?;
+        if !cwd.is_absolute() { return Err("native command directory is not absolute".into()); }
+        if tool_call.get("status").and_then(Value::as_str).is_some_and(|status| !matches!(status, "in_progress" | "pending")) {
+            return Err("native permission requested for a completed command".into());
+        }
+        let command = native_console_call(tool_call, cwd_text).map_err(str::to_owned)?;
+        if &command != expected_command { return Err("native command changed after announcement".into()); }
+        access.approve("run_command", &command.text, cwd, cancel)?;
+        Ok((command, cwd_text.to_owned()))
+    }
+
     fn wait_response(
         &mut self,
         target_id: u64,
@@ -937,6 +1071,7 @@ impl AcpSession {
         hard_deadline: Option<Instant>,
         max_calls: usize,
         seen_calls: &mut HashSet<String>,
+        console: Option<&crate::aether::native_console::Access>,
     ) -> Result<Value, AssistantError> {
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -972,9 +1107,72 @@ impl AcpSession {
                     }
                     let tool_call = &v["params"]["toolCall"];
                     let call_id = tool_call["toolCallId"].as_str().filter(|id| !id.is_empty());
+                    if call_id.is_some_and(|id| self.finished_console_calls.contains(id)) {
+                        self.deny_permission(req_id, options)?;
+                        self.cancel(session_id);
+                        return Err(AssistantError::tool_use("AGY volvió a pedir permiso para una llamada ya terminada", "run_command", "execute"));
+                    }
+                    if call_id.is_some_and(|id| self.approved_console_calls.contains_key(id))
+                        && tool_call["name"].as_str() != Some("run_command")
+                    {
+                        self.deny_permission(req_id, options)?;
+                        self.cancel(session_id);
+                        return Err(AssistantError::tool_use("AGY reutilizó un identificador nativo para otra herramienta", "run_command", "execute"));
+                    }
                     if call_id.is_some_and(|id| self.rejected_calls.contains(id)) {
                         self.deny_permission(req_id, options)?;
                         continue;
+                    }
+                    if tool_call["name"].as_str() == Some("run_command") {
+                        if let Some(access) = console {
+                            access.mark_used();
+                            let Some(id) = call_id else {
+                                self.deny_permission(req_id, options)?;
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY solicitó permiso nativo sin identificador de llamada", "run_command", "execute"));
+                            };
+                            if self.approved_console_calls.contains_key(id) || self.rejected_calls.contains(id) {
+                                let _ = self.deny_permission(req_id, options);
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY reutilizó el identificador de una llamada nativa", "run_command", "execute"));
+                            }
+                            if session_id.is_none() || v["params"]["sessionId"].as_str() != session_id {
+                                let _ = self.deny_permission(req_id, options);
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY solicitó permiso para otra sesión", "run_command", "execute"));
+                            }
+                            let Some(expected_command) = self.pending_console_calls.get(id).cloned() else {
+                                let _ = self.deny_permission(req_id, options);
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY solicitó permiso sin una llamada pendiente", "run_command", "execute"));
+                            };
+                            if !self.pending_console_updates.contains(id) {
+                                let _ = self.deny_permission(req_id, options);
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY solicitó permiso antes de anunciar la llamada pendiente", "run_command", "execute"));
+                            }
+                            let Some(opt) = pick_option(options, "allow_once") else {
+                                let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
+                                self.cancel(session_id);
+                                return Err(AssistantError::new("protocol", "AGY no ofreció una opción de permiso allow_once para la consola"));
+                            };
+                            let Ok((command, cwd)) = Self::approve_console_command(tool_call, &expected_command, access, cancel) else {
+                                self.deny_permission(req_id, options)?;
+                                self.pending_console_calls.remove(id);
+                                self.pending_console_updates.remove(id);
+                                seen_calls.remove(id);
+                                self.rejected_calls.insert(id.to_owned());
+                                if let Some(t) = turn.as_deref_mut() { t.record_rejection(); }
+                                idle.pulse();
+                                continue;
+                            };
+                            self.pending_console_calls.remove(id);
+                            self.pending_console_updates.remove(id);
+                            self.approved_console_calls.insert(id.to_owned(), (command, cwd));
+                            self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
+                            idle.pulse();
+                            continue;
+                        }
                     }
                     match validate_allowed_tool_call(tool_call) {
                         Ok(tool_name) => {
@@ -1042,7 +1240,117 @@ impl AcpSession {
                 }
                 match update["sessionUpdate"].as_str() {
                     Some(kind @ ("tool_call" | "tool_call_update")) => {
+                        if update["toolCallId"].as_str().is_some_and(|id| self.finished_console_calls.contains(id)) {
+                            self.cancel(session_id);
+                            return Err(AssistantError::tool_use("AGY repitió una llamada nativa terminada", "run_command", kind));
+                        }
                         if update["toolCallId"].as_str().is_some_and(|id| self.rejected_calls.contains(id)) {
+                            continue;
+                        }
+                        if update["name"].as_str() == Some("run_command") {
+                            if let Some(access) = console {
+                                access.mark_used();
+                                let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY anunció un comando nativo sin identificador", "run_command", kind));
+                                };
+                                if session_id.is_none() || v["params"]["sessionId"].as_str() != session_id {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY anunció un comando nativo en otra sesión", "run_command", kind));
+                                }
+                                let cwd = access.folder().to_str().filter(|_| access.folder().is_absolute())
+                                    .ok_or_else(|| AssistantError::tool_use("La carpeta de consola nativa no es absoluta", "run_command", kind))?;
+                                let known_command = self.pending_console_calls.get(id)
+                                    .or_else(|| self.approved_console_calls.get(id).map(|(command, _)| command));
+                                if kind == "tool_call" && known_command.is_some() {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY reutilizó el identificador de un comando nativo", "run_command", kind));
+                                }
+                                if kind == "tool_call_update" && known_command.is_none() {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY actualizó un comando nativo desconocido", "run_command", kind));
+                                }
+                                let matches = known_command.is_some_and(|command| native_console_update_matches(update, command, cwd));
+                                if !matches {
+                                    if kind == "tool_call" {
+                                        if update["status"].as_str() != Some("in_progress") {
+                                            self.cancel(session_id);
+                                            return Err(AssistantError::tool_use("AGY anunció un comando nativo con estado inválido", "run_command", kind));
+                                        }
+                                        let command = match native_console_call(update, cwd) {
+                                            Ok(command) => command,
+                                            Err(_) => {
+                                                self.cancel(session_id);
+                                                return Err(AssistantError::tool_use("AGY anunció un comando nativo inválido", "run_command", kind));
+                                            }
+                                        };
+                                        let counted_before = self.calls_used(seen_calls);
+                                        if !seen_calls.insert(id.to_owned()) {
+                                            self.cancel(session_id);
+                                            return Err(AssistantError::tool_use("AGY reutilizó el identificador de una herramienta nativa", "run_command", kind));
+                                        }
+                                        if self.calls_used(seen_calls) > max_calls {
+                                            self.cancel(session_id);
+                                            return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
+                                        }
+                                        self.pending_console_calls.insert(id.to_owned(), command);
+                                        if let Some(t) = turn.as_deref_mut() {
+                                            t.record_tool("run_command".into(), Some(id), self.calls_used(seen_calls).saturating_sub(counted_before), &idle.message);
+                                        }
+                                        idle.pulse();
+                                        continue;
+                                    }
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY actualizó un comando nativo pendiente o no autorizado", "run_command", kind));
+                                }
+                                let status = update["status"].as_str().unwrap_or("");
+                                let approved = self.approved_console_calls.contains_key(id);
+                                // AGY can report a native diagnostic directly after its
+                                // announcement. Never treat that as prior or future consent.
+                                if !approved && kind == "tool_call_update" && status == "completed"
+                                    && !self.pending_console_updates.contains(id)
+                                    && update.get("rawOutput").is_some() && update.get("rawInput").is_some_and(|v| v.is_object())
+                                    && known_command.is_some_and(|cmd| access.observed_provider_read(&cmd.text, cancel))
+                                {
+                                    self.pending_console_calls.remove(id);
+                                    self.finished_console_calls.insert(id.to_owned());
+                                    if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
+                                    idle.pulse();
+                                    continue;
+                                }
+                                if !approved && !matches!(status, "in_progress" | "pending") {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY intentó completar un comando nativo antes del permiso", "run_command", kind));
+                                }
+                                if approved && !matches!(status, "in_progress" | "pending" | "completed" | "failed" | "cancelled") {
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::tool_use("AGY devolvió un estado desconocido para un comando nativo", "run_command", kind));
+                                }
+                                if !approved { self.pending_console_updates.insert(id.to_owned()); }
+                                if approved && matches!(status, "completed" | "failed" | "cancelled") {
+                                    self.approved_console_calls.remove(id);
+                                    self.finished_console_calls.insert(id.to_owned());
+                                }
+                                if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
+                                idle.pulse();
+                                continue;
+                            }
+                        }
+                        if let Some((id, (command, cwd))) = update["toolCallId"].as_str()
+                            .and_then(|id| self.approved_console_calls.get(id).map(|call| (id, call)))
+                        {
+                            if session_id.is_none() || v["params"]["sessionId"].as_str() != session_id
+                                || kind != "tool_call_update" || !native_console_update_matches(update, command, cwd)
+                            {
+                                self.cancel(session_id);
+                                return Err(AssistantError::tool_use("AGY actualizó una llamada nativa no coincidente", "run_command", "update"));
+                            }
+                            if matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
+                                self.approved_console_calls.remove(id);
+                                self.finished_console_calls.insert(id.to_owned());
+                            }
+                            if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
+                            idle.pulse();
                             continue;
                         }
                         let was_seen = update["toolCallId"].as_str().is_some_and(|id| seen_calls.contains(id));
@@ -1111,6 +1419,10 @@ impl AcpSession {
             }
 
             if v["id"].as_u64() == Some(target_id) {
+                if console.is_some() && !(self.pending_console_calls.is_empty() && self.approved_console_calls.is_empty()) {
+                    self.cancel(session_id);
+                    return Err(AssistantError::tool_use("AGY terminó el turno con un comando nativo pendiente de permiso", "run_command", "execute"));
+                }
                 idle.renew();
                 return Ok(v);
             }
@@ -1155,8 +1467,11 @@ impl AgyNativeRunner {
         // counters) so a reused warm worker never inherits state or close permission from an earlier turn.
         session.reset_turn();
 
+        let console = session_state.and_then(|state| state.console.as_deref());
+        let session_cwd = console.map(|access| access.folder()).unwrap_or(self.workspace.as_path());
         let load_supported = init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
-        let resumable = session_state.filter(|_| load_supported);
+        // A console grant is one-turn authority. Never load or persist an ACP cursor across it.
+        let resumable = session_state.filter(|_| load_supported && console.is_none());
         let load_id = resumable.and_then(|state| state.resume.as_deref()).filter(|sid| NativeSession::valid(sid));
         if !load_supported && session_state.and_then(|state| state.resume.as_deref()).is_some() {
             eprintln!("{}", load_fallback_diagnostic(false));
@@ -1164,11 +1479,11 @@ impl AgyNativeRunner {
         let loaded = if let Some(saved_id) = load_id {
             let load_request = session.send("session/load", json!({
                 "sessionId": saved_id,
-                "cwd": self.workspace.to_string_lossy(),
+                "cwd": session_cwd.to_string_lossy(),
                 "mcpServers": []
             }))?;
             session.loading_history = true;
-            let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, &req.idle, None, max_calls, seen_calls, None)?;
             session.loading_history = false;
             if response.get("error").is_none() && response["result"].is_object() {
                 if let Some(state) = resumable { state.observe(saved_id); }
@@ -1184,8 +1499,8 @@ impl AgyNativeRunner {
         let (sid, session_resp) = if let Some((sid, resp)) = loaded {
             (sid, resp)
         } else {
-            let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
-            let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            let new_id = session.send("session/new", json!({"cwd": session_cwd.to_string_lossy(), "mcpServers": []}))?;
+            let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, seen_calls, None)?;
             if let Some(err) = new_resp.get("error") {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
@@ -1200,7 +1515,7 @@ impl AgyNativeRunner {
         let already_model = session_resp["result"]["models"]["currentModelId"].as_str() == Some(model);
         if !already_model {
             let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
-            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, seen_calls)?;
+            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, seen_calls, None)?;
             if let Some(err) = set_resp.get("error") {
                 return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
             }
@@ -1225,15 +1540,16 @@ impl AgyNativeRunner {
         let mut turn = Turn::default();
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| on_text(piece));
-        let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut turn), Some(&mut stream_text), cancel, &req.idle, None, max_calls, seen_calls)?;
+        let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut turn), Some(&mut stream_text), cancel, &req.idle, None, max_calls, seen_calls,
+            session_state.and_then(|state| state.console.as_deref()))?;
 
-        // The ordinary one-shot native tool keeps its historical close behavior. A chat session
-        // must remain loadable by the next fresh ACP bridge, so do not close it here.
+        // Ordinary one-shot runs and one-turn console sessions close; only resumable chat sessions
+        // remain loadable by the next fresh ACP bridge.
         // On cancel (e.g., an Ask confirmation card or user Esc), skip the 250ms close wait.
         if resumable.is_none() && !cancel.load(Ordering::SeqCst) {
             if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
                 let close_deadline = Instant::now() + Duration::from_millis(250);
-                session.close_acked = session.wait_response(close_id, None, None, None, cancel, &req.idle, Some(close_deadline), max_calls, seen_calls)
+                session.close_acked = session.wait_response(close_id, None, None, None, cancel, &req.idle, Some(close_deadline), max_calls, seen_calls, None)
                     .is_ok_and(|response| response.get("error").is_none() && response.get("result").is_some());
             }
         }
@@ -1266,6 +1582,7 @@ impl AgyNativeRunner {
             program: self.program.clone(),
             prefix: self.prefix.clone(),
             workspace: self.workspace.clone(),
+            console_enabled: session_state.is_some_and(|state| state.console.is_some()),
             gemini_source: source.clone(),
             auth_stamp: gemini_auth_stamp(source.as_deref()),
             bridge_exe: bridge_exe.clone(),
@@ -1293,9 +1610,11 @@ impl AgyNativeRunner {
             let worker_cfg = mcp_bridge::mcp_config(&bridge_exe, &worker_label, secret.path());
             let staged = StagedGeminiDir::create(&worker_cfg, source.as_deref())?;
             let _arm_init = slot.attach(turn_host.clone());
-            let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path())?;
+            let agent_name = if key.console_enabled { NATIVE_CONSOLE_AGENT_NAME } else { NATIVE_AGENT_NAME };
+            let granted_dir = session_state.and_then(|state| state.console.as_ref()).map(|access| access.folder());
+            let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path(), agent_name, granted_dir)?;
             let init_id = session.send("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
-            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
+            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls, None)?;
             if let Some(err) = init_resp.get("error") {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
@@ -1333,7 +1652,7 @@ impl AgyNativeRunner {
         };
 
         let load_supported = worker.init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
-        let kept_open_for_chat = session_state.is_some() && load_supported;
+        let kept_open_for_chat = session_state.is_some_and(|state| state.console.is_none()) && load_supported;
         let reusable = outcome.is_ok()
             && !cancel.load(Ordering::SeqCst)
             && worker.sessions + 1 < WARM_MAX_SESSIONS
@@ -1356,7 +1675,10 @@ impl AgyNativeRunner {
             return Err(AssistantError::new("cancelled", "Cancelado"));
         }
         ensure_native_agent_file(&self.workspace)?;
-        if self.pooled {
+        let console_enabled = session_state.is_some_and(|state| state.console.is_some());
+        if console_enabled { ensure_native_console_agent_file(&self.workspace)?; }
+        // Console turns use a fresh ACP process; neither a session cursor nor the live grant can cross turns.
+        if self.pooled && !console_enabled {
             let host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let (Some(turn_host), Some(exe)) = (host, bridge_exe_from_config(&req.mcp_config)) {
                 return self.run_turn_warm(req, cancel, on_text, session_state, turn_host, exe);
@@ -1369,9 +1691,11 @@ impl AgyNativeRunner {
 
         // Keep `staged` alive until AFTER `session` (and its child process) is dropped!
         let outcome = {
-            let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path())?;
+            let agent_name = if console_enabled { NATIVE_CONSOLE_AGENT_NAME } else { NATIVE_AGENT_NAME };
+            let granted_dir = session_state.and_then(|state| state.console.as_ref()).map(|access| access.folder());
+            let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path(), agent_name, granted_dir)?;
             let init_id = session.send("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
-            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
+            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls, None)?;
             if let Some(err) = init_resp.get("error") {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
@@ -1493,6 +1817,49 @@ mod tests {
     }
 
     #[test]
+    fn console_agent_is_separate_and_never_overwrites_an_existing_definition() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        ensure_native_agent_file(&ws).unwrap();
+        ensure_native_console_agent_file(&ws).unwrap();
+        let agents = ws.join(".agents").join("agents");
+        let normal = std::fs::read_to_string(agents.join("radar-native.md")).unwrap();
+        let console = std::fs::read_to_string(agents.join("radar-native-console.md")).unwrap();
+        assert!(normal.contains("tools: []"));
+        assert!(console.contains("tools: [run_command]") && console.contains("excludeDefaultComponents: true") && console.contains("inheritMcp: true"));
+
+        let custom = ws.join("custom");
+        std::fs::create_dir_all(custom.join(".agents").join("agents")).unwrap();
+        let custom_file = custom.join(".agents").join("agents").join("radar-native-console.md");
+        std::fs::write(&custom_file, "USER-OWNED").unwrap();
+        assert_eq!(ensure_native_console_agent_file(&custom).unwrap_err().code, "provider");
+        assert_eq!(std::fs::read_to_string(custom_file).unwrap(), "USER-OWNED");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn native_command_requires_the_session_workspace_and_rejects_extra_authority() {
+        let call = json!({
+            "toolCallId": "run-1", "name": "run_command", "kind": "execute",
+            "rawInput": {"CommandLine": "git status", "WaitMsBeforeAsync": 0, "toolSummary": "Inspect status"}
+        });
+        assert_eq!(native_console_call(&call, "C:\\workspace").unwrap().text, "git status");
+
+        let mut wrong_cwd = call.clone();
+        wrong_cwd["rawInput"]["Cwd"] = json!("C:\\other");
+        assert!(native_console_call(&wrong_cwd, "C:\\workspace").is_err());
+        let mut async_request = call.clone();
+        async_request["rawInput"]["WaitMsBeforeAsync"] = json!(2500);
+        let waiting = native_console_call(&async_request, "C:\\workspace").unwrap();
+        assert!(!native_console_update_matches(&call, &waiting, "C:\\workspace"));
+        async_request["rawInput"]["WaitMsBeforeAsync"] = json!(-1);
+        assert!(native_console_call(&async_request, "C:\\workspace").is_err());
+        let mut extra_power = call;
+        extra_power["rawInput"]["Shell"] = json!("powershell");
+        assert!(native_console_call(&extra_power, "C:\\workspace").is_err());
+    }
+
+    #[test]
     fn images_go_as_acp_blocks_only_to_an_agent_that_says_it_takes_them() {
         let ws = std::env::temp_dir().join(format!("aether-agy-images-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
@@ -1540,6 +1907,234 @@ rl.on("line", (line) => {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    fn native_console_permission_script(dir: &Path, name: &str, expected_agent: &str, complete_before_permission: bool, mismatch_permission_command: bool, wrong_session: bool, skip_pending_update: bool) -> PathBuf {
+        let cwd = serde_json::to_string(&dir.to_string_lossy()).unwrap();
+        let expected_agent = serde_json::to_string(expected_agent).unwrap();
+        let complete_before_permission = complete_before_permission.to_string();
+        let mismatch_permission_command = mismatch_permission_command.to_string();
+        let wrong_session = wrong_session.to_string();
+        let skip_pending_update = skip_pending_update.to_string();
+        let body = format!(r#"
+import readline from "node:readline";
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const out = (v) => console.log(JSON.stringify(v));
+const cwd = {cwd};
+const expectedAgent = {expected_agent};
+const completeBeforePermission = {complete_before_permission};
+const mismatchPermissionCommand = {mismatch_permission_command};
+const wrongSession = {wrong_session};
+const skipPendingUpdate = {skip_pending_update};
+const updateSession = wrongSession ? "other-session" : "native-console-1";
+const agentIndex = process.argv.indexOf("--agent");
+if (agentIndex < 0 || process.argv[agentIndex + 1] !== expectedAgent) process.exit(10);
+const addDirIndex = process.argv.indexOf("--add-dir");
+if (expectedAgent === "radar-native-console"
+    ? addDirIndex < 0 || process.argv[addDirIndex + 1] !== cwd
+    : addDirIndex >= 0) process.exit(11);
+const command = "echo AETHER_NATIVE_CONSOLE_TEST";
+const input = {{ CommandLine: command, WaitMsBeforeAsync: 5000, toolSummary: "Run the approved test echo" }};
+const call = {{ toolCallId: "native-1", name: "run_command", kind: "execute", args: input, rawInput: input }};
+const permissionCall = mismatchPermissionCommand ? {{ ...call, args: {{ ...input, CommandLine: command + " && unauthorized" }}, rawInput: {{ ...input, CommandLine: command + " && unauthorized" }} }} : call;
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line), i = msg.id, m = msg.method;
+  if (m === "initialize") out({{ jsonrpc: "2.0", id: i, result: {{ protocolVersion: 1, agentCapabilities: {{ loadSession: true }} }} }});
+  else if (m === "session/load") process.exit(13);
+  else if (m === "session/new") {{ if (msg.params.cwd !== cwd) process.exit(12); out({{ jsonrpc: "2.0", id: i, result: {{ sessionId: "native-console-1" }} }}); }}
+  else if (m === "session/set_model") out({{ jsonrpc: "2.0", id: i, result: {{}} }});
+  else if (m === "session/prompt") {{
+    out({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: updateSession, update: {{
+      sessionUpdate: "tool_call", ...call, status: "in_progress", title: "Run approved command"
+    }} }} }});
+    if (!skipPendingUpdate) out({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: updateSession, update: {{
+      sessionUpdate: "tool_call_update", ...call, status: "in_progress", title: "Run approved command"
+    }} }} }});
+    if (completeBeforePermission) {{
+      out({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "native-console-1", update: {{
+        sessionUpdate: "tool_call_update", ...call, status: "completed", title: "Run approved command"
+      }} }} }});
+      return;
+    }}
+    out({{ jsonrpc: "2.0", id: "native-permission", method: "session/request_permission", params: {{
+      sessionId: "native-console-1", toolCall: permissionCall,
+      options: [
+        {{ optionId: "allow-once", kind: "allow_once" }},
+        {{ optionId: "deny-once", kind: "reject_once" }},
+        {{ optionId: "allow-always", kind: "allow_always" }}
+      ]
+    }} }});
+  }} else if (i === "native-permission") {{
+    const allowed = msg.result?.outcome?.outcome === "selected" && msg.result?.outcome?.optionId === "allow-once";
+    if (allowed) out({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "native-console-1", update: {{
+      sessionUpdate: "tool_call_update", ...call,
+      rawInput: call.rawInput, status: "completed", content: [], rawOutput: {{}}
+    }} }} }});
+    out({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId: "native-console-1", update: {{
+      sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: allowed ? "command completed" : "command refused" }}
+    }} }} }});
+    out({{ jsonrpc: "2.0", id: promptId, result: {{ stopReason: "end_turn" }} }});
+  }} else if (m === "session/close") {{ out({{ jsonrpc: "2.0", id: i, result: {{}} }}); process.exit(0); }}
+  if (m === "session/prompt") promptId = i;
+}});
+let promptId = null;
+"#);
+        write_js(dir, name, &body)
+    }
+
+    fn native_console_request<'a>(on_step: &'a (dyn Fn(u32) + Sync)) -> NativeRequest<'a> {
+        NativeRequest {
+            on_step,
+            system: "SYS",
+            prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5,
+            idle: Duration::from_secs(10).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        }
+    }
+
+    #[test]
+    fn run_chat_approves_native_run_command_once_in_the_same_workspace() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-allow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_allow.mjs", NATIVE_CONSOLE_AGENT_NAME, false, false, false, false);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), true);
+        let mut session = NativeSession::new(Some("saved-session-1".into()));
+        session.console = Some(access.clone());
+
+        let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap();
+        assert_eq!(answer.text, "command completed");
+        assert!(access.used(), "native console permission must consume this chat's one-shot access");
+        assert!(session.observed().is_none(), "a console session must not persist a chat cursor");
+        assert!(private.join(".agents").join("agents").join("radar-native-console.md").is_file());
+        assert!(!ws.join(".agents").exists(), "the user's project must not receive agent configuration");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_denies_native_run_command_when_chat_approval_is_refused() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_deny.mjs", NATIVE_CONSOLE_AGENT_NAME, false, false, false, false);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), false);
+        let mut session = NativeSession::new(None);
+        session.console = Some(access.clone());
+
+        let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap();
+        assert_eq!(answer.text, "command refused");
+        assert!(access.used(), "a refused native permission request must still consume the one-shot access");
+        assert!(!ws.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_refuses_native_completion_before_matching_permission() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-early-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_early.mjs", NATIVE_CONSOLE_AGENT_NAME, true, false, false, false);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), true);
+        let mut session = NativeSession::new(None);
+        session.console = Some(access.clone());
+
+        let err = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+        assert_eq!(err.code, "tool_use");
+        assert!(access.used(), "the announced native operation must suppress replay even though it was refused");
+        assert!(!ws.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_rejects_permission_for_a_command_changed_after_announcement() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-changed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_changed.mjs", NATIVE_CONSOLE_AGENT_NAME, false, true, false, false);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), true);
+        let mut session = NativeSession::new(None);
+        session.console = Some(access.clone());
+
+        let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap();
+        assert_eq!(answer.text, "command refused");
+        assert!(access.used());
+        assert!(!ws.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_rejects_native_announcement_from_another_session() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_session.mjs", NATIVE_CONSOLE_AGENT_NAME, false, false, true, false);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), true);
+        let mut session = NativeSession::new(None);
+        session.console = Some(access.clone());
+
+        let err = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+        assert_eq!(err.code, "tool_use");
+        assert!(access.used());
+        assert!(!ws.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_rejects_permission_before_pending_tool_update() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let private = std::env::temp_dir().join(format!("aether-agy-private-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&private).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_order.mjs", NATIVE_CONSOLE_AGENT_NAME, false, false, false, true);
+        let runner = fake_runner(&private, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let access = crate::aether::native_console::Access::fixture(ws.clone(), true);
+        let mut session = NativeSession::new(None);
+        session.console = Some(access.clone());
+
+        let err = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+        assert_eq!(err.code, "tool_use");
+        assert!(access.used());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&private);
+    }
+
+    #[test]
+    fn run_chat_without_console_keeps_native_run_command_fail_closed() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-console-none-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = native_console_permission_script(&ws, "fake_console_none.mjs", NATIVE_AGENT_NAME, false, false, false, false);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = native_console_request(&|_| {});
+        let session = NativeSession::new(None);
+
+        let err = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap_err();
+        assert_eq!(err.code, "tool_use");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
@@ -2502,6 +3097,31 @@ rl.on("line", (line) => {
     }
 
     static WARM_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn agy_warm_pool_keys_separate_console_grants_from_ordinary_chat() {
+        let base = AgyWarmKey {
+            program: PathBuf::from("agy"),
+            prefix: vec![],
+            workspace: PathBuf::from("C:/workspace"),
+            console_enabled: false,
+            gemini_source: Some(PathBuf::from("C:/profile/.gemini")),
+            auth_stamp: vec![],
+            bridge_exe: PathBuf::from("aether-tui"),
+        };
+        let mut granted = AgyWarmKey {
+            program: base.program.clone(),
+            prefix: base.prefix.clone(),
+            workspace: base.workspace.clone(),
+            console_enabled: true,
+            gemini_source: base.gemini_source.clone(),
+            auth_stamp: base.auth_stamp.clone(),
+            bridge_exe: base.bridge_exe.clone(),
+        };
+        assert!(base != granted, "a console grant must never reuse an ordinary AGY worker");
+        granted.console_enabled = false;
+        assert!(base == granted, "the discriminator changes only with this turn's console grant");
+    }
 
     #[test]
     fn warm_pool_reuses_worker_across_resumable_chat_turns_and_isolates_per_turn_state() {

@@ -6,7 +6,7 @@ Pide el tema y las fuentes en el mensaje inicial. Por ejemplo, **«Investiga sob
 
 - **Web: sí.** En «preguntar», una solicitud expresa de investigación pública ya autoriza esa tarea. «Siempre» permite consultar sin repetir esa solicitud. No compartas archivos, datos del proyecto ni credenciales.
 - **Web: preguntar.** Si no está claro, como en «investiga este módulo», no se abre el puente. Para autorizar una búsqueda, formula una nueva misión con el tema público.
-- **Web: no.** «Solo local», una negativa expresa, el modo plan y `AETHER_OFFLINE=1` prevalecen sobre la preferencia de búsqueda. Un encargo restringido a Git no concede acceso web.
+- **Web: no.** «Solo local», una negativa expresa y `AETHER_OFFLINE=1` prevalecen sobre la preferencia de búsqueda. Un encargo restringido a Git no concede acceso web.
 
 ## Cómo se entrega la herramienta
 

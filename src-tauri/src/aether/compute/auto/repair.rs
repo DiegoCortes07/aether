@@ -5,7 +5,7 @@ use crate::aether::compute::compile::storage;
 const NOT_FAILED: &str = "elige el ID de una compilación de la nube que terminó con un error, no un plazo vencido ni un trabajo interrumpido";
 const CHANGED: &str = "abre la carpeta y la rama originales en el commit de la compilación fallida; no se envió ningún encargo";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Failure {
     id: String,
     spec: String,

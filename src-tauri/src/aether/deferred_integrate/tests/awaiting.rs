@@ -525,7 +525,7 @@ fn a_batch_waits_for_the_operation_that_runs_in_its_repository() {
     c.terminal("uno", |t| t.idle_ms = Some(500));
     c.ask("confirm_when_ready");
     c.terminal("uno", |t| t.idle_ms = Some(QUIET));
-    let other = c.h.aether.background.start("aether_publish", &c.repo.repo.to_string_lossy(), "publicar", crate::collector::now_ms()).unwrap();
+    let other = c.h.aether.background.start("aether_publish", &c.repo.repo.to_string_lossy(), "publicar", crate::collector::now_ms(), 1).unwrap();
     assert_eq!(c.look(), "waiting");
     assert_eq!(c.waiting_on(), ["la operación en curso en el repositorio"]);
     drop(other);
@@ -584,13 +584,14 @@ fn a_cloud_wait_holds_for_an_agent_that_says_it_is_not_ready_until_it_says_other
     };
     c.terminal("uno", |t| t.alive = false);
     closes("RAMA LISTA PARA INTEGRAR: no, falta la migración");
-    c.h.aether.cloud_waiting_tick();
+    let mut chats = Default::default();
+    c.h.aether.cloud_waiting_tick(&mut chats);
     let held = stored();
     assert!(held.queue.is_empty() && held.waiting.len() == 1, "{:?}", held.notice);
     let why = held.notice.unwrap();
     assert!(why.contains("falta la migración"), "{why}");
     closes("RAMA LISTA PARA INTEGRAR: sí");
-    c.h.aether.cloud_waiting_tick();
+    c.h.aether.cloud_waiting_tick(&mut chats);
     let queued = stored();
     assert!(queued.waiting.is_empty() && queued.queue.len() == 1, "{:?}", queued.notice);
 }

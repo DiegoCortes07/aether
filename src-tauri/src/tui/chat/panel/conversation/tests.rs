@@ -533,16 +533,11 @@ fn context_says_what_the_model_sees_now() {
         "Todos los motores, incluido el local, guardan el historial del chat en este equipo. Si cambias de proveedor, puede recibir contexto de los mensajes anteriores.",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
-        "Modo plan: desactivado",
+        "Autonomía (edits): T0 · solo lectura · proyecto: ninguno · agentes vivos: 0 · motivo: project_not_allowed (la sesión seleccionada no tiene una carpeta conocida: selecciona otra del proyecto) · último checkpoint: ninguno",
         "Última respuesta según el adaptador: agy · modelo script · transporte CLI con protocolo de Aether · uso no disponible · continuidad: contexto local",
     ]);
     r.run("context");
     assert!(r.last_output().1.contains("Sesión seleccionada en el radar: ninguna"));
-    // terminal-manager S14: what the model may do this turn, with the real engine told too.
-    r.run("plan on");
-    assert!(r.panel.plan_mode());
-    r.run("context");
-    assert!(r.last_output().1.lines().any(|l| l == "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)"), "{}", r.last_output().1);
 }
 
 #[test]

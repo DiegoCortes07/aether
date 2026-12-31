@@ -9,6 +9,8 @@ use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const ORDER: &str = "integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main";
 
+pub(in crate::aether) mod live;
+
 fn project(fixture: &TempRepo, name: &str, check: Value) -> PathBuf {
     let path = fixture.root.join(name);
     std::fs::create_dir(&path).unwrap();
@@ -150,11 +152,11 @@ fn revoking_the_saved_root_after_the_question_blocks_the_worker() {
 }
 
 #[test]
-fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
+fn neither_read_only_host_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
     let f = temp_repo();
     let repo = project(&f, "restricted", success());
     let before = git_head(&repo);
-    for (plan_mode, args) in [
+    for (read_only_host, args) in [
         (true, json!({"all_projects":true})),
         (false, json!({"folders":[]})),
         (false, json!({"all_projects":true, "folders":[repo]})),
@@ -165,8 +167,8 @@ fn neither_plan_mode_nor_extra_tool_arguments_can_open_a_batch_confirmation() {
     ] {
         let tool = one_call("integrate_agent_projects", args);
         let h = harness(&[&tool, r#"{"say":"No integrado."}"#], &f.root);
-        h.aether.set_plan_mode(plan_mode);
-        let order = if plan_mode { "deja todo en main en los repositorios" } else { "Trabaja en el proyecto indicado" };
+        h.aether.restrict_fixture(read_only_host);
+        let order = if read_only_host { "deja todo en main en los repositorios" } else { "Trabaja en el proyecto indicado" };
         h.aether.say(order).unwrap();
         assert_eq!(cards(&h), 0);
         assert!(h.aether.question_expires().is_none());
@@ -339,6 +341,47 @@ fn assert_ordered_integration(order: &str) {
     let reopened = harness_over(&[r#"{"say":"sin informe"}"#], h.memory.clone());
     let stored = reopened.aether.say("¿Quedó todo bien con la integración?").unwrap().reply;
     assert!(stored.contains("2/2") && stored.contains("alpha") && stored.contains("beta"), "{stored}");
+}
+
+#[test]
+fn the_report_brings_the_model_back_whether_everything_went_in_or_not() {
+    for (check, result) in [(success(), "1/1"), (json!(["node", "-e", "process.exit(19)"]), "0/1")] {
+        let f = temp_repo();
+        project(&f, "news", check);
+        let h = harness(&[r#"{"say":"Sigo con lo que pediste."}"#], &f.root);
+        h.aether.attach();
+        h.aether.say(ORDER).unwrap();
+        h.aether.say("sí").unwrap();
+        let report = outcome(&h);
+        assert!(report.contains(result), "{report}");
+        // Its thread leaves the news right after the line.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !h.aether.wake_due() {
+            assert!(Instant::now() < end, "the report woke nobody: {report}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown = h.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Say { text, .. } if *text == report)).count();
+        let kept = h.aether.history().iter().filter(|turn| turn.text == report).count();
+        assert_eq!((shown, kept), (1, 1), "{report}");
+        assert_eq!(h.aether.wake().unwrap().reply, "Sigo con lo que pediste.");
+        assert!(!h.aether.wake_due(), "one turn takes it");
+    }
+}
+
+#[test]
+fn after_a_full_stop_the_report_is_only_a_line() {
+    let f = temp_repo();
+    let gate = f.root.join("continue-check");
+    project(&f, "stopped", json!(["node", "-e", WAIT_FOR_FILE, gate]));
+    let h = harness(&[r#"{"say":"Sigo con lo que pediste."}"#], &f.root);
+    h.aether.attach();
+    h.aether.say(ORDER).unwrap();
+    assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+    h.aether.stop_all();
+    std::fs::write(&gate, "").unwrap();
+    let report = outcome(&h);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!h.aether.wake_due(), "{report}");
 }
 
 #[test]

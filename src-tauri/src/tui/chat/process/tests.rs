@@ -14,7 +14,7 @@ fn every_tool_the_engine_offers_is_said_in_words_and_never_by_its_name() {
     assert!(offered.len() > 40, "{offered:?}");
     // Those a section of the turn adds, the answers the engine gives by itself and the names an approved action reports.
     let others = [
-        "edit_file", "run_command", "resume_agent", "restart_agent", "dispatch_pipeline", "pipeline_create", "pipeline_resume", "pipeline_cancel",
+        "edit_file", "write_file", "run_command", "run_operation", "aether_operation", "aether_stop_process", "resume_agent", "restart_agent", "dispatch_pipeline", "pipeline_create", "pipeline_resume", "pipeline_cancel",
         "workbench_start", "workbench_resume", "workbench_pause", "workbench_cancel", "workbench_return", "workbench_limits", "live_test_plan", "live_test_note", "mcp_call",
         "computer_task", "computer_observe", "computer_act", "cloud_integration", "cloud_machine", "aether_cloud_machine", "aether_cloud_delivery", "aether_cloud_vm", "web_search", "web_research_intent", "resolve_mission",
         "work_alerts", "work_worktrees", "forget_launch_folder", "term_spawn", "term_write", "term_kill", "term_key", "term_restart", "term_resume",

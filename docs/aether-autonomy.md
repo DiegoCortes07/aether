@@ -1,12 +1,11 @@
-# Autonomía, modo plan y confirmaciones
+# Autonomía, modo automático y confirmaciones
 
-Para investigar sin que el asistente haga cambios, escribe `/plan on`. Para saber qué podría hacer fuera de ese modo, consulta `/autonomy`. **El modo plan y los permisos persistentes son controles distintos.**
+Consulta `/autonomy` para revisar las capacidades y confirmaciones disponibles. Los permisos persistentes y las confirmaciones por acción siguen siendo controles distintos.
 
 | Acción | Efecto |
 |---|---|
-| `/plan on`, `/plan off` | Entra o sale del modo de lectura y propuesta. `/plan` sin argumento y **Shift+Tab** alternan el modo. |
 | `/autonomy` | Muestra la configuración global, la del proyecto seleccionado y el resultado efectivo. |
-| `/autonomy preset strict` | Propone apagar las capacidades automáticas. Es el perfil inicial. |
+| `/autonomy preset strict` | Propone apagar las capacidades automáticas. Sin preferencias guardadas, el chat local sí puede proponer cambios; aplicar `strict` también lo desactiva. |
 | `/autonomy preset dev` | Propone activar `enabled`, `auto_create`, `auto_spawn` y `edits`. No activa `auto_kill` ni `auto_verify`. |
 | `/autonomy set auto_spawn off` | Cambia un interruptor inmediatamente. No espera la respuesta que pide un perfil. |
 | `/autonomy stop` | Apaga el interruptor maestro, retira los ajustes por proyecto y cancela la propuesta de perfil pendiente, sin esperar confirmación. No revierte acciones pasadas. |
@@ -23,25 +22,27 @@ Usa `/autonomy set <nombre> <on|off>`. Para limitar el ajuste a una carpeta, añ
 | `auto_spawn` | Automatización de lanzamientos que admiten esta política. |
 | `auto_kill` | Automatización de la detención de sesiones aptas. No permite matar cualquier proceso del sistema. |
 | `auto_create` | Creación automática cuando la operación y el destino lo permiten. |
-| `edits` | Habilita la posibilidad de proponer ediciones pequeñas. |
+| `edits` | Permite proponer creaciones de archivos, ediciones pequeñas y comandos locales desde el chat. |
 | `auto_verify` | Se puede guardar, pero ningún flujo ejecuta verificaciones por tenerlo activo. |
 
 Los cambios se guardan y auditan localmente. Revisa el estado efectivo tras un cambio: la política tomada para un turno no equivale a modificar retroactivamente las acciones de ese turno.
 
 ## Ediciones pequeñas del asistente
 
+El chat local de terminal permite proponer ediciones y operaciones desde el primer mensaje escrito si no guardaste preferencias de autonomía. No cambia los ajustes globales ni habilita trabajo desatendido. Si ya desactivaste las ediciones, la autonomía o el acceso del proyecto, se respeta tu decisión.
+
 `/edits on` activa **dos** interruptores: `edits` y `enabled`. Deja intactos los demás, incluidos los que ya estuvieran guardados. `/edits off` desactiva solo `edits` y retira confirmaciones pendientes de edición o ejecución asociadas. **No apaga el maestro**. Si necesitas cortar la autonomía en general, usa `/autonomy stop`.
 
-También puedes pedirlo con tus palabras: si dices «arréglalo tú» con las ediciones apagadas, Aether pregunta una vez si las activa. Un «sí» escrito las enciende, igual que `/edits on`, y sigue con lo que pediste. Cada cambio y cada comprobación mantienen su propia confirmación. No se activan por voz ni en modo plan.
+También puedes pedirlo con tus palabras: si dices «arréglalo tú» con las ediciones apagadas, Aether pregunta una vez si las activa. Un «sí» escrito las enciende, igual que `/edits on`, y sigue con lo que pediste. Activarlas no autoriza cambios por adelantado. No se activan por voz.
 
-Una edición directa mediante `edit_file` se limita a **un archivo existente ya seguido por Git y como máximo 20 líneas cambiadas**, sumando añadidas y retiradas. También cuentan los cambios pendientes del asistente en la conversación. No se admite:
+Usa `edit_file` para un archivo ya seguido por Git y [`write_file`](aether-write-file.md) para crear uno sin sobrescribir. El límite compartido es **un archivo y hasta 20 líneas cambiadas**, sumando añadidas y retiradas. También cuentan los cambios pendientes del asistente en la conversación. No se admite:
 
 - Un archivo con cambios tuyos sin confirmar ni un proyecto con un agente en ejecución.
 - Dependencias, archivos de bloqueo, CI, infraestructura, scripts de compilación, instrucciones para agentes, secretos o rutas bajo `.git`.
 - Archivos bajo `.aether/`: ahí declaras lo que el asistente ejecuta como verificación, así que solo los cambias tú o una misión.
 - Dividir un encargo mayor en varios turnos para sortear el límite.
 
-Consulta `/tools` para ver qué se ofrece en ese turno. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
+Consulta `/tools disponibles` para ver qué se ofreció al modelo en el último turno. Con ediciones activas, `/tools` muestra qué herramientas usó. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
 
 ### De qué proyecto habla el estado
 
@@ -55,16 +56,17 @@ Cuando el estado es de solo lectura dice el motivo y cómo salir de él:
 | Motivo | Causa | Salida |
 |---|---|---|
 | `switch_off` | Las ediciones están apagadas. | `/edits on`, o responde «sí» cuando Aether pregunte |
-| `plan_mode` | El modo plan está activo. | `/plan off` |
 | `no_conversation` | No hay conversación abierta donde registrar el cambio. | Abre una conversación. |
 | `project_not_allowed` | No hay proyecto ligado, hay varios posibles, la sesión seleccionada no tiene carpeta conocida o la carpeta está fuera de las raíces de trabajo. El texto dice cuál de las cuatro es. | Selecciona una sesión del proyecto, nombra su carpeta o añádela con `/roots add <ruta>`. |
 | `not_git` | La carpeta no es un repositorio Git. | `git init` en esa carpeta. |
 
-Es un aviso, no un permiso: cada `edit_file` y cada `run_command` vuelven a pasar por todos los controles.
+Es un aviso, no un permiso: `edit_file`, `write_file` y `run_command` vuelven a pasar por todos los controles.
 
 ### Comprobar la edición
 
-Tras cada edición, AETHER propone comprobarla con `run_command`. Es otra operación, con su propia confirmación: autorizar un reemplazo de texto no da permiso para ejecutar cualquier programa. Comprueba la carpeta, la orden concreta y el coste de ejecutarla. Si no hay una comprobación que haya pasado, el cambio sigue **sin verificar**.
+Si ya se conoce la prueba, Aether puede incluirla en la propuesta de `edit_file` o `write_file` mediante `check`. Por ejemplo, si pides «corrige el título y pasa la prueba», la tarjeta puede mostrar el cambio y `node --test titulo.test.mjs`. **Un solo sí cubre ambos pasos.** La prueba solo se ejecuta si se aplicó el cambio y siguen vigentes los permisos del proyecto. Quedan dos resultados en la auditoría. Si la prueba falla, el cambio queda **sin verificar**; `/undo` no revierte efectos de los programas.
+
+Sin `check`, la confirmación solo cubre el archivo. Si la prueba se decide después, `run_command` muestra otra propuesta. Una prueba nueva o distinta no hereda autorización.
 
 `run_command` admite estas órdenes. Si el proyecto usa [Cloud Integration con `git-only`](cloud-local-policy.md), no se ejecutan automáticamente después de editar: una petición explícita como «quiero recompilar en local» o «verifica en local» permite proponer **una sola ejecución**. Siempre requiere confirmación escrita, no integra ramas y no sustituye las comprobaciones externas.
 
@@ -86,8 +88,7 @@ La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita pr
 
 ## Qué sigue requiriendo atención
 
-El modo plan limita las [herramientas del modelo](aether-native-tools.md), no los programas que lanzas tú ni una línea `!` que tecleas en el [compositor](aether-tui-commands.md). Una [raíz de trabajo](aether-setup.md) tampoco equivale a una carpeta aprobada para lanzamientos. Verifica siempre la ruta y el destino.
 
-Una confirmación solo cubre la operación mostrada. Para [guardar en Engram](verifiable-memory.md), ni la voz ni la autonomía sustituyen el consentimiento por teclado. La [búsqueda web](aether-web-research.md) parte de una pregunta pública escrita, sin una segunda confirmación; no autoriza otras acciones. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
+Una confirmación solo cubre lo que muestra la tarjeta. Para [guardar en Engram](verifiable-memory.md), ni la voz ni la autonomía sustituyen el consentimiento por teclado. La [búsqueda web](aether-web-research.md) parte de una pregunta pública escrita, sin una segunda confirmación; no autoriza otras acciones. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
 
 Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).

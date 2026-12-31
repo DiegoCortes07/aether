@@ -187,7 +187,7 @@ impl Aether {
             || n.base_moved
             || !w.status.is_final()
             || attempts.is_empty()
-            || self.plan_mode()
+            || self.read_only_host()
             || crate::offline::enabled()
         {
             return Err(CHANGED.into());
@@ -260,7 +260,7 @@ impl Aether {
                 remote = Some(revalidate(&client, project.remote.as_ref(), b)?);
             }
             if self.stop.load(Ordering::SeqCst)
-                || self.plan_mode()
+                || self.read_only_host()
                 || crate::offline::enabled()
                 || Profile::read(&root)? != profile
                 || profile.origin(client.runner, &root)? != origin

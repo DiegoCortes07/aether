@@ -1,5 +1,5 @@
 //! Model-driven web search accepts natural language, typos and continuations,
-//! while keeping private/unsafe queries, voice, plan mode and local reads guarded.
+//! while keeping private/unsafe queries, voice, read-only access and local reads guarded.
 use super::*;
 use super::web_research_tests::{fake, sample, DIRECT, DIRECT_QUERY, REQUEST};
 
@@ -188,9 +188,9 @@ fn voice_and_plan_block_public_search_while_selected_agent_allows_clean_public_q
     let blocked_leak = r.aether.say_scoped("investiga esto", false, Some("radar-secret-99")).unwrap().reply;
     assert!(blocked_leak.contains("No se envió el id de sesión."), "{blocked_leak}");
     assert_eq!(calls.lock().unwrap().len(), 1);
-    // Plan mode still blocks web_search.
-    r.aether.set_plan_mode(true);
-    assert!(r.aether.say(DIRECT).unwrap().reply.contains("modo plan"));
+    // Read-only access still blocks web_search.
+    r.aether.restrict_fixture(true);
+    assert!(r.aether.say(DIRECT).unwrap().reply.contains("servicio de solo lectura"));
     r.aether.say(REQUEST).unwrap();
     assert_eq!(calls.lock().unwrap().len(), 1);
 }

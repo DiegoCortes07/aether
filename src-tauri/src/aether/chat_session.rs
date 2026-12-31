@@ -14,6 +14,8 @@ pub(super) struct ChatBinding {
     slot: String,
     scope: i64,
     turn: i64,
+    /// Where what the session has not seen ends (`take_chat_session_delta`).
+    before: i64,
     /// The exact claim is kept only so a caller that proves no provider dispatch occurred can put it back.
     claimed_cursor: Option<crate::persistence::ChatSessionCursor>,
     pub session: Arc<NativeSession>,
@@ -23,11 +25,11 @@ impl Aether {
     /// Single source of truth for session-stable capability flags shared by native
     /// system rules (`native_branch`) and provider cursor scoping (`chat_binding`).
     pub(super) fn rule_capabilities(&self) -> super::native_tools::RuleCapabilities {
-        let plan = self.plan.load(std::sync::atomic::Ordering::SeqCst);
+        let read_only = self.read_only_host();
         super::native_tools::RuleCapabilities {
-            plan,
+            read_only,
             engram: self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
-            web: !plan
+            web: !read_only
                 && !crate::offline::enabled()
                 && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Local,
             purposes: self.thread.portable.has_purpose_access(),
@@ -76,7 +78,7 @@ impl Aether {
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
         (profile, destination, std::env::current_dir().ok()?,
-            (caps.plan, caps.engram, caps.web, caps.purposes, caps.ui),
+            (caps.read_only, caps.engram, caps.web, caps.purposes, caps.ui),
             self.turn_edits_frozen(),
             shared_rules_hash()).hash(&mut fingerprint);
         // A model switch keeps other compatible cursors. A changed authority
@@ -86,8 +88,10 @@ impl Aether {
         // fingerprint so any rule change forces a fresh CLI thread instead of reusing a stale one,
         // while keeping `scope` identical across providers so parked cross-provider cursors survive switches.
         let (slot, mut fingerprint) = slot_for(fingerprint, provider, model, engine_rules_hash(provider, caps));
+        // A turn nobody wrote has no line of its own: the session is given all that was said since it last answered.
+        let before = self.waits.boundary().unwrap_or(turn);
         let previous = memory.take_chat_session_delta(
-            &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
+            &conversation, &slot, scope, turn, before, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
         let claimed_cursor = previous.filter(|cursor| valid_for(provider, &cursor.session_id));
         let resume = claimed_cursor.as_ref().map(|cursor| cursor.session_id.clone());
@@ -102,7 +106,7 @@ impl Aether {
             // Claiming the cursor precedes lease acquisition. A miss proves no provider request
             // can have happened in this turn; restore only the exact still-current claim.
             if let Some(cursor) = &claimed_cursor {
-                let _ = memory.restore_chat_session_cursor(&conversation, &slot, scope, turn, cursor);
+                let _ = memory.restore_chat_session_cursor(&conversation, &slot, scope, turn, before, cursor);
             }
             return None;
         };
@@ -111,7 +115,7 @@ impl Aether {
         session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
             lease,
-            memory, conversation, provider: provider.to_owned(), slot, scope, turn, claimed_cursor,
+            memory, conversation, provider: provider.to_owned(), slot, scope, turn, before, claimed_cursor,
             session: Arc::new(session),
         })
     }
@@ -142,7 +146,7 @@ fn shared_rules_hash() -> u64 {
 }
 
 const fn cap_index(caps: super::native_tools::RuleCapabilities) -> usize {
-    (caps.plan as usize)
+    (caps.read_only as usize)
         | ((caps.engram as usize) << 1)
         | ((caps.web as usize) << 2)
         | ((caps.purposes as usize) << 3)
@@ -194,7 +198,7 @@ impl Drop for ChatBinding {
         if std::thread::panicking() { return; }
         if let Some(cursor) = &self.claimed_cursor {
             let _ = self.memory.restore_chat_session_cursor(
-                &self.conversation, &self.slot, self.scope, self.turn, cursor,
+                &self.conversation, &self.slot, self.scope, self.turn, self.before, cursor,
             );
         }
     }
@@ -243,6 +247,9 @@ impl ChatBinding {
     }
 
     pub(super) fn completed(&self) {
+        // A CLI in a user-granted directory must never become a cursor of
+        // the regular MCP-only session, not even for the very next turn.
+        if self.session.console.is_some() { return; }
         if let Some(id) = self.session.observed().filter(|id| valid_for(&self.provider, id)) {
             // Caching is best effort; a failed save only costs the next turn its cursor.
             let _ = self.memory.save_chat_session(&self.conversation, &self.slot, self.scope, self.turn, &id);
@@ -451,7 +458,7 @@ mod tests {
         for provider in ["claude", "openai", "agy", "opencode", "other"] {
             for bits in 0..32usize {
                 let caps = RuleCapabilities {
-                    plan: (bits & 1) != 0,
+                    read_only: (bits & 1) != 0,
                     engram: (bits & 2) != 0,
                     web: (bits & 4) != 0,
                     purposes: (bits & 8) != 0,
@@ -467,7 +474,7 @@ mod tests {
         for provider in ["openai", "agy"] {
             let base_hash = super::engine_rules_hash(provider, base);
             for (label, flipped) in [
-                ("plan", RuleCapabilities { plan: !base.plan, ..base }),
+                ("plan", RuleCapabilities { read_only: !base.read_only, ..base }),
                 ("engram", RuleCapabilities { engram: !base.engram, ..base }),
                 ("web", RuleCapabilities { web: !base.web, ..base }),
                 ("purposes", RuleCapabilities { purposes: !base.purposes, ..base }),
@@ -550,7 +557,7 @@ mod tests {
 
             // Flipping each capability independently changes scope and slot and invalidates the stale cursor.
             for (label, flipped) in [
-                ("plan", RuleCapabilities { plan: !base.plan, ..base }),
+                ("plan", RuleCapabilities { read_only: !base.read_only, ..base }),
                 ("engram", RuleCapabilities { engram: !base.engram, ..base }),
                 ("web", RuleCapabilities { web: !base.web, ..base }),
                 ("purposes", RuleCapabilities { purposes: !base.purposes, ..base }),
@@ -624,7 +631,7 @@ mod tests {
         aether.bind_conversation("tui");
 
         let initial = aether.rule_capabilities();
-        assert!(!initial.plan && !initial.engram && !initial.purposes && !initial.ui);
+        assert!(!initial.read_only && !initial.engram && !initial.purposes && !initial.ui);
         assert_eq!(initial.web, !crate::offline::enabled());
 
         let agy_id = "agy-live-1".to_owned();
@@ -705,7 +712,7 @@ mod tests {
         let chat_name = "tui".to_owned();
         let _turn = aether.thread.portable.begin(
             Some(&chat_name),
-            portable::Scope { roots: vec![], plan: false, permissions: Default::default() },
+            portable::Scope { roots: vec![], read_only: false, permissions: Default::default() },
             &aether.assistant.engine_snapshot(),
             false,
             false,
@@ -724,7 +731,7 @@ mod tests {
         let purposes_scope = b_purposes_agy.scope;
         drop(b_purposes_agy);
 
-        // Save a Codex cursor under the active `purposes` scope, then verify Plan Mode invalidates it.
+        // Save a Codex cursor under the active `purposes` scope, then verify Read-only access invalidates it.
         let mut b_purposes_codex = aether.chat_binding("openai", "gpt-5.4", None).unwrap();
         assert_eq!(b_purposes_codex.scope, purposes_scope);
         let purposes_codex_slot = b_purposes_codex.slot.clone();
@@ -734,10 +741,10 @@ mod tests {
         b_purposes_codex.completed();
         drop(b_purposes_codex);
 
-        // 4) Toggle Plan Mode on -> disables web too and invalidates Codex cursor.
-        aether.set_plan_mode(true);
+        // 4) Toggle Read-only access on -> disables web too and invalidates Codex cursor.
+        aether.restrict_fixture(true);
         let plan_caps = aether.rule_capabilities();
-        assert!(plan_caps.plan && !plan_caps.web);
+        assert!(plan_caps.read_only && !plan_caps.web);
         let t7 = memory.insert_chat_turn("tui", "user", "t7", 70).unwrap();
         *aether.current_turn_id.lock().unwrap() = Some(t7);
         let b_plan = aether.chat_binding("openai", "gpt-5.4", None).unwrap();

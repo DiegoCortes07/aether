@@ -63,7 +63,7 @@ impl Aether {
         use Action::*;
         let mut p = plan.project.clone();
         let action = plan.action;
-        if self.plan_mode() || self.stop.load(Ordering::SeqCst) { return Err("Cloud operation cancelled.".into()); }
+        if self.read_only_host() || self.stop.load(Ordering::SeqCst) { return Err("Cloud operation cancelled.".into()); }
         let root = workspace::real_path(&self.agent_repository(&p.root.to_string_lossy())?)?;
         let current = self.cloud_project(&root)?;
         if root != p.root || current.as_ref().map_or(0, |x| x.version) != p.version

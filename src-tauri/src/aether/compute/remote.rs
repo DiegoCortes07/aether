@@ -20,6 +20,23 @@ const STOP_MARGIN: u64 = 5 * 60 * 1000;
 const CHANGED: &str = "cambió el equipo, el permiso o la solicitud; revisa /equipos y vuelve a consultar";
 const NO_PERMISSION: &str = "no hay un permiso vigente para ese proyecto, equipo y función; revisa /equipos";
 const NOT_READY: &str = "comprueba el equipo con /equipos probar; se necesita Linux x64, systemd persistente y recursos conocidos";
+pub(super) const AGENT_MIN_USEFUL_MINS: u64 = 30;
+pub(super) const BUILD_MIN_USEFUL_MINS: u64 = 45;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeadlineShortage {
+    pub machine: String,
+    pub left_mins: u64,
+    pub needed_mins: u64,
+    pub stops_ms: u64,
+}
+
+impl std::fmt::Display for DeadlineShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a «{}» le quedan {} minutos útiles antes de apagarse sola y hacen falta {}. Detenla e iníciala para que el plazo vuelva a empezar",
+            self.machine, self.left_mins, self.needed_mins)
+    }
+}
 
 pub(super) enum Capacity {
     Clear,
@@ -269,15 +286,24 @@ impl Target {
     }
 }
 
+/// The same stop margin is used by the permit and by the chat's recovery offer.
+fn last_useful(machine: &str, stops_ms: u64, now: u64, needed_mins: u64) -> Result<u64, DeadlineShortage> {
+    let last = stops_ms.saturating_sub(STOP_MARGIN);
+    let left_mins = last.saturating_sub(now) / 60_000;
+    if left_mins < needed_mins {
+        return Err(DeadlineShortage { machine: machine.into(), left_mins, needed_mins, stops_ms });
+    }
+    Ok(last)
+}
+
+pub(super) fn shortage(db: &Connection, machine: &str, now: u64, needed_mins: u64) -> Result<Option<DeadlineShortage>, String> {
+    Ok(machines::stops_ms(db, machine)?.and_then(|stops| last_useful(machine, stops, now, needed_mins).err()))
+}
+
 /// When a job has to be over: the usual moment or, in a machine that stops by itself, before it does.
 pub(super) fn deadline(db: &Connection, machine: &str, now: u64, usual: u64, needed_mins: u64) -> Result<u64, String> {
     let Some(stops) = machines::stops_ms(db, machine)? else { return Ok(usual) };
-    let last = stops.saturating_sub(STOP_MARGIN);
-    let left = last.saturating_sub(now) / 60_000;
-    if left < needed_mins {
-        return Err(format!("a «{machine}» le quedan {left} minutos útiles antes de apagarse sola y hacen falta {needed_mins}. Detenla e iníciala para que el plazo vuelva a empezar"));
-    }
-    Ok(usual.min(last))
+    last_useful(machine, stops, now, needed_mins).map(|last| usual.min(last)).map_err(|why| why.to_string())
 }
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<String,String> {

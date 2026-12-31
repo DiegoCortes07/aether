@@ -10,6 +10,7 @@ fn session_load_diagnostics_are_clear_and_never_echo_provider_ids_or_errors() {
 }
 use crate::assistant::availability::tests::Tmp;
 use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
+use crate::aether::native_console::Access;
 
 const SESSION: &str = "ses_new00001";
 const SAVED: &str = "ses_saved001";
@@ -233,6 +234,7 @@ note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileS
     providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
 let model = scenario === 'preconfigured' ? 'opencode-go/some-model' : 'other/model', mode = scenario === 'preconfigured' ? 'radar-native' : 'build', effort = scenario === 'resets' ? 'high' : 'low';
+let promptId = null, promptSession = null;
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
@@ -241,11 +243,12 @@ const options = () => ({ configOptions: ['effort', 'resets'].includes(scenario)
     ? [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }, { id: 'effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] }]
     : [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
-    const { id, method, params } = JSON.parse(line);
+    const msg = JSON.parse(line);
+    const { id, method, params } = msg;
     note({ method, params });
     const reply = (result) => out({ id, result });
     const fail = (code, message, data) => out({ id, error: { code, message, data } });
-    const sid = params.sessionId;
+    const sid = params?.sessionId ?? promptSession;
     if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: scenario === 'sees' } } });
     else if (method === 'session/load') {
         if (scenario === 'lost') return fail(-32602, 'Invalid params: session not found: ' + sid, {});
@@ -268,6 +271,23 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     else if (method === 'session/prompt') {
         if (scenario === 'shell') return call(sid, 'c1', 'shell');
         if (scenario === 'permission') return out({ id: 'p1', method: 'session/request_permission', params: { sessionId: sid, toolCall: { name: 'aether_read_file' }, options: [] } });
+        if (['console_permission', 'console_workdir', 'console_mismatch', 'console_replay', 'console_update_command_mismatch', 'console_update_cwd_mismatch'].includes(scenario)) {
+            promptId = id;
+            promptSession = sid;
+            const nativeCall = { command: 'printf fixture-ok', cwd: process.cwd() };
+            update(sid, { sessionUpdate: 'tool_call', toolCallId: 'shell-call-1', name: 'shell', title: 'shell', kind: 'execute', status: 'pending', rawInput: { cwd: nativeCall.cwd } });
+            const input = scenario === 'console_workdir' ? { command: nativeCall.command, workdir: nativeCall.cwd } : nativeCall;
+            update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'shell-call-1', kind: 'execute', status: 'in_progress', rawInput: input });
+            return out({ id: 'permission1', method: 'session/request_permission', params: {
+                sessionId: sid,
+                toolCall: { toolCallId: 'shell-call-1', name: 'shell', title: 'shell', kind: 'execute', status: 'pending', rawInput: { ...input, command: scenario === 'console_mismatch' ? 'printf changed' : nativeCall.command } },
+                options: [
+                    { optionId: 'allow-once', kind: 'allow_once' },
+                    { optionId: 'allow-always', kind: 'allow_always' },
+                    { optionId: 'reject-once', kind: 'reject_once' }
+                ]
+            }});
+        }
         if (scenario === 'hang') return;
         if (scenario === 'exit') return process.exit(0);
         say(sid, 'a', 'Voy a leer.');
@@ -276,6 +296,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         say(sid, 'b', 'Respuesta ');
         say(sid, 'b', 'final.');
         reply({ stopReason: 'end_turn', usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 } });
+    }
+    else if (id === 'permission1' && promptId !== null) {
+        note({ permissionResponse: msg });
+        const selected = msg.result && msg.result.outcome && msg.result.outcome.optionId;
+        if (selected === 'allow-once') {
+            const rawInput = { command: scenario === 'console_update_command_mismatch' ? 'printf changed' : 'printf fixture-ok', cwd: scenario === 'console_update_cwd_mismatch' ? process.cwd() + '-other' : process.cwd() };
+            update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'shell-call-1', kind: 'execute', status: 'in_progress', rawInput });
+            if (scenario === 'console_replay') return update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'shell-call-1', kind: 'execute', status: 'in_progress', rawInput: { command: 'printf fixture-ok', cwd: process.cwd() } });
+            update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'shell-call-1', status: 'completed', content: [], rawOutput: {} });
+        } else {
+            update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'shell-call-1', kind: 'execute', status: 'failed' });
+        }
+        say(sid, 'permission-result', selected === 'allow-once' ? 'Synthetic shell was allowed once.' : 'Synthetic shell was refused.');
+        out({ id: promptId, result: { stopReason: 'end_turn', usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 } } });
     }
 });
 "#;
@@ -307,6 +341,98 @@ impl Lab {
     fn methods(&self) -> Vec<String> { self.log().iter().filter_map(|l| l["method"].as_str().map(str::to_owned)).collect() }
     fn prompts(&self) -> Vec<String> { self.log().iter().filter(|l| l["method"] == "session/prompt").map(|l| l["params"]["prompt"][0]["text"].as_str().unwrap().to_owned()).collect() }
     fn leftovers(&self) -> usize { std::fs::read_dir(self.tmp.0.join("w")).map(|d| d.count()).unwrap_or(0) }
+
+    fn ask_with_console(&self, allow: bool) -> (Result<NativeAnswer, AssistantError>, Arc<Access>) {
+        let folder = self.tmp.0.join("selected-workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let access = Access::fixture(folder, allow);
+        let mut session = NativeSession::new(Some(SAVED.into()));
+        session.console = Some(access.clone());
+        (self.ask(Some(&session)).0, access)
+    }
+}
+
+#[test]
+fn chat_console_allows_open_code_shell_once_in_the_selected_workspace() {
+    let lab = Lab::new("console_permission");
+    let (answer, access) = lab.ask_with_console(true);
+    assert_eq!(answer.unwrap().text, "Synthetic shell was allowed once.");
+    assert!(access.used(), "the granted native console permission must be consumed");
+    let log = lab.log();
+    let response = &log.iter().find(|line| line.get("permissionResponse").is_some()).unwrap()["permissionResponse"];
+    assert_eq!(response["result"]["outcome"]["optionId"], "allow-once", "never persist a grant");
+    let config = &log[0]["config"];
+    assert!(config["permissions"].as_array().unwrap().iter().any(|rule| rule == &json!({"action":"shell","resource":"*","effect":"ask"})),
+        "the isolated OpenCode config must route shell through the permission request");
+    assert!(config["agents"][AGENT_NAME]["permissions"].as_array().unwrap().iter().any(|rule| rule == &json!({"action":"shell","resource":"*","effect":"ask"})),
+        "the agent's own rules must expose only the asked shell capability too");
+    let selected = std::fs::canonicalize(lab.tmp.0.join("selected-workspace")).unwrap();
+    assert_eq!(std::fs::canonicalize(log[0]["cwd"].as_str().unwrap()).unwrap(), selected, "the CLI itself uses only the selected folder");
+    let session = log.iter().find(|line| line["method"] == "session/new").unwrap();
+    assert_eq!(std::fs::canonicalize(session["params"]["cwd"].as_str().unwrap()).unwrap(), selected);
+    assert!(!lab.methods().contains(&"session/load".to_owned()), "console turns never resume ambient OpenCode sessions");
+}
+
+#[test]
+fn chat_console_binds_the_workdir_alias_and_an_unnamed_terminal_update() {
+    let lab = Lab::new("console_workdir");
+    let (answer, access) = lab.ask_with_console(true);
+    assert_eq!(answer.unwrap().text, "Synthetic shell was allowed once.");
+    assert!(access.used());
+}
+
+#[test]
+fn chat_console_denial_does_not_allow_open_code_shell() {
+    let lab = Lab::new("console_permission");
+    let (answer, access) = lab.ask_with_console(false);
+    assert_eq!(answer.unwrap().text, "Synthetic shell was refused.");
+    assert!(access.used(), "permission requests consume the turn capability even when denied");
+    let log = lab.log();
+    let response = &log.iter().find(|line| line.get("permissionResponse").is_some()).unwrap()["permissionResponse"];
+    assert_eq!(response["result"]["outcome"]["optionId"], "reject-once");
+}
+
+#[test]
+fn chat_without_console_keeps_open_code_shell_denied() {
+    let lab = Lab::new("console_permission");
+    let error = lab.ask(None).0.unwrap_err();
+    assert_eq!(error.code, "tool_use");
+    assert!(lab.log().iter().all(|line| line.get("permissionResponse").is_none()), "no native permission response without a chat grant");
+}
+
+#[test]
+fn chat_console_rejects_permission_for_command_changed_after_announcement() {
+    let lab = Lab::new("console_mismatch");
+    let (answer, access) = lab.ask_with_console(true);
+    assert_eq!(answer.unwrap().text, "Synthetic shell was refused.");
+    assert!(access.used());
+    let log = lab.log();
+    let response = &log.iter().find(|line| line.get("permissionResponse").is_some()).unwrap()["permissionResponse"];
+    assert_eq!(response["result"]["outcome"]["optionId"], "reject-once");
+}
+
+#[test]
+fn chat_console_rejects_replayed_shell_call_id_after_one_use() {
+    let lab = Lab::new("console_replay");
+    let (answer, access) = lab.ask_with_console(true);
+    assert_eq!(answer.unwrap_err().code, "tool_use", "a duplicate in-progress update cannot spend a grant twice");
+    assert!(access.used());
+    let log = lab.log();
+    let response = &log.iter().find(|line| line.get("permissionResponse").is_some()).unwrap()["permissionResponse"];
+    assert_eq!(response["result"]["outcome"]["optionId"], "allow-once");
+}
+
+#[test]
+fn chat_console_rejects_shell_command_or_cwd_changed_by_a_tool_update() {
+    for scenario in ["console_update_command_mismatch", "console_update_cwd_mismatch"] {
+        let lab = Lab::new(scenario);
+        let (answer, access) = lab.ask_with_console(true);
+        assert_eq!(answer.unwrap_err().code, "tool_use", "{scenario}");
+        assert!(access.used());
+        let log = lab.log();
+        let response = &log.iter().find(|line| line.get("permissionResponse").is_some()).unwrap()["permissionResponse"];
+        assert_eq!(response["result"]["outcome"]["optionId"], "allow-once", "{scenario}");
+    }
 }
 
 #[test]

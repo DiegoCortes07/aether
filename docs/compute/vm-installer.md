@@ -67,7 +67,7 @@ Pegarla registra la máquina, la consulta y permite **ese proyecto** en esas cue
 
 ## Apagado automático
 
-La VM dice a qué hora se apaga y Aether lo usa en lugar de la [declaración manual](spending.md) de Google. Los trabajos terminan como tarde 5 minutos antes. Si queda poco tiempo no se envían: hacen falta 45 minutos para compilar, 30 para un agente y 20 para enviar código; detén la VM e iníciala para que el plazo vuelva a empezar.
+La VM dice a qué hora se apaga y Aether lo usa en lugar de la [declaración manual](spending.md) de Google. Los trabajos terminan como tarde 5 minutos antes. Si una propuesta de agente o compilación no cabe antes del apagado, Aether puede ofrecer una sola confirmación concreta para detener e iniciar la VM compartida. La tarjeta muestra proyecto, zona, instancia, cuenta `gcloud`, todos los alias vinculados, el trabajo y el riesgo de interrumpir algo activo o cambiar la IP. No se actúa si la identidad es ambigua o hay un trabajo/envío pendiente. La confirmación autoriza solo el ciclo de energía: tras comprobar arranque, SSH, pins y plazo nuevo, hace falta la aprobación normal del lanzamiento. El envío Git no ofrece este reinicio automático.
 
 Google cobra mientras la VM está encendida, y el disco y la IP reservada siempre. Aether no consulta la facturación.
 

@@ -336,9 +336,9 @@ fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
     for edits in [false, true] {
         for plan in [false, true] {
             let rig = setup_rig(&[r#"{"calls":[{"tool":"message_agent","args":{"target":"t-demo","instruction":{}}}]}"#, r#"{"say":"listo"}"#], edits);
-            rig.aether.set_plan_mode(plan);
+            rig.aether.restrict_fixture(plan);
             rig.aether.say("envía una instrucción").unwrap();
-            let expected = if plan { crate::aether::PLAN_REFUSAL } else { "Falta el objetivo concreto de instruction." };
+            let expected = if plan { crate::aether::READ_ONLY_REFUSAL } else { "Falta el objetivo concreto de instruction." };
             assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "message_agent" && summary == expected)));
             assert!(rig.host.task_log.lock().unwrap().is_empty());
             let rows = rig.aether.current_turn_tools().unwrap();
@@ -353,13 +353,13 @@ fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
 #[test]
 fn a_refused_start_agent_is_recorded_with_the_kind_of_refusal() {
     let rig = setup_rig(&[r#"{"calls":[{"tool":"start_agent","args":{"program":"claude","folder":"demo","task":"revisa el README"}}]}"#, r#"{"say":"listo"}"#], true);
-    rig.aether.set_plan_mode(true);
+    rig.aether.restrict_fixture(true);
     rig.aether.say("inicia un agente de Claude en demo para revisar el README").unwrap();
-    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "start_agent" && summary == crate::aether::PLAN_REFUSAL)));
+    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "start_agent" && summary == crate::aether::READ_ONLY_REFUSAL)));
     assert!(rig.host.task_log.lock().unwrap().is_empty(), "nothing was started");
     let rows = rig.aether.current_turn_tools().unwrap();
     assert_eq!(rows.iter().map(|row| (row.tool.as_str(), row.ok, row.summary.as_str(), row.detail.as_str())).collect::<Vec<_>>(),
-        [("start_agent", false, "falló", "Modo plan activo")]);
+        [("start_agent", false, "falló", "Servicio de solo lectura")]);
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
             let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
             ]};
             std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         }
@@ -568,7 +568,7 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             "external" => std::fs::write(repo.join("local.rs"), "User edit").unwrap(),
             "switch" => { rig.aether.set_edits_enabled(false).unwrap(); }
             "plan" => {
-                rig.aether.set_plan_mode(true);
+                rig.aether.restrict_fixture(true);
                 assert!(rig.aether.question_expires().is_none());
                 *rig.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"En plan"}"#.into()]);
             }
@@ -657,7 +657,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
 }
 
 #[test]
-fn autonomy_t3_second_failed_check_continues_to_confirmation() {
+fn autonomy_t3_second_failed_check_continues_to_confirmation_when_delegation_was_requested() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -673,7 +673,7 @@ fn autonomy_t3_second_failed_check_continues_to_confirmation() {
     rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
     rig.aether.say("Verifica").unwrap();
     assert!(rig.aether.say("sí").unwrap().reply.contains("verificación fallida:"));
-    rig.aether.say("Verifica otra vez").unwrap();
+    rig.aether.say("Verifica otra vez y si falla crea un agente").unwrap();
     rig.clear_events();
     rig.aether.say("sí").unwrap();
     assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff") && what.contains("verification_failed")));
@@ -956,6 +956,114 @@ fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {
 }
 
 #[test]
+fn write_file_creates_a_new_file_and_undo_never_overwrites_an_external_change() {
+    for circumstance in ["undo", "initial-race", "modified"] {
+        let rig = setup_rig(&[], true);
+        let path = rig.repo.join("report.txt");
+        let call = serde_json::json!({
+            "calls": [{"tool":"write_file","args":{
+                "folder":rig.repo, "path":"report.txt", "content":"first line\nsecond line\n"
+            }}]
+        }).to_string();
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"ok"}"#.to_owned()]);
+        let offer = rig.aether.say("Escribe el nuevo archivo report.txt con las dos líneas").unwrap();
+        assert!(rig.aether.question_expires().is_some() && offer.reply.contains("report.txt"), "{}", offer.reply);
+        assert!(!path.exists());
+        if circumstance == "initial-race" { std::fs::write(&path, b"other writer").unwrap(); }
+        rig.aether.say("sí").unwrap();
+        if circumstance == "initial-race" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+            continue;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"first line\nsecond line\n");
+        if circumstance == "modified" {
+            std::fs::write(&path, b"my manual change").unwrap();
+            assert!(rig.aether.undo_exchange_with_files().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"my manual change");
+        } else {
+            let undone = rig.aether.undo_exchange_with_files().unwrap();
+            assert_eq!(undone.restored_files, vec![PathBuf::from("report.txt")]);
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn write_file_rechecks_git_ownership_when_accepted() {
+    let rig = setup_rig(&[], true);
+    let path = rig.repo.join("report.txt");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"report.txt", "content":"generated\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea report.txt").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+    std::fs::write(&path, b"user version\n").unwrap();
+    run_git(&rig.repo, &["add", "--", "report.txt"]);
+    std::fs::rename(&path, rig.root.join("user.txt")).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(!path.exists(), "a staged file missing from disk is not a new file");
+    assert_eq!(std::fs::read(rig.root.join("user.txt")).unwrap(), b"user version\n");
+}
+
+#[test]
+fn write_file_counts_only_its_own_pending_creation_in_the_project() {
+    let rig = setup_rig(&[], true);
+    std::fs::write(rig.repo.join("personal.txt"), b"unrelated\n").unwrap();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"report.txt", "content":"first\nsecond\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea report.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    let store = rig.aether.checkpoint_store().unwrap();
+    let ledger = store.reconstruct_ledger(&SystemRunner, &rig.repo, "tui");
+    assert_eq!(ledger.files.len(), 1);
+    assert_eq!(ledger.files.get(Path::new("report.txt")), Some(&2));
+    let diff = store.pending_diff(&SystemRunner, "tui", &rig.repo).unwrap().unwrap();
+    assert!(diff.contains("report.txt") && diff.contains("+first") && !diff.contains("unrelated"), "{diff}");
+    run_git(&rig.repo, &["add", "--", "report.txt"]);
+    assert!(store.reconstruct_ledger(&SystemRunner, &rig.repo, "tui").files.is_empty());
+    assert!(rig.aether.undo_exchange_with_files().is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn write_file_undo_cannot_remove_a_different_file_through_a_replaced_parent() {
+    let rig = setup_rig(&[], true);
+    let sub = rig.repo.join("reports");
+    let other = rig.root.join("other");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"reports/report.txt", "content":"same text\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea reports/report.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    assert_eq!(std::fs::read(sub.join("report.txt")).unwrap(), b"same text\n");
+    std::fs::rename(&sub, rig.root.join("original")).unwrap();
+    std::fs::write(other.join("report.txt"), b"same text\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, &sub).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(&sub).arg(&other).status().unwrap().success());
+    let result = rig.aether.undo_exchange_with_files();
+    assert!(other.join("report.txt").is_file() && result.is_err());
+}
+
+#[test]
+fn write_file_undo_preserves_a_new_file_once_git_tracks_it() {
+    let rig = setup_rig(&[], true);
+    let path = rig.repo.join("kept.txt");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool":"write_file","args":{
+        "folder":rig.repo, "path":"kept.txt", "content":"keep this file\n"
+    }}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("Crea kept.txt").unwrap();
+    rig.aether.say("sí").unwrap();
+    run_git(&rig.repo, &["add", "--", "kept.txt"]);
+    assert!(rig.aether.undo_exchange_with_files().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file\n");
+}
+
+#[test]
 fn single_file_typo_shows_diff_card_writes_once_audits_and_ends_unverified() {
     let rig = setup_rig(&[], true);
     let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 42;");
@@ -1150,7 +1258,7 @@ fn crlf_and_utf8_bom_are_preserved_end_to_end() {
 }
 
 #[test]
-fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_file() {
+fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_read_only_host_refuses_edit_file() {
     let rig_off = setup_rig(&[], false);
     let audit_before = rig_off.memory.audit_list(50).len();
     let call = edit_call_json(&rig_off.repo, "src_a.rs", "let x = 1;", "let x = 2;");
@@ -1167,13 +1275,13 @@ fn switch_off_forbids_writes_and_asks_to_turn_it_on_and_plan_mode_refuses_edit_f
     rig_off.aether.say("no").unwrap();
     assert!(!rig_off.aether.edits_enabled() && std::fs::read_to_string(rig_off.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 
-    // Plan mode with edits == true refuses edit_file.
+    // Read-only access with edits == true refuses edit_file.
     let rig_plan = setup_rig(&[], true);
-    rig_plan.aether.set_plan_mode(true);
+    rig_plan.aether.restrict_fixture(true);
     let call_plan = edit_call_json(&rig_plan.repo, "src_a.rs", "let x = 1;", "let x = 2;");
     *rig_plan.seq.replies.lock().unwrap() = VecDeque::from(vec![call_plan, r#"{"say":"plan"}"#.to_owned()]);
     rig_plan.aether.say("edita en plan").unwrap();
-    assert!(rig_plan.prompts()[0].contains("plan_mode") && rig_plan.prompts()[0].contains("/plan off"));
+    assert!(rig_plan.prompts()[0].contains("read_only_host") && rig_plan.prompts()[0].contains("this service is read-only"));
     assert!(rig_plan.confirms().is_empty());
     assert!(std::fs::read_to_string(rig_plan.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 }
@@ -1231,7 +1339,7 @@ fn a_listed_launch_that_would_take_back_an_edit_waits_for_its_own_answer() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
     let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
     ]};
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     rig.aether.enable_launch_selection();
@@ -1259,9 +1367,30 @@ fn a_check_that_fails_on_the_way_to_a_fix_goes_on_with_it_and_one_that_was_the_r
     }
 }
 
-// A spoken yes never turns them on, and neither does one given after plan mode came on.
 #[test]
-fn turning_edits_on_needs_a_typed_yes_outside_plan_mode() {
+fn a_second_failed_check_can_inform_the_next_step_without_forcing_a_mission() {
+    let rig = setup_rig(&[], true);
+    rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
+    let check = run_call_json(&rig.repo, "node --test");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![
+        check.clone(), check, r#"{"say":"Falló dos veces. Voy a revisar la configuración."}"#.into(),
+    ]);
+    let goal = "Arregla los tests tú mismo";
+    rig.aether.say(goal).unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(rig.aether.question_expires().is_some());
+    let answer = rig.aether.say("sí").unwrap().reply;
+    let prompts = rig.prompts();
+    let last = prompts.last().unwrap();
+    assert!(last.contains(goal) && last.contains("verification_failed"), "{answer}");
+    assert!(!last.contains("The second verification failed. Propose dispatch_mission"));
+    assert!(answer.contains("revisar la configuración") && rig.aether.question_expires().is_none(), "{answer}");
+    assert!(!rig.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_dispatch_mission"));
+}
+
+// A spoken yes never turns them on, and neither does one given after read-only access came on.
+#[test]
+fn turning_edits_on_needs_a_typed_yes_outside_read_only_host() {
     let rig = setup_rig(&[], false);
     let ask = || {
         *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;"), r#"{"say":"ok"}"#.to_owned()]);
@@ -1272,7 +1401,7 @@ fn turning_edits_on_needs_a_typed_yes_outside_plan_mode() {
     assert!(!rig.aether.edits_enabled());
     rig.aether.say("no").unwrap();
     ask();
-    rig.aether.set_plan_mode(true);
+    rig.aether.restrict_fixture(true);
     let _ = rig.aether.say("sí");
     assert!(!rig.aether.edits_enabled());
 }
@@ -1614,6 +1743,55 @@ fn run_call_json(folder: &Path, command: &str) -> String {
 
 #[cfg(windows)]
 #[test]
+fn one_chat_confirmation_covers_a_named_small_change_and_its_exact_check() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for mode in ["edit", "create", "decline", "stale", "invalid", "fails"] {
+        let r = setup_rig(&[], true);
+        let path = if mode == "create" { "new.txt" } else { "src_a.rs" };
+        let test = "node --test check.test.mjs";
+        let code = if mode == "fails" { 1 } else { 0 };
+        std::fs::write(r.repo.join("check.test.mjs"), format!(
+            "import fs from 'node:fs'; if (!fs.readFileSync('{path}', 'utf8').includes('42')) process.exit(2); fs.writeFileSync('checked.txt','ran'); process.exit({code});"
+        )).unwrap();
+        run_git(&r.repo, &["add", "check.test.mjs"]);
+        run_git(&r.repo, &["commit", "-m", "fixture check"]);
+        let mut call = if mode == "create" {
+            serde_json::json!({"calls":[{"tool":"write_file","args":{"folder":r.repo, "path":path, "content":"42\n"}}]})
+        } else {
+            serde_json::from_str::<serde_json::Value>(&edit_call_json(&r.repo, path, "let x = 1;", "let x = 42;")).unwrap()
+        };
+        call["calls"][0]["args"]["check"] = serde_json::json!(if mode == "invalid" { "node --test check.test.mjs; type .env" } else { test });
+        *r.seq.replies.lock().unwrap() = VecDeque::from(vec![call.to_string(), r#"{"say":"Revisa el resultado de la prueba."}"#.into()]);
+        let question = r.aether.say("Cambia el valor a 42 y compruébalo con el test de Node").unwrap().reply;
+        assert!(!r.repo.join("checked.txt").exists());
+        let changed = || std::fs::read_to_string(r.repo.join(path)).unwrap_or_default().contains("42");
+        assert!(!changed());
+        if mode == "invalid" {
+            assert!(r.confirms().is_empty() && r.aether.question_expires().is_none());
+            continue;
+        }
+        assert!(matches!(&r.confirms()[..], [AetherEvent::Confirm { parts, question, .. }]
+            if question.contains(test) && parts.iter().any(|p| p.text.contains(test)) && parts.iter().any(|p| p.text.contains("42"))),
+            "{mode}: {question}; cards: {}; {:?}", r.confirms().len(), r.prompts().last().map(|p| p.lines().rev().take(3).collect::<Vec<_>>()));
+        if mode == "stale" { std::fs::write(r.repo.join(path), "user changes\n").unwrap(); }
+        let answer = r.aether.say(if mode == "decline" { "no" } else { "sí" }).unwrap().reply;
+        let executed = !matches!(mode, "decline" | "stale");
+        assert_eq!(changed(), executed, "{mode}: {answer}");
+        assert_eq!(r.repo.join("checked.txt").is_file(), executed, "{mode}: {answer}");
+        assert!(r.aether.question_expires().is_none() && r.confirms().len() == 1, "{mode}: {answer}");
+        let log = r.memory.audit_list(40);
+        let runs = log.iter().filter(|row| row.action_kind == "aether_run").collect::<Vec<_>>();
+        assert_eq!(runs.len(), usize::from(executed));
+        if executed {
+            assert!(runs[0].approved_by_user && runs[0].payload.contains(test));
+            assert_eq!(runs[0].execution_status, if code == 0 { "ok" } else { "failed" });
+            assert_eq!(answer.contains("verificado: node --test check.test.mjs"), code == 0, "{answer}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn typo_edit_plus_node_test_takes_two_cards_and_ends_verified() {
     let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rig = setup_rig(&[], true);
@@ -1719,7 +1897,7 @@ fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subseq
 }
 
 #[test]
-fn run_command_refuses_disallowed_commands_and_plan_mode_and_asks_first_with_the_switch_off() {
+fn run_command_refuses_disallowed_commands_and_read_only_host_and_asks_first_with_the_switch_off() {
     let rig = setup_rig(&[], true);
     for bad_cmd in ["echo hi", "cargo clippy --fix", "powershell -c whoami"] {
         let call = run_call_json(&rig.repo, bad_cmd);
@@ -1739,15 +1917,15 @@ fn run_command_refuses_disallowed_commands_and_plan_mode_and_asks_first_with_the
         "expected disallowed command in autonomy decision audit: {audit:?}"
     );
 
-    // Plan mode with edits == true refuses run_command
-    rig.aether.set_plan_mode(true);
+    // Read-only access with edits == true refuses run_command
+    rig.aether.restrict_fixture(true);
     let plan_call = run_call_json(&rig.repo, "node --test");
     *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![plan_call, r#"{"say":"plan"}"#.to_owned()]);
     rig.clear_events();
     rig.aether.say("corre test en plan").unwrap();
     assert!(rig.confirms().is_empty());
     assert!(
-        rig.prompts().last().unwrap().contains("modo plan activo"),
+        rig.prompts().last().unwrap().contains("servicio de solo lectura"),
         "{}",
         rig.prompts().last().unwrap()
     );

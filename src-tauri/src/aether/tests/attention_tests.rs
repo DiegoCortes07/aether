@@ -365,6 +365,29 @@ fn a_saved_goal_reacts_to_the_bound_root_report_without_a_second_chat_message() 
     assert!(r.events().iter().all(|event| !matches!(event, AetherEvent::Suggestions { .. })));
 }
 
+/// What the user asked to hear about is not over with its line: the model goes on from there (`waits.rs`).
+#[test]
+fn a_goal_that_is_reached_brings_the_model_back_with_what_the_agent_said() {
+    let id = "goal-session-12345678";
+    let now = crate::collector::now_ms();
+    let r = with_events(|store, cwd| emit(store, now - 100, id, cwd, Kind::Prompt, None));
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    let _console = r.aether.console_events();
+    r.aether.bind_conversation("tui");
+    assert!(!r.aether.comes_back());
+    r.aether.say("Avísame cuando termine #12345678").unwrap();
+    assert!(r.aether.comes_back() && !r.aether.wake_due());
+    let armed = crate::collector::now_ms();
+    emit(&r.store, armed + 1, id, &r.host.cwd, Kind::Message, Some("El informe está listo\nAETHER:TASK_DONE"));
+    attention::Lookout::default().check(&r.aether, armed + 2);
+    assert!(r.aether.wake_due());
+    *r.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"El informe ya está."}"#.to_owned()]);
+    assert_eq!(r.aether.wake().unwrap().reply, "El informe ya está.");
+    let prompt = r.prompts().pop().unwrap();
+    for part in ["avísame cuando termine #12345678", "  | El informe está listo"] { assert!(prompt.contains(part), "{part}: {prompt}"); }
+    assert!(!r.aether.comes_back());
+}
+
 #[test]
 fn named_watches_reject_ambiguity_even_with_a_selected_session() {
     let now = crate::collector::now_ms();

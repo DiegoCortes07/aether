@@ -25,12 +25,12 @@ fn computer_use_is_never_a_read_or_a_model_command() {
             matches!(a.dispatch_call(&call, "", None, None, 12000, None),
             ToolOutcome::Result(text) if text.starts_with("refused: "))
         );
-        a.set_plan_mode(true);
+        a.restrict_fixture(true);
         assert!(
             matches!(a.dispatch_call(&call, "", None, None, 12000, None),
-            ToolOutcome::Result(text) if text.contains(PLAN_REFUSAL))
+            ToolOutcome::Result(text) if text.contains(READ_ONLY_REFUSAL))
         );
-        a.set_plan_mode(false);
+        a.restrict_fixture(false);
     }
     assert!(a.computer_indicator().is_none());
     assert!(!a.computer_command("allow invented").contains("enabled"));
@@ -136,7 +136,7 @@ fn computer_lease_is_bounded_and_invalidated_by_model_or_plan() {
     assert!(a.computer_access("another", "another").is_none());
     assert!(computer::tools(&access).is_empty());
     let next = a.computer_fixture();
-    a.set_plan_mode(true);
-    a.set_plan_mode(false);
+    a.restrict_fixture(true);
+    a.restrict_fixture(false);
     assert!(computer::tools(&next).is_empty());
 }

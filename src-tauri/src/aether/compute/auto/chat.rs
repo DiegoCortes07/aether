@@ -3,7 +3,7 @@
 use super::{
     deliver::{self, Landed, Report},
     delivery,
-    doing, follow, guide, jobs, launch, nobody, open, prepare, prepare_with_warm, registered, size, step, warm_survey,
+    doing, follow, guide, jobs, launch, nobody, open, prepare, prepare_for_chat, registered, size, step, warm_survey,
     End, Io, Job, Origin, Plan, WarmSurvey, Work,
 };
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
         },
         agents::handoff_pointer,
         dispatch::{router::brief, tools::{task_without_closing_instruction, Mission, MissionRequest}},
-        record_turn, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, PLAN_REFUSAL,
+        waits, Aether, AetherEvent, Call, ConfirmPart, Op, ToolOutcome, READ_ONLY_REFUSAL, UNASKED_REFUSAL,
     },
     assistant::clean,
     collector::now_ms,
@@ -50,7 +50,7 @@ pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Action { Status, Agent, Build, Deliver, Result, Cancel, Prepare, Terminal, Repair, Files }
+enum Action { Status, Agent, Build, Deliver, Result, Cancel, Prepare, Restart, Terminal, Repair, Files }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +141,67 @@ fn named(purpose: &str) -> String {
     if validate_summary(&name).is_ok() { name } else { "Encargo con su handoff".into() }
 }
 
+/// Keep the requested work, not an approved launch, across a power cycle. Do not
+/// reconstruct a handoff from visible chat history or replay model-supplied JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::aether) struct ResumeLaunch {
+    root: PathBuf,
+    project: String,
+    base: String,
+    branch: Option<String>,
+    machine: String,
+    work: Work,
+    repair: Option<super::repair::Failure>,
+    notes: Vec<(&'static str, String)>,
+}
+
+impl ResumeLaunch {
+    fn label(&self) -> String {
+        match &self.work {
+            Work::Agent { task, .. } => task.clone(),
+            Work::Build { level } => format!("compilación {level}"),
+        }
+    }
+
+    fn check(&self, chat: &Aether, db: &mut Store) -> Result<(), String> {
+        let (root, project) = chat.cloud_project_of(db, self.root.to_str())?;
+        let repo = Checkout::new(chat.runner.as_ref(), &root);
+        if root != self.root || project != self.project || repo.head()?.0 != self.base || repo.branch() != self.branch {
+            return Err("cambió el proyecto, la rama o el commit del encargo".into());
+        }
+        if !super::choices(db, &project, &self.work, Some(&self.machine))?.iter().any(|(m, _)| m.id == self.machine) {
+            return Err("la cuenta elegida ya no está disponible o autorizada para este trabajo".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct PowerCycle {
+    plan: vm::gcloud::restart::RestartPlan,
+    root: PathBuf,
+    project: String,
+    next: Option<Box<ResumeLaunch>>,
+}
+
+impl PowerCycle {
+    fn check(&self, chat: &Aether, db: &mut Store) -> Result<(), String> {
+        if let Some(next) = &self.next { return next.check(chat, db); }
+        let (root, project) = chat.cloud_project_of(db, self.root.to_str())?;
+        if root != self.root || project != self.project { return Err("cambió el proyecto solicitado".into()); }
+        verify_grant(db, &project, &self.plan.machine)
+    }
+}
+
+fn verify_grant(db: &Store, project: &str, alias: &str) -> Result<(), String> {
+    let grant = machines::get_grant(&db.conn, alias, project)?;
+    match machines::role(&db.conn, alias)? {
+        Some(Role::Agent) if grant.agent => Ok(()),
+        Some(Role::Build) if grant.build => Ok(()),
+        _ => Err("indica una cuenta de Google Cloud ya autorizada para este proyecto".into()),
+    }
+}
+
 /// What a yes in the chat approves.
 #[derive(Clone)]
 pub(in crate::aether) struct Ask(Approval);
@@ -149,7 +210,9 @@ pub(in crate::aether) struct Ask(Approval);
 enum Approval {
     /// `until` is the time in this PC when the job is over at the latest.
     /// `notes` are the facts of a handoff that only who wrote it knows.
-    Start { plan: Plan, until: String, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)> },
+    /// `follows`: the model goes on with the request when the job ends (`waits.rs`).
+    Start { plan: Plan, until: String, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)>, follows: bool },
+    RestartVm(Box<PowerCycle>),
     Deliver { plan: Box<delivery::DeliveryPlan>, details: String, parts: Vec<ConfirmPart> },
     VmManage { plan: Box<vm::gcloud::VmPlan>, details: String, parts: Vec<ConfirmPart> },
     Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
@@ -161,12 +224,13 @@ impl Ask {
         match &self.0 {
             Approval::Deliver { .. } => delivery::AUDIT,
             Approval::VmManage { .. } => vm::gcloud::AUDIT,
+            Approval::RestartVm(_) => vm::gcloud::AUDIT,
             Approval::Start { .. } | Approval::Stop { .. } | Approval::StopDelivery { .. } => AUDIT,
         }
     }
 
     pub(in crate::aether) fn starts(&self) -> bool {
-        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. } | Approval::VmManage { .. })
+        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. } | Approval::VmManage { .. } | Approval::RestartVm(_))
     }
 
     pub(in crate::aether) fn target(&self) -> String {
@@ -175,6 +239,7 @@ impl Ask {
             Approval::Start { plan, .. } => row(plan.machine()),
             Approval::Deliver { plan, .. } => plan.target_lock(),
             Approval::VmManage { plan, .. } => plan.target_lock(),
+            Approval::RestartVm(cycle) => cycle.plan.lock(),
             Approval::Stop { machine, .. } => row(machine),
             Approval::StopDelivery { target, .. } => target.clone(),
         }
@@ -194,13 +259,14 @@ impl Ask {
             }
             Approval::Deliver { plan, .. } => plan.summary(),
             Approval::VmManage { plan, .. } => plan.summary(),
+            Approval::RestartVm(cycle) => cycle.plan.summary(),
             Approval::Stop { what, .. } | Approval::StopDelivery { what, .. } => format!("parar {what}"),
         }
     }
 
     /// The card, apart from the sentence.
     fn facts(&self) -> Vec<(&'static str, String)> {
-        let Approval::Start { plan, until, repair, notes } = &self.0 else { return Vec::new() };
+        let Approval::Start { plan, until, repair, notes, .. } = &self.0 else { return Vec::new() };
         let mut facts = Vec::new();
         if let Job::Build { level } = &plan.job {
             let target = match *level {
@@ -262,6 +328,9 @@ impl Ask {
         if let Approval::Deliver { details, .. } | Approval::VmManage { details, .. } = &self.0 {
             return details.clone();
         }
+        if let Approval::RestartVm(cycle) = &self.0 {
+            return cycle.plan.details(cycle.next.as_ref().map(|next| next.label()).as_deref());
+        }
         let task = self.task().map(|(_, task)| format!("\nTarea: {task}")).unwrap_or_default();
         self.facts().iter().fold(task, |text, (name, value)| format!("{text}\n{name}: {value}"))
     }
@@ -269,6 +338,9 @@ impl Ask {
     pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
         if let Approval::Deliver { parts, .. } | Approval::VmManage { parts, .. } = &self.0 {
             return parts.clone();
+        }
+        if let Approval::RestartVm(_) = &self.0 {
+            return vec![ConfirmPart::action(self.summary()), ConfirmPart::data("Consecuencias", self.details())];
         }
         let mut parts = vec![ConfirmPart::action(self.summary())];
         parts.extend(self.task().map(|(who, task)| ConfirmPart::prompt(format!("Tarea para {who}"), task)));
@@ -281,9 +353,11 @@ impl Ask {
 
     pub(in crate::aether) fn consequences(&self) -> Vec<&'static str> {
         const FOLLOWS: &str = "Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar.";
-        match &self.0 {
+        const READS: &str = "Cuando termine, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste.";
+        let mut told = match &self.0 {
             Approval::Deliver { plan, .. } => plan.consequences(),
             Approval::VmManage { plan, .. } => plan.consequences(),
+            Approval::RestartVm(_) => vec!["Detiene e inicia una VM compartida; puede interrumpir otros trabajos y cambiar la IP.", "El reinicio no aprueba ni lanza ningún agente ni compilación."],
             Approval::Start { plan: Plan { job: Job::Agent { .. }, .. }, .. } => vec![
                 FOLLOWS,
                 "Lo que haga llega a una rama aparte; no se une a nada.",
@@ -295,7 +369,9 @@ impl Ask {
             Approval::Start { .. } => vec![FOLLOWS],
             Approval::Stop { .. } => vec!["Se pierde lo que lleve hecho."],
             Approval::StopDelivery { .. } => vec!["Se detiene la entrega en la nube y el trabajo activo en la VM. La rama destino local no se modifica."],
-        }
+        };
+        if let Approval::Start { follows: true, .. } = &self.0 { told.push(READS); }
+        told
     }
 }
 
@@ -362,9 +438,9 @@ fn attend(
         End::Done(r) => (r, false),
         End::Lost(r) => (r, true),
         End::Closing => return Ok(None),
-        End::Silent(r) => return Ok(Some(Report { ok: false, landed: None, text: format!(
+        End::Silent(r) => return Ok(Some(Report::new(false, format!(
             "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
-            r.plan.run.destination, what(&r)) })),
+            r.plan.run.destination, what(&r))))),
     };
     authorized_origin(db, repo.root, id)?;
     let mut report = if let Some(visit) = visits::delivery(db, &r, io)? {
@@ -387,16 +463,42 @@ fn overview(
     machines::initialize(&db.conn)?;
     let known = registered(db, None)?;
     if known.is_empty() { return nobody(db, "", &Work::Build { level: "full" }, None); }
-    let mut lines = vec!["Máquinas".to_owned()];
-    let mut active_by_machine: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let _ = Store::visit_occupied(&db.conn, |r| {
+    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
+    let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
+    let owned_runs = match repo {
+        Some((_, project)) => delivery::delivery_owned_run_ids(db, project)?,
+        None => Default::default(),
+    };
+    if let Some((repo, project)) = repo.filter(|_| ask) {
+        for r in open(db, project)? {
+            if owned_runs.contains(r.id()) { continue; }
+            let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
+            let watched = find_followed(followed, &r).is_some();
+            // Whatever goes wrong here, the job stays as it was and its line says so.
+            if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
+        }
+    }
+
+    // A refresh can free a slot. Count after probing and read the project
+    // rows in the same snapshot, without keeping a transaction across I/O.
+    let snapshot = db.conn.unchecked_transaction().map_err(|e| format!("registro de Compute: {e}"))?;
+    let mut active_by_machine = std::collections::HashMap::<String, usize>::new();
+    Store::visit_occupied(&snapshot, |r| {
         if r.plan.run.recipe.name != "source-pack" {
             *active_by_machine.entry(r.plan.run.destination.clone()).or_default() += 1;
         }
         Ok(())
-    });
-    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
-    let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
+    })?;
+    let (deliveries, all) = match repo {
+        Some((_, project)) => (
+            delivery::delivery_status(db, project, None)?,
+            jobs(db, Some(project))?.into_iter().filter(|r| !owned_runs.contains(r.id())).collect::<Vec<_>>(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    snapshot.commit().map_err(|e| format!("registro de Compute: {e}"))?;
+
+    let mut lines = vec!["Máquinas".to_owned()];
     for machine in &known {
         let role = machines::role(&db.conn, &machine.id)?;
         let mut line = format!("- {} · {}", machine.id, match role {
@@ -449,19 +551,7 @@ fn overview(
         }
         lines.push(line);
     }
-    let Some((repo, project)) = repo else { return Ok(lines.join("\n")) };
-    let deliveries = delivery::delivery_status(db, project, None)?;
-    let owned_runs = delivery::delivery_owned_run_ids(db, project)?;
-    if ask {
-        for r in open(db, project)? {
-            if owned_runs.contains(r.id()) { continue; }
-            let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
-            let watched = find_followed(followed, &r).is_some();
-            // Whatever goes wrong here, the job stays as it was and its line says so.
-            if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
-        }
-    }
-    let all: Vec<_> = jobs(db, Some(project))?.into_iter().filter(|r| !owned_runs.contains(r.id())).collect();
+    if repo.is_none() { return Ok(lines.join("\n")); }
     let shown: Vec<_> = all.iter().filter(|r| r.phase != Phase::Ended)
         .chain(all.iter().filter(|r| r.phase == Phase::Ended).take(FINISHED)).collect();
     let shown_deliveries: Vec<_> = deliveries.iter().filter(|d| !d.phase.is_terminal())
@@ -551,6 +641,8 @@ struct Line {
     link: Link,
     runner: Arc<dyn crate::aether::workspace::Runner>,
     root: PathBuf,
+    /// Where its news go.
+    chat: waits::Origin,
 }
 
 impl Line {
@@ -620,12 +712,14 @@ impl Aether {
 
     pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
-            return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair o prepare) y solo sus parámetros");
+            return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare) y solo sus parámetros");
         };
-        if self.plan_mode() && req.action != Action::Status { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some()) {
             return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
         }
+        // It opens at once, and nobody asked for it.
+        if req.action == Action::Terminal && self.waits.unasked() { return self.refuse(TOOL, UNASKED_REFUSAL); }
         if req.action == Action::Deliver {
             if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
                 return self.refuse(TOOL, "en deliver no indiques task, level, id ni agent (usa repair_agent para elegir el agente de reparación)");
@@ -648,6 +742,7 @@ impl Aether {
             Action::Result => self.cloud_result(&req),
             Action::Files => self.cloud_files(&req),
             Action::Prepare => return self.cloud_prepare(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Restart => return self.cloud_restart(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Terminal => self.cloud_terminal(&req),
         };
         match done {
@@ -661,7 +756,7 @@ impl Aether {
 
     /// Spawns a read-only background VM pre-survey for the launch picker once the user picks "Máquina virtual".
     pub(in crate::aether) fn warm_cloud_survey(&self, id: &str, folder: &str, agent: Option<&str>) -> Option<Arc<WarmSurvey>> {
-        if self.plan_mode() { return None; }
+        if self.read_only_host() { return None; }
         let engine = self.me.get()?.clone();
         let data = self.assistant.memory().and_then(|m| m.live_data_dir())?;
         let link = self.cloud_link();
@@ -691,7 +786,7 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_errand_with_warm(&self, errand: Errand, warm: Option<&WarmSurvey>) -> ToolOutcome {
-        if self.plan_mode() { return self.refuse(TOOL, PLAN_REFUSAL); }
+        if self.read_only_host() { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         self.cloud_errand_card(errand, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
     }
 
@@ -708,8 +803,8 @@ impl Aether {
         }
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
-        let plan = prepare_with_warm(&mut db, &repo, &project, &work, None, &io, warm)?;
-        Ok(self.cloud_card(&db, plan, None, notes))
+        let prepared = prepare_for_chat(&mut db, &repo, &project, &work, None, &io, warm)?;
+        self.offer_prepared(&db, prepared, work, None, notes)
     }
 
     /// The task someone wrote for an agent. One that only points to a handoff of this PC takes its text along, because no
@@ -728,8 +823,8 @@ impl Aether {
     }
 
     fn cloud_card(&self, db: &Store, plan: Plan, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)>) -> ToolOutcome {
-        let (danger, until) = (plan.danger(), db.clock(plan.ends_ms));
-        self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes }))), danger)
+        let (danger, until, follows) = (plan.danger(), db.clock(plan.ends_ms), self.goes_on_alone());
+        self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes, follows }))), danger)
     }
 
     fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
@@ -781,9 +876,49 @@ impl Aether {
                 (work, Some(failure))
             }
         };
-        let plan = prepare_with_warm(&mut db, &repo, &project, &work, given(&req.machine), &io, warm)?;
+        let prepared = prepare_for_chat(&mut db, &repo, &project, &work, given(&req.machine), &io, warm)?;
+        self.offer_prepared(&db, prepared, work, repair, Vec::new())
+    }
+
+    fn offer_prepared(&self, db: &Store, prepared: super::Prepared, work: Work, repair: Option<super::repair::Failure>,
+        notes: Vec<(&'static str, String)>) -> Result<ToolOutcome, String> {
+        let plan = match prepared {
+            super::Prepared::Ready(plan) => plan,
+            super::Prepared::Short(shortage, source) => {
+                let runner = vm::gcloud::runner_for(&db.dir);
+                let next = Box::new(ResumeLaunch {
+                    root: source.root, project: source.project, base: source.commit, branch: source.branch,
+                    machine: shortage.machine.clone(), work, repair, notes,
+                });
+                let plan = vm::gcloud::restart::prepare_restart(db, shortage, &*runner)?;
+                return Ok(self.power_card(PowerCycle {
+                    plan, root: next.root.clone(), project: next.project.clone(), next: Some(next),
+                }));
+            }
+        };
         if let Some(failure) = &repair { failure.plan(&plan)?; }
-        Ok(self.cloud_card(&db, plan, repair, Vec::new()))
+        Ok(self.cloud_card(db, plan, repair, notes))
+    }
+
+    /// Reprobe and build a fresh ordinary approval. A stale launch must never trigger a second power cycle.
+    pub(in crate::aether) fn resume_after_power(&self, next: ResumeLaunch) -> Result<String, String> {
+        if self.read_only_host() || self.stop.load(std::sync::atomic::Ordering::SeqCst) || self.web_tainted() {
+            return Err("el chat ya no admite esta operación".into());
+        }
+        let mut db = self.cloud_store()?;
+        next.check(self, &mut db)?;
+        let repo = Checkout::new(self.runner.as_ref(), &next.root);
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let plan = prepare(&mut db, &repo, &next.project, &next.work, Some(&next.machine), &io)?;
+        if plan.source.commit != next.base || plan.source.branch != next.branch {
+            return Err("la rama o el commit cambiaron durante la comprobación".into());
+        }
+        if let Some(failure) = &next.repair { failure.plan(&plan)?; }
+        match self.cloud_card(&db, plan, next.repair, next.notes) {
+            ToolOutcome::Ask(question) => Ok(question),
+            ToolOutcome::Result(why) => Err(why),
+        }
     }
 
     fn cloud_deliver(&self, req: &Request) -> Result<ToolOutcome, String> {
@@ -921,6 +1056,23 @@ impl Aether {
         })
     }
 
+    fn cloud_restart(&self, req: &Request) -> Result<ToolOutcome, String> {
+        if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
+            return Err("en restart indica solo folder y machine; la autorización no incluye lanzar un trabajo".into());
+        }
+        let alias = given(&req.machine).ok_or("indica el alias exacto de la cuenta que usa la VM")?;
+        let mut db = self.cloud_store()?;
+        let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
+        verify_grant(&db, &project, alias)?;
+        let runner = vm::gcloud::runner_for(&db.dir);
+        let plan = vm::gcloud::restart::requested_restart(&db, alias, &*runner)?;
+        Ok(self.power_card(PowerCycle { plan, root, project, next: None }))
+    }
+
+    fn power_card(&self, cycle: PowerCycle) -> ToolOutcome {
+        self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::RestartVm(Box::new(cycle))))), Vec::new())
+    }
+
     fn cloud_prepare(&self, req: &Request) -> Result<ToolOutcome, String> {
         let mode = match given(&req.mode) {
             None => None,
@@ -933,11 +1085,7 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
 
-        if mode == Some("script") {
-            let text = vm::installer(&db, &repo, &project, false)?;
-            self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
-            return Ok(ToolOutcome::Result(text));
-        }
+        if mode == Some("script") { return self.cloud_installer(&db, &repo, &project); }
 
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
@@ -954,13 +1102,17 @@ impl Aether {
             Err(why) if mode == Some("auto") => Err(format!(
                 "no pude usar gcloud CLI automáticamente ({why}). Si prefieres el archivo manual, usa mode=\"script\"."
             )),
-            Err(_) => {
-                // Default mode gracefully falls back to generating the offline installer script when gcloud is absent.
-                let text = vm::installer(&db, &repo, &project, false)?;
-                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
-                Ok(ToolOutcome::Result(text))
-            }
+            // Default mode gracefully falls back to generating the offline installer script when gcloud is absent.
+            Err(_) => self.cloud_installer(&db, &repo, &project),
         }
+    }
+
+    /// The script that prepares a machine by hand. It is written at once, so only for whoever asked for it.
+    fn cloud_installer(&self, db: &Store, repo: &Checkout, project: &str) -> Result<ToolOutcome, String> {
+        if self.waits.unasked() { return Err(UNASKED_REFUSAL.into()); }
+        let text = vm::installer(db, repo, project, false)?;
+        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
+        Ok(ToolOutcome::Result(text))
     }
 
     fn cloud_status(&self, req: &Request) -> Result<String, String> {
@@ -972,7 +1124,7 @@ impl Aether {
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let place = here.as_ref().map(|(root, project)| (Checkout::new(self.runner.as_ref(), root), project.as_str()));
-        let asks = !self.plan_mode();
+        let asks = !self.read_only_host();
         let mut text = overview(&mut db, place.as_ref().map(|(repo, project)| (repo, *project)), &followed, asks, &io)?;
         if let (true, Some((root, project))) = (asks, &here) {
             if self.agent_repository(&root.to_string_lossy()).is_ok() {
@@ -991,7 +1143,7 @@ impl Aether {
                 if r.phase == Phase::Ended && deliver::settled(&db, &r) {
                     if !visits::pending(&db, &r, &io) { continue; }
                 }
-                if self.cloud_resume(&db, &r, root, None).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
+                if self.cloud_resume(&db, &r, root, None, self.origin()).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
             }
         }
         Ok(text)
@@ -1093,13 +1245,18 @@ impl Aether {
         let legacy = row(&r.plan.run.destination);
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == per_run || job.target == legacy) {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
-            return Ok(format!("Todavía no: sigo con {}.{step} Te aviso cuando termine.", what(&r)));
+            return Ok(format!("Todavía no: sigo con {}.{step} {}", what(&r), self.where_it_ends(&job)));
         }
-        self.cloud_resume(&db, &r, &root, None)?;
+        self.cloud_resume(&db, &r, &root, None, self.origin())?;
         Ok(match r.phase {
             Phase::Ended => format!("Voy a traer el resultado de {}. Te aviso aquí.", what(&r)),
             _ => format!("Retomo {}. Te aviso aquí cuando termine.", what(&r)),
         })
+    }
+
+    /// Where the end of a `job` that already runs is told: in the chat that asked for it, which may be another one.
+    fn where_it_ends(&self, job: &crate::aether::background::Job) -> &'static str {
+        if job.chat == self.origin().chat_id() { "Te aviso cuando termine." } else { "El aviso llegará al chat que lo pidió." }
     }
 
     fn cloud_delivery_result(
@@ -1114,8 +1271,8 @@ impl Aether {
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == target) {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
             return Ok(format!(
-                "Todavía no: sigo con la entrega {:.8} ({} -> {}).{step} Te aviso cuando termine.",
-                d.delivery_id, d.branches.join(", "), d.target_branch
+                "Todavía no: sigo con la entrega {:.8} ({} -> {}).{step} {}",
+                d.delivery_id, d.branches.join(", "), d.target_branch, self.where_it_ends(&job)
             ));
         }
         if d.phase.is_terminal() {
@@ -1136,7 +1293,7 @@ impl Aether {
     fn cloud_resume_delivery(&self, d: &delivery::DeliveryStatus, project: &str, root: &Path) -> Result<(), String> {
         let (project, delivery_id) = (project.to_owned(), d.delivery_id.clone());
         let summary = format!("entrega {:.8} ({} -> {})", d.delivery_id, d.branches.join(", "), d.target_branch);
-        self.cloud_thread_with_kind(delivery::AUDIT, &d.target_lock(), root, &summary, || Ok(None), move |line, ticket| {
+        self.cloud_thread_with_kind(delivery::AUDIT, &d.target_lock(), root, &summary, self.origin(), || Ok(None), move |line, ticket| {
             line.run(ticket, |db, repo, io| {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
                 let (checked_root, checked_project) = engine.delivery_project_of(db, repo.root.to_str())?;
@@ -1148,10 +1305,10 @@ impl Aether {
     }
 
     /// Continues with a job that was already approved, from wherever it is.
-    fn cloud_resume(&self, db: &Store, r: &Record, root: &Path, branch: Option<String>) -> Result<(), String> {
+    fn cloud_resume(&self, db: &Store, r: &Record, root: &Path, branch: Option<String>, chat: waits::Origin) -> Result<(), String> {
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
         let target = target_for_record(db, r);
-        self.cloud_thread_with_kind(AUDIT, &target, root, &what(r), || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
+        self.cloud_thread_with_kind(AUDIT, &target, root, &what(r), chat, || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
             let origin = authorized_origin(db, repo.root, &id)?;
             let branch = branch.or(origin.branch);
             attend(db, repo, &project, &id, branch.as_deref(), io)
@@ -1163,6 +1320,7 @@ impl Aether {
         match ask.clone().0 {
             Approval::Deliver { plan, .. } => return self.start_cloud_delivery(ask, *plan, ran),
             Approval::VmManage { plan, .. } => return self.start_cloud_vm(ask, *plan, ran),
+            Approval::RestartVm(cycle) => return self.start_cloud_vm_restart(ask, *cycle, ran),
             Approval::Start { plan, repair, .. } => {
                 let summary = match &plan.job {
                     Job::Agent { profile, task, .. } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
@@ -1172,7 +1330,7 @@ impl Aether {
                 };
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
-                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary,
+                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
                     move |line, ticket| line.run(ticket, |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
@@ -1186,16 +1344,15 @@ impl Aether {
                             // The terminal is optional; an older host or node cannot invalidate the approved job,
                             // but tell the user why it could not open instead of failing silently.
                             if Origin::of(db, r.id()).is_some_and(|o| o.terminal) {
-                                if let Err(why) = engine.open_view(db, repo.root, &r) {
-                                    Aether::emit_background_notice(
+                                if let Err(why) = engine.open_view(db, repo.root, &r, &line.chat) {
+                                    Aether::tell(
                                         &line.engine,
-                                        &engine.sink,
-                                        engine.conversation_key().as_deref(),
+                                        Some(&engine.sink), None, &line.chat,
                                         format!(
                                             "El agente {} @{} sigue trabajando en la nube, pero {why}",
                                             r.agent_name(),
                                             r.plan.run.destination
-                                        ),
+                                        ), None,
                                     );
                                 }
                             }
@@ -1220,6 +1377,7 @@ impl Aether {
             &target_lock,
             &root,
             &summary,
+            self.origin(),
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
@@ -1234,7 +1392,7 @@ impl Aether {
         match started {
             Ok(()) => {
                 *ran = true;
-                format!("Empecé la entrega en la nube: {summary}. Te aviso aquí con cada etapa y al terminar; mientras, puedes seguir hablándome.")
+                format!("Empecé la entrega en la nube: {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.")
             }
             Err(why) => format!("No pude hacerlo: {why}"),
         }
@@ -1249,12 +1407,13 @@ impl Aether {
             &target_lock,
             &root,
             &summary,
+            self.origin(),
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| {
                 line.run(ticket, |db, repo, io| {
                     let runner = vm::gcloud::runner_for(&db.dir);
                     let text = vm::gcloud::execute_vm_plan(db, repo, &plan, io, &*runner)?;
-                    Ok(Some(Report { ok: true, landed: None, text }))
+                    Ok(Some(Report::new(true, text)))
                 })
             },
         );
@@ -1267,19 +1426,43 @@ impl Aether {
         }
     }
 
+    fn start_cloud_vm_restart(&self, ask: Ask, cycle: PowerCycle, ran: &mut bool) -> String {
+        if let Err(why) = self.cloud_store().and_then(|mut db| cycle.check(self, &mut db)) {
+            return format!("No reinicié la VM: {why}.");
+        }
+        let PowerCycle { plan, root, next, .. } = cycle;
+        let summary = plan.summary();
+        let target = plan.lock();
+        let started = self.cloud_thread_with_kind(
+            vm::gcloud::AUDIT, &target, &root, &summary, self.origin(),
+            || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
+            move |line, ticket| line.run(ticket, |db, _, io| {
+                let runner = vm::gcloud::runner_for(&db.dir);
+                let text = vm::gcloud::restart::execute_restart(db, &plan, io, &*runner)?;
+                Ok(Some(Report { resume: next, ..Report::new(true, text) }))
+            }),
+        );
+        match started {
+            Ok(()) => { *ran = true; format!("Empecé a {summary}. Te avisaré cuando verifique SSH y las cuentas vinculadas.") }
+            Err(why) => format!("No pude reiniciar la VM: {why}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn cloud_thread_with_kind(
-        &self, kind: &'static str, target: &str, root: &Path, summary: &str, admit: impl FnOnce() -> Result<Option<(Arc<Memory>, String)>, String>,
+        &self, kind: &'static str, target: &str, root: &Path, summary: &str, chat: waits::Origin,
+        admit: impl FnOnce() -> Result<Option<(Arc<Memory>, String)>, String>,
         work: impl FnOnce(&Line, &Ticket) -> Result<Option<Report>, String> + Send + 'static,
     ) -> Result<(), String> {
         let memory = self.assistant.memory().ok_or("no hay registro de auditoría; no se ejecuta nada sin dejar constancia")?;
         let line = Line {
-            engine: self.me.get().cloned().unwrap_or_default(), link: self.cloud_link(), runner: self.runner.clone(), root: root.into(),
+            engine: self.me.get().cloned().unwrap_or_default(), link: self.cloud_link(), runner: self.runner.clone(), root: root.into(), chat,
             data: memory.live_data_dir().ok_or("no hay una carpeta de datos donde llevar el registro")?,
         };
-        let ticket = self.background.start(kind, target, summary, now_ms())?;
+        let ticket = self.background.start(kind, target, summary, now_ms(), line.chat.chat_id())?;
         let audit = admit()?;
         let failed = audit.clone();
-        let (sink, conversation, missions) = (self.sink.clone(), self.conversation_key(), self.missions.clone());
+        let (sink, missions) = (self.sink.clone(), self.missions.clone());
         let summary = summary.to_owned();
         std::thread::Builder::new().name("aether-cloud-machine".into()).spawn(move || {
             let done = work(&line, &ticket);
@@ -1288,18 +1471,25 @@ impl Aether {
                 let _ = memory.audit_update_status(id, if ok { "ok" } else { "failed" });
             }
             drop(ticket);
-            let text = match done {
+            let (text, output, resume) = match done {
                 Ok(None) => return,
                 Ok(Some(report)) => {
                     if let Some(landed) = report.landed {
                         settle(&mut missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner), landed);
                     }
-                    report.text
+                    (report.text, report.output, report.resume)
                 }
-                Err(why) => format!("No pude seguir con {summary}: {why}"),
+                // Nothing to go on with while the person is still in the terminal: its listener brings the work later.
+                Err(why) => (format!("No pude seguir con {summary}: {why}"), (why != visits::OPEN).then(String::new), None),
             };
-            let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
-            Aether::emit_background_notice(&line.engine, &sink, conversation.as_deref(), text);
+            if let Some(next) = resume {
+                Aether::tell(&line.engine, Some(&sink), Some(&memory), &line.chat, text.clone(), None);
+                if let Some(chat) = line.engine.upgrade() {
+                    chat.waits.push_launch(&line.chat, &text, next);
+                }
+            } else {
+                Aether::arrive(&line.engine, &sink, &memory, &line.chat, text, output.as_deref());
+            }
         }).map_err(|_| {
             if let Some((memory, id)) = failed { let _ = memory.audit_update_status(&id, "failed"); }
             "no se pudo abrir el hilo para seguir el trabajo; no se inició nada"
@@ -1315,7 +1505,7 @@ fn delivery_to_chat_report(mut report: delivery::DeliveryReport) -> Report {
             report.delivery_id
         ));
     }
-    Report { ok: report.ok, landed: None, text: report.text }
+    Report::new(report.ok, report.text)
 }
 
 fn finish_delivery_report(

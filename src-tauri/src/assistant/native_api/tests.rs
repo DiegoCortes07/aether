@@ -1640,7 +1640,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
 
     struct CountingHost {
         list_calls: AtomicUsize,
-        plan_mode: AtomicBool,
+        read_only_host: AtomicBool,
         changed: AtomicBool,
         in_flight: AtomicUsize,
         peak: AtomicUsize,
@@ -1649,7 +1649,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
         fn tools(&self) -> Vec<Value> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             let mut list = vec![json!({"name": "read_file", "description": "Read", "inputSchema": schema()})];
-            if !self.plan_mode.load(Ordering::SeqCst) {
+            if !self.read_only_host.load(Ordering::SeqCst) {
                 list.push(json!({"name": "dispatch_mission", "description": "Act", "inputSchema": schema()}));
             }
             list
@@ -1659,7 +1659,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
             self.peak.fetch_max(active, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(70));
             if args.get("flip").and_then(Value::as_bool) == Some(true) {
-                self.plan_mode.store(true, Ordering::SeqCst);
+                self.read_only_host.store(true, Ordering::SeqCst);
                 self.changed.store(true, Ordering::SeqCst);
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1672,7 +1672,7 @@ fn native_api_caches_tool_list_until_list_changed_and_batches_read_only_calls() 
     let secret = mcp_bridge::SecretFile::create(&token).unwrap();
     let host = Arc::new(CountingHost {
         list_calls: AtomicUsize::new(0),
-        plan_mode: AtomicBool::new(false),
+        read_only_host: AtomicBool::new(false),
         changed: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
@@ -1725,21 +1725,21 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
 
     struct PingProbeHost {
         list_calls: AtomicUsize,
-        plan_mode: AtomicBool,
+        read_only_host: AtomicBool,
         changed: AtomicBool,
     }
     impl ToolHost for PingProbeHost {
         fn tools(&self) -> Vec<Value> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             let mut list = vec![json!({"name": "read_file", "description": "Read", "inputSchema": schema()})];
-            if !self.plan_mode.load(Ordering::SeqCst) {
+            if !self.read_only_host.load(Ordering::SeqCst) {
                 list.push(json!({"name": "dispatch_mission", "description": "Act", "inputSchema": schema()}));
             }
             list
         }
         fn call(&self, name: &str, args: Value) -> (String, bool) {
             if args.get("flip").and_then(Value::as_bool) == Some(true) {
-                self.plan_mode.store(true, Ordering::SeqCst);
+                self.read_only_host.store(true, Ordering::SeqCst);
                 self.changed.store(true, Ordering::SeqCst);
             }
             (format!("{name}:{args}"), false)
@@ -1751,7 +1751,7 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
     let secret = mcp_bridge::SecretFile::create(&token).unwrap();
     let host = Arc::new(PingProbeHost {
         list_calls: AtomicUsize::new(0),
-        plan_mode: AtomicBool::new(false),
+        read_only_host: AtomicBool::new(false),
         changed: AtomicBool::new(false),
     });
     let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
@@ -1771,7 +1771,7 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
     assert_eq!(client_bridge.next, 3, "must skip redundant ping immediately after tools/call");
     assert_eq!(host.list_calls.load(Ordering::SeqCst), 1);
 
-    // tools/call that flips plan_mode during execution: piggybacked list_changed triggers re-list without ping.
+    // tools/call that flips read_only_host during execution: piggybacked list_changed triggers re-list without ping.
     client_bridge.call("read_file", json!({"msg": "b", "flip": true}), false).unwrap();
     assert_eq!(client_bridge.next, 4);
     let updated = client_bridge.refresh_tools(true).unwrap().expect("list_changed must trigger tools/list");
@@ -1780,7 +1780,7 @@ fn refresh_tools_skips_redundant_ping_after_tools_call_and_still_catches_list_ch
     assert_eq!(host.list_calls.load(Ordering::SeqCst), 2);
 
     // Async plan toggle with no intervening tools/call: refresh_tools(skip_ping = false) pings and catches it.
-    host.plan_mode.store(false, Ordering::SeqCst);
+    host.read_only_host.store(false, Ordering::SeqCst);
     host.changed.store(true, Ordering::SeqCst);
     let restored = client_bridge.refresh_tools(false).unwrap().expect("async toggle caught via ping");
     assert_eq!(restored.len(), 2);

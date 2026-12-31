@@ -50,7 +50,7 @@ La elección autoriza lo que la pantalla mostró, y nada más. Aparece la tarjet
 
 En esa tarjeta puedes escribir **cambiar modelo** para volver a la pantalla.
 
-El modo plan, el límite de tiempo, las reglas de carpetas y el registro de auditoría no cambian. Tampoco los comandos que escribes tú, como `/new`.
+El límite de tiempo, las reglas de carpetas y el registro de auditoría no cambian. Tampoco los comandos que escribes tú, como `/new`.
 
 ## Si se abre mientras escribes
 

@@ -32,7 +32,7 @@ La tarjeta muestra el commit, cuánto código sale de este PC y el límite de ti
 - **OpenCode** se pide por nombre, igual que Antigravity. Prepara su CLI, sesión y modelo en la VM; no se copian cuentas del PC ni se elige OpenCode automáticamente.
 - **Compilar** solo funciona en proyectos que traen `scripts/verify.mjs`, como Aether. En un PC Windows, la opción predeterminada del chat es [Windows x64](windows-release.md). Se necesita el nodo actualizado, la receta en el commit y la opción Windows habilitada. Para pedir Linux, indícalo. Si hay cambios sin commit, la compilación Windows se detiene antes de contactar a la VM.
 - **Para preparar la tarjeta** se pregunta a la máquina cómo está y qué commits tiene. No se envía código ni se inicia nada. Si hay un envío pendiente en esa cuenta, revisa `/equipos enviar lista` en el proyecto que lo creó antes de pedir otra tarjeta.
-- **Un «sí» por voz no sirve.** En modo plan solo se puede pedir el estado, y no se contacta con nadie.
+- **Un «sí» por voz no sirve.** La autorización por voz no está disponible; no se contacta con nadie.
 
 Después del «sí» se comprueba todo otra vez. Si la máquina, su permiso, la cuenta o el modelo ya no son los de la tarjeta, no se inicia nada. El agente puede haberse actualizado por su cuenta. Si la tarjeta muestra una hora de fin porque la máquina se apaga sola, reiniciarla no amplía esa autorización. Para trabajar hasta más tarde necesitas una tarjeta nueva.
 
@@ -64,6 +64,10 @@ Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en
 Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. No hace falta cerrar las terminales abiertas de una versión anterior de Aether. Si la terminal no puede abrirse, el chat te dice el motivo.
 
 ## Al terminar
+
+El resultado aparece en el chat que pidió el trabajo y el modelo [sigue solo](../aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas. Si falló, lee también el final de lo que dejó el trabajo, sin claves reconocibles, y te explica el motivo; si no se pudo leer, te lo dice. Un trabajo que cancelas no abre ningún turno.
+
+Si un agente falla antes de empezar, el motivo solo está en su salida de errores. El nodo la guarda desde esta versión: actualiza la VM con el [instalador](vm-installer.md) para recibirlo.
 
 - **Un agente** deja su trabajo en una rama nueva con carpeta propia: un primer commit sobre el que enviaste, sin unir a nada. `/diff`, `/merge` y `/discard` funcionan igual que con un agente local. Su último mensaje aparece como cita, sin comprobar.
 - **Un agente sin cuota** entrega lo que dejó a medias.

@@ -6,8 +6,8 @@ El radar muestra actividad de agentes. **AETHER es el chat** que puede consultar
 
 1. Selecciona un proyecto o una sesión. Entra al chat con **i**. Si es la primera vez, revisa `/setup` y elige `/provider` y `/model`.
 2. Escribe `/status` para comprobar la situación, `/context` para entender qué información puede recibir el motor y `/project` para ver la ficha de la carpeta. Si falta la carpeta, revisa [raíces y permisos](aether-setup.md).
-3. Activa `/plan on`. Pide, por ejemplo: «En la sesión seleccionada, ¿qué falló en la última prueba? Cita la salida y distingue lo que sigue pendiente». Una sesión observada puede aportar trazas sin dar acceso al teclado.
-4. Comprueba la respuesta en la [sesión](adapters.md), la [terminal](terminal-host.md) o los [cambios](aether-changes.md). Si faltan datos, pide la fuente concreta. Cuando quieras proponer acciones, sal con `/plan off`.
+3. Pide, por ejemplo: «En la sesión seleccionada, ¿qué falló en la última prueba? Cita la salida y distingue lo que sigue pendiente». Una sesión observada puede aportar trazas sin dar acceso al teclado.
+4. Comprueba la respuesta en la [sesión](adapters.md), la [terminal](terminal-host.md) o los [cambios](aether-changes.md). Si faltan datos, pide la fuente concreta. Pide una acción directamente cuando quieras que Aether actúe.
 
 ## Consultar el estado con una sola llamada al modelo
 
@@ -24,7 +24,7 @@ En el chat general, sin seleccionar una sesión, prueba estas preguntas de texto
 
 Para las preguntas sobre agentes se usan las sesiones principales visibles con actividad en las últimas dos horas. El modelo recibe el total y hasta 16 observaciones. «Hace 8 s» indica cuándo se observó el estado, no cuánto ha durado ni si sigue vigente.
 
-Si dos proyectos distintos se llaman igual, AETHER conserva el contexto completo para no confundirlos, incluso si solo uno espera permiso. También mantiene el flujo habitual si falta evidencia, usas voz, adjuntas archivos, estás en modo plan o pides una explicación, otra fecha o una acción. No tomes la falta de observaciones como prueba de que no hay actividad.
+Si dos proyectos distintos se llaman igual, AETHER conserva el contexto completo para no confundirlos, incluso si solo uno espera permiso. También mantiene el flujo habitual si falta evidencia, usas voz, adjuntas archivos o pides una explicación, otra fecha o una acción. No tomes la falta de observaciones como prueba de que no hay actividad.
 
 [Medición de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md).
 

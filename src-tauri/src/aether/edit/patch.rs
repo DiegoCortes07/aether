@@ -317,6 +317,23 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_when(path, bytes, |_| Ok::<(), String>(()))
 }
 
+/// Creates a new file without replacing anything that appeared after proposal time.
+pub(crate) fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".aether-new-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(&tmp).map_err(|e| format!("no se pudo crear archivo temporal: {e}"))?;
+    let result = (|| {
+        file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("no se pudo completar el archivo nuevo: {e}"))?;
+        drop(file);
+        std::fs::hard_link(&tmp, path).map_err(|e| format!("no se pudo crear el archivo nuevo sin reemplazarlo: {e}"))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 /// [`write_atomic`] that asks `ready` right before the replacement, with the new file (its argument) already on disk:
 /// an error leaves `path` as it is and no temp file behind.
 pub(crate) fn write_atomic_when<E: From<String>>(

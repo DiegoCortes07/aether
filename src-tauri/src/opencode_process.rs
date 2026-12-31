@@ -27,6 +27,9 @@ pub fn run(command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -
     #[cfg(not(any(windows, unix)))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
+/// Bytes kept of the end of a managed child's output.
+pub(crate) const TAIL_BYTES: usize = 8 * 1024;
+
 /// A contained long-lived child with a small, local-only output tail.
 /// Output is always drained, even when the caller never asks for the tail.
 pub(crate) struct ManagedChild {
@@ -111,11 +114,16 @@ impl ManagedChild {
         result
     }
 
-    /// A bounded snapshot for the owning local UI only. Never log or publish this value.
+    /// A bounded snapshot for the owning local UI only. Never log or publish this value: what leaves it is masked first
+    /// (`processes::Running::output`).
     pub(crate) fn tail(&self) -> String {
         let bytes: Vec<_> = self.tail.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// Whether the tail holds all it wrote. The threads that drain its pipes keep the tail until they close, a moment after
+    /// the child ends.
+    pub(crate) fn drained(&self) -> bool { std::sync::Arc::strong_count(&self.tail) == 1 }
 }
 
 impl Drop for ManagedChild {
@@ -134,7 +142,6 @@ fn drain_managed<R: std::io::Read + Send + 'static>(
     name: &str,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name(name.into()).spawn(move || {
-        const LIMIT: usize = 8 * 1024;
         let mut bytes = [0u8; 4096];
         loop {
             let n = match pipe.read(&mut bytes) {
@@ -144,7 +151,7 @@ fn drain_managed<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             };
             let mut current = tail.lock().unwrap_or_else(|e| e.into_inner());
-            let excess = (current.len() + n).saturating_sub(LIMIT);
+            let excess = (current.len() + n).saturating_sub(TAIL_BYTES);
             current.drain(..excess);
             current.extend(&bytes[..n]);
         }

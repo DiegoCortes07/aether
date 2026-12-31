@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "roots", "setup", "watch", "web", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "compilar", "equipos", "gasto", "ausencia", "llevar", "nube", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "triage", "clear",
+            "reset", "resume", "rename", "undo", "compact", "compare", "export", "copy", "retry", "context", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "synthesis", "autonomy", "budget", "benchmarks", "computer", "compilar", "equipos", "gasto", "ausencia", "llevar", "nube", "mcp", "pipelines", "planet", "prs", "integrations", "interfaz", "cuotas", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "changes", "voz", "tree", "fork", "clone", "adjuntar", "vision", "processes", "kill", "triage", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -54,6 +54,12 @@ fn supervised_process_controls_are_discoverable_and_have_argument_completion() {
     let kill = find("kill").unwrap();
     assert_eq!((kill.usage, kill.takes_args), ("/kill <id>", true));
     assert!(kill.about.contains("/processes"));
+    assert!(find("consola").is_none() && find("plan").is_none(), "ordinary chat requires no mode switch");
+    let edits = find("edits").unwrap();
+    assert_eq!((edits.usage, edits.takes_args), ("/edits on|off", true));
+    assert!(edits.about.contains("crear") && edits.about.contains("activadas por defecto"), "{}", edits.about);
+    let tools = find("tools").unwrap();
+    assert!(tools.about.contains("/tools disponibles") && !tools.about.contains("/edits on"), "{}", tools.about);
     assert_eq!(matching("kil").iter().map(|c| c.name).collect::<Vec<_>>(), ["kill"]);
 }
 
@@ -77,7 +83,8 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt", "pipelines", "planet", "prs", "processes"], "every match, in table order");
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "prompt", "pipelines", "planet", "prs", "processes"], "the removed plan command is not offered");
+    assert!(find("plan").is_none(), "Aether has no user-facing plan command");
     assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
     assert_eq!(matching("comp").first().map(|c| c.name), Some("compact"));
@@ -286,16 +293,15 @@ fn forget_follows_restart_alias_follows_alerts_and_clear_stays_last() {
 }
 
 /// The names of the table before terminal-manager T5b, in their order.
-const BEFORE_T5B: [&str; 47] = [
+const BEFORE_T5B: [&str; 46] = [
     "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
     "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-    "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "cost", "usage", "theme", "keys", "clear",
+    "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "cost", "usage", "theme", "keys", "clear",
 ];
 
 #[test]
 fn no_new_row_and_no_own_command_changes_the_first_match_of_any_short_prefix_of_the_old_names() {
-    // terminal-manager S14: `prompt` came in after `plan`, and the user's own commands follow every built-in. Every 1–3
-    // letter prefix of a name that existed completes to the same command it did.
+    // The user's own commands follow every built-in. Every 1–3 letter prefix of a remaining name keeps its first match.
     let own: Vec<String> = ["p", "pr", "pro", "pla", "a", "al", "co", "res", "zz", "help"].iter().map(|s| s.to_string()).collect();
     for name in BEFORE_T5B {
         for len in 1..=3.min(name.len()) {
@@ -319,9 +325,9 @@ fn no_new_row_and_no_own_command_changes_the_first_match_of_any_short_prefix_of_
 fn own_commands_follow_the_built_ins_and_say_so() {
     let own = vec!["deploy".to_owned(), "plantilla".to_owned(), "help".to_owned()];
     let Some(Preview::List { items, own: listed, .. }) = Preview::for_line_full("pl", 0, &[], &[], &own) else { panic!() };
-    assert_eq!((items.iter().map(|c| c.name).collect::<Vec<_>>(), listed.clone()), (vec!["plan", "planet"], vec!["plantilla".to_owned()]));
-    let preview = Preview::for_line_full("pl", 2, &[], &[], &own).unwrap();
-    assert!(matches!(preview, Preview::List { cursor: 2, .. }) && preview.rows() == 3, "the cursor reaches the own command");
+    assert_eq!((items.iter().map(|c| c.name).collect::<Vec<_>>(), listed.clone()), (vec!["planet"], vec!["plantilla".to_owned()]));
+    let preview = Preview::for_line_full("pl", 1, &[], &[], &own).unwrap();
+    assert!(matches!(preview, Preview::List { cursor: 1, .. }) && preview.rows() == 2, "the cursor reaches the own command");
     let rows = drawn(80, 6, Rect::new(0, 1, 80, 4), &preview);
     assert!(rows.iter().any(|row| row.contains("/plantilla") && row.contains(OWN_ABOUT)), "{rows:#?}");
     assert!(matches!(Preview::for_line_full("dep", 0, &[], &[], &own), Some(Preview::List { ref items, ref own, .. }) if items.is_empty() && own == &["deploy".to_owned()]));

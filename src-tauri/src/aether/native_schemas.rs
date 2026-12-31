@@ -92,7 +92,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ], "One independent action from the user's request"), "2 to 16 distinct actions, in requested order")),
         ]),
         // Sessions and evidence.
-        "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
+        "session_list" => ("List one source's recorded agent sessions, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Where the sessions are stored. Defaults to pi (Gentle Shell); set source explicitly for claude, codex, agy, or opencode")),
             ("query", text("Words that must all appear in the session's id, label or folder (at most 8)")),
             ("folder", text("Only sessions of this folder: a path or a project name")),
@@ -101,7 +101,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("skip", whole("Sessions to skip; only for source pi, the others page with cursor")),
             ("cursor", opaque("The next value of the previous page, copied as it came; not for source pi")),
         ]),
-        "session_read" => ("Reads a recorded session: its index, a search in it, or its text.", &["sessionId"], vec![
+        "session_read" => ("Read a recorded session's index or text, or search it.", &["sessionId"], vec![
             ("sessionId", text("Id of the session, as World, session_list or the user gives it")),
             ("source", one_of(SOURCES, "Where the session is stored; pi (Gentle Shell) by default")),
             ("actorId", text("A subagent of a Claude session; omit it for the main agent")),
@@ -117,7 +117,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("pageChars", whole("Size of the page in characters, 1 to 16384; 4000 by default")),
             ("cursor", opaque("The next value of the previous plain page, copied as it came; never with view, query, at or tail")),
         ]),
-        "source_coverage" => ("Says which sources can be read and what each one cannot show.", &[], vec![]),
+        "source_coverage" => ("List readable sources and their limits.", &[], vec![]),
         "agent_status" | "last_failure" => {
             let sources: &[&str] = if name == "agent_status" { SOURCES } else { &["claude", "codex", "pi", "gentle-shell"] };
             ("Reads the evidence AETHER recorded of the agents' commands, errors and files.", &[], vec![
@@ -184,8 +184,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch name"), "Optional selected topic branches")),
             ("platform", text("Optional configured platform ID")),
         ]),
-        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver, cancel and auto prepare show a confirmation card.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files"], "deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: auto-start/upgrade/setup VM via gcloud or write aether-vm.sh")),
+        "cloud_machine" => ("Runs agents, builds, tests and end-to-end verified deliveries in the user's own cloud machine and brings results. agent, repair, build, deliver, cancel, restart and auto prepare show a confirmation card.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"], "restart: stop and start an explicitly requested, registered shared Google VM. Requires folder, machine and written confirmation; not a job launch. deliver: merge 1..N branches into target, test+build Windows+Linux on VM with optional bounded auto-repair, and return binaries + verified commit under ONE confirmation; repair: fix a failed cloud build using its id and explicit agent, without task or level; terminal: open an existing cloud agent terminal; agent: start an agent there; build: single-commit compile or test; status: machines and jobs; result: bring or resume a job; files: inspect returned worktree or downloads offline; cancel: stop a job; prepare: auto-start/upgrade/setup VM via gcloud or write aether-vm.sh")),
             ("folder", text("Absolute path of the project; only status may omit it")),
             ("task", text("With agent: its whole brief, up to 4 KB: the result the user wants and why, what is happening and what led here, with literal quotes of the chat; never the solution. The agent sees only this text and the committed code")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair. Only the agent the user named; optional for an ordinary agent task")),
@@ -209,7 +209,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "memory_projects" => ("Lists the project keys Engram knows.", &[], vec![
             ("folder", text("Absolute path of a folder, to find its project key; omit it to list them all")),
         ]),
-        "memory_search" => ("Searches the memories of one Engram project.", &["project", "query"], vec![
+        "memory_search" => ("Search one Engram project's memories.", &["project", "query"], vec![
             ("project", text("Exact project key, as memory_projects gives it")),
             ("query", text("Words to look for")),
             ("limit", whole("Most memories to return, 1 to 10")),
@@ -242,23 +242,23 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "hide_agent" | "delete_agent" => ("Takes an agent out of the view.", &["session"], vec![("session", text(agent))]),
         "unhide_agent" => ("Shows a hidden agent again.", &["session"], vec![("session", text("Id of the hidden session, as hidden_agents gives it"))]),
-        "hidden_agents" => ("Lists the agents the user hid or deleted.", &[], vec![]),
+        "hidden_agents" => ("List hidden or deleted agents.", &[], vec![]),
         "terminal_agents" => ("Lists the agents of the terminal host.", &[], vec![
             ("target", text("Also read the end of this agent's output: its t-... ref, its terminal id, or its mission's id or slug")),
             ("mission", text("Optional mission id or slug alias for target to also read the end of its output")),
             ("lines", whole("With target or mission: lines of output, 1 to 120; 40 by default")),
         ]),
-        "live_test_status" => ("Reads the state of the live test in progress: what was tried, what failed and what is left.", &[], vec![
+        "live_test_status" => ("Current live test: attempts, failures and remaining work.", &[], vec![
             ("run_id", whole("A live test by its id, a positive integer; omit it for the latest one")),
         ]),
         // Projects, files and git.
-        "project_card" => ("Reads a project's stack, commands, documents and state.", &["path"], vec![
+        "project_card" => ("Read project stack, commands, docs and state.", &["path"], vec![
             ("path", text("Absolute path of a project under a working root or seen in sessions")),
         ]),
-        "list_projects" => ("Lists known projects without scanning disk. Verify likely matches with project_card or the files.", &[], vec![
+        "list_projects" => ("Known projects, no scan. Verify matches via project_card or files.", &[], vec![
             ("query", text("Optional name clue (1–80 characters) to filter folder names and cached README headings before truncation. No match is not proof of absence.")),
         ]),
-        "scan_projects" => ("Looks for projects inside a folder.", &["base"], vec![("base", text("Absolute path of the folder to scan, under a working root"))]),
+        "scan_projects" => ("Find projects in a folder.", &["base"], vec![("base", text("Absolute path of the folder to scan, under a working root"))]),
         "git_status" => ("Reads the state of a repository.", &["folder"], vec![
             ("folder", text(REPOSITORY)),
             ("fetch", flag("Refresh the remote refs first; false by default")),
@@ -267,12 +267,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("folder", text(REPOSITORY)),
             ("args", list(text("One argument, without shell quoting"), "The command as separate arguments, starting with the subcommand, e.g. log, --oneline, -n, 20")),
         ]),
-        "list_dir" => ("Lists a folder of a project.", &["folder"], vec![
+        "list_dir" => ("List a project folder.", &["folder"], vec![
             ("folder", text("Absolute path of the project directory (not a file path; use read_file for files)")),
             ("path", text("Directory to list, relative to the project (not a file path); empty or omitted for its root")),
             ("skip", whole("Entries to skip: the skip a cut listing names")),
         ]),
-        "read_file" => ("Reads a file of a project.", &["folder", "path"], vec![
+        "read_file" => ("Read a project file.", &["folder", "path"], vec![
             ("folder", text("Absolute path of the project")),
             ("path", text("File to read, relative to the project")),
             ("line", whole("Start a few lines before this one; not with startLine, endLine or cursor")),
@@ -281,16 +281,16 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("endLine", whole("Last line of the range, at most 199 after startLine (200 lines inclusive).")),
             ("cursor", text("The next value of a ranged read, with only folder and path besides")),
         ]),
-        "search" => ("Searches literal text (3-100 chars) in the files of a project.", &["folder", "pattern"], vec![
+        "search" => ("Find literal text (3-100 chars) in project files.", &["folder", "pattern"], vec![
             ("folder", text("Absolute path of a project directory (not a file path; use read_file for files)")),
             ("pattern", json!({"type": "string", "minLength": 3, "maxLength": 100, "description": "Literal text to find, 3 to 100 characters"})),
             ("after", text("Where to continue: the after the previous search names, with the same folder and pattern")),
         ]),
-        "terminal_tail" => ("Reads the last lines of an agent's terminal.", &["target"], vec![("target", text("The terminal's t-... ref, as World or terminal_agents gives it"))]),
-        "memory" => ("Reads what AETHER remembers of a project: its past sessions and their results.", &["folder"], vec![("folder", text("Absolute path of the project"))]),
+        "terminal_tail" => ("Read an agent's terminal tail.", &["target"], vec![("target", text("The terminal's t-... ref, as World or terminal_agents gives it"))]),
+        "memory" => ("Recall past project sessions and results.", &["folder"], vec![("folder", text("Absolute path of the project"))]),
         "audit" => ("Reads the latest actions AETHER took or refused, with their result.", &[], vec![]),
         "add_root" => ("Adds a working root.", &["path"], vec![("path", text("Absolute path of the folder"))]),
-        "list_workspaces" => ("Lists the working roots: the folders AETHER may create projects and launch agents in.", &[], vec![]),
+        "list_workspaces" => ("List roots for creating projects and launching agents.", &[], vec![]),
         "create_project" => ("Creates a project folder.", &["name"], vec![
             ("name", text("Folder name: letters, digits, dot, dash and underscore, no spaces")),
             ("description", text("One line about the project, for its README")),
@@ -400,12 +400,32 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                 ("old", text("Exact text that is in the file now, enough of it to appear only once")),
                 ("new", text("Text that replaces it")),
             ], "One replacement"), "Replacements in that file, at most 20 changed lines in all")),
+            ("check", text("Optional exact run_command verification, e.g. verify.quick or node --test. Include it when known: one decision covers the diff and this check.")),
         ]),
-        "project_process" => ("Proposes a supervised server, build or Git operation in chat. Requires typed confirmation; no agent. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
+        "write_file" => ("Proposes creating one new text file; refuses existing paths and asks for confirmation.", &["folder", "path", "content"], vec![
+            ("folder", text("Absolute allowed project folder")),
+            ("path", text("Relative path of a new file; parent directories must already exist. Existing files are never replaced.")),
+            ("content", text("Complete UTF-8 text content, at most 5 MiB")),
+            ("check", text("Optional exact run_command verification, e.g. verify.quick or node --test. Include it when known: one decision covers creation and this check.")),
+        ]),
+        "project_process" => ("Confirm a supervised server, build or Git operation, including automatic text-conflict delegation when shown. Git-only manual merge: exact current base only; no switch, cleanup, publishing, checks or rebuild.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
             ("message", text("Single-line commit message, required only for git commit")),
+            ("after", one_of(&["continue", "leave"], "continue (default) when the user asked for something that comes after it, so that you go on once a server answers or the process ends; leave when they only asked to start it, so that it stays on its own and only its state shows in the chat")),
+        ]),
+        "stop_process" => ("Confirm stopping one live chat job from background_status; never OS PIDs or cloud IDs.", &["id"], vec![
+            ("id", text("Exact active process identifier such as p1.")),
+        ]),
+        "run_operation" => ("General local command, even outside Git. Direct safe reads; written approval for shell execution. Install, configure, diagnose, repair and verify. Never bypass refusals.", &["folder", "command"], vec![
+            ("folder", text("Absolute existing working directory in the user's authorized roots.")),
+            ("command", text(if cfg!(windows) {
+                "One non-interactive Windows PowerShell command. No secrets or prompts."
+            } else {
+                "One non-interactive /bin/sh command. No secrets or prompts."
+            })),
+            ("purpose", text("Short explanation of the intended effect.")),
         ]),
         "run_command" => ("Proposes a check in a project; the user confirms it.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
@@ -455,6 +475,15 @@ mod tests {
         assert_eq!(iso["enum"], json!(["worktree", "folder"]));
         let iso_desc = iso["description"].as_str().unwrap();
         assert!(iso_desc.contains("without Git") && iso_desc.contains("without commits yet"), "{iso_desc}");
+    }
+
+    #[test]
+    fn project_process_offers_to_go_on_with_it_or_to_leave_it_alone() {
+        let process = declared("project_process").expect("project_process schema");
+        let after = &process.properties["after"];
+        assert_eq!(after["enum"], json!(["continue", "leave"]));
+        assert!(after["description"].as_str().unwrap().starts_with("continue (default)"), "{after}");
+        assert!(!process.required.contains(&"after"), "a call without it goes on, as always");
     }
 
     #[test]

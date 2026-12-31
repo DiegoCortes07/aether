@@ -213,7 +213,7 @@ fn opencode_reports_a_second_disconnect_instead_of_suggesting_a_configuration_ch
 #[test]
 fn opencode_disconnect_after_a_refused_action_does_not_replay_it() {
     let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
-    c.r.aether.set_plan_mode(true);
+    c.r.aether.restrict_fixture(true);
     let reply = c.say("USE create_project CUT AFTER");
     assert!(reply.contains("antes de repetir una acción"), "{reply}");
     assert_eq!((c.prompts().len(), c.envelope.asked()), (1, 0));
@@ -290,12 +290,12 @@ fn an_acting_call_ends_the_turn_on_the_users_question_and_nothing_runs_before_th
 }
 
 #[test]
-fn plan_mode_refuses_an_acting_call_of_opencode() {
+fn read_only_host_refuses_an_acting_call_of_opencode() {
     let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
-    c.r.aether.set_plan_mode(true);
+    c.r.aether.restrict_fixture(true);
     assert_eq!(c.say("Please USE create_project now"), "Nothing found.");
     let seen = std::fs::read_to_string(c.tmp.0.join("seen")).expect("the model got an answer to its call");
-    assert!(seen.to_lowercase().contains("plan"), "{seen}");
+    assert!(seen.contains(crate::aether::READ_ONLY_REFUSAL), "{seen}");
     assert!(pending_op(&c.r).is_none() && cards(&c.r) == 0 && !project(&c.r, "nuevo").exists());
 }
 

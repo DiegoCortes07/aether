@@ -269,7 +269,7 @@ impl Aether {
         let gate = || -> Result<(), String> {
             if stop()
                 || self.stop.load(Ordering::SeqCst)
-                || self.plan_mode()
+                || self.read_only_host()
                 || crate::offline::enabled()
                 || now_ms() >= until
             {

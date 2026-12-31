@@ -145,7 +145,7 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 
 ### Preguntar por la interfaz y errores visibles
 
-En cada turno con una superficie reciente de la TUI, AETHER incluye una cabecera mínima `<ui_hint>` (vista actual, si hay error o bloqueo y transición reciente) y permite al modelo consultar el detalle bajo demanda mediante la herramienta de solo lectura `ui_read` (disponible también en `/plan`), sin depender de palabras clave concretas.
+En cada turno con una superficie reciente de la TUI, AETHER incluye una cabecera mínima `<ui_hint>` (vista actual, si hay error o bloqueo y transición reciente) y permite al modelo consultar el detalle bajo demanda mediante la herramienta de solo lectura `ui_read`, sin depender de palabras clave concretas.
 
 `ui_read` devuelve la última superficie pintada en esa conversación —vista (`Radar`, `mission`, `Changes`, `editor`, `integration status`, `terminal view`, `live test`, `detail sheet`, `inspector agent`, `inspector memory`, `inbox`, `modal`, `code viewer`, `handoff`), foco, estado, bloqueo, controles visibles, diagnósticos del chat (`error`, aviso de cabecera, rechazo de despacho, progreso de integración, opciones o tarjeta de confirmación abierta), antigüedad (`ageMs`) y transiciones recientes— marcada siempre como dato no confiable (`untrusted: true`, `not_authorization: true`). Si no hay datos frescos (más de 30 s), si la selección es ambigua o si pertenece a otra conversación, `ui_read` devuelve `"state": "sin datos"` sin etiquetas para que el modelo pregunte en vez de inventar.
 

@@ -52,8 +52,8 @@ impl Panel {
                 };
                 if self.busy() {
                     self.note = Some(BUSY_NOTE.into());
-                } else if self.plan_mode() || backend.aether.plan_mode() || self.question_waits() {
-                    self.note = Some("Exit plan mode and resolve pending questions first.".into());
+                } else if self.question_waits() {
+                    self.note = Some("Resolve pending questions first.".into());
                 } else if self.set_provider_model(route.engine, route.model) {
                     // The picker clears the chat override, which also revokes the preview and lease.
                     let saved = self.note.take().unwrap_or_default();

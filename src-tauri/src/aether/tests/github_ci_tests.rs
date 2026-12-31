@@ -15,13 +15,13 @@ fn result(outcome: ToolOutcome) -> String { match outcome { ToolOutcome::Result(
 fn gh_calls(b: &Build2) -> Vec<String> { b.cmds.calls().into_iter().filter(|c| c.starts_with("gh ")).collect() }
 
 #[test]
-fn both_tools_are_read_only_and_plan_mode_lets_them_run() {
+fn both_tools_are_read_only_and_read_only_host_lets_them_run() {
     for name in ["pr_status", "ci_failure_log"] { assert!(READ_ONLY_TOOLS.contains(&name), "{name}"); }
     let b = build(vec![], none());
     let folder = arrange(&b, "gh pr list", "[]");
-    b.aether.set_plan_mode(true);
+    b.aether.restrict_fixture(true);
     let text = result(tool(&b, "pr_status", serde_json::json!({"folder": folder})));
-    assert!(!text.starts_with(PLAN_REFUSAL) && text.contains("\"state\":\"available\""), "{text}");
+    assert!(!text.starts_with(READ_ONLY_REFUSAL) && text.contains("\"state\":\"available\""), "{text}");
 }
 
 #[test]

@@ -5,20 +5,35 @@
 mod tests;
 
 use super::{quota, AgentNode};
+use crate::private_state::read_tail;
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde_json::{json, Value};
 
 const MAX_CHARS: usize = 6000;
+/// Of what a failed agent wrote to its error output: the end, where the reason is.
+const ERROR_BYTES: usize = 4096;
 
 pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str) -> Result<Value, String> {
     if !super::valid_identity(run, attempt, epoch, spec_sha) { return Err("invalid agent identity".into()); }
     let (status, spec) = { let _guard = node.guard()?; node.checked(run, Some(spec_sha), false)? };
     if !matches!(status.state.as_str(), "ended" | "waiting" | "suspended") { return Err("agent has not stopped".into()); }
-    let tail = quota::final_tail(&node.run_dir(run, attempt).join("agent.log")).map_err(|()| "agent log unavailable")?;
-    let (text, failed) = last_words(&spec.profile, &tail).unwrap_or_default();
+    let dir = node.run_dir(run, attempt);
+    let tail = quota::final_tail(&dir.join("agent.log")).map_err(|()| "agent log unavailable")?;
+    let mut words = last_words(&spec.profile, &tail);
+    // What it said before it fell is no reason: one that no event tells is in its error output.
+    if status.reason.as_deref() == Some("agent_failed") && !matches!(words, Some((_, true))) {
+        words = complaint(&dir.join(super::ERRORS)).or(words);
+    }
+    let (text, failed) = words.unwrap_or_default();
     let (text, cut) = plain(&text);
     Ok(json!({"run": status.run, "attempt": status.attempt, "epoch": status.epoch, "spec_sha": status.spec_sha,
         "text": text, "failed": failed, "cut": cut}))
+}
+
+/// The end of an error output. None of an attempt that an older node ran, which kept none.
+fn complaint(path: &std::path::Path) -> Option<(String, bool)> {
+    let (tail, _) = read_tail(path, ERROR_BYTES).ok()?;
+    said(&json!(String::from_utf8_lossy(&tail)), true)
 }
 
 /// The closing message, and whether it is an error of the provider instead of an answer.

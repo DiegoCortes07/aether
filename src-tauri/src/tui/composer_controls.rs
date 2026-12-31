@@ -2,15 +2,14 @@
 //! what sends it, the model and the effort that will answer.
 //!
 //! Each control wears the theme's own pieces (chat-mejoras S1): a key cap for what is a key (`+`, `↵`), a quiet pill
-//! for a state that is chosen here (the mode, the context, the model), a lavender pill for the effort and the amber
-//! badge of the HUD while plan mode is on. A control's cells are its whole run, the blank cells that set it apart from
+//! for a state that is chosen here (the context, the model), a lavender pill for the effort. A control's cells are its whole run, the blank cells that set it apart from
 //! its neighbours included, so two pills never touch and a click between them still lands on one.
 use super::*;
 use crate::aether::computer::{Indicator, STOP_KEY};
 use crate::aether::pilot::Mark;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Control { Attach, Model, Effort, Mode, Computer, Context, Queue, Send }
+pub(super) enum Control { Attach, Model, Effort, Computer, Context, Queue, Send }
 
 /// A blank cell of the edge, between two controls.
 fn gap() -> Span<'static> {
@@ -34,11 +33,6 @@ fn attach(wide: bool) -> Vec<Span<'static>> {
     if wide { spans.push(Span::styled(" Adjuntar", Style::new().fg(theme::MUTED).bg(universe::NIGHT))); }
     spans.push(gap());
     spans
-}
-
-/// The mode in force: the HUD's own amber badge while AETHER may only read, a quiet pill while it may act.
-fn mode(plan: bool) -> Vec<Span<'static>> {
-    vec![gap(), if plan { theme::badge("PLAN", theme::AMBER) } else { quiet_pill("Ejecución") }, gap()]
 }
 
 /// What sends the message: the word and its key, or the key alone on a narrow edge.
@@ -110,8 +104,6 @@ fn controls(area: Rect, panel: &Panel, active: Option<Indicator>) -> Vec<(Rect, 
     }
     if let Some(indicator) = active {
         left.insert(0, (Control::Computer, badge(indicator, badge_room)));
-    } else {
-        left.push((Control::Mode, if bare && !panel.plan_mode() { word("Ejecución", theme::MUTED) } else { mode(panel.plan_mode()) }));
     }
     left.retain(|(_, look)| fits(look));
 
@@ -169,7 +161,6 @@ pub(super) fn click(area: Rect, at: Position, panel: &mut Panel, state: &mut Sta
         }
         Control::Model => Action::Command("model".into()),
         Control::Effort => Action::Command("effort".into()),
-        Control::Mode => Action::TogglePlan,
         Control::Computer => Action::Command("computer status".into()),
         Control::Context => Action::Command("context".into()),
         Control::Queue if state.input.is_empty() => Action::Unqueue,
@@ -225,7 +216,7 @@ mod tests {
             assert_eq!(all.last().map(|(_, kind, _)| *kind), Some(Control::Send), "{width}");
             if width < 50 { continue; }
             let kinds: Vec<_> = all.iter().map(|(_, kind, _)| *kind).collect();
-            assert_eq!(kinds[..2], [Control::Attach, Control::Mode], "{width}");
+            assert_eq!(kinds[0], Control::Attach, "{width}");
             assert_eq!(kinds[kinds.len() - 2..], [Control::Model, Control::Send], "{width}");
             assert_eq!(all[all.len() - 2].0.right(), all[all.len() - 1].0.x, "{width}: side by side");
         }
@@ -256,22 +247,21 @@ mod tests {
     }
     /// chat-mejoras S1: the controls wear the theme's pieces, and two pills never share an edge.
     #[test]
-    fn the_controls_wear_key_caps_pills_and_the_plan_badge() {
+    fn the_controls_keep_their_pills_without_a_mode_toggle() {
         let cap = theme::key("+").style;
         assert_eq!(attach(true).iter().map(|span| span.content.as_ref()).collect::<String>(), "  +  Adjuntar ");
         assert_eq!(attach(true)[1].style, cap);
         assert_eq!(attach(false).iter().map(|span| span.content.as_ref()).collect::<String>(), "  +  ");
-        let acting = mode(false);
-        assert_eq!((acting[1].content.as_ref(), acting[1].style.bg, acting[1].style.fg), (" Ejecución ", Some(theme::PILL_BG), Some(theme::NEUTRAL)));
-        let planning = mode(true);
-        assert_eq!((planning[1].content.as_ref(), planning[1].style.bg), (" PLAN ", Some(theme::AMBER)));
         let sending = send(true);
         assert_eq!(sending.iter().map(|span| span.content.as_ref()).collect::<String>(), " Enviar  ↵  ");
         assert_eq!((sending[1].style.fg, sending[2].style), (Some(theme::CYAN), theme::key("↵").style));
         assert_eq!(send(false), vec![theme::key("↵")]);
         // On the edge itself: every control starts and ends on the night, but the two halves of who answers.
         let panel = Panel::no_session();
-        for (_, kind, look) in items(Rect::new(0, 0, 120, 3), &panel) {
+        let controls = items(Rect::new(0, 0, 120, 3), &panel);
+        let text = controls.iter().flat_map(|(_, _, look)| look).map(|span| span.content.as_ref()).collect::<String>();
+        assert!(!text.contains("PLAN") && !text.contains("Ejecución"), "the removed mode is not advertised: {text}");
+        for (_, kind, look) in controls {
             assert_eq!(look.first().and_then(|span| span.style.bg), Some(universe::NIGHT), "{kind:?}");
             if kind != Control::Model { assert_eq!(look.last().and_then(|span| span.style.bg), Some(universe::NIGHT), "{kind:?}"); }
         }

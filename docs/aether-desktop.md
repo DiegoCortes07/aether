@@ -64,7 +64,7 @@ Si Aether no reconoce que hablas del computador, empieza por ahí («usa mi comp
 | `/computer pausa` y `/computer sigue` | Lo deja quieto y lo reanuda. |
 | `/computer off` | Cierra el control. |
 
-El control también se cierra solo cuando se acaba el tiempo, tras 10 minutos sin usarse (dos si lo abriste para una sola tarea), al entrar en modo plan o si algo falla.
+El control también se cierra solo cuando se acaba el tiempo, tras 10 minutos sin usarse (dos si lo abriste para una sola tarea) o si algo falla.
 
 ## Lo que te pregunta antes
 

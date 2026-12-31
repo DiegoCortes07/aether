@@ -1,6 +1,6 @@
 //! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
 use super::super::*;
-use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT};
+use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT, TURN_TOOLS};
 use crate::assistant::{Limits, Provider, ProviderReply};
 use crate::persistence::Memory;
 use serde_json::{json, Value};
@@ -8,10 +8,13 @@ use std::time::Instant;
 
 mod ask_user;
 mod codex_continuity;
+mod console;
 mod message_calls;
 mod several_agents;
 mod opencode;
+mod promises;
 mod source_eval;
+mod wakes;
 
 struct Quiet;
 
@@ -583,7 +586,7 @@ fn native_session_refreshes_on_effective_authority_changes_beyond_edits() {
     }, 1).unwrap();
     r.aether.say("different permissions").unwrap();
     r.aether.say("same permissions").unwrap();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     r.aether.say("plan only").unwrap();
     let calls = saved.0.lock().unwrap();
     assert_eq!(calls.len(), 4);
@@ -675,7 +678,7 @@ fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
-        continuing: false, sent_on: None, max_turns: NATIVE_MAX_TURNS,
+        continuing: false, mending: None, sent_on: None, max_turns: NATIVE_MAX_TURNS,
     }
 }
 
@@ -757,7 +760,7 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
     AssistantError::new("cancelled", "cancelado")
 }
 
-fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["ask_user", "offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
+fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !TURN_TOOLS.contains(&name) }
 
 #[test]
 fn engine_feedback_reports_native_terminal_errors_even_without_partial_answers() {
@@ -1110,7 +1113,7 @@ fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_t
     r.aether.bind_conversation("tui");
     for (on, plan, offered) in [(false, false, 2), (true, false, 2), (true, true, 0)] {
         r.aether.set_edits_enabled(on).unwrap();
-        r.aether.set_plan_mode(plan);
+        r.aether.restrict_fixture(plan);
         r.aether.say("revisa el proyecto").unwrap();
         let (listed, said) = seen.lock().unwrap().pop().unwrap();
         assert_eq!(listed, offered, "edits {on}, plan {plan}");
@@ -1138,7 +1141,7 @@ fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
             assert!(!failed && rec.contains("\"ok\":true"), "{rec}");
             answer("Objetivo registrado.")
         } else {
-            assert!(!names.iter().any(|name| name == "purpose_record"), "plan mode must hide purpose_record");
+            assert!(!names.iter().any(|name| name == "purpose_record"), "read-only access must hide purpose_record");
             let (evidence, failed) = mcp.call("purpose_read", json!({"query":"vm"}));
             assert!(!failed && evidence.contains("entorno de salvia"), "{evidence}");
             answer("Solicitud leída.")
@@ -1148,14 +1151,14 @@ fn purpose_reads_use_the_live_chat_scope_on_the_native_bridge_too() {
     r.aether.bind_conversation("tui");
     r.aether.say("Quiero configurar la VM del entorno de salvia").unwrap();
     r.aether.new_conversation().unwrap();
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let reply = r.aether.say("¿Cómo queda la VM?").unwrap().reply;
     assert!(reply.contains("Solicitud leída."), "{reply}");
     assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode_lists_more() {
+fn read_only_host_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode_lists_more() {
     let r = rig(true);
     let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (a tool of this turn's own sections)\n";
     let listed = Arc::new(Mutex::new(Vec::new()));
@@ -1164,7 +1167,7 @@ fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode
     let fake = Fake::new(move |mcp, _, _| {
         let mut all = sink.lock().unwrap();
         all.push(mcp.names());
-        aether.set_plan_mode(true);
+        aether.restrict_fixture(true);
         all.push(mcp.names());
         answer("listo")
     });
@@ -1189,12 +1192,13 @@ fn plan_mode_lists_only_read_only_tools_and_the_effect_free_ones_and_normal_mode
         .collect();
     assert!(expected_read_only.iter().all(|t| normal.iter().any(|n| n == t)));
     let mut expected: Vec<String> = expected_read_only.into_iter()
-        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into()])
+        // `wait_for` is not among them: no terminal reads this chat, so nothing would open the turn it promises.
+        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into(), "background_status".into()])
         .collect();
     let mut got = plan.clone();
     expected.sort();
     got.sort();
-    assert_eq!(got, expected, "plan mode: only active read-only and effect-free tools are exposed");
+    assert_eq!(got, expected, "read-only access: only active read-only and effect-free tools are exposed");
     assert!(!plan.iter().any(|n| n == "zz_extra_tool"));
 }
 
@@ -1219,8 +1223,8 @@ fn tools_list_filters_inactive_subsystems_and_preserves_prefix_when_volatile_or_
     let mut req = input("revisa el PR", extra);
     req.has_image_guide = true;
     r.aether.native_turn(&req, &fake).unwrap();
-    // 4. Plan mode with `pr_status` in extra keeps `pr_status` with real schema and omits mutating tools.
-    r.aether.set_plan_mode(true);
+    // 4. Read-only access with `pr_status` in extra keeps `pr_status` with real schema and omits mutating tools.
+    r.aether.restrict_fixture(true);
     r.aether.native_turn(&req, &fake).unwrap();
 
     let lists = listed.lock().unwrap();
@@ -1275,18 +1279,18 @@ fn a_plan_toggle_during_the_turn_notifies_once_refreshes_the_list_and_acting_cal
     let fake = Fake::new(move |mcp, _, _| {
         assert!(!mcp.names().is_empty());
         // Plan on: the next response is preceded by exactly one notification.
-        aether.set_plan_mode(true);
+        aether.restrict_fixture(true);
         let out = mcp.list();
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| !is_mutating(t["name"].as_str().unwrap())));
         assert_eq!(mcp.list().len(), 1, "once");
         let (text, is_error) = mcp.call("message_agent", json!({"target": "t-1", "text": "hola"}));
-        assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(is_error && text == format!("refused: {READ_ONLY_REFUSAL}"), "{text}");
         assert!(memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"), "nothing was dispatched");
         assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
         // A toggle between a list and the next call is announced before that call's answer.
-        aether.set_plan_mode(false);
+        aether.restrict_fixture(false);
         let out = mcp.rpc("tools/call", json!({"name": "list_workspaces", "arguments": {}}));
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0]["method"], "notifications/tools/list_changed");
@@ -1861,25 +1865,25 @@ fn a_max_danger_op_needs_the_exact_phrase_typed_by_the_user_exactly_as_in_the_en
 }
 
 #[test]
-fn plan_mode_is_the_second_guard_a_listed_acting_tool_called_after_the_toggle_is_refused_by_dispatch_call() {
+fn read_only_host_is_the_second_guard_a_listed_acting_tool_called_after_the_toggle_is_refused_by_dispatch_call() {
     let r = rig(true);
     add_root(&r);
     let before = acted(&r);
     let (aether, args) = (r.aether.clone(), new_project(&r, "nuevo"));
     let fake = Fake::new(move |mcp, cancel, _| {
         assert!(mcp.names().iter().any(|n| n == "create_project"), "the model was shown the tool");
-        aether.set_plan_mode(true);
+        aether.restrict_fixture(true);
         let out = mcp.list();
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| !is_mutating(t["name"].as_str().unwrap())), "tools/list after the toggle lists no acting tool");
         let (text, is_error) = mcp.call("create_project", args.clone());
-        assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(is_error && text == format!("refused: {READ_ONLY_REFUSAL}"), "{text}");
         assert!(!cancel.load(Ordering::SeqCst), "a refusal does not end the turn");
-        answer("Estamos en modo plan.")
+        answer("Estamos en un servicio de solo lectura.")
     });
     let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
-    r.aether.set_plan_mode(false);
-    assert!(text.starts_with("Estamos en modo plan."), "{text}");
+    r.aether.restrict_fixture(false);
+    assert!(text.starts_with("Estamos en un servicio de solo lectura."), "{text}");
     assert!(pending_op(&r).is_none() && r.aether.question_expires().is_none(), "no Pending");
     assert_eq!((cards(&r), tool_starts(&r)), (0, 0));
     assert_eq!(acted(&r), before, "no waiting row");
@@ -2696,7 +2700,7 @@ fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
     let (r, saved) = saved_chat();
     r.aether.say("first short request").unwrap();
     r.aether.say("next short request").unwrap();
-    r.aether.plan.store(true, Ordering::SeqCst);
+    r.aether.restrict_fixture(true);
     r.aether.say("describe the plan").unwrap();
     let calls = saved.0.lock().unwrap();
     assert!(calls[1].0.is_some(), "the second message reused a clean cursor");
@@ -2726,7 +2730,7 @@ fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let system = fake.seen().system;
     let expected = native_tools::turn_rules_for_capabilities(
         "claude",
-        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+        native_tools::RuleCapabilities { read_only: false, engram: false, web: true, purposes: false, ui: false },
     );
     assert_eq!(system, format!("{}\n{expected}", crate::assistant::INFERENCE_MARKER));
     assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
@@ -2748,7 +2752,7 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let normal = fake.seen();
     let expected_normal = native_tools::turn_rules_for_capabilities(
         "agy",
-        native_tools::RuleCapabilities { plan: false, engram: false, web: true, purposes: false, ui: false },
+        native_tools::RuleCapabilities { read_only: false, engram: false, web: true, purposes: false, ui: false },
     );
     assert_eq!(normal.system, format!("{}\n{expected_normal}", crate::assistant::INFERENCE_MARKER));
     assert!(normal.prompt.contains("Active tools: "), "keeps disclosure header");
@@ -2758,18 +2762,18 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     assert!(normal.prompt.contains("Tool schemas (required params marked *"), "appends inline schemas");
     assert!(normal.prompt.contains("- search(folder*:str, pattern*:str") && normal.prompt.contains("- stop_agent(target:str, targets:str[])"), "{}", normal.prompt);
 
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     r.aether.say("describe el plan").unwrap();
     let plan = fake.seen();
     let expected_plan = native_tools::turn_rules_for_capabilities(
         "agy",
-        native_tools::RuleCapabilities { plan: true, engram: false, web: false, purposes: false, ui: false },
+        native_tools::RuleCapabilities { read_only: true, engram: false, web: false, purposes: false, ui: false },
     );
     assert_eq!(plan.system, format!("{}\n{expected_plan}", crate::assistant::INFERENCE_MARKER));
-    assert!(plan.system.len() + 11_500 < normal.system.len(), "plan mode must substantially shrink system rules: {} -> {}", normal.system.len(), plan.system.len());
-    assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "plan mode removes mutating schemas");
+    assert!(plan.system.len() + 11_500 < normal.system.len(), "read-only access must substantially shrink system rules: {} -> {}", normal.system.len(), plan.system.len());
+    assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "read-only access removes mutating schemas");
     assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
-    assert!(plan.prompt.contains("PLAN MODE IS ON") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));
+    assert!(plan.prompt.contains("Read-only service:") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));
     assert!(!plan.prompt.contains("- memory_search(") && plan.prompt.contains("- memory_status("));
 }
 

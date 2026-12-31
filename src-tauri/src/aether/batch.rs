@@ -171,7 +171,7 @@ impl Aether {
         COLLECT.set(Some(Vec::new()));
         let _cleanup = Collection(self);
         for (i, call) in calls.iter().enumerate() {
-            if self.stop.load(Ordering::SeqCst) || self.plan_mode() { return self.refuse(TOOL, "lote cancelado"); }
+            if self.stop.load(Ordering::SeqCst) || self.read_only_host() { return self.refuse(TOOL, "lote cancelado"); }
             let result = plan(call);
             let prepared = COLLECT.with_borrow(|rows| rows.as_ref()
                 .is_some_and(|v| v.len() == i + 1 && v[i].job.answers(&call.tool)));
@@ -215,7 +215,7 @@ impl Aether {
             self.ask_text(&format!("realizar estas {summary}"), &danger)
         };
         if question.chars().count() > 45_000 { return self.refuse(TOOL, "el lote no cabe completo; elige menos acciones"); }
-        if self.stop.load(Ordering::SeqCst) || self.plan_mode() { return self.refuse(TOOL, "lote cancelado"); }
+        if self.stop.load(Ordering::SeqCst) || self.read_only_host() { return self.refuse(TOOL, "lote cancelado"); }
         let batch = Batch { id: uuid::Uuid::new_v4().to_string(), summary: summary.clone(), danger: danger.clone(),
             expires_at, items: COLLECT.take().unwrap() };
         *self.pending.lock().unwrap() = Some(Pending::Batch(batch));
@@ -239,7 +239,7 @@ impl Aether {
         *ran = true;
         for (i, item) in batch.items.into_iter().enumerate() {
             let mut done = false;
-            let result = if self.stop.load(Ordering::SeqCst) || self.plan_mode() {
+            let result = if self.stop.load(Ordering::SeqCst) || self.read_only_host() {
                 if let Job::Pending(p) = &item.job { self.discard_prepared(p); }
                 "Omitida: se detuvo el lote.".into()
             } else {

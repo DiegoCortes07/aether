@@ -22,7 +22,7 @@ Registra el equipo como `google`, no como `own`. Si la misma huella de servidor 
 3. Con la revisión actual de `/gasto manual lista`, usa `/gasto manual vincular taller 2 lab`. Revisa el host, puerto, clave pública y usuario antes de copiar su confirmación. Para los agentes, vincula también el alias de la otra cuenta.
 4. Antes de proponer trabajo deja margen para todo el permiso: **2 h 45 min** para una compilación, **4 h 15 min** para un agente o **45 min** para un envío Git. Una revisión posterior o un nuevo sondeo invalidan el vínculo: repite el paso 3 y prepara otra propuesta. Si la revisión cambió durante un envío, cierra su seguimiento antes de preparar otro.
 
-Esta comprobación local no reserva dinero, no consulta la cuenta ni programa el apagado. **La parada y su comprobación siguen a tu cargo.** Una revisión cerrada o vencida no impide consultar, cancelar o recoger resultados de intentos ya autorizados; siguen aplicándose la identidad y los permisos del proyecto. [Registro y límites de gasto](spending.md).
+Esta comprobación local no reserva dinero, no consulta la cuenta ni programa el apagado. **La parada y su comprobación siguen a tu cargo.** En el flujo de lanzamiento automático, una confirmación aparte puede detener e iniciar una VM GCE compartida únicamente cuando se identifican de forma única la instancia y todas sus cuentas, y no hay un trabajo o envío pendiente. Esa confirmación no autoriza el trabajo: Aether vuelve a comprobar SSH, los pins y el plazo, y después pide la aprobación normal de lanzamiento. [Registro y límites de gasto](spending.md).
 
 ## Cuentas y roles
 

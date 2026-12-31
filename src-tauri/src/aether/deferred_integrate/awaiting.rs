@@ -250,18 +250,10 @@ impl Sight {
             || self.terminals.iter().any(|t| (t.id == hosted || inside(folder, &t.cwd)) && ran(t, &row.id))
     }
 
-    /// What the closed turn of `session` left running. Nothing records the end of a background process, so it stops
-    /// counting once its agent declares the work done, or a good while later.
+    /// What the closed turn of `session` left running.
     fn left(&self, session: &str) -> Option<Waits> {
-        let mut left = waits::pending(&self.events, session, self.now);
-        let recent = self.rows.iter().any(|row| row.id == session && self.now.saturating_sub(row.last_ts) <= LIVE_WINDOW_MS);
-        if !recent || self.closing(session).is_some_and(AgentEvent::declares_task_done) { left.processes = 0; }
-        left.any().then_some(left)
-    }
-
-    /// The last thing the agent of `session` said.
-    fn closing(&self, session: &str) -> Option<&AgentEvent> {
-        self.events.iter().filter(|e| e.session_id == session && e.kind == Kind::Message && e.actor_id.is_none()).max_by_key(|e| e.ts)
+        let last_ts = self.rows.iter().find(|row| row.id == session).map_or(0, |row| row.last_ts);
+        Some(waits::unfinished(&self.events, session, last_ts, self.now)).filter(Waits::any)
     }
 
     /// The agent that worked last in the worktree of `who`.
@@ -283,7 +275,7 @@ impl Sight {
 
     /// When the agent of `who` closed saying its branch is not ready, and how that is told.
     fn not_ready(&self, who: &Expected, hosted: &str) -> Option<(u64, String)> {
-        let closing = self.closing(&self.last(who, hosted)?.id)?;
+        let closing = waits::closing(&self.events, &self.last(who, hosted)?.id)?;
         let missing = closing.declares_not_ready()?;
         let missing = if missing.is_empty() { String::new() } else { format!(": {}", clean(&redact(missing), 200)) };
         Some((closing.ts, format!("El agente de «{}» dice que su rama no está lista{missing}.", who.slug)))
@@ -382,7 +374,7 @@ pub(super) fn left_before(item: &DeferredIntegration, missions: &[Mission], sigh
             "error" if mission.is_none_or(|m| m.failed.is_none()) => "se detuvo por un error",
             _ => return None,
         };
-        let done = sight.closing(&last.id).is_some_and(AgentEvent::declares_task_done);
+        let done = waits::closing(&sight.events, &last.id).is_some_and(AgentEvent::declares_task_done);
         (!done).then(|| format!("El agente de «{}» {how}: su rama entra como está.", who.slug))
     }).collect()
 }
@@ -403,7 +395,7 @@ impl Aether {
     pub(super) fn tell_holding(&self, item: &DeferredIntegration, holding: &[Holding]) {
         let long_ms = self.settle.lock().unwrap().idle_ms.saturating_mul(LONG_SILENCES);
         for (key, said) in holding.iter().filter_map(|held| held.notice(long_ms)) {
-            if self.scheduled.first_time(&item.id, key) { self.say_deferred(format!("Integración diferida {}: {said}", item.id)); }
+            if self.scheduled.first_time(&item.id, key) { self.say_deferred(item.origin.as_ref(), format!("Integración diferida {}: {said}", item.id)); }
         }
     }
 }

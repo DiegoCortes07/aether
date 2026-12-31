@@ -6,7 +6,7 @@
 //! The launches were approved once by the pipeline's single confirmation; each is audited (`pipeline_step_launch`)
 //! and none ever pushes or merges. Every transition is stored before anything else happens.
 use std::path::Path;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -15,14 +15,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::{self as pl, Gate, MissionPipeline, PipelineStatus, PipelineStep, StepStatus, WorktreeMode, TASK_CHARS};
 use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motive};
 use crate::aether::dispatch::worktree::{self, Plan};
+use crate::aether::waits::Origin;
 use crate::aether::workspace::Runner;
-use crate::aether::{record_turn, Aether, AetherEvent};
+use crate::aether::Aether;
 use crate::assistant::actions::launch;
 use crate::assistant::{clean, norm};
 use crate::persistence::{AuditEntry, Memory};
 
 /// Checks a worktree with the quick verification: `Err` says why it does not pass.
 pub(in crate::aether) type Verify = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+/// By pipeline: the chat that confirmed it and, only while it runs, what brings the model back there.
+type Chats = BTreeMap<String, (Option<String>, Option<Origin>)>;
 
 const ORIGIN: &str = "coordinator";
 const LAUNCH_AUDIT: &str = "pipeline_step_launch";
@@ -40,10 +44,11 @@ pub(in crate::aether) struct State {
     /// `waiting_gate` (claimed), so a tick leaves it alone until the outcome is stored.
     verifying: Mutex<BTreeSet<(String, String)>>,
     verify: Mutex<Verify>,
+    chats: Mutex<Chats>,
 }
 
 impl Default for State {
-    fn default() -> Self { State { tick_lock: Mutex::new(()), verifying: Mutex::new(BTreeSet::new()), verify: Mutex::new(Arc::new(quick_verify)) } }
+    fn default() -> Self { State { tick_lock: Mutex::new(()), verifying: Mutex::new(BTreeSet::new()), verify: Mutex::new(Arc::new(quick_verify)), chats: Mutex::default() } }
 }
 
 impl State {
@@ -63,6 +68,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::aether) fn set_verify(&self, verify: Verify) { *self.verify.lock().unwrap_or_else(PoisonError::into_inner) = verify; }
     fn verify(&self) -> Verify { self.verify.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+    pub(super) fn chats(&self) -> MutexGuard<'_, Chats> { self.chats.lock().unwrap_or_else(PoisonError::into_inner) }
 }
 
 /// `aether-worktrees verify --quick`, in-process like `worktrees_integrate`. Nothing to run is never a pass.
@@ -168,18 +174,18 @@ impl Aether {
             Verdict::Done => pl::mark_done(p, id),
         };
         if applied.is_err() || !self.save(memory, p) { return false; }
-        self.announce(p, matches!(verdict, Verdict::Done));
+        self.announce(p, matches!(verdict, Verdict::Done), mission.discarded || mission.stopped_by_user());
         true
     }
 
-    /// What a stored outcome says to the user: the pipeline completed, or paused and why.
-    fn announce(&self, p: &MissionPipeline, step_done: bool) {
+    /// What a stored outcome says to the user: the pipeline completed, or paused and why. `theirs`: as in `end_pipeline`.
+    fn announce(&self, p: &MissionPipeline, step_done: bool, theirs: bool) {
         match p.status {
-            PipelineStatus::Completed if step_done => self.say_pipeline(format!("Pipeline {} completado: todos sus pasos terminaron con árbol limpio y commits. No hice push ni merge: eso sigue siendo una confirmación aparte.", p.id)),
-            PipelineStatus::Paused if !step_done => self.say_pipeline(format!(
+            PipelineStatus::Completed if step_done => self.end_pipeline(&p.id, format!("Pipeline {} completado: todos sus pasos terminaron con árbol limpio y commits. No hice push ni merge: eso sigue siendo una confirmación aparte.", p.id), theirs),
+            PipelineStatus::Paused if !step_done => self.end_pipeline(&p.id, format!(
                 "Pipeline {} en pausa: {}. No lancé los pasos que dependen de él; no hice push ni merge.",
                 p.id, p.pause_reason.as_deref().unwrap_or("paso detenido"),
-            )),
+            ), theirs),
             _ => {}
         }
     }
@@ -201,7 +207,7 @@ impl Aether {
         if let Err(why) = started {
             self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
             if pl::mark_failed(p, id, &why).is_err() || !self.save(memory, p) { return false; }
-            self.announce(p, false);
+            self.announce(p, false, false);
         }
         true
     }
@@ -237,7 +243,7 @@ impl Aether {
             };
             if applied.is_err() || !self.save(&memory, &p) { continue; }
             let failed = p.step(&key.1).is_some_and(|s| s.status == StepStatus::Failed);
-            self.announce(&p, !failed);
+            self.announce(&p, !failed, false);
             if p.status == PipelineStatus::Running {
                 let missions = self.missions.lock().unwrap().clone();
                 self.launch_ready(&memory, &mut p, &missions, epoch);
@@ -279,7 +285,7 @@ impl Aether {
             let gate = self.budget_gate_missions(Path::new(&p.repo), &parents, false);
             if let Some(why) = gate.exceeded {
                 if pl::pause_for(p, &why, pl::PauseCause::Budget).is_ok() && self.save(memory, p) {
-                    self.say_pipeline(format!("Pipeline {} en pausa: {}. No lancé el paso «{id}»; ajusta el tope o reanuda.", p.id, p.pause_reason.as_deref().unwrap_or("presupuesto agotado")));
+                    self.end_pipeline(&p.id, format!("Pipeline {} en pausa: {}. No lancé el paso «{id}»; ajusta el tope o reanuda.", p.id, p.pause_reason.as_deref().unwrap_or("presupuesto agotado")), false);
                 }
                 return;
             }
@@ -293,11 +299,13 @@ impl Aether {
                 Ok(false) | Err(_) => return,
             }
             let step = p.step(&id).cloned().expect("ready step exists");
-            match self.launch_step(memory, p, &step, &mission_id, missions) {
-                Ok(()) => self.say_pipeline(format!("Pipeline {}: lancé el paso «{id}» con {}. No haré push ni merge.", p.id, step.program)),
+            // For the chat that confirmed the pipeline, whichever one is open by now.
+            let asked = self.pipelines.chats().get(&p.id).and_then(|(_, origin)| origin.clone());
+            match Aether::acting_for(asked, || self.launch_step(memory, p, &step, &mission_id, missions)) {
+                Ok(()) => self.say_pipeline(&p.id, format!("Pipeline {}: lancé el paso «{id}» con {}. No haré push ni merge.", p.id, step.program)),
                 Err(why) => {
                     if pl::mark_failed(p, &id, &why).is_ok() && self.save(memory, p) {
-                        self.say_pipeline(format!("Pipeline {} en pausa: {}. No hice push ni merge.", p.id, p.pause_reason.as_deref().unwrap_or("no pude lanzar un paso")));
+                        self.end_pipeline(&p.id, format!("Pipeline {} en pausa: {}. No hice push ni merge.", p.id, p.pause_reason.as_deref().unwrap_or("no pude lanzar un paso")), false);
                     }
                     return;
                 }
@@ -398,10 +406,35 @@ impl Aether {
 
     fn save(&self, memory: &Memory, p: &MissionPipeline) -> bool { memory.pipeline_update(p, ORIGIN, crate::collector::now_ms()).is_ok() }
 
-    fn say_pipeline(&self, text: String) {
-        let conversation = self.conversation_key();
-        if let Some(mem) = self.assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, crate::collector::now_ms()); }
-        (self.sink)(&AetherEvent::Say { text, is_final: true });
+    /// The chat that confirms a pipeline is where it speaks from now on and, for as long as it runs, where it brings the
+    /// model back. Called inside that turn, before anything is launched.
+    pub(super) fn bind_pipeline(&self, p: &MissionPipeline) {
+        let chat = (self.conversation_key(), (p.status == PipelineStatus::Running).then(|| self.origin()));
+        self.pipelines.chats().insert(p.id.clone(), chat);
+    }
+
+    /// Whether a pipeline that runs waits for this mission: it decides what comes next, and brings the model back when it ends.
+    pub(in crate::aether) fn pipeline_leads(&self, id: &str) -> bool {
+        let Some(active) = self.assistant.memory().and_then(|memory| memory.pipelines_active().ok()) else { return false };
+        let chats = self.pipelines.chats();
+        active.iter().any(|p| p.status == PipelineStatus::Running && chats.get(&p.id).is_some_and(|(_, origin)| origin.is_some())
+            && p.steps.iter().any(|s| s.status == StepStatus::Running && s.mission_id.as_deref() == Some(id)))
+    }
+
+    /// A line for the user: kept in the chat that confirmed the pipeline and shown now when that chat is the one open. One
+    /// that AETHER found when it started speaks in the chat that is open.
+    fn say_pipeline(&self, id: &str, text: String) {
+        let known = self.pipelines.chats().get(id).cloned();
+        let chat = known.map_or_else(|| self.origin(), |(conversation, origin)| origin.unwrap_or_else(|| self.waits.origin_named(conversation.as_ref())));
+        Aether::tell(&self.me.get().cloned().unwrap_or_default(), Some(&self.sink), self.assistant.memory().as_deref(), &chat, text, None);
+    }
+
+    /// `say_pipeline` for one that goes no further by itself: the model goes on from there, once, unless the end is the
+    /// user's own (`theirs`: they stopped or discarded the mission of the step).
+    fn end_pipeline(&self, id: &str, text: String, theirs: bool) {
+        self.say_pipeline(id, text.clone());
+        let origin = self.pipelines.chats().get_mut(id).and_then(|(_, origin)| origin.take());
+        if let Some(origin) = origin.filter(|_| !theirs) { Aether::follow(&self.me.get().cloned().unwrap_or_default(), &origin, &text, ""); }
     }
 }
 

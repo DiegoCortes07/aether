@@ -1,0 +1,131 @@
+//! Cross the actual chat, bridge and keyboard boundary without granting a fake
+//! adapter any ability to execute a process.
+use super::*;
+use crate::aether::native_turn::NativeSession;
+use std::sync::atomic::AtomicUsize;
+
+struct Command {
+    attempts: AtomicUsize,
+    approved: AtomicBool,
+    fail_after_call: bool,
+}
+
+impl NativeRunner for Command {
+    fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        panic!("ordinary chat must not fall through to a secondary provider");
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let access = session.console.as_ref().expect("workspace not attached");
+        assert!(session.resume.is_none());
+        assert!(req.system.contains("BOTH Bash") && req.system.contains("mcp__aether__"));
+        let mut mcp = Mcp::open(&req.mcp_config);
+        let tools = mcp.names();
+        assert!(tools.iter().any(|t| t == "git_status") && tools.iter().any(|t| t == "run_operation"));
+        assert!(access.approve("Bash", "git status", &access.folder().join("elsewhere"), cancel).is_err());
+        assert!(access.approve("Bash", "git status\nother", access.folder(), cancel).is_err());
+        let read = "git config --file local.ini --get display.language";
+        assert!(access.observed_provider_read(read, cancel));
+        assert!(!access.observed_provider_read(&format!("{read}; git add -- ."), cancel));
+        assert!(!access.observed_provider_read("git config --file ../local.ini --get display.language", cancel));
+        assert!(!access.observed_provider_read("git config --file local.ini --get private.password", cancel));
+        for query in ["git --version", "git rev-parse --is-inside-work-tree", "git rev-parse --show-toplevel"] {
+            assert!(access.approve("Bash", query, access.folder(), cancel).is_ok(), "routine diagnostic: {query}");
+        }
+        let approved = access.approve("Bash", "git --version; git add -- example.txt", access.folder(), cancel).is_ok();
+        self.approved.store(approved, Ordering::SeqCst);
+        if self.fail_after_call { return Err(AssistantError::new("tool_use", "transport lost")); }
+        let (status, error) = mcp.call("git_status", json!({"folder": access.folder()}));
+        assert!(!error, "MCP git_status after provider decision: {status}");
+        session.observe("10101010-0011-4111-8212-223344556677");
+        answer(if approved { "Se autorizó el comando." } else { "No se autorizó el comando." })
+    }
+}
+
+#[test]
+fn native_console_approves_once_without_queueing_or_replaying_a_provider_call() {
+    for decision in ["allow", "deny", "revoke", "disconnect", "fresh"] {
+        let (r, _) = saved_chat();
+        let chat = &r.aether;
+        chat.assistant.set_terminals(Arc::new(NoTerminals));
+        let fixture = dispatch::worktree_tests::temp_repo();
+        let folder = workspace::real_path(&fixture.repo).unwrap();
+        std::fs::write(folder.join("local.ini"), "[display]\nlanguage = es\n").unwrap();
+        r.memory.aether_add_root(&fixture.root.to_string_lossy(), 1).unwrap();
+        if decision != "fresh" { chat.set_edits_enabled(true).unwrap(); }
+        let console = chat.console_events();
+        let runner = Arc::new(Command { attempts: AtomicUsize::new(0), approved: AtomicBool::new(false), fail_after_call: decision == "disconnect" });
+        let seen = runner.clone();
+        chat.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+        assert!(chat.say("/tools disponibles").unwrap().reply.contains("Envía un mensaje"));
+
+        let result = std::thread::scope(|scope| {
+            let task = scope.spawn(|| chat.say(&format!("Comprueba el estado de este repositorio: {}", folder.display())));
+            let started = Instant::now();
+            let card = loop {
+                if let Some(body) = console.try_iter().find_map(|event| match event {
+                    ConsoleMessage::ConsolePermission(body) => Some(body),
+                    _ => None,
+                }) { break body; }
+                if task.is_finished() || started.elapsed() > Duration::from_secs(12) {
+                    chat.cancel_turn();
+                    panic!("no native command card: {decision}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            if !card.contains("Comando exacto:\ngit --version; git add -- example.txt\n") || !card.contains(&*folder.to_string_lossy()) {
+                chat.cancel_turn();
+                panic!("unexpected permission: {card}");
+            }
+            assert!(!card.contains("/consola") && card.contains(MAX_PHRASE));
+            match decision {
+                "revoke" => { chat.set_edits_enabled(false).unwrap(); }
+                "deny" => { chat.say("no").unwrap(); }
+                _ => { chat.say(MAX_PHRASE).unwrap(); }
+            }
+            assert!(chat.process_control(MAX_PHRASE).is_none(), "the keyboard answer cannot be reused");
+            task.join().unwrap()
+        });
+        assert_eq!(seen.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.approved.load(Ordering::SeqCst), matches!(decision, "allow" | "disconnect" | "fresh"));
+        if decision == "fresh" {
+            assert_eq!(r.memory.settings(), crate::persistence::AutonomySettings::default(), "never change the global settings");
+        }
+        if matches!(decision, "allow" | "deny") {
+            assert!(result.unwrap().reply.contains("autorizó"));
+            let report = chat.say("/tools disponibles").unwrap().reply;
+            assert!(report.contains("herramientas de Aether") && report.contains("Bash"), "{report}");
+            assert!(report.contains("git_status") && report.contains("run_operation"), "{report}");
+            let log = r.memory.audit_list(30);
+            assert!(log.iter().any(|row| row.action_kind == "aether_console_permission"
+                && row.payload.contains("command") && !row.payload.contains("git add")
+                && row.approved_by_user == (decision == "allow")));
+            assert_eq!(log.iter().filter(|row| row.action_kind == "aether_console_permission"
+                && row.execution_status == "automatic" && !row.approved_by_user
+                && row.payload.contains("diagnostic")).count(), 3);
+            assert_eq!(log.iter().filter(|row| row.action_kind == "aether_console_permission"
+                && row.execution_status == "automatic" && !row.approved_by_user
+                && row.payload.contains("provider_read")).count(), 1);
+        }
+        assert!(chat.history().iter().all(|turn| !turn.text.contains(MAX_PHRASE)));
+    }
+}
+
+#[test]
+fn native_console_first_use_never_overrides_a_saved_denial_or_enables_automation() {
+    let (r, _) = saved_chat();
+    let chat = &r.aether;
+    let fixture = dispatch::worktree_tests::temp_repo();
+    let project = workspace::real_path(&fixture.repo).unwrap();
+    assert!(!chat.edits_enabled(), "a non-terminal host has no first-use grant");
+    let _events = chat.console_events();
+    assert!(chat.edits_enabled() && chat.project_edits_enabled(&project));
+    assert!(!r.memory.effective_autonomy_for(Some(&project.to_string_lossy())).enabled);
+    chat.set_edits_enabled(false).unwrap();
+    assert!(!chat.edits_enabled() && !chat.project_edits_enabled(&project));
+    chat.set_edits_enabled(true).unwrap();
+    assert!(chat.edits_enabled() && chat.project_edits_enabled(&project));
+    r.memory.autonomy_emergency_stop(5).unwrap();
+    assert!(!chat.edits_enabled() && !chat.project_edits_enabled(&project));
+}

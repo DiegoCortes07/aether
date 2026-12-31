@@ -63,6 +63,17 @@ pub fn nothing_overwritten_ref(base_worktree: &Path, base: &str, candidate_ref: 
 /// conflict, up to three preceding lines, up to three following lines.
 pub type ConflictResolver<'a> = dyn FnMut(&str, &str, &str, &str, &str) -> Result<String, String> + 'a;
 
+/// Resolve Git's standard text conflict markers without choosing a side silently.
+/// Kept shared by worktree and ordinary local merge integrations.
+pub fn resolve_marked_text(
+    text: &str,
+    branch: &str,
+    file: &str,
+    resolver: &mut ConflictResolver<'_>,
+) -> Result<String, String> {
+    batch::resolve_marked_text(text, branch, file, resolver)
+}
+
 /// Which verification runs before a branch reaches the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyChoice {

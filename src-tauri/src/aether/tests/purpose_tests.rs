@@ -417,7 +417,7 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     ]);
     r.aether.new_conversation().unwrap();
 
-    r.aether.set_plan_mode(true);
+    r.aether.restrict_fixture(true);
     let view = visible_context::ChatView {
         conversation: r.aether.conversation_key(),
         busy: false,
@@ -431,7 +431,7 @@ fn purpose_read_is_wired_for_taint_sources_plan_clarification_active_tools_and_p
     let clarified = r.aether.say_with_visible_context("¿y esto?", &[], false, None, None, Some(&view)).unwrap().reply;
     assert!(clarified.contains("aviso de la cabecera") && clarified.contains("error del chat"), "{clarified}");
 
-    r.aether.set_plan_mode(false);
+    r.aether.restrict_fixture(false);
     let call = serde_json::json!({"say":"","calls":[{"tool":"purpose_read","args":{"query":"coral"}}]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([call, r#"{"say":"Coral sigue pendiente."}"#.into()]);
     let reply = r.aether.say("¿Cómo queda el servidor coral?").unwrap().reply;
@@ -574,7 +574,7 @@ fn purpose_record_full_and_compact_schemas_distinguish_writes_without_exposing_t
 }
 
 #[test]
-fn purpose_record_enforces_guardrails_plan_mode_taint_epistemic_limits_and_closed_goals() {
+fn purpose_record_enforces_guardrails_read_only_host_taint_epistemic_limits_and_closed_goals() {
     let r = chat();
 
     // Technical prose with backticks, quotes, paths and "password" passes AND response is compact JSON (no raw text echo).
@@ -606,15 +606,15 @@ fn purpose_record_enforces_guardrails_plan_mode_taint_epistemic_limits_and_close
         assert!(line.contains("refused:"), "bad call {idx} must be refused: {line}");
     }
 
-    // Plan mode blocks purpose_record before dispatch, while allowing purpose_read.
-    r.aether.set_plan_mode(true);
-    let plan_out = record_through_model(&r, "Intenta escribir en modo plan", vec![
+    // Read-only access blocks purpose_record before dispatch, while allowing purpose_read.
+    r.aether.restrict_fixture(true);
+    let plan_out = record_through_model(&r, "Intenta escribir en un servicio de solo lectura", vec![
         serde_json::json!({"op":"add_entry","id":goal_id,"entry_type":"progress","epistemic":"user_direct","summary":"Should fail"}),
     ]);
-    assert!(plan_out.contains("modo plan activo"), "Plan Mode must block purpose_record: {plan_out}");
-    let plan_read = read_through_model(&r, "Lee en modo plan", serde_json::json!({"id": goal_id}));
-    assert!(plan_read.contains("auth.rs"), "Plan Mode must still allow purpose_read: {plan_read}");
-    r.aether.set_plan_mode(false);
+    assert!(plan_out.contains("servicio de solo lectura"), "Read-only access must block purpose_record: {plan_out}");
+    let plan_read = read_through_model(&r, "Lee en un servicio de solo lectura", serde_json::json!({"id": goal_id}));
+    assert!(plan_read.contains("auth.rs"), "Read-only access must still allow purpose_read: {plan_read}");
+    r.aether.restrict_fixture(false);
 
     // Rate limit: 6 writes in a single turn succeed, 7th in the next step of the SAME turn is refused!
     let six: Vec<serde_json::Value> = (0..6).map(|i| serde_json::json!({
@@ -874,7 +874,7 @@ fn turn_one_explicit_web_search_does_not_inject_purpose_index_or_taint_web_calls
 /// S23 joined acceptance scenario exercising Pillars 1-4 together end-to-end (S1-S26):
 /// multi-front `purpose_record` -> 3-tier Mental Desks & 20-agent scale (`S2`, `S15`, `S22`) ->
 /// cross-provider/new-chat `purpose_read` with null args, supersession & chat exclusion (`S5`-`S10`, `S18`, `S19`, `S25`) ->
-/// semantic + opt-in visual `ui_read` in Normal & `/plan` mode + stale/ambiguous/secret/excluded guards (`S3`, `S16`, `S17`, `S26`) ->
+/// semantic + opt-in visual `ui_read` in Normal & read-only access + stale/ambiguous/secret/excluded guards (`S3`, `S16`, `S17`, `S26`) ->
 /// autonomous cross-chat unblock, 5-tier deferral/breakthrough, restart `bf-` catch-up, claim vs `verify_run` vs `Integrated`,
 /// and zero unapproved host actions (`S4`, `S11`-`S14`, `S20`, `S21`).
 #[test]
@@ -1050,7 +1050,7 @@ fn joined_s1_through_s26_continuity_attention_ui_vision_and_autonomy_acceptance(
     assert!(excl_reply.contains("Excluí esta conversación"), "{excl_reply}");
     let excluded_chat_c = r.aether.conversation_key().unwrap();
 
-    // ── Stage 4: Semantic + Opt-In Visual `ui_read` (Normal, `/plan`, stale/ambiguous/secret/excluded) ─
+    // ── Stage 4: Semantic + Opt-In Visual `ui_read` (Normal, read-only, stale/ambiguous/secret/excluded) ─
     let bridge = r.aether.ui_bridge();
     r.aether.assistant.set_text_reader(Some(fake_visual_reader));
     r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Text, 210).unwrap();
@@ -1073,7 +1073,7 @@ fn joined_s1_through_s26_continuity_attention_ui_vision_and_autonomy_acceptance(
     let ToolOutcome::Result(excl_vis) = r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None) else { panic!("result") };
     assert!(excl_vis.contains("private_chat") && excl_vis.contains("refused"), "{excl_vis}");
 
-    // Switch back to Chat B (non-excluded): test semantic + visual `ui_read` in Normal & `/plan` mode.
+    // Switch back to Chat B (non-excluded): test semantic + visual `ui_read` in Normal & read-only access.
     r.aether.conversation.lock().unwrap().as_mut().unwrap().current = chat_b.clone();
     let diag_snap = UiSnapshot {
         conversation: Some(chat_b.clone()),
@@ -1098,8 +1098,8 @@ fn joined_s1_through_s26_continuity_attention_ui_vision_and_autonomy_acceptance(
     assert!(first_ui_prompt.contains("<ui_hint>"), "must inject minimal <ui_hint>:\n{first_ui_prompt}");
     assert!(second_ui_prompt.contains("Política de validación externa") && second_ui_prompt.contains("\"not_authorization\":true"), "{second_ui_prompt}");
 
-    // `/plan` mode still allows read-only `ui_read` (both semantic and opt-in visual) while blocking `purpose_record` (S21/S26).
-    r.aether.set_plan_mode(true);
+    // read-only access still allows read-only `ui_read` (both semantic and opt-in visual) while blocking `purpose_record` (S21/S26).
+    r.aether.restrict_fixture(true);
     let (ToolOutcome::Result(plan_vis), _) = scoped_images(|| r.aether.dispatch_call(&vis_call, "", None, None, 4_000, None)) else { panic!("result") };
     let pv: serde_json::Value = serde_json::from_str(&plan_vis).unwrap();
     assert_eq!(pv["state"], "ok", "{plan_vis}");
@@ -1111,8 +1111,8 @@ fn joined_s1_through_s26_continuity_attention_ui_vision_and_autonomy_acceptance(
         args: serde_json::json!({"op":"upsert_goal","title":"No permitido en plan"}),
     };
     let ToolOutcome::Result(plan_rec_refusal) = r.aether.dispatch_call(&rec_blocked_call, "", None, None, 4_000, None) else { panic!("result") };
-    assert!(plan_rec_refusal.contains("modo plan"), "purpose_record must stay blocked in Plan Mode: {plan_rec_refusal}");
-    r.aether.set_plan_mode(false);
+    assert!(plan_rec_refusal.contains("servicio de solo lectura"), "purpose_record must stay blocked in Read-only access: {plan_rec_refusal}");
+    r.aether.restrict_fixture(false);
 
     // Expired (>30s) and ambiguous UI -> `"sin datos"` with zero labels (S17); secret_active -> hard visual refusal.
     bridge.publish_at(diag_snap.clone(), std::time::Instant::now() - Duration::from_secs(45));

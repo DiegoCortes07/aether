@@ -9,7 +9,8 @@
 //! Every override value is a TOML literal string in single quotes: the `codex.cmd` shim of Windows cannot carry a double quote inside
 //! an argument, and a literal string needs no escaping. The stream is read by `Stream`, a pure state machine fed line by line that
 //! denies by default (the envelope's `parse_stream` rule): anything but messages, reasoning, error notices and calls to the `aether`
-//! server stops the CLI. Codex has no `--max-turns` and its stream has no turn marker (see `CALLS_PER_TURN`): the runner counts the model's tool calls against
+//! server stops the CLI. A chat with a host-granted folder adds only Codex's native command events inside that folder; its sandbox
+//! remains read-only. Codex has no `--max-turns` and its stream has no turn marker (see `CALLS_PER_TURN`): the runner counts the model's tool calls against
 //! `max_turns` x `CALLS_PER_TURN` and stops the CLI past that budget.
 use crate::aether::mcp_rpc::SERVER_NAME;
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
@@ -19,14 +20,14 @@ use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
-use std::{path::Path, sync::Mutex};
+use std::sync::Mutex;
 
 pub(crate) mod metering;
 pub(crate) use metering::Counters;
@@ -50,12 +51,20 @@ const STARTUP_TIMEOUT_SECS: u64 = 30;
 fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
 fn provider(message: &'static str) -> AssistantError { AssistantError::new("provider", message) }
 
+fn same_local_folder(reported: &str, granted: &Path) -> bool {
+    let Ok(reported) = Path::new(reported).canonicalize() else { return false };
+    let Ok(granted) = granted.canonicalize() else { return false };
+    reported == granted
+}
+
 /// What one stream line means for the run.
 pub(crate) enum Event {
     Ignore,
     /// A canonical UUID reported by the CLI's `thread.started` control frame.
     Thread(String),
     Progress,
+    /// A native, read-only Codex command has started inside the granted folder.
+    NativeCommandStarted,
     /// A piece of the model's text, as it is written.
     Text(String),
     /// The run's final answer.
@@ -89,6 +98,11 @@ pub(crate) struct Stream {
     open_code_frames: HashSet<String>,
     code_frame_ids: HashSet<String>,
     wrapped_mcp: bool,
+    /// A chat-only Codex native shell is accepted only with a host-granted exact folder.
+    console_folder: Option<PathBuf>,
+    native_commands: HashSet<String>,
+    native_start_seen: bool,
+    native_command_count: u64,
     /// What came by, by type (tests report it; no text is kept).
     #[cfg(test)]
     pub(crate) seen: Vec<String>,
@@ -100,6 +114,7 @@ impl Stream {
             max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false,
             answer: None, turn_usage: None, preserved_text: String::new(), non_presentation_after_msg: false, errored: false,
             open_code_frames: HashSet::new(), code_frame_ids: HashSet::new(), wrapped_mcp: false,
+            console_folder: None, native_commands: HashSet::new(), native_start_seen: false, native_command_count: 0,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -124,7 +139,7 @@ impl Stream {
             // A reconnect or stream notice: it carries no tool. A turn that then fails says so itself.
             Some("error") => Event::Ignore,
             Some("turn.completed") => {
-                if !self.open_code_frames.is_empty() || (!self.code_frame_ids.is_empty() && !self.wrapped_mcp) {
+                if !self.open_code_frames.is_empty() || !self.native_commands.is_empty() || (!self.code_frame_ids.is_empty() && !self.wrapped_mcp) {
                     return Event::Fail(tool_use());
                 }
                 self.turn_usage = parse_usage(&value["turn_usage"]);
@@ -153,10 +168,49 @@ impl Stream {
                 if wrapped && matches!(result, Event::Progress | Event::Ignore) { self.wrapped_mcp = true; }
                 result
             }
+            Some("command_execution") => self.command_execution(phase, item),
             Some("tool_call") if item["tool"] == "exec" => self.code_frame(phase, item),
             _ => Event::Fail(tool_use()),
         }
     }
+
+    /// Codex exec keeps its native shell behind `--sandbox read-only`. The host grant only scopes
+    /// that shell to the selected chat folder; it never enables writes or broadens the sandbox.
+    fn command_execution(&mut self, phase: &str, item: &Value) -> Event {
+        let Some(folder) = self.console_folder.as_deref() else { return Event::Fail(tool_use()) };
+        if phase == "item.started" { self.native_start_seen = true; }
+        let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty() && id.len() <= 256) else {
+            return Event::Fail(tool_use());
+        };
+        match phase {
+            "item.started" => {
+                if self.native_commands.len() >= 16 || self.native_commands.contains(id) { return Event::Fail(tool_use()); }
+                if self.native_command_count >= u64::from(self.max_turns) * CALLS_PER_TURN {
+                    return Event::Fail(AssistantError::new("max_turns", "Codex llegó al límite de pasos de la consulta"));
+                }
+                self.native_command_count += 1;
+                self.native_commands.insert(id.to_owned());
+                if !item["command"].as_str().is_some_and(|command| !command.trim().is_empty() && command.len() <= 32 * 1024)
+                    // Current exec JSON omits cwd. Both the process and -C are
+                    // bound to the grant; reject any reported alternative.
+                    || item.get("cwd").is_some_and(|v| !v.as_str().is_some_and(|cwd| !cwd.is_empty() && same_local_folder(cwd, folder)))
+                {
+                    return Event::Fail(tool_use());
+                }
+                Event::NativeCommandStarted
+            }
+            "item.updated" | "item.completed" => {
+                if !self.native_commands.contains(id) { return Event::Fail(tool_use()); }
+                if item.get("cwd").is_some_and(|v| !v.as_str().is_some_and(|cwd| !cwd.is_empty() && same_local_folder(cwd, folder))) { return Event::Fail(tool_use()); }
+                if item["command"].as_str().is_some_and(|command| command.is_empty() || command.len() > 32 * 1024) { return Event::Fail(tool_use()); }
+                if phase == "item.completed" { self.native_commands.remove(id); }
+                Event::Progress
+            }
+            _ => Event::Fail(tool_use()),
+        }
+    }
+
+    fn take_native_start(&mut self) -> bool { std::mem::take(&mut self.native_start_seen) }
 
     /// Codex can emit a discovery pair first. Accept only payload-free framing, not
     /// an execution request; a turn with frames must still show a typed bridge call.
@@ -229,7 +283,7 @@ impl Stream {
 }
 
 /// Text that can sit inside a TOML literal string (no escapes) and cross the `codex.cmd` shim and `cmd.exe` unchanged.
-fn plain(text: &str) -> bool {
+pub(crate) fn plain(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_control() || "'\"%^&|<>!`".contains(c))
 }
 
@@ -287,22 +341,32 @@ impl CodexNativeRunner {
     /// `command_with_images` for a turn without images.
     #[cfg(test)]
     fn command(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration) -> Result<Command, AssistantError> {
-        self.command_with_images(model, effort, mcp, wall_clock, &[], None, true)
+        self.command_with_images(model, effort, mcp, wall_clock, &[], &self.workspace, None, true, false)
     }
 
     /// The whole command line of one run, the prompt aside (it is on stdin). The isolation flags are the envelope provider's, in
     /// its order; the bridge follows. `effort` and `model` were validated by the caller. Each attached image is one
     /// `--image=<file>` (`codex exec --help`: `-i, --image <FILE>...`), in the `=` form so no value is ever read as the next one.
-    fn command_with_images(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration, images: &[PathBuf], resume: Option<&str>, ephemeral: bool) -> Result<Command, AssistantError> {
+    fn command_with_images(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration, images: &[PathBuf], workspace: &Path, resume: Option<&str>, ephemeral: bool, console: bool) -> Result<Command, AssistantError> {
         let (exe, args) = bridge(mcp).ok_or_else(|| provider("Radar no pudo preparar las herramientas de AETHER para Codex"))?;
         let list = args.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix).args(["exec", "--sandbox", "read-only"]);
         if ephemeral { cmd.arg("--ephemeral"); }
         cmd.args(["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
-            .arg(&self.workspace)
+            .arg(workspace)
             .arg("--json");
-        for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
+        for feature in DISABLED_FEATURES {
+            let flag = if console && feature == "shell_tool" { "--enable" } else { "--disable" };
+            cmd.args([flag, feature]);
+        }
+        if console {
+            // Keep --ignore-user-config and --sandbox read-only. With no
+            // Windows backend, exec rejects even a read for lack of an approver.
+            #[cfg(windows)]
+            cmd.args(["-c", "windows.sandbox=unelevated"]);
+            cmd.args(["-c", "project_doc_max_bytes=0"]);
+        }
         // Cross-thread memory is not the thread's automatic compaction. Leave
         // the model-specific compaction thresholds to Codex.
         cmd.args(["-c", "features.memories=false", "-c", "web_search=disabled"]);
@@ -321,7 +385,7 @@ impl CodexNativeRunner {
             cmd.arg(arg);
         }
         if let Some(id) = resume { cmd.arg("resume").arg(id); }
-        cmd.arg("-").current_dir(&self.workspace);
+        cmd.arg("-").current_dir(workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         Ok(cmd)
     }
@@ -333,17 +397,23 @@ impl CodexNativeRunner {
             let left = req.idle.remaining();
             if left.is_zero() { return Err(AssistantError::new("timeout", "Codex no terminó a tiempo")); }
             match child.recv_line(left.min(POLL)) {
-                Ok(line) => match stream.feed(&line) {
-                    Event::Ignore => {}
-                    Event::Thread(id) => if let Some(session) = session {
-                        session.observe(&id);
-                        if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
-                    },
-                    Event::Progress => { req.idle.pulse(); }
-                    Event::Text(text) => { req.idle.pulse(); clock.text(&text); on_text(&text); }
-                    Event::Done(answer) => return Ok(answer),
-                    Event::Fail(error) => return Err(error),
-                },
+                Ok(line) => {
+                    let event = stream.feed(&line);
+                    if stream.take_native_start() {
+                        if let Some(access) = session.and_then(|session| session.console.as_ref()) { access.mark_used(); }
+                    }
+                    match event {
+                        Event::Ignore => {}
+                        Event::Thread(id) => if let Some(session) = session.filter(|session| session.console.is_none()) {
+                            session.observe(&id);
+                            if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
+                        },
+                        Event::Progress | Event::NativeCommandStarted => { req.idle.pulse(); }
+                        Event::Text(text) => { req.idle.pulse(); clock.text(&text); on_text(&text); }
+                        Event::Done(answer) => return Ok(answer),
+                        Event::Fail(error) => return Err(error),
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(provider("Codex terminó sin completar el turno")),
             }
@@ -357,7 +427,7 @@ impl NativeRunner for CodexNativeRunner {
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        let mut clock = Clock::start(session.resume.is_some());
+        let mut clock = Clock::start(session.resume.is_some() && session.console.is_none());
         let result = self.run_with_session(req, cancel, on_text, Some(session), &mut clock);
         let mut timing = clock.finish(result.is_err());
         if session.observed().is_none() { timing.resume_us = None; }
@@ -369,10 +439,13 @@ impl NativeRunner for CodexNativeRunner {
 impl CodexNativeRunner {
     fn run_with_session(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
-        let resume = match session.and_then(|session| session.resume.as_deref()) {
+        let console = session.and_then(|session| session.console.as_ref());
+        let workspace = console.map_or(self.workspace.as_path(), |access| access.folder());
+        // The console grant is scoped to this chat turn, never to a persisted Codex thread.
+        let resume = if console.is_some() { None } else { match session.and_then(|session| session.resume.as_deref()) {
             Some(id) => Some(strict_uuid(id).ok_or_else(|| provider("No se pudo reanudar la sesión guardada de Codex"))?),
             None => None,
-        };
+        }};
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) { return Err(provider("El modelo pedido para Codex no es válido")); }
         // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
@@ -392,7 +465,7 @@ impl CodexNativeRunner {
         let images = crate::assistant_claude_native::TempFile::of_images(&self.workspace, req.images)
             .map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?;
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
-        let command = self.command_with_images(model, effort, &req.mcp_config, req.idle.limit(), &paths, resume.as_deref(), session.is_none())?;
+        let command = self.command_with_images(model, effort, &req.mcp_config, req.idle.limit(), &paths, workspace, resume.as_deref(), session.is_none() || console.is_some(), console.is_some())?;
         let previous = session.and_then(|s| self.counters.take(resume.as_deref()?, s.meter_scope, model));
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
@@ -403,6 +476,7 @@ impl CodexNativeRunner {
         child.close_stdin();
         clock.sent();
         let mut stream = Stream::new(req.max_turns, model);
+        stream.console_folder = console.map(|access| access.folder().to_path_buf());
         let result = Self::drive(&child, &mut stream, req, cancel, on_text, session, clock);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }

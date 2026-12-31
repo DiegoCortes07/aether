@@ -48,7 +48,7 @@ Una acción larga muestra además **sus partes**, cada una cuando empieza. Al la
 - Una búsqueda en la web dice qué busca y con quién. Si el proveedor lo informa, también cuántos resultados llegaron: `Claude Code resume 8 resultados`.
 - Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta.
 - Antes de integrar una misión, dice qué motor revisa sus cambios: `Claude revisa los cambios de «parser»`.
-- Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat.
+- Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat. Desde ahí [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas.
 
 **Ctrl+O** abre o cierra el detalle, con el nombre de cada herramienta. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
 
@@ -103,7 +103,8 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 | `/prs` | `/prs` | Lista PR abiertos del proyecto y su estado de CI; lectura, no abre ni publica un PR. |
 | `/cost` | `/cost` | Muestra tokens, uso de caché y gasto estimado por proveedor y modelo. La estimación depende de datos disponibles y tarifas conocidas. |
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
-| `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
+| `/tools` | `/tools` | Con ediciones habilitadas, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
+| `/tools disponibles` | `/tools disponibles` | Consulta el catálogo del último turno: número, nombres y terminal nativa del proveedor, si la hubo. No cambia permisos. |
 
 ## Compute: trabajo fuera del PC
 
@@ -178,7 +179,6 @@ La autorización de una operación se confirma en su tarjeta o, si es un inicio 
 | `/export` | `/export [archivo]` | Guarda una conversación como un archivo Markdown nuevo en `exports`; no sobrescribe un archivo existente. |
 | `/copy` | `/copy [n o código]` | Copia la respuesta más reciente, la respuesta número `n` o su último bloque de código. El portapapeles puede imponer sus propios límites. |
 | `/retry` | `/retry` | Vuelve a enviar el último mensaje. Comprueba que repetir la solicitud no repita una acción que no deseas. |
-| `/plan` | `/plan [on o off]` | Activa o desactiva el modo plan: AETHER solo lee y propone un plan. Sin argumento alterna el modo; también **Shift+Tab**. |
 | `/prompt` | `/prompt [nombre]` o `/prompt guardar <nombre>` | Lista prompts, pone uno en el compositor o guarda el último mensaje como prompt. Los mensajes de API directa no se guardan por esta vía. |
 | `/tree` | `/tree [id]` | Muestra conversaciones relacionadas; `/tree <id>` señala una conversación guardada. Vuelve con `/resume <id>`. |
 | `/fork` | `/fork` o `/fork <número de mensaje>` | Abre la lista de mensajes, el más reciente primero, o crea una rama que contiene el prefijo hasta ese mensaje. La numeración es del historial guardado, no de las líneas visibles. |
@@ -200,7 +200,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/live` | `/live [open o close o note o history o show o terminal]` | Controla el panel de pruebas y su historial/notas/terminal observada. El panel no implica por sí solo autorización para iniciar una prueba; véase [pruebas en vivo](aether-live-test.md). |
 | `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas ni detiene agentes. `/open` y `/unhide` los devuelven al radar. |
 | `/voz` | `/voz [economico o avanzado o nube o off o silencio]` | Cambia el modo de voz, detiene/silencia o consulta estado según el argumento. La voz inicia con micrófono cerrado. Véase [voz](aether-voz.md). |
-| `/edits` | `/edits on` o `/edits off` | Habilita o deshabilita [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) en un archivo seguido por Git, hasta 20 líneas cambiadas. `on` activa también el interruptor maestro; `off` no lo apaga. |
+| `/edits` | `/edits on` o `/edits off` | Controla las [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) (crear un archivo o modificar uno seguido por Git, hasta 20 líneas) y los comandos locales. En el chat de terminal ya puedes pedirlos sin activar nada si no guardaste ajustes. `on` activa también el interruptor maestro; `off` no lo apaga. |
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
 | `/triage` | `/triage [off o auto o <motor> [modelo]]` | Configura el triaje auxiliar de seguimiento en segundo plano (solo APIs directas sin herramientas o `local`; `off` por defecto, nunca lanza agentes CLI). Véase [despacho](aether-dispatch.md#seguimiento-autónomo-en-5-niveles-conflictos-compute-y-triage). |
 | `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
@@ -237,7 +237,7 @@ Por ejemplo, si `commands/resumir.md` contiene `Resume $ARGUMENTS en tres puntos
 
 **En el compositor**, teclea el signo `!` al principio de la línea y pulsa **Enter**. Por ejemplo, `!git status --short` consulta el estado del repositorio. En navegación, la tecla **!** abre la bandeja: primero entra al chat con **i**. Pegar el prefijo o generarlo mediante una plantilla no activa la ejecución directa.
 
-Es una orden tuya, no una petición al asistente. Se ejecuta **inmediatamente**, incluso si el modelo está respondiendo, en la carpeta de la fila seleccionada o, si no hay una, la de Aether. No pasa por el modo plan, la cola ni el diálogo de herramientas. Revisa la selección antes de ejecutar una orden que escriba archivos.
+Es una orden tuya, no una petición al asistente. Se ejecuta **inmediatamente**, incluso si el modelo está respondiendo, en la carpeta de la fila seleccionada o, si no hay una, la de Aether. No pasa por la cola ni el diálogo de herramientas. Revisa la selección antes de ejecutar una orden que escriba archivos.
 
 - Windows usa `powershell.exe -NoProfile -NonInteractive -Command`; en otros sistemas se usa `sh -c`. No hay entrada interactiva. Para mantener una consola abierta, usa una [terminal alojada](terminal-host.md).
 - Solo puede correr una línea a la vez. **Ctrl+C** la detiene; el límite es de 30 segundos. La salida reúne ambos canales y muestra la carpeta y el resultado. Se conservan las últimas 200 líneas, hasta 16 KiB.

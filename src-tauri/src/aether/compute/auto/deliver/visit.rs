@@ -26,7 +26,7 @@ impl Receipt {
         }
         let text = format!("{what}: resultado en la rama {}, sin unir a nada. Para verlo: /diff {}", plan.branch, plan.slug);
         let landed = Landed { plan, profile: r.agent().unwrap_or_default(), task: continuity::summary(r)? };
-        Ok(Report { ok: true, text, landed: Some(landed) })
+        Ok(Report { landed: Some(landed), ..Report::new(true, text) })
     }
 }
 

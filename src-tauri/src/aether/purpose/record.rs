@@ -308,6 +308,8 @@ impl Aether {
             _ => None,
         };
         let pre_book = invalidation_summary.as_ref().and_then(|_| db.purpose_book(&scope).ok().flatten());
+        // What it notes while the user says nothing is its own reading, unless it tells whose words they are.
+        let unsaid = if self.waits.unasked() { ModelEpistemic::AssistantSuggestion } else { ModelEpistemic::UserDirect };
 
         let outcome = match ask.op {
             Op::UpsertGoal => {
@@ -338,7 +340,7 @@ impl Aether {
                 let rationale = validate_opt_text(ask.rationale.as_deref(), MAX_RATIONALE_CHARS)
                     .map_err(str::to_owned)?;
                 let discarded_alternatives = validate_discarded(ask.discarded).map_err(str::to_owned)?;
-                let epistemic = ask.epistemic.unwrap_or(ModelEpistemic::UserDirect).as_str().to_owned();
+                let epistemic = ask.epistemic.unwrap_or(unsaid).as_str().to_owned();
                 if ask.title.is_some() || supersedes_id.is_some() || ask.status.is_some()
                     || depends_on.is_some() || ask.relation.is_some()
                 {
@@ -363,7 +365,7 @@ impl Aether {
                 let rationale = validate_opt_text(ask.rationale.as_deref(), MAX_RATIONALE_CHARS)
                     .map_err(str::to_owned)?;
                 let discarded_alternatives = validate_discarded(ask.discarded).map_err(str::to_owned)?;
-                let epistemic = ask.epistemic.unwrap_or(ModelEpistemic::UserDirect).as_str().to_owned();
+                let epistemic = ask.epistemic.unwrap_or(unsaid).as_str().to_owned();
                 if ask.title.is_some() || ask.status.is_some() || depends_on.is_some() || ask.relation.is_some() {
                     return Err(INVALID.into());
                 }

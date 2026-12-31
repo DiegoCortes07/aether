@@ -434,6 +434,8 @@ impl Aether {
             .map(|s| (s.label.clone(), s.reason.clone()))
             .collect();
         let mut failed: Vec<(String, String)> = Vec::new();
+        // How many of them bring the model back when they answer.
+        let mut awaited = 0;
 
         for (i, planned) in op.recipients.iter().enumerate() {
             let current_session = list.iter().find(|s| s.id == planned.hosted_id);
@@ -471,8 +473,12 @@ impl Aether {
                         }
                     }
                     turn(false);
+                    let sent_ms = crate::collector::now_ms();
                     match self.assistant.execute_approved_global_write(target, expected_owner, payload) {
-                        Ok(_) => delivered.push((planned.label.clone(), "entregado".into())),
+                        Ok(_) => {
+                            delivered.push((planned.label.clone(), "entregado".into()));
+                            awaited += usize::from(self.await_answer(self.origin(), &planned.hosted_id, sent_ms).is_some());
+                        }
                         Err(e) => failed.push((planned.label.clone(), clean(&e.message, 160))),
                     }
                 }
@@ -495,7 +501,11 @@ impl Aether {
             }
         }
 
-        let report = format_global_report(&op.kind, &delivered, &skipped, &failed);
+        let mut report = format_global_report(&op.kind, &delivered, &skipped, &failed);
+        if awaited > 0 {
+            let whose = if awaited == delivered.len() { "sus respuestas".to_owned() } else { format!("la respuesta de {awaited} de ellos") };
+            report.push_str(&format!("\nEspero {whose} y sigo aquí en cuanto lleguen."));
+        }
         if delivered.is_empty() && !failed.is_empty() {
             Err(report)
         } else {
@@ -506,15 +516,15 @@ impl Aether {
     fn execute_global_stop_target(&self, target: &Target, owner: Option<&ExpectedOwner>) -> Result<(), String> {
         let hosted = target.hosted_id.as_str();
         let is_mission = self.missions.lock().unwrap().iter().any(|m| m.hosted == hosted);
-        if !is_mission {
-            return self.assistant.execute_approved_global_kill(target, owner)
-                .map(|_| ())
-                .map_err(|e| e.message);
-        }
+        let execute = || {
+            let done = self.assistant.execute_approved_global_kill(target, owner);
+            if done.is_ok() { self.leave_agent(hosted); }
+            done
+        };
+        if !is_mission { return execute().map(|_| ()).map_err(|e| e.message); }
         let mut stops = self.mission_stops.lock().unwrap();
         let inserted = stops.insert(hosted.to_owned());
-        let result = self.assistant.execute_approved_global_kill(target, owner);
-        match result {
+        match execute() {
             Ok(_) => {
                 if let Some(m) = self.missions.lock().unwrap().iter_mut().find(|m| m.hosted == hosted && m.settled.is_some()) {
                     m.settled = Some(super::watch::STOPPED_BY_USER.to_owned());

@@ -411,6 +411,22 @@ pub(super) fn prepare(
 pub(super) fn prepare_with_warm(
     db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>, warm: Option<&WarmSurvey>,
 ) -> Result<Plan, String> {
+    match prepare_for_chat(db, repo, project, work, wanted, io, warm)? {
+        Prepared::Ready(plan) => Ok(plan),
+        Prepared::Short(shortage, _) => Err(shortage.to_string()),
+    }
+}
+
+/// Only exhaustion of a freshly probed boot lease has a power recovery path. Other
+/// failures (including a permission denial) must never be interpreted as one.
+enum Prepared {
+    Ready(Plan),
+    Short(remote::DeadlineShortage, Source),
+}
+
+fn prepare_for_chat(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, work: &Work, wanted: Option<&str>, io: &Io<'_>, warm: Option<&WarmSurvey>,
+) -> Result<Prepared, String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
     if work.role() == Role::Agent {
@@ -437,6 +453,7 @@ pub(super) fn prepare_with_warm(
         subject: clean(&repo.subject(&commit), 72), commit,
     };
     let mut refused = None;
+    let mut deadline_shortage = None;
     let mut silent: Vec<(String, u16)> = Vec::new();
     let mut ancestors: Option<Vec<String>> = None;
     for (machine, job) in choices(db, project, work, wanted)? {
@@ -444,13 +461,15 @@ pub(super) fn prepare_with_warm(
         let place = (machine.host.clone(), machine.port);
         if silent.contains(&place) { continue; }
         match survey_with_warm(db, repo, &source, job, &machine, io, warm, &mut ancestors) {
-            Ok(plan) => return Ok(plan),
+            Ok(ready @ Prepared::Ready(_)) => return Ok(ready),
+            Ok(short @ Prepared::Short(..)) => { deadline_shortage.get_or_insert(short); }
             Err(why) => {
                 if unreachable(&why) { silent.push(place); }
                 refused.get_or_insert_with(|| explain(&machine.id, why));
             }
         }
     }
+    if let Some(short) = deadline_shortage { return Ok(short); }
     Err(match refused { Some(why) => why, None => nobody(db, project, work, wanted)? })
 }
 
@@ -549,11 +568,17 @@ fn survey_with_warm(
     io: &Io<'_>,
     warm: Option<&WarmSurvey>,
     ancestors: &mut Option<Vec<String>>,
-) -> Result<Plan, String> {
+) -> Result<Prepared, String> {
     let name = &machine.id;
+    let needed = match job.role() {
+        Role::Agent => remote::AGENT_MIN_USEFUL_MINS,
+        Role::Build => remote::BUILD_MIN_USEFUL_MINS,
+    };
     let reused = warm
         .and_then(|w| w.wait_for(&source.project, &source.commit, name))
         .filter(|w| machines::get(&db.conn, name).ok().flatten().is_some_and(|m| m.revision == w.machine_revision));
+    // Never use a cached shortage to propose a power action. Take the full, fresh survey path.
+    let reused = if reused.is_some() && remote::shortage(&db.conn, name, (io.now)(), needed)?.is_some() { None } else { reused };
     let (checked, precomputed_send) = if let Some(warmed) = reused {
         let _guard = upload::before_probe(db, name, (io.now)())?;
         let supports_concurrency = match job.role() {
@@ -574,7 +599,11 @@ fn survey_with_warm(
                 busy.agent_name(), busy.id()));
         }
     }
-    let (target, ends_ms, cut_short) = bind(db, source, &job, name, (io.now)())?;
+    let now = (io.now)();
+    if let Some(shortage) = remote::shortage(&db.conn, name, now, needed)? {
+        return Ok(Prepared::Short(shortage, source.clone()));
+    }
+    let (target, ends_ms, cut_short) = bind(db, source, &job, name, now)?;
     match target.capacity(&db.conn, &source.project)? {
         Capacity::Clear => {}
         Capacity::SameProject(id) => return Err(busy(name, &source.project, (id, source.project.clone()))),
@@ -596,7 +625,7 @@ fn survey_with_warm(
             missing_with_commits(db, repo, source, &checked.machine, commits, io)?
         }
     };
-    Ok(Plan {
+    Ok(Prepared::Ready(Plan {
         run_id: uuid::Uuid::new_v4().simple().to_string(),
         source: source.clone(),
         job,
@@ -607,7 +636,7 @@ fn survey_with_warm(
         outdated: checked.outdated,
         concurrent,
         build_queue_active,
-    })
+    }))
 }
 
 /// A probe changes the account revision pinned by an upload, even if nothing is sent.

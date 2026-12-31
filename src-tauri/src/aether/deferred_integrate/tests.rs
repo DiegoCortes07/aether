@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 mod awaiting;
 mod batch;
 mod kept;
+mod wakes;
 
 fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
     Expected {
@@ -603,7 +604,7 @@ fn schedule_preauthorized_requires_radar_confirm_registers_on_yes_and_not_on_no(
 }
 
 #[test]
-fn list_scheduled_integrations_works_in_plan_mode_and_returns_rows() {
+fn list_scheduled_integrations_works_in_read_only_host_and_returns_rows() {
     use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, one_call, write_project_config};
 
     let repo = temp_repo();
@@ -621,7 +622,7 @@ fn list_scheduled_integrations_works_in_plan_mode_and_returns_rows() {
     let id = sched.id.clone();
     h.aether.scheduled.add(sched);
 
-    h.aether.set_plan_mode(true);
+    h.aether.restrict_fixture(true);
     let reply = h.aether.say("lista las integraciones programadas").unwrap().reply;
     assert_eq!(reply, "Listadas.");
     assert!(
@@ -629,7 +630,7 @@ fn list_scheduled_integrations_works_in_plan_mode_and_returns_rows() {
             e,
             AetherEvent::Tool { tool, ok: true, .. } if tool == "list_scheduled_integrations"
         )),
-        "list_scheduled_integrations must succeed in plan mode"
+        "list_scheduled_integrations must succeed in read-only access"
     );
 
     let ToolOutcome::Result(raw) = h.aether.run_tool(

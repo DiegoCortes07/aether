@@ -7,6 +7,7 @@ use std::{io::Read, path::{Path, PathBuf}, process::Command};
 
 const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add, git commit o git merge rama. Indica los archivos en paths y el mensaje del commit en message.";
 const MANIFEST: &str = "No pude verificar el archivo o el script en esa carpeta. Revisa la carpeta y los scripts del proyecto.";
+const AFTER: &str = "after solo admite continue (sigues con la tarea) o leave (lo dejas en marcha).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Recipe {
@@ -14,6 +15,8 @@ pub(super) struct Recipe {
     program: String,
     pub(super) args: Vec<String>,
     pub(super) git: Option<Action>,
+    /// Left on its own: only its lines show in the chat, and none of them brings the model back.
+    pub(super) leave: bool,
 }
 
 fn port(value: &str) -> bool {
@@ -24,15 +27,21 @@ impl Recipe {
     pub(super) fn from_args(args: &serde_json::Value) -> Result<Self, String> {
         let fields = args.as_object().ok_or("Faltan folder y command.")?;
         let line = args["command"].as_str().ok_or("Falta command.")?;
-        if fields.keys().any(|k| !matches!(k.as_str(), "folder" | "command" | "paths" | "message")) {
+        if fields.keys().any(|k| !matches!(k.as_str(), "folder" | "command" | "paths" | "message" | "after")) {
             return Err(INVALID.into());
         }
+        let leave = match args["after"].as_str() {
+            Some("leave") => true,
+            Some("continue") => false,
+            None if args["after"].is_null() => false,
+            _ => return Err(AFTER.into()),
+        };
         if matches!(line, "git add" | "git commit") {
             let files = Selection::parse(line, fields.get("paths"), fields.get("message"))?;
-            return Ok(Self { kind: Kind::Git, program: "git".into(), args: Vec::new(), git: Some(Action::Files(files)) });
+            return Ok(Self { kind: Kind::Git, program: "git".into(), args: Vec::new(), git: Some(Action::Files(files)), leave });
         }
         if fields.contains_key("paths") || fields.contains_key("message") { return Err(INVALID.into()); }
-        Self::parse(line)
+        Ok(Self { leave, ..Self::parse(line)? })
     }
 
     pub(super) fn parse(line: &str) -> Result<Self, String> {
@@ -72,11 +81,12 @@ impl Recipe {
             ("python" | "python3", ["-m", "http.server"] | ["-m", "http.server", _]) => {
                 let number = args.get(2).copied().unwrap_or("8000");
                 if !port(number) { return Err(INVALID.into()); }
-                (Kind::Server, vec!["-I", "-m", "http.server", number, "--bind", "127.0.0.1"], None)
+                // Without -u the line that says it serves stays in its buffer, and -I ignores PYTHONUNBUFFERED.
+                (Kind::Server, vec!["-I", "-u", "-m", "http.server", number, "--bind", "127.0.0.1"], None)
             }
             _ => return Err(INVALID.into()),
         };
-        Ok(Self { kind, program: program.into(), args: args.into_iter().map(str::to_owned).collect(), git })
+        Ok(Self { kind, program: program.into(), args: args.into_iter().map(str::to_owned).collect(), git, leave: false })
     }
 
     pub(super) fn display(&self) -> String {

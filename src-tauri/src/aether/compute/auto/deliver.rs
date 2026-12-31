@@ -3,7 +3,8 @@
 use super::{delivery, suspension, Io};
 use crate::{
     aether::{background::elapsed, dispatch::worktree, workspace::Runner},
-    assistant::clean,
+    assistant::{clean, redact},
+    terminal::protocol::strip_ansi,
 };
 use crate::aether::compute::{
     compile::storage, continuity::{self, Query}, controller, loss, node, private, quarantine,
@@ -22,6 +23,9 @@ pub(in crate::aether::compute) use visit::{visit, visited};
 /// Left next to the received result once it is in a branch.
 const MARK: &str = "delivered.json";
 const RETRY: Duration = Duration::from_secs(10);
+/// How much the model reads of what a job wrote.
+const OUTPUT_LINES: usize = 40;
+const OUTPUT_LINE_CHARS: usize = 300;
 
 #[derive(Serialize, Deserialize)]
 struct Mark {
@@ -45,9 +49,14 @@ impl Mark {
 }
 
 pub(in crate::aether::compute) struct Report {
+    /// A fresh launch proposal after a power cycle. Never publish the handoff as a status line.
+    pub resume: Option<Box<super::chat::ResumeLaunch>>,
     pub ok: bool,
     pub text: String,
     pub landed: Option<Landed>,
+    /// The end of what the job wrote, for the model that goes on from here (`Aether::arrive`); it may be empty. `None`
+    /// when the person stopped the job: there is nothing to go on with.
+    pub output: Option<String>,
 }
 
 /// The work of an agent in a branch and a folder of its own, that nobody merged.
@@ -58,7 +67,7 @@ pub(in crate::aether::compute) struct Landed {
 }
 
 impl Report {
-    fn new(ok: bool, text: String) -> Self { Self { ok, text, landed: None } }
+    pub(super) fn new(ok: bool, text: String) -> Self { Self { ok, text, landed: None, resume: None, output: Some(String::new()) } }
 }
 
 /// `branch` is the one the folder had when the job was asked for. `lost` says that Aether closed the job because its
@@ -66,7 +75,9 @@ impl Report {
 pub(in crate::aether::compute) fn report(
     db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost: bool, io: &Io<'_>,
 ) -> Result<Report, String> {
-    if r.agent().is_some() { agent(db, repo, r, branch, lost, io) } else { build(db, r, lost, io) }
+    let mut report = if r.agent().is_some() { agent(db, repo, r, branch, lost, io)? } else { build(db, r, lost, io)? };
+    if !lost && (r.stop_requested || r.outcome == Some(Outcome::Cancelled) || loss::closed_by_user(r)) { report.output = None; }
+    Ok(report)
 }
 
 fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost: bool, io: &Io<'_>) -> Result<Report, String> {
@@ -76,7 +87,17 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     }
     let partial = r.outcome == Some(Outcome::Incomplete) && suspension::target(db, r).is_ok();
     if r.outcome != Some(Outcome::Passed) && !partial {
-        return Ok(Report::new(false, format!("{who} no terminó en la nube: {}.{}", failure(r, lost), said(db, r, io))));
+        let last = if r.outcome == Some(Outcome::Failed) { again(io, || words(db, r, io)) } else { words(db, r, io) };
+        let missing = match &last {
+            Ok((_, _, true)) => String::new(),
+            Ok(_) => unread(r, lost, "el agente no dejó ningún mensaje de error"),
+            Err(_) => unread(r, lost, "la máquina no entregó su último mensaje; cuando responda, pide el resultado otra vez"),
+        };
+        let (said, whole, _) = last.unwrap_or_default();
+        return Ok(Report {
+            output: Some(last_lines(&format!("{}\n{whole}", steps(r, io)))),
+            ..Report::new(false, format!("{who} no terminó en la nube: {}.{said}{missing}", failure(r, lost)))
+        });
     }
     let _lock = visit::lock(db, r)?;
     if let Some(last) = visit::latest(db, r)? { return last.report(repo, r); }
@@ -84,16 +105,17 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let brought = again(io, || results::bring(db, repo, r, io.now, io.request))?;
     let how = if partial { format!("{who} agotó su cuota en la nube tras {}. Esto es lo que dejó a medias", took(r)) }
         else { format!("{who} terminó en la nube en {}", took(r)) };
-    let said = said(db, r, io);
+    let (said, whole, _) = words(db, r, io).unwrap_or_default();
+    let done = |ok, text, landed| Report { ok, text, landed, resume: None, output: Some(last_lines(&whole)) };
     let Some(brought) = brought else {
-        return Ok(Report::new(!partial, format!("{how}: no cambió ningún archivo.{said}")));
+        return Ok(done(!partial, format!("{how}: no cambió ningún archivo.{said}"), None));
     };
     let (task, profile) = (continuity::summary(r)?, r.agent().unwrap_or_default());
     if let Some(mark) = delivered(&brought.dir) {
         let tip = git(repo.runner, repo.root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", mark.branch)]);
         if tip.is_err() {
-            return Ok(Report::new(true, format!("{how}. La rama {} donde quedó su trabajo ya no existe; sus cambios siguen en {}.{said}",
-                mark.branch, brought.patch.display())));
+            return Ok(done(true, format!("{how}. La rama {} donde quedó su trabajo ya no existe; sus cambios siguen en {}.{said}",
+                mark.branch, brought.patch.display()), None));
         }
         let plan = worktree::Plan {
             repo: repo.root.into(), path: mark.path, branch: mark.branch, slug: mark.slug, commit_base: brought.bundle.base,
@@ -102,14 +124,14 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
         let text = format!("{how}. Su trabajo ya estaba en la rama {}.{said}", plan.branch);
         // Its folder may be gone while the branch stays.
         let landed = worktree::registered(repo.runner, &plan).is_ok().then_some(Landed { plan, profile, task });
-        return Ok(Report { ok: true, text, landed });
+        return Ok(done(true, text, landed));
     }
     let plan = land(db, repo, r, &brought, &task, branch)
         .map_err(|why| format!("{how}, pero no pude ponerlo en una rama: {why}. Sus cambios están en {}", brought.patch.display()))?;
     let files = match brought.bundle.files { 1 => "1 archivo".into(), n => format!("{n} archivos") };
     let text = format!("{how}. Cambió {files}, en la rama {} y sin unir a nada.{said}\nPara verlo: /diff {1}. Para unirlo: /merge {1}",
         plan.branch, plan.slug);
-    Ok(Report { ok: true, text, landed: Some(Landed { plan, profile, task }) })
+    Ok(done(true, text, Some(Landed { plan, profile, task })))
 }
 
 fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {
@@ -120,9 +142,17 @@ fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, Stri
     let of = format!("del commit {:.7}", r.plan.run.source_sha);
     if r.outcome != Some(Outcome::Passed) {
         // Only a build that ran has something to show.
-        let log = if r.outcome == Some(Outcome::Failed) { storage::log(db, r, (io.now)(), io.request).unwrap_or_default() } else { String::new() };
+        let log = if r.outcome == Some(Outcome::Failed) { again(io, || storage::log(db, r, (io.now)(), io.request)) } else { Ok(String::new()) };
+        let why = match &log {
+            Ok(log) if !log.trim().is_empty() => wrong(log),
+            Ok(_) => unread(r, lost, "su registro está vacío"),
+            Err(_) => unread(r, lost, "la máquina no entregó su registro; cuando responda, pide el resultado otra vez"),
+        };
         let invite = if lost { String::new() } else { super::repair::invitation(r) };
-        return Ok(Report::new(false, format!("{what} {of} no terminó bien en la nube: {}.{}{invite}", failure(r, lost), wrong(&log))));
+        return Ok(Report {
+            output: Some(last_lines(&log.unwrap_or_default())),
+            ..Report::new(false, format!("{what} {of} no terminó bien en la nube: {}.{why}{invite}", failure(r, lost)))
+        });
     }
     let done = format!("{what} {of} terminó bien en la nube en {}.", took(r));
     if !release { return Ok(Report::new(true, done)); }
@@ -220,12 +250,46 @@ fn refusal(reason: &str) -> String {
     }.into()
 }
 
-/// What the agent said last, as a quote of its own.
-fn said(db: &Store, r: &Record, io: &Io<'_>) -> String {
-    let Ok(answer) = continuity::query(db, r, Query::Answer, io.now, io.request) else { return String::new() };
-    let text = clean(answer["text"].as_str().unwrap_or_default(), 1200);
-    if answer["run"] != r.id() || text.is_empty() { return String::new(); }
-    format!("\n{} «{text}»", if answer["failed"] == true { "Error que dio:" } else { "Dice, sin comprobar:" })
+/// What the agent said last: a quote for the chat, all of it, and whether it is an error instead of an answer. Empty when
+/// it left no message.
+fn words(db: &Store, r: &Record, io: &Io<'_>) -> Result<(String, String, bool), String> {
+    let answer = continuity::query(db, r, Query::Answer, io.now, io.request)?;
+    if answer["run"] != r.id() { return Err("la máquina contestó sobre otro trabajo".into()); }
+    let (whole, error) = (answer["text"].as_str().unwrap_or_default(), answer["failed"] == true);
+    let text = clean(whole, 1200);
+    if text.is_empty() { return Ok(Default::default()); }
+    let quote = format!("\n{} «{text}»", if error { "Error que dio:" } else { "Dice, sin comprobar:" });
+    Ok((quote, whole.to_owned(), error))
+}
+
+/// What the chat saw the agent do, one line for each step; nothing when its machine does not tell them.
+fn steps(r: &Record, io: &Io<'_>) -> String {
+    let Some(events) = io.events else { return String::new() };
+    let session = format!("cloud-{}", r.id());
+    events.snapshot_arc().iter().filter(|event| event.session_id == session)
+        .filter_map(|event| event.text.as_deref().or(event.detail.as_deref())).collect::<Vec<_>>().join("\n")
+}
+
+/// Says that the reason of a failure is missing, unless the sentence before already tells it (`failure`). A model that is
+/// not told so makes one up, or promises to come back with it.
+fn unread(r: &Record, lost: bool, why: &str) -> String {
+    let told = lost || r.stop_requested || r.outcome != Some(Outcome::Failed) || node::permit_timeout(r) || node::idle_timeout(r);
+    if told { return String::new(); }
+    let code = match r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+        Some(code) => format!("Código de salida: {code}"),
+        None => "No hay código de salida: puede que no llegara a empezar o que la máquina lo cerrara".into(),
+    };
+    format!("\nNo pude leer el motivo: {why}. {code}.")
+}
+
+/// The end of what a job wrote, for the model alone, with what looks like a credential masked.
+fn last_lines(text: &str) -> String {
+    // The colours go first: a secret with one inside would not look like a secret.
+    let masked = redact(&strip_ansi(text.as_bytes()).join("\n"));
+    let mut last: Vec<String> = masked.lines().rev().filter(|line| !line.trim().is_empty()).take(OUTPUT_LINES)
+        .map(|line| clean(line, OUTPUT_LINE_CHARS)).collect();
+    last.reverse();
+    last.join("\n")
 }
 
 /// The lines of a log that explain a failure: its own summary and the last errors, or else how it ends.

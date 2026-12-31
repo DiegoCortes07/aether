@@ -423,7 +423,7 @@ impl Aether {
         };
         let asked = match &view.note { Some(why) => format!("{} {choose}", clean(why, 400)), None => choose };
         let mut slot = self.pending.lock().unwrap();
-        if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
+        if self.launch_epoch() != epoch || self.read_only_host() || self.stop.load(Ordering::SeqCst) {
             drop(slot);
             if let Some(key) = request.shared_mission_key() {
                 shared_images::release(&shared_images::base(), &key);
@@ -617,7 +617,7 @@ impl Aether {
 
     /// Restore the exact validated picker behind an unapproved preview card.
     pub(crate) fn reopen_launch_selection(&self, id: &str) -> bool {
-        if self.accepting_batch.load(Ordering::SeqCst) || self.plan_mode() { return false; }
+        if self.accepting_batch.load(Ordering::SeqCst) || self.read_only_host() { return false; }
         let _turn = match self.turn.try_lock() { Ok(turn) => turn, Err(_) => return false };
         let mut slot = self.pending.lock().unwrap();
         let Some(Pending::LaunchApproval(approval, pending)) = slot.as_ref() else { return false };
@@ -760,7 +760,7 @@ impl Aether {
     /// Starts a non-blocking, read-only VM pre-survey once the user explicitly selects "Máquina virtual" in the
     /// launch picker, so SSH checks run in the background while they pick model and effort.
     pub(crate) fn warm_cloud_launch(&self, id: &str, program: Option<&str>) {
-        if self.plan_mode() { return; }
+        if self.read_only_host() { return; }
         let info = {
             let slot = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match slot.as_ref() {
@@ -793,7 +793,7 @@ impl Aether {
         // Keep ownership of this turn until ask_op installs the cloud confirmation.
         // The pending lock, unlike the turn, must be released before that call.
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
-        if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }
         let selection = match self.pending.lock().unwrap().as_ref() {
             Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms() => (**s).clone(),
             _ => return Err(STALE.into()),
@@ -926,7 +926,7 @@ impl Aether {
             parts.push(ConfirmPart::data("Cambiar modelo", "Responde «cambiar modelo» para volver a la elección antes de confirmar."));
         }
         let mut slot = self.pending.lock().unwrap();
-        if self.launch_epoch() != epoch || self.plan_mode() || !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms()) {
+        if self.launch_epoch() != epoch || self.read_only_host() || !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms()) {
             drop(slot);
             if let Pending::Action { token, .. } = pending { self.assistant.withdraw_unshown_action(&token); }
             return Err(STALE.into());
@@ -948,7 +948,7 @@ impl Aether {
     pub(crate) fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<TurnOutcome, AssistantError> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         let picked = Picked { id, accepted };
-        if self.plan_mode() || !picked.covers(self.pending.lock().unwrap().as_ref(), crate::collector::now_ms()) {
+        if self.read_only_host() || !picked.covers(self.pending.lock().unwrap().as_ref(), crate::collector::now_ms()) {
             return Err(AssistantError::new("stale", STALE));
         }
         let _latency = self.latency.start();

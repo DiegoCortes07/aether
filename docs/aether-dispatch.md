@@ -2,6 +2,12 @@
 
 Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aislada en un worktree Git. En la [pantalla de inicio](launch-picker.md) eliges agente, modelo, esfuerzo y perfil, y ves la tarea, la carpeta y la rama: su **Enter** final lanza el agente, sin otra pregunta en el chat. Un agente lanzado no equivale a un resultado terminado; supervisa la sesión y examina el estado del worktree antes de integrar o descartar.
 
+## Enrutamiento desde el chat
+
+Una petición positiva y explícita para crear, iniciar o despachar un agente o una misión se conserva aunque sea pequeña. También se despacha el desarrollo claramente extenso; preguntas, menciones, negaciones y alcance ambiguo no se convierten por sí solos en una misión. En esos casos el modelo decide según la tarea completa.
+
+Las operaciones cotidianas y la reparación de fallos siguen en el chat: para una instalación, configuración, comando general o reparación de un comando se usa la herramienta de operación con sus confirmaciones y límites vigentes, no se crea una misión solo porque algo falló. Las rutas ya dedicadas —por ejemplo Git, servidores y compilación— siguen usando sus herramientas propias; una compilación de destino no especificado no se manda silenciosamente a esta PC.
+
 ## Flujo recomendado
 
 1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
@@ -47,7 +53,7 @@ El seguimiento proactivo enlaza una solicitud con una identidad observada concre
 
 Los informes del agente siguen siendo informes, no verificaciones. Un recibo local de verificación solo se enlaza cuando coincide la sesión, el proyecto y el origen `verify_run`, y contiene hora y commit concretos; el aviso describe ese commit y esa ejecución como evidencia histórica, nunca como estado actual, integración o instalación. Una señal de permiso, bloqueo, fallo o actividad posterior explica qué revisar; no responde permisos ni ejecuta acciones. Las alertas tempranas del monitor siguen sujetas a la opción proactiva existente. Las señales solo se consideran para la identidad y el chat enlazados, y se descartan para sesiones ocultas o carpetas internas. Si la evidencia no conserva el vínculo exacto tras reiniciar, Aether no lo reconstruye por nombre.
 
-En un chat guardado, selecciona la sesión en Radar y escribe **«avísame cuando termine»**. También puedes indicar una etiqueta única, por ejemplo «avísame cuando termine #12345678». AETHER confirma si pudo registrar el aviso. No basta con mencionar una tarea ni con que el modelo prometa avisarte.
+En un chat guardado, selecciona la sesión en Radar y escribe **«avísame cuando termine»**. También puedes indicar una etiqueta única, por ejemplo «avísame cuando termine #12345678». AETHER confirma si pudo registrar el aviso. Mencionar una tarea no lo registra. Si el modelo promete avisarte, lo que deja es [una espera](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), que termina al cerrar AETHER. Las misiones de este chat no necesitan ninguna de las dos cosas: [su resultado llega solo](#qué-te-cuenta-el-chat-de-una-misión).
 
 - **Consultar o cancelar:** «¿Qué avisos tengo pendientes?» o «ya no me avises #12345678». El aviso pertenece a ese chat, a la fuente de los eventos y al identificador completo de la sesión. Si dos fuentes usan el mismo identificador, Aether no registra el aviso. Copiar mensajes a otro chat no lo activa. Al deshacer la solicitud, borrar el chat u ocultar al agente, el aviso desaparece.
 - **Qué llega solo:** con AETHER abierto y ese chat activo, un informe de cierre reciente del agente principal produce un aviso, aunque estés hablando de otro tema. Si está activa la proactividad, también puede llegar una advertencia previa de bloqueo, inactividad, fallo repetido o conflicto de edición. Una confirmación abierta o un turno en curso aplazan el aviso.
@@ -75,7 +81,7 @@ Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o 
 | Esc en la pantalla | Cancela ese agente y los que esperaban detrás. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
-| «Parar todo», **Ctrl+X** o modo plan | Detiene el resto. |
+| «Parar todo» o **Ctrl+X** | Detiene el resto. |
 
 Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba, con una confirmación por agente. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
 
@@ -106,6 +112,8 @@ Con Codex, que el texto aparezca en el cuadro de entrada no prueba que se haya e
 - Esa fila sale de lo que su programa comparte con AETHER. Con la captura de texto apagada, dice la acción sin el archivo ni el comando. Codex y OpenCode no avisan de que piden permiso: AETHER lo lee en su pantalla. Antigravity no comparte sus acciones: su fila se queda en `Le escribí la tarea en su terminal`. Nunca muestra lo que el agente piensa ni lo que le respondió una herramienta.
 - Una pausa no es un final. Si el agente calla, AETHER sigue vigilando hasta 24 horas y avisa cuando cierra su turno, termina su terminal o lleva mucho rato en silencio: 10 minutos si su trabajo ya está en commits, 30 si no. Si dejó algo en marcha en segundo plano, espera hasta dos horas.
 - El aviso final cabe en dos líneas: «Lista para integrar en main: 2 commits, 5 archivos» y qué falta. Los archivos, los hashes y el consumo están en `/diff <misión>` y en la tarjeta.
+- El modelo no espera a ese aviso: en cuanto el agente cierra su turno [sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas, con lo que pediste y el último mensaje del agente. El aviso llega después y no abre otro turno. En un [pipeline](#encadenar-misiones-con-un-pipeline), una [mesa de trabajo](aether-workbench.md) o una [comparación](#comparar-dos-alternativas) espera a que el conjunto termine o quede en pausa. Si detuviste, descartaste o ya integraste la misión, solo queda el aviso.
+- También vuelve si el agente se detiene en una pregunta que se lee en su pantalla, pero no la responde por ti. De Codex, OpenCode y Antigravity solo llega el aviso de una posible pregunta.
 - Si después el agente sigue trabajando y cambia el resultado, recibes otro aviso. Si no cambia nada, no.
 
 ### Si un agente nuevo se detiene en una pregunta suya

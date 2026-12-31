@@ -355,6 +355,25 @@ pub(super) fn adopt(db: &Connection, account: &Account<'_>, now_ms: u64) -> Resu
     Ok(machine)
 }
 
+/// After a verified power cycle only the address may change. Unlike an installation,
+/// this cannot replace an existing account, adopt a new key, or drop any authorizations.
+pub(super) fn relocate(db: &Connection, aliases: &[(&str, u64)], fingerprint: &str, old: &str, new: &str) -> Result<(), String> {
+    if aliases.is_empty() || new.parse::<std::net::IpAddr>().is_err() || !valid_fingerprint(fingerprint) {
+        return Err(fail("no pude validar la nueva dirección de la VM"));
+    }
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM compute_machines WHERE host=?1 AND state!='removed')",
+        [new], |r| r.get(0)).map_err(sql)?;
+    if occupied { return Err(fail("la IP nueva ya pertenece a otra cuenta registrada; no se cambiaron las cuentas")); }
+    for &(id, revision) in aliases {
+        let changed = tx.execute("UPDATE compute_machines SET host=?1,revision=revision+1
+            WHERE machine_id=?2 AND revision=?3 AND fingerprint=?4 AND host=?5 AND state='active' AND trust='google'",
+            params![new,id,revision,fingerprint,old]).map_err(sql)?;
+        if changed != 1 { return Err(fail("cambió una cuenta desde la confirmación; no se cambió ninguna dirección")); }
+    }
+    tx.commit().map_err(sql)
+}
+
 fn no_open_runs(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
     let open: Option<String> = tx.query_row(
         "SELECT run_id FROM runs WHERE destination=?1 AND state IN ('offered','active','uncertain') LIMIT 1",

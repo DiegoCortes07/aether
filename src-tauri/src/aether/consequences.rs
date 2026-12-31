@@ -24,6 +24,11 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::PushInitial { .. } => vec!["Tu código sale de este equipo y lo ve quien tenga acceso al repositorio."],
         Op::Publish(_) => vec!["Los commits salen de este equipo y los ve quien tenga acceso al repositorio."],
         Op::Process(plan) => plan.consequences(),
+        Op::StopProcess(_) => vec!["Se pedirá detener solo este proceso. Los cambios ya aplicados no se deshacen."],
+        Op::Operation(_) => vec![
+            "Se ejecutará con tu usuario, sin aislamiento de archivos ni de red. Puede afectar a otras carpetas o servicios.",
+            "El modelo recibirá la salida resumida. /undo no deshace los efectos de un comando.",
+        ],
         Op::IntegrateWorktrees(_) | Op::AgentIntegration(_) => vec![GOES_ON],
         // With nobody to wait for, it starts at once.
         Op::ScheduleIntegration(s) if s.waiting_on.is_empty() => vec![GOES_ON],
@@ -33,7 +38,8 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::Compare(_) => vec!["Dos agentes trabajan a la vez y los dos consumen uso.", "Cada uno tiene una carpeta y una rama propias; no toco tu árbol."],
         Op::MergeMission(_) => vec!["Tu rama recibe un commit de integración; no se sube nada a origin."],
         Op::DeliverMission(_) => vec![AS_YOU],
-        Op::EditsOn => vec!["Te sigo pidiendo un «sí» por cada cambio y cada comprobación, salvo lo que ya hayas autorizado en /autonomy."],
+        Op::EditsOn => vec!["Un «sí» puede cubrir un cambio y la comprobación que veas en la misma tarjeta."],
+        Op::Edit(e) if e.check.is_some() => vec!["Primero escribo el cambio sin commit. Solo si se aplica, ejecuto la comprobación indicada con tu usuario.", "/undo revierte el cambio, no los efectos de la comprobación."],
         Op::Edit(_) => vec!["Se escribe en tu carpeta de trabajo, sin commit.", "/undo lo devuelve mientras el archivo no cambie después."],
         Op::Run(r) if r.local.is_some() => vec!["Corre en este PC solo esta vez. La política git-only no cambia.", "/undo no deshace lo que escriban estos pasos."],
         Op::Run(r) if r.declared.is_some() => vec!["Corre el código del proyecto en tu equipo con tu usuario; puedes cortarlo mientras corre.", "/undo no deshace lo que los pasos escriban."],

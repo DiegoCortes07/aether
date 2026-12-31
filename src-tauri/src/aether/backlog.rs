@@ -1502,7 +1502,7 @@ pub(super) enum ToolGate<'a> {
     #[default]
     Normal,
     /// Only read-only and presentation tools may run; mutating/launch tools are blocked so resolved actions never repeat.
-    ReadOnlyOnly,
+    ReadOnly,
     /// A focused status question: same read tools, but no unrelated history or automatic reads.
     Observations(&'a str),
     /// Additional pages of user-selected local sources, not the rest of the project.
@@ -1534,7 +1534,7 @@ impl<'a> ToolGate<'a> {
         }
     }
 
-    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::Observations(_) | Self::LocalSources(_)) }
+    pub(super) fn requires_read_only(&self) -> bool { matches!(self, Self::ReadOnly | Self::Observations(_) | Self::LocalSources(_)) }
 
     pub(super) fn is_pair(&self) -> bool { matches!(self, Self::Pair(_)) }
 
@@ -1545,7 +1545,7 @@ impl<'a> ToolGate<'a> {
             Self::LocalSources(scope) => scope.block_reason(call),
             Self::Observations(_) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("Esta consulta de estado solo permite lecturas."),
-            Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+            Self::ReadOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::Pair(pair) => pair.blocks(call)
                 .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
@@ -1557,7 +1557,7 @@ impl<'a> ToolGate<'a> {
             Self::Normal => OwnedToolGate::Normal,
             Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).clone()),
             Self::LocalSources(scope) => OwnedToolGate::LocalSources((*scope).clone()),
-            Self::ReadOnlyOnly | Self::Observations(_) => OwnedToolGate::ReadOnlyOnly,
+            Self::ReadOnly | Self::Observations(_) => OwnedToolGate::ReadOnly,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
             Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
         }
@@ -1569,7 +1569,7 @@ impl<'a> ToolGate<'a> {
 pub(super) enum OwnedToolGate {
     #[default]
     Normal,
-    ReadOnlyOnly,
+    ReadOnly,
     LocalSources(super::direct_investigation::Scope),
     MessageThenSearch(super::research::Request),
     PairRecover(MissingAgent),
@@ -1577,7 +1577,7 @@ pub(super) enum OwnedToolGate {
 }
 
 impl OwnedToolGate {
-    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly | Self::LocalSources(_)) }
+    pub(super) fn requires_read_only(&self) -> bool { matches!(self, Self::ReadOnly | Self::LocalSources(_)) }
 
     /// Prompt discovery only. The actual call still needs its arguments,
     /// authorization and the exact pending scope checked by `block_reason`.
@@ -1586,7 +1586,8 @@ impl OwnedToolGate {
             Self::Normal => true,
             Self::LocalSources(_) => name == "read_file",
             Self::MessageThenSearch(_) => handoff_tool(name),
-            Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
+            // What a turn waits for, or left running, changes nothing either (`native_turn::TURN_TOOLS`).
+            Self::ReadOnly => READ_ONLY_TOOLS.contains(&name) || matches!(name, native_turn::WAIT_FOR | native_turn::BACKGROUND_STATUS),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
                 (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
             Self::PairNoMoreLaunches => name != super::batch::TOOL && !LAUNCH_TOOLS.contains(&name),
@@ -1598,7 +1599,7 @@ impl OwnedToolGate {
             Self::Normal => None,
             Self::LocalSources(scope) => scope.block_reason(call),
             Self::MessageThenSearch(_) => handoff_block(call),
-            Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+            Self::ReadOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::PairRecover(agent) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call))
                 .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
@@ -1967,7 +1968,8 @@ impl Aether {
     /// expiry, so `take_backlog_on_expiry` still recognizes it) to its approval card, an action its single-use token,
     /// an operation what it would do.
     pub(super) fn question_identity(&self) -> Option<String> {
-        let slot = self.pending.lock().unwrap();
+        // Also read while a turn that panicked unwinds (`waits::Unasked`).
+        let slot = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(match slot.as_ref()? {
             Pending::LaunchApproval(approval, _) => format!("launch:{}", approval.id),
             Pending::Selection(s) => format!("launch:{}", s.id()),
@@ -1980,7 +1982,8 @@ impl Aether {
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
     /// held is noted for the model instead.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
-        let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&b.request); b.listed.clear(); b });
+        // The user's own words say what they are after; around them a turn may carry some of AETHER's (`Answered::brief`).
+        let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&questionnaire::chosen(&b.request)); b.listed.clear(); b });
         let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished() || b.means) else {
             // A launch of the batch that did not start stays in sight while one of its questions is open.
             let asking = self.question_identity().is_some();
@@ -2041,6 +2044,13 @@ impl Aether {
         *self.backlog.lock().unwrap() = None;
         self.drop_unlaunched();
         self.publish_tasks(Vec::new());
+    }
+
+    /// A turn nobody wrote begins (`waits.rs`), so no question is open: what still waits behind one that expired is set
+    /// aside, as the next message would. What was already aside stays for the user.
+    pub(super) fn close_expired_backlog(&self) {
+        let closed = self.backlog.lock().unwrap().as_ref().map(|backlog| backlog.question.clone());
+        if closed.is_some() { self.set_backlog_aside(closed.as_deref()); }
     }
 
     /// The plan of a new message: what it asks for, after what the ones before it left for when the same is asked again.
@@ -2142,7 +2152,7 @@ impl Aether {
         say_head();
         if let Some(query) = backlog.public_query.take() {
             self.publish_tasks(Vec::new());
-            if stopped() || !ran || !yes || expired || self.plan_mode() { return head; }
+            if stopped() || !ran || !yes || expired || self.read_only_host() { return head; }
             // Only the original, independent user request can run here.
             let answer = self.native_web_answer(query, engine);
             return format!("{head}\n\n{}", self.publish_web_answer(answer, save_transcript));
@@ -2276,7 +2286,7 @@ impl Aether {
                 texts.join("; "),
             ));
             remaining_steps.clear();
-            ToolGate::ReadOnlyOnly
+            ToolGate::ReadOnly
         } else {
             missing.map(PairContinuation::Recover)
                 .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches))

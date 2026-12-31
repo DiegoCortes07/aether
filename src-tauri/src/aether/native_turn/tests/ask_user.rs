@@ -5,12 +5,12 @@ use crate::aether::questionnaire::{Form, Reply, BETWEEN, MAX_QUESTIONS};
 type ChatScript = Box<dyn Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync>;
 
 /// A chat engine that keeps its session: each turn runs the script with its number.
-struct Chat { script: ChatScript, turns: Mutex<Vec<(Option<String>, String)>> }
+pub(super) struct Chat { script: ChatScript, turns: Mutex<Vec<(Option<String>, String)>> }
 impl Chat {
     fn new(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self { script: Box::new(script), turns: Mutex::default() })
     }
-    fn turns(&self) -> Vec<(Option<String>, String)> { self.turns.lock().unwrap().clone() }
+    pub(super) fn turns(&self) -> Vec<(Option<String>, String)> { self.turns.lock().unwrap().clone() }
 }
 impl NativeRunner for Chat {
     fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
@@ -28,7 +28,7 @@ impl NativeRunner for Chat {
     }
 }
 
-fn chat(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> (Rig, Arc<Chat>) {
+pub(super) fn chat(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> (Rig, Arc<Chat>) {
     let runner = Chat::new(script);
     (chat_retry_rig(runner.clone()), runner)
 }
@@ -39,7 +39,7 @@ fn question(text: &str, topic: &str) -> Value {
     ]})
 }
 
-fn scope() -> Value { json!({"questions": [question("¿Qué chats exporto?", "Alcance")]}) }
+pub(super) fn scope() -> Value { json!({"questions": [question("¿Qué chats exporto?", "Alcance")]}) }
 
 fn forms(r: &Rig) -> Vec<Form> {
     r.events().into_iter().filter_map(|e| if let AetherEvent::Questions { form } = e { Some(form) } else { None }).collect()
