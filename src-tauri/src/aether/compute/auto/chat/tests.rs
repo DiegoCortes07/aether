@@ -867,6 +867,9 @@ fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
     wrong = tab.clone();
     wrong.machine.push('x');
     assert!(h.aether.open_cloud_tab(&wrong).is_err());
+    wrong = tab.clone();
+    wrong.agent.push('x');
+    assert!(h.aether.open_cloud_tab(&wrong).is_err());
     host.0.lock().unwrap()[1].cwd = data.to_string_lossy().into_owned();
     assert!(h.aether.open_cloud_tab(tab).is_err());
     fs::remove_file(Origin::path(&db, run.id())).unwrap();

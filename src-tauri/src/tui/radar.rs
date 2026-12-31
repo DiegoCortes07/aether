@@ -209,15 +209,20 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
     radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
-/// Keep the session id available for hosted-terminal reconciliation. Only the cloud
-/// adapter's namespaced source on a matching run may add a machine to the label.
-fn cloud_label(row: &SessionRow) -> Option<String> {
-    let run = row.id.strip_prefix("cloud-")?;
-    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    let (name, machine) = row.source.as_deref()?.strip_prefix("cloud:")?.split_once('@')?;
-    if !matches!(name, "Codex" | "Claude" | "Antigravity" | "Gentle Shell")
+/// Display and direct opening use the same identity, not a nickname or a shortened run.
+/// This is only a selection: Compute checks it against the approved record before opening.
+pub(super) fn cloud_identity<'a>(id: &'a str, source: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let run = id.strip_prefix("cloud-")?;
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
+    let (name, machine) = source.strip_prefix("cloud:")?.split_once('@')?;
+    if !aether_run::agent::profiles().any(|id| aether_run::agent::profile_name(id) == Some(name))
         || !(1..=32).contains(&machine.len())
         || !machine.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') { return None; }
+    Some((run, name, machine))
+}
+
+fn cloud_label(row: &SessionRow) -> Option<String> {
+    let (_, name, machine) = cloud_identity(&row.id, row.source.as_deref()?)?;
     Some(format!("{name} @{machine}"))
 }
 

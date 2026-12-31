@@ -74,6 +74,21 @@ fn remote_tabs_ignore_input_while_waiting_and_discard_late_replies_on_escape() {
 }
 
 #[test]
+fn direct_cloud_row_open_shows_its_target_and_escape_discards_the_late_reply() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut picker = Manage::New(Launcher::opening(remote("Codex", "a"), rx));
+    let screen = drawn(&picker);
+    for text in ["Abriendo la terminal", "Codex", "nube-2", "aaaaaaaa", "Esc cierra"] {
+        assert!(screen.contains(text), "{screen}");
+    }
+    assert_eq!(picker.key(key(K::Enter)), Outcome::None, "Enter cannot redirect a pending exact-run open");
+    assert_eq!(picker.paste("no enviar"), Outcome::None);
+    assert_eq!(picker.key(key(K::Esc)), Outcome::Close);
+    drop(picker);
+    assert!(tx.send(Ok(CloudReply::Tabs(vec![]))).is_err(), "a cancelled modal discards the stale reply");
+}
+
+#[test]
 fn remote_tabs_scroll_and_fit_a_narrow_picker_without_losing_the_exact_id() {
     let mut choices = vec![remote("Codex", "a"); 1000];
     choices[999] = remote("Claude", "b");

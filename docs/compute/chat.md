@@ -1,5 +1,9 @@
 # Compute desde el chat
 
+Selecciona el agente de la nube en el radar y pulsa **Enter** en «Riel · Órbita» u **o** en la interfaz clásica. También puedes elegir **n → Nube**. Aether abre la terminal del encargo exacto: comprueba el proyecto, la máquina y el permiso. Si ya no está disponible, no abre otra sesión en su lugar.
+
+Mientras el agente trabaja en automático, ves sus pasos sin interrumpirlo. **Ctrl+]** vuelve al radar; **Ctrl+C** sale de la vista de observación, no cancela el encargo. Solo si quieres tomar el control, pulsa **Intro** y confirma con **sí**. Eso interrumpe el modo automático y continúa la misma conversación.
+
 Para usar tu máquina hablando, [pídelo en el chat](ask.md). Esta página es la referencia de las órdenes que hacen cada paso por separado.
 
 Las órdenes de Compute se escriben directamente en el chat, sin pasar la petición al modelo. Selecciona una sesión del proyecto en el radar. Si no hay ninguna, usa una ruta local absoluta dentro de tus raíces de trabajo: `/compilar @"C:\Proyectos\Mi aplicación" full`. También sirve una raíz de trabajo si ella misma es el repositorio Git. Repite el prefijo en las órdenes siguientes mientras no tengas un proyecto seleccionado.

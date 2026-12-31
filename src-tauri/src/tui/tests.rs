@@ -5580,6 +5580,60 @@ fn remote_tabs_follow_the_picker_to_the_exact_pane_before_the_radar_refreshes() 
     assert!(host.only_views());
 }
 
+#[test]
+fn opening_a_fresh_cloud_radar_row_attaches_the_exact_run_without_input() {
+    use crate::aether::compute::CloudTab;
+    use crate::terminal::protocol::SessionInfo;
+    struct Remote(CloudTab, SessionInfo);
+    impl chat::Engine for Remote {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("no model") }
+        fn cancel(&self) { panic!("no cancellation") }
+        fn cloud_tabs(&self) -> Result<Vec<CloudTab>, String> { panic!("no search for a similar job") }
+        fn open_cloud_tab(&self, tab: &CloudTab) -> Result<SessionInfo, String> {
+            assert_eq!(tab, &self.0);
+            Ok(self.1.clone())
+        }
+    }
+
+    let expected = CloudTab { agent: "OpenCode".into(), root: "Proyecto".into(), machine: "nube".into(), run: "b".repeat(32) };
+    let selected = format!("cloud-{}", expected.run);
+    let now = crate::collector::now_ms();
+    let mut board = Board::default();
+    board.events = Arc::new(["a", "b"].into_iter().map(|key| {
+        let mut e = AgentEvent::new(crate::model::Agent::Opencode, format!("cloud-{}", key.repeat(32)), now, crate::model::Kind::SessionStart);
+        e.project = Some("Proyecto".into());
+        e.source = Some("cloud:OpenCode@nube".into());
+        e
+    }).collect());
+    board.rebuild(now);
+    board.reveal(&selected);
+    assert_eq!(board.selected_session(), Some(selected.as_str()));
+    assert!(board.selected_terminal().is_none());
+
+    let mut target = hosted("cloud-host-exact");
+    target.program = crate::terminal::protocol::PROGRAM_CLOUD.into();
+    target.linked_session_id = Some(selected);
+    let mut previous = target.clone();
+    previous.id = "closed-view".into();
+    previous.alive = false;
+    board.sync_hosted(vec![previous], now);
+    assert!(board.selected_terminal().is_none(), "a closed view must not prevent reopening the remote job");
+    let host = terminal_view::FakeHost::start(vec![hosted("other"), target.clone()], &[]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(Arc::new(Remote(expected, target)), rx);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let (mut state, mut attached, mut leaving, mut selection) = (State::default(), None, Vec::new(), None);
+    board.open_cloud_row(&mut panel);
+    assert!(host.wait(|_| answer_requests(&mut terminal, &mut panel, &mut board, &mut state,
+        &mut attached, &mut leaving, &mut selection, &host.config()).unwrap()));
+    assert!(board.manage.is_none());
+    let view = attached.unwrap();
+    assert_eq!(view.current().id, "cloud-host-exact");
+    assert!(host.wait(|h| h.count("attach") == 1));
+    assert!(host.writes().is_empty());
+    for handle in view.close() { handle.join().unwrap(); }
+}
+
 /// An engine that answers nothing: the chat's events come from the test.
 struct Quiet;
 impl chat::Engine for Quiet {

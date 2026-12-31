@@ -181,6 +181,14 @@ impl Launcher {
         Self { programs, folders, cloud: None, tab: 0, waiting: None, step: Step::Program, program: 0, folder: 0, typed: String::new() }
     }
 
+    /// Direct open from a selected cloud activity row; the worker captures its stable run id.
+    pub(crate) fn opening(tab: CloudTab, reply: Receiver<Result<CloudReply, String>>) -> Self {
+        let mut launcher = Self::new(Vec::new(), Vec::new()).with_cloud(vec![tab]);
+        launcher.step = Step::Cloud;
+        launcher.wait_for(reply);
+        launcher
+    }
+
     /// The cloud row stays after all local programs, including when there are none.
     pub(crate) fn with_cloud(mut self, choices: Vec<CloudTab>) -> Self {
         self.cloud = Some(choices);

@@ -623,6 +623,22 @@ impl Board {
         self.hosted.iter().find(|s| radar::host_row_id(s) == id)
     }
 
+    /// A job can be on the radar before it has a hosted view. Capture this selection
+    /// now, so a refresh or a second job with the same name cannot redirect the open.
+    fn open_cloud_row(&mut self, panel: &mut Panel) {
+        let tab = self.selected_session().and_then(|id| self.rows.iter().find(|row| row.id == id)).and_then(|row| {
+            let (run, agent, machine) = radar::cloud_identity(&row.id, row.source.as_deref()?)?;
+            Some(crate::aether::compute::CloudTab {
+                agent: agent.into(), machine: machine.into(), root: self.row_folder(row)?.into(), run: run.into(),
+            })
+        });
+        let Some(tab) = tab else { return panel.tell(no_terminal()); };
+        match panel.cloud_picker(Some(tab.clone())) {
+            Ok(reply) => self.manage = Some(picker::Manage::New(picker::Launcher::opening(tab, reply))),
+            Err(why) => panel.tell(why),
+        }
+    }
+
     fn sync_missions(&mut self, panel: Option<&Panel>, now: u64) -> bool {
         self.stage_updates = panel.and_then(Panel::stage_updates);
         let mut hosted = match panel.and_then(Panel::hosted_snapshot) {
@@ -4142,7 +4158,10 @@ where
                     }
                 }
                 None => {
-                    if let Some(panel) = panel.as_mut() { panel.tell(no_terminal()); }
+                    if let Some(panel) = panel.as_mut() {
+                        board.open_cloud_row(panel);
+                        if board.manage.is_some() { state.focus = Focus::Navigation; }
+                    }
                 }
             },
             // The raw fallback (`O`): the native full-screen passthrough, which blocks the loop until Ctrl+].

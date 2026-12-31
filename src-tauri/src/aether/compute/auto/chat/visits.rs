@@ -157,7 +157,9 @@ impl Aether {
         if !attach::valid_run(&tab.run) { return Err(NO_HOST.into()); }
         let mut db = self.cloud_store()?;
         db.writable()?;
-        let (root, project) = self.cloud_project_of(&mut db, tab.root.to_str())?;
+        // A radar row is only a hint. Never resolve a project from an event-supplied path.
+        let origin = Origin::of(&db, &tab.run).filter(|o| o.root == tab.root).ok_or(NO_HOST)?;
+        let (root, project) = self.cloud_project_of(&mut db, origin.root.to_str())?;
         let r = db.lookup(&project, &tab.run)?;
         if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
         let chat = self.origin();
