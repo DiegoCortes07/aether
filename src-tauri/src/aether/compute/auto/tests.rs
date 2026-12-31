@@ -42,6 +42,8 @@ pub(super) struct Cloud {
     pub now: Shared<u64>,
     /// Operation and account of every message.
     pub seen: Shared<Vec<String>>,
+    /// The body of every message about a copy of a workspace that is still in use.
+    pub wire: Shared<Vec<Value>>,
     pub said: Shared<Vec<String>>,
     pub mirror: Shared<Vec<String>>,
     pub sent: Shared<Vec<String>>,
@@ -98,7 +100,7 @@ pub(super) fn lab(accounts: &[Account]) -> (Cloud, Store) {
     machines::initialize(&db.conn).unwrap();
     let project = db.project(&Checkout::new(&SystemRunner, &pc).project_key().unwrap()).unwrap();
     let cloud = Cloud {
-        temp, pc, project, now: Shared::new(1000), seen: Default::default(), said: Default::default(), mirror: Default::default(),
+        temp, pc, project, now: Shared::new(1000), seen: Default::default(), wire: Default::default(), said: Default::default(), mirror: Default::default(),
         sent: Default::default(), states: Shared::new(vec![(0, "running")]), silent: Default::default(), models: Default::default(),
         caps: Shared::new(vec!["hello", "probe", "sources", "agent_answer", "log"]), closing: Shared::new(false),
         answer: Shared::new("Listo."), log: Default::default(), work: Default::default(), admitted: Default::default(),
@@ -178,6 +180,7 @@ impl Cloud {
     pub fn reply(&self, machine: &Machine, body: &Value) -> Result<Value, String> {
         let op = body["op"].as_str().unwrap();
         self.seen.borrow_mut().push(format!("{op} {}", machine.id));
+        if op.starts_with("agent_snapshot") { self.wire.borrow_mut().push(body.clone()); }
         let state = self.state();
         if op == "start" { self.admitted.set(body["spec_sha"].clone()); }
         if state == "off" || self.silent.borrow().iter().any(|quiet| *quiet == op || *quiet == machine.host) {
@@ -236,12 +239,15 @@ impl Cloud {
             "agent_suspend" => agent("suspended", json!("quota_checkpoint"), json!(1)),
             "agent_cancel" => agent("ended", json!("cancelled"), Value::Null),
             "agent_answer" => Ok(json!({"text":*self.answer.borrow(), "failed":state == "failed", "cut":false})),
-            "agent_result" | "agent_checkpoint" => Ok(self.offer(body)),
-            "agent_recv" | "agent_checkpoint_recv" => {
+            "agent_result" | "agent_checkpoint" | "agent_snapshot" => Ok(self.offer(body)),
+            "agent_recv" | "agent_checkpoint_recv" | "agent_snapshot_recv" => {
                 let work = self.work.borrow();
                 let bytes = &work.as_ref().unwrap().1;
-                Ok(json!({"sha256":body["sha256"], "offset":0, "data":padded(bytes), "chunk_sha256":sha256(bytes),
-                    "next_offset":bytes.len(), "complete":true}))
+                let mut chunk = json!({"sha256":body["sha256"], "offset":0, "data":padded(bytes), "chunk_sha256":sha256(bytes),
+                    "next_offset":bytes.len(), "complete":true});
+                // The node repeats the nonce of the copy in each of its chunks.
+                if op == "agent_snapshot_recv" { chunk["snapshot"] = body["snapshot"].clone(); }
+                Ok(chunk)
             }
             "start" => Ok(json!({"state":"accepted"})),
             "status" => match state {

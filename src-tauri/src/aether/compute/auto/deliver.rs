@@ -17,7 +17,9 @@ use std::{io::Write, path::{Path, PathBuf}, time::Duration};
 
 #[cfg(test)]
 mod tests;
+mod snapshot;
 mod visit;
+pub(in crate::aether::compute) use snapshot::pickup;
 pub(in crate::aether::compute) use visit::{visit, visited};
 
 /// Left next to the received result once it is in a branch.

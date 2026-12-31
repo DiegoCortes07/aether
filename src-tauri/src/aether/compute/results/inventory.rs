@@ -49,7 +49,7 @@ pub(super) fn inspect(db: &Store, r: &Record, kind: Kind) -> Result<String, Stri
 }
 
 fn no_offer(id: &str, kind: Kind) -> String {
-    let verb = match kind { Kind::Completed => "resultado", Kind::Checkpoint => "parcial" };
+    let verb = match kind { Kind::Completed | Kind::Snapshot => "resultado", Kind::Checkpoint => "parcial" };
     format!("Resultado {id}: no hay una oferta local retenida. No se contactó al equipo. Siguiente paso remoto: /llevar {verb} {id}")
 }
 

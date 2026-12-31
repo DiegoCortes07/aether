@@ -1280,6 +1280,10 @@ impl Aether {
         let r = pick(&db, &project, id, |r| r.phase != Phase::Ended || !deliver::settled(&db, r), "")
             .or_else(|why| if id.is_some() { Err(why) } else { pick(&db, &project, None, |_| true, "en este proyecto todavía no se ha enviado ningún trabajo a la nube") })?;
         authorized_origin(&db, &root, r.id())?;
+        // Asked for by name, so a follower of the same agent or an open terminal is no reason to wait for its end.
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        if let Some(open) = visits::live(&db, &r, &io) { return self.cloud_pickup(&db, &r, &root, open); }
         let per_run = run_row(r.id());
         let legacy = row(&r.plan.run.destination);
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == per_run || job.target == legacy) {
@@ -1291,6 +1295,25 @@ impl Aether {
             Phase::Ended => format!("Voy a traer el resultado de {}. Te aviso aquí.", what(&r)),
             _ => format!("Retomo {}. Te aviso aquí cuando termine.", what(&r)),
         })
+    }
+
+    /// The changes an agent has now, uncommitted ones included, in a branch of their own: it keeps working and its
+    /// terminal stays open. `open` is the visit that is open, if any. Only `result` reaches it; no listener or status does.
+    fn cloud_pickup(&self, db: &Store, r: &Record, root: &Path, open: Option<u64>) -> Result<String, String> {
+        let (project, id, follow) = (r.plan.run.project.clone(), r.id().to_owned(), target_for_record(db, r));
+        let summary = format!("la copia de los cambios actuales de {}", what(r));
+        self.cloud_thread_with_kind(AUDIT, &format!("{follow}:copia"), root, &summary, self.origin(), || Ok(None), move |line, ticket| {
+            line.run(ticket, |db, repo, io| {
+                let origin = authorized_origin(db, repo.root, &id)?;
+                let r = db.lookup(&project, &id)?;
+                deliver::pickup(db, repo, &r, origin.branch.as_deref(), open, io).map(Some)
+            })
+        })?;
+        // An agent at work keeps its follower: bring it back when nobody follows it any more.
+        if r.phase == Phase::Active && self.background.available(&follow, now_ms()).is_ok() {
+            let _ = self.cloud_resume(db, r, root, None, self.origin());
+        }
+        Ok(format!("Voy a traer ahora una copia de los cambios actuales de {}, incluidos los que aún no confirmó, sin interrumpirlo ni cerrar su terminal. Quedará en una rama aparte y te aviso aquí.", what(r)))
     }
 
     /// Where the end of a `job` that already runs is told: in the chat that asked for it, which may be another one.
