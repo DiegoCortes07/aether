@@ -235,6 +235,44 @@ fn the_original_goal_survives_an_error_a_changed_command_and_a_fresh_confirmatio
 }
 
 #[test]
+fn a_fresh_terminal_chat_keeps_its_project_tools_for_a_requested_jobs_followup_only() {
+    for disabled in [false, true] {
+        let repo = temp_repo();
+        let command = if cfg!(windows) { "Write-Output 'fixture-no-version'; exit 5" }
+            else { "echo fixture-no-version; exit 5" };
+        let mut r = rig(&[&operation(&repo.repo, command), &operation(&repo.repo, "git --version"),
+            r#"{"say":"También comprobé Git."}"#], none());
+        r.memory = Arc::new(Memory::open_in_memory().unwrap());
+        r.aether.assistant.set_memory(r.memory.clone());
+        save_root(&r, &repo.root);
+        r.aether.attach();
+        let console = r.aether.console_events();
+        r.aether.bind_conversation("fresh-version-check");
+        let goal = "Comprueba la herramienta y, si no responde, verifica la versión de Git";
+        r.aether.say(goal).unwrap();
+        let started = r.aether.say(MAX_PHRASE).unwrap().reply;
+        assert!(started.contains("/processes"), "{started}");
+        let limit = std::time::Instant::now() + Duration::from_secs(15);
+        while !r.aether.wake_due() {
+            assert!(std::time::Instant::now() < limit, "no completion");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if disabled { r.aether.set_edits_enabled(false).unwrap(); }
+        let reply = r.aether.wake().unwrap().reply;
+        let log = r.memory.audit_list(20);
+        let checks = log.iter().filter(|e| e.action_kind == "aether_operation" && e.execution_status == "auto_ok").count();
+        assert_eq!(checks, usize::from(!disabled), "{reply}");
+        assert!(!r.memory.effective_autonomy_for(None).enabled);
+        if !disabled {
+            assert!(r.aether.question_expires().is_none() && !r.aether.wake_due(), "{reply}");
+            assert!(r.prompts().last().is_some_and(|p| p.contains(goal) && p.contains("git version ")), "{reply}");
+            assert_eq!(console.try_iter().filter(|msg| matches!(msg, ConsoleMessage::Event(event)
+                if matches!(&event.event, AetherEvent::Confirm { .. }))).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn a_terminal_operation_wakes_only_its_own_chat_with_the_error_and_not_a_new_user_message() {
     let repo = temp_repo();
     let command = if cfg!(windows) { "[Console]::Error.WriteLine(('x' * 6000) + 'fixture-port-taken'); exit 5" }

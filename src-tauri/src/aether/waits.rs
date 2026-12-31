@@ -48,6 +48,7 @@ pub(super) const WAKE: &str = "[AETHER: el usuario no ha escrito nada nuevo. Est
 pub(super) struct Origin {
     conversation: Option<String>,
     request: String,
+    project_followup: bool,
     /// `Chat::id`, which goes along when the conversation goes on under another name.
     chat: u64,
     stopped: u64,
@@ -58,6 +59,13 @@ pub(super) struct Origin {
 }
 
 impl Origin {
+    /// Keep the project toolbox visible for a supervised job, never the
+    /// command's approval. This marker cannot come from process output.
+    pub(super) fn project_job(mut self) -> Self {
+        self.project_followup = true;
+        self
+    }
+
     pub(super) fn request(&self) -> &str { &self.request }
 
     /// The same place, for something the user asked for in other words than their last ones.
@@ -85,6 +93,7 @@ impl Origin {
 /// News of a job, until a turn takes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Arrival {
+    project_followup: bool,
     /// A power approval is not a launch approval. Retain the original typed request
     /// in memory, never in the model history or the visible completion message.
     launch: Option<Box<super::compute::auto::chat::ResumeLaunch>>,
@@ -215,7 +224,7 @@ impl State {
         let stopped = book.stopped;
         let chat = book.chat(conversation);
         Origin {
-            conversation: conversation.cloned(), request: chat.asked.clone(),
+            conversation: conversation.cloned(), request: chat.asked.clone(), project_followup: false,
             chat: chat.id, stopped, forgotten: chat.forgotten, undone: chat.undone, _live: chat.live.clone(),
         }
     }
@@ -265,7 +274,8 @@ impl State {
         let Some(chat) = book.open(origin) else { return false };
         if launch.is_some() && chat.undone != origin.undone { return false; }
         let request = if chat.undone == origin.undone { origin.request.clone() } else { String::new() };
-        chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request, launch });
+        let project_followup = origin.project_followup && launch.is_none();
+        chat.arrived.push(Arrival { text: quotable(text), output: quotable(output), request, launch, project_followup });
         let extra = chat.arrived.len().saturating_sub(KEPT);
         chat.arrived.drain(..extra);
         true
@@ -413,7 +423,9 @@ fn turn(arrivals: &[Arrival], last: bool, limit: usize) -> Answered {
     let end = if last { format!("{LAST_TURN}\n{WAKE}") } else { WAKE.to_owned() };
     let room = limit.saturating_sub(count(&head) + count(&end) + 1) / arrivals.len().max(1);
     let news: String = arrivals.iter().map(|arrival| arrival.shown(room)).collect();
-    Answered { shown: String::new(), own: String::new(), brief: format!("{head}{news}\n{end}"), request, woken: true }
+    // No inherited toolbox after undo or when unrelated jobs arrive together.
+    let project_followup = asked.len() == 1 && arrivals.iter().all(|a| a.project_followup && !a.request.is_empty());
+    Answered { shown: String::new(), own: String::new(), brief: format!("{head}{news}\n{end}"), request, woken: true, project_followup }
 }
 
 fn count(text: &str) -> usize { text.chars().count() }

@@ -49,6 +49,8 @@ Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo
 
 La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
+Si confirmaste un trabajo local desde el chat, su respuesta conserva las herramientas de proyecto sin pedir que las actives. No conserva el permiso para ejecutar otro comando. Las consultas directas pueden resolverse solas; los cambios que necesitan autorización muestran su propia propuesta. Una notificación ajena, un encargo deshecho o resultados de distintas peticiones no heredan ese acceso.
+
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
 Lo mismo pasa con todo lo que el chat deja en marcha:
@@ -100,7 +102,7 @@ Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación
 
 Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, confirma primero el cambio a `main`. El árbol debe estar limpio.
 
-Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez: cuando termina, AETHER propone la siguiente. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos en la comprobación previa, AETHER no inicia la fusión.
+Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez: cuando termina, AETHER propone la siguiente. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos de texto y la tarjeta incluye al subagente, Aether [los delega y retoma la fusión](aether-merge-resolution.md) sin pedirte que resuelvas cada bloque. Si no puede hacerlo de forma segura, se detiene antes de cambiar tu carpeta.
 
 La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 

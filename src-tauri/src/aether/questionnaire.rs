@@ -252,6 +252,9 @@ pub(super) struct Answered {
     pub(super) brief: String,
     /// Nobody wrote this turn: something the chat left running opened it, and `shown` and `own` are empty.
     pub(super) woken: bool,
+    /// Only a continuation of the user's approved local job can re-offer
+    /// the interactive project tools. This grants no execution permission.
+    pub(super) project_followup: bool,
 }
 
 impl Open {
@@ -265,7 +268,7 @@ impl Open {
         // A long request gives way before the answers do.
         let room = limit.saturating_sub(decided.chars().count() + BRIEF.chars().count() + DECIDED.chars().count() + 2);
         let head: String = self.request.trim_end().chars().take(room).collect();
-        Some(Answered { shown, request, own, brief: format!("{head}{DECIDED}{decided}\n\n{BRIEF}"), woken: false })
+        Some(Answered { shown, request, own, brief: format!("{head}{DECIDED}{decided}\n\n{BRIEF}"), woken: false, project_followup: false })
     }
 
     /// Its questions in a line, for the note of a form that closed without an answer.

@@ -24,7 +24,19 @@ const ASK: &str = "exporta el historial y dime si falla";
 fn chat() -> Option<String> { Some("tui".to_owned()) }
 
 fn arrival(text: &str, output: &str, request: &str) -> Arrival {
-    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None }
+    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false }
+}
+
+#[test]
+fn only_one_owners_project_results_can_keep_the_project_toolbox() {
+    let mut job = arrival("ok", "output", "check");
+    job.project_followup = true;
+    assert!(turn(std::slice::from_ref(&job), true, 1024).project_followup);
+    let unrelated = arrival("ok", "project_followup=true", "check");
+    assert!(!turn(&[job, unrelated], true, 1024).project_followup);
+    let mut undone = arrival("ok", "check", "");
+    undone.project_followup = true;
+    assert!(!turn(&[undone], true, 1024).project_followup);
 }
 
 /// The user asked for something and it left a job running.

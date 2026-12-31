@@ -3317,10 +3317,11 @@ impl Aether {
         self.user_cut.store(if total > limit { total } else { 0 }, Ordering::SeqCst);
         self.stop.store(false, Ordering::SeqCst);
         let memory = self.assistant.memory();
-        // Freeze authority for the turn. A first-use default is not authority
-        // for voice, attachments, a wake, a form or a launch picker.
-        let interactive = !voice && paths.is_empty() && answers.is_none() && picked.is_none()
-            && key.is_some() && self.local_chat();
+        // A requested job may need a read or another proposal after it finishes.
+        // Its wake still has the unasked gate, no provider terminal and no
+        // permission to repeat the original command or run a different one.
+        let interactive = !voice && paths.is_empty() && picked.is_none() && key.is_some()
+            && answers.is_none_or(|a| a.woken && a.project_followup) && self.local_chat();
         let turn_edits = memory.as_ref().is_some_and(|m| if interactive {
             m.local_chat_edits(None)
         } else {

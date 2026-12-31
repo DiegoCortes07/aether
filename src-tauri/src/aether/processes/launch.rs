@@ -252,7 +252,7 @@ impl Aether {
         let sink = self.sink.clone();
         let follows = plan.follows;
         // Nobody may count on a turn of one whose news are only lines (`waits::State::following`).
-        let mut origin = if follows { self.origin() } else { self.origin().resting() };
+        let mut origin = if follows { self.origin().project_job() } else { self.origin().resting() };
         std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
             let line = |state: &str| format!("{} · {}: {state}.", task.id(), task.title);
             let result = task.wait(|state| {

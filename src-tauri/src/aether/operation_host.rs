@@ -71,7 +71,7 @@ impl Aether {
     }
 
     fn start_operation(&self, op: &Op, plan: &Plan) -> Result<String, String> {
-        let origin = self.origin();
+        let origin = self.origin().project_job();
         let ticket = self.background.start(op.kind(), &plan.project().to_string_lossy(), &plan.target(), crate::collector::now_ms(), origin.chat_id())?;
         let (memory, audit) = self.admit_op(op, true)?;
         let launch = || -> Result<String, String> {
