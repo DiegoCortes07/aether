@@ -92,7 +92,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ], "One independent action from the user's request"), "2 to 16 distinct actions, in requested order")),
         ]),
         // Sessions and evidence.
-        "session_list" => ("Lists the recorded agent sessions of one source, newest first.", &[], vec![
+        "session_list" => ("List one source's recorded agent sessions, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Where the sessions are stored. Defaults to pi (Gentle Shell); set source explicitly for claude, codex, agy, or opencode")),
             ("query", text("Words that must all appear in the session's id, label or folder (at most 8)")),
             ("folder", text("Only sessions of this folder: a path or a project name")),
@@ -101,7 +101,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("skip", whole("Sessions to skip; only for source pi, the others page with cursor")),
             ("cursor", opaque("The next value of the previous page, copied as it came; not for source pi")),
         ]),
-        "session_read" => ("Reads a recorded session: its index, a search in it, or its text.", &["sessionId"], vec![
+        "session_read" => ("Read a recorded session's index or text, or search it.", &["sessionId"], vec![
             ("sessionId", text("Id of the session, as World, session_list or the user gives it")),
             ("source", one_of(SOURCES, "Where the session is stored; pi (Gentle Shell) by default")),
             ("actorId", text("A subagent of a Claude session; omit it for the main agent")),
@@ -117,7 +117,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("pageChars", whole("Size of the page in characters, 1 to 16384; 4000 by default")),
             ("cursor", opaque("The next value of the previous plain page, copied as it came; never with view, query, at or tail")),
         ]),
-        "source_coverage" => ("Says which sources can be read and what each one cannot show.", &[], vec![]),
+        "source_coverage" => ("List readable sources and their limits.", &[], vec![]),
         "agent_status" | "last_failure" => {
             let sources: &[&str] = if name == "agent_status" { SOURCES } else { &["claude", "codex", "pi", "gentle-shell"] };
             ("Reads the evidence AETHER recorded of the agents' commands, errors and files.", &[], vec![
@@ -209,7 +209,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "memory_projects" => ("Lists the project keys Engram knows.", &[], vec![
             ("folder", text("Absolute path of a folder, to find its project key; omit it to list them all")),
         ]),
-        "memory_search" => ("Searches the memories of one Engram project.", &["project", "query"], vec![
+        "memory_search" => ("Search one Engram project's memories.", &["project", "query"], vec![
             ("project", text("Exact project key, as memory_projects gives it")),
             ("query", text("Words to look for")),
             ("limit", whole("Most memories to return, 1 to 10")),
@@ -242,23 +242,23 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "hide_agent" | "delete_agent" => ("Takes an agent out of the view.", &["session"], vec![("session", text(agent))]),
         "unhide_agent" => ("Shows a hidden agent again.", &["session"], vec![("session", text("Id of the hidden session, as hidden_agents gives it"))]),
-        "hidden_agents" => ("Lists the agents the user hid or deleted.", &[], vec![]),
+        "hidden_agents" => ("List hidden or deleted agents.", &[], vec![]),
         "terminal_agents" => ("Lists the agents of the terminal host.", &[], vec![
             ("target", text("Also read the end of this agent's output: its t-... ref, its terminal id, or its mission's id or slug")),
             ("mission", text("Optional mission id or slug alias for target to also read the end of its output")),
             ("lines", whole("With target or mission: lines of output, 1 to 120; 40 by default")),
         ]),
-        "live_test_status" => ("Reads the state of the live test in progress: what was tried, what failed and what is left.", &[], vec![
+        "live_test_status" => ("Current live test: attempts, failures and remaining work.", &[], vec![
             ("run_id", whole("A live test by its id, a positive integer; omit it for the latest one")),
         ]),
         // Projects, files and git.
-        "project_card" => ("Reads a project's stack, commands, documents and state.", &["path"], vec![
+        "project_card" => ("Read project stack, commands, docs and state.", &["path"], vec![
             ("path", text("Absolute path of a project under a working root or seen in sessions")),
         ]),
-        "list_projects" => ("Lists known projects without scanning disk. Verify likely matches with project_card or the files.", &[], vec![
+        "list_projects" => ("Known projects, no scan. Verify matches via project_card or files.", &[], vec![
             ("query", text("Optional name clue (1–80 characters) to filter folder names and cached README headings before truncation. No match is not proof of absence.")),
         ]),
-        "scan_projects" => ("Looks for projects inside a folder.", &["base"], vec![("base", text("Absolute path of the folder to scan, under a working root"))]),
+        "scan_projects" => ("Find projects in a folder.", &["base"], vec![("base", text("Absolute path of the folder to scan, under a working root"))]),
         "git_status" => ("Reads the state of a repository.", &["folder"], vec![
             ("folder", text(REPOSITORY)),
             ("fetch", flag("Refresh the remote refs first; false by default")),
@@ -267,12 +267,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("folder", text(REPOSITORY)),
             ("args", list(text("One argument, without shell quoting"), "The command as separate arguments, starting with the subcommand, e.g. log, --oneline, -n, 20")),
         ]),
-        "list_dir" => ("Lists a folder of a project.", &["folder"], vec![
+        "list_dir" => ("List a project folder.", &["folder"], vec![
             ("folder", text("Absolute path of the project directory (not a file path; use read_file for files)")),
             ("path", text("Directory to list, relative to the project (not a file path); empty or omitted for its root")),
             ("skip", whole("Entries to skip: the skip a cut listing names")),
         ]),
-        "read_file" => ("Reads a file of a project.", &["folder", "path"], vec![
+        "read_file" => ("Read a project file.", &["folder", "path"], vec![
             ("folder", text("Absolute path of the project")),
             ("path", text("File to read, relative to the project")),
             ("line", whole("Start a few lines before this one; not with startLine, endLine or cursor")),
@@ -281,16 +281,16 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("endLine", whole("Last line of the range, at most 199 after startLine (200 lines inclusive).")),
             ("cursor", text("The next value of a ranged read, with only folder and path besides")),
         ]),
-        "search" => ("Searches literal text (3-100 chars) in the files of a project.", &["folder", "pattern"], vec![
+        "search" => ("Find literal text (3-100 chars) in project files.", &["folder", "pattern"], vec![
             ("folder", text("Absolute path of a project directory (not a file path; use read_file for files)")),
             ("pattern", json!({"type": "string", "minLength": 3, "maxLength": 100, "description": "Literal text to find, 3 to 100 characters"})),
             ("after", text("Where to continue: the after the previous search names, with the same folder and pattern")),
         ]),
-        "terminal_tail" => ("Reads the last lines of an agent's terminal.", &["target"], vec![("target", text("The terminal's t-... ref, as World or terminal_agents gives it"))]),
-        "memory" => ("Reads what AETHER remembers of a project: its past sessions and their results.", &["folder"], vec![("folder", text("Absolute path of the project"))]),
+        "terminal_tail" => ("Read an agent's terminal tail.", &["target"], vec![("target", text("The terminal's t-... ref, as World or terminal_agents gives it"))]),
+        "memory" => ("Recall past project sessions and results.", &["folder"], vec![("folder", text("Absolute path of the project"))]),
         "audit" => ("Reads the latest actions AETHER took or refused, with their result.", &[], vec![]),
         "add_root" => ("Adds a working root.", &["path"], vec![("path", text("Absolute path of the folder"))]),
-        "list_workspaces" => ("Lists the working roots: the folders AETHER may create projects and launch agents in.", &[], vec![]),
+        "list_workspaces" => ("List roots for creating projects and launching agents.", &[], vec![]),
         "create_project" => ("Creates a project folder.", &["name"], vec![
             ("name", text("Folder name: letters, digits, dot, dash and underscore, no spaces")),
             ("description", text("One line about the project, for its README")),
