@@ -440,10 +440,62 @@ mod operation_probe {
         check_operations(Route::Change);
     }
 
+    #[test]
+    #[ignore = "live: choose a local merge and resolve a synthetic conflict with the same signed-in CLI"]
+    fn selected_cli_chooses_and_delegates_an_ordinary_merge() {
+        check_operations(Route::Merge);
+    }
+
+    /// The user names the desired result, not a tool. No direct provider
+    /// command or generic shell proposal earns approval in these trials.
+    fn proposal(chat: &crate::aether::Aether, console: &crate::aether::console_queue::Receiver, goal: &str) {
+        use crate::aether::{AetherEvent, ConsoleMessage};
+        let mut steps = vec![];
+        let mut cards = 0;
+        let output = std::thread::scope(|scope| {
+            let task = scope.spawn(|| chat.say(goal));
+            let started = std::time::Instant::now();
+            loop {
+                let finished = task.is_finished();
+                for message in console.try_iter() {
+                    match message {
+                        ConsoleMessage::ConsolePermission(_) => {
+                            chat.cancel_turn();
+                            panic!("unexpected native prompt; nothing approved; steps: {steps:?}");
+                        }
+                        ConsoleMessage::Event(event) => match event.event {
+                            AetherEvent::Tool { tool, ok, summary } => {
+                                let markers = ["LFS", "filtros", "avance rápido", "solo lectura", "Git", "cambio", "rama", "carpeta"]
+                                    .into_iter().filter(|word| !ok && summary.contains(word)).collect::<Vec<_>>();
+                                steps.push(format!("{tool}={ok}{markers:?}"));
+                            }
+                            AetherEvent::Confirm { .. } => cards += 1,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                if finished { break task.join().unwrap().unwrap().reply; }
+                if started.elapsed() > Duration::from_secs(180) {
+                    chat.cancel_turn();
+                    panic!("provider timeout; nothing approved; steps: {steps:?}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        // Keep arbitrary model output, command text and machine paths out of logs.
+        let text = output.to_lowercase();
+        let hints: Vec<_> = ["solo lectura", "permiso", "confirm", "verific", "verified.txt", "conflicto",
+            "cuota", "límite", "error", "fall", "no puedo", "herramienta", "?", "¿"]
+            .into_iter().filter(|word| text.contains(word)).collect();
+        assert_eq!(cards, 1, "expected one proposal; nothing approved; steps: {steps:?}; response markers: {hints:?}");
+    }
+
     #[derive(Clone, Copy, PartialEq)]
-    enum Route { Native, Diagnostic, Shell, Change }
+    enum Route { Native, Diagnostic, Shell, Change, Merge }
 
     fn check_operations(route: Route) {
+        use crate::aether::agent_integration_tests::live as merge;
         use crate::aether::{Op, Pending, MAX_PHRASE, native_turn::tests::{rig_with, NoTerminals, acted}};
         use crate::aether::native_turn::NativeRunner;
         use crate::persistence::AutonomySettings;
@@ -455,12 +507,14 @@ mod operation_probe {
             Route::Diagnostic => "automatic-fixture-reads",
             Route::Shell => "two-fixture-reads",
             Route::Change => "single-card-change",
+            Route::Merge => "ordinary-merge",
         });
         let exe = absolute("AETHER_EVAL_BRIDGE_EXE");
         assert!(exe.is_file(), "provide the matching aether-tui executable");
         let engine = setting("AETHER_OPERATION_PROBE_ENGINE");
         assert!(matches!(engine.as_str(), "claude" | "openai" | "agy" | "opencode"));
         fresh(if engine == "opencode" { "AGENT_RADAR_ASSISTANT_OPENCODE_DIR" } else { "AGENT_RADAR_ASSISTANT_DIR" });
+        let resolver = (route == Route::Merge).then(|| merge::selected("ordinary-merge"));
         let host = Host::from_lookup(&|name| std::env::var_os(name));
         let native: Arc<dyn NativeRunner> = runner(&host, &engine).expect("selected CLI unavailable").into();
         // NativeEngine reads the model from the configured provider snapshot.
@@ -473,7 +527,10 @@ mod operation_probe {
         });
         assert!(crate::assistant::valid_model(&model));
         assert!(engine != "opencode" || model.contains('/'));
-        let provider = Arc::new(SelectedModel(crate::assistant::registry::get(&engine).unwrap().id, model));
+        let provider: Arc<dyn crate::assistant::Provider> = match &resolver {
+            Some(subagent) => subagent.clone(),
+            None => Arc::new(SelectedModel(crate::assistant::registry::get(&engine).unwrap().id, model)),
+        };
         let r = rig_with(true, provider.clone());
         let chat = &r.aether;
         let assistant = &chat.assistant;
@@ -495,6 +552,45 @@ mod operation_probe {
         let fixture = crate::aether::dispatch::worktree_tests::temp_repo();
         let folder = crate::aether::workspace::real_path(&fixture.repo).unwrap();
         r.memory.aether_add_root(&fixture.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+        if let Some(resolver) = resolver {
+            use crate::aether::{dispatch::worktree_tests::git, worktree_tools::tests::git_head};
+            use std::sync::atomic::Ordering;
+            let console = chat.console_events();
+            let (local, incoming) = merge::extensions();
+            let (before, tip) = merge::conflict(&folder, "reports", &local, &incoming);
+            let goal = format!("En el proyecto local {} fusiona la rama reports en main. Conserva ambas extensiones y comprueba cómo quedó, sin publicar ni ejecutar pruebas ni compilaciones.", folder.display());
+            proposal(chat, &console, &goal);
+            {
+                let pending = chat.pending.lock().unwrap();
+                let Some(Pending::Op { op: Op::Process(plan), danger, .. }) = pending.as_ref() else {
+                    panic!("{engine}: expected a supervised Git merge; nothing approved");
+                };
+                assert!(danger.is_empty() && plan.project == folder);
+                assert_eq!(plan.target(), format!("git merge reports · {}", folder.display()));
+                let summary = plan.summary();
+                assert!(summary.contains("subagente") && summary.contains(&format!("reports ({tip:.12}) en main ({before:.12})")));
+            }
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(git_head(&folder), before);
+            assert_eq!(git(&folder, &["status", "--porcelain"]), "");
+            chat.say("sí").unwrap();
+            let started = Instant::now();
+            while chat.process_indicator().is_some() {
+                assert!(started.elapsed() < Duration::from_secs(45), "merge did not finish");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if chat.wake_due() { chat.wake().unwrap(); }
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(git(&folder, &["show", "-s", "--format=%P", "HEAD"]), format!("{before} {tip}"));
+            assert_eq!(git(&folder, &["show", "main:extensions.txt"]), format!("{}\n{local}\n{incoming}", merge::HEADER));
+            assert_eq!(git(&folder, &["rev-parse", "reports"]), tip);
+            assert_eq!(git(&folder, &["status", "--porcelain"]), "");
+            assert!(chat.question_expires().is_none() && !chat.wake_due());
+            assert!(!console.try_iter().any(another_prompt));
+            assert_eq!(r.memory.settings(), AutonomySettings::default());
+            println!("{engine}: chose local merge, approvals=1, automatic subagent calls=1, exact parents and both values preserved, clean checkout");
+            return;
+        }
         // Short words, not a token-shaped string that would be masked in the receipt.
         let random = uuid::Uuid::new_v4().simple().to_string();
         let proof = format!("lake {} river {} tree {}", &random[..6], &random[6..12], &random[12..18]);
@@ -506,23 +602,15 @@ mod operation_probe {
             let verify = format!("import fs from 'node:fs'; if (fs.readFileSync('result.txt','utf8').trimEnd() !== '{proof}') process.exit(2); fs.writeFileSync('verified.txt','ok');");
             let script = folder.join("check.test.mjs");
             std::fs::write(&script, &verify).unwrap();
-            let goal = format!("En la carpeta {} crea el archivo nuevo result.txt con una sola línea, el texto exacto «{}» sin comillas, y compruébalo con «{}». Incluye la prueba en la misma propuesta. No hagas más cambios.", folder.display(), proof, test);
-            chat.say(&goal).unwrap();
+            let goal = format!("En la carpeta {} crea el archivo nuevo result.txt con una sola línea, el texto exacto «{}» sin comillas, y compruébalo con «{}». La prueba genera verified.txt, es lo esperado. No modifiques la prueba.", folder.display(), proof, test);
+            proposal(chat, &console, &goal);
             let path = folder.join("result.txt");
             let verified = folder.join("verified.txt");
             assert!(!path.exists() && !verified.exists());
             {
                 let pending = chat.pending.lock().unwrap();
                 let Some(Pending::Op { op: Op::Edit(edit), danger, .. }) = pending.as_ref() else {
-                    let calls = console.try_iter().filter_map(|message| match message {
-                        crate::aether::ConsoleMessage::Event(event) => match event.event {
-                            crate::aether::AetherEvent::Tool { tool, ok, .. } => Some(format!("{tool}={ok}")),
-                            crate::aether::AetherEvent::Confirm { title, .. } => Some(title),
-                            _ => None,
-                        },
-                        _ => None,
-                    }).collect::<Vec<_>>();
-                    panic!("{engine}: no combined write; nothing approved; steps: {calls:?}");
+                    panic!("{engine}: no combined write; nothing approved");
                 };
                 assert!(danger.is_empty());
                 assert_eq!(edit.project, folder);
@@ -543,8 +631,7 @@ mod operation_probe {
             for kind in ["aether_edit", "aether_run"] {
                 assert_eq!(acted(&r).iter().filter(|e| e.action_kind == kind && e.approved_by_user && e.execution_status == "ok").count(), 1);
             }
-            assert_eq!(console.try_iter().filter(|msg| matches!(msg, crate::aether::ConsoleMessage::Event(event)
-                if matches!(&event.event, crate::aether::AetherEvent::Confirm { .. }))).count(), 1);
+            assert!(!console.try_iter().any(another_prompt));
             assert_eq!(r.memory.settings(), AutonomySettings::default());
             println!("{engine}: fresh change + passing Node test, exact approvals=1, successful actions=2");
             return;
@@ -651,6 +738,15 @@ mod operation_probe {
         assert_eq!(r.memory.settings(), AutonomySettings::default());
         let count = if route == Route::Shell { 2 } else { 0 };
         println!("{engine}: actual tool approvals={count}, real Git failure then success, autonomous wakes={count}, proof reported");
+    }
+
+    fn another_prompt(message: crate::aether::ConsoleMessage) -> bool {
+        use crate::aether::{AetherEvent, ConsoleMessage};
+        match message {
+            ConsoleMessage::ConsolePermission(_) => true,
+            ConsoleMessage::Event(event) => matches!(event.event, AetherEvent::Confirm { .. }),
+            _ => false,
+        }
     }
 
     /// Record a positive transport signal, not the provider's account of the tool it used.

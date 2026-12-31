@@ -4,9 +4,9 @@ use super::*;
 use crate::assistant::{availability::{tests_host, Host}, Limits, Provider, ProviderReply, AssistantError};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
-struct Subagent {
+pub(in crate::aether) struct Subagent {
     selected: Arc<dyn Provider>,
-    calls: AtomicUsize,
+    pub(in crate::aether) calls: AtomicUsize,
 }
 
 impl Provider for Subagent {
@@ -23,8 +23,9 @@ impl Provider for Subagent {
     }
 }
 
-fn selected() -> Arc<Subagent> {
-    assert_eq!(std::env::var("AETHER_OPERATION_LOCAL_CHECK").as_deref(), Ok("synthetic-conflict-only"));
+pub(in crate::aether) fn selected(scenario: &str) -> Arc<Subagent> {
+    assert!(matches!(scenario, "synthetic-conflict-only" | "ordinary-merge"));
+    assert_eq!(std::env::var("AETHER_OPERATION_LOCAL_CHECK").as_deref(), Ok(scenario));
     for variable in ["AGENT_RADAR_ASSISTANT_DIR", "AGENT_RADAR_ASSISTANT_OPENCODE_DIR"] {
         let path = PathBuf::from(std::env::var_os(variable).expect("fresh scratch path"));
         assert!(path.is_absolute() && !path.exists());
@@ -45,28 +46,36 @@ fn selected() -> Arc<Subagent> {
     Arc::new(Subagent { selected, calls: AtomicUsize::new(0) })
 }
 
+pub(in crate::aether) const HEADER: &str = "# Enabled extensions: keep every entry, one per line, in alphabetical order.";
+
+pub(in crate::aether) fn extensions() -> (String, String) {
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    (format!("analytics-{}", &random[..5]), format!("reports-{}", &random[5..10]))
+}
+
+pub(in crate::aether) fn conflict(repo: &Path, topic: &str, local: &str, incoming: &str) -> (String, String) {
+    commit_file(repo, "extensions.txt", &format!("{HEADER}\n"));
+    git(repo, &["switch", "-q", "-c", topic]);
+    commit_file(repo, "extensions.txt", &format!("{HEADER}\n{incoming}\n"));
+    let tip = git_head(repo);
+    git(repo, &["switch", "-q", "main"]);
+    commit_file(repo, "extensions.txt", &format!("{HEADER}\n{local}\n"));
+    (git_head(repo), tip)
+}
+
 #[test]
 #[ignore = "live: one signed-in CLI resolves a disposable Git conflict under the original integration approval"]
 fn selected_cli_resolves_conflict_and_resumes_verified_integration() {
-    let subagent = selected();
+    let subagent = selected("synthetic-conflict-only");
     let fixture = temp_repo();
     let repo = &fixture.repo;
     let proof = fixture.root.join("verification-count");
-    let random = uuid::Uuid::new_v4().simple().to_string();
-    let local = format!("analytics-{}", &random[..5]);
-    let incoming = format!("reports-{}", &random[5..10]);
-    let header = "# Enabled extensions: keep every entry, one per line, in alphabetical order.";
+    let (local, incoming) = extensions();
     write_project_config(repo, json!([{"run":["node","-e",
         "const fs=require('fs');let rows=fs.readFileSync('extensions.txt','utf8').trim().split(/\\r?\\n/);if(rows.length!==3||rows[1]!==process.argv[1]||rows[2]!==process.argv[2])process.exit(9);fs.appendFileSync(process.argv[3],'x')",
         local,incoming,proof]}]), json!([]));
-    commit_file(repo, "extensions.txt", &format!("{header}\n"));
     let topic = "aether/add-reports-abc123";
-    git(repo, &["switch", "-q", "-c", topic]);
-    commit_file(repo, "extensions.txt", &format!("{header}\n{incoming}\n"));
-    let tip = git_head(repo);
-    git(repo, &["switch", "-q", "main"]);
-    commit_file(repo, "extensions.txt", &format!("{header}\n{local}\n"));
-    let before = git_head(repo);
+    let (before, tip) = conflict(repo, topic, &local, &incoming);
 
     let memory = Arc::new(crate::persistence::Memory::open_in_memory().unwrap());
     memory.set_settings(&crate::persistence::AutonomySettings::default(), 1).unwrap();
@@ -97,7 +106,7 @@ fn selected_cli_resolves_conflict_and_resumes_verified_integration() {
     assert_eq!(git(repo, &["show", "-s", "--format=%P", "main"]), format!("{before} {tip}"));
     assert_eq!(git(repo, &["rev-parse", topic]), tip);
     assert_eq!(git(repo, &["status", "--porcelain"]), "");
-    assert_eq!(git(repo, &["show", "main:extensions.txt"]), format!("{header}\n{local}\n{incoming}"));
+    assert_eq!(git(repo, &["show", "main:extensions.txt"]), format!("{HEADER}\n{local}\n{incoming}"));
     assert_eq!(std::fs::read_to_string(proof).unwrap(), "x");
     println!("{engine}: automatic resolver calls=1, approvals=1, verified candidate=1, both exact parents and both random values preserved, clean checkout");
 }

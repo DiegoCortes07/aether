@@ -9,7 +9,7 @@ use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const ORDER: &str = "integra todo lo que hicieron TODOS los agentes en su respectivo proyecto en main";
 
-mod live;
+pub(in crate::aether) mod live;
 
 fn project(fixture: &TempRepo, name: &str, check: Value) -> PathBuf {
     let path = fixture.root.join(name);

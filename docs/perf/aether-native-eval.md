@@ -113,8 +113,11 @@ Usa la misma preparación con **directorios nuevos por prueba y proveedor**. Sus
 | `automatic-fixture-reads` | `selected_cli_corrects_local_read_without_asking` | La consulta falla, el modelo corrige la clave y devuelve un valor aleatorio sin aprobación. |
 | `two-fixture-reads` | `selected_cli_completes_an_approved_local_operation_through_chat` | Dos comandos distintos fuera del lector automático, dos autorizaciones exactas, dos reanudaciones. |
 | `native-fixture-read` | `selected_cli_runs_its_native_command_beside_aether_tools_in_chat` | Uso comprobado de terminal del proveedor y `git_status` de Aether, catálogo y decisiones reales. |
-| `single-card-change` | `selected_cli_proposes_a_change_and_check_together` | Se crea un archivo y pasa una prueba local de Node con una sola tarjeta. No se autoriza ningún otro cambio. |
+| `single-card-change` | `selected_cli_proposes_a_change_and_check_together` | Se pide un archivo y una prueba de Node sin indicar qué herramienta usar. Una sola tarjeta para ambos. |
+| `ordinary-merge` | `selected_cli_chooses_and_delegates_an_ordinary_merge` | El modelo elige cómo fusionar dos ramas locales a partir de una petición normal. Una aprobación, un subagente real y un commit limpio con ambos cambios y los dos padres exactos. |
 | `synthetic-conflict-only` | `selected_cli_resolves_conflict_and_resumes_verified_integration` | Una sola aprobación de integración; un subagente resuelve el conflicto y se verifican las dos puntas. |
+
+Para ambos casos de conflicto especifica `AETHER_OPERATION_PROBE_MODEL` y dos rutas nuevas para `AGENT_RADAR_ASSISTANT_DIR` y `AGENT_RADAR_ASSISTANT_OPENCODE_DIR`. El subagente solo recibe un conflicto de texto sintético. La prueba de fusión ordinaria rechaza cualquier petición de consola adicional antes de autorizar el cambio.
 
 La prueba del intérprete usa una opción de Git que obliga a ejecutar el comando completo. No sirve para medir cuántas veces pregunta una consulta normal. La prueba de lectura comprueba que no se presenta como aprobación del usuario lo que resolvió el host.
 
