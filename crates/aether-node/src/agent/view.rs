@@ -48,7 +48,10 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
         return Err("invalid agent log or offset".into());
     }
     // Keep a bounded lookbehind for repeated tool updates and the final Antigravity summary.
-    let context = if spec.profile == aether_run::agent::PROFILE_ANTIGRAVITY { 64 * 1024 } else { 1 };
+    let context = match spec.profile.as_str() {
+        aether_run::agent::PROFILE_ANTIGRAVITY | aether_run::agent::PROFILE_OPENCODE => 64 * 1024,
+        _ => 1,
+    };
     let start = after.saturating_sub(context);
     let size = (before.len() - after).min(WINDOW as u64) as usize;
     let prefix = (after - start) as usize;

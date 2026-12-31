@@ -89,10 +89,11 @@ impl<'a> Feed<'a> {
     pub(in crate::aether::compute) fn poll(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
         if r.phase != Phase::Active || r.stop_requested || r.agent().is_none() || now() < self.due { return; }
         self.ensure_started(r, now);
-        if self.steps && r.receipt.as_ref().is_some_and(|v| v["state"] == "running") {
-            self.read(db, r, now, request);
-        }
-        self.due = now().saturating_add(6000);
+        // The node may already be writing the log while the last status still says accepted.
+        // Step queries are read-only and never advance the run or stand in for its status.
+        if !self.steps || !r.receipt.as_ref().is_some_and(|v| matches!(v["state"].as_str(), Some("accepted" | "running"))) { return; }
+        let delay = if self.read(db, r, now, request) { 2_000 } else { 6_000 };
+        self.due = now().saturating_add(delay);
     }
 
     pub(in crate::aether::compute) fn finish(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
@@ -109,26 +110,29 @@ impl<'a> Feed<'a> {
         }
     }
 
-    fn read(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) {
+    /// Back off on a missing or invalid page without advancing past it.
+    fn read(&mut self, db: &Store, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>) -> bool {
         self.ensure_started(r, now);
         let started = std::time::Instant::now();
         let pages = if r.phase == Phase::Ended { 32 } else { 2 };
         for _ in 0..pages {
             if started.elapsed() >= Duration::from_secs(10) { break; }
             let query = continuity::Query::Steps { after: self.after };
-            let Ok(value) = continuity::query(db, r, query, now, request) else { return };
-            let Some(page) = Page::checked(value, self.after) else { return };
-            if self.events.highwater().epoch != self.epoch { return; }
+            let Ok(value) = continuity::query(db, r, query, now, request) else { return false };
+            let Some(page) = Page::checked(value, self.after) else { return false };
+            if self.events.highwater().epoch != self.epoch { return false; }
             for step in page.steps { self.push(r, now(), step); }
             self.after = page.next;
             if !page.more { break; }
         }
+        true
     }
 
     fn event(&self, r: &Record, ts: u64, kind: Kind) -> AgentEvent {
         let agent = match r.agent() {
             Some(PROFILE_CLAUDE) => Agent::Claude,
             Some(PROFILE_ANTIGRAVITY) => Agent::Agy,
+            Some(aether_run::agent::PROFILE_OPENCODE) => Agent::Opencode,
             Some(PROFILE_GENTLE_SHELL) => self.provider.unwrap_or(Agent::Codex),
             _ => Agent::Codex,
         };

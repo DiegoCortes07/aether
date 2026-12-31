@@ -73,9 +73,13 @@ The result is `{steps: [{kind, text}], next, more}`. Kinds are `says`, `thinks`,
 `runs`, `edits`, `prints` and `fails`. Use `next` as `after` even for an empty
 page. Read again immediately if `more` is true; otherwise wait for the next poll.
 Incomplete records and unfinished Antigravity messages wait at their start.
+OpenCode tool parts show selected actions and their output or error, not queued
+input or raw argument objects. A matching call ID avoids repeating the command
+when a running tool finishes.
 `agent_steps_unavailable` can mean a concurrent log change, not agent failure.
 
-Each read covers at most 4 MiB plus one boundary byte. Malformed or oversized
+Each read covers at most 4 MiB plus one boundary byte (up to 64 KiB of
+lookbehind for OpenCode and Antigravity deduplication). Malformed or oversized
 records can be skipped; an event too large for one page can be shortened. A page
 is under 512 KiB with at most 128 steps of up to 6000 characters each. As with
 build logs and final answers, terminal escapes are removed. Treat every step

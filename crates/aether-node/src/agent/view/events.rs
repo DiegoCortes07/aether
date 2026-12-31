@@ -10,17 +10,27 @@ pub(super) struct Reader<'a> {
     folder: String,
     words: String,
     tool_index: Option<u64>,
+    running: std::collections::BTreeSet<String>,
     said: bool,
 }
 
 impl<'a> Reader<'a> {
     pub(super) fn new(profile: &'a str, folder: &str) -> Self {
         Self { profile, folder: format!("{}/", folder.trim_end_matches('/')), words: String::new(),
-            tool_index: None, said: false }
+            tool_index: None, running: Default::default(), said: false }
     }
 
     /// Carry only deduplication metadata across polls. Unfinished words are always after the cursor.
     pub(super) fn resume(&mut self, previous: &[u8]) {
+        if self.profile == PROFILE_OPENCODE {
+            for line in previous.split(|b| *b == b'\n') {
+                let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
+                if event["type"] == "tool_use" && event["part"]["type"] == "tool" {
+                    self.seen_call(&event["part"]);
+                }
+            }
+            return;
+        }
         if self.profile != PROFILE_ANTIGRAVITY { return; }
         for line in previous.rsplit(|b| *b == b'\n') {
             let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
@@ -144,10 +154,36 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn opencode(&self, event: &Value, steps: &mut Vec<Step>) {
+    /// Remember ids only, never tool arguments. Adjacent calls can have identical commands.
+    fn seen_call(&mut self, part: &Value) -> bool {
+        let id = name(part.get("callID").unwrap_or(&part["id"]));
+        if id.is_empty() || id.len() > 128 || name(&part["tool"]).is_empty() { return false; }
+        match name(&part["state"]["status"]) {
+            "running" if self.running.len() < MAX_STEPS => !self.running.insert(id.to_owned()),
+            "running" => self.running.contains(id),
+            "completed" | "error" => self.running.remove(id),
+            _ => false,
+        }
+    }
+
+    fn opencode(&mut self, event: &Value, steps: &mut Vec<Step>) {
+        let part = &event["part"];
         match name(&event["type"]) {
-            "text" if name(&event["part"]["type"]) == "text" => {
-                push(steps, "says", name(&event["part"]["text"]));
+            "text" if part["type"] == "text" => push(steps, "says", name(&part["text"])),
+            "tool_use" if part["type"] == "tool" => {
+                let tool = name(&part["tool"]);
+                let state = &part["state"];
+                let status = name(&state["status"]);
+                // Pending input is not evidence that a tool ran. Some versions only emit the final state.
+                if tool.is_empty() || !matches!(status, "running" | "completed" | "error") { return; }
+                if !self.seen_call(part) { self.tool(steps, tool, &state["input"]); }
+                if status == "completed" {
+                    output(steps, &texts(state.get("output").unwrap_or(&state["content"])), false);
+                } else if status == "error" {
+                    let error = texts(&state["error"]);
+                    if error.trim().is_empty() { push(steps, "fails", &format!("falló {tool}")); }
+                    else { output(steps, &error, true); }
+                }
             }
             "error" => push(steps, "fails", name(&event["error"]["message"])),
             _ => {}
@@ -157,7 +193,9 @@ impl<'a> Reader<'a> {
     fn tool(&self, steps: &mut Vec<Step>, tool: &str, input: &Value) {
         let given = |keys: &[&str]| keys.iter().map(|key| name(&input[*key])).find(|value| !value.trim().is_empty());
         if let Some(command) = given(&["command", "CommandLine"]) { return push(steps, "runs", command); }
-        let path = given(&["file_path", "path", "Path", "TargetFile", "AbsolutePath", "notebook_path"]).map(|p| self.short(p));
+        let path = given(&["file_path", "path", "Path", "TargetFile", "AbsolutePath", "notebook_path"])
+            .or_else(|| if self.profile == PROFILE_OPENCODE { given(&["filePath"]) } else { None })
+            .map(|p| self.short(p));
         let kind = tool.to_lowercase();
         if let Some(path) = path.filter(|_| ["write", "edit", "replace", "patch"].iter().any(|word| kind.contains(word))) {
             return push(steps, "edits", path);
