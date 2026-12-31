@@ -6,7 +6,7 @@ Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aisl
 
 Una petición positiva y explícita para crear, iniciar o despachar un agente o una misión se conserva aunque sea pequeña. También se despacha el desarrollo claramente extenso; preguntas, menciones, negaciones y alcance ambiguo no se convierten por sí solos en una misión. En esos casos el modelo decide según la tarea completa.
 
-Las operaciones cotidianas y la reparación de fallos siguen en el chat: para una instalación, configuración, comando general o reparación de un comando se usa la herramienta de operación con sus confirmaciones y límites vigentes, no se crea una misión solo porque algo falló. Las rutas ya dedicadas —por ejemplo Git, servidores y compilación— siguen usando sus herramientas propias; una compilación de destino no especificado no se manda silenciosamente a esta PC.
+Las operaciones cotidianas y la reparación de fallos siguen en el chat: para una instalación, configuración, comando general o reparación de un comando se usa la herramienta de operación con sus límites vigentes y sin pedir permiso por cada comando, no se crea una misión solo porque algo falló. Las rutas ya dedicadas —por ejemplo Git, servidores y compilación— siguen usando sus herramientas propias; para [compilar](compute/build-location.md), se prefiere la VM compatible, nunca se cambia de la nube a tu PC en silencio.
 
 ## Flujo recomendado
 
@@ -14,7 +14,7 @@ Las operaciones cotidianas y la reparación de fallos siguen en el chat: para un
 2. Revisa la tarea, la carpeta, los adjuntos y los riesgos. Elige agente, modelo y esfuerzo, o deja lo marcado. En el último paso, **M** o un clic activa o desactiva [`/swarm` en Antigravity y `/ultracode` en Claude Code](launch-picker.md#modos-de-despacho).
 3. Pulsa **Enter** en el último paso. La misión empieza en la revisión que mostró la pantalla; los cambios sin commit de tu checkout no se trasladan al worktree. **Esc** cancela sin iniciar nada.
 4. Observa la sesión y `/missions`. Tras terminar, revisa el estado, commits, cambios y criterios. El estado «terminó sin error» no prueba que cumplió la tarea.
-5. Para integrar, solicita `/merge <misión>` y revisa la confirmación de integración; para eliminar el trabajo usa `/discard <misión>` con su confirmación aparte. El lanzamiento y el merge descritos aquí no hacen push; publicar ramas es una operación distinta que requiere su propio flujo explícito.
+5. Pide `/merge <misión>` para integrar o `/discard <misión>` para eliminar el trabajo de una misión. Son comandos distintos y ninguno hace push. Publicar ramas requiere un pedido explícito.
 
 ## Recomendación y selección
 
@@ -45,7 +45,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 | `/compare <repo> <modelo-A> <modelo-B> <tarea>` | Prepara dos candidatas para una tarea compartida; permite separar la tarea de los criterios de aceptación con una barra vertical. |
 | `/profile [nombre]` | Lista o selecciona un perfil de Gentle Shell; afecta futuros lanzamientos. |
 
-`/mission`, `/new` y `/compare` son solicitudes de propuesta, no confirmaciones de ejecución. Argumentos malformados, carpetas no aprobadas, modelos inválidos o programas no iniciables pueden rechazar el lanzamiento; corrige el campo señalado y revisa la nueva tarjeta. Puedes mantener varias misiones, pero cada una tiene ID, base, rama, estado y confirmación propios; una misión fallida no acredita ni cancela por sí sola las demás.
+`/mission`, `/new` y `/compare` validan carpeta, programa y modelo antes de lanzar. Si algo falla, corrige el campo señalado. Cada misión mantiene su ID, base, rama y estado. Una misión fallida no acredita ni cancela las demás.
 
 ### Aviso explícito de una tarea pendiente
 
@@ -67,7 +67,7 @@ El seguimiento de objetivos abiertos opera en segundo plano dentro del hilo de v
 
 - **Cinco niveles de proactividad:** `silent` (solo estado interno), `informative` (se guarda diferido y aparece al retomar o consultar con «¿cómo vamos?»), `relevant` (avisa en reposo si el tema coincide o no estás enfocado en otro objetivo, respetando el límite horario configurado), `blocking` (interrumpe incluso en otro tema usando ranuras de emergencia reservadas: permisos, preguntas, fallos de verificación, colisiones, cambios de decisión que invalidan trabajo en curso o desbloqueos verificados de un objetivo bloqueado) y `critical` (inmediato en reposo: bucles de fallo activo o cortes vencidos de gasto en Compute).
 - **Continuidad entre chats y recuperación tras reinicio:** las novedades de objetivos no restringidos llegan aunque hayas abierto otra conversación de la misma familia; los objetivos marcados como `restricted` permanecen estrictamente confinados a su proyecto o chat de origen. Al reiniciar Aether, las novedades acumuladas fuera de línea se agrupan en un único resumen priorizado y se deduplican mediante claves normalizadas para no repetir eventos reinyectados (`bf-`).
-- **Avisos de conflictos y Compute (solo lectura):** Aether cruza colisiones de archivos (`FileCollision`), misiones solapadas y decisiones/cancelaciones recientes contra sesiones o misiones activas iniciadas antes del cambio para advertir sin detener agentes automáticamente. Si existe `compute/runs.db`, consulta en modo solo lectura cortes vencidos/próximos y VMs encendidas inactivas (`>= 30 min`) sin crear la base de datos ni abrir SSH.
+- **Avisos de conflictos y Compute (solo lectura):** Aether avisa de posibles colisiones de archivos (`FileCollision`) y de decisiones o cancelaciones que afectan al trabajo en curso. Tener varias misiones en el mismo proyecto no genera un aviso. Aether no detiene agentes automáticamente. Si existe `compute/runs.db`, consulta en modo solo lectura cortes vencidos/próximos y VMs encendidas inactivas (`>= 30 min`) sin crear la base de datos ni abrir SSH.
 - **Modelo auxiliar opcional `/triage [off|auto|<motor> [modelo]]`:** apagado por defecto (`off`, enrutamiento puramente determinista). Solo admite APIs de texto directas sin herramientas o `local` (nunca lanza agentes CLI en segundo plano y, si el chat activo usa `local`, jamás envía datos a la nube), con cuotas estrictas (`<= 8 KiB`, `<= 10 s`, máximo 1 llamada cada 60 s y 20/hora) y repliegue silencioso al camino determinista ante cualquier error. También puede actuar como respaldo de `/synthesis` cuando el chat principal usa un motor CLI.
 
 ### Pedir varios agentes en un mensaje
@@ -83,7 +83,7 @@ Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o 
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
 | «Parar todo» o **Ctrl+X** | Detiene el resto. |
 
-Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba, con una confirmación por agente. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
+Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
 
 Si algo del pedido queda sin hacer, la respuesta lo nombra: «Quedó pendiente: … (van 1 de 3; faltan: …)».
 
@@ -93,11 +93,11 @@ Si la guarda de seguridad bloquea uno de los agentes, o su lanzamiento falla, lo
 - El que no salió queda en los pendientes como «Sin lanzar «endpool»» mientras quede una pregunta de la tanda.
 - Al responder la última, el mismo mensaje cierra con «Falta por lanzar:» y la lista. AETHER no lo reintenta por su cuenta: pídelo y te lo propondrá de nuevo, con su confirmación.
 
-### Cuándo hace falta la frase larga
+### Qué necesita confirmación
 
 En la pantalla de inicio no hace falta: muestra el riesgo de la tarea y su Enter, «Enter autoriza y lanza», lo autoriza.
 
-Al confirmar escribiendo en el chat, lanzar un agente en su propia rama se confirma con «sí», aunque la tarea lleve enlaces o hable de publicar o desplegar: el agente trabaja aislado y nada sale del equipo por lanzarlo. `AUTORIZO PELIGRO` queda para tareas que piden subir cambios, publicar, borrar, usar credenciales o permisos de administrador. El chat dice el motivo cuando la pide. Un agente que trabaja directamente en tu carpeta conserva la regla anterior.
+En el chat interactivo, pedir una tarea basta para que Aether ejecute sus pasos, sin escribir «sí» ni `AUTORIZO PELIGRO` por cada uno. **Cerrar una terminal, quitarla de Aether o reiniciar un agente activo** requiere tu confirmación. Para una selección de varios agentes, confirma el conjunto. Si falta una decisión, por ejemplo cuál de dos ramas integrar, Aether pregunta por ese dato en lugar de pedir que repitas el encargo. Los bloqueos del proyecto y las restricciones del proveedor se mantienen.
 
 ### Enviar un mensaje a un agente abierto
 

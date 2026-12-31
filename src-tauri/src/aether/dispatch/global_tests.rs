@@ -615,6 +615,27 @@ fn a_single_stop_and_tail_use_the_exact_live_reference_on_a_crowded_host() {
 }
 
 #[test]
+fn interactive_stop_confirms_the_whole_selection_once() {
+    let mut r = rig(vec![
+        live_session("a1", "claude", r"C:\work\repo-a", 1),
+        live_session("a2", "codex", r"C:\work\repo-b", 2),
+    ]);
+    Arc::get_mut(&mut r.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    r.model(&[
+        call_json("stop_agent", serde_json::json!({ "target": "all" })),
+        r#"{"say":"Listo."}"#.into(),
+    ]);
+    r.aether.say("Cierra todos mis agentes").unwrap();
+    assert_eq!(r.confirms().len(), 1);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    r.aether.say("sí").unwrap();
+    assert_eq!(r.confirms().len(), 1);
+    let mut kills = r.host.log.lock().unwrap().clone();
+    kills.sort();
+    assert_eq!(kills, ["kill a1", "kill a2"]);
+}
+
+#[test]
 fn global_stop_agents_always_confirms_excludes_internal_and_stops_all_live_with_per_agent_report() {
     let r = rig(vec![
         live_session("a1", "claude", r"C:\work\repo-a", 1),

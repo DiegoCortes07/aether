@@ -286,12 +286,14 @@ impl Memory {
     }
 
     /// Reads pending `'deferred'` follow-up items for `family`, newest event first.
+    /// Exclude retired mission-overlap claims before applying the inbox limit.
     pub(crate) fn followup_deferred_inbox(&self, family: &str, limit: usize) -> Vec<FollowupClaim> {
         let conn = self.conn.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
             "SELECT claim_key, family, purpose_root, watch_turn, tier, state, event_ts, claimed_ms, chat, summary
              FROM aether_followup_claims
              WHERE family=?1 AND state='deferred'
+               AND claim_key NOT GLOB 'conflict:missions:*'
              ORDER BY event_ts DESC, claim_key ASC
              LIMIT ?2",
         ) else { return Vec::new() };

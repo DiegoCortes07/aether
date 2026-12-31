@@ -1142,6 +1142,24 @@ mod tests {
     }
 
     #[test]
+    fn parallel_missions_alone_do_not_trigger_a_project_followup() {
+        use crate::persistence::purposes::{Purpose, Scope};
+        let r = test_rig(Arc::new(MockGitRunner::default()), |_, _| {});
+        let scope = Scope { family: "tui".into(), chat: "tui".into(), project: Some(r.cwd.clone()), overview: false };
+        let turn = r.memory.insert_chat_turn("tui", "user", "Refactor", 1_000).unwrap();
+        let purpose = Purpose::new(&scope, turn, 1_000, "Refactor".into());
+        r.memory.edit_purposes(&scope, turn, &[&purpose], Some(turn)).unwrap();
+        r.aether.missions.lock().unwrap().extend([
+            sample_mission("aa1111", "one", &r.cwd, "C:/work/one", "aether/one", None, None, false),
+            sample_mission("bb2222", "two", &r.cwd, "C:/work/two", "aether/two", None, None, false),
+        ]);
+        let book = r.memory.purpose_book(&scope).unwrap().unwrap();
+        assert!(!book.items.is_empty());
+        let notices = crate::aether::purpose::conflicts::scan_collisions(&r.aether, &book, "tui", Some(&r.cwd));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[test]
     fn stale_mission_aliases_do_not_collide_but_explicit_mission_id_still_resolves() {
         let now = 50_000;
         let r = test_rig(Arc::new(MockGitRunner::default()), |_, _| {});

@@ -474,7 +474,8 @@ impl Aether {
                     }
                     turn(false);
                     let sent_ms = crate::collector::now_ms();
-                    match self.assistant.execute_approved_global_write(target, expected_owner, payload) {
+                    let approved = !crate::aether::request_policy::executing_request();
+                    match self.assistant.execute_approved_global_write(target, expected_owner, payload, approved) {
                         Ok(_) => {
                             delivered.push((planned.label.clone(), "entregado".into()));
                             awaited += usize::from(self.await_answer(self.origin(), &planned.hosted_id, sent_ms).is_some());

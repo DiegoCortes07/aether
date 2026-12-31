@@ -247,8 +247,8 @@ pub(in crate::aether) fn tick(
         }
     }
 
-    // Cross-agent file collision / mission overlap and decision-invalidation warnings.
-    let mut conflict_notices = conflicts::scan_collisions(aether, &book, &current_chat, current_project.as_deref(), now);
+    // Cross-agent file collision and decision-invalidation warnings.
+    let mut conflict_notices = conflicts::scan_collisions(aether, &book, &current_chat, current_project.as_deref());
     conflict_notices.extend(conflicts::scan_decision_invalidations(aether, &book, &current_chat, current_project.as_deref(), now));
     for notice in conflict_notices {
         if !seen_keys.insert(notice.claim_key.clone()) { continue; }

@@ -2,7 +2,7 @@
 //! values it takes, what is required and the shape of nested ones. The RULES catalog stays the text the envelope engines
 //! read; a tool that only some turns have (pull requests, pipelines, MCP servers) keeps the schema inferred from its line.
 //!
-//! A schema describes a call, it never authorizes one: every handler still checks its own arguments and asks the user.
+//! A schema describes a call, it never authorizes one: every handler still checks its own arguments and applies the host policy.
 //! Limits a handler clamps are said in words, so a client that enforces schemas does not refuse what the handler takes.
 use serde_json::{json, Map, Value};
 
@@ -83,7 +83,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "web_fetch" => ("Fetch one public HTTPS URL from user or this turn's web_search.", &["url"], vec![
             ("url", text("Public HTTPS URL without credentials, query or fragment")),
         ]),
-        "batch_actions" => ("Prepare 2-16 independent actions for one approval.", &["actions"], vec![
+        "batch_actions" => ("Prepare 2-16 independent actions together; terminal removals require one decision.", &["actions"], vec![
             ("actions", list(object(&["tool", "args"], &[
                 ("tool", one_of(super::batch::TOOLS, "Action tool name")),
                 ("args", json!({"type":"object","description":"Full arguments for this action"})),
@@ -176,7 +176,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("id", whole("Open one turn by id")),
             ("offset", whole("With id: matchOffset or nextOffset")),
         ]),
-        "cloud_integration" => ("Cloud integration ops (status/brief local; others confirm).", &["action"], vec![
+        "cloud_integration" => ("Cloud integration ops (status/brief local).", &["action"], vec![
             ("action", one_of(&["status", "brief", "draft", "enable", "disable", "queue", "wait", "remove", "publish", "refresh", "dispatch", "retry", "review", "promote", "cancel", "notify", "unwatch", "download", "main_pr", "recover"], "Cloud op; all except status need folder")),
             ("folder", text("Absolute repo path (optional for status)")),
             ("branches", list(text("Topic branch"), "Selected branches")),
@@ -219,7 +219,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("project", text("Exact Engram project key")),
             ("id", whole("Positive memory id")),
         ]),
-        "memory_save" => ("Propose an Engram memory (typed confirmation).", &["project", "type", "title", "content"], vec![
+        "memory_save" => ("Save an explicitly requested Engram memory.", &["project", "type", "title", "content"], vec![
             ("project", text("Exact Engram project key")),
             ("type", one_of(&["decision", "pattern", "discovery"], "Memory kind")),
             ("title", text("Short title")),
@@ -227,7 +227,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("topic_key", text("Optional stable topic key")),
         ]),
         // Running agents.
-        "message_agent" => ("Message one, targets, or all live agents (confirms).", &[], vec![
+        "message_agent" => ("Message one, targets, or all live agents.", &[], vec![
             ("target", text("t-..., terminal id, mission id/slug, or all (not with targets)")),
             ("targets", list(text("t-..., terminal id, or mission id/slug"), "Multiple agents instead of target")),
             ("include_waiting", flag("Include waiting agents with all/targets")),
@@ -350,7 +350,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("slug", text("Short slug (a-z, 0-9, dashes)")),
         ], launch("claude|codex|opencode|agy|gentle-shell (default recommended)")].concat()),
         "mission_status" => ("Read mission state, diff and verification.", &[], vec![("mission", text("Mission id or slug; latest 5 if omitted"))]),
-        "ask_mission_agent" => ("Ask a mission's agent a follow-up (confirms).", &["mission", "question"], vec![
+        "ask_mission_agent" => ("Ask a mission's agent a follow-up.", &["mission", "question"], vec![
             ("mission", text(mission)),
             ("question", text("Specific question")),
         ]),
@@ -362,8 +362,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("base", text("Comparison branch; default if omitted")),
         ]),
         "worktrees_integrate_plan" => ("Dry-run worktree integration plan (reports managedRestriction/manualAlternative in git-only).", &["folder"], integration()),
-        "worktrees_integrate_apply" => ("Integrate ready branches after confirmation (git-only: single-source verify=none merge only).", &["folder"], integration()),
-        "integrate_agent_projects" => ("Integrate agent branches across repos under one approval; use projects with exact branches or folders.", &[], vec![
+        "worktrees_integrate_apply" => ("Integrate ready branches (git-only: single-source verify=none merge only).", &["folder"], integration()),
+        "integrate_agent_projects" => ("Integrate agent branches across repos; use projects with exact branches or folders.", &[], vec![
             ("all_projects", flag("Explicit all-projects requests only")),
             ("folders", list(text("Absolute Git repo path"), "Named repos in order")),
             ("projects", list(object(&["folder", "branches"], &[
@@ -408,7 +408,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("content", text("Full UTF-8 content (<=5 MiB)")),
             ("check", text("Optional run_command check (e.g. verify.quick)")),
         ]),
-        "project_process" => ("Run supervised server, build or local Git op (typed confirmation).", &["folder", "command"], vec![
+        "project_process" => ("Run supervised server, build or local Git op.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in Git project")),
             ("command", text("Supported command (npm run dev, cargo build --release, git switch/pull/add/commit/merge); no shell")),
             ("paths", list(text("Repo-relative file path"), "Required for git add/commit only")),
@@ -418,7 +418,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "stop_process" => ("Stop one active pN chat job (never OS PID/cloud id).", &["id"], vec![
             ("id", text("Active process id (e.g. p1)")),
         ]),
-        "run_operation" => ("Run local command (safe reads direct; shell confirms).", &["folder", "command"], vec![
+        "run_operation" => ("Run a local command in the current request. Never use it to stop agent terminals..", &["folder", "command"], vec![
             ("folder", text("Absolute working directory under roots")),
             ("command", text(if cfg!(windows) {
                 "One non-interactive PowerShell command"
@@ -427,7 +427,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             })),
             ("purpose", text("Short intended effect")),
         ]),
-        "run_command" => ("Propose a project check (typed confirmation).", &["folder", "command"], vec![
+        "run_command" => ("Run a requested project check.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full, allowed check, or build (git-only local once)")),
         ]),

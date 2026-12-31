@@ -24,6 +24,10 @@ impl Aether {
         if slot.is_some() { return self.refuse("memory_save", "Hay otra confirmación pendiente; resuélvela primero."); }
         if self.stop.load(std::sync::atomic::Ordering::SeqCst) { return self.refuse("memory_save", "Guardado cancelado."); }
         let op = Op::MemorySave { request, client };
+        if self.direct_chat() {
+            drop(slot);
+            return self.ask_op(op, Vec::new());
+        }
         let what = op_summary(&op);
         let question = self.ask_text(&what, &[]);
         let expires_at = crate::assistant::actions::NO_DEADLINE;

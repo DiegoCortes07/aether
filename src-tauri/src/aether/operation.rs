@@ -1,5 +1,4 @@
-//! Shared execution for any model. A recognized project query never needs a
-//! shell. Everything else is an exact, explicitly supervised shell operation.
+//! Shared execution for any model. A recognized project query never needs a shell.
 use super::{Aether, Call, ConfirmPart};
 use crate::verify::exec::{self, Outcome, Spec};
 use std::path::{Path, PathBuf};
@@ -10,6 +9,24 @@ use std::time::Duration;
 mod tests;
 
 pub(super) const TOOL: &str = "run_operation";
+
+/// Keep recognizable process termination and Aether terminal controls on
+/// their dedicated route. This is not a sandbox for arbitrary shell code.
+pub(super) fn terminal_control(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let mut aether = false;
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')) {
+        match word {
+            "kill" | "killall" | "pkill" | "taskkill" | "stop-process" | "terminateprocess"
+            | "stop_agent" | "delete_agent" | "restart_agent" | "forget_terminal"
+            | "term_kill" | "term_forget" | "term_restart" => return true,
+            "aether" | "agent-radar" => aether = true,
+            "stop" | "delete" | "forget" | "close" | "restart" if aether => return true,
+            _ => {}
+        }
+    }
+    false
+}
 const MAX_COMMAND_CHARS: usize = 8_192;
 const MAX_FOLDER_CHARS: usize = 4_096;
 const MAX_PURPOSE_CHARS: usize = 300;
@@ -69,7 +86,7 @@ impl Request {
             return Err(format!("No se puede proponer ese comando: {why}."));
         }
         for (name, value) in [("folder", folder.as_str()), ("command", command.as_str()), ("purpose", purpose.as_str())] {
-            if crate::assistant::redact(value) != value { return Err(format!("«{name}» parece contener un secreto; quítalo antes de pedir confirmación")); }
+            if crate::assistant::redact(value) != value { return Err(format!("«{name}» parece contener un secreto; quítalo antes de ejecutar la operación")); }
         }
         Ok(Self { folder, command, purpose })
     }
@@ -164,7 +181,10 @@ impl Plan {
 
     /// Re-check the current turn, exact folder and user's scoped permission.
     pub(super) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
-        if !approved && self.diagnostic().is_none() { return Err("La operación necesita confirmación explícita.".into()); }
+        if !approved && self.diagnostic().is_none()
+            && (!chat.requested_action() || terminal_control(&self.command)) {
+            return Err("La operación necesita una petición directa.".into());
+        }
         if chat.read_only_host() || chat.stop.load(Ordering::SeqCst) { return Err("La operación se detuvo o el servicio es de solo lectura.".into()); }
         // The typed confirmation has its own user row. The pending card, not a row id shared
         // between two different turns, binds the immutable command to this conversation.

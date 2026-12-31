@@ -1,5 +1,5 @@
-//! A command is a single, independently authorized step, not a grant of shell access to a provider.
-//! A terminal chat leases it to the process registry. Others receive the same receipt in this turn.
+//! Each command is checked and audited independently. Interactive tools return
+//! their evidence in the requesting turn; a supervised proposal waits for its card.
 use super::{batch, operation::{self, Plan, TOOL}, processes, Aether, AetherEvent, Call, Op, ToolOutcome, MAX_PHRASE};
 use std::sync::atomic::Ordering;
 
@@ -36,6 +36,21 @@ impl Aether {
                     result
                 });
                 self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: result.is_ok(), summary: status(&result) });
+                ToolOutcome::Result(observation(&plan, &result))
+            }
+            Ok(plan) if self.direct_chat() => {
+                if !self.requested_action() {
+                    return self.refuse(TOOL, "No hay una petición activa para ejecutar este comando.");
+                }
+                if operation::terminal_control(&call.text("command")) {
+                    return self.refuse(TOOL, "Usa stop_agent para cerrar terminales y stop_process para detener un proceso de proyecto.");
+                }
+                let mut duration = None;
+                let op = Op::Operation(Box::new(plan.clone()));
+                let result = self.run_audited(&op, false, |_| {
+                    plan.execute(&self.stop, &mut duration, plan.activity(self), "PC")
+                });
+                self.emit_console(AetherEvent::Tool { tool: TOOL.into(), ok: result.is_ok(), summary: status(&result) }, None, duration);
                 ToolOutcome::Result(observation(&plan, &result))
             }
             Ok(plan) => self.ask_op(

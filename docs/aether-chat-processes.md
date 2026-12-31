@@ -17,13 +17,13 @@ Estos controles no inician una conversación con el modelo, no responden a una c
 El chat usa el motor que ya elegiste. Para leer un archivo o revisar un repositorio, pide la lectura directamente; no necesitas habilitar ediciones ni abrir una terminal. Las lecturas conservan sus límites de acceso. Para desarrollo complejo o si pides expresamente otro agente, sigue disponible la delegación.
 
 1. Escribe «Levanta el servidor de mi tienda con npm run dev» o «Compila el proyecto con cargo build --release». Si hay varios proyectos, indica el nombre o la carpeta.
-2. Revisa el **comando**, la **carpeta** y el **programa** en la confirmación. Solo una aprobación escrita en el mismo chat lo inicia. El proyecto debe estar autorizado y permitir ediciones y ejecución local.
+2. El chat interactivo valida el **comando**, la **carpeta** y el **programa** y los ejecuta como parte de tu pedido. El proyecto debe estar autorizado y permitir la operación.
 3. AETHER anuncia el identificador y el PID. Que el proceso haya arrancado no significa que el puerto ya responda: el chat avisa cuando el servidor lo anuncia en su salida («ya responde en http://localhost:3000»). Si no lo anuncia, mírala con `/processes p1`.
 4. Al terminar, el chat informa del resultado.
 
 ### Seguir con la tarea o dejarlo en marcha
 
-El modelo elige según lo que pides, y la tarjeta lo dice antes de que confirmes.
+El modelo elige según lo que pides. Si falta una decisión que cambia el resultado, te pregunta.
 
 | | Ejemplo | Qué pasa después |
 |---|---|---|
@@ -49,7 +49,7 @@ Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo
 
 La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
-Si confirmaste un trabajo local desde el chat, su respuesta conserva las herramientas de proyecto sin pedir que las actives. No conserva el permiso para ejecutar otro comando. Las consultas directas pueden resolverse solas; los cambios que necesitan autorización muestran su propia propuesta. Una notificación ajena, un encargo deshecho o resultados de distintas peticiones no heredan ese acceso.
+Los resultados de un trabajo local conservan el contexto de ese encargo. Una notificación ajena, un encargo deshecho o resultados de distintas peticiones no heredan acceso al proyecto.
 
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
@@ -69,22 +69,22 @@ Estos son los casos en que el chat puede continuar por sí solo:
 **La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Una promesa del modelo no activa una espera por sí sola, ni se renueva automáticamente al vencer. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice. Un trabajo en la nube sigue en su máquina: al volver, pregunta por él y el modelo lo retoma.
 
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
-- **No autoriza nada.** En esos turnos cada acción pide tu confirmación, incluso las que la autonomía permite cuando escribes tú, y no se busca en internet. Lo que sigue a tu «sí» a una de esas tarjetas también la pide. Lo que normalmente se hace sin tarjeta, como ocultar un agente o pausar un encargo, solo te lo propone.
+- **Una notificación no es una orden.** La salida de un proceso no puede ampliar el encargo ni conceder nuevos permisos.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
 - **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
 - **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés; lo que sigue vuelve a la conversación que la pidió.
 
-El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas; la confirmación lo avisa antes de iniciar el proceso. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
+El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
 
 ## Elegir archivos y crear un commit
 
 Puedes pedirlo en el chat, también en un proyecto `git-only`:
 
 1. «Muéstrame los cambios locales». Elige archivos completos, no carpetas ni comodines.
-2. «Prepara solo README.md, src/app.rs y docs/guía.md». Revisa los archivos de la tarjeta y confirma por escrito. Este paso (`git add`) es necesario para archivos nuevos y opcional para archivos ya registrados.
-3. «Haz un commit solo de esos tres archivos con el mensaje “fix: corrige el inicio”». Comprueba el mensaje y la lista antes de confirmar de nuevo. El commit usa el contenido de esos archivos y deja fuera los demás, aunque ya estuvieran preparados.
+2. «Prepara solo README.md, src/app.rs y docs/guía.md». Este paso (`git add`) es necesario para archivos nuevos y opcional para archivos ya registrados.
+3. «Haz un commit solo de esos tres archivos con el mensaje “fix: corrige el inicio”». El commit usa el contenido de esos archivos y deja fuera los demás, aunque ya estuvieran preparados.
 
-Al terminar un paso, AETHER propone el siguiente y cada uno pide su propia confirmación. Si el contenido cambia después de la propuesta, pide otra. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
+AETHER ejecuta los pasos pedidos sin una confirmación por cada uno. Si el contenido cambia después de preparar una acción, la invalida. AETHER no sustituye una selección parcial de un mismo archivo ni permite rutas de secretos, enlaces o archivos ignorados sin registrar. Ninguno de estos pasos publica cambios.
 
 Selecciona hasta 32 archivos por operación y usa un mensaje de una línea. El chat no ejecuta hooks ni programas de firma. Si Git exige firmar los commits, AETHER no ofrece crear un commit ni fusionar ramas por esta vía.
 
@@ -92,29 +92,29 @@ Selecciona hasta 32 archivos por operación y usa un mensaje de una línea. El c
 
 Pide «cambia a la rama `feature/ui`» (`git switch feature/ui`) o «trae los cambios de origin» (`git pull`). Para publicar se usa la operación separada de abajo.
 
-- **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se confirma el repositorio, la rama y el commit de destino.
-- **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. La confirmación muestra la URL aprobada, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
-- La confirmación autoriza el uso de la configuración HTTPS local de Git para esa URL. AETHER no lee ni muestra credenciales y desactiva los prompts interactivos. Si no hay autenticación disponible, el proceso falla sin pedirla.
+- **Cambiar rama:** debe existir ya como rama local. No se crea una rama ni se sigue una coincidencia remota; se exige un árbol limpio y se comprueban el repositorio, la rama y el commit de destino.
+- **Traer cambios:** exige un árbol limpio, una rama adjunta y que `origin` use la misma URL HTTPS de `github.com` para fetch y push, sin reglas Git de reescritura de URL. AETHER comprueba la URL, la rama y el `HEAD`. Git recibe `--ff-only`; los conflictos o una historia divergente no se integran.
+- Git usa la configuración HTTPS local de Git para esa URL. AETHER no lee ni muestra credenciales y desactiva los prompts interactivos. Si no hay autenticación disponible, el proceso falla sin pedirla.
 
-Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la confirmación. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
+Un cambio de rama, `HEAD`, árbol de trabajo o destino invalida la operación preparada. No se hace `stash` ni se actualizan submódulos. En `/processes` puedes ver el estado de la operación, pero no la salida de autenticación de Git.
 
-**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`), la aprobación no autoriza a ejecutarlos. Aether comprueba la configuración del repositorio, del usuario y del sistema al preparar la operación y al confirmarla.
+**Si Git usa filtros ejecutables** (`clean`, `smudge` o `process`), el chat no los ejecuta. Aether comprueba la configuración del repositorio, del usuario y del sistema al preparar la operación y al confirmarla.
 
 - Si solo está instalado Git LFS a nivel de usuario o sistema, Aether puede cambiar de rama, preparar archivos o crear un commit cuando las rutas afectadas no requieren filtros. Para cambiar de rama comprueba ambos árboles; para `git add` y `git commit` revisa la selección en HEAD, en el índice y en la carpeta de trabajo. Desactiva los comandos de LFS en la operación, sin modificar la configuración guardada.
 - Los filtros ejecutables del repositorio o personalizados siguen bloqueados. Para `git pull` no se conocen de antemano las rutas entrantes, así que se mantienen las restricciones sobre todos los filtros ejecutables y los asistentes de credenciales del propio repositorio.
 
 ## Fusionar ramas locales
 
-Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, confirma primero el cambio a `main`. El árbol debe estar limpio.
+Para incorporar dos ramas a `main`, pide «Fusiona la rama interfaz y luego la rama informes en main». Si estás en otra rama, incluye en tu pedido el cambio a `main`. El árbol debe estar limpio.
 
-Revisa la rama de origen y el destino con sus commits en cada tarjeta. Confirma por escrito una fusión a la vez: cuando termina, AETHER propone la siguiente. Si cambia alguna de las dos ramas, pide otra propuesta. Si Git detecta conflictos de texto y la tarjeta incluye al subagente, Aether [los delega y retoma la fusión](aether-merge-resolution.md) sin pedirte que resuelvas cada bloque. Si no puede hacerlo de forma segura, se detiene antes de cambiar tu carpeta.
+AETHER comprueba las ramas y sus commits antes de cada fusión. Si cambian, descarta el plan anterior. Si Git detecta conflictos de texto compatibles con la resolución automática, Aether [los delega y retoma la fusión](aether-merge-resolution.md). Si no puede resolverlos de forma segura, se detiene antes de cambiar tu carpeta.
 
 La operación manual (`git merge <rama-local>`) permite un avance rápido o un commit de fusión, también en proyectos `git-only`. No publica, no elimina ramas ni ejecuta las pruebas del proyecto. La integración gestionada de misiones y worktrees conserva su propio flujo.
 
-**Si el PC tiene Git LFS instalado:** la instalación por sí sola no impide fusionar dos ramas locales. Aether verifica antes de preguntar y al confirmar que los filtros LFS están configurados solo a nivel de usuario o sistema y que ninguna ruta afectada los necesita. Si las ramas divergieron, exige una base común única y reglas de atributos sin cambios, prepara el commit aparte y vuelve a comprobar las rutas del resultado. Solo entonces avanza la rama al commit exacto. No ejecuta los comandos de LFS; si Git necesita uno, la operación falla. Los filtros del repositorio y los filtros ejecutables personalizados siguen bloqueados.
+**Si el PC tiene Git LFS instalado:** la instalación por sí sola no impide fusionar dos ramas locales. Aether verifica al preparar y al ejecutar la fusión que los filtros LFS están configurados solo a nivel de usuario o sistema y que ninguna ruta afectada los necesita. Si las ramas divergieron, exige una base común única y reglas de atributos sin cambios, prepara el commit aparte y vuelve a comprobar las rutas del resultado. Solo entonces avanza la rama al commit exacto. No ejecuta los comandos de LFS; si Git necesita uno, la operación falla. Los filtros del repositorio y los filtros ejecutables personalizados siguen bloqueados.
 
 ## Publicar ramas
 
-Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando el destino, los commits salientes, las rutas sensibles y tu confirmación. Una vez autorizada, el chat te da el identificador de la operación. Puedes detenerla durante los pasos de Git; no se muestran las salidas de autenticación.
+Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando el destino, los commits salientes y las rutas sensibles. Una vez iniciada, el chat te da el identificador de la operación. Puedes detenerla durante los pasos de Git; no se muestran las salidas de autenticación.
 
 **Cancelar no equivale a deshacer.** Si Git ya envió cambios o creó una PR, detener el proceso no los retira. Comprueba el estado del remoto antes de repetir la operación.

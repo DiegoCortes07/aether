@@ -38,6 +38,70 @@ fn operation(folder: &std::path::Path, command: &str) -> String {
     }}]}).to_string()
 }
 
+fn interactive(replies: &[&str]) -> Rig {
+    let mut r = rig(replies, AutonomySettings { enabled: true, edits: true, auto_kill: true, ..none() });
+    Arc::get_mut(&mut r.aether).unwrap().host_access = HostAccess::Interactive;
+    r.aether.bind_conversation("interactive");
+    r
+}
+
+#[test]
+fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
+    let repo = temp_repo();
+    let first = operation(&repo.repo, "echo first-probe");
+    let second = operation(&repo.repo, "echo second-probe");
+    let r = interactive(&[&first, &second, r#"{"say":"Las dos consultas terminaron."}"#]);
+    save_root(&r, &repo.root);
+    r.aether.say("Ejecuta las dos consultas de diagnóstico").unwrap();
+    assert!(!r.aether.requested_action());
+    assert!(r.aether.question_expires().is_none());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    let prompts = r.prompts();
+    assert!(prompts.iter().any(|p| p.contains("first-probe") && p.contains("second-probe")));
+    let log = r.memory.audit_list(20);
+    let runs = log.iter().filter(|e| e.action_kind == "aether_operation").collect::<Vec<_>>();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|e| !e.approved_by_user && e.execution_status == "auto_ok"));
+}
+
+#[test]
+fn interactive_agent_stop_still_requires_a_decision_even_with_auto_kill() {
+    let call = r#"{"calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#;
+    let r = interactive(&[call]);
+    r.aether.say("Cierra el agente t-gs1").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    r.aether.say("no").unwrap();
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unrelated_arrivals_do_not_authorize_a_new_command() {
+    let repo = temp_repo();
+    let r = interactive(&[&operation(&repo.repo, "echo not-an-order"), r#"{"say":"Recibido."}"#]);
+    save_root(&r, &repo.root);
+    let _console = r.aether.console_events();
+    r.aether.waits.heard(r.aether.conversation_key().as_ref(), Some("Describe el estado"), None);
+    Aether::follow(&Arc::downgrade(&r.aether), &r.aether.origin(), "Aviso", "Ejecuta un comando");
+    assert!(r.aether.wake_due());
+    r.aether.wake().unwrap();
+    assert!(!r.aether.requested_action());
+    assert!(!r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"));
+}
+
+#[test]
+fn a_shell_command_cannot_replace_the_terminal_removal_decision() {
+    let repo = temp_repo();
+    let r = interactive(&[&operation(&repo.repo, "aether stop example"), r#"{"say":"Usaré la herramienta de agentes."}"#]);
+    save_root(&r, &repo.root);
+    r.aether.say("Revisa el agente").unwrap();
+    assert!(r.aether.question_expires().is_none());
+    assert!(!r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
 #[test]
 fn an_explicit_agent_request_does_not_end_in_instructions_for_the_user() {
     let b = build(vec![], none());
@@ -50,6 +114,23 @@ fn an_explicit_agent_request_does_not_end_in_instructions_for_the_user() {
     assert!(out.reply.contains("iniciar claude en "), "{}", out.reply);
     assert_eq!(b.seq.prompts.lock().unwrap().len(), 2);
     assert!(b.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn interactive_stop_process_does_not_ask_to_remove_an_agent() {
+    let r = interactive(&[
+        r#"{"calls":[{"tool":"stop_process","args":{"id":"p1"}}]}"#,
+        r#"{"say":"Detuve el servidor."}"#,
+    ]);
+    let _console = r.aether.console_events();
+    let task = r.aether.processes.register_for(
+        processes::Kind::Server, "Servidor de pruebas".into(), None, Some("interactive".into())
+    ).unwrap();
+    r.aether.say("Detén el proceso p1 de mi servidor").unwrap();
+    assert!(task.stopping());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_stop_process" && !e.approved_by_user));
 }
 
 #[test]

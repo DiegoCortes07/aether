@@ -1,6 +1,6 @@
 # Autonomía, modo automático y confirmaciones
 
-Consulta `/autonomy` para revisar las capacidades y confirmaciones disponibles. Los permisos persistentes y las confirmaciones por acción siguen siendo controles distintos.
+En el chat interactivo, tu pedido autoriza los pasos necesarios para cumplirlo. Aether no pide permiso comando por comando. Si falta un dato importante, te pregunta. Solo te pide confirmación para **cerrar o eliminar terminales de agentes o reiniciar un agente activo**. Si indicas varios, confirma el conjunto una sola vez. `/autonomy` muestra los controles guardados; `auto_kill` no anula esta excepción.
 
 | Acción | Efecto |
 |---|---|
@@ -33,7 +33,7 @@ El chat local de terminal permite proponer ediciones y operaciones desde el prim
 
 `/edits on` activa **dos** interruptores: `edits` y `enabled`. Deja intactos los demás, incluidos los que ya estuvieran guardados. `/edits off` desactiva solo `edits` y retira confirmaciones pendientes de edición o ejecución asociadas. **No apaga el maestro**. Si necesitas cortar la autonomía en general, usa `/autonomy stop`.
 
-También puedes pedirlo con tus palabras: si dices «arréglalo tú» con las ediciones apagadas, Aether pregunta una vez si las activa. Un «sí» escrito las enciende, igual que `/edits on`, y sigue con lo que pediste. Activarlas no autoriza cambios por adelantado. No se activan por voz.
+Si las ediciones están desactivadas, pedir un cambio no activa permisos persistentes. Usa `/edits on` si quieres habilitarlas.
 
 Usa `edit_file` para un archivo ya seguido por Git y [`write_file`](aether-write-file.md) para crear uno sin sobrescribir. El límite compartido es **un archivo y hasta 20 líneas cambiadas**, sumando añadidas y retiradas. También cuentan los cambios pendientes del asistente en la conversación. No se admite:
 
@@ -64,9 +64,9 @@ Es un aviso, no un permiso: `edit_file`, `write_file` y `run_command` vuelven a 
 
 ### Comprobar la edición
 
-Si ya se conoce la prueba, Aether puede incluirla en la propuesta de `edit_file` o `write_file` mediante `check`. Por ejemplo, si pides «corrige el título y pasa la prueba», la tarjeta puede mostrar el cambio y `node --test titulo.test.mjs`. **Un solo sí cubre ambos pasos.** La prueba solo se ejecuta si se aplicó el cambio y siguen vigentes los permisos del proyecto. Quedan dos resultados en la auditoría. Si la prueba falla, el cambio queda **sin verificar**; `/undo` no revierte efectos de los programas.
+Si ya se conoce la prueba, Aether puede incluirla en `edit_file` o `write_file` mediante `check`. Por ejemplo, «corrige el título y pasa la prueba» permite editar y ejecutar `node --test titulo.test.mjs` en el mismo encargo.
 
-Sin `check`, la confirmación solo cubre el archivo. Si la prueba se decide después, `run_command` muestra otra propuesta. Una prueba nueva o distinta no hereda autorización.
+Si la prueba se decide después, Aether puede usar `run_command`. Las restricciones de la carpeta y del proyecto se comprueban de nuevo.
 
 `run_command` admite estas órdenes. Si el proyecto usa [Cloud Integration con `git-only`](cloud-local-policy.md), no se ejecutan automáticamente después de editar: una petición explícita como «quiero recompilar en local» o «verifica en local» permite proponer **una sola ejecución**. Siempre requiere confirmación escrita, no integra ramas y no sustituye las comprobaciones externas.
 
@@ -89,6 +89,6 @@ La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita pr
 ## Qué sigue requiriendo atención
 
 
-Una confirmación solo cubre lo que muestra la tarjeta. Para [guardar en Engram](verifiable-memory.md), ni la voz ni la autonomía sustituyen el consentimiento por teclado. La [búsqueda web](aether-web-research.md) parte de una pregunta pública escrita, sin una segunda confirmación; no autoriza otras acciones. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
+Para [guardar en Engram](verifiable-memory.md), pide el guardado explícitamente. El chat aplica los controles de contenido y destino. La [búsqueda web](aether-web-research.md) y los permisos de cada proveedor conservan sus propios límites.
 
 Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).
