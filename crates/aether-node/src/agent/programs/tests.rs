@@ -605,6 +605,35 @@ fn a_close_cannot_silently_push_a_full_size_reply_out_of_the_answer_window() {
 }
 
 #[test]
+fn opencode_cannot_report_a_retained_suffix_as_a_complete_reply() {
+    let folder = scratch("opencode-fragment-window");
+    let path = folder.join("agent.log");
+    let fragment = |text: String| format!("{}\n", json!({"type":"text","part":{"type":"text","text":text}}));
+    let stop = b"{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}\n";
+    let five_mib = 5 * 1024 * 1024;
+    for (first, second) in [(five_mib, five_mib), (MAX_LINE as usize, 3), (2, 3)] {
+        let left = fragment("a".repeat(first));
+        let right = fragment("b".repeat(second));
+        let input = left.as_bytes().chain(right.as_bytes()).chain(&stop[..]);
+        let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+        let mut kept = Vec::new();
+        record(input, &mut kept, MAX_LINE * 2, &live).unwrap();
+        fs::write(&path, kept).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let tail = quota::final_tail(&path).unwrap();
+        let answer = crate::agent::answer::last_words(PROFILE_OPENCODE, &tail);
+        if first == 2 {
+            assert_eq!(verdict(PROFILE_OPENCODE, Some(0), &path), Verdict::Completed);
+            assert_eq!(answer, Some(("aabbb".into(), false)));
+        } else {
+            assert_eq!(verdict(PROFILE_OPENCODE, Some(0), &path), Verdict::Failed);
+            assert_eq!(answer, Some((CAPTURE_ERROR_TEXT.into(), true)));
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn an_unretainable_record_is_diagnostic_unless_a_real_final_answer_follows_it() {
     let folder = scratch("unretainable-answer");
     let live = fs::File::create(folder.join(overflow::NAME)).unwrap();

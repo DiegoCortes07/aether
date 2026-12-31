@@ -109,7 +109,9 @@ An individual output record may be up to 8 MiB, including its newline. This
 supports multi-megabyte final answers while keeping the record buffer bounded.
 If a record cannot be retained and no later provider answer or error replaces
 it, the final log records a fixed capture diagnostic; a later ordinary close
-alone cannot turn that into a successful or stale answer. `agent_answer` clips
+alone cannot turn that into a successful or stale answer. OpenCode text fragments
+count as a single reply: if its beginning was lost, a later fragment cannot
+stand in for the whole answer. `agent_answer` clips
 long valid replies to 6000 characters and sets `cut`. When the process actually
 terminates with `SIGXFSZ`, the supervisor records it in a separate, exclusively
 created private `agent.signal` file. The answer includes the signal alongside a

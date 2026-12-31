@@ -491,6 +491,10 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64, live: &
         if resolves_unretained_record(event.as_ref()) {
             unretainable = false;
             answer_span = Some(0);
+        } else if kind == Some("text") && event.as_ref().is_some_and(|v| v["part"]["type"] == "text") {
+            // OpenCode joins all text through step_finish(stop), even across tool steps.
+            // Count from the first fragment; a continuation cannot replace missing bytes.
+            answer_span.get_or_insert(0);
         }
         // An otherwise valid reply can itself fill the entire final window. A trailing
         // turn.completed must not make the reader mistake an earlier answer for the last one.
@@ -524,8 +528,6 @@ fn resolves_unretained_record(event: Option<&Value>) -> bool {
                 || message["content"].as_array().is_some_and(|parts| parts.iter()
                     .any(|part| part["type"] == "text" && has_text(&part["text"]))))
         }
-        // OpenCode's answer is streamed as text records; a stop alone cannot replace a lost fragment.
-        Some("text") => event["part"]["type"] == "text" && has_text(&event["part"]["text"]),
         _ => false,
     }
 }
