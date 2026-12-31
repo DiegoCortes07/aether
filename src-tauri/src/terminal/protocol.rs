@@ -37,6 +37,7 @@ pub const HOST_FEATURE_PERMISSIONS: &str = "permissions";
 pub const HOST_FEATURE_SHARED_CARGO: &str = "sharedCargoTarget";
 pub const HOST_FEATURE_GENTLE_CHOICES: &str = "gentleChoices";
 pub const HOST_FEATURE_OPENCODE: &str = "opencodeModel";
+/// For clients built before cloud views had hosts of their own (`client::views`): they still ask the shared one.
 pub const HOST_FEATURE_CLOUD: &str = "cloudView";
 /// Everything this host applies beyond the v2 launch baseline (model and effort flags on argv).
 pub const HOST_FEATURES: &[&str] = &[

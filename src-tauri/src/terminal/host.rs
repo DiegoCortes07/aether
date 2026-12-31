@@ -35,7 +35,7 @@ const DSR_REPLY: &[u8] = b"\x1b[1;1R";
 /// Bytes of output within which ConPTY's start-up cursor query is expected.
 const STARTUP_WINDOW: usize = 4096;
 pub(crate) const NORMAL_PRIORITY_ENV: &str = "AETHER_AGENT_NORMAL_PRIORITY";
-const DISABLE_SHIM_ENV: &str = "AETHER_DISABLE_BUILD_SHIM";
+pub(crate) const DISABLE_SHIM_ENV: &str = "AETHER_DISABLE_BUILD_SHIM";
 pub(crate) const ORIGINAL_BIN_ENV: &str = "AETHER_TERMINAL_ORIGINAL_BIN";
 #[cfg(unix)]
 pub(crate) const DETACHED_PRIORITY_FLAG: &str = "--priority-set-by-launcher";

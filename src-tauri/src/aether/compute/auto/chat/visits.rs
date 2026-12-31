@@ -6,7 +6,12 @@ use crate::terminal::protocol::{SessionInfo, PROGRAM_CLOUD};
 use crate::assistant::actions::Terminals;
 
 const UNKNOWN: &str = "sin contacto: no se sabe si terminó la visita a la terminal";
-const NO_HOST: &str = "no pude abrir la terminal. Si hay terminales de otra versión, ciérralas y vuelve a pedirla. El encargo sigue registrado";
+const NO_HOST: &str = "no pude abrir la terminal. Vuelve a pedirla; el encargo sigue registrado";
+/// How long an opening waits for the agent to show before saying that it still connects, and how often it looks.
+const OPENING: Duration = if cfg!(test) { Duration::from_millis(60) } else { Duration::from_secs(5) };
+const LOOK: Duration = if cfg!(test) { Duration::from_millis(5) } else { Duration::from_millis(150) };
+/// How often the listener of an open view looks at it.
+const LISTEN: Duration = Duration::from_secs(3);
 
 fn open_host_error(err: &crate::terminal::protocol::TermError) -> String {
     match err.code.as_str() {
@@ -69,6 +74,51 @@ pub(super) fn can_open(r: &Record) -> bool {
     r.agent().is_some() && !r.stop_requested && (r.phase == Phase::Active || continuity::result_target(r).is_ok())
 }
 
+fn shows(term: &dyn Terminals, id: &str) -> bool {
+    term.screen(id).is_ok_and(|rows| attach::shows_agent(&rows))
+}
+
+/// Why a view closed without showing the agent.
+fn closed(code: Option<i64>) -> String {
+    match code {
+        Some(0) => "la máquina cerró la visita sin mostrar al agente, que quizá ya se detuvo".into(),
+        Some(code) => attach::reason(code).map_or_else(|| format!("la vista se cerró con el código {code}"), str::to_owned),
+        None => "la vista se cerró sin mostrar al agente".into(),
+    }
+}
+
+/// Waits a moment for the agent to show in `view`; `false` when it still connects. The error is why the view closed.
+fn opened(term: &dyn Terminals, mut view: SessionInfo) -> Result<bool, String> {
+    let start = Instant::now();
+    while view.alive {
+        if shows(term, &view.id) { return Ok(true); }
+        if start.elapsed() >= OPENING { return Ok(false); }
+        std::thread::sleep(LOOK);
+        // A host that does not answer for a moment says nothing about the view.
+        let Ok(list) = term.list() else { continue };
+        match list.into_iter().find(|s| s.id == view.id) {
+            Some(now) => view = now,
+            None => { (view.alive, view.exit_code) = (false, None); }
+        }
+    }
+    Err(format!("no pude abrir la terminal: {}. El encargo sigue registrado.", closed(view.exit_code)))
+}
+
+/// Follows a view until it closes. The text is what is left to tell: why it closed without ever showing the agent.
+fn follow_view(term: &dyn Terminals, id: &str, mut shown: bool, every: Duration, going: impl Fn() -> bool) -> Option<String> {
+    while going() {
+        std::thread::sleep(every);
+        let Ok(list) = term.list() else { continue };
+        match list.into_iter().find(|s| s.id == id) {
+            Some(view) if view.alive => shown = shown || shows(term, id),
+            Some(view) => return (!shown).then(|| closed(view.exit_code)),
+            // The user took it off the list.
+            None => return None,
+        }
+    }
+    None
+}
+
 fn approved_tab(db: &Store, root: &Path, r: &Record) -> Result<CloudTab, String> {
     let origin = Origin::of(db, r.id()).filter(|o| o.root == root)
         .ok_or("no encontré la autorización del chat para abrir esa terminal. Para encargos manuales usa /llevar actividad <id> actualizar")?;
@@ -108,7 +158,7 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, tab.root.to_str())?;
         let r = db.lookup(&project, &tab.run)?;
         if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
-        let view = self.open_view(&db, &root, &r)?;
+        let (view, _) = self.open_view(&db, &root, &r)?;
         if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None); }
         Ok(view)
     }
@@ -120,21 +170,27 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let r = pick(&db, &project, given(&req.id), can_open, "no hay un agente con una terminal disponible en este proyecto")?;
-        self.open_view(&db, &root, &r)?;
+        let (_, shown) = self.open_view(&db, &root, &r)?;
         if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None); }
-        Ok(format!("La terminal de {} @{} está en la lista del proyecto. Selecciona su fila y pulsa Intro.", r.agent_name(), r.plan.run.destination))
+        let (agent, machine) = (r.agent_name(), &r.plan.run.destination);
+        Ok(if shown {
+            format!("La terminal de {agent} @{machine} está en la lista del proyecto. Selecciona su fila y pulsa Intro.")
+        } else {
+            format!("La terminal de {agent} @{machine} sigue conectando; su fila ya está en la lista del proyecto. Si no llega a abrirse, te diré aquí por qué.")
+        })
     }
 
-    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<SessionInfo, String> {
+    /// The view of `r`, new or the one it already has, and whether the agent shows in it. `false`: it still connects, and
+    /// its listener says here why if it never opens.
+    pub(super) fn open_view(&self, db: &Store, root: &Path, r: &Record) -> Result<(SessionInfo, bool), String> {
         let tab = approved_tab(db, root, r)?;
         let term = self.assistant.terminals().ok_or(NO_HOST)?;
         let title = format!("{} @{}", tab.agent, tab.machine);
-        // Reuse and creation go through the same build-checked host transaction.
         let id = term.cloud_view(root.to_str().ok_or(FOLDER)?, &title, &tab.run).map_err(|err| open_host_error(&err))?;
         let session = format!("cloud-{}", tab.run);
         let expected_root = crate::assistant::norm_workspace(&root.to_string_lossy());
         let view = term.list().map_err(|err| open_host_error(&err))?.into_iter()
-            .find(|s| s.id == id && s.alive && s.program == PROGRAM_CLOUD
+            .find(|s| s.id == id && s.program == PROGRAM_CLOUD
                 && crate::assistant::norm_workspace(&s.cwd) == expected_root
                 && s.linked_session_id.as_ref() == Some(&session))
             .ok_or(NO_HOST)?;
@@ -144,29 +200,28 @@ impl Aether {
         if memory.hidden_agents().iter().any(|h| keys.contains(&h.session_id)) {
             return Err("Esa terminal está oculta. Vuelve a mostrarla antes de abrirla.".into());
         }
-        self.after_view(term, id, r);
-        Ok(view)
+        let shown = opened(&*term, view.clone())?;
+        self.after_view(term, id, r, shown);
+        Ok((view, shown))
     }
 
-    fn after_view(&self, term: Arc<dyn Terminals>, host: String, r: &Record) {
+    fn after_view(&self, term: Arc<dyn Terminals>, host: String, r: &Record, shown: bool) {
         let weak = self.me.get().cloned().unwrap_or_default();
+        let conversation = self.conversation_key();
+        let name = format!("{} @{}", r.agent_name(), r.plan.run.destination);
         let (project, id) = (r.plan.run.project.clone(), r.id().to_owned());
         // One local listener per hosted terminal, even when it was opened twice.
         let Ok(ticket) = self.background.start("cloud_terminal", &format!("cloud:{host}"), "terminal de la nube", now_ms()) else { return };
         let _ = std::thread::Builder::new().name("aether-cloud-terminal".into()).spawn(move || {
             let _ticket = ticket;
-            let mut closed = false;
+            let why = follow_view(&*term, &host, shown, LISTEN, || weak.strong_count() > 0);
+            // The row of a view that ended leaves the list, so its reason is told here.
+            if let (Some(why), Some(engine)) = (why, weak.upgrade()) {
+                let text = format!("No pude abrir la terminal de {name}: {why}. El encargo sigue registrado.");
+                Aether::emit_background_notice(&weak, &engine.sink, conversation.as_deref(), text);
+            }
             let mut since = None;
-            while weak.strong_count() > 0 {
-                std::thread::sleep(Duration::from_secs(3));
-                if !closed {
-                    match term.list() {
-                        Ok(list) if list.iter().any(|s| s.id == host && s.alive) => continue,
-                        Ok(_) => { closed = true; }
-                        Err(_) => continue,
-                    }
-                }
-                let Some(engine) = weak.upgrade() else { break };
+            while let Some(engine) = weak.upgrade() {
                 let Ok(db) = engine.cloud_store() else { break };
                 let Ok(r) = db.lookup(&project, &id) else { break };
                 if !enabled(&db, &r) || r.phase != Phase::Ended || r.outcome != Some(Outcome::Passed) { break; }
@@ -182,6 +237,9 @@ impl Aether {
                     Err(_) => {}
                 }
                 if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1800) { break; }
+                // Waiting must not keep the engine alive.
+                drop(engine);
+                std::thread::sleep(LISTEN);
             }
         });
     }

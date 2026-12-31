@@ -30,10 +30,10 @@ enum Update { Event(TermEvent), Status(String), Notice(&'static str) }
 const RECONNECTING: &str = "Reconectando con la terminal… La entrada no se reenviará.";
 const RECONNECTED: &str = "Terminal reconectada. Revisa la última entrada.";
 
-/// A live listing can prove a session is gone. Failure to reach the host cannot.
+/// The terminal's own host can prove it is gone. Failure to reach that host cannot.
 fn watched_session(client: &TerminalClient, id: &str) -> Result<Option<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> {
-    match client.list() {
-        Ok(list) => list.into_iter().find(|s| s.id == id).map(Some).ok_or_else(crate::terminal::protocol::TermError::not_found),
+    match client.session(id) {
+        Ok(session) => Ok(Some(session)),
         Err(e) if e.link_interrupted() => Ok(None),
         Err(e) => Err(e),
     }
@@ -208,8 +208,7 @@ fn view_events(id: String, events: SyncSender<Update>, failed: Arc<AtomicBool>) 
 
 fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiver<Command>, updates: SyncSender<Update>, overflow: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     let result = (|| {
-        let session = client.list()?.into_iter().find(|s| s.id == id)
-            .ok_or_else(crate::terminal::protocol::TermError::not_found)?;
+        let session = client.session(&id)?;
         client.resize(&id, size.0, size.1)?;
         client.attach(&id)?;
         let mut check = Instant::now();

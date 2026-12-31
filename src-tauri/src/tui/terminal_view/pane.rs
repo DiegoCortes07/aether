@@ -235,7 +235,7 @@ fn ended(term: &Mutex<Term>, dirty: &AtomicBool, code: Option<i64>) {
 /// is given first; `None` (a screen too small for the pane) leaves it the size it has.
 fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands: Receiver<Command>, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     let result = (|| {
-        let session = client.list()?.into_iter().find(|s| s.id == id).ok_or_else(TermError::not_found)?;
+        let session = client.session(&id)?;
         let mut alive = session.alive;
         if !alive {
             ended(&term, &dirty, session.exit_code);
