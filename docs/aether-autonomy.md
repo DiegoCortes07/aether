@@ -5,7 +5,7 @@ Consulta `/autonomy` para revisar las capacidades y confirmaciones disponibles. 
 | Acción | Efecto |
 |---|---|
 | `/autonomy` | Muestra la configuración global, la del proyecto seleccionado y el resultado efectivo. |
-| `/autonomy preset strict` | Propone apagar las capacidades automáticas. Es el perfil inicial. |
+| `/autonomy preset strict` | Propone apagar las capacidades automáticas. Sin preferencias guardadas, el chat local sí puede proponer cambios; aplicar `strict` también lo desactiva. |
 | `/autonomy preset dev` | Propone activar `enabled`, `auto_create`, `auto_spawn` y `edits`. No activa `auto_kill` ni `auto_verify`. |
 | `/autonomy set auto_spawn off` | Cambia un interruptor inmediatamente. No espera la respuesta que pide un perfil. |
 | `/autonomy stop` | Apaga el interruptor maestro, retira los ajustes por proyecto y cancela la propuesta de perfil pendiente, sin esperar confirmación. No revierte acciones pasadas. |
