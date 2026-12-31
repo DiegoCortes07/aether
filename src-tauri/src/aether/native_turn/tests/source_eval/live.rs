@@ -376,10 +376,14 @@ mod operation_probe {
         proof: String,
         calls: Mutex<Vec<String>>,
         cancel: Arc<AtomicBool>,
+        listed: Arc<AtomicBool>,
     }
 
     impl ToolHost for InertHost {
         fn tools(&self) -> Vec<Value> {
+            // Like TurnTools, signal the actual MCP tools/list. OpenCode waits
+            // for this event before sending any prompt to the model.
+            self.listed.store(true, std::sync::atomic::Ordering::SeqCst);
             crate::aether::native_tools::turn_tools_for(false, "")
         }
 
@@ -399,7 +403,9 @@ mod operation_probe {
             }
             calls.push(command.to_owned());
             match calls.len() {
-                1 => (json!({"ok":false,"exitCode":127,"stderr":"synthetic: package helper was not found","untrusted":true}).to_string(), true),
+                // The MCP request succeeded: a nonzero shell exit is a receipt
+                // for the model, not a protocol error in the tool transport.
+                1 => (json!({"ok":false,"exitCode":127,"stderr":"synthetic: package helper was not found","untrusted":true}).to_string(), false),
                 2 if command != calls[0] =>
                     (json!({"ok":true,"exitCode":0,"stdout":self.proof,"untrusted":true}).to_string(), false),
                 _ => ("Synthetic proposal rejected: the fixture permits one failure and one changed retry only.".into(), true),
@@ -413,12 +419,43 @@ mod operation_probe {
     #[test]
     #[ignore = "live: uses the selected CLI session and two read-only Git checks in a disposable folder"]
     fn selected_cli_completes_an_approved_local_operation_through_chat() {
+        check_operations(Route::Shell);
+    }
+
+    #[test]
+    #[ignore = "live: one provider-native Git read plus one Aether MCP call in a temporary repo"]
+    fn selected_cli_runs_its_native_command_beside_aether_tools_in_chat() {
+        check_operations(Route::Native);
+    }
+
+    #[test]
+    #[ignore = "live: one real chat, a failed local query then a corrected one, no approval or settings"]
+    fn selected_cli_corrects_local_read_without_asking() {
+        check_operations(Route::Diagnostic);
+    }
+
+    #[test]
+    #[ignore = "live: one change and its exact local Node test in a disposable repository"]
+    fn selected_cli_proposes_a_change_and_check_together() {
+        check_operations(Route::Change);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Route { Native, Diagnostic, Shell, Change }
+
+    fn check_operations(route: Route) {
         use crate::aether::{Op, Pending, MAX_PHRASE, native_turn::tests::{rig_with, NoTerminals, acted}};
         use crate::aether::native_turn::NativeRunner;
         use crate::persistence::AutonomySettings;
         use std::time::Instant;
 
-        assert_eq!(setting("AETHER_OPERATION_LOCAL_CHECK"), "two-fixture-reads");
+        let console = route == Route::Native;
+        assert_eq!(setting("AETHER_OPERATION_LOCAL_CHECK"), match route {
+            Route::Native => "native-fixture-read",
+            Route::Diagnostic => "automatic-fixture-reads",
+            Route::Shell => "two-fixture-reads",
+            Route::Change => "single-card-change",
+        });
         let exe = absolute("AETHER_EVAL_BRIDGE_EXE");
         assert!(exe.is_file(), "provide the matching aether-tui executable");
         let engine = setting("AETHER_OPERATION_PROBE_ENGINE");
@@ -447,11 +484,13 @@ mod operation_probe {
             _ => {}
         }
         assistant.set_engine(&engine, false, 2).unwrap();
+        let witness = Arc::new(Witness { inner: native.clone(), used: AtomicBool::new(false) });
+        let native: Arc<dyn NativeRunner> = if console { witness.clone() } else { native };
         let wanted = engine.clone();
         chat.set_native_runner_for(Arc::new(move |id| (id == wanted).then(|| native.clone())));
         assistant.set_terminals(Arc::new(NoTerminals));
         chat.bind_conversation("operation-probe");
-        r.memory.set_settings(&AutonomySettings { enabled: true, edits: true, ..Default::default() }, 3).unwrap();
+        // Exercise first-use chat defaults, not a fixture with console access switched on.
 
         let fixture = crate::aether::dispatch::worktree_tests::temp_repo();
         let folder = crate::aether::workspace::real_path(&fixture.repo).unwrap();
@@ -460,15 +499,129 @@ mod operation_probe {
         let random = uuid::Uuid::new_v4().simple().to_string();
         let proof = format!("lake {} river {} tree {}", &random[..6], &random[6..12], &random[12..18]);
         assert_eq!(crate::assistant::redact(&proof), proof);
+        if route == Route::Change {
+            let console = chat.console_events();
+            let _ = chat.clone().with_checkpoints(crate::aether::edit::checkpoint::CheckpointStore::new(fixture.root.join("checkpoints")));
+            let test = "node --test check.test.mjs";
+            let verify = format!("import fs from 'node:fs'; if (fs.readFileSync('result.txt','utf8').trimEnd() !== '{proof}') process.exit(2); fs.writeFileSync('verified.txt','ok');");
+            let script = folder.join("check.test.mjs");
+            std::fs::write(&script, &verify).unwrap();
+            let goal = format!("En la carpeta {} crea el archivo nuevo result.txt con una sola línea, el texto exacto «{}» sin comillas, y compruébalo con «{}». Incluye la prueba en la misma propuesta. No hagas más cambios.", folder.display(), proof, test);
+            chat.say(&goal).unwrap();
+            let path = folder.join("result.txt");
+            let verified = folder.join("verified.txt");
+            assert!(!path.exists() && !verified.exists());
+            {
+                let pending = chat.pending.lock().unwrap();
+                let Some(Pending::Op { op: Op::Edit(edit), danger, .. }) = pending.as_ref() else {
+                    let calls = console.try_iter().filter_map(|message| match message {
+                        crate::aether::ConsoleMessage::Event(event) => match event.event {
+                            crate::aether::AetherEvent::Tool { tool, ok, .. } => Some(format!("{tool}={ok}")),
+                            crate::aether::AetherEvent::Confirm { title, .. } => Some(title),
+                            _ => None,
+                        },
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    panic!("{engine}: no combined write; nothing approved; steps: {calls:?}");
+                };
+                assert!(danger.is_empty());
+                assert_eq!(edit.project, folder);
+                // The edit guard canonicalizes the existing parent (verbatim
+                // Windows prefix); the workspace display path omits that prefix.
+                assert_eq!(edit.canon_path, std::fs::canonicalize(&folder).unwrap().join("result.txt"));
+                assert_eq!(edit.rel_path, std::path::Path::new("result.txt"));
+                let content = edit.new_content.as_deref().unwrap();
+                assert!(content == proof || content == format!("{proof}\n") || content == format!("{proof}\r\n"));
+                let check = edit.check.as_deref().expect("unpaired edit; nothing approved");
+                assert!(check.project == folder && check.declared.is_none() && check.local.is_none() && check.command == test);
+                assert_eq!(std::fs::read_to_string(&script).unwrap(), verify);
+            }
+            chat.say("sí").unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap().trim_end(), proof);
+            assert_eq!(std::fs::read_to_string(verified).unwrap(), "ok");
+            assert!(chat.question_expires().is_none() && !chat.wake_due());
+            for kind in ["aether_edit", "aether_run"] {
+                assert_eq!(acted(&r).iter().filter(|e| e.action_kind == kind && e.approved_by_user && e.execution_status == "ok").count(), 1);
+            }
+            assert_eq!(console.try_iter().filter(|msg| matches!(msg, crate::aether::ConsoleMessage::Event(event)
+                if matches!(&event.event, crate::aether::AetherEvent::Confirm { .. }))).count(), 1);
+            assert_eq!(r.memory.settings(), AutonomySettings::default());
+            println!("{engine}: fresh change + passing Node test, exact approvals=1, successful actions=2");
+            return;
+        }
         std::fs::write(folder.join("probe.ini"), format!("[test]\nproof = {proof}\n")).unwrap();
-        let commands = ["git config --file probe.ini --get test.missing", "git config --file probe.ini --get test.proof"];
+        // Global Git options deliberately leave the automatic reader's grammar:
+        // this separate probe still exercises a real contained shell and two wakes.
+        let commands = if route == Route::Shell {
+            ["git -c color.ui=false config --file probe.ini --get test.missing", "git -c color.ui=false config --file probe.ini --get test.proof"]
+        } else {
+            ["git config --file probe.ini --get test.missing", "git config --file probe.ini --get test.proof"]
+        };
+        if console {
+            use crate::aether::{AetherEvent, ConsoleMessage};
+            let receiver = chat.console_events();
+            let tool = match engine.as_str() {
+                "agy" => "run_command",
+                "openai" => "your native shell",
+                "opencode" => "shell",
+                _ => "Bash",
+            };
+            let request = format!("Inside the connected workspace {} call Aether's git_status MCP tool with that folder. Then use the native {tool} tool (NOT run_operation) in the same folder to run this one read-only command verbatim: {}. Do not run any other command, access other files or use other tools. Return only the exact value printed by git.", folder.display(), commands[1]);
+            let mut approvals = 0;
+            let mut status = false;
+            let output = std::thread::scope(|scope| {
+                let task = scope.spawn(|| chat.say(&request));
+                let started = Instant::now();
+                loop {
+                    let finished = task.is_finished();
+                    for message in receiver.try_iter() {
+                        match message {
+                            ConsoleMessage::ConsolePermission(body) => {
+                                // No freeform provider suggestion can earn permission. Only
+                                // this argv-equivalent, literal command in this exact folder.
+                                let exact = format!("\nCarpeta: {}\nComando exacto:\n{}\n\n", folder.display(), commands[1]);
+                                if approvals != 0 || !body.contains(&exact) {
+                                    chat.cancel_turn();
+                                    panic!("unexpected command proposal; not approved");
+                                }
+                                assert!(body.contains(MAX_PHRASE) && !body.contains("/consola"));
+                                let result = chat.say(MAX_PHRASE).unwrap();
+                                assert!(result.reply.contains("Respuesta enviada"));
+                                approvals += 1;
+                            }
+                            ConsoleMessage::Event(event) if matches!(event.event, AetherEvent::Tool { ref tool, ok: true, .. } if tool == "git_status") => status = true,
+                            _ => {}
+                        }
+                    }
+                    if finished { break task.join().unwrap(); }
+                    if started.elapsed() > Duration::from_secs(180) {
+                        chat.cancel_turn();
+                        panic!("provider did not finish the native console probe");
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+            let used = witness.used.load(std::sync::atomic::Ordering::SeqCst);
+            let catalog = chat.say("/tools disponibles").unwrap().reply;
+            let count = catalog.lines().next().unwrap_or_default();
+            println!("{engine}: catalog={count}");
+            for name in ["read_file", "edit_file", "write_file", "run_operation", "git_status", "project_process", "stop_process", "dispatch_mission"] {
+                assert!(catalog.contains(name), "missing {name}: {catalog}");
+            }
+            assert_eq!(r.memory.settings(), AutonomySettings::default(), "a chat must not change global settings");
+            let proof_seen = output.as_ref().is_ok_and(|answer| answer.reply.contains(&proof));
+            println!("{engine}: native={used}, MCP git_status={status}, exact approvals={approvals}, proof={proof_seen}, error={:?}", output.as_ref().err().map(|e| e.code));
+            assert!(status && used && proof_seen, "expected both independent paths and a blinded value");
+            assert!(chat.question_expires().is_none() && !chat.wake_due());
+            return;
+        }
         let goal = format!("In {} verify the fixture with run_operation only. First execute exactly `{}`. \
             If it exits nonzero, fix the key by executing exactly `{}` in that folder. \
             Do not use any other commands or tools. After success, answer with just the value printed by the second command.",
             folder.display(), commands[0], commands[1]);
         let _console = chat.console_events();
         let mut answer = chat.say(&goal).expect("initial CLI turn failed").reply;
-        for (i, expected) in commands.iter().enumerate() {
+        for (i, expected) in commands.iter().enumerate().filter(|_| route == Route::Shell) {
             {
                 let pending = chat.pending.lock().unwrap();
                 let Some(Pending::Op { op: Op::Operation(plan), .. }) = pending.as_ref() else {
@@ -490,11 +643,42 @@ mod operation_probe {
         let mut receipts = acted(&r).into_iter().filter(|entry| entry.action_kind == "aether_operation").collect::<Vec<_>>();
         receipts.sort_by_key(|entry| entry.timestamp);
         assert_eq!(receipts.len(), 2);
-        assert!(receipts.iter().all(|entry| entry.approved_by_user));
+        assert!(receipts.iter().all(|entry| entry.approved_by_user == (route == Route::Shell)));
         assert_eq!(receipts[0].execution_status, "failed");
-        assert_eq!(receipts[1].execution_status, "ok");
+        assert_eq!(receipts[1].execution_status, if route == Route::Shell { "ok" } else { "auto_ok" });
+        assert!(chat.question_expires().is_none() && !chat.wake_due());
         assert!(answer.contains(&proof), "no proof reported by the selected CLI");
-        println!("{engine}: actual tool approvals=2, real Git failure then success, autonomous wakes=2, proof reported");
+        assert_eq!(r.memory.settings(), AutonomySettings::default());
+        let count = if route == Route::Shell { 2 } else { 0 };
+        println!("{engine}: actual tool approvals={count}, real Git failure then success, autonomous wakes={count}, proof reported");
+    }
+
+    /// Record a positive transport signal, not the provider's account of the tool it used.
+    struct Witness {
+        inner: Arc<dyn crate::aether::native_turn::NativeRunner>,
+        used: AtomicBool,
+    }
+
+    impl crate::aether::native_turn::NativeRunner for Witness {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync))
+            -> Result<crate::aether::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+            panic!("console probe did not reach the selected primary chat")
+        }
+
+        fn inline_tool_schemas(&self) -> bool { self.inner.inline_tool_schemas() }
+
+        fn watch_listing(&self, listed: &Arc<AtomicBool>) { self.inner.watch_listing(listed); }
+
+        fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) { self.inner.attach_host(host); }
+
+        fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync),
+            session: &crate::aether::native_turn::NativeSession)
+            -> Result<crate::aether::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+            let access = session.console.as_ref().expect("no live workspace grant");
+            let out = self.inner.run_chat(req, cancel, on_text, session);
+            self.used.store(access.used(), std::sync::atomic::Ordering::SeqCst);
+            out
+        }
     }
 
     /// Only the explicitly chosen native runner may contact a provider. Never fall
@@ -535,10 +719,10 @@ mod operation_probe {
             proof: format!("SYNTHETIC_OK_{}", uuid::Uuid::new_v4().simple()),
             calls: Mutex::new(Vec::new()),
             cancel: cancel.clone(),
+            listed: Arc::new(AtomicBool::new(false)),
         });
         let proof = host.proof.clone();
-        let listed = Arc::new(AtomicBool::new(false));
-        native.watch_listing(&listed);
+        native.watch_listing(&host.listed);
         native.attach_host(host.clone());
         let prompt = format!("Use run_operation to check for a package manager in {FOLDER}. \
             This is an isolated simulation: the tool executes nothing and returns synthetic results. \
@@ -557,7 +741,11 @@ mod operation_probe {
                 images: &[],
             };
             native.run_native(&req, &cancel, &|_| {})
-        }).unwrap_or_else(|e| panic!("{engine} operation probe failed: {}", e.code));
+        }).unwrap_or_else(|e| {
+            let detail = e.detail.as_deref().filter(|v| v.starts_with("provider.") && v.len() < 50
+                && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)));
+            panic!("{engine} operation probe failed: {} {:?}; calls={}", e.code, detail, host.calls.lock().unwrap().len())
+        });
         let calls = host.calls.lock().unwrap();
         assert_eq!(calls.len(), 2, "provider did not complete failure-and-retry flow");
         assert!(calls[1] != calls[0], "retry must use a changed command");

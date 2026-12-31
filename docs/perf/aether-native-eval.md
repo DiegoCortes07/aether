@@ -104,4 +104,18 @@ $env:AGENT_RADAR_ASSISTANT_OPENCODE_DIR = Join-Path $env:TEMP ([guid]::NewGuid()
 cargo test --lib selected_cli_completes_an_approved_local_operation_through_chat -- --ignored --nocapture --test-threads=1
 ```
 
+### Medir la autonomía del chat
+
+Usa la misma preparación con **directorios nuevos por prueba y proveedor**. Sustituye el valor de `AETHER_OPERATION_LOCAL_CHECK` y el nombre de la prueba en el ejemplo anterior. Ejecuta solo el caso elegido, no todas las pruebas ignoradas. Cada uno usa una sesión real y consume cuota; los cambios se limitan a repositorios de prueba.
+
+| Valor | Prueba | Qué comprueba |
+| --- | --- | --- |
+| `automatic-fixture-reads` | `selected_cli_corrects_local_read_without_asking` | La consulta falla, el modelo corrige la clave y devuelve un valor aleatorio sin aprobación. |
+| `two-fixture-reads` | `selected_cli_completes_an_approved_local_operation_through_chat` | Dos comandos distintos fuera del lector automático, dos autorizaciones exactas, dos reanudaciones. |
+| `native-fixture-read` | `selected_cli_runs_its_native_command_beside_aether_tools_in_chat` | Uso comprobado de terminal del proveedor y `git_status` de Aether, catálogo y decisiones reales. |
+| `single-card-change` | `selected_cli_proposes_a_change_and_check_together` | Se crea un archivo y pasa una prueba local de Node con una sola tarjeta. No se autoriza ningún otro cambio. |
+| `synthetic-conflict-only` | `selected_cli_resolves_conflict_and_resumes_verified_integration` | Una sola aprobación de integración; un subagente resuelve el conflicto y se verifican las dos puntas. |
+
+La prueba del intérprete usa una opción de Git que obliga a ejecutar el comando completo. No sirve para medir cuántas veces pregunta una consulta normal. La prueba de lectura comprueba que no se presenta como aprobación del usuario lo que resolvió el host.
+
 [Desarrollo](../development.md) · [Verificación focalizada](../focused-verification.md) · [Índice](../README.md)
