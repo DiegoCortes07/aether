@@ -49,6 +49,7 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         depth,
         agent: agent.into(),
         source: None,
+        cloud_profile: None,
         project: Some(project.into()),
         model: None,
         state,

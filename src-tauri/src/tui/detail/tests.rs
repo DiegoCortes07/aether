@@ -20,6 +20,22 @@ fn ev(session: &str, kind: Kind, age: u64) -> AgentEvent {
     e
 }
 
+#[test]
+fn a_cloud_run_keeps_its_own_portrait_when_the_preview_shrinks() {
+    let id = "cloud-0123456789abcdef0123456789abcdef";
+    let mut event = ev(id, Kind::Prompt, 0);
+    event.source = Some("cloud:Gentle Shell@vm-2".into());
+    let events = [event];
+    let rows = crate::assistant::session_rows(&events);
+    let model = Model::build(&events, &rows, id, NOW, Coverage::Live, 0).unwrap();
+    assert_eq!(model.name, "Gentle Shell @vm-2");
+    assert_eq!(model.who, theme::identity("gentle-shell"));
+    assert_eq!(model.mascot, sprite::portrait("gentle-shell", None, Some("gentle-shell")).lines());
+    let compact = peek_header(&model, 48, 4);
+    assert!(compact[0].to_string().starts_with("⡀⢖⣶⡤⢀"));
+    assert!(compact[1].to_string().starts_with("⢤⣊⣉⣒⡦"));
+}
+
 fn tool(session: &str, kind: Kind, age: u64, name: &str, detail: Option<&str>, call: &str) -> AgentEvent {
     let mut e = ev(session, kind, age);
     e.tool = Some(name.into());

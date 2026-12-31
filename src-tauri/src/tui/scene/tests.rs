@@ -198,7 +198,7 @@ fn a_mascot_has_the_lights_of_a_dark_theme_or_of_a_light_one() {
             let mut buf = night(12, 4);
             let area = buf.area;
             let tone = theme::agent_tone(agent);
-            mascot(&mut Sheet::new(&mut buf, area), 0, 0, agent, None, tone, false);
+            mascot(&mut Sheet::new(&mut buf, area), 0, 0, sprite::kind_of(agent, None).sprite(), tone, false);
             assert_eq!(buf[(x, y)].fg, part.map_or(tone, |part: usize| sprite::shades(tone, pale)[part]), "{name}: {agent} at {x},{y}");
         }
     }
@@ -217,7 +217,7 @@ fn a_mascot_is_told_from_whatever_it_stands_in_front_of() {
         let mut sheet = Sheet::new(&mut buf, area);
         for x in 0..14 { for py in 0..8 { sheet.px(x, py, sun, 1.0); } }
         let tone = theme::agent_tone("claude");
-        mascot(&mut sheet, 1, 0, "claude", None, tone, false);
+        mascot(&mut sheet, 1, 0, sprite::Kind::Claude.sprite(), tone, false);
         let shade = if tones.light { mix(tones.bg, tone, 0.12) } else { mix(tone, tones.sunk, 0.78) };
         assert_eq!((buf[(4, 1)].symbol(), buf[(4, 1)].fg, buf[(4, 1)].bg), ("⣿", tone, mix(sun, shade, 0.9)), "{name}: a full cell");
         assert_eq!((buf[(3, 0)].symbol(), buf[(3, 0)].bg), ("⣠", mix(sun, shade, 0.9 * 0.375)), "{name}: a corner");
@@ -230,7 +230,7 @@ fn a_mascot_asleep_has_its_eyes_closed() {
     for (asleep, eye) in [(false, ["⠛", "⣤"]), (true, ["⣿", "⣭"])] {
         let mut buf = night(12, 4);
         let area = buf.area;
-        mascot(&mut Sheet::new(&mut buf, area), 0, 0, "claude", None, theme::agent_tone("claude"), asleep);
+        mascot(&mut Sheet::new(&mut buf, area), 0, 0, sprite::Kind::Claude.sprite(), theme::agent_tone("claude"), asleep);
         assert_eq!([buf[(4, 1)].symbol(), buf[(4, 2)].symbol()], eye, "asleep: {asleep}");
     }
 }

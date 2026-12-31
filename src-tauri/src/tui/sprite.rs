@@ -4,7 +4,7 @@
 //!
 //! Style. The portrait of Claude sets it: a solid body, eyes left unlit and one trait of its own. A portrait leaves its
 //! first row of dots empty, so two sessions in a row do not touch; the rose, which is older, does not.
-//! `docs/prototipos/monitos.html` shows them all beside the ones there were.
+//! `docs/prototipos/monitos.html` shows the local designs; `monitos-nube.html` pairs them with their cloud riders.
 //!
 //! Which one. `kind_of(agent, source)`: source `gentle-shell` → rose; else the agent's own, with the provider aliases
 //! (`openai` is codex, `gemini` is agy; the S19 `identity` has the same ones); an agent nobody knows has one too.
@@ -19,6 +19,7 @@ use super::theme;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+mod cloud;
 #[cfg(test)]
 mod tests;
 
@@ -234,12 +235,11 @@ impl Sprite {
     }
 }
 
-/// The two rows of the portrait of `name` in `ink`, the colour of its agent; the leaves of the rose are green. The caller
-/// passes the same display name as the detail panel, so a source override keeps its identity.
-pub(super) fn miniature(name: &str, ink: Color) -> [Vec<Span<'static>>; 2] {
+/// The two rows of a local portrait in the colour of its agent; the leaves of the rose are green.
+fn miniature(kind: Kind, ink: Color) -> [Vec<Span<'static>>; 2] {
     let body = Style::new().fg(ink);
     let whole = |head: &'static str, feet: &'static str| [vec![Span::styled(head, body)], vec![Span::styled(feet, body)]];
-    match kind_of(name, None) {
+    match kind {
         Kind::Claude => whole("⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"),
         Kind::Codex => whole("⢐⣤⣤⣤⡂", "⠿⣼⠿⣧⠿"),
         // Its last row of dots is its shadow: it hovers.
@@ -334,9 +334,43 @@ pub(super) fn palette(tone: Color, pale: bool) -> impl Fn(char) -> Color {
     }
 }
 
-/// The mascot of a session, ready to draw: 4 lines of 12 cells.
+/// Both sizes use the same identity. A cloud run's label includes the machine,
+/// and its event agent can be the underlying provider rather than the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Portrait {
+    pub(super) who: theme::Identity,
+    kind: Kind,
+    cloud: bool,
+}
+
+pub(super) fn portrait(agent: &str, source: Option<&str>, cloud_profile: Option<&str>) -> Portrait {
+    let key = match cloud_profile {
+        Some(profile) => profile,
+        None => theme::display_name(agent, source),
+    };
+    Portrait { who: theme::identity(key), kind: kind_of(key, None), cloud: cloud_profile.is_some() }
+}
+
+impl Portrait {
+    pub(super) fn sprite(self) -> &'static Sprite {
+        if self.cloud { cloud::sprite(self.kind) } else { self.kind.sprite() }
+    }
+
+    pub(super) fn lines(self) -> Vec<Line<'static>> {
+        sprite_lines(self.sprite(), palette(self.who.color, false))
+    }
+
+    pub(super) fn miniature(self) -> [Vec<Span<'static>>; 2] {
+        if !self.cloud { return miniature(self.kind, self.who.color); }
+        let (head, feet) = cloud::miniature(self.kind);
+        let [light, _] = shades(self.who.color, false);
+        [vec![Span::styled(head, Style::new().fg(self.who.color))], vec![Span::styled(feet, Style::new().fg(light))]]
+    }
+}
+
+/// Local artwork, also used before launch when the location picker supplies its own backdrop.
 pub(super) fn mascot(agent: &str, source: Option<&str>) -> Vec<Line<'static>> {
-    sprite_lines(kind_of(agent, source).sprite(), palette(theme::identity_of(agent, source).color, false))
+    portrait(agent, source, None).lines()
 }
 
 /// A sprite as `ROWS` lines of `COLS` spans of one cell. Where the creature is not, the cell is a blank with no style.

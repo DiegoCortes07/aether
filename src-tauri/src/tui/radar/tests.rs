@@ -47,6 +47,7 @@ fn leaving_a_cloud_view_does_not_end_the_remote_agent() {
     host.alive = true;
     reconcile_hosted(&mut empty, &[host], NOW);
     assert_eq!(empty.rows[0].agent, "Claude @nube");
+    assert_eq!(empty.rows[0].cloud_profile, Some("claude"));
 }
 
 #[test]
@@ -59,7 +60,28 @@ fn only_cloud_runs_show_the_machine_and_keep_their_link_id() {
     let board = radar(&[remote, local], NOW, Coverage::Live);
     let row = board.rows.iter().find(|r| r.id == id).unwrap();
     assert_eq!(row.agent, "Claude @nube");
-    assert_eq!(board.rows.iter().find(|r| r.id == "local").unwrap().agent, "claude");
+    assert_eq!(row.cloud_profile, Some("claude"));
+    let local = board.rows.iter().find(|r| r.id == "local").unwrap();
+    assert_eq!(local.agent, "claude");
+    assert_eq!(local.cloud_profile, None);
+}
+
+#[test]
+fn cloud_portraits_follow_the_run_profile_not_the_underlying_provider() {
+    let id = "cloud-0123456789abcdef0123456789abcdef";
+    for profile in aether_run::agent::profiles() {
+        let name = aether_run::agent::profile_name(profile).unwrap();
+        let mut event = AgentEvent::new(Agent::Codex, id, NOW, Kind::Message);
+        event.source = Some(format!("cloud:{name}@vm-2"));
+        let board = radar(&[event], NOW, Coverage::Live);
+        assert_eq!(board.rows[0].cloud_profile, Some(profile));
+        assert_eq!(board.rows[0].agent, format!("{name} @vm-2"));
+    }
+    for source in ["cloud:Claude@bad host", "cloud:Unknown@vm", "gentle-shell"] {
+        let mut event = ev(id, Kind::Message, NOW);
+        event.source = Some(source.into());
+        assert_eq!(radar(&[event], NOW, Coverage::Live).rows[0].cloud_profile, None);
+    }
 }
 
 #[test]
@@ -628,7 +650,7 @@ fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_c
 
 fn filter_row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str) -> RadarRow {
     RadarRow {
-        id: id.into(), depth, agent: agent.into(), source: None, project: Some(format!(r"C:\work\{project}")), model: None,
+        id: id.into(), depth, agent: agent.into(), source: None, cloud_profile: None, project: Some(format!(r"C:\work\{project}")), model: None,
         state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
     }
 }
@@ -680,7 +702,7 @@ fn a_session_keeps_its_project_while_it_is_open_or_rested_less_than_thirty_minut
     // S5: «Activa = trabajando, ejecutando una herramienta, esperando tu permiso, con error sin atender, terminal alojada
     // viva, o en reposo desde hace menos de 30 min.»
     let row = |state: &'static str, age_ms: u64| RadarRow {
-        id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: None, model: None, state, word: state_word(state),
+        id: "s".into(), depth: 0, agent: "claude".into(), source: None, cloud_profile: None, project: None, model: None, state, word: state_word(state),
         age_ms, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
     };
     let long = 5 * 60 * 60_000;

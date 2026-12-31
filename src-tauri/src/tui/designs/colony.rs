@@ -114,7 +114,10 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
         let done = matches!(agent.telling, roster::Telling::Done(_));
         colony::dome(sheet, *cx, ground, DOME, tone, !done);
         // Working state is readable in the row, while the mascot remains anchored to its dome.
-        scene::mascot(sheet, cx + DOME, (ground - MASCOT) / 2, &agent.row.agent, agent.row.source.as_deref(), agent.tone(), done);
+        let row = agent.row;
+        let portrait = super::super::sprite::portrait(&row.agent, row.source.as_deref(), row.cloud_profile);
+        let tone = row.cloud_profile.map_or_else(|| agent.tone(), theme::agent_tone);
+        scene::mascot(sheet, cx + DOME, (ground - MASCOT) / 2, portrait.sprite(), tone, done);
         if done { colony::flag(sheet, *cx, ground, tones.fills.ok); }
         let left = cx - DOME - 1;
         let ink = if agent.selected && navigating { tones.accent } else { tones.text };

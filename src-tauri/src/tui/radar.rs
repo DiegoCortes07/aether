@@ -118,6 +118,8 @@ pub(super) struct RadarRow {
     pub(super) agent: String,
     /// The event source of the session (`gentle-shell` wears the rose, theme::identity_of).
     pub(super) source: Option<String>,
+    /// Canonical program for the artwork, independent of the machine label and event provider.
+    pub(super) cloud_profile: Option<&'static str>,
     pub(super) project: Option<String>,
     /// The model the session reported (`SessionRow.model`), for the provider tag of a Gentle Shell row (S20).
     pub(super) model: Option<String>,
@@ -209,16 +211,26 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
     radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
-/// Keep the session id available for hosted-terminal reconciliation. Only the cloud
-/// adapter's namespaced source on a matching run may add a machine to the label.
-fn cloud_label(row: &SessionRow) -> Option<String> {
-    let run = row.id.strip_prefix("cloud-")?;
+/// Only accept a run and destination from the cloud adapter. Resolve its display
+/// name against the same catalog the node uses, including OpenCode and Gentle Shell.
+fn cloud_profile(id: &str, name: &str, machine: &str) -> Option<&'static str> {
+    let run = id.strip_prefix("cloud-")?;
     if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    let (name, machine) = row.source.as_deref()?.strip_prefix("cloud:")?.split_once('@')?;
-    if !matches!(name, "Codex" | "Claude" | "Antigravity" | "Gentle Shell")
-        || !(1..=32).contains(&machine.len())
+    if !(1..=32).contains(&machine.len())
         || !machine.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') { return None; }
-    Some(format!("{name} @{machine}"))
+    aether_run::agent::profiles().find(|profile| aether_run::agent::profile_name(profile) == Some(name))
+}
+
+pub(super) fn cloud_session(row: &SessionRow) -> Option<(&'static str, String)> {
+    let (name, machine) = row.source.as_deref()?.strip_prefix("cloud:")?.split_once('@')?;
+    Some((cloud_profile(&row.id, name, machine)?, format!("{name} @{machine}")))
+}
+
+/// Before the first event, only a linked cloud terminal has a title from `open_view`.
+pub(super) fn cloud_host(s: &crate::terminal::protocol::SessionInfo) -> Option<&'static str> {
+    if s.program != crate::terminal::protocol::PROGRAM_CLOUD { return None; }
+    let (name, machine) = s.title.split_once(" @")?;
+    cloud_profile(s.linked_session_id.as_deref()?, name, machine)
 }
 
 /// Rows of `session_rows` inside the live window, each sub-agent right under its listed parent.
@@ -289,10 +301,12 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
         .into_iter()
         .map(|(i, depth)| {
             let r = shown[i];
+            let cloud = cloud_session(r);
             RadarRow {
                 id: r.id.clone(),
                 depth: depth.min(MAX_DEPTH),
-                agent: cloud_label(r).unwrap_or_else(|| r.agent.clone()),
+                cloud_profile: cloud.as_ref().map(|(profile, _)| *profile),
+                agent: cloud.map_or_else(|| r.agent.clone(), |(_, label)| label),
                 source: r.source.clone(),
                 project: r.project.clone(),
                 model: r.model.clone(),
@@ -372,6 +386,7 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
         }
         radar.rows.push(RadarRow {
             id, depth: 0, agent: if cloud { crate::assistant::clean(&s.title, 64) } else { agent.into() }, source: None,
+            cloud_profile: cloud_host(s),
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),

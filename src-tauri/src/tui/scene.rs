@@ -345,10 +345,10 @@ pub(super) fn bright_logo(sheet: &mut Sheet, x: i32, py: i32) {
 /// The mascot of an agent (`sprite`) from the cell (x, y), in `tone`; one that is asleep has its eyes closed. Its dots
 /// stand on a shade of its own colour, or they would be lost in front of the sun: the fuller the cell the deeper, so the
 /// shade ends where the creature does.
-pub(super) fn mascot(sheet: &mut Sheet, x: i32, y: i32, agent: &str, source: Option<&str>, tone: Color, asleep: bool) {
+pub(super) fn mascot(sheet: &mut Sheet, x: i32, y: i32, sprite: &sprite::Sprite, tone: Color, asleep: bool) {
     let tones = theme::tones();
     let paint = sprite::palette(tone, tones.light);
-    for cell in sprite::kind_of(agent, source).sprite().cells(asleep) {
+    for cell in sprite.cells(asleep) {
         let (x, y, ink) = (x + cell.col as i32, y + cell.row as i32, paint(cell.part));
         let shade = if tones.light { mix(tones.bg, ink, 0.12) } else { mix(ink, tones.sunk, 0.78) };
         for half in 0..2 { sheet.px(x, 2 * y + half, shade, 0.9 * cell.share); }

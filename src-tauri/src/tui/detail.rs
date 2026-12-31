@@ -114,8 +114,9 @@ pub(super) struct Sub {
 pub(super) struct Model {
     pub(super) who: theme::Identity,
     pub(super) name: String,
-    /// Its mascot as `sprite::mascot` draws it (12×4 cells): kept drawn, so no raw agent text is kept for it.
+    /// Both sizes keep the same identity, without interpreting a display label as an agent key.
     pub(super) mascot: Vec<Line<'static>>,
+    miniature: [Vec<Span<'static>>; 2],
     /// The project it works in, in the words of the «proyecto» fact of `radar::detail`.
     pub(super) project: String,
     pub(super) model: Option<String>,
@@ -195,10 +196,13 @@ impl Model {
     /// A complete detail layout without claiming that process facts are agent telemetry.
     pub(super) fn hosted(s: &crate::terminal::protocol::SessionInfo, current: bool, facts: Vec<String>) -> Self {
         let (agent, cwd) = radar::host_agent(s);
+        let cloud = radar::cloud_host(s);
+        let portrait = sprite::portrait(agent, None, cloud);
         Self {
-            who: theme::identity_of(agent, None),
-            name: radar::clean(theme::display_name(agent, None), FIELD),
-            mascot: sprite::mascot(agent, None),
+            who: portrait.who,
+            name: radar::clean(if cloud.is_some() { &s.title } else { agent }, FIELD),
+            mascot: portrait.lines(),
+            miniature: portrait.miniature(),
             project: radar::clean(cwd, 240),
             model: None, effort: None,
             state: if !current { "host-stale" } else if s.alive { "host-alive" } else { "host-exited" },
@@ -215,10 +219,15 @@ impl Model {
         let seen = agents::observed(events, rows, id, now)?;
         let facts = radar::detail(rows, id, now, coverage, offset_min)?;
         let summary = last::session_summary(events, id);
+        let cloud = radar::cloud_session(row);
+        let source = row.source.as_deref();
+        let portrait = sprite::portrait(&row.agent, source, cloud.as_ref().map(|(profile, _)| *profile));
+        let name = cloud.as_ref().map_or_else(|| theme::display_name(&row.agent, source), |(_, label)| label.as_str());
         Some(Model {
-            who: theme::identity_of(&row.agent, row.source.as_deref()),
-            name: radar::clean(theme::display_name(&row.agent, row.source.as_deref()), FIELD),
-            mascot: sprite::mascot(&row.agent, row.source.as_deref()),
+            who: portrait.who,
+            name: radar::clean(name, FIELD),
+            mascot: portrait.lines(),
+            miniature: portrait.miniature(),
             project: facts.iter().find_map(|fact| fact.strip_prefix("proyecto: ")).unwrap_or_default().to_owned(),
             model: row.model.as_deref().and_then(field),
             effort: row.effort.as_deref().and_then(field),
@@ -487,7 +496,7 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
         if height > needed { lines.push(Line::raw("")); }
         if !beside { lines.push(spread(vec![name], vec![age], width)); }
     } else if height >= facts.len() + 2 && sprite::MINI_COLS + 1 + label_width <= width {
-        let [mut head, mut feet] = sprite::miniature(&model.name, model.who.color);
+        let [mut head, mut feet] = model.miniature.clone();
         head.extend([Span::raw(" "), name]);
         feet.extend([Span::raw(" "), age]);
         lines.extend([Line::from(head), Line::from(feet)]);

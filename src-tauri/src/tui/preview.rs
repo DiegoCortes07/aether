@@ -654,6 +654,7 @@ fn inbox_answer_scene(answered: bool) -> String {
         id: "perm:h1".into(),
         need: inbox::Need::Permission { tool: Some("Bash".into()), detail: Some("npm test".into()) },
         agent: Some(("claude".into(), None)),
+        cloud_profile: None,
         project: Some("c:/work/hackamine2026".into()),
         model: Some("claude-opus-4-8".into()),
         since: Some(NOW - 2 * MIN),

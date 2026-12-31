@@ -147,6 +147,8 @@ pub(super) struct Item {
     pub(super) need: Need,
     /// Who it is about: an agent (its name and its event source, for the brand) or `None` for AETHER.
     pub(super) agent: Option<(String, Option<String>)>,
+    /// Visual identity only; `row` may refer to a parent or be absent for a finished mission.
+    pub(super) cloud_profile: Option<&'static str>,
     pub(super) project: Option<String>,
     pub(super) model: Option<String>,
     /// Since when it waits (ms since the epoch), when known.
@@ -201,6 +203,7 @@ pub(super) fn items(s: &Sources) -> Vec<Item> {
             id: format!("{prefix}:{}:{}", row.id, since.unwrap_or_default()),
             need,
             agent: Some((row.agent.clone(), row.source.clone())),
+            cloud_profile: row.cloud_profile,
             project: row.project.clone(),
             model: row.model.clone(),
             since,
@@ -227,6 +230,7 @@ pub(super) fn items(s: &Sources) -> Vec<Item> {
             id: format!("mission:{}", mission.id),
             need,
             agent: Some(row.map_or_else(|| (agent_key(&mission.label), None), |r| (r.agent.clone(), r.source.clone()))),
+            cloud_profile: row.and_then(|r| r.cloud_profile),
             project: Some(crate::assistant::norm(&mission.folder)),
             model: row.and_then(|r| r.model.clone()),
             since: Some(mission.settled_ms),
@@ -235,13 +239,14 @@ pub(super) fn items(s: &Sources) -> Vec<Item> {
         });
     }
     if let Some(asked) = &s.question {
-        items.push(Item { id: format!("ask:{}", asked.asked_at), since: Some(asked.asked_at), need: Need::Question(asked.clone()), agent: None, project: None, model: None, row: None, hosted: None });
+        items.push(Item { id: format!("ask:{}", asked.asked_at), since: Some(asked.asked_at), need: Need::Question(asked.clone()), agent: None, cloud_profile: None, project: None, model: None, row: None, hosted: None });
     }
     for low in s.lows {
         items.push(Item {
             id: format!("quota:{}:{}:{}", low.agent, low.window, low.resets_at.unwrap_or_default()),
             need: Need::Quota(low.clone()),
             agent: Some((low.agent.to_owned(), None)),
+            cloud_profile: None,
             project: None,
             model: None,
             since: None,
@@ -738,7 +743,7 @@ fn who(item: &Item) -> (String, String, Color) {
             (id.icon.to_owned(), low.provider.to_owned(), id.color)
         }
         (Some((agent, source)), _) => {
-            let id = theme::identity_of(agent, source.as_deref());
+            let id = sprite::portrait(agent, source.as_deref(), item.cloud_profile).who;
             (id.icon.to_owned(), theme::display_name(agent, source.as_deref()).to_owned(), id.color)
         }
         (None, _) => ("✦".into(), "AETHER".into(), theme::LAVENDER),
@@ -824,7 +829,8 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
     let when = age(item, now).map(|age| format!(" · hace {age}")).unwrap_or_default();
     match (&item.agent, &item.need) {
         (Some((agent, source)), need) if !matches!(need, Need::Quota(_)) => {
-            for (dy, line) in sprite::mascot(agent, source.as_deref()).iter().enumerate() {
+            let portrait = sprite::portrait(agent, source.as_deref(), item.cloud_profile);
+            for (dy, line) in portrait.lines().iter().enumerate() {
                 put(buf, area.x, y + dy as u16, right, &line.spans);
             }
             let x = area.x + 14;

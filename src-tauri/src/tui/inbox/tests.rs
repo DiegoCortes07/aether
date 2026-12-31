@@ -8,7 +8,7 @@ const NOW: u64 = 10_000_000_000;
 
 fn row(id: &str, depth: usize, state: &'static str) -> RadarRow {
     RadarRow {
-        id: id.into(), depth, agent: "claude".into(), source: None, project: Some("c:/work/rutas".into()), model: Some("claude-opus".into()),
+        id: id.into(), depth, agent: "claude".into(), source: None, cloud_profile: None, project: Some("c:/work/rutas".into()), model: Some("claude-opus".into()),
         state, word: radar::state_word(state), age_ms: 1_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
     }
 }
@@ -74,6 +74,17 @@ fn a_mission_link_opens_only_one_exact_pending_question_without_answering_it() {
     ambiguous.extend(list);
     assert!(!inbox.open_question_for(&ambiguous, "b"));
     assert!(!inbox.is_open());
+}
+
+#[test]
+fn the_inbox_uses_the_cloud_profile_not_the_machine_label_as_the_brand() {
+    let mut remote = row("cloud-0123456789abcdef0123456789abcdef", 0, "error");
+    remote.agent = "OpenCode @vm-2".into();
+    remote.source = Some("cloud:OpenCode@vm-2".into());
+    remote.cloud_profile = Some("opencode");
+    let listed = items(&sources(&[remote], &[], &[], &[], &[], None));
+    let brand = theme::identity("opencode");
+    assert_eq!(who(&listed[0]), (brand.icon.to_owned(), "OpenCode @vm-2".into(), brand.color));
 }
 
 #[test]

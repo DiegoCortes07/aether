@@ -14,6 +14,33 @@ fn text(spans: &[Span<'static>]) -> String {
 }
 
 #[test]
+fn every_cloud_rider_has_its_own_face_in_both_sizes_and_the_same_cloud() {
+    let mut faces = std::collections::HashSet::new();
+    let mut heads = std::collections::HashSet::new();
+    for profile in ["claude", "codex", "agy", "deepseek", "opencode", "gentle-shell", "other"] {
+        let rider = portrait("codex", None, Some(profile));
+        let large = rider.lines();
+        let [head, feet] = rider.miniature();
+        assert_eq!(rider.who, theme::identity(profile));
+        assert_eq!(large.len(), usize::from(ROWS));
+        assert!(large.iter().all(|line| line.width() == COLS));
+        assert!(faces.insert((text(&large[0].spans), text(&large[1].spans))), "{profile}");
+        assert_eq!(text(&large[2].spans), " ⣀⣀⣴⠞⠛⠛⢶⣄⣠⣤⡀");
+        assert_eq!(text(&large[3].spans), "⠺⣯⣥⣤⣤⣤⣤⣤⣭⣤⣬⠟");
+        assert_eq!(text(&head).chars().count(), MINI_COLS);
+        assert!(heads.insert(text(&head)), "{profile}");
+        assert_eq!(text(&feet), "⢤⣊⣉⣒⡦");
+        assert_ne!(large, mascot(profile, None));
+
+        let sprite = rider.sprite();
+        assert!(sprite.dots.iter().all(|row| row.len() == 2 * COLS));
+        assert!(sprite.inks.iter().all(|row| row.len() == COLS));
+        let glyphs = |asleep| sprite.cells(asleep).into_iter().map(|c| c.glyph).collect::<String>();
+        assert_eq!(glyphs(false) == glyphs(true), profile == "gentle-shell");
+    }
+}
+
+#[test]
 fn every_sprite_is_24_by_16_dots_in_known_inks() {
     for kind in KINDS {
         let sprite = kind.sprite();
@@ -108,7 +135,7 @@ fn every_portrait_is_two_rows_of_five_cells_in_the_ink_of_its_agent() {
         ("opencode-go", "⣴⢒⠒⡒⣦", "⠻⣬⠤⣥⠟"),
         ("mystery", "⣀⡤⣶⢤⣀", "⠙⠷⣿⠾⠋"),
     ] {
-        let rows = miniature(name, ink);
+        let rows = miniature(kind_of(name, None), ink);
         assert_eq!([text(&rows[0]), text(&rows[1])], [head, feet], "{name}");
         assert!(rows.iter().flatten().all(|span| span.style == Style::new().fg(ink)), "{name}");
         assert!(rows.iter().all(|row| row.iter().map(Span::width).sum::<usize>() == MINI_COLS), "{name}");
@@ -118,7 +145,7 @@ fn every_portrait_is_two_rows_of_five_cells_in_the_ink_of_its_agent() {
 #[test]
 fn the_rose_of_a_list_has_green_leaves() {
     let pink = theme::identity("gentle-shell").color;
-    let [head, feet] = miniature("gentle-shell", pink);
+    let [head, feet] = portrait("codex", Some("gentle-shell"), None).miniature();
     assert_eq!([text(&head), text(&feet)], ["⢰⣞⠭⢷⡆", "⠲⣌⣿⣡⠖"]);
     assert!(head.iter().all(|span| span.style.fg == Some(pink)));
     assert_eq!(feet.iter().map(|span| (span.width(), span.style.fg)).collect::<Vec<_>>(), [(2, Some(LEAF)), (1, Some(pink)), (2, Some(LEAF))]);

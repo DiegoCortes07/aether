@@ -5243,7 +5243,7 @@ fn orbit_positions<'a>(
 fn orbit_session(state: &'static str) -> tree::TreeLine {
     tree::TreeLine::Session {
         row: radar::RadarRow {
-            id: "session-1".into(), depth: 0, agent: "codex".into(), source: None,
+            id: "session-1".into(), depth: 0, agent: "codex".into(), source: None, cloud_profile: None,
             project: Some("C:/work/agent-radar".into()), model: None, state, word: "trabajando",
             age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None, task: None,
         },
