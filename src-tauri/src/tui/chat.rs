@@ -2798,6 +2798,8 @@ fn topic(tool: &str) -> Option<&'static str> {
         "mission_status" | "mission_handoff" | "dispatch_mission" | "dispatch_pipeline" => "misiones",
         "verification_status" => "verificación",
         "terminal_tail" | "run_command" | "aether_run" => "terminales",
+        "cloud_machine" | "aether_cloud_machine" | "cloud_integration" | "aether_cloud_integration" => "nube",
+        "project_process" | "aether_project_process" | "run_operation" | "stop_process" | "background_status" => "procesos",
         "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
         "audit" => "auditoría",
         "memory" => "memoria",
@@ -2872,7 +2874,7 @@ impl Run {
         let count = (self.steps > 0).then(|| (some(one, many, self.steps as usize), quiet, 0));
         let failed = (self.failed > 0).then(|| (some(TOOL_FAILED, "fallaron", self.failed as usize), base().fg(if self.broke { theme::RUBY } else { theme::NEUTRAL }), 0));
         let sources = self.sources.map(|(_, count)| (some("fuente", "fuentes", count), quiet, if self.steps > 0 { 4 } else { 0 }));
-        let time = self.took.or(self.spent).map(|ms| (spent(ms), quiet, 3));
+        let time = self.took.or(self.spent).map(|ms| (spent(ms), base().fg(theme::NEUTRAL), 3));
         let subjects = Some(self.subjects()).filter(|words| !self.open && !words.is_empty()).map(|words| (words, quiet, 2));
         let effort = self.effort.as_deref().map(str::trim).filter(|effort| self.open && !effort.is_empty()).map(|effort| (format!("esfuerzo {effort}"), quiet, 1));
         let mut shown: Vec<(String, Style, u8)> = if self.open { [count, failed, sources, time, effort] } else {
@@ -2921,7 +2923,7 @@ fn speaks(entry: &Entry) -> bool {
 fn focus_activity(line: &mut Line<'static>, width: usize) {
     if line.spans.len() < 3 || ![ACTIVITY_CLOSED, ACTIVITY_OPEN].contains(&line.spans[1].content.as_ref()) { return; }
     line.spans[1].style = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
-    line.spans[2].style = base().fg(theme::NEUTRAL);
+    line.spans[2].style = base().fg(theme::TEXT).add_modifier(Modifier::BOLD);
     let key = format!("  ·  {ACTIVITY_KEY}");
     if line.width() + cells(&key) + MARGIN <= width { line.spans.push(Span::styled(key, base().fg(MUTED))); }
 }
@@ -3453,6 +3455,11 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
         } else {
             laid.lines(entry, width, place, &mut hits, &mut view)
         };
+        if live_engine && fold == Fold::Live {
+            if let (Entry::Tool { tool, .. }, Some(row)) = (entry, lines.first_mut()) {
+                process::identify(row, tool, width);
+            }
+        }
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         let content_rows = lines.len();
         // How many rows of the turn go over the entry's own: its signature, its line and, once open, the sources.

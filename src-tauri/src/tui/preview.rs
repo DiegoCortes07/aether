@@ -369,6 +369,34 @@ fn activity(asks: bool) -> Panel {
     panel.with_memory_state("available")
 }
 
+/// Offline examples for inspecting column layout and wrapping in the design gallery.
+fn subprocesses() -> Panel {
+    use crate::aether::{activity::{Outcome, Phase, Update}, ConsoleMessage};
+    use std::time::{Duration, Instant};
+    let (_, plain) = channel();
+    let mut panel = Panel::new(Arc::new(Sample), plain).seeded(&[AetherTurn {
+        id: 1, ts: 0, role: "user".into(), text: "Revisa los cambios con Codex en lab-agente y arranca la web aquí.".into(),
+    }]);
+    let (tx, rx) = crate::aether::console_queue::channel();
+    panel.set_console_events(rx);
+    for update in [
+        Update { id: 1, tool: "Codex · shell", label: "git status --short · aether".into(),
+            phase: Phase::Ended(Outcome::Succeeded), detail: "PC · salida 0".into(), actions: vec![],
+            since: Instant::now(), duration: Some(Duration::from_millis(128)) },
+        Update { id: 2, tool: "cloud_machine", label: "Codex · VM lab-agente".into(),
+            phase: Phase::Running, detail: "Sesión 34fe1a70c292".into(),
+            actions: vec!["$ git diff --stat".into(), "$ cargo test …".into()],
+            since: Instant::now() - Duration::from_secs(72), duration: None },
+        Update { id: 3, tool: "project_process", label: "npm run dev · sitio".into(),
+            phase: Phase::Running, detail: "PC · p1 · PID 4812 · servidor disponible".into(), actions: vec![],
+            since: Instant::now() - Duration::from_secs(12), duration: None },
+    ] {
+        tx.send(ConsoleMessage::Activity { conversation: None, update }).unwrap();
+    }
+    panel.poll();
+    panel.with_memory_state("available")
+}
+
 fn rgb(color: Color, default: &str) -> String {
     match color {
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
@@ -931,6 +959,8 @@ fn write_the_preview_page() {
         ("140×44 · actividad · una llamada espera confirmación", scene_with(140, 44, &typing, true, activity(true))),
         ("84×44 · actividad del turno plegada", scene_with(84, 44, &typing, true, activity(false))),
         ("84×44 · actividad del turno abierta (Ctrl+O)", activity_opened(84, 44, &typing)),
+        ("140×44 · comandos y subprocesos · PC y VM", scene_with(140, 44, &typing, true, subprocesses())),
+        ("64×32 · comandos y subprocesos · ventana estrecha", scene_with(64, 32, &typing, true, subprocesses())),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
         ("140×44 · Riel · navegación (/interfaz riel)", rail(|| scene(140, 44, &State::default(), true))),

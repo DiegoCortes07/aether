@@ -58,30 +58,33 @@ impl Row {
         let mut head = vec![margin(), Span::styled(mark, base().fg(ink))];
         if width < 4 { return vec![Line::from(head)]; }
         head.push(Span::styled(" ", base()));
-        let room = width - 2;
+        let room = width.min(99) - 2;
         let clock_width = cells(&clock);
         let timed = room >= clock_width + 14;
         let available = if timed { room - clock_width - 2 } else { room };
-        let split = !job.label.is_empty() && cells(job.tool) + 2 + cells(&job.label) > available;
-        let name = tool_cell_clip(job.tool, available);
-        let mut used = cells(&name);
-        head.push(Span::styled(name, base().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
-        if !split && !job.label.is_empty() {
-            head.push(Span::styled(format!("  {}", job.label), base().fg(CODE)));
-            used += 2 + cells(&job.label);
+        // Keep the action at the reading edge and align the tool and clock
+        // across siblings. On small screens the action gets its own line.
+        let badge = cells(job.tool) + 2;
+        let inline = !job.label.is_empty() && cells(&job.label) + 3 + badge <= available;
+        let title = if inline { job.label.as_str() } else { job.tool };
+        let title = tool_cell_clip(title, available);
+        let spare = available.saturating_sub(cells(&title));
+        head.push(Span::styled(title, base().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
+        if inline {
+            head.push(Span::styled(" ".repeat(spare - badge), base()));
+            head.push(Span::styled(format!(" {} ", job.tool), base().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
+        } else if timed {
+            head.push(Span::styled(" ".repeat(spare), base()));
         }
-        if timed {
-            head.push(Span::styled(" ".repeat(room - clock_width - used), base()));
-            head.push(Span::styled(clock, muted));
-        }
+        if timed { head.push(Span::styled(format!("  {clock}"), muted)); }
         let mut lines = vec![Line::from(head)];
         let child = width - 3;
-        let branch = |guide, text: &str, style| Line::from(vec![
+        let branch = |guide: &'static str, text: &str, style| Line::from(vec![
             margin(), Span::styled(guide, rail), Span::styled(tool_cell_clip(text, child), style),
         ]);
-        if split { lines.push(branch("│  ", &job.label, base().fg(CODE))); }
+        if !inline && !job.label.is_empty() { lines.push(branch("│  ", &job.label, base().fg(CODE))); }
         for action in &job.actions {
-            lines.push(branch("├─ ", action, base().fg(theme::NEUTRAL)));
+            lines.push(branch("├─ ", action, base().fg(CODE)));
         }
         let state = tool_cell_clip(state, child);
         let spare = child - cells(&state);
@@ -132,5 +135,14 @@ mod tests {
             let lines = Row::new(job(1)).lines(width);
             assert!(lines.iter().all(|line| line.width() <= width + 1), "{width}: {lines:?}");
         }
+        let row = Row::new(job(2));
+        let wide = row.lines(80);
+        let header = wide[0].to_string();
+        assert!(header.starts_with(" ● Codex · 東京") && header.contains("cloud_machine"), "{header}");
+        assert_eq!(wide[0].width(), 81); // inner width plus the left margin
+        let compact = row.lines(26);
+        assert!(compact[0].to_string().contains("cloud_machine"));
+        assert_eq!(compact[1].to_string(), " │  Codex · 東京");
+        assert!(compact.last().unwrap().to_string().contains("run-2"));
     }
 }

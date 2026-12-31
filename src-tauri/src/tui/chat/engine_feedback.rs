@@ -1,8 +1,8 @@
 //! Live engine feedback is a projection of the current turn, not another
 //! transcript. It never reads the provider, arguments or tool output.
 use super::{
-    base, breathing_star, cells, doing, elapsed, margin, theme, tool_cell_clip,
-    Activity, Line, Span, MARGIN, MUTED,
+    base, breathing_star, cells, doing, margin, receipts, theme, tool_cell_clip,
+    Activity, Line, Modifier, Span, MARGIN, MUTED,
 };
 use crate::aether::EngineStep;
 
@@ -22,15 +22,21 @@ pub(super) fn line(activity: &Activity, step: EngineStep, width: usize) -> Line<
     let quiet = base().fg(MUTED);
     let mut spans = vec![margin(), breathing_star(activity.frame)];
     let mut room = width.saturating_sub(2 * MARGIN + 1);
-    let key = if activity.cancelling { "" } else { "  Ctrl+X" };
+    let key = if activity.cancelling { "" } else { " Ctrl+X" };
     let mut phase = format!(" {words}…");
     let mut counter = format!("  {}", label(step, false));
-    let mut clock = format!("  {}", elapsed(activity.secs));
+    let clock = receipts::clock(activity.secs);
+    let mut prefix = "  ·  Turno ";
     let budget = room.saturating_sub(cells(key));
-    if cells(&phase) + cells(&counter) + cells(&clock) > budget {
-        counter = format!("  {}", label(step, true));
+    let fits = |phase: &str, counter: &str, prefix: &str| {
+        cells(phase) + cells(counter) + cells(prefix) + cells(&clock) <= budget
+    };
+    if !fits(&phase, &counter, prefix) { prefix = "  "; }
+    if !fits(&phase, &counter, prefix) {
+        counter = format!(" {}", label(step, true));
+        prefix = " ";
     }
-    if cells(&phase) + cells(&counter) + cells(&clock) > budget {
+    if !fits(&phase, &counter, prefix) {
         let verb = match activity.state {
             _ if activity.cancelling => "Cancelando",
             "resultado" => "Esperando",
@@ -40,16 +46,18 @@ pub(super) fn line(activity: &Activity, step: EngineStep, width: usize) -> Line<
             _ => words,
         };
         phase = format!(" {verb}…");
-        clock = if activity.secs < 60 { format!(" {}s", activity.secs) }
-            else { format!(" {}:{:02}", activity.secs / 60, activity.secs % 60) };
     }
     let phase = tool_cell_clip(&phase, room);
     room -= cells(&phase);
     spans.push(Span::styled(phase, base().fg(accent)));
-    for (part, style) in [(counter, base().fg(theme::NEUTRAL)), (clock, quiet)] {
-        if cells(&part) > room { return Line::from(spans); }
-        room -= cells(&part);
-        spans.push(Span::styled(part, style));
+    if cells(&counter) > room { return Line::from(spans); }
+    room -= cells(&counter);
+    spans.push(Span::styled(counter, base().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
+    let stamp = cells(prefix) + cells(&clock);
+    if stamp <= room {
+        room -= stamp;
+        spans.push(Span::styled(prefix, quiet));
+        spans.push(Span::styled(clock, base().fg(theme::NEUTRAL)));
     }
     if !activity.cancelling {
         let full = "  ·  Ctrl+X para cancelar";
