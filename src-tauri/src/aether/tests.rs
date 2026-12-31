@@ -6407,6 +6407,7 @@ fn prompt_is_byte_identical_when_edits_is_off_and_contains_no_autonomy_contract(
     assert_eq!(stable_prompt_prefix().as_bytes(), expected_prefix.as_bytes());
     assert!(!expected_prefix.contains("AUTONOMY CONTRACT"));
     assert!(!expected_prefix.contains("edit_file"));
+    assert!(!expected_prefix.contains("write_file"));
     assert!(r.prompts()[0].as_bytes().starts_with(expected_prefix.as_bytes()));
     let built = build_prompt("W", &[("user".into(), "u".into())], "q", "res", false);
     assert_eq!(

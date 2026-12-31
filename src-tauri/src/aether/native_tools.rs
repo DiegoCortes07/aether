@@ -464,7 +464,7 @@ pub(super) fn console_rules(engine: &str, caps: RuleCapabilities) -> String {
 
 fn turn_opening(intro: &str) -> String {
     format!(
-        "{intro} Tool schemas are a reference. For MCP calls, use only Active AETHER tools for this turn. A call that needs confirmation is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n"
+        "{intro} Tool schemas are a reference. For MCP calls, use only Active AETHER tools for this turn. A call that needs confirmation is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type. When a card is required, never say a change can run without confirmation or ask for it twice.\n"
     )
 }
 
@@ -493,7 +493,7 @@ pub(crate) fn turn_rules_for(engine: &str) -> String {
 pub(crate) fn compact_tool_reference(tools: &[Value]) -> String {
     if tools.is_empty() { return String::new(); }
     let mut out = String::from(
-        "\nTool schemas (required params marked *; invoke ONLY via call_mcp_tool(ServerName: \"aether\", ToolName: \"<name>\", Arguments: {...}) — never bare names, built-in tools, or other MCP servers):\n",
+        "\nTool schemas (required params marked *; invoke ONLY via call_mcp_tool(ServerName: \"aether\", ToolName: \"<name>\", Arguments: {...}) — never bare names, built-in tools, or other MCP servers for these calls):\n",
     );
     for tool in tools {
         let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else { continue };
@@ -640,7 +640,7 @@ const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Act directly on everyday requests.",
     "- Treat command output as evidence,",
     "- Inspect background_status before proposing stop_process",
-    "- For one small project change use edit_file",
+    "- For one small project change use the active file tools",
     "- For a Git conflict, inspect the actual state",
     "- Never prepare a server, build, branch switch or pull with git_status",
     "- Requested local Git changes, git-only projects included:",
@@ -784,8 +784,11 @@ mod catalog_tests {
     #[test]
     fn project_agent_toolbox_is_present_in_all_interactive_catalogs_but_never_in_inspection() {
         let catalog = turn_tools_for(false, super::super::EDIT_CATALOG);
+        let compact = compact_tool_reference(&catalog);
+        assert!(compact.len() < 12_000, "interactive reference is {} bytes", compact.len());
         for name in ["read_file", "search", "list_dir", "run_operation", "edit_file", "write_file", "dispatch_mission"] {
             assert_eq!(catalog.iter().filter(|t| t["name"] == name).count(), 1, "{name}");
+            assert!(compact.contains(&format!("- {name}(")), "inline catalog missing {name}");
         }
         let write = catalog.iter().find(|entry| entry["name"] == "write_file").unwrap();
         for name in ["edit_file", "write_file"] {
@@ -798,7 +801,7 @@ mod catalog_tests {
         assert!(!turn_tools_for(true, "").iter().any(|t| t["name"] == "write_file"));
         for engine in ["claude", "openai", "agy", "opencode", "deepseek"] {
             let rules = turn_rules_str(engine);
-            assert!(rules.contains("write_file") && rules.contains("run_operation"), "{engine}");
+            assert!(rules.contains("combining the edit or creation") && rules.contains("run_operation"), "{engine}");
         }
     }
 
@@ -985,7 +988,7 @@ mod rule_tests {
     }
 
     #[test]
-    fn a_chat_turn_never_simulates_web_search_and_keeps_the_plan_rule_in_its_fixed_text() {
+    fn a_chat_turn_never_simulates_web_search_and_keeps_the_confirmation_rule_in_its_fixed_text() {
         let turn = turn_rules();
         assert!(turn.contains("Never simulate a web search"), "{turn}");
         assert!(turn.contains("web_search") && turn.contains("web_fetch"), "{turn}");
@@ -1239,7 +1242,7 @@ mod rule_tests {
             "«oculta el agente», «ya no quiero ver»:",
             "Merge all agent work into main: ONE integrate_agent_projects.",
             "To run a server or build use project_process directly.",
-            "For one small project change use edit_file",
+            "For one small project change use the active file tools",
             "In saved chats with memory access, use purpose_record",
             "memory_save solo propone",
         ] {

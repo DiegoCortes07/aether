@@ -408,17 +408,17 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("content", text("Complete UTF-8 text content, at most 5 MiB")),
             ("check", text("Optional exact run_command verification, e.g. verify.quick or node --test. Include it when known: one decision covers creation and this check.")),
         ]),
-        "project_process" => ("Proposes a supervised server, build or Git operation in chat. One confirmation covers the operation and, when shown, automatic text-conflict delegation and continuation. A local Git-only manual merge is a separate confirmed git merge into the exact current base checkout, without cleanup, publication, checks or rebuild; never infer or switch to a different target.", &["folder", "command"], vec![
+        "project_process" => ("Confirm a supervised server, build or Git operation, including automatic text-conflict delegation when shown. Git-only manual merge: exact current base only; no switch, cleanup, publishing, checks or rebuild.", &["folder", "command"], vec![
             ("folder", text("Absolute working directory in the allowed Git project; use the folder containing the script or manifest")),
             ("command", text("One supported command, e.g. npm run dev, node server.js, cargo build --release. For Git: git switch <existing local branch>, git pull (fast-forward from HTTPS GitHub origin), git add, git commit or git merge <local-branch> into the current clean branch. One source at a time. No shell or extra flags. Use publish_branches for pushes.")),
             ("paths", list(text("Literal repository-relative file path"), "Required only for git add and git commit. Select whole files; stage new files first. Other staged files stay out of this commit.")),
             ("message", text("Single-line commit message, required only for git commit")),
             ("after", one_of(&["continue", "leave"], "continue (default) when the user asked for something that comes after it, so that you go on once a server answers or the process ends; leave when they only asked to start it, so that it stays on its own and only its state shows in the chat")),
         ]),
-        "stop_process" => ("Requests written approval to stop one running chat job owned by this conversation. Inspect background_status first. Never use OS PIDs or cloud IDs.", &["id"], vec![
+        "stop_process" => ("Confirm stopping one live chat job from background_status; never OS PIDs or cloud IDs.", &["id"], vec![
             ("id", text("Exact active process identifier such as p1.")),
         ]),
-        "run_operation" => ("Proposes a general local operation, not limited to recipes or Git. Runs recognized diagnostic reads directly; a shell command needs written approval in the chat. Use for installation, configuration or troubleshooting when no dedicated tool fits. Never bypass a refusal. Inspect the result, correct errors and verify the goal.", &["folder", "command"], vec![
+        "run_operation" => ("General local command, even outside Git. Direct safe reads; written approval for shell execution. Install, configure, diagnose, repair and verify. Never bypass refusals.", &["folder", "command"], vec![
             ("folder", text("Absolute existing working directory in the user's authorized roots.")),
             ("command", text(if cfg!(windows) {
                 "One non-interactive Windows PowerShell command. No secrets or prompts."
