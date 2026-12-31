@@ -27,6 +27,30 @@ pub const DISABLED_FEATURES: [&str; 15] = [
     // Web search is controlled separately by the top-level web_search option, not deprecated feature flags.
 ];
 
+/// Additional Codex 0.180.0 startup/tool bloat features disabled on native turns (`codex app-server` and `codex exec` fallback)
+/// without altering `DISABLED_FEATURES` (which is pinned by `assistant_codex` unit tests).
+pub(crate) const EXTRA_DISABLED_FEATURES: &[&str] = &[
+    "daemon_auto_start",
+    "daemon_updates",
+    "shell_snapshot",
+    "sleep_tool",
+    "goals",
+    "defer_goal_tools",
+    "external_agent_memory_import",
+    "statsig_gates",
+    "model_catalog_in_context",
+    "model_catalog_lookup",
+    "pets",
+    "pets_creation",
+    "in_app_chat",
+    "in_app_dictation",
+    "in_app_local_automation",
+    "in_app_updates",
+    "in_app_voice",
+    "skill_mcp_dependency_install",
+    "multi_agent_v2",
+];
+
 /// Variables that would switch the credential, the billing or the endpoint of the user's own login (`CODEX_HOME` is kept: it is where that login lives).
 pub(crate) const SCRUBBED_ENV: [&str; 7] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
 
@@ -45,19 +69,49 @@ impl OpenAiProvider {
 
     /// `detect` over an explicit host (the live tests pass the real environment; unit tests' `Host::current()` is empty).
     pub(crate) fn detect_with(host: &crate::assistant::availability::Host) -> Self {
-        let program = crate::assistant::availability::locate("codex", host).unwrap_or_else(|| PathBuf::from("codex"));
+        let program = crate::assistant::availability::locate("codex", host)
+            .map(resolve_native_codex)
+            .unwrap_or_else(|| PathBuf::from("codex"));
         Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None }
     }
 
     /// The runner of native turns (odd/tasks/aether-mcp-native.md T7): the same CLI, folder, model and effort, talking to the MCP bridge.
     pub(crate) fn native_runner(&self) -> crate::assistant_codex_native::CodexNativeRunner {
         crate::assistant_codex_native::CodexNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
+            .with_warm_pool(true)
     }
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
         Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
     }
+}
+
+/// Resolves the native `codex` binary directly when `located` is an npm `.cmd`/`.ps1` wrapper on Windows
+/// (bypassing `cmd.exe -> node.exe -> codex.exe`), falling back safely to `located` if no native binary is found.
+pub(crate) fn resolve_native_codex(located: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if located.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && located.is_file() {
+            return located;
+        }
+        let Some(dir) = located.parent() else { return located; };
+        let (pkg, triple) = if cfg!(target_arch = "aarch64") {
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+        } else {
+            ("codex-win32-x64", "x86_64-pc-windows-msvc")
+        };
+        let candidates = [
+            dir.join("codex.exe"),
+            dir.join("node_modules").join("@openai").join("codex").join("node_modules").join("@openai").join(pkg).join("vendor").join(triple).join("bin").join("codex.exe"),
+            dir.join("node_modules").join("@openai").join(pkg).join("vendor").join(triple).join("bin").join("codex.exe"),
+            dir.join("node_modules").join("@openai").join("codex").join("vendor").join(triple).join("bin").join("codex.exe"),
+        ];
+        if let Some(native) = candidates.into_iter().find(|p| p.is_file()) {
+            return native;
+        }
+    }
+    located
 }
 
 /// `code` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`, `7f401c`) is no HTTP status.
