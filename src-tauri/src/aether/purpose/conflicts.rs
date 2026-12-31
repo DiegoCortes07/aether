@@ -1,7 +1,7 @@
 //! Cross-agent conflict detection and decision-invalidation warnings.
 //!
-//! Strictly advisory and read-only on agents: joins `AlertKind::FileCollision` and
-//! active overlapping missions against open purposes, and warns (`Tier::Blocking`)
+//! Strictly advisory and read-only on agents: joins `AlertKind::FileCollision`
+//! against open purposes, and warns (`Tier::Blocking`)
 //! when a new decision, constraint, superseded entry, or cancellation invalidates
 //! an active session/mission that started earlier. Never stops agents automatically.
 use super::evidence::Link;
@@ -55,14 +55,12 @@ impl ConflictNotice {
     }
 }
 
-/// Joins open `AlertKind::FileCollision` monitor alerts and active overlapping missions
-/// against open visible purposes -> `Tier::Blocking` coordination warnings.
+/// Only a file collision merits a warning; parallel missions can share a repository.
 pub(in crate::aether) fn scan_collisions(
     aether: &Aether,
     book: &Book,
     current_chat: &str,
     current_project: Option<&str>,
-    now: u64,
 ) -> Vec<ConflictNotice> {
     let mut out = Vec::new();
     let open_purposes: Vec<&Purpose> = book.items.iter()
@@ -73,7 +71,6 @@ pub(in crate::aether) fn scan_collisions(
         return out;
     }
 
-    // 1. Monitor `AlertKind::FileCollision` joined against open purposes.
     for alert in aether.monitor.open_alerts() {
         if alert.kind != AlertKind::FileCollision {
             continue;
@@ -109,49 +106,6 @@ pub(in crate::aether) fn scan_collisions(
                 changed: "Se abrió una alerta de colisión de archivos (`FileCollision`) en sesiones concurrentes.".into(),
                 next_step: "Revisa `/changes` o `/diff` y coordina qué agente debe continuar; no detuve ningún agente.".into(),
                 summary: clean(&format!("«{title}»: posible colisión de archivos ({who})"), 180),
-            });
-        }
-    }
-
-    // 2. Active overlapping missions in the same repo linked to an open purpose.
-    let active_missions: Vec<(String, String, String)> = {
-        let guard = aether.missions.lock().unwrap();
-        guard.iter()
-            .filter(|m| m.settled.is_none() && !m.discarded && m.merged.is_none())
-            .filter(|m| !aether.assistant.internal_folder(&m.request.plan.repo.to_string_lossy()))
-            .map(|m| (
-                m.request.id.clone(),
-                m.request.plan.slug.clone(),
-                assistant::norm(&m.request.plan.repo.to_string_lossy()),
-            ))
-            .collect()
-    };
-    if active_missions.len() >= 2 {
-        for item in &open_purposes {
-            let Some(proj) = item.project.as_deref().map(assistant::norm) else { continue };
-            let mut matching: Vec<&(String, String, String)> = active_missions.iter()
-                .filter(|(_, _, repo)| *repo == proj)
-                .collect();
-            if matching.len() < 2 {
-                continue;
-            }
-            matching.sort_by(|a, b| a.0.cmp(&b.0));
-            let pair_key = matching.iter().take(3).map(|(id, _, _)| id.as_str()).collect::<Vec<_>>().join("+");
-            let names = matching.iter().take(3)
-                .map(|(id, slug, _)| format!("«{}» (#{})", clean(slug, 32), id))
-                .collect::<Vec<_>>().join(", ");
-            let title = clean(&item.title, 100);
-            out.push(ConflictNotice {
-                claim_key: format!("conflict:missions:{}:{pair_key}", item.id),
-                purpose_root: Some(item.id),
-                tier: Tier::Blocking,
-                event_ts: now,
-                title: title.clone(),
-                what: format!("Hay {} misiones activas en paralelo sobre el mismo proyecto para «{title}»: {names}.", matching.len()),
-                why: "El trabajo concurrente en el mismo repositorio puede solaparse y requerir coordinación antes de integrar.".into(),
-                changed: "Se observaron múltiples misiones abiertas simultáneamente en el proyecto del objetivo.".into(),
-                next_step: "Revisa `/missions` y `/diff` para confirmar que no tocan los mismos archivos; no detuve ningún agente.".into(),
-                summary: clean(&format!("«{title}»: {} misiones activas solapadas", matching.len()), 180),
             });
         }
     }
@@ -480,6 +434,21 @@ mod tests {
     }
 
     #[test]
+    fn retired_parallel_notices_do_not_displace_other_deferred_conflicts() {
+        let (_, memory) = rig(|_| {});
+        for (key, event_ts) in [("conflict:collision:1:abc", 100), ("conflict:missions:1:aa1111+bb2222", 200)] {
+            memory.followup_record_claim(&FollowupClaim {
+                claim_key: key.into(), family: "tui".into(), purpose_root: None, watch_turn: None,
+                tier: Tier::Blocking.as_str().into(), state: "deferred".into(),
+                event_ts, claimed_ms: event_ts, chat: Some("tui".into()), summary: key.into(),
+            }).unwrap();
+        }
+        let inbox = memory.followup_deferred_inbox("tui", 1);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].claim_key, "conflict:collision:1:abc");
+    }
+
+    #[test]
     fn file_collision_alert_joins_open_purpose_as_blocking_warning() {
         let now = 50_000u64;
         let (aether, memory) = rig(|_| {});
@@ -504,7 +473,7 @@ mod tests {
         assert!(aether.monitor.open_alerts().iter().any(|a| a.kind == AlertKind::FileCollision));
 
         let book = memory.purpose_book(&scope).unwrap().unwrap();
-        let notices = scan_collisions(&aether, &book, "tui", Some("c:/work/app"), now);
+        let notices = scan_collisions(&aether, &book, "tui", Some("c:/work/app"));
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].tier, Tier::Blocking);
         assert!(notices[0].what.contains("colisión de archivos") && notices[0].what.contains("Refactorizar auth"));
