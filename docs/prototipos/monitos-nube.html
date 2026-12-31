@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sobre una nube · Monitos de Aether</title>
+<style>
+  :root { color-scheme: dark; --mint: #8ae4d2; --muted: #acb6ca; --rule: #252f41; }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #f1f4fb; background: #0b0e16; font: 16px/1.5 system-ui, sans-serif; }
+  main { width: min(100% - 48px, 960px); margin: 0 auto; padding: 48px 0; }
+  header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 12px; color: var(--mint); font: 600 13px monospace; letter-spacing: .16em; }
+  .brand svg { width: 48px; }
+  h1 { margin: 12px 0 0; font-size: clamp(32px, 5vw, 48px); line-height: 1.12; letter-spacing: -.045em; }
+  p { color: var(--muted); margin: 12px 0 24px; }
+  label { cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  input { accent-color: var(--mint); width: 18px; height: 18px; margin: 0; }
+  input:focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
+  label:hover { color: var(--mint); }
+  table { width: 100%; border-spacing: 0; table-layout: fixed; }
+  col:first-child { width: 26%; }
+  col.mini { width: 13%; }
+  thead { position: sticky; top: 0; background: #121824; }
+  th, td { padding: 0; border-bottom: 1px solid var(--rule); }
+  thead th { padding: 12px 0; font-weight: 600; }
+  thead tr:nth-child(2) th { padding: 8px 0; color: var(--muted); font-size: 13px; font-weight: 400; }
+  th[scope=row], th[rowspan] { text-align: left; padding: 0 16px; }
+  th[scope=row] { font-size: 16px; font-weight: 600; letter-spacing: -.02em; }
+  small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; letter-spacing: 0; }
+  td { padding: 16px 0; }
+  tbody tr:hover { background: #141c29; }
+  .sky { color: var(--mint); background: #163039; }
+  tbody td:nth-last-child(-n+2) { background: rgb(83 196 179 / .055); }
+  svg { display: block; width: min(88%, 120px); margin: auto; }
+  .miniature svg { width: min(68%, 50px); }
+  footer { margin-top: 20px; color: var(--muted); font-size: 13px; }
+  @media (max-width: 640px) {
+    main { width: calc(100% - 24px); padding: 24px 0; }
+    col:first-child { width: 30%; }
+    col.mini { width: 11%; }
+    th[scope=row], th[rowspan] { font-size: 13px; padding: 0 4px; overflow-wrap: anywhere; }
+    th { font-size: 14px; }
+    thead tr:nth-child(2) th { font-size: 11px; }
+    small { display: none; }
+  }
+</style>
+<main>
+  <header>
+    <div>
+      <div class="brand">AETHER</div>
+      <h1>Sobre una nube</h1>
+    </div>
+    <label><input type="checkbox" id="rest"> Ver en reposo</label>
+  </header>
+  <p>El mismo monito en tu PC y en la nube, en los dos tamaños de la terminal.</p>
+  <table aria-label="Monitos locales y de nube">
+    <colgroup><col></colgroup>
+    <colgroup><col><col class="mini"></colgroup>
+    <colgroup><col><col class="mini"></colgroup>
+    <thead>
+      <tr><th rowspan="2" scope="col">Agente</th><th colspan="2" scope="colgroup">En este PC</th><th colspan="2" scope="colgroup" class="sky">En la nube</th></tr>
+      <tr><th scope="col">Detalle</th><th scope="col">Lista</th><th scope="col">Detalle</th><th scope="col">Lista</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <footer>La lista usa 5 × 2 celdas y el detalle, 12 × 4. DeepSeek y el genérico completan la colección visual; no son opciones nuevas de ejecución en la nube.</footer>
+  <noscript>Activa JavaScript para dibujar los puntos. Esta lámina funciona sin conexión.</noscript>
+</main>
+<script>
+// A snapshot of the braille cells in tui/sprite.rs and tui/sprite/cloud.rs.
+// Render each dot rather than relying on the browser's fallback braille font.
+const puff = ["⠀⣀⣀⣴⠞⠛⠛⢶⣄⣠⣤⡀", "⠺⣯⣥⣤⣤⣤⣤⣤⣭⣤⣬⠟"];
+const miniaturePuff = "⢤⣊⣉⣒⡦";
+const agents = [
+  {
+    name: "Codex", trait: "Antenas abiertas", color: "#52d0a6",
+    local: ["⠀⠀⠙⢦⡀⠀⠀⢀⡴⠋⠀⠀", "⠀⣴⣾⡟⢻⣿⣿⡟⢻⣷⣦⠀", "⢸⣿⣿⣧⣼⣿⣿⣧⣼⣿⣿⡇", "⠀⠉⢻⣿⡟⠛⠛⢻⣿⡟⠉⠀"],
+    resting: ["⠀⠀⠙⢦⡀⠀⠀⢀⡴⠋⠀⠀", "⠀⣴⣾⣿⣿⣿⣿⣿⣿⣷⣦⠀", "⢸⣿⣿⣯⣽⣿⣿⣯⣽⣿⣿⡇", "⠀⠉⢻⣿⡟⠛⠛⢻⣿⡟⠉⠀"],
+    inks: ["aaaaaaaaaaaa", "############", "############", "############"],
+    rider: ["⠀⠀⣙⣦⣤⣤⣤⣤⣴⣋⠀⠀", "⠀⠾⣿⣀⣿⠿⠿⣿⣀⣿⠷⠀"], restingRider: ["⠀⠀⣙⣦⣤⣤⣤⣤⣴⣋⠀⠀", "⠀⠾⣿⣛⣿⠿⠿⣿⣛⣿⠷⠀"],
+    riderInks: ["aa########aa", "############"],
+    mini: ["⢐⣤⣤⣤⡂", "⠿⣼⠿⣧⠿"], miniRider: "⣐⡤⣤⢤⣂",
+  },
+  {
+    name: "Claude Code", trait: "Cuatro patitas", color: "#f0936a",
+    local: ["⠀⠀⣠⣤⣤⣤⣤⣤⣤⣄⠀⠀", "⠀⠀⣿⣿⠛⣿⣿⠛⣿⣿⠀⠀", "⠀⣿⣿⣿⣤⣿⣿⣤⣿⣿⣿⠀", "⠀⠀⣿⠛⣿⠛⠛⣿⠛⣿⠀⠀"],
+    resting: ["⠀⠀⣠⣤⣤⣤⣤⣤⣤⣄⠀⠀", "⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀", "⠀⣿⣿⣿⣭⣿⣿⣭⣿⣿⣿⠀", "⠀⠀⣿⠛⣿⠛⠛⣿⠛⣿⠀⠀"],
+    inks: ["############", "############", "############", "############"],
+    rider: ["⠀⠀⢰⣿⠛⣿⣿⠛⣿⡆⠀⠀", "⠀⠘⢻⡿⣶⠿⠿⣶⢿⡟⠃⠀"], restingRider: ["⠀⠀⢰⣿⣿⣿⣿⣿⣿⡆⠀⠀", "⠀⠘⢻⡿⣶⠿⠿⣶⢿⡟⠃⠀"],
+    riderInks: ["############", "############"],
+    mini: ["⢰⡶⣶⢶⡆", "⢻⢷⠿⡾⡟"], miniRider: "⣰⣖⣶⣲⣆",
+  },
+  {
+    name: "Antigravity CLI", trait: "En suspensión", color: "#b79bff",
+    local: ["⠀⠀⢀⣴⣾⣿⣿⣷⣦⡀⠀⠀", "⠀⠀⣿⣿⠀⣿⣿⠀⣿⣿⠀⠀", "⠀⠀⠻⣿⡿⠛⠛⢿⣿⠟⠀⠀", "⠀⠀⠀⠠⢤⣤⣤⡤⠄⠀⠀⠀"],
+    resting: ["⠀⠀⢀⣴⣾⣿⣿⣷⣦⡀⠀⠀", "⠀⠀⣿⣿⠿⣿⣿⠿⣿⣿⠀⠀", "⠀⠀⠻⣿⡿⠛⠛⢿⣿⠟⠀⠀", "⠀⠀⠀⠠⢤⣤⣤⡤⠄⠀⠀⠀"],
+    inks: ["############", "############", "############", "mmmmmmmmmmmm"],
+    rider: ["⠀⠀⢀⣴⠚⣿⣿⠓⣦⡀⠀⠀", "⠀⠀⠘⠿⠖⠛⠛⠲⠿⠃⠀⠀"], restingRider: ["⠀⠀⢀⣴⣾⣿⣿⣷⣦⡀⠀⠀", "⠀⠀⠘⠿⠖⠛⠛⠲⠿⠃⠀⠀"],
+    riderInks: ["############", "############"],
+    mini: ["⢠⡴⣶⢦⡄", "⠘⣓⣛⣚⠃"], miniRider: "⢀⡤⣶⢤⡀",
+  },
+  {
+    name: "OpenCode", trait: "Pantalla encendida", color: "#7fb0ff",
+    local: ["⠀⣶⠿⠛⠛⠛⠛⠛⠛⠿⣶⠀", "⠀⣿⠀⠀⣿⠀⠀⣿⠀⠀⣿⠀", "⠀⠿⣶⣤⣤⣤⣤⣤⣤⣶⠿⠀", "⠀⠀⢠⣼⡇⠀⠀⢸⣧⡄⠀⠀"],
+    resting: ["⠀⣶⠿⠛⠛⠛⠛⠛⠛⠿⣶⠀", "⠀⣿⠀⠀⣀⠀⠀⣀⠀⠀⣿⠀", "⠀⠿⣶⣤⣤⣤⣤⣤⣤⣶⠿⠀", "⠀⠀⢠⣼⡇⠀⠀⢸⣧⡄⠀⠀"],
+    inks: ["############", "####aaaa####", "############", "mmmmmmmmmmmm"],
+    rider: ["⠀⢰⡏⠉⣭⠉⠉⣭⠉⢹⡆⠀", "⠀⠘⠧⣤⡭⠤⠤⢭⣤⠼⠃⠀"], restingRider: ["⠀⢰⡏⠉⠉⠉⠉⠉⠉⢹⡆⠀", "⠀⠘⠧⣤⡭⠤⠤⢭⣤⠼⠃⠀"],
+    riderInks: ["####aaaa####", "####aaaa####"],
+    mini: ["⣴⢒⠒⡒⣦", "⠻⣬⠤⣥⠟"], miniRider: "⢰⣲⣒⣖⡆",
+  },
+  {
+    name: "Gentle Shell", trait: "Rosa y hojas", color: "#ff6aa8",
+    local: ["⠀⠀⣤⣶⡿⠛⠛⢿⣶⣤⠀⠀", "⠀⠀⢿⣿⣤⡛⠛⢛⣿⡿⠀⠀", "⢠⣤⣄⡉⠛⢻⡟⠛⢉⣠⣤⡄", "⠀⠈⠙⠻⠷⢼⡧⠾⠟⠋⠁⠀"],
+    resting: ["⠀⠀⣤⣶⡿⠛⠛⢿⣶⣤⠀⠀", "⠀⠀⢿⣿⣤⡛⠛⢛⣿⡿⠀⠀", "⢠⣤⣄⡉⠛⢻⡟⠛⢉⣠⣤⡄", "⠀⠈⠙⠻⠷⢼⡧⠾⠟⠋⠁⠀"],
+    inks: ["pppppppppppp", "pppppppppppp", "gggrrrrrrggg", "gggggssggggg"],
+    rider: ["⠀⠀⠀⣶⣟⠉⠭⠿⣶⠀⠀⠀", "⠀⠛⠷⣮⣝⠻⠟⣫⣵⠾⠛⠀"], restingRider: ["⠀⠀⠀⣶⣟⠉⠭⠿⣶⠀⠀⠀", "⠀⠛⠷⣮⣝⠻⠟⣫⣵⠾⠛⠀"],
+    riderInks: ["pppppppppppp", "gggrrrrrrggg"],
+    mini: ["⢰⣞⠭⢷⡆", "⠲⣌⣿⣡⠖"], miniRider: "⡀⢖⣶⡤⢀",
+  },
+  {
+    name: "DeepSeek", trait: "Cola de ballena", color: "#8b9dff",
+    local: ["⠀⠐⠦⡠⠖⠀⠀⠀⠘⠷⣶⠟", "⢠⣾⣿⣿⣿⣿⣷⣶⣤⣄⣿⡀", "⣿⣿⡇⢸⣿⣿⣿⣿⣿⣿⣿⠃", "⠙⠿⢿⣿⣿⣿⣿⡿⠿⠛⠁⠀"],
+    resting: ["⠀⠐⠦⡠⠖⠀⠀⠀⠘⠷⣶⠟", "⢠⣾⣿⣿⣿⣿⣷⣶⣤⣄⣿⡀", "⣿⣿⡿⢿⣿⣿⣿⣿⣿⣿⣿⠃", "⠙⠿⢿⣿⣿⣿⣿⡿⠿⠛⠁⠀"],
+    inks: ["aaaaaa######", "############", "############", "aaaaaaaaaaaa"],
+    rider: ["⠀⣠⣽⣶⣯⣤⣄⣀⠈⠓⣶⠛", "⠺⢿⣤⣿⡿⠿⠿⣿⡿⠟⠋⠀"], restingRider: ["⠀⣠⣽⣶⣯⣤⣄⣀⠈⠓⣶⠛", "⠺⢿⣭⣿⡿⠿⠿⣿⡿⠟⠋⠀"],
+    riderInks: ["aaaaaa######", "############"],
+    mini: ["⠠⡠⠀⠰⡴", "⢾⣹⣿⣷⡷"], miniRider: "⡤⣦⣀⣐⡴",
+  },
+  {
+    name: "Genérico", trait: "Rombo", color: "#00ffff",
+    local: ["⠀⠀⣀⣤⣶⣿⣿⣶⣤⣀⠀⠀", "⢠⣾⣿⡇⢸⣿⣿⡇⢸⣿⣷⡄", "⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⠟⠁", "⠀⠀⠀⠉⠛⠿⠿⠛⠉⠀⠀⠀"],
+    resting: ["⠀⠀⣀⣤⣶⣿⣿⣶⣤⣀⠀⠀", "⢠⣾⣿⡿⢿⣿⣿⡿⢿⣿⣷⡄", "⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⠟⠁", "⠀⠀⠀⠉⠛⠿⠿⠛⠉⠀⠀⠀"],
+    inks: ["############", "############", "############", "############"],
+    rider: ["⠀⠀⣀⣤⠶⣿⣿⠶⣤⣀⠀⠀", "⠀⠉⠛⠿⣶⣿⣿⣶⠿⠛⠉⠀"], restingRider: ["⠀⠀⣀⣤⣶⣿⣿⣶⣤⣀⠀⠀", "⠀⠉⠛⠿⣶⣿⣿⣶⠿⠛⠉⠀"],
+    riderInks: ["############", "############"],
+    mini: ["⣀⡤⣶⢤⣀", "⠙⠷⣿⠾⠋"], miniRider: "⣀⣤⣶⣤⣀",
+  },
+];
+
+const bits = [[1, 8], [2, 16], [4, 32], [64, 128]];
+const petals = { p: '#ff1f7a', r: '#c2185b', g: '#3f9d5a', s: '#2e7d46' };
+function draw(rows, color, inks = []) {
+  const tint = (k, target) => 'rgb(' + color.slice(1).match(/../g).map(hex =>
+    Math.round(parseInt(hex, 16) * (1 - k) + target * k)).join(' ') + ')';
+  const palette = { ...petals, '#': color, a: tint(.55, 255), m: tint(.5, 0) };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', [0, 0, rows[0].length * 2, rows.length * 4].join(' '));
+  svg.setAttribute('aria-hidden', 'true');
+  rows.forEach((line, y) => [...line].forEach((cell, x) => {
+    const mask = cell.charCodeAt(0) - 0x2800;
+    bits.forEach((pair, dy) => pair.forEach((bit, dx) => {
+      if (!(mask & bit)) return;
+      const dot = document.createElementNS(svg.namespaceURI, 'circle');
+      dot.setAttribute('cx', 2 * x + dx + .5);
+      dot.setAttribute('cy', 4 * y + dy + .5);
+      dot.setAttribute('r', .39);
+      dot.setAttribute('fill', palette[inks[y]?.[x]] ?? color);
+      svg.append(dot);
+    }));
+  }));
+  return svg;
+}
+
+const rest = document.querySelector('#rest');
+function render() {
+  const body = document.querySelector('tbody');
+  body.replaceChildren();
+  for (const agent of agents) {
+    const row = body.insertRow();
+    const name = document.createElement('th');
+    name.scope = 'row';
+    name.textContent = agent.name;
+    const trait = document.createElement('small');
+    trait.textContent = agent.trait;
+    name.append(trait);
+    row.append(name);
+    const art = (rows, inks) => {
+      const cell = row.insertCell();
+      if (rows.length === 2) cell.className = 'miniature';
+      cell.append(draw(rows, agent.color, inks));
+    };
+    art(rest.checked ? agent.resting : agent.local, agent.inks);
+    art(agent.mini, agent.name === 'Gentle Shell' ? ['#####', 'gg#gg'] : []);
+    const rider = rest.checked ? agent.restingRider : agent.rider;
+    art([...rider, ...puff], [...agent.riderInks, 'aaaaaaaaaaaa', 'aaaaaaaaaaaa']);
+    art([agent.miniRider, miniaturePuff], ['#####', 'aaaaa']);
+  }
+}
+document.querySelector('.brand').prepend(draw(puff, '#8ae4d2'));
+rest.addEventListener('change', render);
+render();
+</script>
+</html>
