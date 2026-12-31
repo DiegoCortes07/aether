@@ -1128,10 +1128,15 @@ impl ToolHost for TaggedHost {
     }
 }
 
-fn bridge_rpc(client: &mut crate::aether::mcp_bridge::Client, id: u64, method: &str, params: Value) -> Value {
+fn bridge_rpc_all(client: &mut crate::aether::mcp_bridge::Client, id: u64, method: &str, params: Value) -> Vec<Value> {
     let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
     let lines = client.exchange(&req).expect("bridge exchange");
-    serde_json::from_str(&lines[0]).expect("bridge json reply")
+    lines.into_iter().map(|line| serde_json::from_str(&line).expect("bridge json reply")).collect()
+}
+
+fn bridge_rpc(client: &mut crate::aether::mcp_bridge::Client, id: u64, method: &str, params: Value) -> Value {
+    let mut frames = bridge_rpc_all(client, id, method, params);
+    frames.pop().expect("bridge json reply")
 }
 
 fn wait_for_file(path: &Path) {
@@ -1211,18 +1216,26 @@ fn warm_pool_reuses_live_claude_process_and_persistent_bridge_across_turns() {
     let t1_ready = dir.0.join("t1-ready");
     let t2_ready = dir.0.join("t2-ready");
     let t3_ready = dir.0.join("t3-ready");
+    let t4_ready = dir.0.join("t4-ready");
+    let t5_ready = dir.0.join("t5-ready");
     let t1_js = t1_ready.to_string_lossy().replace('\\', "/");
     let t2_js = t2_ready.to_string_lossy().replace('\\', "/");
     let t3_js = t3_ready.to_string_lossy().replace('\\', "/");
+    let t4_js = t4_ready.to_string_lossy().replace('\\', "/");
+    let t5_js = t5_ready.to_string_lossy().replace('\\', "/");
     let body = format!(r#"
       const resume = flag('--resume');
       if (resume) {{
-        waitFile('{t3_js}', () => {{ init('{UUID}'); done('{UUID}', 'respawn-after-catalog-change'); }});
+        waitFile('{t5_js}', () => {{ init('{UUID}'); done('{UUID}', 'respawn-after-system-change'); }});
       }} else if (turn === 1) {{
         waitFile('{t1_js}', () => {{ init('{UUID}'); delta('one-'); done('{UUID}', 'turn-1-ok'); }});
       }} else if (turn === 2) {{
         // Real Claude CLI does not re-emit system/init on Turn 2 of the same live process.
         waitFile('{t2_js}', () => {{ delta('two-'); done('{UUID}', 'turn-2-ok'); }});
+      }} else if (turn === 3) {{
+        waitFile('{t3_js}', () => {{ delta('three-'); done('{UUID}', 'turn-3-catalog-refreshed'); }});
+      }} else if (turn === 4) {{
+        waitFile('{t4_js}', () => {{ done('{UUID}', 'turn-4-steady-catalog'); }});
       }}
     "#);
     let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
@@ -1270,9 +1283,10 @@ fn warm_pool_reuses_live_claude_process_and_persistent_bridge_across_turns() {
             // Wait briefly for Turn 2 to attach host-2 onto TurnSlot, then verify call hits host-2.
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let call = bridge_rpc(&mut client, 4, "tools/call", json!({"name": "echo", "arguments": {}}));
-                if call["result"]["isError"] != json!(true) {
-                    assert_eq!(call["result"]["content"][0]["text"], json!("host-2:echo"));
+                let frames = bridge_rpc_all(&mut client, 4, "tools/call", json!({"name": "echo", "arguments": {}}));
+                if frames.last().is_some_and(|f| f["result"]["isError"] != json!(true)) {
+                    assert_eq!(frames.len(), 1, "unchanged catalog must not emit list_changed: {frames:?}");
+                    assert_eq!(frames[0]["result"]["content"][0]["text"], json!("host-2:echo"));
                     break;
                 }
                 assert!(Instant::now() < deadline, "host-2 never attached");
@@ -1291,30 +1305,99 @@ fn warm_pool_reuses_live_claude_process_and_persistent_bridge_across_turns() {
     let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
         .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(spawns.len(), 1, "Turn 2 must reuse the exact live process (zero respawn): {spawns:?}");
-    drop(client);
 
-    // Turn 3: tool catalog changed -> evicts old worker cleanly and spawns fresh with --resume.
-    let _ = std::fs::remove_file(&info_path);
+    // Turn 3: minor tool catalog drift -> reuses the SAME live process via CatalogAwareHost
+    // (emits `notifications/tools/list_changed` and refreshes `known_tools_sig` in place).
     let listed3 = Arc::new(AtomicBool::new(false));
     runner.watch_listing(&listed3);
     runner.attach_host(TaggedHost::new("host-3", Some("extra_tool"), listed3.clone()));
     let s3 = NativeSession::new(Some(UUID.into()));
     let req3 = request(&config(), 8, Duration::from_secs(15));
+    let mut client = std::thread::scope(|scope| {
+        let ready_p = t3_ready.clone();
+        let handle = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let frames = bridge_rpc_all(&mut client, 5, "tools/call", json!({"name": "echo", "arguments": {}}));
+                if frames.last().is_some_and(|f| f["result"]["isError"] != json!(true)) {
+                    assert_eq!(frames.len(), 2, "drifted catalog must prepend notifications/tools/list_changed: {frames:?}");
+                    assert_eq!(frames[0], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                    assert_eq!(frames[1]["result"]["content"][0]["text"], json!("host-3:echo"));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "host-3 never attached");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let refreshed = bridge_rpc_all(&mut client, 6, "tools/list", json!({}));
+            assert_eq!(refreshed.len(), 1, "list_changed notification must be one-shot");
+            assert_eq!(refreshed[0]["result"]["tools"].as_array().unwrap().len(), 2);
+            std::fs::write(&ready_p, b"ok").unwrap();
+            client
+        });
+        let ans3 = runner.run_chat(&req3, &cancel, &|_| {}, &s3).unwrap();
+        assert_eq!(ans3.text, "turn-3-catalog-refreshed");
+        handle.join().unwrap()
+    });
+    assert!(listed3.load(Ordering::SeqCst));
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "catalog drift must refresh in place without respawning: {spawns:?}");
+
+    // Turn 4: same refreshed 2-tool catalog -> still reuses PID 1 with NO redundant list_changed.
+    let listed4 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed4);
+    runner.attach_host(TaggedHost::new("host-4", Some("extra_tool"), listed4.clone()));
+    let s4 = NativeSession::new(Some(UUID.into()));
+    let req4 = request(&config(), 8, Duration::from_secs(15));
+    let client = std::thread::scope(|scope| {
+        let ready_p = t4_ready.clone();
+        let handle = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let frames = bridge_rpc_all(&mut client, 7, "tools/call", json!({"name": "echo", "arguments": {}}));
+                if frames.last().is_some_and(|f| f["result"]["isError"] != json!(true)) {
+                    assert_eq!(frames.len(), 1, "already-refreshed catalog must not re-emit list_changed: {frames:?}");
+                    assert_eq!(frames[0]["result"]["content"][0]["text"], json!("host-4:echo"));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "host-4 never attached");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(&ready_p, b"ok").unwrap();
+            client
+        });
+        let ans4 = runner.run_chat(&req4, &cancel, &|_| {}, &s4).unwrap();
+        assert_eq!(ans4.text, "turn-4-steady-catalog");
+        handle.join().unwrap()
+    });
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "Turn 4 with refreshed catalog must still reuse PID 1: {spawns:?}");
+    drop(client);
+
+    // Turn 5: key mismatch (changed system prompt) -> evicts stale worker cleanly and respawns with --resume.
+    let _ = std::fs::remove_file(&info_path);
+    let listed5 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed5);
+    runner.attach_host(TaggedHost::new("host-5", Some("extra_tool"), listed5.clone()));
+    let s5 = NativeSession::new(Some(UUID.into()));
+    let mut req5 = request(&config(), 8, Duration::from_secs(15));
+    req5.system = "REGLAS DEL SISTEMA CAMBIADAS";
     std::thread::scope(|scope| {
         let info_p = info_path.clone();
-        let ready_p = t3_ready.clone();
+        let ready_p = t5_ready.clone();
         scope.spawn(move || {
             let mut c = connect_from_info(&info_p);
             let list = bridge_rpc(&mut c, 1, "tools/list", json!({}));
             assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
             std::fs::write(&ready_p, b"ok").unwrap();
         });
-        let ans3 = runner.run_chat(&req3, &cancel, &|_| {}, &s3).unwrap();
-        assert_eq!(ans3.text, "respawn-after-catalog-change");
+        let ans5 = runner.run_chat(&req5, &cancel, &|_| {}, &s5).unwrap();
+        assert_eq!(ans5.text, "respawn-after-system-change");
     });
     let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
         .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(spawns.len(), 2, "changed tool catalog must respawn fresh worker");
+    assert_eq!(spawns.len(), 2, "system prompt change must evict stale worker and respawn with --resume");
     assert!(spawns[1]["argv"].as_array().unwrap().iter().any(|a| a == "--resume"));
 }
 
@@ -1585,4 +1668,89 @@ fn warm_pool_standby_prewarm_and_shared_file_cache() {
     let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
         .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(spawns.len(), 1, "Turn 1 must claim the pre-warmed standby worker (0 extra spawns): {spawns:?}");
+}
+
+#[test]
+fn warm_pool_standby_can_be_claimed_by_sessionless_run_native_without_reparking() {
+    let _serial = WarmTestGuard::lock();
+    const UUID: &str = "55555555-6666-4777-8888-999999999999";
+    let dir = Tmp::new();
+    let ready1 = dir.0.join("native-standby-ready");
+    let ready2 = dir.0.join("chat-ready");
+    let r1_js = ready1.to_string_lossy().replace('\\', "/");
+    let r2_js = ready2.to_string_lossy().replace('\\', "/");
+    let body = format!(r#"
+      if (argv.includes('--no-session-persistence')) {{
+        init('{UUID}');
+        done('{UUID}', 'isolated-native');
+      }} else if (!fs.existsSync('{r1_js}')) {{
+        waitFile('{r1_js}', () => {{ init('{UUID}'); done('{UUID}', 'standby-native-ok'); }});
+      }} else {{
+        waitFile('{r2_js}', () => {{ init('{UUID}'); done('{UUID}', 'chat-turn-1'); }});
+      }}
+    "#);
+    let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
+
+    // 1) Standby pre-warmed worker (0 turns) can be claimed cleanly by `run_native` (`session: None`).
+    assert!(runner.prewarm_standby(Path::new("aether-tui"), "test-model", None, "REGLAS DEL SISTEMA").unwrap());
+    wait_for_file(&spawns_path);
+    assert!(!info_path.exists());
+
+    let listed1 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed1);
+    runner.attach_host(TaggedHost::new("native-standby", None, listed1.clone()));
+    let req = request(&config(), 8, Duration::from_secs(15));
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = ready1.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let list = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"][0]["name"], json!("echo"));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        let ans = runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(ans.text, "standby-native-ok");
+    });
+    assert!(listed1.load(Ordering::SeqCst));
+    assert!(
+        claude_warm_pool().state.lock().unwrap().workers.is_empty(),
+        "sessionless run_native must drop claimed standby worker instead of re-parking it",
+    );
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "sessionless run_native must reuse standby worker with 0 extra spawns");
+
+    // 2) An active parked chat worker (`turns >= 1`) must NEVER be claimed by `run_native` (`session: None`).
+    let _ = std::fs::remove_file(&info_path);
+    let listed2 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed2);
+    runner.attach_host(TaggedHost::new("chat-1", None, listed2.clone()));
+    let s1 = NativeSession::new(None);
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = ready2.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let _ = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        assert_eq!(runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &s1).unwrap().text, "chat-turn-1");
+    });
+    assert_eq!(claude_warm_pool().state.lock().unwrap().workers.len(), 1);
+
+    let listed3 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed3);
+    runner.attach_host(TaggedHost::new("native-isolated", None, listed3.clone()));
+    let ans3 = runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+    assert_eq!(ans3.text, "isolated-native");
+    {
+        let guard = claude_warm_pool().state.lock().unwrap();
+        assert_eq!(guard.workers.len(), 1, "isolated run_native must leave parked chat worker untouched");
+        assert_eq!(guard.workers[0].active_session_id.as_deref(), Some(UUID));
+    }
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 3);
+    assert!(spawns[2]["argv"].as_array().unwrap().iter().any(|a| a == "--no-session-persistence"));
 }

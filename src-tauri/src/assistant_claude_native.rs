@@ -7,7 +7,7 @@
 //! `--allowedTools mcp__aether` carry the isolation, and anything that is not an AETHER tool fails closed.
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
-use crate::aether::mcp_rpc::{ToolHost, SERVER_NAME};
+use crate::aether::mcp_rpc::{ToolHost, ToolResult, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::aether::turn_progress::MessageCalls;
 use crate::aether::warm_slot::{
@@ -678,9 +678,48 @@ pub(crate) fn clear_warm_pool() {
     drop(drained);
 }
 
+/// Wraps a turn's `ToolHost` so a reused warm `claude` worker whose active tool catalog
+/// drifted emits MCP `notifications/tools/list_changed` on the live `PersistentBridge`
+/// instead of evicting and cold-restarting the worker.
+struct CatalogAwareHost {
+    inner: Arc<dyn ToolHost + Send + Sync>,
+    notify_list_changed: AtomicBool,
+}
+
+impl CatalogAwareHost {
+    fn new(inner: Arc<dyn ToolHost + Send + Sync>, notify: bool) -> Arc<Self> {
+        Arc::new(Self { inner, notify_list_changed: AtomicBool::new(notify) })
+    }
+}
+
+impl ToolHost for CatalogAwareHost {
+    fn tools(&self) -> Vec<Value> {
+        self.notify_list_changed.store(false, Ordering::Release);
+        self.inner.tools()
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.inner.call(name, args)
+    }
+
+    fn call_rich(&self, name: &str, args: Value) -> ToolResult {
+        self.inner.call_rich(name, args)
+    }
+
+    fn take_list_changed(&self) -> bool {
+        let local = self.notify_list_changed.swap(false, Ordering::AcqRel);
+        let inner = self.inner.take_list_changed();
+        local || inner
+    }
+}
+
 enum WarmHit {
     Standby(ClaudeWarmWorker),
-    Active { worker: ClaudeWarmWorker, prev_listed: Option<bool> },
+    Active {
+        worker: ClaudeWarmWorker,
+        prev_listed: Option<bool>,
+        catalog_drifted: bool,
+    },
 }
 
 /// Drains any harmless idle keepalive frames (`rate_limit_event` / blank lines) buffered on a
@@ -769,12 +808,16 @@ fn take_claude_warm_worker(
         }
         return Some(WarmHit::Standby(worker));
     }
-    // Verify the active tool catalog still matches what Claude already listed on this warm worker
+    // Check the active tool catalog against what Claude already listed on this warm worker
     // (also marks the new turn's `TurnTools::listed` flag so 0-tool follow-up replies pass validation).
+    // On minor catalog drift (e.g. a per-turn tool toggle), keep the live worker and notify Claude
+    // via MCP `notifications/tools/list_changed` so it refreshes `tools/list` in place.
     let prev_listed = listed.map(|f| f.load(Ordering::SeqCst));
     let current_sig = tools_signature(&turn_host.tools());
-    if !current_sig.is_empty() && current_sig == worker.bridge.slot().known_tools_sig() {
-        return Some(WarmHit::Active { worker, prev_listed });
+    if !current_sig.is_empty() {
+        let known_sig = worker.bridge.slot().known_tools_sig();
+        let catalog_drifted = !known_sig.is_empty() && current_sig != known_sig;
+        return Some(WarmHit::Active { worker, prev_listed, catalog_drifted });
     }
     if let (Some(flag), Some(prev)) = (listed, prev_listed) {
         flag.store(prev, Ordering::SeqCst);
@@ -1096,7 +1139,7 @@ impl ClaudeNativeRunner {
         req: &NativeRequest<'_>,
         cancel: &AtomicBool,
         on_text: &(dyn Fn(&str) + Sync),
-        session: &NativeSession,
+        session: Option<&NativeSession>,
         model: &str,
         message_line: &str,
         turn_host: Arc<dyn ToolHost + Send + Sync>,
@@ -1119,7 +1162,7 @@ impl ClaudeNativeRunner {
             req,
             cancel,
             on_text,
-            Some(session),
+            session,
             &worker.console_slot,
             received_any,
         );
@@ -1128,7 +1171,7 @@ impl ClaudeNativeRunner {
         if result.is_ok() {
             worker.init_verified = stream.checked;
             worker.turns += 1;
-            if let Some(id) = session.observed().filter(|id| strict_session_uuid(id)) {
+            if let Some(id) = session.and_then(|s| s.observed()).filter(|id| strict_session_uuid(id)) {
                 worker.active_session_id = Some(id);
             }
         }
@@ -1165,9 +1208,16 @@ impl ClaudeNativeRunner {
         };
 
         if let Some(hit) = take_claude_warm_worker(&key, resume, turn_host.as_ref(), listed.as_ref()) {
-            let (mut worker, active_reuse, prev_listed) = match hit {
-                WarmHit::Standby(worker) => (worker, false, None),
-                WarmHit::Active { worker, prev_listed } => (worker, true, prev_listed),
+            let (mut worker, active_reuse, prev_listed, catalog_drifted) = match hit {
+                WarmHit::Standby(worker) => (worker, false, None, false),
+                WarmHit::Active { worker, prev_listed, catalog_drifted } => {
+                    (worker, true, prev_listed, catalog_drifted)
+                }
+            };
+            let slot_host: Arc<dyn ToolHost + Send + Sync> = if catalog_drifted {
+                CatalogAwareHost::new(turn_host.clone(), true)
+            } else {
+                turn_host.clone()
             };
             let mut received_any = false;
             let outcome = self.execute_on_warm_worker(
@@ -1176,10 +1226,10 @@ impl ClaudeNativeRunner {
                 req,
                 cancel,
                 on_text,
-                session,
+                Some(session),
                 model,
                 message_line,
-                turn_host.clone(),
+                slot_host,
                 console_access.clone(),
                 &mut received_any,
             );
@@ -1245,7 +1295,7 @@ impl ClaudeNativeRunner {
             req,
             cancel,
             on_text,
-            session,
+            Some(session),
             model,
             message_line,
             turn_host,
@@ -1308,27 +1358,83 @@ impl ClaudeNativeRunner {
         };
 
         if self.pooled {
-            if let (Some(chat_session), Some(host), Some(bridge_exe)) = (
-                session.filter(|s| s.console.is_none() || s.console_resumable),
-                turn_host,
-                bridge_exe_from_config(&req.mcp_config),
-            ) {
-                return self.run_pooled_turn(
-                    req,
-                    cancel,
-                    on_text,
-                    chat_session,
-                    model,
-                    effort,
-                    resume,
-                    console_arc,
-                    canonical_console_folder,
-                    &system,
-                    &message_line,
-                    &bridge_exe,
-                    host,
-                    listed,
-                );
+            if let (Some(host), Some(bridge_exe)) = (turn_host, bridge_exe_from_config(&req.mcp_config)) {
+                if let Some(chat_session) = session.filter(|s| s.console.is_none() || s.console_resumable) {
+                    return self.run_pooled_turn(
+                        req,
+                        cancel,
+                        on_text,
+                        chat_session,
+                        model,
+                        effort,
+                        resume,
+                        console_arc,
+                        canonical_console_folder,
+                        &system,
+                        &message_line,
+                        &bridge_exe,
+                        host,
+                        listed,
+                    );
+                } else if session.is_none() {
+                    // Never reuse an already-used Claude worker across unrelated `session: None` turns,
+                    // but allow claiming a fresh zero-turn standby pre-warmed worker and drop it after the turn.
+                    let standby_key = ClaudeWarmKey {
+                        program: self.program.clone(),
+                        prefix: self.prefix.clone(),
+                        workspace: self.workspace.clone(),
+                        bridge_exe,
+                        model: model.to_owned(),
+                        effort: effort.map(str::to_owned),
+                        system_hash: fnv1a_64(req.system.as_bytes()),
+                        persistent: true,
+                        console_folder: None,
+                    };
+                    if let Some(WarmHit::Standby(mut worker)) =
+                        take_claude_warm_worker(&standby_key, None, host.as_ref(), listed.as_ref())
+                    {
+                        let mut received_any = false;
+                        let outcome = self.execute_on_warm_worker(
+                            &mut worker,
+                            false,
+                            req,
+                            cancel,
+                            on_text,
+                            None,
+                            model,
+                            &message_line,
+                            host,
+                            None,
+                            &mut received_any,
+                        );
+                        match outcome {
+                            Ok(answer) => {
+                                if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
+                                    println!("PERF claude reused_worker=true");
+                                }
+                                if let Some(flag) = &listed {
+                                    if worker.bridge.slot().listed_ever() {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                drop(worker);
+                                return Ok(answer);
+                            }
+                            Err(err)
+                                if err.detail.as_deref() == Some(DISCONNECTED)
+                                    && !received_any
+                                    && !cancel.load(Ordering::SeqCst)
+                                    && worker.bridge.slot().in_flight() == 0 =>
+                            {
+                                drop(worker);
+                            }
+                            Err(err) => {
+                                drop(worker);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
             }
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
                 println!("PERF claude reused_worker=false");
