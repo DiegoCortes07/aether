@@ -610,6 +610,7 @@ fn run(snapshot: &SearchSnapshot, query: &str, stop: &AtomicBool, found: &dyn Fn
             "--agent",
             AGENT_NAME,
             "--include-default-customizations=false",
+            "--disable-telemetry",
             "--gemini-dir",
         ])
         .arg(staged.path())
