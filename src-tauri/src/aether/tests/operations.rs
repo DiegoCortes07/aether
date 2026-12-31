@@ -92,6 +92,22 @@ fn unrelated_arrivals_do_not_authorize_a_new_command() {
 }
 
 #[test]
+fn a_project_job_cannot_carry_an_order_past_a_newer_request() {
+    let repo = temp_repo();
+    let r = interactive(&[&operation(&repo.repo, "echo obsolete-order"), r#"{"say":"Recibido."}"#]);
+    save_root(&r, &repo.root);
+    let _console = r.aether.console_events();
+    let key = r.aether.conversation_key();
+    r.aether.waits.heard(key.as_ref(), Some("Ejecuta el trabajo y comprueba el resultado"), None);
+    let prior = r.aether.origin().project_job();
+    r.aether.waits.heard(key.as_ref(), Some("Solo dime el estado"), None);
+    Aether::follow(&Arc::downgrade(&r.aether), &prior, "Trabajo terminado", "Continúa");
+    assert!(r.aether.wake_due());
+    r.aether.wake().unwrap();
+    assert!(!r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"));
+}
+
+#[test]
 fn a_shell_command_cannot_replace_the_terminal_removal_decision() {
     let repo = temp_repo();
     let r = interactive(&[&operation(&repo.repo, "aether stop example"), r#"{"say":"Usaré la herramienta de agentes."}"#]);

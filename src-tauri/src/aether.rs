@@ -3393,8 +3393,12 @@ impl Aether {
         let build_choice = build_request.as_deref().filter(|_| !voice && paths.is_empty()
             && picked.is_none() && total <= limit && self.pending.lock().unwrap().is_none())
             .and_then(|order| build_location::complete_choice(order, text, saved_options.as_deref()?));
-        let _request = (!woken && !voice && total <= limit && !request_text.trim().is_empty())
-            .then(|| self.enter_request(Some(build_choice.as_deref().unwrap_or(request_text))));
+        let _request = if woken {
+            answers.filter(|a| a.project_followup).and_then(|a| self.continue_project_request(&a.request))
+        } else {
+            (!voice && total <= limit && !request_text.trim().is_empty())
+                .then(|| self.enter_request(Some(build_choice.as_deref().unwrap_or(request_text))))
+        };
         // The files' lines come after the cut: what the user was told was read is the words, never the paths.
         let user_words: String = user.chars().take(limit).collect();
         let user: String = if key.is_some() { attached.history_text(&user_words) } else { attached.turn_text(&user_words) };

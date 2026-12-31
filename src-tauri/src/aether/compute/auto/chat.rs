@@ -1401,7 +1401,11 @@ impl Aether {
                 let trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
-                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
+                let mut origin = self.origin();
+                if matches!(&plan.job, Job::Build { .. }) && self.requested_action() {
+                    origin = origin.project_job();
+                }
+                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, origin,
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
                     move |line, ticket| line.run(ticket, move |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
@@ -1449,12 +1453,13 @@ impl Aether {
         let summary = plan.summary();
         let target_lock = plan.target_lock();
         let root = plan.repo_root.clone();
+        let origin = if self.requested_action() { self.origin().project_job() } else { self.origin() };
         let started = self.cloud_thread_with_kind(
             delivery::AUDIT,
             &target_lock,
             &root,
             &summary,
-            self.origin(),
+            origin,
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;

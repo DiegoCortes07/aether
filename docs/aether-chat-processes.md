@@ -49,7 +49,7 @@ Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo
 
 La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
-Los resultados de un trabajo local conservan el contexto de ese encargo. Una notificación ajena, un encargo deshecho o resultados de distintas peticiones no heredan acceso al proyecto.
+Cuando termina una tarea de proyecto, Aether puede continuar los pasos pedidos sin que repitas la orden. Por ejemplo, tras fusionar una rama puede ejecutar la comprobación que pediste. Una notificación ajena, un encargo deshecho o sustituido y resultados de distintas peticiones no heredan esa autorización.
 
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
