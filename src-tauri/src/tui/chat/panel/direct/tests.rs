@@ -162,22 +162,16 @@ fn agents_and_tail_run_off_the_ui_thread_and_print_what_the_tool_answers() {
 }
 
 #[test]
-fn send_shows_the_card_and_types_only_after_the_users_yes_without_the_model() {
+fn send_runs_directly_without_an_extra_confirmation_or_model_call() {
     let mut r = rig();
     r.run("send build corre los tests");
     let entries = r.entries();
-    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("corre los tests"))), "{entries:?}");
-    // chat-prompts-y-estado S1b, S2: the card says the text it sends apart, and the question AETHER says after the
-    // card, which repeats it, is not drawn again.
-    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { parts, .. } if parts.iter().any(|p| p.kind == crate::aether::PartKind::Prompt && p.text == "corre los tests"))), "{entries:?}");
-    assert!(!entries.iter().any(|e| matches!(e, Entry::Aether { text, .. } if text.starts_with("Para esto necesito tu OK"))), "{entries:?}");
-    assert!(r.panel.asking(), "the question waits for the user's answer");
-    assert!(r.writes().is_empty() && r.audit("term_write").is_empty(), "nothing typed, nothing audited before the yes");
-    r.say("sí");
-    assert!(matches!(r.last(), Entry::Aether { text, .. } if text.starts_with("Hecho.")), "{:?}", r.last());
+    assert!(!entries.iter().any(|e| matches!(e, Entry::Confirm { .. })), "{entries:?}");
+    assert!(!r.panel.asking(), "a direct command does not open an approval question");
     assert_eq!(r.writes(), ["a1:corre los tests", "a1:\r"]);
     assert_eq!(r.audit("term_write"), ["ok"]);
-    assert_eq!(r.calls(), 0, "neither the command nor its yes reached the model");
+    assert!(matches!(r.last(), Entry::Output { title, body } if title == "/send" && body == "Hecho. Mensaje enviado."), "{:?}", r.last());
+    assert_eq!(r.calls(), 0, "the command did not reach the model");
 }
 
 #[test]
@@ -267,17 +261,17 @@ fn new_takes_an_existing_folder_without_the_at_and_opens_the_agent_without_a_tas
 #[test]
 fn a_typed_write_waits_for_the_pending_answer_while_a_read_still_runs() {
     let mut r = rig();
-    r.run("send build hola");
+    r.run("stop build");
     assert!(r.panel.asking());
-    r.panel.run_command("stop review");
+    r.panel.run_command("restart review");
     assert!(!r.panel.busy(), "refused at once");
     assert_eq!(r.panel.note(), Some("Hay una pregunta pendiente: responde sí o no primero."));
     r.run("agents");
     assert!(matches!(r.last(), Entry::Output { title, .. } if title == "Agentes (2)"), "{:?}", r.last());
     assert!(r.panel.asking(), "the question still waits");
-    r.say("sí");
-    assert_eq!(r.writes(), ["a1:hola", "a1:\r"], "the yes answered the question on screen, not a later one");
-    assert!(r.audit("term_kill").is_empty(), "nothing was proposed for the stop");
+    r.say("no");
+    assert!(r.writes().is_empty(), "the declined stop did not affect a terminal");
+    assert_eq!(r.audit("term_kill"), ["rejected"]);
     assert_eq!(r.calls(), 0);
 }
 
@@ -285,22 +279,22 @@ fn a_typed_write_waits_for_the_pending_answer_while_a_read_still_runs() {
 fn retry_resends_the_last_message_the_user_wrote_never_the_answer_to_a_question() {
     let mut r = rig();
     r.say("¿cómo va el build?");
-    r.run("send build hola");
+    r.run("stop review");
     r.say("sí");
-    assert_eq!(r.writes(), ["a1:hola", "a1:\r"]);
+    assert_eq!(r.writes(), ["kill a2"]);
     let calls = r.calls();
     r.panel.run_command("retry");
     assert_eq!(r.panel.note(), Some("Reenviado: «¿cómo va el build?»."), "the «sí» answered the question; it is not a message");
     settle(&mut r.panel);
     assert_eq!(r.calls(), calls + 1, "the message went to the model again");
-    assert_eq!(r.writes(), ["a1:hola", "a1:\r"], "nothing was typed again");
-    // Words that are no answer, typed while a question waits, are a message: the model gets them, and so does /retry.
-    r.run("send build adiós");
+    assert_eq!(r.writes(), ["kill a2"], "nothing was typed again");
+    // Words that are no answer, typed while a terminal stop waits, are a message: the model gets them, and so does /retry.
+    r.run("stop build");
     r.say("mejor dime qué hace review");
     r.panel.run_command("retry");
     assert_eq!(r.panel.note(), Some("Reenviado: «mejor dime qué hace review»."));
     settle(&mut r.panel);
-    assert_eq!(r.writes(), ["a1:hola", "a1:\r"]);
+    assert_eq!(r.writes(), ["kill a2"]);
 }
 
 #[test]
@@ -329,7 +323,7 @@ fn help_prints_the_table_and_status_prints_what_is_known_without_asking_the_host
     assert_eq!(lines[2], "Misiones de esta sesión: 0");
     assert_eq!(lines[3], "Pregunta pendiente: no");
     assert_eq!(lines[4], "Turno: ninguno");
-    r.run("send build hola");
+    r.run("stop build");
     r.panel.run_command("status");
     let (_, body) = output(&r.last());
     assert_eq!(body.lines().nth(3), Some("Pregunta pendiente: sí, responde «sí» o «no»"), "{body}");
@@ -410,9 +404,10 @@ fn the_card_of_a_real_question_offers_its_keys_and_y_answers_it_exactly_as_typin
     use crate::tui::keys::{Question, State};
     let key = |c: KeyCode| KeyEvent::new_with_kind(c, KeyModifiers::NONE, KeyEventKind::Press);
     let mut r = rig();
-    r.run("send build corre los tests");
+    r.run("stop build");
     assert_eq!(r.panel.question_keys(), Question::Plain, "the engine holds the question and no turn runs");
     assert_eq!(r.panel.log().card(), Card::Keys);
+    assert!(r.writes().is_empty(), "the terminal is untouched before the user answers");
     // The key machine, told what the loop tells it, turns `y` on the empty input into the typed answer.
     let mut s = State::default();
     s.handle(key(KeyCode::Char('i')));
@@ -421,8 +416,8 @@ fn the_card_of_a_real_question_offers_its_keys_and_y_answers_it_exactly_as_typin
     assert_eq!(answer, "sí");
     r.say(&answer);
     assert!(matches!(r.last(), Entry::Aether { text, .. } if text.starts_with("Hecho.")), "{:?}", r.last());
-    assert_eq!(r.writes(), ["a1:corre los tests", "a1:\r"]);
-    assert_eq!(r.audit("term_write"), ["ok"]);
+    assert_eq!(r.writes(), ["kill a1"]);
+    assert_eq!(r.audit("term_kill"), ["ok"]);
     assert_eq!((r.panel.question_keys(), r.panel.log().card(), r.panel.asking()), (Question::None, Card::Closed, false));
     assert_eq!(r.calls(), 0, "neither the command nor its key reached the model");
     // `n` answers «no» the same way.
@@ -431,7 +426,7 @@ fn the_card_of_a_real_question_offers_its_keys_and_y_answers_it_exactly_as_typin
     let Action::Submit(answer) = s.handle(key(KeyCode::Char('n'))) else { panic!("an answer") };
     r.say(&answer);
     assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Cancelado. No hice nada."));
-    assert_eq!(r.audit("term_kill"), ["rejected"]);
+    assert_eq!(r.audit("term_kill"), ["rejected", "ok"], "newest first");
 }
 
 #[test]

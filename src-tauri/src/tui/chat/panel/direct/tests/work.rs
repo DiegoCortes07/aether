@@ -44,21 +44,17 @@ fn git_repo(r: &Rig) {
 }
 
 #[test]
-fn approve_shows_the_agents_screen_and_presses_enter_only_after_the_yes() {
+fn approve_presses_the_agents_enter_key_directly_without_an_extra_yes() {
     let mut r = rig();
     link_build(&r);
     event(&r, "s-a1", Kind::PermissionRequest);
     r.run("approve build");
     let entries = r.entries();
-    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("pulsar Enter en ") && what.contains("│ compilando") && what.contains("│ listo"))), "{entries:?}");
-    // chat-prompts-y-estado S1b: the screen is a part of its own, its lines as the agent drew them.
-    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { parts, .. } if parts.iter().any(|p| p.kind == crate::aether::PartKind::Data && p.text.ends_with("compilando\nlisto")))), "{entries:?}");
-    assert!(r.panel.asking());
-    assert!(r.writes().is_empty() && r.audit("term_key").is_empty(), "nothing pressed or audited before the yes");
-    r.say("sí");
-    assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Hecho. Tecla enviada."), "{:?}", r.last());
+    assert!(!entries.iter().any(|e| matches!(e, Entry::Confirm { .. })), "{entries:?}");
+    assert!(!r.panel.asking());
     assert_eq!(r.writes(), ["a1:\r"]);
     assert_eq!(r.audit("term_key"), ["ok"]);
+    assert!(matches!(r.last(), Entry::Output { title, body } if title == "/approve" && body == "Hecho. Tecla enviada."), "{:?}", r.last());
     // An agent that is not waiting is refused in one sentence with the usage, and nothing is asked.
     r.run("deny review");
     assert!(matches!(r.last(), Entry::Error(why) if why.contains("esperando un permiso") && why.ends_with("Uso: /deny <agente>")), "{:?}", r.last());
@@ -80,20 +76,31 @@ fn merge_and_discard_reach_aethers_typed_only_tools_and_refuse_with_their_usage(
 }
 
 #[test]
-fn interrupt_and_restart_ask_first_and_a_no_runs_nothing() {
+fn interrupt_is_direct_but_stopping_or_restarting_a_terminal_requires_confirmation() {
     let mut r = rig();
+    link_build(&r);
+    event(&r, "s-a1", Kind::PermissionRequest);
     r.run("interrupt build");
-    assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("interrumpir"))));
+    assert!(!r.panel.asking(), "interrupt is a direct command, not a terminal removal");
+    assert!(matches!(r.last(), Entry::Output { title, body } if title == "/interrupt" && body == "Hecho. Tecla enviada."), "{:?}", r.last());
+    assert_eq!(r.writes(), ["a1:\u{1b}"]);
+    assert_eq!(r.audit("term_key"), ["ok"]);
+
+    r.run("stop build");
+    assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("detener codex · proj"))), "{:?}", r.entries());
+    assert_eq!(r.writes().len(), 1, "nothing is stopped before the yes");
     r.say("no");
-    assert!(r.writes().is_empty());
-    assert_eq!(r.audit("term_key"), ["rejected"]);
+    assert_eq!(r.writes(), ["a1:\u{1b}"]);
+    assert_eq!(r.audit("term_kill"), ["rejected"]);
+
     r.run("restart review");
     assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("detener t-a2") && what.contains("con una sesión nueva"))), "{:?}", r.entries());
-    assert!(r.writes().is_empty(), "nothing stopped before the yes");
+    assert_eq!(r.writes().len(), 1, "nothing stopped before the yes");
     r.say("sí");
     assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Hecho. Agente reiniciado."), "{:?}", r.last());
-    assert_eq!(r.writes(), ["kill a2".to_owned(), format!("spawn codex {}", r.folder())]);
+    assert_eq!(r.writes(), ["a1:\u{1b}".to_owned(), "kill a2".to_owned(), format!("spawn codex {}", r.folder())]);
     assert_eq!(r.audit("term_restart"), ["ok"]);
+    assert_eq!(r.audit("term_kill"), ["rejected"]);
     assert_eq!(r.calls(), 0);
 }
 
