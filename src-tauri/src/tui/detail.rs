@@ -114,9 +114,8 @@ pub(super) struct Sub {
 pub(super) struct Model {
     pub(super) who: theme::Identity,
     pub(super) name: String,
-    /// Both sizes keep the same identity, without interpreting a display label as an agent key.
-    pub(super) mascot: Vec<Line<'static>>,
-    miniature: [Vec<Span<'static>>; 2],
+    /// Keep the identity, not pre-painted rows: a palette change need not rebuild the session.
+    portrait: sprite::Portrait,
     /// The project it works in, in the words of the «proyecto» fact of `radar::detail`.
     pub(super) project: String,
     pub(super) model: Option<String>,
@@ -201,8 +200,7 @@ impl Model {
         Self {
             who: portrait.who,
             name: radar::clean(if cloud.is_some() { &s.title } else { agent }, FIELD),
-            mascot: portrait.lines(),
-            miniature: portrait.miniature(),
+            portrait,
             project: radar::clean(cwd, 240),
             model: None, effort: None,
             state: if !current { "host-stale" } else if s.alive { "host-alive" } else { "host-exited" },
@@ -226,8 +224,7 @@ impl Model {
         Some(Model {
             who: portrait.who,
             name: radar::clean(name, FIELD),
-            mascot: portrait.lines(),
-            miniature: portrait.miniature(),
+            portrait,
             project: facts.iter().find_map(|fact| fact.strip_prefix("proyecto: ")).unwrap_or_default().to_owned(),
             model: row.model.as_deref().and_then(field),
             effort: row.effort.as_deref().and_then(field),
@@ -481,12 +478,12 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
     // dropping the portrait; keep the facts even when only text fits.
     let label_width = name.width().max(age.width());
     let beside = sprite::COLS + 1 + label_width <= width;
-    let needed = model.mascot.len() + usize::from(!beside) + facts.len();
+    let needed = usize::from(sprite::ROWS) + usize::from(!beside) + facts.len();
     let portrait = width >= sprite::COLS && height >= needed;
     let mut lines = Vec::new();
     if portrait {
         if height > needed + 1 { lines.push(Line::raw("")); }
-        for (i, mut row) in model.mascot.iter().cloned().enumerate() {
+        for (i, mut row) in model.portrait.lines().into_iter().enumerate() {
             if beside && (1..=2).contains(&i) {
                 row.spans.push(Span::raw(" "));
                 row.spans.push(if i == 1 { name.clone() } else { age.clone() });
@@ -496,7 +493,7 @@ pub(super) fn peek_header(model: &Model, width: usize, height: usize) -> Vec<Lin
         if height > needed { lines.push(Line::raw("")); }
         if !beside { lines.push(spread(vec![name], vec![age], width)); }
     } else if height >= facts.len() + 2 && sprite::MINI_COLS + 1 + label_width <= width {
-        let [mut head, mut feet] = model.miniature.clone();
+        let [mut head, mut feet] = model.portrait.miniature();
         head.extend([Span::raw(" "), name]);
         feet.extend([Span::raw(" "), age]);
         lines.extend([Line::from(head), Line::from(feet)]);
@@ -1421,7 +1418,7 @@ fn overview(frame: &mut Frame, inner: Rect, model: &Model) {
     let plan = plan(inner);
     let (mut words, mut head) = (plan.header, Vec::new());
     if plan.header.height > HEADER_ROWS {
-        frame.render_widget(Paragraph::new(model.mascot.clone()), Rect { width: sprite::COLS as u16, ..plan.header });
+        frame.render_widget(Paragraph::new(model.portrait.lines()), Rect { width: sprite::COLS as u16, ..plan.header });
         (words.x, words.width) = (words.x + MASCOT_CELLS, words.width - MASCOT_CELLS);
         head.extend(header_more(model, usize::from(words.width)));
     }

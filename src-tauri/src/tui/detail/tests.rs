@@ -30,7 +30,7 @@ fn a_cloud_run_keeps_its_own_portrait_when_the_preview_shrinks() {
     let model = Model::build(&events, &rows, id, NOW, Coverage::Live, 0).unwrap();
     assert_eq!(model.name, "Gentle Shell @vm-2");
     assert_eq!(model.who, theme::identity("gentle-shell"));
-    assert_eq!(model.mascot, sprite::portrait("gentle-shell", None, Some("gentle-shell")).lines());
+    assert_eq!(model.portrait, sprite::portrait("gentle-shell", None, Some("gentle-shell")));
     let compact = peek_header(&model, 48, 4);
     assert!(compact[0].to_string().starts_with("⡀⢖⣶⡤⢀"));
     assert!(compact[1].to_string().starts_with("⢤⣊⣉⣒⡦"));
