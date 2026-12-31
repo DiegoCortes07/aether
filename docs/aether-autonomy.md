@@ -22,7 +22,7 @@ Usa `/autonomy set <nombre> <on|off>`. Para limitar el ajuste a una carpeta, añ
 | `auto_spawn` | Automatización de lanzamientos que admiten esta política. |
 | `auto_kill` | Automatización de la detención de sesiones aptas. No permite matar cualquier proceso del sistema. |
 | `auto_create` | Creación automática cuando la operación y el destino lo permiten. |
-| `edits` | Habilita la posibilidad de proponer ediciones pequeñas. |
+| `edits` | Permite proponer creaciones de archivos, ediciones pequeñas y comandos locales desde el chat. |
 | `auto_verify` | Se puede guardar, pero ningún flujo ejecuta verificaciones por tenerlo activo. |
 
 Los cambios se guardan y auditan localmente. Revisa el estado efectivo tras un cambio: la política tomada para un turno no equivale a modificar retroactivamente las acciones de ese turno.
@@ -42,7 +42,7 @@ Usa `edit_file` para un archivo ya seguido por Git y [`write_file`](aether-write
 - Archivos bajo `.aether/`: ahí declaras lo que el asistente ejecuta como verificación, así que solo los cambias tú o una misión.
 - Dividir un encargo mayor en varios turnos para sortear el límite.
 
-Consulta `/tools` para ver qué se ofrece en ese turno. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
+Consulta `/tools disponibles` para ver qué se ofreció al modelo en el último turno. Con ediciones activas, `/tools` muestra qué herramientas usó. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
 
 ### De qué proyecto habla el estado
 

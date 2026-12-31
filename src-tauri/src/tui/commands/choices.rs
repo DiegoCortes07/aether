@@ -396,7 +396,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
                 .map(|(word, on)| Choice::run(format!("planet {word}"), word, if on { "encendido: lo apaga" } else { "apagado: lo enciende" }))
                 .collect()
         }
-        ("edits", []) => on_off("edits", data.edits, "ediciones micro de AETHER"),
+        ("edits", []) => on_off("edits", data.edits, "ediciones y comandos locales del chat"),
         ("vision", []) => data.vision.iter().map(|offer| Choice::run(format!("vision {}", offer.word), offer.label.clone(), offer.about.clone()).current(offer.current).brand(offer.brand)).collect(),
         ("cuotas", []) => vec![
             Choice::new("cuotas quitar", "quitar", "oculta una cuota de la pantalla", Then::Next),

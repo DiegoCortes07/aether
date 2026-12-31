@@ -55,6 +55,11 @@ fn supervised_process_controls_are_discoverable_and_have_argument_completion() {
     assert_eq!((kill.usage, kill.takes_args), ("/kill <id>", true));
     assert!(kill.about.contains("/processes"));
     assert!(find("consola").is_none() && find("plan").is_none(), "ordinary chat requires no mode switch");
+    let edits = find("edits").unwrap();
+    assert_eq!((edits.usage, edits.takes_args), ("/edits on|off", true));
+    assert!(edits.about.contains("crear") && edits.about.contains("activadas por defecto"), "{}", edits.about);
+    let tools = find("tools").unwrap();
+    assert!(tools.about.contains("/tools disponibles") && !tools.about.contains("/edits on"), "{}", tools.about);
     assert_eq!(matching("kil").iter().map(|c| c.name).collect::<Vec<_>>(), ["kill"]);
 }
 

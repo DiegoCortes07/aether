@@ -1438,7 +1438,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.scroll_by(next as isize - now as isize);
     }
 
-    /// `/edits on|off`: enables or disables bounded micro-edits (off by default).
+    /// `/edits on|off`: controls bounded file changes and local commands. Fresh local chats already allow proposals.
     fn edits_command(&mut self, arg: &str) {
         let on = match arg.trim().to_lowercase().as_str() {
             "on" | "sí" | "si" | "activar" => true,
@@ -1453,8 +1453,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return;
         };
         self.note = Some(match engine.set_edits_enabled(on) {
-            Ok(()) if on => "Ediciones micro de AETHER activadas (carril T1: 1 archivo, <= 20 líneas).".to_owned(),
-            Ok(()) => "Ediciones micro de AETHER apagadas (solo lectura).".to_owned(),
+            Ok(()) if on => "Ediciones activadas: crear o editar un archivo (hasta 20 líneas) y proponer comandos locales.".to_owned(),
+            Ok(()) => "Ediciones apagadas. También se desactivan los comandos locales del chat.".to_owned(),
             Err(why) => why,
         });
     }
