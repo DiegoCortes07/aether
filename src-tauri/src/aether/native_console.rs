@@ -306,6 +306,7 @@ impl Access {
             if !chat.requested_action() || operation::terminal_control(exact_command) {
                 return Err("La consola no puede eliminar ni controlar terminales. Usa las herramientas dedicadas de Aether dentro de una petición activa.".into());
             }
+            chat.check_native_build(exact_command)?;
             grant.validate(&chat)?;
             if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) {
                 return Err(EXPIRED.into());

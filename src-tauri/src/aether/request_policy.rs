@@ -106,6 +106,18 @@ impl Aether {
         })
     }
 
+    /// Provider callbacks have no user text of their own. Check the same host
+    /// order as the tool path, not the provider's command or description.
+    pub(super) fn check_native_build(&self, command: &str) -> Result<(), String> {
+        if super::processes::is_build_command(command) {
+            let order = self.request_scope.0.lock().unwrap().as_ref().and_then(|i| i.text.clone()).unwrap_or_default();
+            if let Some(reason) = self.build_refusal(&order, super::operation::TOOL) {
+                return Err(reason.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// A build location is not a choice of source branches. An inferred
     /// delivery must not silently take an unrelated worktree along with it.
     pub(super) fn requested_delivery<'a>(&self, target: &str, sources: impl Iterator<Item = &'a str>) -> bool {

@@ -62,9 +62,24 @@ pub(super) fn classify(text: &str) -> Destination {
 
 pub(super) fn blocks_tool(destination: Destination, tool: &str) -> bool {
     match tool {
-        "project_process" | "run_command" | "run_operation" => destination != Destination::Local,
+        "project_process" | "run_command" | "run_operation" |
+        "worktrees_integrate_apply" | "schedule_worktree_integration" => destination != Destination::Local,
         "cloud_machine" => destination != Destination::Cloud,
         _ => false,
+    }
+}
+
+impl super::Aether {
+    /// Only for a recognized build, never for an integration without a rebuild.
+    pub(super) fn build_refusal(&self, original: &str, tool: &str) -> Option<&'static str> {
+        let destination = route(original, || self.direct_chat() && self.has_cloud_builder());
+        if !blocks_tool(destination, tool) { return None; }
+        Some(match destination {
+            Destination::Cloud => "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC.",
+            Destination::Local => "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube.",
+            Destination::Ask => "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo.",
+            Destination::NotBuild => "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git.",
+        })
     }
 }
 

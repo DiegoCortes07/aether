@@ -6212,19 +6212,13 @@ impl Aether {
             let build_action = match call.tool.as_str() {
                 "project_process" | operation::TOOL => processes::is_build_command(&call.text("command")),
                 "run_command" => call.args["command"] == "build",
+                "worktrees_integrate_apply" | "schedule_worktree_integration" => self.direct_chat() && call.flag("rebuild"),
                 "cloud_machine" => (call.args["action"] == "build" && call.args["level"] != "full")
                     || call.args["action"] == "deliver",
                 _ => false,
             };
             if build_action {
-                let destination = build_location::route(original, || self.direct_chat() && self.has_cloud_builder());
-                if build_location::blocks_tool(destination, &call.tool) {
-                    let reason = match destination {
-                        build_location::Destination::Cloud => "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC.",
-                        build_location::Destination::Local => "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube.",
-                        build_location::Destination::Ask => "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo.",
-                        build_location::Destination::NotBuild => "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git.",
-                    };
+                if let Some(reason) = self.build_refusal(original, &call.tool) {
                     return self.refuse(&call.tool, reason);
                 }
             }
