@@ -401,6 +401,8 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("cuotas", []) => vec![
             Choice::new("cuotas quitar", "quitar", "oculta una cuota de la pantalla", Then::Next),
             Choice::new("cuotas agregar", "agregar", "vuelve a mostrar una cuota", Then::Next),
+            Choice::run("cuotas equipos", "equipos", "muestra tus equipos en su lugar: este PC y tus máquinas (F8)"),
+            Choice::run("cuotas ver", "ver", "vuelve a las cuotas"),
         ],
         ("cuotas", [verb]) => {
             let show = super::super::quota::shown::shows(verb)?;

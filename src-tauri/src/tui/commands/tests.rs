@@ -94,7 +94,7 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
 
 #[test]
 fn the_unknown_note_names_the_command_it_looks_like_and_fits_in_a_line() {
-    for (typed, meant) in [("statsu", "status"), ("satus", "status"), ("mision", "mission"), ("provder", "provider"), ("expo", "export"), ("/helo", "help"), ("estado", "status"), ("Ayuda", "help"), ("gasto", "gasto"), ("costo", "cost"), ("gastp", "gasto")] {
+    for (typed, meant) in [("statsu", "status"), ("satus", "status"), ("mision", "mission"), ("provder", "provider"), ("expo", "export"), ("/helo", "help"), ("estado", "status"), ("Ayuda", "help"), ("gasto", "gasto"), ("costo", "cost"), ("gastp", "gasto"), ("maquinas", "nube"), ("Máquina", "nube"), ("vms", "nube")] {
         assert_eq!(unknown_note(typed), format!("Comando desconocido. ¿Querías /{meant}? Escribe / para verlos todos."), "{typed}");
     }
     for typed in ["", "zz", "frobnicate", "impostor"] {

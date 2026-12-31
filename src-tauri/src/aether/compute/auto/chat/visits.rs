@@ -136,6 +136,36 @@ fn approved_tab(db: &Store, root: &Path, r: &Record) -> Result<CloudTab, String>
 }
 
 impl Aether {
+    /// Read the assignment, not a terminal transcript. A run may have no terminal,
+    /// or its lease may have ended; neither case requires reconnecting to the VM.
+    pub(crate) fn cloud_handoff(&self, tab: &CloudTab) -> Result<crate::aether::SentRequest, String> {
+        const MISSING: &str = "No se encontró un handoff para este agente de la nube.";
+        if !attach::valid_run(&tab.run) { return Err(MISSING.into()); }
+        let db = self.cloud_store()?;
+        let origin = Origin::of(&db, &tab.run).filter(|o| o.root == tab.root).ok_or(MISSING)?;
+        if self.compute_folder(origin.root.to_str().ok_or(MISSING)?)? != origin.root { return Err(MISSING.into()); }
+        let r = db.exact_run(&tab.run).map_err(|_| MISSING)?;
+        if r.id() != tab.run || r.phase == Phase::Proposed || r.agent().is_none()
+            || r.agent_name() != tab.agent || r.plan.run.destination != tab.machine {
+            return Err(MISSING.into());
+        }
+        let text = match origin.handoff_sha {
+            Some(digest) => {
+                if !continuity::in_workspace(&r, &origin.root) { return Err(MISSING.into()); }
+                let path = Origin::handoff_path(&db, r.id());
+                let bytes = crate::aether::compute::private::read(&path, aether_run::agent::MAX_HANDOFF_BYTES as u64)?;
+                if aether_run::sha256(&bytes) != digest { return Err(MISSING.into()); }
+                String::from_utf8(bytes).map_err(|_| MISSING)?
+            }
+            // Older runs predate local Markdown copies, but still have the approved assignment.
+            None => continuity::handoff(&r, &origin.root, origin.branch)?,
+        };
+        Ok(crate::aether::SentRequest {
+            title: format!("Handoff · {} @{} ({:.8})", tab.agent, tab.machine, r.id()),
+            text: crate::assistant::redact(&text),
+        })
+    }
+
     /// Local registry only. No SSH, model call or automatic delivery while browsing.
     pub(crate) fn cloud_tabs(&self) -> Result<Vec<CloudTab>, String> {
         if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }

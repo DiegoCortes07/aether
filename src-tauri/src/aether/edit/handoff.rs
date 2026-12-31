@@ -113,17 +113,17 @@ pub(crate) const RELATED_INTRO: &str = "Otros agentes cuyo trabajo se cruza con 
 /// `RELATED_INTRO` for an agent in a machine of the user, where nobody else's folder is.
 const RELATED_AWAY: &str = "Otros agentes cuyo trabajo se cruza con este encargo, según AETHER. Su estado es lo que AETHER registró u observó en sus terminales y puede no reflejar un relevo posterior. Trabajan en el PC del usuario: aquí no están ni su rama ni su carpeta. Sirve para que no repitas ni deshagas lo suyo.";
 /// Where an agent in a machine of the user works (`machine`), for a brief written on the PC.
-const AWAY_PLACE: &str = "- Trabajas en una máquina distinta del PC del usuario. Tu carpeta actual es una copia del repositorio preparada para este encargo.\n\
-- El PC del usuario no está a tu alcance. Si el encargo nombra una ruta de Windows (`C:\\…`) de este proyecto, busca el mismo archivo por su ruta dentro del repositorio; lo que esté fuera del repositorio no lo tienes. Si lo necesitas para seguir, dilo en tu respuesta.";
+const AWAY_PLACE: &str = "- Ya estás en la nube: trabajas dentro de la máquina virtual, en una copia del repositorio preparada para este encargo. Esta es tu máquina de trabajo; el PC del usuario no está a tu alcance.\n\
+- Si el encargo nombra una ruta de Windows (`C:\\…`) de este proyecto, busca el mismo archivo por su ruta dentro del repositorio; lo que esté fuera del repositorio no lo tienes. Si lo necesitas para seguir, dilo en tu respuesta.";
 /// How that agent leaves its work: AETHER collects what changed in its folder, with or without commits.
 const AWAY_FINISH: &str = "Antes de dar la tarea por terminada, comprueba que el resultado cumple lo que pide el encargo (objetivo, `acceptance` y alcance) y deja el trabajo así:\n\
-- Deja tus cambios en esta carpeta, sin crear ramas ni hacer commits: al terminar, AETHER los recoge y los deja en una rama aparte del repositorio del usuario.\n\
-- Salvo que el encargo pida una verificación completa, bastan las comprobaciones específicas del cambio. Si el encargo pide una mejora o un alcance amplio, comprueba el resultado que promete, no solo que el cambio compila.\n\
+- Es obligatorio: compila y ejecuta las pruebas pertinentes aquí, en esta máquina virtual. No preguntes dónde compilar ni esperes otra elección de destino. Informa los comandos ejecutados y sus resultados. Si el proyecto o el encargo impone una restricción más estricta, respétala y explica el bloqueo; no presentes como hechas pruebas que no ejecutaste.\n\
 - Si alguna prueba falla, no la descartes como ajena en silencio: corrígela si viene de tus cambios o nombra los tests fallidos exactos y por qué parecen preexistentes.\n\
+- Deja tus cambios en esta carpeta, sin crear ramas ni hacer commits: al terminar, AETHER los recoge y los deja en una rama aparte del repositorio del usuario.\n\
 - No integres ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra explicando qué lograste, qué comprobaste y con qué resultado, y qué quedó pendiente. Si no cambiaste nada, di por qué.";
 /// What goes before a handoff that was written for a mission of this PC and is now read in another machine.
-const AWAY_STORED: &str = "El handoff que sigue se escribió para una misión en el PC del usuario y ahora lo recibes en otra máquina. Estas líneas sustituyen lo que diga sobre dónde trabajas (`project`) y sobre cómo dejas el trabajo (`finish`). Las herramientas de AETHER que nombre no están aquí. Todo lo demás sigue igual.";
+const AWAY_STORED: &str = "El handoff que sigue se escribió para una misión en el PC del usuario y ahora lo recibes en otra máquina. Estas líneas sustituyen lo que diga sobre dónde trabajas (`project`), dónde compilar (`build_location`) y cómo dejas el trabajo (`finish`). Las herramientas de AETHER que nombre no están aquí. Todo lo demás sigue igual.";
 
 /// What the model says of another agent: who, and how its work crosses this one. A claim, nothing more, until
 /// `Aether::ground_brief` finds the agent in AETHER's own records.

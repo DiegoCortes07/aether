@@ -8,7 +8,7 @@ use super::{
     store::{Observation, Outcome, Phase, Record, Store},
 };
 use crate::assistant::policy::{content_danger, Danger};
-use aether_run::{agent::{profiles, AgentSpec, MAX_HANDOFF_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
+use aether_run::{agent::{profiles, AgentSpec, LaunchMode, MAX_HANDOFF_BYTES, PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_GENTLE_SHELL, VERSION}, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -62,20 +62,26 @@ struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<LaunchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<continuation::Binding>,
 }
 
 fn is_false(flag: &bool) -> bool { !*flag }
 
 fn workspace(repo: &Checkout<'_>) -> String {
-    sha256(repo.root.as_os_str().as_encoded_bytes())
+    workspace_key(repo.root)
+}
+
+fn workspace_key(root: &std::path::Path) -> String {
+    sha256(root.as_os_str().as_encoded_bytes())
 }
 
 fn route(r: &Record) -> Result<(Route,String),String> {
     let saved: Route = serde_json::from_value(r.plan.route.clone()).map_err(|_| INVALID)?;
     let spec = AgentSpec {
         version: VERSION, run: r.plan.run.clone(), profile: r.agent().ok_or(INVALID)?.into(), summary:saved.summary.clone(),
-        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(),
+        handoff: saved.handoff.clone(), repair: saved.repair, model: saved.model.clone(), effort: saved.effort.clone(), mode: saved.mode,
     };
     spec.validate().map_err(|_| INVALID)?;
     let wire = remote::encode(&spec)?;
@@ -126,6 +132,7 @@ pub(super) struct Task<'a> {
     pub model: Option<&'a str>,
     /// Optional reasoning effort chosen for this run.
     pub effort: Option<&'a str>,
+    pub mode: Option<LaunchMode>,
 }
 
 /// The exact task the machine would receive. It writes nothing.
@@ -150,6 +157,9 @@ pub(super) fn spec_with_id(db:&Store, project:&str, task:&Task<'_>, id:Option<&s
     }
     if let Some(effort) = task.effort {
         spec = spec.with_effort(effort).map_err(|_| "el esfuerzo elegido no es válido para este agente en la máquina virtual")?;
+    }
+    if let Some(mode) = task.mode {
+        spec = spec.with_mode(mode).map_err(|_| "el modo elegido no es válido para este agente en la máquina virtual")?;
     }
     Ok(spec)
 }
@@ -178,7 +188,7 @@ fn record_with_id(
         continuation::check_destination(old, &target)?;
         Some(binding)
     } else { None };
-    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, continuation };
+    let route = Route { target, workspace:workspace(repo), summary:spec.summary, handoff:spec.handoff, repair:spec.repair, model:spec.model, effort:spec.effort, mode:spec.mode, continuation };
     db.propose(spec.run, json!(route), now, now.saturating_add(remote::EXPIRY))
 }
 
@@ -204,7 +214,7 @@ fn draft(db:&mut Store, repo:&Checkout<'_>, project:&str, args:&str, now:u64) ->
         }
         _ => return Err(HELP.into()),
     };
-    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None }, previous, now)
+    record(db, repo, project, &Task { machine:&machine, profile, commit:&commit, summary, handoff:None, repair:false, model:None, effort:None, mode:None }, previous, now)
 }
 
 /// The folder and the commit are still the ones of the proposal.
@@ -243,6 +253,27 @@ pub(super) fn target(r:&Record) -> Result<Target,String> { Ok(route(r)?.0.target
 
 /// The task as it was sent.
 pub(super) fn summary(r:&Record) -> Result<String,String> { Ok(route(r)?.0.summary) }
+
+pub(super) fn in_workspace(r: &Record, root: &std::path::Path) -> bool {
+    route(r).is_ok_and(|(saved, _)| saved.workspace == workspace_key(root))
+}
+
+/// The portable document that was approved, or a local reading copy of a summary-only
+/// assignment. Do not turn a short task into a different wire request on older nodes.
+pub(super) fn handoff(r: &Record, root: &std::path::Path, branch: Option<String>) -> Result<String, String> {
+    use crate::aether::edit::handoff::{Handoff, HandoffBrief, ProjectFacts};
+    let (saved, _) = route(r)?;
+    if saved.workspace != workspace_key(root) { return Err(MOVED.into()); }
+    if let Some(text) = saved.handoff { return Ok(text); }
+    let project = ProjectFacts::Shared {
+        name: root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        repo: root.to_string_lossy().into_owned(),
+        source_branch: branch,
+        base: r.plan.run.source_sha.clone(),
+    };
+    let brief = HandoffBrief { objective: saved.summary, project: Some(project), ..Default::default() };
+    Handoff::build_unrecorded(brief, root, None)?.for_cloud("")
+}
 
 /// Never infer an exit from silence or an arbitrary provider message. Refusal
 /// means "not launched" only for typed pre-admission rejections of this start.

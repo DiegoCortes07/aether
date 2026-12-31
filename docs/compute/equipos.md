@@ -61,9 +61,12 @@ probes and grants its accounts at once. See [vm-installer.md](vm-installer.md). 
 
 ## Operations
 
-- `/equipos` or `/equipos listar`: list local machines and state.
-- `/equipos <alias>` or `/equipos ver <alias>`: show trust, pin, probe facts,
-  remote project declarations, role and local grants.
+- `/equipos` or `/equipos listar`: list local machines and state, with the last
+  known specs and use of each one and how old they are. It asks nobody; `/nube`
+  [asks now](ask.md#cómo-está-la-máquina).
+- `/equipos <alias>` or `/equipos ver <alias>`: show the same for one account,
+  plus trust, pin, probe facts, remote project declarations, role and local
+  grants.
 - `/equipos preparar <alias> <build|agent>`: render an offline policy preview
   for the selected project. Placeholders are intentionally not ready to use;
   the operator must manually provision and review the separate account.

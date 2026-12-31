@@ -1907,7 +1907,18 @@ fn a_recommendation_is_explained_in_the_launch_choice_not_in_the_conversation() 
 
 fn chosen(effort: Option<&str>, profile: Option<&str>, task: &str) -> crate::aether::ChosenLaunch {
     crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "antigravity/gemini-4-neon".into(),
-        effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), task: task.into(), purpose: task.into() }
+        effort: effort.map(str::to_owned), mode: None, profile: profile.map(str::to_owned), task: task.into(), purpose: task.into() }
+}
+
+#[test]
+fn the_launch_card_keeps_the_mode_separate_from_the_level() {
+    let mut log = Log::default();
+    log.push(Entry::Choice(crate::aether::ChosenLaunch {
+        agent: "Claude Code".into(), model: "claude-opus-5-6".into(), mode: Some(aether_run::agent::LaunchMode::Ultracode),
+        ..chosen(Some("high"), None, "revisar")
+    }));
+    let text = plain(&window(&log, 100, usize::MAX, 0)).join("\n");
+    assert!(text.contains("Modelo   claude-opus-5-6 · alto") && text.contains("Modo     /ultracode"), "{text}");
 }
 
 #[test]

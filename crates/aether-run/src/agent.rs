@@ -18,6 +18,41 @@ pub const PROFILE_ANTIGRAVITY: &str = "agy";
 pub const PROFILE_OPENCODE: &str = "opencode";
 pub const PROFILE_GENTLE_SHELL: &str = "gentle-shell";
 
+/// A dispatch choice independent of the model and its reasoning level, shared by local and VM launches.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchMode {
+    Swarm,
+    Ultracode,
+}
+
+impl LaunchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Swarm => "swarm",
+            Self::Ultracode => "ultracode",
+        }
+    }
+
+    pub fn validate(self, profile: &str) -> Result<(), String> {
+        match (self, profile) {
+            (Self::Swarm, PROFILE_ANTIGRAVITY) | (Self::Ultracode, PROFILE_CLAUDE) => Ok(()),
+            _ => Err("unsupported launch mode for this agent".into()),
+        }
+    }
+}
+
+/// The single prompt for an explicitly approved Antigravity swarm. A slash in the task can never replace the command.
+pub fn swarm_prompt(task: &str) -> String {
+    let mut body = task.trim_start();
+    loop {
+        let (word, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+        if !word.eq_ignore_ascii_case("/swarm") { break; }
+        body = rest.trim_start();
+    }
+    format!("/swarm {body}")
+}
+
 /// Every agent a node can run, with the same ids Aether uses on the PC: id, name shown to the user, recipe name and
 /// the command the approval describes. The node adds the fixed flags of each one.
 const PROFILES: [(&str, &str, &str, [&str; 2]); 5] = [
@@ -55,6 +90,8 @@ pub const MAX_SPEC_BYTES: usize = MAX_SUMMARY_BYTES + 64 * 1024 + 2 * MAX_HANDOF
 pub const HANDOFF_CAPABILITY: &str = "agent_handoff";
 /// What a node announces when it applies per-run model and effort overrides (`AgentSpec::model`, `AgentSpec::effort`).
 pub const OPTIONS_CAPABILITY: &str = "agent_launch_options";
+/// The node applies the approved, provider-specific launch mode.
+pub const MODE_CAPABILITY: &str = "agent_launch_mode";
 const MAX_MODEL_BYTES: usize = 100;
 const MAX_EFFORT_BYTES: usize = 64;
 /// What an agent node announces when it supports multiple concurrent agent runs on the same account.
@@ -84,6 +121,9 @@ pub struct AgentSpec {
     /// Optional reasoning effort for this run. Omitted when None to preserve v1 wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Explicit dispatch mode. Omission preserves the bytes approved for ordinary v1 launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<LaunchMode>,
 }
 
 fn is_false(flag: &bool) -> bool { !*flag }
@@ -156,6 +196,7 @@ impl AgentSpec {
             repair: false,
             model: None,
             effort: None,
+            mode: None,
         })
     }
 
@@ -182,7 +223,17 @@ impl AgentSpec {
     /// Sets the reasoning effort for this run.
     pub fn with_effort(mut self, effort: &str) -> Result<Self, String> {
         validate_effort(&self.profile, effort)?;
+        if self.repair && self.profile == PROFILE_CLAUDE && effort == LaunchMode::Ultracode.as_str() {
+            return Err("agent repair cannot request a launch mode".into());
+        }
         self.effort = Some(effort.into());
+        Ok(self)
+    }
+
+    pub fn with_mode(mut self, mode: LaunchMode) -> Result<Self, String> {
+        mode.validate(&self.profile)?;
+        if self.repair { return Err("agent repair cannot request a launch mode".into()); }
+        self.mode = Some(mode);
         Ok(self)
     }
 
@@ -209,6 +260,7 @@ impl AgentSpec {
         if self.repair { expected = expected.with_repair(true); }
         if let Some(model) = &self.model { expected = expected.with_model(model)?; }
         if let Some(effort) = &self.effort { expected = expected.with_effort(effort)?; }
+        if let Some(mode) = self.mode { expected = expected.with_mode(mode)?; }
         // Keep the admission and construction contracts identical, including
         // every new field added to the run type (owner, epoch, idle policy...).
         if self != &expected {
@@ -496,6 +548,48 @@ mod tests {
         assert!(opencode.clone().with_model("openai/gpt-6.3-astra").is_ok());
         assert!(opencode.clone().with_model("gpt-6.3-astra").is_err());
         assert!(opencode.with_effort("high").is_err());
+    }
+
+    #[test]
+    fn dispatch_mode_is_opt_in_profile_specific_and_bound_to_the_approved_bytes() {
+        for profile in profiles() {
+            let base = AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40), "lab", profile, "Fix it", 9_000_000).unwrap();
+            let bytes = serde_json::to_vec(&base).unwrap();
+            assert!(serde_json::to_value(&base).unwrap().get("mode").is_none());
+            for mode in [LaunchMode::Swarm, LaunchMode::Ultracode] {
+                let mut raw = serde_json::to_value(&base).unwrap();
+                raw["mode"] = mode.as_str().into();
+                let allowed = matches!((profile, mode), ("agy", LaunchMode::Swarm) | ("claude", LaunchMode::Ultracode));
+                let chosen = base.clone().with_mode(mode);
+                assert_eq!(chosen.is_ok(), allowed);
+                assert_eq!(AgentSpec::parse(&serde_json::to_vec(&raw).unwrap()).is_ok(), allowed);
+                if let Ok(chosen) = chosen {
+                    assert_eq!(serde_json::to_value(&chosen).unwrap(), raw);
+                    let frozen = serde_json::to_vec(&chosen).unwrap();
+                    let approval = chosen.approval(&frozen, 8_000_000).unwrap();
+                    let binding = chosen.approval_binding().unwrap();
+                    assert!(approval.matches(&frozen, &binding, 7_000_000));
+                    assert!(!approval.matches(&bytes, &binding, 7_000_000));
+                    assert!(chosen.with_repair(true).validate().is_err());
+                    assert!(base.clone().with_repair(true).with_mode(mode).is_err());
+                }
+            }
+            let mut raw = serde_json::to_value(&base).unwrap();
+            raw["mode"] = "/other".into();
+            assert!(AgentSpec::parse(&serde_json::to_vec(&raw).unwrap()).is_err());
+            if profile == PROFILE_CLAUDE {
+                assert!(base.with_repair(true).with_effort("ultracode").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn swarm_has_one_fixed_command_followed_by_the_task() {
+        for task in ["Fix it", "/swarm Fix it", " /Swarm   /swarm Fix it"] {
+            assert_eq!(swarm_prompt(task), "/swarm Fix it");
+        }
+        assert_eq!(swarm_prompt("/swarmers"), "/swarm /swarmers");
+        assert_eq!(swarm_prompt("/other task"), "/swarm /other task");
     }
 
     #[test]

@@ -213,6 +213,13 @@ impl Store {
         Self::lookup_in(&self.conn, project, prefix)
     }
 
+    /// A radar selection has a full run ID, not a prefix or a trusted project path.
+    pub(super) fn exact_run(&self, id: &str) -> Result<Record, String> {
+        let mut query = self.conn.prepare(&format!("{SELECT} WHERE r.run_id=?1")).map_err(error)?;
+        let mut rows = query.query([id]).map_err(error)?;
+        Record::decode(rows.next().map_err(error)?.ok_or(INVALID)?)
+    }
+
     /// Use the same record/receipt validation inside an existing claim transaction.
     pub(super) fn lookup_in(db: &Connection, project: &str, prefix: &str) -> Result<Record, String> {
         if !(8..=32).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {

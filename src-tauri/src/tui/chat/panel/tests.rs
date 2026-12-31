@@ -5398,6 +5398,7 @@ fn late_background_notice_preserves_streaming_draft_and_launch_echo_in_visible_c
         program: "Claude Code".into(),
         chosen_model: Some("claude-opus-5-5".into()),
         chosen_effort: Some("high".into()),
+        chosen_mode: None,
         observed_model: None,
         observed_effort: None,
         phase: aether::mission_card::Phase::Launched,

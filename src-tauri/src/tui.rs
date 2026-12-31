@@ -637,16 +637,27 @@ impl Board {
         self.hosted.iter().find(|s| radar::host_row_id(s) == id)
     }
 
-    /// A job can be on the radar before it has a hosted view. Capture this selection
-    /// now, so a refresh or a second job with the same name cannot redirect the open.
+    /// A job can be on the radar before it has a hosted view. Use the exact same
+    /// identity for its terminal and handoff, even when two agents have the same name.
+    fn selected_cloud_tab(&self) -> Option<crate::aether::compute::CloudTab> {
+        let id = self.selected_session()?;
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        let (run, agent, machine) = if let Some(source) = row.source.as_deref() {
+            radar::cloud_identity(id, source)?
+        } else {
+            // Before the first activity event the only identity is the linked host terminal.
+            let host = self.selected_terminal()?;
+            radar::cloud_host(host)?;
+            let (agent, machine) = host.title.split_once(" @")?;
+            (id.strip_prefix("cloud-")?, agent, machine)
+        };
+        Some(crate::aether::compute::CloudTab {
+            agent: agent.into(), machine: machine.into(), root: self.row_folder(row)?.into(), run: run.into(),
+        })
+    }
+
     fn open_cloud_row(&mut self, panel: &mut Panel) {
-        let tab = self.selected_session().and_then(|id| self.rows.iter().find(|row| row.id == id)).and_then(|row| {
-            let (run, agent, machine) = radar::cloud_identity(&row.id, row.source.as_deref()?)?;
-            Some(crate::aether::compute::CloudTab {
-                agent: agent.into(), machine: machine.into(), root: self.row_folder(row)?.into(), run: run.into(),
-            })
-        });
-        let Some(tab) = tab else { return panel.tell(no_terminal()); };
+        let Some(tab) = self.selected_cloud_tab() else { return panel.tell(no_terminal()); };
         match panel.cloud_picker(Some(tab.clone())) {
             Ok(reply) => self.manage = Some(picker::Manage::New(picker::Launcher::opening(tab, reply))),
             Err(why) => panel.tell(why),
@@ -2346,7 +2357,7 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
 }
 
 /// `h` on the radar (rule 21): a sheet (`handoff`) shows what AETHER sent the selected agent (`Aether::sent_request`: its
-/// mission's handoff, else the task it typed), found by its host terminal or by the handoff its first prompt points to;
+/// mission's handoff, else the task it typed), found by its exact cloud run, host terminal or first prompt;
 /// otherwise the chat says why there is nothing to show.
 fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> bool {
     let Some(panel) = panel else { return false };
@@ -2354,8 +2365,15 @@ fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> 
         panel.tell(NO_SESSION_HANDOFF.to_owned());
         return true;
     };
-    let hosted = board.selected_terminal().map(|s| s.id.clone());
-    match panel.sent_request(hosted.as_deref(), board.first_prompt(session)) {
+    let request = if let Some(tab) = board.selected_cloud_tab() {
+        panel.cloud_handoff(&tab)
+    } else if session.starts_with("cloud-") {
+        Err("No se pudo identificar el encargo de esta máquina virtual.".into())
+    } else {
+        let hosted = board.selected_terminal().map(|s| s.id.as_str());
+        panel.sent_request(hosted, board.first_prompt(session))
+    };
+    match request {
         Ok(sent) => {
             let who = board.rows.iter().find(|row| row.id == session).map(|row| handoff::Who {
                 agent: row.agent.clone(),
@@ -3151,7 +3169,10 @@ where
             }
             Some(Event::Key(key)) if key.kind == KeyEventKind::Release => {}
             Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
-            Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => watch.look(crate::collector::now_ms()),
+            Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => {
+                watch.look(crate::collector::now_ms());
+                quota::fleet::touch(crate::collector::now_ms());
+            }
             _ => {}
         }
         if matches!(&event, Some(Event::Key(key)) if key.kind != KeyEventKind::Release)
@@ -3405,6 +3426,9 @@ where
                 }
                 #[cfg(all(test, windows))]
                 let tick = perf::hosted_latency::timer("periodic");
+                let size = terminal.size().map_err(io::Error::other)?;
+                let screen = screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom));
+                quota::fleet::on_screen(corner_shown(live_screen(screen, panel.as_ref()), &state));
                 let now = if due { hud() } else { shown.clone() };
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 let panels = pace.sync(&mut board, &mut mirror) || groups;
@@ -3564,6 +3588,16 @@ where
                 && state.modal.is_none() && state.secret.is_none() && !board.window_open()
                 && panel.is_some() && attached.is_none() => {
                 state.inspector = state.inspector.next();
+                selection = None;
+                Action::Redraw
+            }
+            // The corner of the quotas shows the machines instead, or the quotas again.
+            Some(Event::Key(key)) if key.code == KeyCode::F(8) && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+                && state.modal.is_none() && state.secret.is_none() && !board.window_open() && attached.is_none() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, None), panel.as_ref());
+                turn_corner(!quota::fleet::showing(), screen, &mut state, panel.as_mut());
+                shown = hud();
                 selection = None;
                 Action::Redraw
             }
@@ -3877,6 +3911,9 @@ where
                             && !(c.sheet_open() && p.detail.contains(at)))
                             .and_then(|c| agents_drawn(Rect::new(0, 0, size.width, size.height), &p, c)
                                 .into_iter().find(|(rect, _)| rect.contains(at)).map(|(_, id)| id));
+                        let corner = (!reply_action && corner_shown(screen, &state) && !board.inbox.is_open()
+                            && !board.content().is_some_and(|c| c.sheet_open() && p.detail.contains(at)))
+                            .then(|| corner_click(Rect::new(0, 0, size.width, size.height), &p, at)).flatten();
                         let question = transcript.filter(|area| area.contains(at) && !reply_action
                             && state.inspector == inspector::View::General && attached.is_none())
                             .and_then(|area| panel.question_host_at(panel.transcript_top() + usize::from(at.y - area.y), usize::from(at.x - area.x)));
@@ -3887,6 +3924,10 @@ where
                             } else {
                                 panel.tell_transient("No hay una pregunta única y vigente para esa misión. Revisa ! Bandeja.".into());
                             }
+                            Some(Action::Redraw)
+                        } else if let Some(machines) = corner {
+                            quota::fleet::show(machines);
+                            shown = hud();
                             Some(Action::Redraw)
                         } else if let Some(id) = satellite {
                             if board.reveal(&id) { board.rebuild(crate::collector::now_ms()); }
@@ -4209,6 +4250,7 @@ where
             // The filter of a launch choice (its families, its providers): it only narrows the rows, nothing is chosen.
             Action::ModalGroup(forward) => { picker.cycle_group(*forward); }
             Action::ModalChip(chip) => { picker.toggle_group(*chip); }
+            Action::ModalMode => { picker.toggle_mode(); }
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose | Action::ModalClose if picker.launch_id().is_some() => {
@@ -4451,15 +4493,13 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let Some(id) = picker.launch_id().map(str::to_owned) else { return };
     let id = id.as_str();
     match action {
-        // Enter chooses on the last step: the local model at once, or for Gentle Shell after its profile and model;
-        // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
+        // Only the last Enter can authorize a launch, and only for the facts the picker showed.
         Action::ModalChoose => {
             let was_location = picker.in_location_step();
             if let Some(chosen) = picker.launch_enter() {
-                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
                 match chosen.location {
-                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest),
-                    provider::Location::Local => panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts()),
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen, picker.cloud_launch_shown()),
+                    provider::Location::Local => panel.choose_launch(id, chosen, picker.launch_accepts()),
                 }
             } else if was_location && picker.chosen_location() == provider::Location::VirtualMachine {
                 panel.warm_cloud_launch(id, picker.launch_program());
@@ -4866,6 +4906,10 @@ fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
         }
         let block = match (title, label) {
             (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
+            (quota::TITLE, _) => {
+                let block = theme::panel(quota.title(), halo);
+                match quota::fleet::hint(quota.machines.is_some(), area.width) { Some(other) => block.title_top(other), None => block }
+            }
             _ => theme::panel(title, halo),
         };
         let inner = block.inner(area);
@@ -5134,11 +5178,51 @@ fn orbit_box(area: Rect) -> Rect {
     Rect::new(area.x + ((spare + 1) / 2).min(spare), area.y, width, area.height.min(universe::orbit::ROWS + 1))
 }
 
+/// The row of the right column `area` with the names of what its corner can show, `CUOTAS` and `EQUIPOS`
+/// (`quota::fleet::tabs`), over whichever is on screen. Where they are drawn and where a click on them is.
+fn corner_names(area: Rect) -> Option<Rect> {
+    (area.height > RIGHT_QUOTAS_AT)
+        .then(|| Rect::new(area.x + RIGHT_INSET.min(area.width), area.y + RIGHT_QUOTAS_AT - 1, area.width.saturating_sub(2 * RIGHT_INSET), 1))
+}
+
+/// Whether the screen shows the corner of the quotas at all: a folded column, concentration, an attached terminal and
+/// the inspector (F4) leave it out. While they do, no machine is asked.
+fn corner_shown(screen: Screen, state: &State) -> bool {
+    matches!(screen, Screen::Panels(p) if !p.quota.is_empty() && !corner_covered(&p, state))
+}
+
+/// The inspector takes the right column when there is one.
+fn corner_covered(p: &layout::Panels, state: &State) -> bool {
+    state.inspector != inspector::View::General && layout::is_rail(p) && p.quota.height > 1
+}
+
+/// What a click at `at` asks of the corner, if it is on its names: true for the machines. The title of the classic
+/// panel, which has room for one name, changes to the other one.
+fn corner_click(area: Rect, p: &layout::Panels, at: Position) -> Option<bool> {
+    if !layout::is_rail(p) {
+        return Rect { height: p.quota.height.min(1), ..p.quota }.contains(at).then(|| !quota::fleet::showing());
+    }
+    let names = if designs::drawn(area).is_some() { designs::corner_names(area, p) } else { corner_names(p.quota) }?;
+    names.contains(at).then(|| quota::fleet::tab_at(at.x - names.x)).flatten()
+}
+
+/// Puts the machines or the quotas in their corner (F8), or says where the corner went.
+fn turn_corner(machines: bool, screen: Screen, state: &mut State, panel: Option<&mut Panel>) {
+    // Whoever asks for one of them wants to see it, not the inspector over it.
+    if matches!(screen, Screen::Panels(p) if corner_covered(&p, state)) { state.inspector = inspector::View::General; }
+    if corner_shown(screen, state) {
+        quota::fleet::show(machines);
+    } else if let Some(panel) = panel {
+        panel.tell_transient("Las cuotas y los equipos no se ven ahora: muestra la columna derecha con Alt+], o sal de concentración con F7.".into());
+    }
+}
+
 /// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, centred
 /// (`orbit_box`), the row of its ornaments under it (`/planet`; blank by default), what the selection says
-/// (`orbit_caption`) and the quotas as thin bars (`Quota::rail_lines`). On a screen without that column (`area` one
-/// row high, over the chat, S14) the quotas are one line of numbers instead. The moons of the orbit (S12) are the
-/// rail's sessions. Each has a fixed click target; only its state marker and colour change as it works.
+/// (`orbit_caption`) and the quotas as thin bars (`Quota::rail_lines`), or the person's machines in their place (F8). On
+/// a screen without that column (`area` one row high, over the chat, S14) either of them is one line of numbers instead.
+/// The moons of the orbit (S12) are the rail's sessions. Each has a fixed click target; only its state marker and colour
+/// change as it works.
 fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, panel: Option<&Panel>) {
     let live = panel.and_then(|p| p.live_test.progress());
     if area.is_empty() {
@@ -5162,15 +5246,17 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     for (y, line) in caption_rows.zip(caption) {
         frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), Rect::new(area.x, y, area.width, 1));
     }
-    if area.height > RIGHT_QUOTAS_AT {
-        let width = area.width.saturating_sub(2 * RIGHT_INSET);
-        frame.render_widget(Paragraph::new("CUOTAS").style(Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
-            Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT - 1, width, 1));
-        let lines = quota.rail_lines(usize::from(width));
+    if let Some(names) = corner_names(area) {
+        let (width, height) = (names.width, area.height - RIGHT_QUOTAS_AT);
+        frame.render_widget(Paragraph::new(quota::fleet::tabs(quota.machines.is_some(), usize::from(width))), names);
+        let lines = match &quota.machines {
+            Some(machines) => machines.column(usize::from(width), usize::from(height)),
+            None => quota.rail_lines(usize::from(width)),
+        };
         let quota_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
+        frame.render_widget(Paragraph::new(lines), Rect::new(names.x, names.y + 1, width, height));
         // Leave the orbit and quota bars intact, and only occupy unused rows.
-        render_monitor(frame, area, area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows));
+        render_monitor(frame, area, height.saturating_sub(quota_rows));
     }
 }
 
@@ -5331,7 +5417,8 @@ fn the_orbit_column_says_only_what_was_observed_and_never_a_placeholder() {
     for gone in ["ÓRBITA", "PROYECTO", "ACTIVIDAD", "sin proyecto", "sin datos", "activa", "atención", "Aether"] {
         assert!(!visible.contains(gone), "{gone} is on screen:\n{visible}");
     }
-    assert_eq!(rows[usize::from(RIGHT_QUOTAS_AT) - 1].trim(), "CUOTAS");
+    let names = rows[usize::from(RIGHT_QUOTAS_AT) - 1].trim();
+    assert!(names.starts_with("CUOTAS  EQUIPOS ") && names.ends_with(" F8"), "{names:?}");
     assert!(rows[usize::from(universe::orbit::ROWS)..usize::from(RIGHT_QUOTAS_AT) - 1].iter().all(|row| row.trim().is_empty()), "{visible}");
     // A session selected, at work, and another that waits: its project, and the counts with the marks of the rail.
     let content = Content { tree: vec![orbit_session("working")], selected: Some(0), observed: true, stats: hud::Stats { sessions: 2, working: 1, alerts: 1, unread: 0 }, ..Content::default() };

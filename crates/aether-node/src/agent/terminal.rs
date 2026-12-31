@@ -35,10 +35,10 @@ fn entry(state: &str, run: &str, digest: &str) -> Result<(), String> {
     let node = current()?;
     let now = crate::clock_ms().ok_or("clock unavailable")?;
     crate::gate::authorize_state(&node.root, "attach", now, Some(state), Some(now))?;
-    let (status, _) = node.checked_terminal(run, digest)?;
+    let (status, spec) = node.checked_terminal(run, digest)?;
     unsafe { libc::tcflush(0, libc::TCIFLUSH); }
     let visit = if status.state == "attended" { status.visit } else {
-        let Some(visit) = watch(&node, run, digest)? else { return Ok(()) };
+        let Some(visit) = watch(&node, run, digest, &spec.profile)? else { return Ok(()) };
         start(&node, run, digest, visit)?;
         visit
     };
@@ -94,6 +94,13 @@ fn read_failed_page(
 }
 
 impl Viewer {
+    fn open(dir: &std::path::Path, profile: &str) -> Self {
+        // A single Claude tool result can exceed the entire near-live lookback.
+        // Read retained events through the same bounded, sanitized pages as live output.
+        let cursor = if profile == aether_run::agent::PROFILE_CLAUDE { 0 } else { view::tail_cursor(dir) };
+        Self { cursor, ..Self::default() }
+    }
+
     fn observed_failure(&self, status: &StatusRecord) -> bool {
         self.observed == Some(status.visit) && status.state == "ended" && status.reason.as_deref() == Some("agent_failed")
     }
@@ -153,10 +160,10 @@ impl Viewer {
 }
 
 /// Canonical input and ISIG still belong to the SSH terminal. Ctrl+C stops only this view.
-fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
+fn watch(node: &AgentNode, run: &str, digest: &str, profile: &str) -> Result<Option<u64>, String> {
     let dir = node.run_dir(run, 1);
     let log = dir.join("agent.log");
-    let mut viewer = Viewer { cursor: view::tail_cursor(&dir), ..Viewer::default() };
+    let mut viewer = Viewer::open(&dir, profile);
     let mut last = String::new();
     let mut out = io::stdout();
     let closed = |_| "viewer closed";
@@ -243,7 +250,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
     let id = programs::session(&spec.profile, &dir.join("agent.log"))?;
     if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
     // Validate the mounts before interrupting the worker. Rebuild them at the launch fence.
-    programs::interactive(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &dir.join("checkout"), &id)?;
+    programs::interactive(&spec, &program, &node.root, &dir.join("checkout"), &id)?;
     reserve(&node, run, digest, visit, Path::new(&home()))?;
     let previous = unit_name(run, 1);
     let _ = manager_command("/usr/bin/systemctl", &["--user", "stop", &previous], 10);
@@ -256,7 +263,7 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         let (latest, _) = fresh.checked_terminal(run, digest)?;
         if latest.state != "attended" || latest.visit != visit { return Err("visit stopped".into()); }
         programs::prepare_home(Path::new(&home()), &spec.profile, &program, true)?;
-        let command = programs::interactive(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &dir.join("checkout"), &id)?;
+        let command = programs::interactive(&spec, &program, &node.root, &dir.join("checkout"), &id)?;
         pty::serve_guarded(command, &socket(run, visit), fence)
     })();
     finish(&node, run, digest, visit, result.as_ref().ok().copied())?;

@@ -27,6 +27,9 @@
 //! the reset time shortens to `↻ <time>`, then «restante» goes, then the reset time; below `BAR_MIN` cells the bar goes
 //! too and, as a last resort, the text is cut with «…». A panel too short for the full layout (header, one row per
 //! window) falls back to one row per provider with all its windows side by side.
+//!
+//! The same corner of the screen can show the person's machines instead (`fleet`, F8): the panel then keeps its
+//! readings and draws `Quota::machines`.
 use super::theme;
 use crate::assistant::registry;
 use crate::deepseek_balance::Report;
@@ -39,6 +42,7 @@ use ratatui::text::{Line, Span};
 
 #[cfg(test)]
 mod tests;
+pub(super) mod fleet;
 pub(super) mod shown;
 
 pub(super) const TITLE: &str = "Cuotas";
@@ -73,6 +77,8 @@ const ELLIPSIS: &str = "…";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Quota {
     pub(super) entries: Vec<Entry>,
+    /// The machines of the person, while the corner shows them instead of the quotas (`fleet`).
+    pub(super) machines: Option<fleet::Fleet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,6 +372,18 @@ impl Quota {
         self
     }
 
+    /// The same panel with the machines in the place of the quotas, when that is what the person chose to see (`fleet`).
+    /// The readings stay: the quotas that run low are said elsewhere too.
+    pub(super) fn with_machines(mut self, machines: Option<fleet::Fleet>) -> Self {
+        self.machines = machines;
+        self
+    }
+
+    /// What the panel is called while it shows this.
+    pub(super) fn title(&self) -> &'static str {
+        if self.machines.is_some() { fleet::TITLE } else { TITLE }
+    }
+
     fn batteries(&self) -> impl Iterator<Item = &Battery> {
         self.entries.iter().flat_map(|e| match &e.body {
             Body::Windows(batteries) => batteries.as_slice(),
@@ -395,6 +413,7 @@ impl Quota {
     /// The panel rows for an inner `width`×`height`. Full layout (a header and one row per window, blank rows between
     /// providers when they fit) when it fits `height`, otherwise one compact row per provider (three rows).
     pub(super) fn lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+        if let Some(machines) = &self.machines { return machines.column(width, height); }
         let columns = self.columns(width.saturating_sub(1));
         // The providers with nothing to say share the last row; the others keep their block, in the panel's order.
         let (quiet, loud): (Vec<&Entry>, Vec<&Entry>) = self.entries.iter().partition(|e| e.body == Body::Missing { reason: None });
@@ -545,7 +564,7 @@ pub(super) fn quota_model(usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus
             }
         })
         .collect();
-    Quota { entries }
+    Quota { entries, machines: None }
 }
 
 impl Battery {
@@ -1267,6 +1286,7 @@ impl Quota {
     /// and what is left of each window, with as many reset clocks as fit, or its money; providers with no reading
     /// are left out. At the right of `width` cells, cut from the left if the percentages alone do not fit.
     pub(super) fn rail_line(&self, width: usize) -> Line<'static> {
+        if let Some(machines) = &self.machines { return machines.line(width); }
         let mut spans = self.rail_summary(std::iter::empty());
         let space = span_cells(&spans);
         if let Some(room) = width.checked_sub(space).filter(|room| *room > 0) {

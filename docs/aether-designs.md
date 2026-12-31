@@ -43,6 +43,7 @@ Con menos espacio, la pantalla se dibuja con Riel y, por debajo de 100 columnas,
 - **«Listo para unir».** La misión llegó a su última etapa y el agente ya no trabaja. No une nada: la integración la pides tú.
 - **Cuotas en Órbita.** Bajo el planeta se ve el plan, si se conoce, y una fila por ventana informada: por ejemplo, `5h` y `Sem` (semana). Cada barra indica cuánto queda y muestra el reinicio cuando se conoce. Por debajo del 25 % pasa a ámbar y por debajo del 10 %, a rojo. Si faltan filas, `/usage` abre el informe completo.
 - **Cuotas en Horizonte y Colonia.** Cada proveedor muestra la ventana con menos saldo. El color también avisa si el consumo va demasiado rápido. Una lectura ausente nunca se representa como una cuota agotada.
+- **Equipos en el sitio de las cuotas.** Con **F8**: tarjetas con barras bajo el planeta en Órbita, el estado, la CPU y la RAM de cada uno en la línea de Horizonte, y un armario por equipo en Colonia, con tres columnas de luz (CPU, memoria y disco) y una lámpara con el color de su estado. Aquí las barras son lo que está en uso. Véase [qué muestra y cuándo pregunta](compute/ask.md#verlo-en-pantalla).
 - **La luz de Horizonte.** Más fuerte mientras Aether trabaja; el sol avanza con los pasos terminados del plan en curso. Si Aether espera tu respuesta, baja.
 - **Agentes en actividad.** Las lunas de Riel y Órbita, las luces de Horizonte y las mascotas de Colonia se mantienen en su sitio mientras trabajan. Consulta el indicador de estado de cada agente en la lista.
 
@@ -54,6 +55,7 @@ Son los mismos atajos de [Riel](aether-tui.md). Lo propio de los diseños:
 - Un clic en una luna, en un nombre de la línea de Horizonte o en una cúpula abre su ficha, como las lunas de Riel. Desde la lista, **Enter** abre su terminal alojada.
 - **F7** deja solo el chat y el compositor en los tres.
 - **F4** abre el inspector: en la columna derecha en Órbita, sobre el chat en los otros dos.
+- **F8** cambia las cuotas por tus equipos en los tres. En Órbita también sirve un clic en **CUOTAS** o **EQUIPOS**.
 - Las ayudas de teclas salen cuando no estás escribiendo. El motor, el esfuerzo, adjuntar y el modo siguen bajo el compositor, y se pulsan igual.
 
 ## Límites

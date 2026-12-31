@@ -137,7 +137,7 @@ impl Aether {
         for Waiting { call, slug, agent, place, brief, own } in waiting(backlog) {
             let options = match own {
                 Some(own) => own,
-                None if agent == program => LaunchOptions { model: launch.model.clone(), effort: launch.effort.clone(), profile: launch.profile.clone(), ..LaunchOptions::default() },
+                None if agent == program => LaunchOptions { model: launch.model.clone(), effort: launch.effort.clone(), mode: launch.mode, profile: launch.profile.clone(), ..LaunchOptions::default() },
                 // Another agent without a model of its own: the user chooses it.
                 None => continue,
             };
@@ -167,13 +167,13 @@ impl Aether {
     pub(super) fn accept_listed(&self, listed: &Listed) -> Option<(String, bool)> {
         let selection = match self.pending.lock().unwrap().as_ref()? {
             Pending::Selection(s) => Some(s.id().to_owned()),
-            Pending::Op { op: Op::Dispatch(_) | Op::Delegate(_), .. } => None,
+            Pending::Op { op: Op::Dispatch(_) | Op::Delegate(_), .. } if listed.launch.mode.is_none() => None,
             _ => return None,
         };
         if let Some(id) = selection {
             let or_none = |value: &Option<String>| value.clone().unwrap_or_default();
             let (effort, profile) = (or_none(&listed.launch.effort), or_none(&listed.launch.profile));
-            self.choose_launch_held(&id, None, &or_none(&listed.launch.model), Some(&effort), Some(&profile)).ok()?;
+            self.choose_launch_held(&id, None, &or_none(&listed.launch.model), Some(&effort), Some(&profile), listed.launch.mode).ok()?;
         }
         let covered = |op: &Op| match op { Op::Dispatch(_) => true, Op::Delegate(d) => d.checkpoint.is_none(), _ => false };
         let pending = {

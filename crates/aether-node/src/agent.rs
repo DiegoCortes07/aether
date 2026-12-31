@@ -152,17 +152,19 @@ enum Request {
     Answer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "sources")]
     Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
+    #[serde(rename = "usage")]
+    Usage { v: u8, rid: u64 },
 }
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
-        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
+        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } | Self::Usage { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
-        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
+        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } | Self::Usage { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -196,8 +198,8 @@ impl AgentNode {
             "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
             aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
-            aether_run::agent::CONCURRENCY_CAPABILITY,
-            aether_run::deliver::REPAIR_CAPABILITY];
+            aether_run::agent::MODE_CAPABILITY, aether_run::agent::CONCURRENCY_CAPABILITY,
+            aether_run::deliver::REPAIR_CAPABILITY, aether_run::usage::CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -228,6 +230,7 @@ impl AgentNode {
                 }),
                 Err(_) => failure(rid, "denied", "state_changed"),
             },
+            Request::Usage { .. } => super::usage::reply(rid, &self.policy.machine, &self.root),
             Request::Probe { .. } => {
                 // An agent that does not answer, or is not the approved version, is not offered.
                 // Probe every configured CLI concurrently so a slow tool (e.g. gentle-shell) does not serialize the rest.
@@ -752,7 +755,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         // key inherited from the initiating client. Auth stays on the trusted VM.
         let logs = launch::Logs::create(&dir).map_err(|_| "agent log unavailable")?;
         // Validate the checkout and all mount paths before running the version probe.
-        programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout)?;
+        programs::command(&spec, &program, &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
         Ok((logs, program))
     })();
@@ -791,7 +794,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         }
     }
     let prepared = programs::prepare_home(Path::new(&home()), &spec.profile, &program, false)
-        .and_then(|()| programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout));
+        .and_then(|()| programs::command(&spec, &program, &node.root, &checkout));
     let mut command = match prepared {
         Ok(command) => command,
         Err(_) => {
@@ -818,7 +821,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
-        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref(), spec.repair)).is_ok()
+        budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec)).is_ok()
     });
     drop(guard);
     let outcome = if delivered {

@@ -5,6 +5,7 @@
 use super::base64;
 use super::sys::retry_while_text_busy;
 use super::protocol::{self, ExpectedOwner, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
+use aether_run::agent::LaunchMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -327,6 +328,9 @@ impl TerminalClient {
     /// versioned v2 host with a nonempty build identity, and are sent on that same connection. A host of another build
     /// that advertises the needed features is used too; an older busy host gets the launch adapted instead of refused.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
+        if let Some(mode) = options.mode {
+            mode.validate(program).map_err(|_| TermError::launch_unsupported())?;
+        }
         // The assistant's resume adapter comes through here even with no options.
         // Only Compute uses spawn_resume directly with the internal cloud program.
         if program == protocol::PROGRAM_CLOUD {
@@ -370,13 +374,11 @@ impl TerminalClient {
         // and keeps the old refusal; an unsupported shared Cargo target returns host_stale so with_shared_cargo retries.
         for _ in 0..2 {
             let conn = self.inner.ensure_launch_host(|caps| {
-                (options.permissions.is_none() || caps.supports(protocol::HOST_FEATURE_PERMISSIONS))
+                hard_launch_blocker(program, options, caps).is_none()
                     && (!options.shared_cargo_target || caps.supports(protocol::HOST_FEATURE_SHARED_CARGO))
             })?;
             let caps = Capabilities::from_conn(&conn);
-            if options.permissions.is_some() && !caps.supports(protocol::HOST_FEATURE_PERMISSIONS) {
-                return Err(TermError::host_stale());
-            }
+            if let Some(err) = hard_launch_blocker(program, options, &caps) { return Err(err); }
             let mut effective = options.clone();
             if effective.mission_web.is_some() && !caps.supports(protocol::HOST_FEATURE_MISSION_WEB) {
                 effective.mission_web = None;
@@ -529,6 +531,9 @@ fn features_from(result: &Value) -> Option<Vec<String>> {
 /// Why this host cannot take a launch that must not be degraded: OpenCode needs an advertised feature, Gentle Shell
 /// choices need its handoff, and a resume with a permission mode cannot run on a host that would ignore it.
 fn hard_launch_blocker(program: &str, options: &protocol::LaunchOptions, caps: &Capabilities) -> Option<TermError> {
+    if options.ultracode_effort().is_some() && !caps.supports(protocol::HOST_FEATURE_ULTRACODE_EFFORT) {
+        return Some(TermError::host_stale());
+    }
     if program == protocol::PROGRAM_OPENCODE && !caps.supports(protocol::HOST_FEATURE_OPENCODE) {
         return Some(TermError::host_build_mismatch());
     }
@@ -913,6 +918,14 @@ fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&
     for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref()), ("profile", options.profile.as_deref()), ("permissions", options.permissions.as_deref())] {
         if let Some(value) = value {
             fields[name] = json!(value);
+        }
+    }
+    if let Some(LaunchMode::Ultracode) = options.mode {
+        // Without an explicit level, v2 hosts already know how to apply the original effort spelling.
+        if options.ultracode_effort().is_some() {
+            fields["mode"] = json!(LaunchMode::Ultracode);
+        } else {
+            fields["effort"] = json!(LaunchMode::Ultracode.as_str());
         }
     }
     if options.shared_cargo_target {
@@ -1437,6 +1450,32 @@ mod tests {
         assert_eq!(err, TermError::host_stale());
         assert_eq!(host.ops(), ["hello", "shutdown"]);
         assert_eq!(launch_fields("claude", "C:\\w", None, Some("0123456789abcdef"), &options, 80, 24)["permissions"], "manual");
+    }
+
+    #[test]
+    fn the_host_must_support_the_chosen_ultracode_level_but_swarm_is_delivered_with_the_task() {
+        let options = protocol::LaunchOptions {
+            mode: Some(LaunchMode::Ultracode), effort: Some("low".into()), ..chosen(Some("claude-opus-5-6"), None)
+        };
+        let old = FakeHost::start(Some("another-build"), true);
+        let client = old.client();
+        assert_eq!(client.preflight_launch("claude", &options).unwrap_err(), TermError::host_stale());
+        assert_eq!(client.spawn_launch("claude", "C:\\w", None, None, &options, 80, 24).unwrap_err(), TermError::host_stale());
+        assert!(!old.ops().iter().any(|op| op == "spawn_launch"));
+
+        let host = FakeHost::start_advertising("newer-build", true, &[protocol::HOST_FEATURE_ULTRACODE_EFFORT]);
+        host.client().spawn_launch("claude", "C:\\w", None, None, &options, 80, 24).unwrap();
+        let request = host.requests().into_iter().find(|r| r["op"] == "spawn_launch").unwrap();
+        assert_eq!(protocol::LaunchOptions::from_request(&request).unwrap(), options);
+
+        let default_level = protocol::LaunchOptions { effort: None, ..options };
+        let fields = launch_fields("claude", "C:\\w", None, None, &default_level, 80, 24);
+        assert!(fields.get("mode").is_none());
+        assert_eq!(fields["effort"], "ultracode");
+        let swarm = protocol::LaunchOptions { mode: Some(LaunchMode::Swarm), ..chosen(Some("gemini-4-neon-low"), None) };
+        let fields = launch_fields("agy", "C:\\w", None, None, &swarm, 80, 24);
+        assert!(fields.get("mode").is_none() && fields.get("effort").is_none());
+        assert_eq!(fields["model"], "gemini-4-neon-low");
     }
 
     #[test]

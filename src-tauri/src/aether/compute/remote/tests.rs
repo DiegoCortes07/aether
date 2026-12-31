@@ -452,9 +452,9 @@ fn concurrent_agents_and_queued_builds_unlock_when_capabilities_are_recorded() {
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let runner = FixedHead(COMMIT);
     let repo = Checkout::new(&runner, &tmp.0);
-    let t1 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "First agent task", handoff: None, repair: false, model: None, effort: None };
-    let t2 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Second agent task", handoff: None, repair: false, model: None, effort: None };
-    let t3 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Other project task", handoff: None, repair: false, model: None, effort: None };
+    let t1 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "First agent task", handoff: None, repair: false, model: None, effort: None, mode: None };
+    let t2 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Second agent task", handoff: None, repair: false, model: None, effort: None, mode: None };
+    let t3 = Task { machine: "lab", profile: "codex", commit: COMMIT, summary: "Other project task", handoff: None, repair: false, model: None, effort: None, mode: None };
     let r1 = continuity::propose(&mut db, &repo, &project_a, &t1, 10).unwrap();
     let r2 = continuity::propose(&mut db, &repo, &project_a, &t2, 11).unwrap();
     let r3 = continuity::propose(&mut db, &repo, &project_b, &t3, 12).unwrap();

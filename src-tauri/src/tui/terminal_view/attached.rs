@@ -323,10 +323,22 @@ impl Attached {
         }
     }
 
-    /// Ctrl+↑ or Ctrl+↓ in the terminal: a wheel notch at the middle of the focused pane, so the key scrolls whatever the
-    /// wheel scrolls there. `None` for any other key, and where those two already have a use (the prefix, the history mode).
+    /// Page through a plain cloud observer locally. Interactive screens keep their own keys.
+    /// Ctrl+↑/↓ still act like a wheel notch at the middle of any focused pane.
     fn scroll_key(&mut self, key: KeyEvent) -> Option<Outcome> {
-        if key.modifiers != KeyModifiers::CONTROL || self.prefix || self.history_mode {
+        if self.prefix || self.history_mode {
+            return None;
+        }
+        if key.modifiers.is_empty() && self.current().program == crate::terminal::protocol::PROGRAM_CLOUD
+            && (key.code == KeyCode::PageUp || (self.current().scroll > 0 && matches!(key.code, KeyCode::PageDown | KeyCode::End)))
+        {
+            let plain = {
+                let term = self.current().term();
+                term.modes().mouse == 0 && !term.parser.screen().alternate_screen()
+            };
+            if plain { return Some(self.history_key(key)); }
+        }
+        if key.modifiers != KeyModifiers::CONTROL {
             return None;
         }
         let kind = match key.code {

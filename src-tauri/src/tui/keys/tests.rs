@@ -453,7 +453,8 @@ fn modal_table() {
         (key(K::Tab), Action::ModalGroup(true)),
         (KeyEvent::new(K::BackTab, M::SHIFT), Action::ModalGroup(false)),
         (key(K::BackTab), Action::ModalGroup(false)),
-        (ch('m'), Action::None),
+        (ch('m'), Action::ModalMode),
+        (ch('M'), Action::ModalMode),
         (ch(':'), Action::None),
     ];
     for (k, want) in rows {
@@ -461,6 +462,18 @@ fn modal_table() {
         assert_eq!(s.handle(k), want, "{k:?}");
         assert_eq!(s.modal, Some(Modal::Provider), "{k:?} keeps the modal open");
     }
+}
+
+#[test]
+fn the_mode_shortcut_is_text_during_a_search_and_inert_in_the_chat_effort_picker() {
+    let mut s = with_modal();
+    assert_eq!(s.handle(ch('/')), Action::Redraw);
+    assert_eq!(s.handle(ch('m')), Action::Redraw);
+    assert_eq!(s.modal_query(), Some("m"));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.handle(ch('m')), Action::ModalMode);
+    s.modal = Some(Modal::Effort);
+    assert_eq!(s.handle(ch('m')), Action::None);
 }
 
 #[test]

@@ -23,7 +23,8 @@
 //!    a click on any row of a sub-agent of the Subagentes list opens its sheet, and the wheel anywhere over the panel moves
 //!    the open window (the cursor of the list, the scroll of the others). The geometry is the frame's own (`detail::click`,
 //!    `detail::plan`). With no window open the wheel does nothing there; a project header's summary takes no click.
-//! 7. Cuotas, the HUD and the empty cells do nothing.
+//! 7. Cuotas, the HUD and the empty cells do nothing. The names over the quotas (`CUOTAS`, `EQUIPOS`, or the title of the
+//!    classic panel) change what is under them; the loop takes that click before these rules (`tui::corner_click`).
 //! 8. While the user types (`View::typing`) the wheel is the chat's wherever the pointer rests: over the input, the
 //!    suggestions, the radar or anything else. Only a modal and the detail window on screen keep it (rules 2 and 6).
 
@@ -97,6 +98,7 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
             Some(dir) => Action::ModalMove(dir),
             // A pending launch choice is only dropped by choosing or by Esc, never by a stray click beside the picker.
             None if !modal.contains(at) => if view.picker.launch_id().is_some() { Action::None } else { Action::ModalClose },
+            None if provider::mode_at(view.picker, modal, at) => Action::ModalMode,
             // A button of a launch choice's filter is above the rows, so a click is one or the other.
             None => provider::chip_at(view.picker, modal, at).map(Action::ModalChip)
                 .or_else(|| provider::row_at(view.picker, modal, at).map(Action::ModalPick)).unwrap_or(Action::None),

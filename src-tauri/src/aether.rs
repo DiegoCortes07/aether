@@ -2281,6 +2281,15 @@ const PROMPT_CHARS: usize = FIRST_TASK_CHARS;
 /// 2026-11-23: a 1,868-character research brief was refused at the old 800.
 const FIRST_TASK_CHARS: usize = crate::assistant::actions::MAX_PAYLOAD_CHARS;
 
+/// Reserve space for the paths the terminal will receive after launch, including the generated image names.
+fn first_message_size(task: &str, images: usize) -> usize {
+    let chars = task.chars().count();
+    if images == 0 { return chars; }
+    // <base>/<key>/aether-image-<N>-<8hex>.<ext> + [Imagen #N], with a key of at most 66 characters.
+    let path_budget = shared_images::base().to_string_lossy().chars().count() + 116;
+    chars + 140 + images * path_budget
+}
+
 /// What a card adds under a key action: the agent's screen it answers (masked lines; data, never instructions).
 fn screen_block(screen: &[String]) -> String {
     if screen.is_empty() { return String::new(); }
@@ -6644,10 +6653,7 @@ impl Aether {
         if let Some(task_text) = &task {
             if !images.is_empty() {
                 let prepared = edit::handoff::with_task_done_instruction(task_text.clone());
-                // Worst-case per-image expansion: `<base>/<key>/aether-image-<N>-<8hex>.<ext>` + `[Imagen #N] ; `
-                // where `key` is at most `t-` + 64 chars (66) and filename+prefix+separators <= 50 chars.
-                let path_budget = shared_images::base().to_string_lossy().chars().count() + 116;
-                let estimated = prepared.chars().count() + 140 + images.len() * path_budget;
+                let estimated = first_message_size(&prepared, images.len());
                 if estimated > crate::assistant::actions::MAX_PAYLOAD_CHARS {
                     return self.refuse("start_agent", &format!("la tarea con las rutas de las imágenes supera {} caracteres; acórtala", crate::assistant::actions::MAX_PAYLOAD_CHARS));
                 }

@@ -75,7 +75,7 @@ mod tests {
         let seen = machines::record_verified_probe(db,"lab",&facts,&agents,Some(first.revision),2).unwrap();
         assert_eq!(machines::agents(db,"lab").unwrap(),agents);
         assert!(!machines::get_grant(db,"lab",&project).unwrap().agent);
-        assert!(detail(&store,"lab").unwrap().contains("codex-stable"));
+        assert!(detail(&store,"lab",9).unwrap().contains("codex-stable"));
         machines::set_grant(db,"lab",&project,machines::Role::Agent,true,0,3).unwrap();
         let mut changed = agents;
         changed.get_mut("codex").unwrap().session_alias = "other".into();
@@ -111,7 +111,7 @@ mod tests {
         }
         probe(&answer).unwrap();
         assert_eq!(machines::agents(db,"lab").unwrap().into_keys().collect::<Vec<_>>(), ["claude","gentle-shell"]);
-        let text = detail(&store,"lab").unwrap();
+        let text = detail(&store,"lab",9).unwrap();
         assert!(text.contains("Claude · sesión work · modelo opus[1m]") && text.contains("Gentle Shell"), "{text}");
         machines::set_grant(db,"lab",&project,machines::Role::Agent,true,0,3).unwrap();
         let granted = || machines::get_grant(db,"lab",&project).unwrap().agent;
@@ -368,13 +368,13 @@ pub(super) fn command(store:&mut Store,project:Option<&str>,args:&str,now:u64)->
 fn command_with_transport(store:&mut Store,project:Option<&str>,args:&str,now:u64,t:&Transport<'_>)->Result<String,String>{
     if store.writable().is_ok() { machines::initialize(&store.conn)?; }
     let w=parse_words(args)?;
-    if w.is_empty() { return list(store); }
+    if w.is_empty() { return list(store,now); }
     if w.as_slice()==["ayuda"] || w.as_slice()==["help"] { return Ok(HELP.into()); }
-    if w.len()==1 && machines::get(&store.conn,&w[0])?.is_some() { return detail(store,&w[0]); }
+    if w.len()==1 && machines::get(&store.conn,&w[0])?.is_some() { return detail(store,&w[0],now); }
     match w[0].as_str() {
         "agregar"=>add(store,&w,now),
-        "listar"=>list(store),
-        "ver"=>detail(store,w.get(1).ok_or("Falta alias")?),
+        "listar"=>list(store,now),
+        "ver"=>detail(store,w.get(1).ok_or("Falta alias")?,now),
         "probar"=>probe(store,&w,now,t),
         "preparar"=>setup::command(store,project,&w),
         "permiso"=>permission(store,project,&w,now),
@@ -403,29 +403,35 @@ fn add(s:&mut Store,w:&[String],now:u64)->Result<String,String>{
     let m=machines::begin_pairing(&s.conn,&w[1],&w[3],&w[2],port,trust(&w[5])?,&pin,Some(&w[8]),now)?;
     Ok(format!("Registro local {} ({}), pin {fp}. No se conectó ni concedió permisos. Antes de probar, usa /equipos preparar {} build o agent para revisar la clave restringida.",m.id,endpoint(&m),m.id))
 }
-fn list(s: &Store) -> Result<String, String> {
+/// What this PC knows without asking anybody. `/nube` asks.
+const LOCAL: &str = "Lo último que se supo, sin preguntar a nadie; /nube pregunta ahora si están encendidas y cuánto usan";
+
+fn list(s: &Store, now: u64) -> Result<String, String> {
     let machines = machines::list(&s.conn)?;
     if machines.is_empty() {
         return Ok("No hay máquinas Linux registradas. Usa /equipos agregar; no habrá conexión.".into());
     }
-    let mut output = String::from("Máquinas Linux opt-in (coste externo no consultado):\n");
-    for machine in machines {
+    let account = |machine: &machines::Machine| -> Result<String, String> {
         let role = machines::role(&s.conn, &machine.id)?
             .map(|role| format!("/{role:?}"))
             .unwrap_or_default();
-        output.push_str(&format!(
-            "- {} {} {:?}{} · {} · {}\n",
-            machine.id, endpoint(&machine), machine.trust, role, machine.state, machine.fingerprint,
-        ));
+        Ok(format!("- {} {} {:?}{} · {} · {}", machine.id, endpoint(machine), machine.trust, role, machine.state, machine.fingerprint))
+    };
+    let (gone, here): (Vec<_>, Vec<_>) = machines.into_iter().partition(|m| m.state == "removed");
+    let mut lines = vec![format!("{LOCAL} (coste externo no consultado):")];
+    for sheet in super::vitals::last(s, &here, now) {
+        lines.extend(sheet.lines);
+        for machine in sheet.accounts { lines.push(account(machine)?); }
     }
-    Ok(output)
+    for machine in &gone { lines.push(account(machine)?); }
+    Ok(lines.join("\n"))
 }
 
 fn described(agents: &machines::Agents) -> impl Iterator<Item = String> + '_ {
     agents.iter().map(|(profile, info)| info.describe(profile))
 }
 
-fn detail(s: &Store, id: &str) -> Result<String, String> {
+fn detail(s: &Store, id: &str, now: u64) -> Result<String, String> {
     let machine = machines::get(&s.conn, id)?.ok_or("Máquina no encontrada")?;
     let role = machines::role(&s.conn, id)?
         .map(|role| format!("{role:?}"))
@@ -435,8 +441,10 @@ fn detail(s: &Store, id: &str) -> Result<String, String> {
     let grants = machines::grants(&s.conn, id)?.into_iter()
         .map(|(project, grant)| format!("{project}: build={}, agent={}", grant.build, grant.agent))
         .collect::<Vec<_>>().join("; ");
+    let known: String = super::vitals::last(s, std::slice::from_ref(&machine), now).into_iter()
+        .flat_map(|sheet| sheet.lines).map(|line| line + "\n").collect();
     Ok(format!(
-        "{} {} · {:?} · {} · rol {} · Linux={} x64={} systemd={} RAM={} MiB · tools={:?}\nProyectos remotos declarados: {}\nACL local (deny por omisión): {}\nCoste: no consultado; la VM permanece en la cuenta del usuario.",
+        "{LOCAL}:\n{known}{} {} · {:?} · {} · rol {} · Linux={} x64={} systemd={} RAM={} MiB · tools={:?}\nProyectos remotos declarados: {}\nACL local (deny por omisión): {}\nCoste: no consultado; la VM permanece en la cuenta del usuario.",
         machine.id, endpoint(&machine), machine.trust, machine.state, role,
         machine.linux.unwrap_or(false), machine.x64.unwrap_or(false),
         machine.systemd_persistent.unwrap_or(false), machine.memory_mib.unwrap_or(0),

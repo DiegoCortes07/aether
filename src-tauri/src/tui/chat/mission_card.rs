@@ -191,6 +191,9 @@ impl MissionCard {
             with.extend([said(" · ", ink(theme::FAINT)), said(known, ink(theme::NEUTRAL))]);
         }
         let mut groups = vec![(none(), with)];
+        if let Some(mode) = self.chosen_mode {
+            groups.push((said(" · ", ink(theme::FAINT)), vec![said(&format!("/{} solicitado", mode.as_str()), ink(theme::NEUTRAL))]));
+        }
         if !observed && (model.is_some() || effort.is_some()) {
             groups.push((said("  ", base()), vec![said("elegido, aún sin confirmar", ink(theme::MUTED))]));
         }
@@ -258,7 +261,8 @@ impl MissionCard {
         // With what. A model or an effort nobody confirmed says so.
         let observed = self.observed_model.is_some() || self.observed_effort.is_some();
         let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) } else { (&self.chosen_model, &self.chosen_effort) };
-        let mut with = [Some(self.program.as_str()), model.as_deref(), self.effort_said(effort.as_deref()).as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let mode = self.chosen_mode.map(|m| format!("/{} solicitado", m.as_str()));
+        let mut with = [Some(self.program.as_str()), mode.as_deref(), model.as_deref(), self.effort_said(effort.as_deref()).as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
         if !observed && (model.is_some() || effort.is_some()) { with.push_str(" (sin confirmar)"); }
         let none = || Span::styled("", ink(theme::TEXT));
         lines.push(row(blank(), Span::styled(clip(&with, room), ink(theme::MUTED)), none()));
@@ -347,7 +351,19 @@ mod tests {
 
     /// A card whose agent has worked for a minute, and is at `doing` since 4 s.
     fn at_work(doing: Doing) -> MissionCard {
-        MissionCard { id: "m-9".into(), hosted: "terminal-9".into(), branch: None, clean: None, name: "menu".into(), program: "Claude Code".into(), chosen_model: None, chosen_effort: None, observed_model: Some("claude-opus-5-5".into()), observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 65_000, files: None, waiting: false, subagents: Some(1), commits: None, warning: None, doing: Some(doing) }
+        MissionCard { id: "m-9".into(), hosted: "terminal-9".into(), branch: None, clean: None, name: "menu".into(), program: "Claude Code".into(), chosen_model: None, chosen_effort: None, chosen_mode: None, observed_model: Some("claude-opus-5-5".into()), observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 65_000, files: None, waiting: false, subagents: Some(1), commits: None, warning: None, doing: Some(doing) }
+    }
+
+    #[test]
+    fn requested_modes_stay_visible_even_when_the_agent_reports_only_a_model() {
+        use aether_run::agent::LaunchMode;
+        for mode in [LaunchMode::Swarm, LaunchMode::Ultracode] {
+            let card = MissionCard { chosen_mode: Some(mode), ..at_work(Doing::Given) };
+            for rows in [card.lines(120), card.plate(120, 1)] {
+                let text = rows.iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
+                assert!(text.contains(&format!("/{} solicitado", mode.as_str())), "{text}");
+            }
+        }
     }
 
     #[test]
@@ -446,7 +462,7 @@ mod tests {
     /// The card of the designs: four rows on a plate, with a bar of its stages and nothing about what it does not know.
     #[test]
     fn the_plate_says_the_stage_of_the_mission_and_leaves_out_what_is_unknown() {
-        let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: Some(1), commits: Some(2), warning: None, doing: None };
+        let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: Some(1), commits: Some(2), warning: None, doing: None };
         let said = |lines: &[Line]| lines.iter().map(|line| line.to_string()).collect::<Vec<_>>();
         for inner in [30, 60, 200] {
             let lines = card.plate(inner, 1);
@@ -482,7 +498,7 @@ mod tests {
     #[test]
     fn the_plates_of_missions_launched_together_stand_side_by_side() {
         use crate::tui::interface::{self, Interface};
-        let mission = |n: usize, waiting: bool| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting, subagents: None, commits: None, warning: None, doing: None };
+        let mission = |n: usize, waiting: bool| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting, subagents: None, commits: None, warning: None, doing: None };
         let mut log = super::super::Log::default();
         for card in [mission(1, true), mission(2, false), mission(3, true)] { assert!(log.apply_mission_card(card, true)); }
         let drawn = |design, width| {
@@ -516,7 +532,7 @@ mod tests {
     fn the_call_that_launched_a_mission_does_not_part_it_from_the_next() {
         use crate::aether::AetherEvent;
         use crate::tui::interface::{self, Interface};
-        let mission = |n: usize| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
+        let mission = |n: usize| MissionCard { id: format!("m-{n}"), hosted: format!("terminal-{n}"), branch: None, clean: None, name: format!("tarea {n}"), program: "codex".into(), chosen_model: None, chosen_effort: None, chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Working, started_ms: 10, age_at_ms: 10, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
         let heads = |design, between: &str, ok: bool| {
             let mut log = super::super::Log::default();
             for n in [1, 2] {
@@ -541,7 +557,7 @@ mod tests {
 
     #[test]
     fn renders_observed_mission_and_unknowns_without_inventing_progress() {
-        let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), observed_model: None, observed_effort: None, phase: Phase::Launched, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
+        let card = MissionCard { id: "mission-17".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "revisar transcripción".into(), program: "codex".into(), chosen_model: Some("gpt-6.3-astra".into()), chosen_effort: Some("ultra".into()), chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Launched, started_ms: 1_000, age_at_ms: 9_000, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
         let lines = card.lines(48);
         assert!(lines.iter().all(|line| line.width() <= 48 + super::super::MARGIN));
         let text = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -577,7 +593,7 @@ mod tests {
 
     #[test]
     fn log_updates_only_the_exact_mission_id_and_keeps_unrelated_prose() {
-        let card = MissionCard { id: "m-1".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "launch".into(), program: "codex".into(), chosen_model: None, chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Launched, started_ms: 10, age_at_ms: 10, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
+        let card = MissionCard { id: "m-1".into(), hosted: "terminal-1".into(), branch: None, clean: None, name: "launch".into(), program: "codex".into(), chosen_model: None, chosen_effort: None, chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Launched, started_ms: 10, age_at_ms: 10, files: None, waiting: false, subagents: None, commits: None, warning: None, doing: None };
         let mut log = super::super::Log::default();
         log.apply(&AetherEvent::Say { text: "La misión m-1 usa una ruta del usuario.".into(), is_final: true });
         log.apply_mission_card(card.clone(), true);

@@ -178,6 +178,7 @@ pub(in crate::aether::compute) fn prepare_delivery(
                 handoff: Some("Cloud Delivery automated repair handoff".into()),
                 model: None,
                 effort: None,
+                mode: None,
             };
             let can_parallel = choices(db, project, &probe_work, wanted_machine)?
                 .iter()
@@ -503,6 +504,7 @@ fn survey_agent_machine(
         handoff: Some("Cloud Delivery automated repair handoff".into()),
         model: None,
         effort: None,
+        mode: None,
     };
     let mut candidates = choices(db, project, &probe_work, wanted_machine)?;
     if let Some(host) = preferred_host {
@@ -1782,6 +1784,7 @@ fn recheck_agent_machine(
         repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
         model: None,
         effort: None,
+        mode: None,
     };
     let spec = continuity::spec(db, &plan.project, &task, (io.now)())?;
     let wire = remote::encode(&spec)?;
@@ -1889,6 +1892,7 @@ fn upload_if_missing(
                 repair: false,
                 model: None,
                 effort: None,
+                mode: None,
             };
             let spec = continuity::spec(db, project, &task, now)?;
             Target::bind(&db.conn, &spec.run, Role::Agent, &remote::encode(&spec)?)?
@@ -1949,7 +1953,7 @@ fn start_build_run(
         dirty: false,
     };
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
-    Origin::save(db, &id, &source, false, false)?;
+    Origin::save(db, &r, &source, false, false)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         let current = db.lookup(project, &id)?;
         if current.phase != Phase::Proposed {
@@ -1987,6 +1991,7 @@ fn start_agent_run(
         repair: checked.caps.iter().any(|c| c == REPAIR_CAPABILITY),
         model: None,
         effort: None,
+        mode: None,
     };
     let r = continuity::propose(db, repo, project, &task, now)?;
     let target = continuity::target(&r)?;
@@ -2004,7 +2009,7 @@ fn start_agent_run(
     };
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
     let steps = checked.caps.iter().any(|cap| cap == "agent_steps");
-    Origin::save(db, &id, &source, steps, false)?;
+    Origin::save(db, &r, &source, steps, false)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         let current = db.lookup(project, &id)?;
         if current.phase != Phase::Proposed {

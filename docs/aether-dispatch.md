@@ -11,7 +11,7 @@ Las operaciones cotidianas y la reparación de fallos siguen en el chat: para un
 ## Flujo recomendado
 
 1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
-2. Revisa la pantalla de inicio: para qué es el agente, dónde trabaja, qué lo acompaña y los riesgos si los hay. Elige agente, modelo y esfuerzo, o deja lo marcado.
+2. Revisa la tarea, la carpeta, los adjuntos y los riesgos. Elige agente, modelo y esfuerzo, o deja lo marcado. En el último paso, **M** o un clic activa o desactiva [`/swarm` en Antigravity y `/ultracode` en Claude Code](launch-picker.md#modos-de-despacho).
 3. Pulsa **Enter** en el último paso. La misión empieza en la revisión que mostró la pantalla; los cambios sin commit de tu checkout no se trasladan al worktree. **Esc** cancela sin iniciar nada.
 4. Observa la sesión y `/missions`. Tras terminar, revisa el estado, commits, cambios y criterios. El estado «terminó sin error» no prueba que cumplió la tarea.
 5. Para integrar, solicita `/merge <misión>` y revisa la confirmación de integración; para eliminar el trabajo usa `/discard <misión>` con su confirmación aparte. El lanzamiento y el merge descritos aquí no hacen push; publicar ramas es una operación distinta que requiere su propio flujo explícito.

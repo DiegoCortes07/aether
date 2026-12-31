@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod bundle;
 pub mod deliver;
+pub mod usage;
 pub mod windows_release;
 
 use serde::{Deserialize, Serialize};

@@ -8,6 +8,11 @@ fn program() -> AgentProgram {
     AgentProgram { path: "/usr/local/bin/agent".into(), home: None, version: None, model: "model-1".into(), session_alias: "work".into() }
 }
 
+fn spec(profile: &str) -> AgentSpec {
+    AgentSpec::new("0123456789abcdef0123456789abcdef", &"a".repeat(64), &"b".repeat(40),
+        "lab", profile, "Fix \"it\"", 9_000_000).unwrap()
+}
+
 fn policy(agents: &[&str]) -> AgentPolicy {
     AgentPolicy {
         version: 1, machine: "lab".into(), session_alias: String::new(), codex_version: String::new(), codex_path: PathBuf::new(),
@@ -91,7 +96,7 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
     let state = scratch("flags");
     let folder = scratch_in(&state, "checkout");
     let line = |profile: &str| {
-        let command = command(profile, &program(), None, None, &state, &folder).unwrap();
+        let command = command(&spec(profile), &program(), &state, &folder).unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         (command.get_program().to_string_lossy().into_owned(), args)
     };
@@ -121,12 +126,13 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
         }
     }
     for profile in aether_run::agent::profiles() {
-        let args = arguments(profile, &program(), None, None, None, "/sessions").unwrap();
+        let args = arguments(&spec(profile), &program(), None, "/sessions").unwrap();
         assert!(!args.iter().any(|arg| arg.contains("dangerously") || arg.contains("resume") || arg.contains("continue")), "{profile}");
         assert!(args.windows(2).any(|pair| pair == ["--model", "model-1"]), "{profile}");
-        let sent = String::from_utf8(input(profile, "Fix \"it\"", None, false)).unwrap();
+        let sent = String::from_utf8(input(&spec(profile))).unwrap();
         let expected = format!("Fix \"it\"\n\n{BUILD_GUIDANCE}");
-        assert!(expected.contains("¿Llevo la compilación a la nube?"));
+        assert!(expected.contains("ya estás en la nube"));
+        assert!(expected.contains("compila y ejecuta las pruebas pertinentes"));
         if profile == "agy" {
             assert_eq!(sent.matches('\n').count(), 1);
             assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), json!({"event":"user","message":{"role":"user","content":expected}}));
@@ -139,13 +145,17 @@ fn every_agent_starts_without_a_screen_with_fixed_flags_and_reads_only_the_summa
 fn every_agent_receives_the_whole_handoff_and_not_its_short_name() {
     let brief = "# Handoff\n\n## objective\n\nArregla \"parse()\"\n\n## conversation\n\nuser: hola\taqui\n";
     for profile in aether_run::agent::profiles() {
-        let sent = String::from_utf8(input(profile, "Nombre corto", Some(brief), false)).unwrap();
+        let task = spec(profile).with_handoff(brief).unwrap();
+        let sent = String::from_utf8(input(&task)).unwrap();
         let text = if profile == "agy" {
             assert_eq!(sent.matches('\n').count(), 1, "one JSON line");
             serde_json::from_str::<Value>(&sent).unwrap()["message"]["content"].as_str().unwrap().to_owned()
         } else { sent };
         assert_eq!(text, format!("{HANDOFF_LEAD}\n\n{brief}\n\n{BUILD_GUIDANCE}"), "{profile}");
-        assert!(!text.contains("Nombre corto"), "{profile}");
+        assert!(text.contains("ya estás en la nube"), "{profile}");
+        assert!(text.contains("compila y ejecuta las pruebas pertinentes"), "{profile}");
+        assert!(!text.contains("¿Llevo la compilación a la nube?"), "{profile}");
+        assert!(!text.contains(&task.summary), "{profile}");
     }
 }
 
@@ -153,7 +163,8 @@ fn every_agent_receives_the_whole_handoff_and_not_its_short_name() {
 fn repair_mode_uses_non_interactive_guidance_across_every_agent() {
     let brief = "# Repair\nFix missing cfg(windows) import in src/auth.rs.\n";
     for profile in aether_run::agent::profiles() {
-        let sent = String::from_utf8(input(profile, "Repair build", Some(brief), true)).unwrap();
+        let repair = spec(profile).with_repair(true);
+        let sent = String::from_utf8(input(&repair.clone().with_handoff(brief).unwrap())).unwrap();
         let text = if profile == "agy" {
             assert_eq!(sent.matches('\n').count(), 1, "one JSON line");
             serde_json::from_str::<Value>(&sent).unwrap()["message"]["content"].as_str().unwrap().to_owned()
@@ -161,11 +172,11 @@ fn repair_mode_uses_non_interactive_guidance_across_every_agent() {
         assert_eq!(text, format!("{HANDOFF_LEAD}\n\n{brief}\n\n{REPAIR_GUIDANCE}"), "{profile}");
         assert!(!text.contains("¿Llevo la compilación a la nube?"), "{profile}");
 
-        let short = String::from_utf8(input(profile, "Repair build", None, true)).unwrap();
+        let short = String::from_utf8(input(&repair)).unwrap();
         let short_text = if profile == "agy" {
             serde_json::from_str::<Value>(&short).unwrap()["message"]["content"].as_str().unwrap().to_owned()
         } else { short };
-        assert_eq!(short_text, format!("Repair build\n\n{REPAIR_GUIDANCE}"), "{profile}");
+        assert_eq!(short_text, format!("{}\n\n{REPAIR_GUIDANCE}", repair.summary), "{profile}");
     }
 }
 
@@ -174,7 +185,7 @@ fn the_longest_handoff_fits_in_the_input_of_every_agent() {
     let brief = "\"".repeat(aether_run::agent::MAX_HANDOFF_BYTES);
     for profile in aether_run::agent::profiles() {
         for repair in [false, true] {
-            let sent = input(profile, "Nombre corto", Some(&brief), repair);
+            let sent = input(&spec(profile).with_handoff(&brief).unwrap().with_repair(repair));
             assert!(sent.len() <= 2 * aether_run::agent::MAX_HANDOFF_BYTES + 8 * 1024, "{profile} repair={repair}: {}", sent.len());
         }
     }
@@ -183,38 +194,105 @@ fn the_longest_handoff_fits_in_the_input_of_every_agent() {
 #[test]
 fn opencode_uses_its_json_cli_protocol_and_never_confuses_session_alias_with_session_id() {
     let config = program();
-    let fresh = arguments(PROFILE_OPENCODE, &config, None, None, None, "").unwrap();
+    let task = spec(PROFILE_OPENCODE);
+    let fresh = arguments(&task, &config, None, "").unwrap();
     assert_eq!(fresh, ["run", "--model", "model-1", "--format", "json"]);
     let id = "ses_0123456789abcdef0123456789abcdef";
-    let resumed = arguments(PROFILE_OPENCODE, &config, None, None, Some(id), "").unwrap();
+    let resumed = arguments(&task, &config, Some(id), "").unwrap();
     assert_eq!(resumed, ["--session", id]);
-    assert!(arguments(PROFILE_OPENCODE, &config, None, None, Some("vm"), "").is_err());
+    assert!(arguments(&task, &config, Some("vm"), "").is_err());
 }
 
 #[test]
 fn per_run_model_and_effort_override_apply_exact_cli_flags_per_agent() {
     let config = program();
-    let codex = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("xhigh"), None, "").unwrap();
+    let codex_task = spec(PROFILE_CODEX).with_model("gpt-6.3-astra").unwrap().with_effort("xhigh").unwrap();
+    let codex = arguments(&codex_task, &config, None, "").unwrap();
     assert_eq!(codex, ["exec", "--json", "--sandbox", "workspace-write", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=xhigh", "-"]);
-    let codex_resume = arguments(PROFILE_CODEX, &config, Some("gpt-6.3-astra"), Some("high"), Some("01900000-0000-7000-8000-000000000000"), "").unwrap();
+    let codex_resume = arguments(&codex_task.with_effort("high").unwrap(), &config, Some("01900000-0000-7000-8000-000000000000"), "").unwrap();
     assert!(codex_resume.windows(2).any(|w| w == ["--model", "gpt-6.3-astra"]));
     assert!(codex_resume.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]));
 
-    let claude = arguments(PROFILE_CLAUDE, &config, Some("claude-opus-5-6"), Some("high"), None, "").unwrap();
+    let claude_task = spec(PROFILE_CLAUDE).with_model("claude-opus-5-6").unwrap().with_effort("high").unwrap();
+    let claude = arguments(&claude_task, &config, None, "").unwrap();
     assert!(claude.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
     assert!(claude.windows(2).any(|w| w == ["--effort", "high"]));
 
-    let agy = arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), None, None, "").unwrap();
+    let mut agy_task = spec(PROFILE_ANTIGRAVITY).with_model("gemini-4-neon-xhigh").unwrap();
+    let agy = arguments(&agy_task, &config, None, "").unwrap();
     assert!(agy.windows(2).any(|w| w == ["--model", "gemini-4-neon-xhigh"]));
-    assert!(arguments(PROFILE_ANTIGRAVITY, &config, Some("gemini-4-neon-xhigh"), Some("high"), None, "").is_err());
+    agy_task.effort = Some("high".into());
+    assert!(arguments(&agy_task, &config, None, "").is_err());
 
-    let opencode = arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), None, None, "").unwrap();
+    let mut opencode_task = spec(PROFILE_OPENCODE).with_model("openai/gpt-6.3-astra").unwrap();
+    let opencode = arguments(&opencode_task, &config, None, "").unwrap();
     assert_eq!(opencode, ["run", "--model", "openai/gpt-6.3-astra", "--format", "json"]);
-    assert!(arguments(PROFILE_OPENCODE, &config, Some("openai/gpt-6.3-astra"), Some("high"), None, "").is_err());
+    opencode_task.effort = Some("high".into());
+    assert!(arguments(&opencode_task, &config, None, "").is_err());
 
-    let gentle = arguments(PROFILE_GENTLE_SHELL, &config, Some("claude-bridge/claude-opus-5-6"), Some("medium"), None, "/sessions").unwrap();
+    let gentle_task = spec(PROFILE_GENTLE_SHELL).with_model("claude-bridge/claude-opus-5-6").unwrap().with_effort("medium").unwrap();
+    let gentle = arguments(&gentle_task, &config, None, "/sessions").unwrap();
     assert!(gentle.windows(2).any(|w| w == ["--model", "claude-bridge/claude-opus-5-6"]));
     assert!(gentle.windows(2).any(|w| w == ["--thinking", "medium"]));
+}
+
+#[test]
+fn swarm_applies_only_to_the_approved_agy_task_and_preserves_the_selected_model() {
+    let config = program();
+    let mut ordinary = spec(PROFILE_ANTIGRAVITY);
+    ordinary.summary = "/swarm Fix it".into();
+    let disabled = "--disable-slash-commands";
+    let plain = arguments(&ordinary, &config, None, "").unwrap();
+    assert!(plain.iter().any(|arg| arg == disabled), "the summary cannot enable slash commands");
+    for model in ["gemini-4-neon-low", "gemini-4-neon-xhigh", "claude-opus-5-5-high", "gemini-pro-orchestrator-neon"] {
+        let task = ordinary.clone().with_model(model).unwrap().with_mode(LaunchMode::Swarm).unwrap();
+        let args = arguments(&task, &config, None, "").unwrap();
+        assert_eq!(args, ["--input-format", "stream-json", "--output-format", "stream-json",
+            "--mode", "accept-edits", "--sandbox", "--no-server", "--model", model]);
+        let message = |task: &AgentSpec| {
+            let sent = input(task);
+            assert_eq!(sent.iter().filter(|&&byte| byte == b'\n').count(), 1);
+            let event: Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(event["event"], "user");
+            assert_eq!(event["message"]["role"], "user");
+            event["message"]["content"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(message(&task), format!("/swarm Fix it\n\n{BUILD_GUIDANCE}"));
+        let brief = "Fix \"it\"\n/other";
+        let with_brief = task.clone().with_handoff(brief).unwrap();
+        assert_eq!(message(&with_brief), format!("/swarm {HANDOFF_LEAD}\n\n{brief}\n\n{BUILD_GUIDANCE}"));
+        assert!(arguments(&task.with_repair(true), &config, None, "").is_err());
+    }
+    ordinary.mode = Some(LaunchMode::Ultracode);
+    assert!(arguments(&ordinary, &config, None, "").is_err());
+}
+
+#[test]
+fn claude_ultracode_uses_one_flag_and_scopes_the_level_to_the_child() {
+    let config = program();
+    for (mode, effort, flag, level) in [
+        (None, Some("low"), "low", None),
+        (None, Some("ultracode"), "ultracode", None),
+        (Some(LaunchMode::Ultracode), None, "ultracode", None),
+        (Some(LaunchMode::Ultracode), Some("ultracode"), "ultracode", None),
+        (Some(LaunchMode::Ultracode), Some("medium"), "ultracode", Some("medium")),
+        (Some(LaunchMode::Ultracode), Some("max"), "ultracode", Some("max")),
+    ] {
+        let mut task = spec(PROFILE_CLAUDE).with_model("claude-opus-5-6").unwrap();
+        if let Some(mode) = mode { task = task.with_mode(mode).unwrap(); }
+        if let Some(effort) = effort { task = task.with_effort(effort).unwrap(); }
+        let cmd = command(&task, &config, Path::new("/state"), Path::new("/state/checkout")).unwrap();
+        let scoped = cmd.get_envs().find(|(key, _)| *key == "CLAUDE_CODE_EFFORT_LEVEL")
+            .and_then(|(_, value)| value).and_then(|v| v.to_str());
+        assert_eq!(scoped, level);
+        for resume in [None, Some("01940baa-b63a-724a-81a1-3ea5267d0ff0")] {
+            let args = arguments(&task, &config, resume, "").unwrap();
+            assert_eq!(args.iter().filter(|a| *a == "--effort").count(), 1);
+            assert!(args.windows(2).any(|w| w == ["--effort", flag]));
+            assert!(args.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
+        }
+        assert_eq!(input(&task), format!("{}\n\n{BUILD_GUIDANCE}", task.summary).into_bytes());
+    }
 }
 
 #[test]
@@ -392,7 +470,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
     ] {
         let config = AgentProgram { model: model.into(), ..program() };
         let session = if profile == PROFILE_OPENCODE { OPENCODE_ID } else { id };
-        let build = |id: &str| interactive(profile, &config, None, None, &state, &checkout, id);
+        let build = |id: &str| interactive(&spec(profile), &config, &state, &checkout, id);
         assert!(build("--help").is_err());
         if !Path::new(BWRAP).is_file() {
             assert!(build(session).is_err());
@@ -406,7 +484,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
             else { format!("-- /usr/local/bin/agent {flags} --model model-1") };
         assert!(args.ends_with(&expected), "{args}");
         let unsafe_home = AgentProgram { home: Some(sessions.clone()), ..config };
-        assert!(interactive(profile, &unsafe_home, None, None, &state, &checkout, session).is_err());
+        assert!(interactive(&spec(profile), &unsafe_home, &state, &checkout, session).is_err());
     }
     fs::remove_dir_all(state).unwrap();
 }
@@ -439,9 +517,9 @@ fn codex_at_file_limit(tty: bool) {
     fs::write(&full, b"1234").unwrap();
     let program = AgentProgram { path, ..program() };
     let mut cmd = if tty {
-        interactive("codex", &program, None, None, &state, &checkout, "01940baa-b63a-724a-81a1-3ea5267d0ff0")
+        interactive(&spec("codex"), &program, &state, &checkout, "01940baa-b63a-724a-81a1-3ea5267d0ff0")
     } else {
-        command("codex", &program, None, None, &state, &checkout)
+        command(&spec("codex"), &program, &state, &checkout)
     }.unwrap();
     unsafe {
         cmd.pre_exec(|| {

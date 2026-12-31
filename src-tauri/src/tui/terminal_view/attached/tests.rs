@@ -430,6 +430,26 @@ fn a_left_press_without_mouse_reporting_anchors_a_selection_in_the_pane_and_a_ri
 }
 
 #[test]
+fn cloud_page_keys_read_history_without_sending_input_or_snapping_to_new_output() {
+    let sessions = vec![session("t1", crate::terminal::protocol::PROGRAM_CLOUD, true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    let page = |code| press(code, KeyModifiers::NONE);
+    assert_eq!(view.key(page(KeyCode::PageUp), &sessions), Outcome::Redraw);
+    assert_eq!(view.current().scroll, 4);
+    let before = drawn(&mut view, &sessions, 40, 8).0;
+    host.output("t1", b"new output\r\n");
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("new output")));
+    let after = drawn(&mut view, &sessions, 40, 8).0;
+    assert!(before[2].contains("l23") && after[2].contains("l23"));
+    assert_eq!(view.key(page(KeyCode::PageDown), &sessions), Outcome::Redraw);
+    assert_eq!(view.current().scroll, 1);
+    assert_eq!(view.key(page(KeyCode::End), &sessions), Outcome::Redraw);
+    assert_eq!(view.current().scroll, 0);
+    assert!(host.writes().is_empty());
+}
+
+#[test]
 fn ctrl_b_bracket_opens_the_history_mode_whose_keys_move_and_q_or_esc_leave() {
     let sessions = vec![session("t1", "test-shell", true)];
     let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);

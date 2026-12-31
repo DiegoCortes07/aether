@@ -82,7 +82,7 @@ impl Terminals for Host {
         let mut programs = vec![
             ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true },
             ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true },
-            ProgramInfo { id: "agy".into(), label: "Antigravity CLI".into(), available: false, can_resume: false },
+            ProgramInfo { id: "agy".into(), label: "Antigravity CLI".into(), available: *self.listed_program.lock().unwrap() == Some("agy"), can_resume: false },
             ProgramInfo { id: "gentle-shell".into(), label: "Gentle Shell".into(), available: true, can_resume: true },
             ProgramInfo { id: "shell".into(), label: "Consola".into(), available: true, can_resume: false },
         ];
@@ -137,7 +137,8 @@ impl Terminals for Host {
             return Ok(id);
         }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
-        self.launches.lock().unwrap().push(format!("{program} {cwd} {:?}/{:?}/{:?}", o.model, o.effort, o.profile));
+        let mode = o.mode.map(|mode| format!(" /{}", mode.as_str())).unwrap_or_default();
+        self.launches.lock().unwrap().push(format!("{program} {cwd} {:?}/{:?}/{:?}{mode}", o.model, o.effort, o.profile));
         self.spawned_programs.lock().unwrap().insert(id.clone(), program.to_owned());
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
@@ -4077,6 +4078,89 @@ fn a_claude_mission_is_offered_ultracode_beside_the_models_that_take_it() {
 }
 
 #[test]
+fn swarm_changes_only_the_initial_agy_message_and_keeps_the_exact_model_on_a_tab_switch() {
+    use aether_run::agent::LaunchMode;
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("agy");
+    r.aether.enable_launch_selection();
+    let args = folder_args(&r, serde_json::json!({"program": "claude", "model": "opus", "effort": "max"}));
+    ask(&r, "start_agent", args);
+    let view = r.aether.launch_selection().unwrap();
+    let tab = view.tabs.iter().find(|t| t.program == "agy").unwrap();
+    assert!(tab.swarm_available && !tab.chooses_effort());
+    let model = "gemini-4-neon-low";
+    assert!(r.aether.choose_launch_with_mode(&view.id, None, "claude-opus-5-6", None, None, Some(LaunchMode::Swarm)).is_err());
+    let chosen = r.aether.choose_launch_with_mode(&view.id, Some("agy"), model, None, None, Some(LaunchMode::Swarm)).unwrap();
+    assert_eq!((chosen.model.as_str(), chosen.effort, chosen.mode), (model, None, Some(LaunchMode::Swarm)));
+    assert!(card_text(&r).contains("modo /swarm"));
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    r.aether.launch_chosen(&view.id, &[], None).unwrap();
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|line| line == "n1:\r")));
+    let instruction = crate::aether::edit::handoff::TASK_DONE_INSTRUCTION;
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("n1:/swarm arregla el parser {instruction}"), "n1:\r".into()]);
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("agy {} Some(\"{model}\")/None/None /swarm", r.repo())]);
+    r.aether.stop_all();
+}
+
+#[test]
+fn an_agy_delegation_sends_swarm_with_the_handoff_pointer_only_after_approval() {
+    use aether_run::agent::LaunchMode;
+    let r = rig_with_temp_handoffs();
+    *r.host.listed_program.lock().unwrap() = Some("agy");
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({
+        "repo": r.repo(), "program": "agy", "task": "Revisa el parser", "slug": "parser",
+        "handoff": { "objective": "Revisa el parser", "context": "Conserva las comillas dobles" }
+    }))]);
+    r.aether.say("Encarga a un agente revisar el parser").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    let chosen = r.aether.choose_launch_with_mode(&view.id, Some("agy"), "gemini-4-hydrogen-xhigh", None, None, Some(LaunchMode::Swarm)).unwrap();
+    assert_eq!(chosen.purpose, "Revisa el parser");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    r.aether.launch_chosen(&view.id, &view.facts.danger, None).unwrap();
+    let delivered = wait_for_delivered_task(&r);
+    assert!(delivered.starts_with("n1:/swarm Lee primero el handoff: "), "{delivered}");
+    let handoff = read_delivered_handoff(&r);
+    assert!(handoff.contains("Conserva las comillas dobles"), "{handoff}");
+    r.aether.stop_all();
+}
+
+#[test]
+fn reopening_a_swarm_mission_can_drop_the_mode_without_leaking_the_prefix() {
+    use aether_run::agent::LaunchMode;
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("agy");
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    let model = "claude-sonnet-5-5-high";
+    r.aether.choose_launch_with_mode(&view.id, Some("agy"), model, None, None, Some(LaunchMode::Swarm)).unwrap();
+    assert!(card_text(&r).contains("modo /swarm"));
+    assert!(r.aether.reopen_launch_selection(&view.id));
+    let view = r.aether.launch_selection().unwrap();
+    r.aether.choose_launch_for(&view.id, Some("agy"), model, None, None).unwrap();
+    assert!(!card_text(&r).contains("/swarm"));
+    r.aether.launch_chosen(&view.id, &[], None).unwrap();
+    assert!(!wait_for_delivered_task(&r).contains("/swarm"));
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_claude_mission_keeps_the_level_and_mode_through_approval_and_spawn() {
+    use aether_run::agent::LaunchMode;
+    let r = rig();
+    let view = mission_on_its_screen(&r, PARSER_TASK);
+    let choose = |model| r.aether.choose_launch_with_mode(&view.id, None, model, Some("low"), Some(""), Some(LaunchMode::Ultracode));
+    assert!(choose("claude-opus-4-6").is_err());
+    let chosen = choose("claude-opus-5-6").unwrap();
+    assert_eq!((chosen.effort.as_deref(), chosen.mode), (Some("low"), Some(LaunchMode::Ultracode)));
+    assert!(chosen.text().contains("esfuerzo low, modo /ultracode"));
+    assert!(card_text(&r).contains("esfuerzo low, modo /ultracode"));
+    r.aether.launch_chosen(&view.id, &[], None).unwrap();
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"low\")/None /ultracode"));
+    assert!(!wait_for_delivered_task(&r).contains("/ultracode"));
+    r.aether.stop_all();
+}
+
+#[test]
 fn ultracode_named_in_the_request_reaches_the_host_as_the_effort_of_the_launch() {
     let r = rig();
     r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
@@ -4243,7 +4327,7 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     assert_eq!(view.places, [("claude-opus-5-6".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
     let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-6").unwrap();
-    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-6".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
+    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-6".into(), effort: None, mode: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
     assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-6 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
 }
@@ -4301,7 +4385,7 @@ fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
     let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), ..Default::default() };
     let gentle = crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README", "documenta el README");
     assert_eq!(gentle, crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "claude-bridge/claude-opus-5-5".into(),
-        effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into(), purpose: "documenta el README".into() });
+        effort: Some("medium".into()), mode: None, profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into(), purpose: "documenta el README".into() });
     assert_eq!(gentle.text(),
         "Escogiste el modelo claude-bridge/claude-opus-5-5 (esfuerzo medium, perfil opus-sonnet-deepseek) para la tarea «documenta el README». Falta confirmar el inicio de Gentle Shell.");
     let plain = LaunchOptions { model: Some("claude-sonnet-5-5".into()), ..LaunchOptions::default() };

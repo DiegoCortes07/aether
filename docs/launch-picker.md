@@ -1,6 +1,6 @@
 # La pantalla de inicio de un agente
 
-Cuando pides un agente en el chat, Aether abre una pantalla para elegir **agente, modelo y esfuerzo** (y perfil, en Gentle Shell). Esa pantalla es la única confirmación: al pulsar **Enter** en el último paso, Aether crea la rama si hace falta, abre el agente y le entrega su tarea. El chat no vuelve a preguntar.
+Cuando pides un agente en el chat, Aether abre una pantalla para elegir **agente, modelo, esfuerzo y modo** según el programa, y perfil en Gentle Shell. Al pulsar **Enter** en el último paso de un inicio local, Aether crea la rama si hace falta, abre el agente y le entrega su tarea. Si hace falta otra confirmación, el pie lo indica.
 
 | Tecla | Qué hace |
 |---|---|
@@ -8,6 +8,7 @@ Cuando pides un agente en el chat, Aether abre una pantalla para elegir **agente
 | ↑/↓ | Mueve la selección |
 | Tab | Filtra por familia o proveedor |
 | / | Busca |
+| M | Activa o desactiva el modo disponible en el último paso |
 | Enter | Pasa al paso siguiente; en el último, lanza |
 | Esc | Cancela: no se inicia nada |
 
@@ -29,14 +30,22 @@ No cabe aquí el documento completo que recibe el agente. Una vez lanzado, léel
 
 El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, esfuerzo y perfil contra el catálogo antes de lanzar; si algo no existe, lo dice sobre la lista.
 
-## Ultracode en Claude Code
+## Modos de despacho
 
-Con Claude Code, **ultracode** aparece bajo los niveles de esfuerzo, justo antes de «por defecto». Elígelo para que Claude planifique por su cuenta workflows con varios subagentes; gasta más cuota que un esfuerzo normal. Si lo pides en el chat («lanza Claude con Opus en ultracode»), comprueba en la pantalla que está marcado antes de lanzar.
+Pulsa **M** o haz clic en la casilla del modo. Si estás buscando, sal de la búsqueda con **Esc** antes de pulsar **M**. Comprueba la marca **✓** y el modelo o nivel seleccionado antes de pulsar **Enter**. La elección solo afecta al despacho. El `/effort` del chat de Aether sigue igual.
 
-- Aether inicia el agente con `claude --effort ultracode`: la sesión empieza en `xhigh` con el modo activo. Requiere Claude Code 2.1.203 o posterior.
-- Solo aparece en los modelos que admiten `xhigh`. Opus 4.6 y Sonnet 4.6, por ejemplo, no lo ofrecen.
-- Claude informa del nivel, no del modo. Por eso la tarjeta de la misión dice «muy alto (ultracode pedido)». Si desactivaste los workflows en Claude Code, la sesión arranca sin ultracode y Aether no puede saberlo. Y si `CLAUDE_CODE_EFFORT_LEVEL` o un límite de esfuerzo imponen otro nivel, Aether avisa de que la sesión no corre en lo aprobado, aunque el modo siga activo.
-- Vale para los agentes que lanzas, no para el `/effort` del chat de Aether.
+### Antigravity y `/swarm`
+
+Al despachar una tarea, marca **/swarm** en la lista de modelos de Antigravity. Puedes elegir cualquier variante de esfuerzo del catálogo. Por ejemplo, si eliges `gemini-4-neon-low`, Aether conserva ese identificador y envía `/swarm` seguido de la tarea en un único mensaje. Si la tarea apunta a un handoff, conserva la referencia. Para abrir una sesión sin tarea inicial se omite la casilla.
+
+La versión de Antigravity instalada en el destino debe reconocer el comando en el canal de entrada utilizado. La tarjeta identifica el modo solicitado. No confirma que Antigravity haya creado subagentes.
+
+### Claude Code y `/ultracode`
+
+Elige un modelo que admita `xhigh`. En el paso **Esfuerzo**, marca **/ultracode** y elige cualquiera de los niveles disponibles o «por defecto». Claude puede organizar el trabajo con varios subagentes y consumir más cuota.
+
+- Aether usa `claude --effort ultracode` (Claude Code 2.1.203 o posterior). Su nivel inicial habitual es `xhigh`. Si eliges otro nivel, Aether establece `CLAUDE_CODE_EFFORT_LEVEL` solo para ese proceso. Esta combinación requiere un host de terminal actualizado en el PC.
+- Claude informa del nivel de esfuerzo. La tarjeta distingue el nivel observado de la solicitud de `/ultracode`. Si los workflows están desactivados en Claude Code, Aether no puede confirmar la activación del modo.
 
 Dentro de la sesión, `/effort ultracode off` lo apaga (Claude Code 2.1.284 o posterior). Fuente: [configuración de modelos de Claude Code](https://code.claude.com/docs/en/model-config).
 

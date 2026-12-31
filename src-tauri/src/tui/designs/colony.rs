@@ -1,6 +1,7 @@
 //! Colonia: a strip of ground over the chat, at first light. Each agent that works, waits, failed or finished is a dome
 //! with its mascot at the door, the ones that rest are the small dark domes at the left, and each quota is a tank: what
-//! is left is what one sees in it. Under the strip, the chat; and at the foot a band with the composer.
+//! is left is what one sees in it. Instead of the tanks there can be the person's machines, each one a rack (F8). Under
+//! the strip, the chat; and at the foot a band with the composer.
 use super::*;
 use crate::tui::quota::Said;
 use crate::tui::scene::colony::{self, DOME, HUT, TANK_COLS};
@@ -142,8 +143,12 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
 
     // The tanks from the right edge, as many as the last dome leaves room for: with too many, the emptiest stay.
     let after = domes.last().map_or(first, |(cx, _)| cx + DOME + 13);
-    let mut gauges: Vec<quota::Gauge> = view.quota.gauges().into_iter().filter(|gauge| gauge.said != Said::Nothing).collect();
     let room = ((sheet.width() - 1 - after) / tank_step).max(0) as usize;
+    if let Some(machines) = &view.quota.machines {
+        render_racks(sheet, &machines.cards[..room.min(machines.cards.len())], ground, words, tank_step);
+        return;
+    }
+    let mut gauges: Vec<quota::Gauge> = view.quota.gauges().into_iter().filter(|gauge| gauge.said != Said::Nothing).collect();
     while gauges.len() > room {
         let fullest = gauges.iter().enumerate().max_by_key(|(_, gauge)| match gauge.said { Said::Left { left, .. } => u16::from(left), _ => u16::MAX }).map(|(at, _)| at);
         let Some(at) = fullest else { break };
@@ -167,5 +172,27 @@ fn render_strip(sheet: &mut Sheet, view: &View) {
         }
         sheet.text(x, words + 1, gauge.name, tones.mute, false, cells);
         x += tank_step;
+    }
+}
+
+/// The machines in the place of the tanks, this PC first: a rack each, with its processor, its memory and its disk as
+/// three columns, and under it the share of its processor in use, or its state when it has none, and its name.
+fn render_racks(sheet: &mut Sheet, cards: &[Card], ground: i32, words: i32, step: i32) {
+    let tones = theme::tones();
+    let cells = (step - 1) as usize;
+    let mut x = sheet.width() - 1 - cards.len() as i32 * step;
+    for card in cards {
+        let share = |used: Option<u8>| used.map(|used| (f64::from(used) / 100.0, load_fill(card, used, tones.fills.accent)));
+        let part = |part: &Option<quota::fleet::Part>| share(part.as_ref().map(|part| part.used));
+        colony::rack(sheet, x, ground, [share(card.cpu), part(&card.memory), part(&card.disk)], card.sign.fill());
+        match card.cpu {
+            Some(used) => {
+                let at = sheet.text(x, words, &format!("{used}%"), load_ink(card, used, tones.text), true, cells);
+                sheet.text(at + 1, words, "CPU", tones.mute, false, (x + cells as i32 - at - 1).max(0) as usize);
+            }
+            None => { sheet.text(x, words, &card.said, tones.mute, false, cells); }
+        }
+        sheet.text(x, words + 1, &card.name, tones.mute, false, cells);
+        x += step;
     }
 }

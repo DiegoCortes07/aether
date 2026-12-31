@@ -39,11 +39,11 @@ Si en la [pantalla de inicio](compute/launch-location.md) eliges **Máquina virt
 - `project` nombra el repositorio, la rama de origen y el commit, sin carpetas ni ramas de este PC.
 - `machine` explica que trabaja en una copia del repositorio y que lo que esté fuera de él no está a su alcance.
 - `related_agents` conserva a quién se menciona y por qué, sin su rama ni su carpeta, que allí no existen.
-- `finish` pide dejar los cambios en la carpeta, sin commits: AETHER los recoge en una rama aparte.
-- `build_location` se omite: la máquina añade su propia nota sobre compilar.
+- `finish` deja los cambios en la carpeta, sin commits: AETHER los recoge en una rama aparte. También exige compilar y ejecutar las pruebas pertinentes en la VM, sin pedir otra elección de destino. El agente informa los comandos ejecutados y resultados reales, o el bloqueo; nunca presenta como hecho una comprobación omitida. Las restricciones explícitas y la política del proyecto siguen aplicando.
+- `build_location` se omite: el agente ya está en la máquina virtual y no debe volver a preguntar dónde compilar.
 - La política web es la misma, pero las herramientas web de AETHER solo están en este PC.
 
-Una tarea que solo dice `Lee primero el handoff: <path>` también funciona si es de una misión de AETHER: se envía el texto guardado, precedido de estas indicaciones. El handoff viaja entero o no viaja: el máximo son 64 KB.
+Una tarea que solo dice `Lee primero el handoff: <path>` también funciona si es de una misión de AETHER: se envía el texto guardado, precedido de estas indicaciones. En ese caso, estas indicaciones sustituyen también cualquier `build_location` del handoff guardado. El handoff viaja entero o no viaja: el máximo son 64 KB.
 
 ## Pasos explícitos y preguntas
 
