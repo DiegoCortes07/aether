@@ -1283,7 +1283,10 @@ impl Aether {
         // Asked for by name, so a follower of the same agent or an open terminal is no reason to wait for its end.
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
-        if let Some(open) = visits::live(&db, &r, &io) { return self.cloud_pickup(&db, &r, &root, open); }
+        if let Some(open) = visits::live(&db, &r, &io) {
+            if self.waits.unasked() { return Err(UNASKED_REFUSAL.into()); }
+            return self.cloud_pickup(&db, &r, &root, open);
+        }
         let per_run = run_row(r.id());
         let legacy = row(&r.plan.run.destination);
         if let Some(job) = self.background.running().into_iter().find(|job| job.target == per_run || job.target == legacy) {

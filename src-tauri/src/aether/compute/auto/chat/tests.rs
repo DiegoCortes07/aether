@@ -2247,6 +2247,66 @@ fn a_running_agent_is_picked_up_when_asked_and_each_request_is_a_newer_copy_in_i
 }
 
 #[test]
+fn an_unasked_turn_cannot_start_a_live_pickup() {
+    let (h, cloud, _, r) = working(true);
+    cloud.seen.take();
+    let args = json!({"action":"result","id":&r.id()[..8]});
+    match h.aether.as_nobodys(|| direct(&h, &cloud, args)) {
+        Direct::Refused(why) => assert!(why.contains(UNASKED_REFUSAL), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!h.aether.background.running().iter().any(|job| job.target.ends_with(":copia")));
+    assert_eq!(snapshot_ops(&cloud), 0);
+}
+
+#[test]
+fn a_live_pickup_does_not_block_the_closing_visit_delivery() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
+    let (cloud, mut db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.leaves(&[("notas.md", "hecho\n")]);
+    let r = cloud.run(&mut db, &Work::agent(Some("claude"), "Escribe las notas").unwrap());
+    drop(db);
+    let h = open_aether(&cloud, &data);
+    let (started, downloading) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let closed = Arc::new(AtomicBool::new(false));
+    let (far, done) = (cloud.clone(), closed.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            let state = if done.load(Ordering::SeqCst) { "completed" } else { "running" };
+            return Ok(json!({"rid":body["rid"],"ok":true,"result":{"visit":3,"state":state}}));
+        }
+        if body["op"] == "agent_snapshot_recv" {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(65)).unwrap();
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    let args = json!({"action":"result","id":&r.id()[..8]});
+    answered(&h, &cloud, args.clone());
+    downloading.recv_timeout(Duration::from_secs(30)).unwrap();
+    closed.store(true, Ordering::SeqCst);
+    answered(&h, &cloud, args);
+    until("delivery during pickup", || h.events.lock().unwrap().iter().find_map(|event| match event {
+        AetherEvent::Say { text, .. } if text.contains("No pude seguir con") => panic!("{text}"),
+        AetherEvent::Say { text, .. } if text.contains("Visita 3 a la terminal de Claude") => Some(()),
+        _ => None,
+    }));
+    release.send(()).unwrap();
+    notice(&h, "Copia de los cambios actuales");
+    let missions = h.aether.missions.lock().unwrap();
+    assert_eq!(missions.len(), 2);
+    assert_ne!(missions[0].request.plan.branch, missions[1].request.plan.branch);
+    assert_eq!(deliver::visited(&Store::open(&data).unwrap(), &r), 3);
+}
+
+#[test]
 fn an_open_terminal_visit_is_picked_up_with_its_number_and_leaves_its_receipts_alone() {
     let (cloud, mut db) = lab(VM);
     let (cloud, data) = (Arc::new(cloud), home(&db));

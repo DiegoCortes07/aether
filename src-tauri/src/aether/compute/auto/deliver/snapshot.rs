@@ -23,8 +23,10 @@ pub(in crate::aether::compute) fn pickup(
 ) -> Result<Report, String> {
     continuity::live_target(r)?;
     let who = r.agent_name();
-    // Never while a delivery of this run writes its branch.
-    let _lock = visit::lock(db, r)?;
+    // A closing visit must be able to deliver during this download. The exclusive
+    // scratch directory and fresh branch are independent of the delivery receipts.
+    db.writable()?;
+    if !private::safe_dir(&db.dir) { return Err(UNSAFE.into()); }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let path = db.dir.join(format!("live-{}", &nonce[..12]));
     // Exclusive: a folder that already exists is never ours, so it is never removed.
