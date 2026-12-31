@@ -90,7 +90,7 @@ pub(in crate::tui) fn choices() -> Vec<(&'static str, bool)> {
     known().into_iter().map(|(id, name, _)| (name, !hidden.iter().any(|h| h == id))).collect()
 }
 
-const USAGE: &str = "Uso: /cuotas, /cuotas quitar <nombre> o /cuotas agregar <nombre> (también: todas).";
+const USAGE: &str = "Uso: /cuotas, /cuotas quitar <nombre>, /cuotas agregar <nombre> (también: todas), /cuotas equipos o /cuotas ver.";
 
 fn list(names: &[&str]) -> String {
     if names.is_empty() { "ninguna".to_owned() } else { names.join(", ") }
@@ -106,14 +106,32 @@ pub(in crate::tui) fn shows(verb: &str) -> Option<bool> {
     }
 }
 
-/// `/cuotas` alone says what is shown and what is hidden; `/cuotas quitar <nombre>` (or `ocultar`) takes a quota off
-/// the board and `/cuotas agregar <nombre>` (or `mostrar`, `añadir`) brings it back; `todas` names every one. The
-/// choice is saved; one that cannot be saved still applies to this session and the sentence says so.
+/// Which of the two things the corner of the quotas shows after `/cuotas equipos` (true) or `/cuotas ver` (false);
+/// `None` for any other word.
+fn turns(word: &str) -> Option<bool> {
+    match super::super::radar::fold(word).as_str() {
+        "equipos" | "equipo" | "maquinas" => Some(true),
+        "ver" | "cuotas" => Some(false),
+        _ => None,
+    }
+}
+
+/// `/cuotas equipos` puts the person's machines in the corner of the quotas and `/cuotas ver` brings the quotas back
+/// (`super::fleet`, F8), which no file remembers. `/cuotas` alone says what is shown and what is hidden;
+/// `/cuotas quitar <nombre>` (or `ocultar`) takes a quota off the board and `/cuotas agregar <nombre>` (or `mostrar`,
+/// `añadir`) brings it back; `todas` names every one. That choice is saved; one that cannot be saved still applies to
+/// this session and the sentence says so.
 pub(in crate::tui) fn command(arg: &str) -> String {
     let arg = arg.trim();
     if arg.is_empty() {
         let (shown, hidden) = listing();
-        return format!("Cuotas en pantalla: {}. Ocultas: {}. Quita una con /cuotas quitar <nombre> o vuelve a mostrarla con /cuotas agregar <nombre>.", list(&shown), list(&hidden));
+        return format!("Cuotas en pantalla: {}. Ocultas: {}. Quita una con /cuotas quitar <nombre> o vuelve a mostrarla con /cuotas agregar <nombre>. Con F8 ves tus equipos en su lugar.", list(&shown), list(&hidden));
+    }
+    if let Some(machines) = turns(arg) {
+        super::fleet::show(machines);
+        let done = if machines { "Tus equipos están en el sitio de las cuotas. Con F8 o /cuotas ver vuelven las cuotas." }
+            else { "Las cuotas vuelven a su sitio. Con F8 o /cuotas equipos ves tus equipos." };
+        return if super::fleet::hidden() { format!("{done} Ahora no se ve: muestra la columna derecha con Alt+], sal del inspector con F4 o de concentración con F7.") } else { done.to_owned() };
     }
     let (verb, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(v, r)| (v, r.trim()));
     let Some(show) = shows(verb) else { return USAGE.to_owned() };

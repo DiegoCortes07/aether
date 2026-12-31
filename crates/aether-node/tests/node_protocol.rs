@@ -473,7 +473,11 @@ fn probe_reports_build_capabilities_and_machine_identity() {
     assert_eq!(before_hello["error"]["reason"], "state_changed");
     let hello = node.handle(Request::Hello { v: 1, rid: 8 }).to_value();
     assert_eq!(hello["ok"], true);
-    for op in ["storage", "log", "sources"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == op), "{op}"); }
+    for op in ["storage", "log", "sources", "usage"] { assert!(hello["result"]["caps"].as_array().unwrap().iter().any(|cap| cap == op), "{op}"); }
+    let usage = node.handle(serde_json::from_str(r#"{"op":"usage","v":1,"rid":10}"#).unwrap()).to_value();
+    assert_eq!((&usage["rid"], &usage["ok"], &usage["result"]["machine"]), (&serde_json::json!(10), &serde_json::json!(true), &serde_json::json!("machine-1")));
+    assert!(usage["result"]["memory_mib"].as_u64().is_some_and(|mib| mib > 0), "{usage}");
+    assert!(serde_json::from_str::<Request>(r#"{"op":"usage","v":1,"rid":10,"path":"/"}"#).is_err());
     let value = node.handle(Request::Probe { v: 1, rid: 9 }).to_value();
     let result = &value["result"];
     for key in ["state_id", "boot_id"] {

@@ -10,6 +10,7 @@ mod delivery;
 mod download;
 mod equipos;
 mod evidence;
+pub(crate) mod fleet;
 mod github;
 mod local_files;
 mod loss;
@@ -31,6 +32,7 @@ mod ssh;
 mod store;
 mod transfers;
 mod upload;
+mod vitals;
 pub(crate) mod vm;
 
 use super::{workspace, Aether};

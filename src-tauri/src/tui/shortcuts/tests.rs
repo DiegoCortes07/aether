@@ -151,6 +151,12 @@ fn the_digits_and_the_click_of_the_chats_selector_are_in_the_table() {
 }
 
 #[test]
+fn the_key_that_shows_the_machines_in_the_place_of_the_quotas_is_in_the_table() {
+    let row = SHORTCUTS.iter().find(|s| s.keys == "F8").expect("F8 is missing");
+    assert!(row.context == RADAR_Y_ENTRADA && row.about.contains("equipos") && row.about.contains("cuotas"), "{row:?}");
+}
+
+#[test]
 fn shift_tab_is_not_advertised_as_a_chat_mode_switch() {
     assert!(!listed("Shift+Tab", ENTRADA));
 }

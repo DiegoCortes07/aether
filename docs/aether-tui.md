@@ -125,6 +125,7 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 ## Vistas y ajustes de pantalla
 
 - En **Riel · Órbita**, **F4** cambia el panel inspector; **F7** o **Alt+2** concentra la pantalla en el chat y, al repetirlo, restaura las columnas anteriores. Las demás disposiciones y sus divisores están en [aether-columns.md](aether-columns.md); las vistas del inspector, en [aether-orbit.md](aether-orbit.md).
+- **F8** cambia las cuotas por tus equipos (este PC y tus máquinas virtuales): si están encendidos y cuánta CPU, memoria y disco usan. Otra vez **F8** devuelve las cuotas. Véase [qué muestra y cuándo pregunta](compute/ask.md#verlo-en-pantalla).
 - `/interfaz órbita`, `/interfaz horizonte` y `/interfaz colonia` cambian el diseño de la pantalla sin cambiar las teclas; `/theme` cambia los colores de cualquiera. Véase [Diseños y temas](aether-designs.md).
 - Los paneles de detalle del radar usan **0–4**. Al cambiar el modo de interfaz se mantienen distintos los ajustes propios de Riel; véase [aether-setup.md](aether-setup.md).
 - Para ayuda contextual en pantalla, las vistas muestran sus propios controles. Un atajo solo funciona cuando esa vista y foco están activos.

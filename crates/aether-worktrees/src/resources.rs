@@ -98,6 +98,44 @@ pub fn sample(dir: &Path) -> Sample {
     }
 }
 
+/// What this machine has and how much of it is in use. What could not be read is absent, never zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Host {
+    pub cpu: Option<u64>,
+    /// What a new program could still take.
+    pub memory_free_mb: Option<u64>,
+    pub memory_mb: Option<u64>,
+    pub disk_free_mb: Option<u64>,
+    pub disk_mb: Option<u64>,
+}
+
+/// Reads the same machine again and again: its CPU is how busy it has been since the reading before, so nobody waits.
+#[derive(Debug, Default)]
+pub struct Meter { last: Option<(u64, u64)> }
+
+impl Meter {
+    /// `dir` picks the volume. The first reading has no CPU.
+    pub fn read(&mut self, dir: &Path) -> Host {
+        let now = cpu_counters();
+        let cpu = self.last.zip(now).and_then(|(last, now)| busy_percent(last.0, last.1, now.0, now.1));
+        self.last = now;
+        let (memory_free_mb, memory_mb) = memory_mb();
+        let volume = volume_mb(dir);
+        Host { cpu, memory_free_mb, memory_mb, disk_free_mb: volume.map(|v| v.0), disk_mb: volume.map(|v| v.1) }
+    }
+}
+
+fn cpu_busy_percent() -> Option<u64> {
+    let (total_a, idle_a) = cpu_counters()?;
+    thread::sleep(Duration::from_millis(80));
+    let (total_b, idle_b) = cpu_counters()?;
+    busy_percent(total_a, idle_a, total_b, idle_b)
+}
+
+fn available_memory_mb() -> Option<u64> { memory_mb().0 }
+
+fn disk_free_mb(dir: &Path) -> Option<u64> { volume_mb(dir).map(|(free, _)| free) }
+
 fn busy_percent(total_a: u64, idle_a: u64, total_b: u64, idle_b: u64) -> Option<u64> {
     let total = total_b.checked_sub(total_a)?;
     if total == 0 { return None; }
@@ -106,10 +144,10 @@ fn busy_percent(total_a: u64, idle_a: u64, total_b: u64, idle_b: u64) -> Option<
 }
 
 #[cfg(target_os = "linux")]
-fn parse_available_memory_mb(text: &str) -> Option<u64> {
+fn parse_memory_mb(text: &str, name: &str) -> Option<u64> {
     let kb = text.lines().find_map(|line| {
         let (key, rest) = line.split_once(':')?;
-        if key != "MemAvailable" { return None; }
+        if key != name { return None; }
         rest.split_whitespace().next()?.parse::<u64>().ok()
     })?;
     Some(kb / 1024)
@@ -133,14 +171,6 @@ fn cpu_counters() -> Option<(u64, u64)> {
     parse_linux_cpu_counters(line)
 }
 
-#[cfg(target_os = "linux")]
-fn cpu_busy_percent() -> Option<u64> {
-    let (total_a, idle_a) = cpu_counters()?;
-    thread::sleep(Duration::from_millis(80));
-    let (total_b, idle_b) = cpu_counters()?;
-    busy_percent(total_a, idle_a, total_b, idle_b)
-}
-
 #[cfg(target_os = "windows")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -158,7 +188,7 @@ extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_cpu_counters() -> Option<(u64, u64)> {
+fn cpu_counters() -> Option<(u64, u64)> {
     let mut idle = FileTime { low: 0, high: 0 };
     let mut kernel = idle;
     let mut user = idle;
@@ -167,21 +197,14 @@ fn windows_cpu_counters() -> Option<(u64, u64)> {
     Some((kernel.value().saturating_add(user.value()), idle.value()))
 }
 
-#[cfg(target_os = "windows")]
-fn cpu_busy_percent() -> Option<u64> {
-    let (total_a, idle_a) = windows_cpu_counters()?;
-    thread::sleep(Duration::from_millis(80));
-    let (total_b, idle_b) = windows_cpu_counters()?;
-    busy_percent(total_a, idle_a, total_b, idle_b)
-}
-
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn cpu_busy_percent() -> Option<u64> { None }
+fn cpu_counters() -> Option<(u64, u64)> { None }
 
+/// What is free, and the whole of it.
 #[cfg(target_os = "linux")]
-fn available_memory_mb() -> Option<u64> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
-    parse_available_memory_mb(&text)
+fn memory_mb() -> (Option<u64>, Option<u64>) {
+    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    (parse_memory_mb(&text, "MemAvailable"), parse_memory_mb(&text, "MemTotal"))
 }
 
 #[cfg(target_os = "windows")]
@@ -196,23 +219,24 @@ struct MemoryStatus {
 extern "system" { fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32; }
 
 #[cfg(target_os = "windows")]
-fn available_memory_mb() -> Option<u64> {
+fn memory_mb() -> (Option<u64>, Option<u64>) {
     let mut status = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, load: 0,
         total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0,
         avail_virtual: 0, avail_extended: 0 };
     // SAFETY: The structure has the documented size and is fully initialized.
-    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { return None; }
-    Some(status.avail_phys / (1024 * 1024))
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { return (None, None); }
+    (Some(status.avail_phys / (1024 * 1024)), Some(status.total_phys / (1024 * 1024)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn available_memory_mb() -> Option<u64> { None }
+fn memory_mb() -> (Option<u64>, Option<u64>) { (None, None) }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 unsafe extern "C" { fn statvfs(path: *const std::ffi::c_char, buf: *mut std::ffi::c_void) -> i32; }
 
+/// What this account can still write in the volume of `dir`, and the size of that volume.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn disk_free_mb(dir: &Path) -> Option<u64> {
+fn volume_mb(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = dir.as_os_str().as_bytes();
     if bytes.contains(&0) { return None; }
@@ -224,12 +248,12 @@ fn disk_free_mb(dir: &Path) -> Option<u64> {
     // SAFETY: `path` is NUL-terminated; `stats` is aligned writable storage, much larger
     // than Linux's statvfs structure on supported 64-bit targets.
     if unsafe { statvfs(path.as_ptr(), stats.as_mut_ptr().cast()) } != 0 { return None; }
-    let bytes = (stats[1] as u128).checked_mul(stats[4] as u128)?;
-    Some((bytes / (1024 * 1024)).min(u64::MAX as u128) as u64)
+    let mb = |blocks: std::ffi::c_ulong| ((stats[1] as u128 * blocks as u128) / (1024 * 1024)).min(u64::MAX as u128) as u64;
+    Some((mb(stats[4]), mb(stats[2])))
 }
 
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
-fn disk_free_mb(_: &Path) -> Option<u64> { None }
+fn volume_mb(_: &Path) -> Option<(u64, u64)> { None }
 
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
@@ -247,20 +271,20 @@ extern "system" { fn GetLastInputInfo(info: *mut LastInputInfo) -> i32; }
 struct LastInputInfo { size: u32, time: u32 }
 
 #[cfg(target_os = "windows")]
-fn disk_free_mb(dir: &Path) -> Option<u64> {
+fn volume_mb(dir: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     let mut path: Vec<u16> = dir.as_os_str().encode_wide().collect();
     path.push(0);
-    let mut available = 0u64;
+    let (mut available, mut total) = (0u64, 0u64);
     // SAFETY: path is NUL-terminated and each output points to initialized writable storage.
-    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, &mut total, std::ptr::null_mut()) } == 0 {
         return None;
     }
-    Some(available / (1024 * 1024))
+    Some((available / (1024 * 1024), total / (1024 * 1024)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn disk_free_mb(_: &Path) -> Option<u64> { None }
+fn volume_mb(_: &Path) -> Option<(u64, u64)> { None }
 
 #[cfg(target_os = "windows")]
 fn user_active(_: &Path) -> Option<bool> {
@@ -347,8 +371,10 @@ mod tests {
         assert_eq!(super::busy_percent(200, 100, 100, 50), None);
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(super::parse_available_memory_mb("MemTotal: 4096 kB\nMemAvailable: 2097152 kB\n"), Some(2048));
-            assert_eq!(super::parse_available_memory_mb("MemTotal: 4096 kB\n"), None);
+            let text = "MemTotal: 4194304 kB\nMemAvailable: 2097152 kB\n";
+            assert_eq!(super::parse_memory_mb(text, "MemAvailable"), Some(2048));
+            assert_eq!(super::parse_memory_mb(text, "MemTotal"), Some(4096));
+            assert_eq!(super::parse_memory_mb("MemTotal: 4096 kB\n", "MemAvailable"), None);
             assert_eq!(super::parse_linux_cpu_counters("cpu 100 10 20 60 5 2 3 4 50 5"), Some((204, 65)));
             assert_eq!(super::parse_linux_cpu_counters("cpu0 100 10 20 60"), None);
         }
@@ -361,5 +387,18 @@ mod tests {
         assert!(snapshot.available_mb.is_some());
         #[cfg(any(target_os = "windows", all(target_os = "linux", target_pointer_width = "64")))]
         assert!(snapshot.disk_free_mb.is_some());
+    }
+
+    #[test]
+    fn a_meter_compares_each_reading_with_the_one_before() {
+        let mut meter = super::Meter::default();
+        assert_eq!(meter.read(std::path::Path::new(".")).cpu, None, "nothing to compare the first one with");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let host = meter.read(std::path::Path::new("."));
+        assert!(host.cpu.is_none_or(|busy| busy <= 100));
+        assert!(host.memory_free_mb.is_none_or(|free| host.memory_mb.is_some_and(|whole| free <= whole)));
+        assert!(host.disk_free_mb.is_none_or(|free| host.disk_mb.is_some_and(|whole| free <= whole)));
+        #[cfg(any(target_os = "windows", all(target_os = "linux", target_pointer_width = "64")))]
+        assert!(host.memory_mb.is_some_and(|mb| mb > 0) && host.disk_mb.is_some_and(|mb| mb > 0));
     }
 }

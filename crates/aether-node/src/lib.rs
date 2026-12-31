@@ -18,6 +18,7 @@ mod preflight;
 mod progress;
 mod queue;
 mod storage;
+mod usage;
 mod plain;
 mod private_state;
 pub use progress::Snapshot as BuildProgress;
@@ -103,11 +104,12 @@ pub enum Request {
     Log { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     Cancel { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, mode: CancelMode, grace_s: u32 },
     Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
+    Usage { v: u8, rid: u64 },
 }
 
 impl Request {
-    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Log { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } | Self::Sources { rid, .. } => *rid } }
-    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Log { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } | Self::Sources { v, .. } => *v } }
+    fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Preflight { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Storage { rid, .. } | Self::Log { rid, .. } | Self::Put { rid, .. } | Self::Recv { rid, .. } | Self::Cancel { rid, .. } | Self::Sources { rid, .. } | Self::Usage { rid, .. } => *rid } }
+    fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Preflight { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Storage { v, .. } | Self::Log { v, .. } | Self::Put { v, .. } | Self::Recv { v, .. } | Self::Cancel { v, .. } | Self::Sources { v, .. } | Self::Usage { v, .. } => *v } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,7 +145,7 @@ impl Response {
                 let mut caps = vec![
                     "hello", "probe", "preflight", "start", "status", "cancel", "recv", "storage",
                     "log", "sources", "put", aether_run::windows_release::CAPABILITY,
-                    aether_run::BUILD_QUEUE_CAPABILITY,
+                    aether_run::BUILD_QUEUE_CAPABILITY, aether_run::usage::CAPABILITY,
                 ];
                 if *deliver_dual {
                     caps.push(aether_run::deliver::CAPABILITY);
@@ -311,6 +313,7 @@ impl<B: Backend> Node<B> {
                 Ok((state_id, boot_id, now_ms)) => Response::Probe { rid, projects: self.config.projects.keys().cloned().collect(), systemd_persistent: self.backend.systemd_persistent(), memory_mib: memory_mib(), tools: available_tools(), machine: self.config.machine.clone(), state_id, boot_id, now_ms, stops_ms: power::stops_ms(now_ms) },
                 Err(_) => Response::Denied { rid, reason: "state_changed".into() },
             },
+            Request::Usage { .. } => Response::Artifact(usage::reply(rid, &self.config.machine, &self.state_dir)),
             Request::Put { upload, .. } => {
                 let Some(policy) = self.config.projects.get(&upload.project).filter(|p| p.allow_import) else {
                     return Response::Denied { rid, reason: "import_not_allowed".into() };

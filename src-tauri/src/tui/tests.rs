@@ -7884,6 +7884,46 @@ fn the_rail_composer_has_no_badge_while_typing_and_says_any_other_mode() {
     assert!(shown(&state).contains(" NORMAL "), "with the keys elsewhere the composer says so");
 }
 
+/// F8 and a click on the names over the quotas put the person's machines in their place and take them away again. Where
+/// the screen has no such corner it says so, and no machine is asked behind it.
+#[test]
+fn f8_and_a_click_on_its_name_turn_the_corner_of_the_quotas() {
+    use interface::Interface;
+    struct Plain;
+    impl chat::Engine for Plain {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+    }
+    let play = |which: Interface, mut events: Vec<Event>| {
+        interface::set(which);
+        quota::fleet::show(false);
+        events.push(ctrl_c());
+        let mut queue: std::collections::VecDeque<_> = events.into();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(std::sync::Arc::new(Plain), rx).with_memory_state("offline");
+        let hud = || Some(hud_model("Observador conectado", &[], None, 0).with_machines(quota::fleet::showing().then(quota::fleet::tests::sample)));
+        let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), hud, |_| None, Some(panel), || {}, || {}).unwrap();
+        interface::set(Interface::Classic);
+        screen(&terminal)
+    };
+    let f8 = || press(KeyCode::F(8));
+    for (which, name) in [(Interface::Classic, "Cuotas"), (Interface::Rail, "EQUIPOS"), (Interface::Orbit, "EQUIPOS")] {
+        let quotas = play(which, vec![]);
+        assert!(!quotas.contains("aether-lab"), "Aether opens with the quotas:\n{quotas}");
+        let machines = play(which, vec![f8()]);
+        assert!(machines.contains("aether-lab") && machines.contains("Este PC") && quota::fleet::showing(), "{which:?}:\n{machines}");
+        assert!(!play(which, vec![f8(), f8()]).contains("aether-lab"), "{which:?}: the same key brings the quotas back");
+        let clicked = play(which, vec![left_press(frame_cell(&quotas, name)).unwrap()]);
+        assert!(clicked.contains("aether-lab"), "{which:?}: a click on «{name}»:\n{clicked}");
+    }
+    let _ = layout::columns::select(layout::columns::Preset::Focus);
+    let hidden = play(Interface::Rail, vec![f8()]);
+    let _ = layout::columns::select(layout::columns::Preset::Conversation);
+    assert!(hidden.contains("Las cuotas y los equipos") && !quota::fleet::showing(), "{hidden}");
+    quota::fleet::show(false);
+}
+
 /// Concentration (F7, `layout::columns::focused`) is the conversation and its composer on the whole screen: no rail, no quotas, no
 /// line and no name over them, and one hint, the way out. A mode in force is still said over the chat.
 #[test]

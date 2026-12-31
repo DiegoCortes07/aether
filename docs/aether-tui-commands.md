@@ -119,11 +119,11 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | [`/compilar recoger`](compute/artifacts.md), [`archivos`](compute/local-files.md) | `/compilar recoger <id> <huella> todos` | Recupera copias de Actions. Usa `windows` o `linux` para una de ellas y `linux` para el nodo. `archivos <id>` verifica lo guardado sin red. |
 | `/compilar cancelar`, `cerrar` | `/compilar cancelar <id> <huella>` | Descarta la propuesta o pide parar. Cerrar un resultado incompleto no borra archivos ni repite el trabajo. |
 | [`/compilar entrega`](compute/delivery.md), [`avisar`](compute/author.md) | `/compilar entrega <id>` | Resume evidencia de ambas plataformas. `avisar <id>` prepara por separado un aviso a la misión autora. |
-| [`/equipos`](compute/equipos.md) | `/equipos preparar taller build` | Alta, sonda, permiso por proyecto, pausa y baja. La vista previa es local. |
+| [`/equipos`](compute/equipos.md) | `/equipos preparar taller build` | Alta, sonda, permiso por proyecto, pausa y baja. Sin argumentos, lo último que se supo de cada máquina, sin preguntarles. La vista previa es local. |
 | [`/equipos instantanea`](compute/snapshot.md), `enviar` | `/equipos enviar ayuda` | Separa crear una copia privada de autorizar el envío de un historial Git preciso. |
 | [`/llevar`](compute/continuity.md) | `/llevar taller codex -- Revisa los tests` | Prepara una sesión nueva con resumen. `ver`, `confirmar`, `actualizar`, `actividad` y `cancelar` actúan sobre esa tarea. |
 | [`/llevar resultado`](compute/results.md), `parcial` | `/llevar resultado <id>` | Solicita el manifiesto. `recoger`, `archivos` y `parche` no aplican cambios. Una pausa por cuota permite revisar `suspender` y después `continuar` con nuevo permiso. |
-| [`/nube [carpeta]`](compute/ask.md) | `/nube` | Tus máquinas, si responden, y los trabajos de este proyecto en ellas. |
+| [`/nube [carpeta]`](compute/ask.md) | `/nube` | Tus máquinas virtuales: si están [encendidas, qué tienen y cuánta CPU, memoria y disco usan](compute/ask.md#cómo-está-la-máquina). También los trabajos de este proyecto en ellas. Solo consulta. |
 | [`/ausencia`](compute/briefing.md) | `/ausencia informe` | Compilaciones, transferencias y tareas que requieren atención. `avisos` y `avisos visto <número>` son locales. |
 | [`/gasto`](compute/spending.md) | `/gasto manual lista` | Compromisos de VM, simulaciones, topes y recuperación. No administra recursos reales. Para modelos usa `/cost` y `/budget`. |
 
@@ -192,7 +192,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 |---|---|---|
 | `/theme` | `/theme [nombre]` | Abre selector con vista previa o aplica el tema nombrado; se guarda. Hay quince: `constelación`, `alto-contraste`, `claro`, `nebulosa`, `medianoche`, `eclipse`, `aurora`, `marte`, `cobalto`, `selene`, `alba`, `nácar`, `duna`, `manglar` y `prisma`. |
 | `/interfaz` | `/interfaz [riel o órbita o horizonte o colonia o clásica]` | Cambia el diseño de la pantalla; se guarda. Sin un tema elegido, cada diseño trae el suyo. |
-| `/cuotas` | `/cuotas`, `/cuotas agregar <nombre>`, `/cuotas quitar <nombre>` | Lista cuotas visibles/ocultas o cambia qué cuotas muestra el panel; selección persistente. También reconoce `añadir`, `mostrar`, `ocultar` y `todas`. |
+| `/cuotas` | `/cuotas`, `/cuotas agregar <nombre>`, `/cuotas quitar <nombre>`, `/cuotas equipos`, `/cuotas ver` | Lista cuotas visibles/ocultas o cambia qué cuotas muestra el panel; selección persistente. También reconoce `añadir`, `mostrar`, `ocultar` y `todas`. `equipos` pone [tus equipos](compute/ask.md#verlo-en-pantalla) en su lugar y `ver` devuelve las cuotas, como **F8**; eso no se guarda. |
 | `/planet` | `/planet [corazón o nombre]` | Enciende/apaga el corazón o el planeta nombrado; se guarda. |
 | `/changes` | `/changes` | Abre Cambios, también con **c** desde el radar. Véase [aether-changes.md](aether-changes.md). |
 | `/adjuntar` | `/adjuntar [ruta]` | Sin ruta abre el selector de imágenes; con ruta adjunta un archivo a la composición. Solo se admiten formatos, cantidades y tamaños compatibles; véase [imágenes](aether-images.md). |

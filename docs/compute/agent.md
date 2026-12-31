@@ -139,7 +139,8 @@ observer retries twice at the same cursor, checking the original authorization
 and visit each time. A persistent miss gets an explicit notice before closing;
 an active run simply continues polling. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
-Both are listed in `hello.caps`.
+[`usage`](node.md#protocolo-v1) measures the machine without running any agent.
+All of them are listed in `hello.caps`.
 
 When `hello.caps` includes `agent_handoff`, a frozen `AgentSpec` may carry an
 optional `handoff`: the whole brief of the task, up to 64 KiB in several lines.

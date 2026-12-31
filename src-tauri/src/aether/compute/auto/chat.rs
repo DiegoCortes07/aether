@@ -10,11 +10,11 @@ use crate::{
     aether::{
         background::{elapsed, Ticket},
         compute::{
-            continuity, equipos, machines::{self, Machine, Role},
+            continuity, machines::{self, Machine, Role},
             remote::{Action as Message, Transport},
             source::Checkout,
             store::{Outcome, Phase, Record, Store},
-            vm,
+            vitals, vm,
         },
         agents::handoff_pointer,
         dispatch::{router::brief, tools::{task_without_closing_instruction, Mission, MissionRequest}},
@@ -490,7 +490,8 @@ fn overview(
     machines::initialize(&db.conn)?;
     let known = registered(db, None)?;
     if known.is_empty() { return nobody(db, "", &Work::Build { level: "full" }, None); }
-    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
+    let asking = ask.then(|| vitals::ask(db, &known));
+    let answers = if ask { vitals::answers(db, &known, io.request) } else { Vec::new() };
     let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
     let owned_runs = match repo {
         Some((_, project)) => delivery::delivery_owned_run_ids(db, project)?,
@@ -505,6 +506,10 @@ fn overview(
             if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
         }
     }
+    let told = match asking {
+        Some(asking) => vitals::now(db, &known, asking, &|id| on(id).map(|answer| answer.is_some()), io.request, (io.now)()),
+        None => vitals::Told { sheets: vitals::last(db, &known, (io.now)()), notes: Vec::new() },
+    };
 
     // A refresh can free a slot. Count after probing and read the project
     // rows in the same snapshot, without keeping a transaction across I/O.
@@ -526,58 +531,62 @@ fn overview(
     snapshot.commit().map_err(|e| format!("registro de Compute: {e}"))?;
 
     let mut lines = vec!["Máquinas".to_owned()];
-    for machine in &known {
-        let role = machines::role(&db.conn, &machine.id)?;
-        let mut line = format!("- {} · {}", machine.id, match role {
-            Some(Role::Agent) => {
-                let ready: Vec<_> = machines::agents(&db.conn, &machine.id)?.keys().filter_map(|id| profile_name(id)).collect();
-                if ready.is_empty() { "ningún agente listo".into() } else { ready.join(", ") }
-            }
-            Some(Role::Build) => "compila y prueba".into(),
-            None => "sin comprobar".into(),
-        });
-        line.push_str(match machine.state.as_str() {
-            "paused" => " · en pausa",
-            "blocked" => " · bloqueada: contestó otro servidor en su dirección",
-            _ => match on(&machine.id) {
-                Some(Some(_)) => " · responde",
-                Some(None) => " · no responde",
-                None => "",
-            },
-        });
-        let active = active_by_machine.get(&machine.id).copied().unwrap_or(0);
-        if active > 0 {
-            match role {
-                Some(Role::Build)
-                    if machines::has_cap(&db.conn, &machine.id, aether_run::BUILD_QUEUE_CAPABILITY)
-                        .unwrap_or(false) =>
-                {
-                    line.push_str(&format!(
-                        " · {active} en curso/cola (máx. {})",
-                        aether_run::MAX_CONCURRENT_BUILDS
-                    ));
+    for sheet in told.sheets {
+        lines.extend(sheet.lines);
+        for machine in sheet.accounts {
+            let role = machines::role(&db.conn, &machine.id)?;
+            let mut line = format!("- {} · {}", machine.id, match role {
+                Some(Role::Agent) => {
+                    let ready: Vec<_> = machines::agents(&db.conn, &machine.id)?.keys().filter_map(|id| profile_name(id)).collect();
+                    if ready.is_empty() { "ningún agente listo".into() } else { ready.join(", ") }
                 }
-                Some(Role::Agent)
-                    if machines::has_cap(&db.conn, &machine.id, aether_run::agent::CONCURRENCY_CAPABILITY)
-                        .unwrap_or(false) =>
-                {
-                    line.push_str(&format!(" · {active} en marcha"));
+                Some(Role::Build) => "compila y prueba".into(),
+                None => "sin comprobar".into(),
+            });
+            line.push_str(match machine.state.as_str() {
+                "paused" => " · en pausa",
+                "blocked" => " · bloqueada: contestó otro servidor en su dirección",
+                _ => match on(&machine.id) {
+                    Some(Some(_)) => " · responde",
+                    Some(None) => " · no responde",
+                    None => "",
+                },
+            });
+            let active = active_by_machine.get(&machine.id).copied().unwrap_or(0);
+            if active > 0 {
+                match role {
+                    Some(Role::Build)
+                        if machines::has_cap(&db.conn, &machine.id, aether_run::BUILD_QUEUE_CAPABILITY)
+                            .unwrap_or(false) =>
+                    {
+                        line.push_str(&format!(
+                            " · {active} en curso/cola (máx. {})",
+                            aether_run::MAX_CONCURRENT_BUILDS
+                        ));
+                    }
+                    Some(Role::Agent)
+                        if machines::has_cap(&db.conn, &machine.id, aether_run::agent::CONCURRENCY_CAPABILITY)
+                            .unwrap_or(false) =>
+                    {
+                        line.push_str(&format!(" · {active} en marcha"));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        if let Some((_, project)) = repo {
-            let grant = machines::get_grant(&db.conn, &machine.id, project)?;
-            if !(grant.build || grant.agent) { line.push_str(" · no conoce este proyecto"); }
-        }
-        // The time that was read before a restart says nothing of this one.
-        if on(&machine.id) == Some(Some(true)) {
-            if let Some(at) = machines::stops_ms(&db.conn, &machine.id)?.filter(|at| *at > (io.now)()) {
-                line.push_str(&format!(" · se apaga a las {}", db.clock(at)));
+            if let Some((_, project)) = repo {
+                let grant = machines::get_grant(&db.conn, &machine.id, project)?;
+                if !(grant.build || grant.agent) { line.push_str(" · no conoce este proyecto"); }
             }
+            // The time that was read before a restart says nothing of this one.
+            if !sheet.stops && on(&machine.id) == Some(Some(true)) {
+                if let Some(at) = machines::stops_ms(&db.conn, &machine.id)?.filter(|at| *at > (io.now)()) {
+                    line.push_str(&format!(" · se apaga a las {}", db.clock(at)));
+                }
+            }
+            lines.push(line);
         }
-        lines.push(line);
     }
+    lines.extend(told.notes);
     if repo.is_none() { return Ok(lines.join("\n")); }
     let shown: Vec<_> = all.iter().filter(|r| r.phase != Phase::Ended)
         .chain(all.iter().filter(|r| r.phase == Phase::Ended).take(FINISHED)).collect();
@@ -619,17 +628,6 @@ fn overview(
         }
     }
     Ok(lines.join("\n"))
-}
-
-/// Whether each account answers and, if so, whether the machine is still in the start that was checked. The accounts of
-/// one address answer the same: only the first one is asked.
-fn answers(db: &Store, known: &[Machine], request: &Transport<'_>) -> Vec<(String, Option<bool>)> {
-    let mut asked: Vec<(&Machine, Option<bool>)> = Vec::new();
-    for machine in known.iter().filter(|m| m.state == "active") {
-        let same = asked.iter().find(|(first, _)| first.host == machine.host && first.port == machine.port).map(|(_, on)| *on);
-        asked.push((machine, same.unwrap_or_else(|| equipos::answers(&db.dir, machine, request).ok())));
-    }
-    asked.into_iter().map(|(machine, on)| (machine.id.clone(), on)).collect()
 }
 
 fn state(db: &Store, r: &Record, step: Option<&str>, now: u64) -> String {

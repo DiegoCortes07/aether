@@ -1,7 +1,7 @@
 //! Horizonte: the chat across the whole screen between one line of agents and quotas and the edge of a world. The
 //! light says how AETHER is: strong while it works, with the sun further along the edge at every step of its plan that
 //! is behind; low before it starts, while it asks who should do something; and calm at rest. Each agent at work is a
-//! light over the edge.
+//! light over the edge. The line can show the person's machines instead of the quotas (F8).
 use super::*;
 use crate::tui::quota::Said;
 use crate::tui::scene::horizon::Horizon;
@@ -162,6 +162,37 @@ fn tags<'a, 'b>(agents: &'b [Agent<'a>], from: i32, width: i32) -> (Vec<Tag<'a, 
 /// Cells of the name at the start of the line, with its air.
 const NAME: i32 = 10;
 
+/// The machines in the place of the quotas, from the right edge inwards while they fit between the columns `from` and
+/// `right`: the mark of the state of each one, its name and how much of its processor and its memory is in use.
+fn render_machines(sheet: &mut Sheet, cards: &[Card], y: i32, (from, mut right): (i32, i32), wide: bool, calm: ratatui::style::Color) {
+    let tones = theme::tones();
+    let bar = if wide { 6 } else { 0 };
+    for card in cards.iter().rev() {
+        let name = commands::clip(&card.name, if wide { 20 } else { 12 });
+        let loads: Vec<(&str, u8)> = [("CPU", card.cpu), ("RAM", card.memory.as_ref().map(|part| part.used))].into_iter()
+            .filter_map(|(label, used)| Some((label, used?))).collect();
+        // Two cells of air, the label and one more, and the bar with the cell after it.
+        let each = |used: u8| 6 + Span::raw(format!("{used}%")).width() as i32 + if wide { bar + 1 } else { 0 };
+        let said = if loads.is_empty() { 1 + Span::raw(card.said.as_str()).width() as i32 } else { loads.iter().map(|(_, used)| each(*used)).sum() };
+        let cells = 2 + Span::raw(name.as_str()).width() as i32 + said;
+        if right - cells < from { break; }
+        let at = right - cells;
+        sheet.mark(at, y, card.sign.mark(), card.sign.fill(), true);
+        let mut at = sheet.text(at + 2, y, &name, tones.soft, false, usize::MAX);
+        if loads.is_empty() { sheet.text(at + 1, y, &card.said, tones.mute, false, usize::MAX); }
+        for (label, used) in loads {
+            at = sheet.text(at + 2, y, label, tones.mute, false, usize::MAX) + 1;
+            if wide {
+                sheet.bar(at, y, bar, f64::from(used) / 100.0, load_fill(card, used, calm), tones.line);
+                at += bar + 1;
+            }
+            let warned = card.live && quota::fleet::load(used) != Load::Calm;
+            at = sheet.text(at, y, &format!("{used}%"), load_ink(card, used, tones.soft), warned, usize::MAX);
+        }
+        right -= cells + 4;
+    }
+}
+
 fn render_line(sheet: &mut Sheet, view: &View, agents: &[Agent]) {
     let tones = theme::tones();
     let line = view.p.quota;
@@ -182,6 +213,10 @@ fn render_line(sheet: &mut Sheet, view: &View, agents: &[Agent]) {
     // The quotas from the right edge inwards, in their order: what is left of the tightest window of each.
     let calm = if tones.day.is_some() { tones.fills.accent } else { tones.soft };
     let mut right = left + width;
+    if let Some(machines) = &view.quota.machines {
+        render_machines(sheet, &machines.cards, y, (agents_end + 3, right), width >= WIDE, calm);
+        return;
+    }
     for gauge in view.quota.gauges().iter().rev() {
         let (value, ink, bar) = match &gauge.said {
             Said::Left { left, short, .. } => (format!("{left}%"), left_ink(*short, tones.soft), Some((f64::from(*left) / 100.0, *short))),
