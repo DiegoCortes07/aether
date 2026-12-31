@@ -129,165 +129,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-#[cfg(windows)]
-fn create_ntfs_junction(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *mut c_void,
-            disposition: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
-        fn DeviceIoControl(
-            device: *mut c_void,
-            code: u32,
-            in_buf: *const c_void,
-            in_size: u32,
-            out_buf: *mut c_void,
-            out_size: u32,
-            returned: *mut u32,
-            overlapped: *mut c_void,
-        ) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-
-    let abs = if source.is_absolute() {
-        source.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(source)
-    };
-    let raw = abs.to_string_lossy();
-    let print = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let substitute = format!(r"\??\{print}");
-    let sub_u16: Vec<u16> = substitute.encode_utf16().collect();
-    let print_u16: Vec<u16> = print.encode_utf16().collect();
-    let sub_bytes = sub_u16.len() * 2;
-    let print_bytes = print_u16.len() * 2;
-    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
-    if sub_bytes > u16::MAX as usize
-        || print_bytes > u16::MAX as usize
-        || data_len > u16::MAX as usize
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "junction target path too long",
-        ));
-    }
-
-    std::fs::create_dir(target)?;
-    let target_w: Vec<u16> = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            target_w.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE || handle.is_null() {
-        let err = std::io::Error::last_os_error();
-        let _ = std::fs::remove_dir(target);
-        return Err(err);
-    }
-
-    let mut buf = Vec::with_capacity(8 + data_len);
-    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-    buf.extend_from_slice(&(data_len as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&(sub_bytes as u16).to_le_bytes());
-    buf.extend_from_slice(&((sub_bytes + 2) as u16).to_le_bytes());
-    buf.extend_from_slice(&(print_bytes as u16).to_le_bytes());
-    for unit in &sub_u16 {
-        buf.extend_from_slice(&unit.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    for unit in &print_u16 {
-        buf.extend_from_slice(&unit.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u16.to_le_bytes());
-
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_SET_REPARSE_POINT,
-            buf.as_ptr().cast(),
-            buf.len() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok != 0 {
-        Ok(())
-    } else {
-        let err = std::io::Error::last_os_error();
-        let _ = std::fs::remove_dir(target);
-        Err(err)
-    }
-}
-
-fn link_dir_readonly(source: &Path, target: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if create_ntfs_junction(source, target).is_ok() {
-            return Ok(());
-        }
-        use std::os::windows::process::CommandExt;
-        let status = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(target)
-            .arg(source)
-            .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("mklink /J failed"))
-        }
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(source, target)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (source, target);
-        Err(std::io::Error::other("unsupported"))
-    }
-}
-
-/// Removes a staged `CODEX_HOME`, strictly unlinking any `sessions` junction/symlink first
-/// so `remove_dir_all` can never traverse into the source `sessions` directory.
+/// Removes a staged `CODEX_HOME`, strictly unlinking any legacy `sessions` junction/symlink first
+/// so `remove_dir_all` can never traverse into a source `sessions` directory.
 fn remove_staged_dir(path: &Path) {
     let sessions = path.join("sessions");
     if let Ok(meta) = sessions.symlink_metadata() {
@@ -388,12 +231,12 @@ fn render_config_toml(
 }
 
 /// Private RAII `CODEX_HOME` staged for one warm `codex app-server` worker.
-struct StagedCodexHome {
+pub(super) struct StagedCodexHome {
     path: PathBuf,
 }
 
 impl StagedCodexHome {
-    fn create(
+    pub(super) fn create(
         codex_home_source: Option<&Path>,
         bridge_exe: &Path,
         bridge_label: &str,
@@ -404,12 +247,14 @@ impl StagedCodexHome {
         let base = std::env::temp_dir();
         crate::sweep::in_background("aether-codex-sweep", &base, STALE_AGE, sweep_stale_dirs);
         let path = base.join(format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path)
+        let sessions_dir = path.join("sessions");
+        std::fs::create_dir_all(&sessions_dir)
             .map_err(|_| provider("No pude crear el directorio temporal aislado para Codex"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o700));
         }
         let staged = Self { path };
 
@@ -424,6 +269,9 @@ impl StagedCodexHome {
             provider("No pude escribir la configuración temporal de Codex")
         })?;
 
+        // Copy only read-only auth/cache files. Keep `sessions/` empty on startup so
+        // `codex app-server` does not backfill hundreds of historical JSONL rollouts during `initialize`
+        // (150ms vs 24–30s!). Cross-worker resumes stage only the single requested rollout on demand.
         if let Some(src) = codex_home_source.filter(|p| p.is_dir()) {
             for file in AUTH_AND_CACHE_FILES {
                 let from = src.join(file);
@@ -433,18 +281,112 @@ impl StagedCodexHome {
                     }
                 }
             }
-            // Link `sessions/` so cross-worker `thread/resume` can find rollouts from prior runs
-            // without exposing user `config.toml`, `AGENTS.md`, hooks, plugins, or rules.
-            let sessions_src = src.join("sessions");
-            if sessions_src.is_dir() {
-                let _ = link_dir_readonly(&sessions_src, &staged.path.join("sessions"));
-            }
         }
         Ok(staged)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// On-demand single-file rollout staging for cross-worker `thread/resume`.
+    /// Searches `codex_home_source/sessions` newest-date-first (`YYYY/MM/DD/rollout-*-<uuid>.jsonl`,
+    /// bounded scan, never following symlinks, strictly confined under `sessions/`) and copies ONLY
+    /// that single rollout into the matching relative path under `self.path/sessions/`.
+    pub(super) fn stage_resume_rollout(
+        &self,
+        codex_home_source: Option<&Path>,
+        resume_uuid: &str,
+    ) -> bool {
+        const MAX_DIRS: usize = 512;
+        const MAX_FILES: usize = 8192;
+
+        let Some(resume_uuid) = strict_uuid(resume_uuid) else {
+            return false;
+        };
+        let Some(src_home) = codex_home_source else {
+            return false;
+        };
+        let sessions_src = src_home.join("sessions");
+        let Ok(root) = sessions_src.canonicalize() else {
+            return false;
+        };
+        if !root.is_dir() {
+            return false;
+        }
+
+        let suffix = format!("-{resume_uuid}.jsonl");
+        let exact_alt = format!("{resume_uuid}.jsonl");
+        let mut stack = vec![root.clone()];
+        let mut dirs_visited = 0usize;
+        let mut files_checked = 0usize;
+
+        while let Some(dir) = stack.pop() {
+            if dirs_visited >= MAX_DIRS || files_checked >= MAX_FILES {
+                break;
+            }
+            dirs_visited += 1;
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if ft.is_dir() {
+                    subdirs.push(path);
+                } else if ft.is_file() {
+                    files_checked += 1;
+                    if files_checked > MAX_FILES {
+                        break;
+                    }
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let matches_name = (name.starts_with("rollout-") && name.ends_with(&suffix))
+                        || name == exact_alt;
+                    if !matches_name {
+                        continue;
+                    }
+                    let Ok(canonical) = path.canonicalize() else {
+                        continue;
+                    };
+                    if !canonical.starts_with(&root) {
+                        continue;
+                    }
+                    let Ok(rel) = canonical.strip_prefix(&root) else {
+                        continue;
+                    };
+                    if !rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        continue;
+                    }
+                    let dest = self.path.join("sessions").join(rel);
+                    if dest.is_file() {
+                        return true;
+                    }
+                    if let Some(parent) = dest.parent() {
+                        if std::fs::create_dir_all(parent).is_err() {
+                            return false;
+                        }
+                    }
+                    let Ok(bytes) = std::fs::read(&canonical) else {
+                        return false;
+                    };
+                    return write_private_file(&dest, &bytes).is_ok();
+                }
+            }
+            // Sort ascending before pushing onto the LIFO stack so newest `YYYY/MM/DD` pops first.
+            subdirs.sort();
+            stack.extend(subdirs);
+        }
+        false
     }
 
     /// Touches the staged folder mtime so active warm workers are never swept as stale.
@@ -1655,6 +1597,7 @@ pub(super) fn run_pooled(
         let _console_guard = worker.console_slot.attach(console.cloned());
         let rpc = &mut worker.rpc;
         let console_slot = &worker.console_slot;
+        let staged = &worker.staged;
 
         (|| -> Result<NativeAnswer, AssistantError> {
             let mut buffered_events = Vec::new();
@@ -1671,6 +1614,7 @@ pub(super) fn run_pooled(
                     id.to_owned()
                 }
                 Some(id) => {
+                    staged.stage_resume_rollout(source.as_deref(), id);
                     let mut params = json!({
                         "threadId": id,
                         "excludeTurns": true,
@@ -1864,6 +1808,12 @@ pub(super) fn run_pooled(
                     }
                 },
             };
+
+            // Unsubscribe non-resumable ephemeral threads (e.g. scoped observations / run_native)
+            // so their per-thread MCP bridge relays do not accumulate on the warm app-server.
+            if ephemeral && final_result.is_ok() && !cancel.load(Ordering::SeqCst) {
+                let _ = rpc.send_request("thread/unsubscribe", json!({ "threadId": thread_id }));
+            }
 
             #[cfg(test)]
             {

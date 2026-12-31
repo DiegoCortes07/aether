@@ -61,6 +61,9 @@ pub struct OpenAiProvider {
     model: String,
     /// The reasoning effort asked for (`/effort`); `None` passes none, so the command line is the one before efforts existed.
     effort: Option<String>,
+    /// Resolved `CODEX_HOME` (`$CODEX_HOME` or `$HOME/.codex`) from the host passed to `detect_with`,
+    /// propagated into `CodexNativeRunner` so staged `app-server` homes locate `auth.json` even under `#[cfg(test)]`.
+    codex_home: Option<PathBuf>,
 }
 
 impl OpenAiProvider {
@@ -72,18 +75,23 @@ impl OpenAiProvider {
         let program = crate::assistant::availability::locate("codex", host)
             .map(resolve_native_codex)
             .unwrap_or_else(|| PathBuf::from("codex"));
-        Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None }
+        let codex_home = host.codex_home.clone().or_else(|| host.home.as_ref().map(|h| h.join(".codex")));
+        Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None, codex_home }
     }
 
     /// The runner of native turns (odd/tasks/aether-mcp-native.md T7): the same CLI, folder, model and effort, talking to the MCP bridge.
     pub(crate) fn native_runner(&self) -> crate::assistant_codex_native::CodexNativeRunner {
-        crate::assistant_codex_native::CodexNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
-            .with_warm_pool(true)
+        let mut runner = crate::assistant_codex_native::CodexNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
+            .with_warm_pool(true);
+        if let Some(home) = &self.codex_home {
+            runner = runner.with_codex_home_source(home.clone());
+        }
+        runner
     }
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
-        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
+        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None, codex_home: None }
     }
 }
 
@@ -206,7 +214,7 @@ impl Provider for OpenAiProvider {
         if !valid_model(model) { return None; }
         // The effort stays only while the new model accepts it: an unvalidated token never reaches the command line.
         let effort = self.effort.as_deref().and_then(|e| crate::assistant::models::find_effort("openai", model, e)).map(str::to_owned);
-        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned(), effort }))
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned(), effort, codex_home: self.codex_home.clone() }))
     }
 
     fn effort(&self) -> Option<String> { self.effort.clone() }
@@ -214,7 +222,7 @@ impl Provider for OpenAiProvider {
     /// `None` when `effort` is not one of this model's (the table's spelling is what is kept and passed).
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
         let effort = crate::assistant::models::find_effort("openai", &self.model, effort)?;
-        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: self.model.clone(), effort: Some(effort.to_owned()), codex_home: self.codex_home.clone() }))
     }
 
     /// Passive (T2): the CLI is found and `auth.json` exists. Nothing is spawned or written.

@@ -1091,6 +1091,8 @@ rl.on('line', (line) => {{
     }});
   }} else if (msg.method === 'turn/interrupt') {{
     emit({{ id: msg.id, result: {{}} }});
+  }} else if (msg.method === 'thread/unsubscribe') {{
+    emit({{ id: msg.id, result: {{ status: 'unsubscribed' }} }});
   }} else if (msg.method === 'turn/start') {{
     turnNum += 1;
     const turnId = 'turn-' + turnNum;
@@ -1747,4 +1749,85 @@ fn app_server_reuses_warm_worker_across_tools_sig_drift_via_list_changed() {
     assert_eq!(methods.iter().filter(|&&m| m == "turn/start").count(), 3);
 
     clear_warm_pool();
+}
+
+#[test]
+fn staged_codex_home_starts_with_empty_sessions_and_stages_only_requested_rollout() {
+    let dir = Tmp::new();
+    let home = dir.0.join("user-codex-home");
+    let d1 = home.join("sessions").join("2026").join("12").join("20");
+    let d2 = home.join("sessions").join("2026").join("12").join("24");
+    let d3 = home.join("sessions").join("2026").join("12").join("25");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::create_dir_all(&d3).unwrap();
+    std::fs::write(home.join("auth.json"), r#"{"token":"synthetic"}"#).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "NEVER_COPY").unwrap();
+    let other1 = d1.join("rollout-2026-12-20T09-00-00-11111111-2222-4333-8444-555555555555.jsonl");
+    let target = d2.join(format!("rollout-2026-12-24T12-03-22-{THREAD_ID}.jsonl"));
+    let other2 = d3.join("rollout-2026-12-25T15-30-00-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl");
+    std::fs::write(&other1, "{\"old\":1}\n").unwrap();
+    std::fs::write(&target, "{\"target\":true}\n").unwrap();
+    std::fs::write(&other2, "{\"other\":2}\n").unwrap();
+
+    let staged = app_server::StagedCodexHome::create(
+        Some(&home),
+        Path::new("C:\\tools\\aether-tui.exe"),
+        LABEL,
+        Path::new("/private/token"),
+        false,
+        600,
+    )
+    .expect("staged home created");
+
+    assert!(staged.path().join("auth.json").is_file());
+    assert!(!staged.path().join("AGENTS.md").exists());
+    let staged_sessions = staged.path().join("sessions");
+    assert!(staged_sessions.is_dir());
+    assert!(!staged_sessions.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_dir(&staged_sessions).unwrap().count(),
+        0,
+        "StagedCodexHome must start with empty sessions/ so initialize never scans historical rollouts",
+    );
+
+    // Reject path traversal / non-UUID resume ids.
+    assert!(!staged.stage_resume_rollout(Some(&home), "../auth.json"));
+    assert!(!staged.stage_resume_rollout(Some(&home), "not-a-uuid"));
+
+    // Stage ONLY the targeted rollout on demand, preserving its YYYY/MM/DD relative path.
+    assert!(staged.stage_resume_rollout(Some(&home), THREAD_ID));
+    let staged_target = staged_sessions
+        .join("2026")
+        .join("12")
+        .join("24")
+        .join(format!("rollout-2026-12-24T12-03-22-{THREAD_ID}.jsonl"));
+    assert_eq!(std::fs::read_to_string(&staged_target).unwrap(), "{\"target\":true}\n");
+    assert!(!staged_sessions.join("2026").join("12").join("20").exists(), "unrelated older rollout must not be copied");
+    assert!(!staged_sessions.join("2026").join("12").join("25").exists(), "unrelated newer rollout must not be copied");
+
+    // Idempotent second call succeeds cleanly.
+    assert!(staged.stage_resume_rollout(Some(&home), THREAD_ID));
+}
+
+#[test]
+fn detect_with_propagates_codex_home_into_native_runner_under_cfg_test() {
+    let dir = Tmp::new();
+    let explicit_home = dir.0.join("custom-codex-home");
+    let host_explicit = crate::assistant::availability::Host {
+        codex_home: Some(explicit_home.clone()),
+        home: Some(dir.0.join("ignored-user-home")),
+        ..Default::default()
+    };
+    let provider_explicit = crate::assistant_codex::OpenAiProvider::detect_with(&host_explicit);
+    assert_eq!(provider_explicit.native_runner().codex_home_source, Some(explicit_home));
+
+    let user_home = dir.0.join("user-home");
+    let host_home = crate::assistant::availability::Host {
+        codex_home: None,
+        home: Some(user_home.clone()),
+        ..Default::default()
+    };
+    let provider_home = crate::assistant_codex::OpenAiProvider::detect_with(&host_home);
+    assert_eq!(provider_home.native_runner().codex_home_source, Some(user_home.join(".codex")));
 }

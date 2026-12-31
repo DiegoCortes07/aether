@@ -345,7 +345,6 @@ impl CodexNativeRunner {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn with_codex_home_source(mut self, dir: PathBuf) -> Self {
         self.codex_home_source = Some(dir);
         self
