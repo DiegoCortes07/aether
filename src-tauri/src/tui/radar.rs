@@ -211,7 +211,6 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
     radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
-<<<<<<< HEAD
 /// Display and direct opening use the same identity, not a nickname or a shortened run.
 /// This is only a selection: Compute checks it against the approved record before opening.
 pub(super) fn cloud_identity<'a>(id: &'a str, source: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
