@@ -13,17 +13,18 @@
 //! - OpenCode answers with another model when it does not know the configured one: mode and model are set on the session and
 //!   must come back confirmed.
 //!
-//! What OpenCode reports is read by `Turn`, a pure state machine; any tool that is not AETHER's, a permission question or
-//! any other request of the agent ends the turn (fail-closed). Every call still goes through `Aether::dispatch_call`.
+//! What OpenCode reports is read by `Turn`, a pure state machine. Without a chat grant every tool that is not AETHER's
+//! ends the turn. With eligible chat access, `shell` still needs its correlated one-use ACP permission and an exact selected-folder scope.
 use crate::aether::images;
 use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::native_console::Access;
 use crate::aether::native_turn::{is_presentation_tool, merge_presentation_answer, NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::assistant::{overflow, usage::Usage, valid_model, AssistantError};
 use crate::assistant_codex_native::CALLS_PER_TURN;
 use crate::assistant_opencode::NO_MODEL;
 use crate::opencode_process::{Failure, PersistentChild};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -85,12 +86,19 @@ fn own_tool(name: &str) -> Option<&str> {
     clean.then_some(tool)
 }
 
-/// The turn's whole OpenCode configuration: one agent whose only tools are AETHER's.
+/// The turn's whole OpenCode configuration: AETHER tools only, plus one asked native shell tool for a chat session.
 fn config(model: &str, system: &str) -> Value {
-    let rules = json!([
+    config_for_console(model, system, false)
+}
+
+fn config_for_console(model: &str, system: &str, console: bool) -> Value {
+    let mut rules = json!([
         {"action": "*", "resource": "*", "effect": "deny"},
         {"action": format!("{SERVER_NAME}_*"), "resource": "*", "effect": "allow"},
     ]);
+    if console {
+        rules.as_array_mut().expect("permission rules are an array").push(json!({"action": "shell", "resource": "*", "effect": "ask"}));
+    }
     json!({
         "$schema": "https://opencode.ai/config.json",
         "update": "disable",
@@ -295,6 +303,26 @@ fn parse_usage(value: &Value) -> Option<Usage> {
 }
 
 /// What OpenCode reports while it answers one prompt. Pure: no process, no clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellState { Announced, Prepared, Approved, Running, Denied, Finished }
+
+struct NativeShellCall {
+    command: Option<String>,
+    cwd: PathBuf,
+    state: ShellState,
+}
+
+/// ACP uses cwd for the announcement, but may use workdir for the actual
+/// shell input. Never accept both or infer either value from a display title.
+fn shell_input(raw: &Value) -> Option<(&str, &Path)> {
+    let fields = raw.as_object()?;
+    if fields.len() != 2 { return None; }
+    let command = fields.get("command")?.as_str().filter(|v| !v.trim().is_empty())?;
+    let folder = fields.get("cwd").or_else(|| fields.get("workdir"))?.as_str()?;
+    let path = Path::new(folder);
+    path.is_absolute().then_some((command, path))
+}
+
 struct Turn<'a> {
     session: &'a str,
     max_calls: usize,
@@ -311,6 +339,8 @@ struct Turn<'a> {
     messages: Option<Arc<crate::aether::turn_progress::MessageCalls>>,
     batch_open: bool,
     in_flight: HashSet<String>,
+    console: Option<Arc<Access>>,
+    shell_calls: Option<Arc<Mutex<HashMap<String, NativeShellCall>>>>,
 }
 
 impl<'a> Turn<'a> {
@@ -319,6 +349,7 @@ impl<'a> Turn<'a> {
             session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(),
             tools: Vec::new(), preserved: String::new(), compaction_failed: false,
             messages: None, batch_open: false, in_flight: HashSet::new(),
+            console: None, shell_calls: None,
         }
     }
 
@@ -327,11 +358,22 @@ impl<'a> Turn<'a> {
         self
     }
 
+    fn with_console(mut self, access: Arc<Access>, shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>) -> Self {
+        self.console = Some(access);
+        self.shell_calls = Some(shell_calls);
+        self
+    }
+
     /// One `session/update`: the text to show now, if it brought any. `left` is the time the turn still has.
     fn update(&mut self, params: &Value, left: Duration) -> Result<Option<String>, AssistantError> {
         let update = &params["update"];
         match update["sessionUpdate"].as_str() {
+            Some("tool_call") if update["name"] == "shell" && self.console.is_some() && params["sessionId"].as_str() != Some(self.session) => Err(tool_use("shell", "call")),
             Some("tool_call") => self.tool_call(update).map(|()| None),
+            Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.shell_calls.as_ref().is_some_and(|calls| calls.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id))) => {
+                if params["sessionId"].as_str() != Some(self.session) { Err(tool_use("shell", "update")) }
+                else { self.shell_tool_update(update).map(|()| None) }
+            }
             Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.known.contains(id)) => {
                 if matches!(update["status"].as_str(), Some("completed" | "failed" | "error" | "cancelled")) {
                     if let Some(id) = update["toolCallId"].as_str() {
@@ -351,7 +393,33 @@ impl<'a> Turn<'a> {
 
     fn tool_call(&mut self, call: &Value) -> Result<(), AssistantError> {
         let name = call["name"].as_str().unwrap_or("");
-        let (Some(tool), Some(id)) = (own_tool(name), call["toolCallId"].as_str().filter(|id| !id.is_empty())) else { return Err(tool_use(name, "call")) };
+        let Some(id) = call["toolCallId"].as_str().filter(|id| !id.is_empty()) else { return Err(tool_use(name, "call")) };
+        if name == "shell" && self.console.is_some() {
+            let raw = &call["rawInput"];
+            let raw_fields = raw.as_object();
+            let cwd = raw["cwd"].as_str().filter(|cwd| !cwd.trim().is_empty()).map(PathBuf::from);
+            let cwd_is_absolute = cwd.as_deref().is_some_and(Path::is_absolute);
+            let valid_folder = cwd.as_deref().and_then(|path| std::fs::canonicalize(path).ok())
+                .zip(self.console.as_ref().and_then(|access| std::fs::canonicalize(access.folder()).ok()))
+                .is_some_and(|(requested, selected)| requested == selected);
+            if call["kind"] != "execute" || call["status"] != "pending"
+                || !raw_fields.is_some_and(|fields| fields.len() == 1 && fields.contains_key("cwd")) {
+                return Err(tool_use(name, "call"));
+            }
+            let Some(cwd) = cwd.filter(|_| cwd_is_absolute && valid_folder) else { return Err(tool_use(name, "call")); };
+            let Some(calls) = &self.shell_calls else { return Err(tool_use(name, "call")); };
+            let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+            if self.known.contains(id) || calls.contains_key(id) { return Err(tool_use(name, "call")); }
+            calls.insert(id.to_owned(), NativeShellCall { command: None, cwd, state: ShellState::Announced });
+            self.console.as_ref().unwrap().mark_used();
+            return Ok(());
+        }
+        let tool = if let Some(tool) = own_tool(name) {
+            tool
+        } else {
+            if let Some(access) = &self.console { access.mark_used(); }
+            return Err(tool_use(name, "call"));
+        };
         let is_new = self.known.insert(id.to_owned());
         if is_new {
             self.tools.push(tool.to_owned());
@@ -366,6 +434,60 @@ impl<'a> Turn<'a> {
                     messages.called();
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn shell_tool_update(&mut self, update: &Value) -> Result<(), AssistantError> {
+        let id = update["toolCallId"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| tool_use("shell", "update"))?;
+        let calls = self.shell_calls.as_ref().ok_or_else(|| tool_use("shell", "update"))?;
+        let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+        let call = calls.get_mut(id).ok_or_else(|| tool_use("shell", "update"))?;
+        let raw = &update["rawInput"];
+        let terminal = matches!(update["status"].as_str(), Some("completed" | "failed" | "error" | "cancelled"));
+        if (update["kind"] != "execute" && !(terminal && update.get("kind").is_none()))
+            || update.get("name").is_some_and(|name| name != "shell") {
+            return Err(tool_use("shell", "update"));
+        }
+        if update["status"] == "in_progress" && call.state == ShellState::Announced {
+            let (command, cwd) = shell_input(raw).ok_or_else(|| tool_use("shell", "update"))?;
+            if cwd != call.cwd { return Err(tool_use("shell", "update")); }
+            call.command = Some(command.to_owned());
+            call.state = ShellState::Prepared;
+            return Ok(());
+        }
+        if !raw.is_null() {
+            let (command, cwd) = shell_input(raw).ok_or_else(|| tool_use("shell", "update"))?;
+            if Some(command) != call.command.as_deref() || cwd != call.cwd {
+                return Err(tool_use("shell", "update"));
+            }
+        }
+        match update["status"].as_str() {
+            Some("pending") if call.state == ShellState::Announced => Ok(()),
+            Some("in_progress") if call.state == ShellState::Approved => {
+                call.state = ShellState::Running;
+                drop(calls);
+                self.record_call("shell", id)
+            }
+            Some("completed" | "failed" | "error" | "cancelled") if call.state == ShellState::Running || call.state == ShellState::Denied => {
+                call.state = ShellState::Finished;
+                self.in_flight.remove(id);
+                if self.in_flight.is_empty() { self.batch_open = false; }
+                Ok(())
+            }
+            _ => Err(tool_use("shell", "update")),
+        }
+    }
+
+    fn record_call(&mut self, tool: &str, id: &str) -> Result<(), AssistantError> {
+        if !self.known.insert(id.to_owned()) { return Err(tool_use(tool, "call")); }
+        self.tools.push(tool.to_owned());
+        self.calls += 1;
+        if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
+        self.in_flight.insert(id.to_owned());
+        if let Some(messages) = &self.messages {
+            if !self.batch_open { messages.complete(1); self.batch_open = true; }
+            else { messages.called(); }
         }
         Ok(())
     }
@@ -438,17 +560,21 @@ struct Acp<'a> {
     next_id: u64,
     cancel: &'a AtomicBool,
     idle: crate::aether::turn_progress::IdleClock,
+    workspace: PathBuf,
+    console: Option<Arc<Access>>,
+    active_session: Option<String>,
+    shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>,
 }
 
 type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<bool, AssistantError>;
 
 impl<'a> Acp<'a> {
-    fn spawn(command: Command, cancel: &'a AtomicBool, idle: crate::aether::turn_progress::IdleClock) -> Result<Self, AssistantError> {
+    fn spawn(command: Command, cancel: &'a AtomicBool, idle: crate::aether::turn_progress::IdleClock, workspace: PathBuf, console: Option<Arc<Access>>) -> Result<Self, AssistantError> {
         let child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar OpenCode"),
         })?;
-        Ok(Self { child, next_id: 0, cancel, idle })
+        Ok(Self { child, next_id: 0, cancel, idle, workspace, console, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -471,7 +597,11 @@ impl<'a> Acp<'a> {
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
         match message["method"].as_str() {
             None => Ok(Some(message)),
-            // The turn's rules never ask, and AETHER offers OpenCode no file, terminal or form: any request is out of them.
+            Some("session/request_permission") if !message["id"].is_null() && self.console.is_some() => {
+                self.permission(&message)?;
+                Ok(None)
+            }
+            // Only the one scoped shell permission request above is admitted; every other ACP server request fails closed.
             Some(method) if !message["id"].is_null() => Err(tool_use(message["params"]["toolCall"]["name"].as_str().unwrap_or(method), "request")),
             Some("session/update") => on_update(&message["params"]).map(|progress| {
                 // The update of a call says how it went, not that the model goes on.
@@ -481,6 +611,39 @@ impl<'a> Acp<'a> {
             }),
             Some(_) => Ok(None),
         }
+    }
+
+    fn permission(&mut self, message: &Value) -> Result<(), AssistantError> {
+        let access = self.console.as_ref().expect("guarded above").clone();
+        access.mark_used();
+        let params = &message["params"];
+        let call = &params["toolCall"];
+        let id = call["toolCallId"].as_str().filter(|id| !id.is_empty());
+        let session_ok = params["sessionId"].as_str().is_some_and(|session| self.active_session.as_deref() == Some(session));
+        let input = shell_input(&call["rawInput"]);
+        let (command, cwd) = input.unzip();
+        let announced = id.and_then(|id| self.shell_calls.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|call| {
+            call.state == ShellState::Prepared && command == call.command.as_deref() && cwd == Some(call.cwd.as_path())
+        })).unwrap_or(false);
+        let folder = access.folder();
+        let selected = std::fs::canonicalize(folder).ok();
+        let path_ok = cwd.filter(|_| announced).and_then(|requested| std::fs::canonicalize(requested).ok()).zip(selected.as_ref())
+            .is_some_and(|(requested, selected)| requested.as_path() == selected.as_path());
+        let options = params["options"].as_array();
+        let allow = options.and_then(|items| items.iter().find(|item| item["kind"] == "allow_once" && item["optionId"].as_str().is_some_and(|id| !id.is_empty()))).and_then(|item| item["optionId"].as_str());
+        let reject = options.and_then(|items| items.iter().find(|item| item["kind"] == "reject_once" && item["optionId"].as_str().is_some_and(|id| !id.is_empty()))).and_then(|item| item["optionId"].as_str());
+        let approved = call["name"] == "shell" && call["kind"] == "execute" && call["status"] == "pending" && session_ok && path_ok && announced
+            && allow.is_some() && command.is_some_and(|cmd| access.approve("shell", cmd, access.folder(), self.cancel).is_ok());
+        let option = if approved { allow } else { reject };
+        let Some(option_id) = option else { return Err(tool_use(call["name"].as_str().unwrap_or(""), "permission")); };
+        if let Some(id) = id {
+            if let Some(pending) = self.shell_calls.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
+                if pending.state == ShellState::Prepared { pending.state = if approved { ShellState::Approved } else { ShellState::Denied }; }
+                else { return Err(tool_use("shell", "permission")); }
+            }
+        }
+        let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": {"outcome": "selected", "optionId": option_id}}});
+        self.child.write_line(reply.to_string().as_bytes()).map_err(|_| disconnected())
     }
 
     fn request(&mut self, method: &str, params: Value, on_update: OnUpdate<'_>) -> Result<Value, AssistantError> {
@@ -664,9 +827,18 @@ impl OpenCodeNativeRunner {
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
         let servers = session_servers(&req.mcp_config)?;
+        let console = chat.and_then(|session| session.console.clone());
+        let workspace = if let Some(access) = &console {
+            let folder = access.folder();
+            if !folder.is_absolute() || !folder.is_dir() { return Err(provider("OpenCode no pudo abrir la carpeta autorizada de la consola")); }
+            folder.to_path_buf()
+        } else {
+            self.workspace.clone()
+        };
         let providers = self.user_config.as_deref().and_then(own_providers);
         let (system_hash, system_len) = system_fingerprint(req.system);
-        let warm_key = self.pooled.then(|| WarmKey {
+        // A granted console is scoped to one turn. Never carry an ACP process across that boundary.
+        let warm_key = (self.pooled && console.is_none()).then(|| WarmKey {
             program: self.program.clone(),
             prefix: self.prefix.clone(),
             workspace: self.workspace.clone(),
@@ -679,11 +851,13 @@ impl OpenCodeNativeRunner {
             #[cfg(test)]
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF opencode reused_worker=true"); }
             let WarmWorker { child, _config, next_id, hello, sessions, .. } = worker;
-            (Acp { child, next_id, cancel, idle: req.idle.clone() }, _config, Some(hello), sessions)
+            (Acp { child, next_id, cancel, idle: req.idle.clone(), workspace: workspace.clone(), console: None, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) }, _config, Some(hello), sessions)
         } else {
-            let config = ConfigDir::create(&self.workspace, &config(model, req.system), providers.as_ref())
+            let config = ConfigDir::create(&self.workspace, &config_for_console(model, req.system, console.is_some()), providers.as_ref())
                 .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-            let acp = Acp::spawn(self.command(&config.0), cancel, req.idle.clone())?;
+            let mut command = self.command(&config.0);
+            command.current_dir(&workspace);
+            let acp = Acp::spawn(command, cancel, req.idle.clone(), workspace.clone(), console)?;
             (acp, config, None, 0)
         };
 
@@ -740,13 +914,13 @@ impl OpenCodeNativeRunner {
         };
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp initialized {}ms", start.elapsed().as_millis()); }
-        let cwd = self.workspace.to_string_lossy();
+        let cwd = acp.workspace.to_string_lossy().into_owned();
 
         // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
-        let saved = chat.and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
+        let saved = chat.filter(|chat| chat.console.is_none()).and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
         let (mut session, mut replayed) = (None, false);
         let saved = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
-        if chat.is_some_and(|chat| chat.resume.is_some()) && saved.is_none() {
+        if chat.is_some_and(|chat| chat.console.is_none() && chat.resume.is_some()) && saved.is_none() {
             eprintln!("{}", load_fallback_diagnostic(false));
         }
         if let Some(id) = saved {
@@ -777,6 +951,7 @@ impl OpenCodeNativeRunner {
                 (id, answer)
             }
         };
+        acp.active_session = Some(session.clone());
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp session {}ms", start.elapsed().as_millis()); }
         *opened = Some(session.clone());
@@ -798,6 +973,7 @@ impl OpenCodeNativeRunner {
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1))
             .with_messages(req.idle.message.clone());
+        if let Some(access) = acp.console.clone() { turn = turn.with_console(access, acp.shell_calls.clone()); }
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp ready {}ms", start.elapsed().as_millis()); }
