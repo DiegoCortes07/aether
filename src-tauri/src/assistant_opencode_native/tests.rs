@@ -37,6 +37,10 @@ fn the_isolated_config_leaves_only_aethers_tools_and_server() {
     let rules = json!([{"action": "*", "resource": "*", "effect": "deny"}, {"action": "aether_*", "resource": "*", "effect": "allow"}]);
     assert_eq!(config["permissions"], rules);
     assert_eq!(config["agents"][AGENT_NAME]["permissions"], rules, "an agent's own rules win over the global ones");
+    assert_eq!(config["agents"][BRIEF_AGENT_NAME]["permissions"], rules, "the brief observation agent is strictly read-only MCP");
+    assert_eq!(config["agents"][BRIEF_AGENT_NAME]["system"], json!(brief_system_marked()));
+    let console_cfg = config_for_console(MODEL, "SYSTEM RULES", true);
+    assert_eq!(console_cfg["agents"][BRIEF_AGENT_NAME]["permissions"], rules, "brief agent never gains shell permission even in console config");
     assert_eq!(config["policies"], json!([
         {"action": "mcp.use", "resource": "*", "effect": "deny"}, {"action": "mcp.use", "resource": "aether", "effect": "allow"},
         {"action": "skill.use", "resource": "*", "effect": "deny"}, {"action": "plugin.use", "resource": "*", "effect": "deny"}]));
@@ -230,34 +234,68 @@ const fs = require('node:fs');
 const [, , scenario, log, ...flags] = process.argv;
 const note = (o) => fs.appendFileSync(log, JSON.stringify(o) + '\n');
 const dir = process.env.OPENCODE_CONFIG_DIR;
-note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
+const cfg = JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8'));
+note({ flags, dir, pid: process.pid, cwd: process.cwd(), env: ENV, config: cfg,
     providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
 let model = scenario === 'preconfigured' ? 'opencode-go/some-model' : 'other/model', mode = scenario === 'preconfigured' ? 'radar-native' : 'build', effort = scenario === 'resets' ? 'high' : 'low';
-let promptId = null, promptSession = null;
+let promptId = null, promptSession = null, nextSession = 0;
+const sessions = new Map();
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
 const call = (sid, id, name) => update(sid, { sessionUpdate: 'tool_call', toolCallId: id, name, title: name, kind: 'other', status: 'pending', rawInput: {} });
-const options = () => ({ configOptions: ['effort', 'resets'].includes(scenario)
-    ? [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }, { id: 'effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] }]
-    : [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
+const options = (sid) => {
+    if (scenario === 'multi_session' && sid && sessions.has(sid)) {
+        const s = sessions.get(sid);
+        return { configOptions: [{ id: 'model', currentValue: s.model }, { id: 'mode', currentValue: s.mode }] };
+    }
+    return { configOptions: ['effort', 'resets'].includes(scenario)
+        ? [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }, { id: 'effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] }]
+        : [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] };
+};
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
     const msg = JSON.parse(line);
     const { id, method, params } = msg;
-    note({ method, params });
     const reply = (result) => out({ id, result });
     const fail = (code, message, data) => out({ id, error: { code, message, data } });
     const sid = params?.sessionId ?? promptSession;
+    if (scenario === 'multi_session' && method === 'session/prompt') {
+        const s = sessions.get(sid);
+        note({ method, params, pid: process.pid, activeMode: s ? s.mode : null });
+        if (!s) return fail(-32602, 'Invalid params: session not found: ' + sid, {});
+    } else {
+        note({ method, params });
+    }
     if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: scenario === 'sees' } } });
     else if (method === 'session/load') {
         if (scenario === 'lost') return fail(-32602, 'Invalid params: session not found: ' + sid, {});
+        if (scenario === 'multi_session' && !sessions.has(sid)) return fail(-32602, 'Invalid params: session not found: ' + sid, {});
         if (scenario !== 'unproven') { say(sid, 'old', 'Past answer.'); call(sid, 'old-call', 'shell'); }
-        reply(options());
+        reply(options(sid));
     }
-    else if (method === 'session/new') reply({ sessionId: 'ses_new00001', ...options() });
+    else if (method === 'session/new') {
+        if (scenario === 'multi_session') {
+            nextSession += 1;
+            const newId = 'ses_new0000' + nextSession;
+            sessions.set(newId, { model: cfg.model || 'opencode-go/some-model', mode: cfg.default_agent || 'radar-native' });
+            reply({ sessionId: newId, ...options(newId) });
+        } else {
+            reply({ sessionId: 'ses_new00001', ...options() });
+        }
+    }
     else if (method === 'session/set_config_option') {
         if (params.value === 'opencode-go/unknown') return fail(-32602, 'Invalid params: model not found: secret', {});
+        if (scenario === 'multi_session') {
+            const s = sessions.get(sid);
+            if (!s) return fail(-32602, 'Invalid params: session not found: ' + sid, {});
+            if (params.configId === 'model') s.model = params.value;
+            if (params.configId === 'mode') {
+                if (!cfg.agents || !cfg.agents[params.value]) return fail(-32602, 'Unknown mode: ' + params.value, {});
+                s.mode = params.value;
+            }
+            return reply(options(sid));
+        }
         if (params.configId === 'model' && scenario !== 'stubborn') model = params.value;
         if (params.configId === 'model' && scenario === 'resets') effort = 'low';
         if (params.configId === 'mode' && scenario !== 'unruly') mode = params.value;
@@ -265,6 +303,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         reply(options());
     }
     else if (method === 'session/delete') {
+        if (scenario === 'multi_session') sessions.delete(sid);
         if (scenario === 'slow_delete') setTimeout(() => reply({}), 600);
         else reply({});
     }
@@ -976,5 +1015,86 @@ fn warm_pool_evicts_worker_immediately_on_error_and_cancel() {
     });
     assert_eq!(warm_pool_len(), 0, "cancelled turn must never park a worker");
     assert_eq!(hang_lab.leftovers(), 0, "config dir must be removed on evicted worker");
+    clear_warm_pool();
+}
+
+#[test]
+fn warm_pool_brief_observation_turn_reuses_ordinary_worker_switches_mode_and_preserves_native_resume() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    let mut lab = Lab::new("multi_session");
+    lab.runner = lab.runner.with_warm_pool(true);
+    let ordinary_sys = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, "ORDINARY 38KB RULES");
+    let brief_marked = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, crate::aether::native_tools::grounded_rules_for("opencode"));
+    let brief_bare = crate::aether::native_tools::grounded_rules_for("opencode");
+    fn make_req<'a>(system: &'a str, prompt: &'a str) -> NativeRequest<'a> {
+        NativeRequest {
+            on_step: &|_| {},
+            system,
+            prompt,
+            mcp_config: relay(),
+            max_turns: 4,
+            idle: MINUTE.into(),
+            model: Some(MODEL),
+            effort: None,
+            images: &[],
+        }
+    }
+
+    // Turn 1: ordinary chat turn opens `ses_new00001` in `radar-native` mode and parks the warm worker.
+    let s1 = NativeSession::new(None);
+    assert_eq!(lab.runner.run_chat(&make_req(&ordinary_sys, "T1 ORDINARY"), &AtomicBool::new(false), &|_| {}, &s1).unwrap().text, "Respuesta final.");
+    assert_eq!(s1.observed().as_deref(), Some("ses_new00001"));
+    assert_eq!(warm_pool_len(), 1);
+
+    // Turn 2: grounded observation turn (`INFERENCE_MARKER\n` + `grounded_rules_for("opencode")`, chat=None)
+    // reuses the SAME warm process (1 PID, 1 initialize), switches its ephemeral session to `radar-brief`,
+    // deletes only `ses_new00002`, and preserves `ses_new00001` + the ordinary WarmKey on the parked worker.
+    assert_eq!(lab.runner.run_native(&make_req(&brief_marked, "T2 STATUS OBS"), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert_eq!(warm_pool_len(), 1, "brief turn must reuse the ordinary worker instead of spawning a 2nd slot");
+
+    // Turn 3: ordinary chat turn resumes `ses_new00001` on the SAME warm process (still 1 PID, 1 initialize)
+    // in `radar-native` mode via active-session fast path (skipping `session/load`) and consumes `after_replay`.
+    let s3 = NativeSession::new(Some("ses_new00001".into()));
+    *s3.after_replay.lock().unwrap() = Some("T3 SHORT DELTA".into());
+    assert_eq!(lab.runner.run_chat(&make_req(&ordinary_sys, "T3 FULL FALLBACK"), &AtomicBool::new(false), &|_| {}, &s3).unwrap().text, "Respuesta final.");
+    assert_eq!(s3.observed().as_deref(), Some("ses_new00001"));
+    assert!(s3.after_replay.lock().unwrap().is_none(), "T3 must resume ses_new00001 via active session fast path");
+
+    // Turn 4: raw (unmarked) `grounded_rules_for("opencode")` also reuses the SAME warm worker in `radar-brief` mode.
+    assert_eq!(lab.runner.run_native(&make_req(&brief_bare, "T4 BARE BRIEF"), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+
+    let log = lab.log();
+    let methods = lab.methods();
+    assert_eq!(methods.iter().filter(|m| m.as_str() == "initialize").count(), 1, "all 4 turns must reuse a single warm opencode acp worker: {methods:?}");
+    assert_eq!(methods.iter().filter(|m| m.as_str() == "session/load").count(), 0, "T3 resumes radar-native directly without session/load: {methods:?}");
+    assert!(!log.iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["sessionId"] == "ses_new00001"), "T1/T3 radar-native requires zero set_config_option RPCs");
+    let prompt_entries: Vec<&Value> = log.iter().filter(|l| l["method"] == "session/prompt").collect();
+    assert_eq!(prompt_entries.len(), 4);
+    let pid = prompt_entries[0]["pid"].as_i64().expect("pid logged");
+    assert!(prompt_entries.iter().all(|e| e["pid"].as_i64() == Some(pid)), "all 4 turns must share 1 OS PID");
+    let modes: Vec<&str> = prompt_entries.iter().filter_map(|e| e["activeMode"].as_str()).collect();
+    assert_eq!(modes, [AGENT_NAME, BRIEF_AGENT_NAME, AGENT_NAME, BRIEF_AGENT_NAME]);
+    assert!(log.iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["sessionId"] == "ses_new00002" && l["params"]["configId"] == "mode" && l["params"]["value"] == BRIEF_AGENT_NAME));
+    assert!(log.iter().any(|l| l["method"] == "session/set_config_option" && l["params"]["sessionId"] == "ses_new00003" && l["params"]["configId"] == "mode" && l["params"]["value"] == BRIEF_AGENT_NAME));
+    assert!(log.iter().any(|l| l["method"] == "session/delete" && l["params"]["sessionId"] == "ses_new00002"));
+    assert!(!log.iter().any(|l| l["method"] == "session/delete" && l["params"]["sessionId"] == "ses_new00001"), "ephemeral brief turns must never delete radar-native active session");
+    assert_eq!(lab.prompts()[2], "T3 SHORT DELTA");
+
+    // Security check: a plain brief observation turn (`console = None`) must NEVER reuse a `console_resumable` worker
+    // parked for a local project folder (`console_folder = Some(folder)`).
+    clear_warm_pool();
+    let mut console_lab = Lab::new("multi_session");
+    console_lab.runner = console_lab.runner.with_warm_pool(true);
+    let folder = console_lab.tmp.0.join("repo-console");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut s_console = NativeSession::new(None);
+    s_console.console = Some(Access::fixture(folder, true));
+    s_console.console_resumable = true;
+    assert_eq!(console_lab.runner.run_chat(&make_req(&ordinary_sys, "T1 CONSOLE"), &AtomicBool::new(false), &|_| {}, &s_console).unwrap().text, "Respuesta final.");
+    assert_eq!(console_lab.runner.run_native(&make_req(&brief_marked, "T2 PLAIN BRIEF"), &AtomicBool::new(false), &|_| {}).unwrap().text, "Respuesta final.");
+    assert_eq!(console_lab.methods().iter().filter(|m| m.as_str() == "initialize").count(), 2,
+        "plain observation turn must never cross into a console-folder warm worker");
     clear_warm_pool();
 }

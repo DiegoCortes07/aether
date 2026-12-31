@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const AGENT_NAME: &str = "radar-native";
+pub(crate) const BRIEF_AGENT_NAME: &str = "radar-brief";
 /// How often the run looks at the cancel flag and the clock while OpenCode works.
 const POLL: Duration = Duration::from_millis(25);
 /// Number of distinct warm `opencode acp` workers retained simultaneously (LRU).
@@ -93,12 +94,32 @@ fn config(model: &str, system: &str) -> Value {
     config_for_console(model, system, false)
 }
 
+fn brief_rules_bare() -> &'static str {
+    static BARE: OnceLock<String> = OnceLock::new();
+    BARE.get_or_init(|| crate::aether::native_tools::grounded_rules_for("opencode")).as_str()
+}
+
+fn brief_system_marked() -> &'static str {
+    static MARKED: OnceLock<String> = OnceLock::new();
+    MARKED
+        .get_or_init(|| format!("{}\n{}", crate::assistant::INFERENCE_MARKER, brief_rules_bare()))
+        .as_str()
+}
+
+fn is_brief_system(system: &str) -> bool {
+    system == brief_system_marked() || system == brief_rules_bare()
+}
+
 /// Aether tools and, only in eligible chat turns, a native shell that requests permission.
+/// Registers both `radar-native` (ordinary/turn system prompt) and read-only `radar-brief`
+/// (`grounded_rules_for("opencode")`) so observation turns reuse the same warm `opencode acp`
+/// worker via `session/set_config_option(mode="radar-brief")` instead of cold-spawning a second process.
 fn config_for_console(model: &str, system: &str, console: bool) -> Value {
-    let mut rules = json!([
+    let mcp_only_rules = json!([
         {"action": "*", "resource": "*", "effect": "deny"},
         {"action": format!("{SERVER_NAME}_*"), "resource": "*", "effect": "allow"},
     ]);
+    let mut rules = mcp_only_rules.clone();
     if console {
         rules.as_array_mut().expect("permission rules are an array").push(json!({"action": "shell", "resource": "*", "effect": "ask"}));
     }
@@ -123,6 +144,7 @@ fn config_for_console(model: &str, system: &str, console: bool) -> Value {
         ],
         "agents": {
             AGENT_NAME: {"mode": "primary", "description": "AETHER's assistant", "system": system, "permissions": rules},
+            BRIEF_AGENT_NAME: {"mode": "primary", "description": "AETHER's observation assistant", "system": brief_system_marked(), "permissions": mcp_only_rules},
             // Without this, each new session sends the question to a second model call that only writes a title.
             "title": {"disabled": true},
         },
@@ -774,13 +796,27 @@ struct WarmKey {
     bridge_exe: Option<PathBuf>,
 }
 
+impl WarmKey {
+    /// Same worker process, workspace, isolation boundary, providers, and persistent bridge —
+    /// differing only in primary agent `system` prompt. Safe for switching to the worker's
+    /// pre-registered read-only `radar-brief` agent without crossing any security boundary.
+    fn same_worker_scope(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.prefix == other.prefix
+            && self.workspace == other.workspace
+            && self.console_folder == other.console_folder
+            && self.providers == other.providers
+            && self.bridge_exe == other.bridge_exe
+    }
+}
+
 /// Active session already open in memory inside a live warm `opencode acp` worker.
 #[derive(Clone)]
 struct ActiveSession {
     id: String,
+    mode: String,
     model: String,
     effort: Option<String>,
-    mode_confirmed: bool,
     config_options: Value,
     servers: Value,
 }
@@ -830,7 +866,7 @@ fn worker_alive(w: &mut WarmWorker) -> bool {
         && w.child.is_alive()
 }
 
-fn take_warm_worker(key: &WarmKey) -> Option<WarmWorker> {
+fn take_warm_worker(key: &WarmKey, allow_brief_mode: bool) -> Option<(WarmWorker, &'static str)> {
     let mut evicted = Vec::new();
     let matched = {
         let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
@@ -842,7 +878,16 @@ fn take_warm_worker(key: &WarmKey) -> Option<WarmWorker> {
                 i += 1;
             }
         }
-        guard.iter().position(|w| w.key == *key).map(|pos| guard.remove(pos))
+        if let Some(pos) = guard.iter().position(|w| w.key == *key) {
+            Some((guard.remove(pos), AGENT_NAME))
+        } else if allow_brief_mode {
+            guard
+                .iter()
+                .rposition(|w| w.key.same_worker_scope(key))
+                .map(|pos| (guard.remove(pos), BRIEF_AGENT_NAME))
+        } else {
+            None
+        }
     };
     drop(evicted);
     matched
@@ -1057,36 +1102,50 @@ impl OpenCodeNativeRunner {
             bridge_exe: bridge_exe.clone(),
         });
 
-        let (mut acp, bridge, console_slot, config_dir, mut init_hello, sessions, mut active_session, reused_worker) =
-            if let Some(worker) = warm_key.as_ref().and_then(take_warm_worker) {
-                let WarmWorker { child, bridge, console_slot, _config, next_id, hello, sessions, active_session, .. } = worker;
-                let acp = Acp {
-                    child,
-                    next_id,
-                    cancel,
-                    idle: req.idle.clone(),
-                    workspace: workspace.clone(),
-                    console_slot: console_slot.clone(),
-                    active_session: None,
-                    shell_calls: Arc::new(Mutex::new(HashMap::new())),
-                };
-                (acp, bridge, console_slot, _config, Some(hello), sessions, active_session, true)
-            } else {
-                let bridge = match (&warm_key, &bridge_exe) {
-                    (Some(_), Some(_)) => Some(
-                        PersistentBridge::start()
-                            .map_err(|_| provider("No pude abrir el puente MCP persistente para OpenCode"))?,
-                    ),
-                    _ => None,
-                };
-                let console_slot = Arc::new(ConsoleSlot::new());
-                let config = ConfigDir::create(&self.workspace, &config_for_console(model, req.system, console.is_some()), providers.as_ref())
-                    .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-                let mut command = self.command(&config.0);
-                command.current_dir(&workspace);
-                let acp = Acp::spawn(command, cancel, req.idle.clone(), workspace.clone(), console_slot.clone())?;
-                (acp, bridge, console_slot, config, None, 0, None, false)
+        let allow_brief_fallback = is_brief_system(req.system) && console.is_none();
+        let (
+            mut acp,
+            bridge,
+            console_slot,
+            config_dir,
+            mut init_hello,
+            sessions,
+            prev_active_session,
+            park_key,
+            target_agent,
+            reused_worker,
+        ) = if let Some((worker, agent)) = warm_key
+            .as_ref()
+            .and_then(|key| take_warm_worker(key, allow_brief_fallback))
+        {
+            let WarmWorker { key: existing_key, child, bridge, console_slot, _config, next_id, hello, sessions, active_session, .. } = worker;
+            let acp = Acp {
+                child,
+                next_id,
+                cancel,
+                idle: req.idle.clone(),
+                workspace: workspace.clone(),
+                console_slot: console_slot.clone(),
+                active_session: None,
+                shell_calls: Arc::new(Mutex::new(HashMap::new())),
             };
+            (acp, bridge, console_slot, _config, Some(hello), sessions, active_session, Some(existing_key), agent, true)
+        } else {
+            let bridge = match (&warm_key, &bridge_exe) {
+                (Some(_), Some(_)) => Some(
+                    PersistentBridge::start()
+                        .map_err(|_| provider("No pude abrir el puente MCP persistente para OpenCode"))?,
+                ),
+                _ => None,
+            };
+            let console_slot = Arc::new(ConsoleSlot::new());
+            let config = ConfigDir::create(&self.workspace, &config_for_console(model, req.system, console.is_some()), providers.as_ref())
+                .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
+            let mut command = self.command(&config.0);
+            command.current_dir(&workspace);
+            let acp = Acp::spawn(command, cancel, req.idle.clone(), workspace.clone(), console_slot.clone())?;
+            (acp, bridge, console_slot, config, None, 0, None, warm_key, AGENT_NAME, false)
+        };
 
         if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
             println!("PERF opencode reused_worker={reused_worker}");
@@ -1121,6 +1180,7 @@ impl OpenCodeNativeRunner {
             _ => None,
         };
 
+        let mut turn_active_session = prev_active_session.clone();
         let mut opened = None;
         let result = {
             let _turn_guard = match (&bridge, slot_host) {
@@ -1133,13 +1193,14 @@ impl OpenCodeNativeRunner {
                 &mut init_hello,
                 req,
                 model,
+                target_agent,
                 &servers,
                 on_text,
                 chat,
                 allow_console_reuse,
                 bridge_already_listed,
                 catalog_changed,
-                &mut active_session,
+                &mut turn_active_session,
                 &mut opened,
             )
         };
@@ -1151,18 +1212,24 @@ impl OpenCodeNativeRunner {
             && in_flight_clean
             && sessions + 1 < WARM_MAX_SESSIONS
             && acp.child.is_alive();
-        let mut can_park = warm_key.is_some() && init_hello.is_some() && reusable;
+        let mut can_park = park_key.is_some() && init_hello.is_some() && reusable;
         let keep_session_open = chat.is_some() && allow_console_reuse && result.is_ok() && !cancel.load(Ordering::SeqCst);
         // A failed, cancelled, non-chat, or non-resumable console turn never keeps its session open.
+        // When an ephemeral turn (e.g. a `radar-brief` observation turn) opens and deletes a separate
+        // session id on a reused warm worker, keep the worker's prior `radar-native` session intact.
+        let parked_active_session = if keep_session_open {
+            turn_active_session
+        } else {
+            prev_active_session.filter(|prev| opened.as_deref() != Some(prev.id.as_str()))
+        };
         if let Some(session_id) = opened.as_deref().filter(|_| !keep_session_open) {
-            active_session = None;
             if can_park {
                 can_park = acp.forget_async(session_id);
             } else {
                 acp.forget(session_id, cancel.load(Ordering::SeqCst));
             }
         }
-        if let (Some(key), Some(hello), true) = (warm_key, init_hello, can_park) {
+        if let (Some(key), Some(hello), true) = (park_key, init_hello, can_park) {
             let Acp { child, next_id, .. } = acp;
             park_warm_worker(WarmWorker {
                 key,
@@ -1175,7 +1242,7 @@ impl OpenCodeNativeRunner {
                 sessions: sessions + 1,
                 idle_since: Instant::now(),
                 generation: 0,
-                active_session: if keep_session_open { active_session } else { None },
+                active_session: parked_active_session,
             });
         } else {
             // Strict drop order: child dies first, then persistent bridge stops, then config dir is removed.
@@ -1193,6 +1260,7 @@ impl OpenCodeNativeRunner {
         init_hello: &mut Option<Value>,
         req: &NativeRequest<'_>,
         model: &str,
+        target_agent: &str,
         servers: &Value,
         on_text: &(dyn Fn(&str) + Sync),
         chat: Option<&NativeSession>,
@@ -1227,7 +1295,7 @@ impl OpenCodeNativeRunner {
             .and_then(|chat| chat.resume.as_deref())
             .filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
 
-        let (session, replayed, mut options, mode_confirmed, model_confirmed, current_effort) =
+        let (session, replayed, mut options, mode_confirmed, mut model_confirmed, mut current_effort) =
             if let Some(active) = saved.and_then(|id| {
                 (!catalog_changed)
                     .then(|| active_session.as_ref().filter(|a| a.id == id && a.servers == *servers))
@@ -1235,7 +1303,7 @@ impl OpenCodeNativeRunner {
                     .cloned()
             }) {
                 if let Some(chat) = chat { chat.observe(&active.id); }
-                (active.id, true, active.config_options, active.mode_confirmed, active.model == model, active.effort)
+                (active.id, true, active.config_options, active.mode == target_agent, active.model == model, active.effort)
             } else {
                 let (mut loaded, mut did_replay) = (None, false);
                 let can_load = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
@@ -1260,7 +1328,7 @@ impl OpenCodeNativeRunner {
                     Some((id, answer)) => {
                         if let Some(chat) = chat { chat.observe(&id); }
                         let opts = answer["result"]["configOptions"].clone();
-                        let mode_ok = option_confirmed(&opts, "mode", AGENT_NAME);
+                        let mode_ok = option_confirmed(&opts, "mode", target_agent);
                         let model_ok = option_confirmed(&opts, "model", model);
                         let cur_effort = current_option_value(&opts, "effort");
                         (id, did_replay, opts, mode_ok, model_ok, cur_effort)
@@ -1271,7 +1339,7 @@ impl OpenCodeNativeRunner {
                         let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned();
                         if let Some(chat) = chat { chat.observe_created(&id); }
                         let opts = answer["result"]["configOptions"].clone();
-                        let mode_ok = option_confirmed(&opts, "mode", AGENT_NAME);
+                        let mode_ok = option_confirmed(&opts, "mode", target_agent);
                         let model_ok = option_confirmed(&opts, "model", model);
                         let cur_effort = current_option_value(&opts, "effort");
                         (id, false, opts, mode_ok, model_ok, cur_effort)
@@ -1285,10 +1353,12 @@ impl OpenCodeNativeRunner {
         *opened = Some(session.clone());
 
         // Skip redundant `session/set_config_option` round-trips when the session already confirms
-        // the exact mode, model or effort. Each choice may reset the others, so re-check after model switch.
+        // the exact mode, model or effort. Each choice may reset the others, so re-check after a switch.
         let mut model_changed = false;
         if !mode_confirmed {
-            options = acp.choose(&session, "mode", AGENT_NAME)?;
+            options = acp.choose(&session, "mode", target_agent)?;
+            model_confirmed = option_confirmed(&options, "model", model);
+            current_effort = current_option_value(&options, "effort");
         }
         if !model_confirmed && !option_confirmed(&options, "model", model) {
             options = acp.choose(&session, "model", model)?;
@@ -1340,9 +1410,9 @@ impl OpenCodeNativeRunner {
         let finished = turn.finish(&answer, model)?;
         *active_session = Some(ActiveSession {
             id: session,
+            mode: target_agent.to_owned(),
             model: model.to_owned(),
             effort: final_effort,
-            mode_confirmed: true,
             config_options: options,
             servers: servers.clone(),
         });
