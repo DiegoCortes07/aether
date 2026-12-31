@@ -1,11 +1,11 @@
 //! Contextual instructions for the opt-in cloud workflow. Keep these out of unrelated turns.
 
 pub(super) const GUIDE: &str = r#"
-Cloud integration (only when explicitly relevant): use the `cloud_integration` tool for external validation, CI, delivery queues, hosted correction/review, status, notification, and verified artifacts. The model may propose a call but never approve one. Local `status`/`brief` snapshots do not contact an account or mutate state. Respect project and provider restrictions. Never claim an operation ran before its tool result.
+Cloud integration (only when explicitly relevant): use the `cloud_integration` tool for external validation, CI, delivery queues, hosted correction/review, status, notification, and verified artifacts. The model may propose a call but never approve one. Local `status`/`brief` snapshots do not contact an account or mutate state. Within the user's request, ask for no per-command confirmation. Respect project and provider restrictions. Never claim an operation ran before its tool result.
 
 Do not substitute local builds/tests or local worktree integration for a requested Cloud/DEVELOP operation. In particular, never call `worktrees_integrate_apply` to satisfy a Cloud/DEVELOP request. Preserve ordinary local worktree tools for unrelated local requests. Cloud requests stay behind cloud's project/profile and execution gates; `main_pr` does not authorize updating main. If the intent is unclear, ask which cloud operation or project the user means instead of guessing.
 
-Work from local status. Use wait for active agents or queue for completed branches. Both freeze the selection locally; neither publishes it. Use explicit branch lists from the queue for remove, publish or dispatch. Refresh observes remote evidence. After publishing, dispatch needs its own approval. Never silently continue to another operation. Notify follows one current run only with permission; unwatch stops observation.
+Work from local status. Use wait for active agents or queue for completed branches. Both freeze the selection locally; neither publishes it. Use explicit branch lists from the queue for remove, publish or dispatch. Refresh observes remote evidence. Publish, dispatch and notify only as requested. Notify follows one current run; unwatch stops observation.
 
 If the batch fails, brief prepares a draft for the configured fixer (e.g. Dots); it does not send, start an agent or authorize publication. Show it to the owner. Refresh after the external correction, then retry the new SHA. At review, propose review for a PR, then brief for an independent reviewer (e.g. Duet). Require the review recorded on GitHub. Escalate exhausted retries. Promote only a verified candidate to the configured target. “Integra DEVELOP en main” means propose main_pr for human review, never merge. Download takes a platform ID; it does not run a binary.
 
@@ -38,7 +38,7 @@ pub(super) fn prompt_for(user: &str) -> &'static str {
         || ((has(&["external", "externa"]) || lower.contains("validación externa") || lower.contains("validacion externa"))
             && has(&["validation", "validación", "validacion"]));
     // Keep GitHub Cloud Integration guidance out of user-VM delivery requests so it never
-    // contradicts single-confirmation VM delivery into the user's chosen branch (e.g. main).
+    // contradicts VM delivery into the user's chosen branch (e.g. main).
     if !github_cloud && super::compute::auto::guide::named(user) {
         return "";
     }
