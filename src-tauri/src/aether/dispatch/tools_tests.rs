@@ -4902,7 +4902,9 @@ fn a_queued_task_keeps_its_own_guards() {
     let r = rig();
     r.model(&[two_agents(&r), DONE.into()]);
     r.aether.say(TWO_AGENTS).unwrap();
-    r.aether.restrict_fixture(true);
+    // Simulate lost authority at execution, not a host reset (which discards the
+    // queue up front, covered by turning_read_only_host_on_clears_pending_tasks_and_backlog).
+    r.aether.restricted_fixture.store(true, std::sync::atomic::Ordering::SeqCst);
     let reply = r.aether.say("no").unwrap().reply;
     assert_eq!(reply, format!("Cancelado. No hice nada.\n\nNo se ejecutó: start_agent «codex en {}» — {}.", r.t.repo.file_name().unwrap().to_string_lossy(), crate::aether::READ_ONLY_REFUSAL), "{reply}");
     assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none());

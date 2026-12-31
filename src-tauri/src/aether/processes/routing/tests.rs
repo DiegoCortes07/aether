@@ -4,6 +4,12 @@ use super::{direct_tool, requires_agent, routine_hint};
 fn common_operational_repairs_stay_on_the_operation_route() {
     assert_eq!(direct_tool("Instálame jq"), Some("run_operation"));
     assert_eq!(routine_hint("Corrige el fallo del comando"), Some("run_operation"));
+    assert_eq!(routine_hint("Fix the failed command"), Some("run_operation"));
+    // An application failure alone says nothing about the size of the code repair.
+    for request in ["Arregla el fallo del parser", "corrige el error en user_service.py y auth_service.py", "Repair the parser failure"] {
+        assert_eq!(routine_hint(request), None, "{request}");
+        assert!(!requires_agent(request), "allow the model to assess the scope: {request}");
+    }
 }
 
 #[test]

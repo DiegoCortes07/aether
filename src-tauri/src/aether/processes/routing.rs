@@ -151,14 +151,16 @@ fn routine(request: &str, build: Option<&'static str>) -> Option<&'static str> {
 fn operation_request(words: &[&str]) -> bool {
     let Some(first) = words.first().copied() else { return false; };
     if matches!(first, "instala" | "instalar" | "instalame" | "instalalo" | "install" | "installing"
-        | "configura" | "configurar" | "configurame" | "configure" | "setup" | "repara" | "reparar"
-        | "repair" | "ejecuta" | "ejecutar" | "run" | "execute" | "retry" | "reintenta" | "reintentar") {
+        | "configura" | "configurar" | "configurame" | "configure" | "setup"
+        | "ejecuta" | "ejecutar" | "run" | "execute" | "retry" | "reintenta" | "reintentar") {
         return true;
     }
-    let repair = matches!(first, "corrige" | "corregir" | "arregla" | "arreglar" | "fix" | "repair");
+    // A parser or application failure might require code changes. Only steer
+    // repairs to a command when the request identifies an operational target.
+    let repair = matches!(first, "corrige" | "corregir" | "arregla" | "arreglar" | "fix" | "repair" | "repara" | "reparar");
     repair && words.iter().any(|word| matches!(*word,
-        "comando" | "command" | "error" | "fallo" | "fallos" | "falla"
-        | "failed" | "failure" | "notfound" | "not-found"))
+        "comando" | "command" | "cli" | "shell" | "terminal" | "instalacion" | "installation"
+        | "entorno" | "environment" | "configuracion" | "configuration"))
 }
 
 #[cfg(test)]
