@@ -1076,8 +1076,9 @@ fn the_live_bars_breathe_in_place_and_leave_with_the_turn() {
         let row = live(&panel, 100);
         let (bars, rest) = row.trim_end().strip_prefix(" ✦ Aether ").unwrap().split_once(' ').unwrap();
         assert_eq!(super::super::cells(bars), 7, "{row}");
-        assert_eq!(rest, format!("Pensando…  Llamadas 0/63  {} s  ·  Ctrl+X para cancelar", frame / 10));
-        assert_eq!(live(&panel, 70).trim_end(), format!(" ✦ Aether · {rest}"));
+        assert_eq!(rest, format!("Pensando…  Llamadas 0/63  ·  Turno 00:0{}  ·  Ctrl+X para cancelar", frame / 10));
+        let compact = live(&panel, 70);
+        assert!(compact.contains(&format!("Llamadas 0/63  ·  Turno 00:0{}", frame / 10)) && compact.contains("Ctrl+X"));
         bars.to_owned()
     }).collect();
     assert_eq!(wave[0], "▁▂▄▆▄▂▁");
@@ -3742,7 +3743,9 @@ fn between_two_calls_a_row_says_how_the_wait_for_the_model_goes() {
     assert!(panel.wait().unwrap().asked >= Duration::from_secs(22));
     called(&tx, "git_status", "C:/work/aether", true, 0);
     panel.poll();
-    assert_eq!(process_rows(&panel, 2), [" ✓ Revisé el estado de git en aether", " ◓ Esperando a Claude Opus 5.5"]);
+    let rows = process_rows(&panel, 2);
+    assert!(rows[0].starts_with(" ✓ Revisé el estado de git en aether") && rows[0].ends_with("git_status"), "{rows:?}");
+    assert_eq!(rows[1], " ◓ Esperando a Claude Opus 5.5");
     // What ended in the background was not given to it.
     panel.turn.as_mut().unwrap().asked = Some(ago(3_500));
     ended(&tx, "term_spawn", None, true, Instant::now());
@@ -3782,7 +3785,9 @@ fn an_approved_launch_shows_its_parts_as_they_begin_and_folds_into_what_it_did()
     begins(Stage::Worktree("parser".into()), 0);
     begins(Stage::Terminal("Claude Code".into()), 1_200);
     panel.poll();
-    assert_eq!(process_rows(&panel, 3), ["", " ✓ Creé el worktree «parser»  1,2 s", " ◓ Abriendo Claude Code en su terminal  8 s"]);
+    let rows = process_rows(&panel, 3);
+    assert!(rows[0].starts_with(" ◓ Lanzando el agente  9 s") && rows[0].ends_with("aether_dispatch_mission"), "{rows:?}");
+    assert_eq!(rows[1..], [" ├─ ✓ Creé el worktree «parser»  1,2 s", " ╰─ ◓ Abriendo Claude Code en su terminal  8 s"]);
     assert!(texts(&panel).iter().all(|text| !text.contains("parser")), "live rows, not entries of the log");
     // Its result says how long that part took, and the launch goes on until its own.
     tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: String::new() }, emitted_at: at(7_400), argument: Some("Claude Code".into()), call: Some(String::new()), duration_ms: None })).unwrap();
@@ -5719,9 +5724,9 @@ fn engine_feedback_keeps_recent_outcomes_in_view_without_replaying_output_or_pre
     let outcomes = ["✓ Revisé tus proyectos", "✓ Leí 2 veces un archivo", "✕ No pude buscar en los archivos", "✓ Revisé el estado de git"];
     let at = text.lines().position(|row| row.contains(outcomes[0])).unwrap_or_else(|| panic!("{text}"));
     for (row, outcome) in text.lines().skip(at).zip(outcomes) { assert!(row.contains(outcome), "{outcome}: {text}"); }
-    assert!(!text.contains("PRIVATE_RESULT") && !text.contains("read_file") && text.contains("Paso 2/64"), "{text}");
+    assert!(!text.contains("PRIVATE_RESULT") && text.contains("read_file") && text.contains("Paso 2/64"), "{text}");
     assert!(!text.contains("5 llamadas") && !text.contains("5 pasos"), "every call has its row: nothing to count: {text}");
-    // Ctrl+O opens the trail with the names over them, which replaces those rows.
+    // Ctrl+O replaces the live rows with the full trail, not a second copy.
     panel.toggle_activity();
     let open = all_text(120, 42, &panel);
     assert!(open.contains("list_projects") && open.matches("git_status").count() == 1, "{open}");
@@ -5744,6 +5749,33 @@ fn engine_feedback_keeps_recent_outcomes_in_view_without_replaying_output_or_pre
 }
 
 #[test]
+fn a_late_command_receipt_stays_in_its_own_chat_and_stops_its_clock() {
+    use aether::activity::{Outcome, Phase, Update};
+    let (_, _, mut panel) = fixture(vec![], true);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let update = Update {
+        id: 16, tool: "project_process", label: "cargo test · aether".into(),
+        detail: "PC · p1 · PID 301".into(), actions: Vec::new(), phase: Phase::Running,
+        since: Instant::now() - Duration::from_secs(7), duration: None,
+    };
+    tx.send(aether::ConsoleMessage::Activity { conversation: Some("other".into()), update: update.clone() }).unwrap();
+    panel.poll();
+    assert!(!all_text(100, 30, &panel).contains("PID 301"));
+    tx.send(aether::ConsoleMessage::Activity { conversation: None, update: update.clone() }).unwrap();
+    panel.poll();
+    let active = all_text(100, 30, &panel);
+    assert!(active.contains("En ejecución") && active.contains("PID 301"), "{active}");
+    tx.send(aether::ConsoleMessage::Activity { conversation: None, update: Update {
+        phase: Phase::Ended(Outcome::Succeeded), duration: Some(Duration::from_millis(7800)), ..update
+    }}).unwrap();
+    panel.poll();
+    let ended = all_text(100, 30, &panel);
+    assert_eq!(ended.matches("PID 301").count(), 1);
+    assert!(ended.contains("Completado") && ended.contains("7,8 s") && !ended.contains("En ejecución"), "{ended}");
+}
+
+#[test]
 fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     use aether::{ConsoleMessage, EngineStep};
     let (fake, _, mut panel) = fixture(vec![], false);
@@ -5755,14 +5787,14 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     tx.send(console_event(AetherEvent::State { state: "investigando" })).unwrap();
     panel.poll();
     let shown = all_text(96, 24, &panel);
-    assert!(shown.contains("Ejecutando herramienta…") && shown.contains("◓ Revisando el estado de git en demo") && !shown.contains("git_status") && !shown.contains("C:/demo"), "{shown}");
+    assert!(shown.contains("Ejecutando herramienta…") && shown.contains("◓ Revisando el estado de git en demo") && shown.contains("git_status") && !shown.contains("C:/demo"), "{shown}");
     panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(22);
     panel.running.calls[0].at = Some(Instant::now() - Duration::from_secs(4));
     assert_eq!(panel.activity().unwrap().progress, None, "its own row says what goes on");
     panel.animate();
     for width in [64, 110] {
         let shown = all_text(width, 22, &panel);
-        for label in ["Esperando resultado…", "Revisando el estado de git en demo  4 s", "3/64", "22 s", "Ctrl+X"] {
+        for label in ["Esperando resultado…", "Revisando el estado de git en demo  4 s", "3/64", "00:22", "Ctrl+X"] {
             assert!(shown.contains(label), "{label}: {shown}");
         }
     }

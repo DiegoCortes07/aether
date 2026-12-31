@@ -145,7 +145,8 @@ impl Running {
     /// Owned by a worker, not the chat turn. Chat cancellation must not silently
     /// stop a server when its launch turn or a later unrelated turn ends.
     /// `ready` hears once that a server answers (`serving`), while it goes on running.
-    fn wait(&self, ready: impl FnOnce(&str)) -> Result<String, String> {
+    fn wait(&self, observed: &mut super::activity::Outcome, ready: impl FnOnce(&str)) -> Result<String, String> {
+        use super::activity::Outcome;
         let mut ready = (self.kind == Kind::Server).then_some(ready);
         let mut seen = None;
         loop {
@@ -154,9 +155,11 @@ impl Running {
                 let child = slot.as_mut().ok_or("sin proceso asociado")?;
                 if self.stopping() {
                     child.terminate().map_err(|_| "no pude confirmar el cierre de todo el proceso")?;
+                    *observed = Outcome::Cancelled;
                     return Err("cancelado por el usuario".into());
                 }
                 if let Some(status) = child.try_wait().map_err(|_| "no pude leer el estado del proceso")? {
+                    *observed = if status.success() { Outcome::Succeeded } else { Outcome::Failed };
                     if status.success() { return Ok("terminó correctamente".into()); }
                     return Err(status.code().map(|code| format!("terminó con código {code}"))
                         .unwrap_or_else(|| "se interrumpió".into()));

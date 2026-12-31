@@ -3,7 +3,7 @@
 use super::{
     deliver::{self, Landed, Report},
     delivery,
-    doing, follow, guide, jobs, launch, nobody, open, prepare, prepare_for_chat, registered, size, step, warm_survey,
+    doing, follow_observed, guide, jobs, launch, nobody, open, prepare, prepare_for_chat, registered, size, step, warm_survey,
     End, Io, Job, Origin, Plan, WarmSurvey, Work,
 };
 use crate::{
@@ -431,9 +431,26 @@ pub(super) fn authorized_origin(db: &Store, root: &Path, id: &str) -> Result<Ori
 /// answer, or Aether is closing.
 fn attend(
     db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, branch: Option<&str>, io: &Io<'_>,
+    mut trace: Option<crate::aether::activity::Trace>,
 ) -> Result<Option<Report>, String> {
     authorized_origin(db, repo.root, id)?;
-    let (r, lost) = match follow(db, repo, project, id, io)? {
+    let end = follow_observed(db, repo, project, id, io, trace.as_mut())?;
+    if let Some(trace) = trace {
+        // The run's result is not the later delivery report. Losing contact
+        // or closing the observer does not mean the remote process failed.
+        use crate::aether::activity::Outcome as State;
+        let state = match &end {
+            End::Done(r) => match r.outcome {
+                Some(Outcome::Passed) => State::Succeeded,
+                Some(Outcome::Failed | Outcome::Refused) => State::Failed,
+                Some(Outcome::Cancelled) => State::Cancelled,
+                Some(Outcome::Incomplete) | None => State::Unknown,
+            },
+            End::Lost(_) | End::Silent(_) | End::Closing => State::Unknown,
+        };
+        trace.finish(state, &format!("Sesión {id:.12}"));
+    }
+    let (r, lost) = match end {
         End::Done(r) if r.outcome == Some(Outcome::Cancelled) => return Ok(None),
         End::Done(r) => (r, false),
         End::Lost(r) => (r, true),
@@ -1311,7 +1328,7 @@ impl Aether {
         self.cloud_thread_with_kind(AUDIT, &target, root, &what(r), chat, || Ok(None), move |line, ticket| line.run(ticket, |db, repo, io| {
             let origin = authorized_origin(db, repo.root, &id)?;
             let branch = branch.or(origin.branch);
-            attend(db, repo, &project, &id, branch.as_deref(), io)
+            attend(db, repo, &project, &id, branch.as_deref(), io, None)
         }))
     }
 
@@ -1328,18 +1345,32 @@ impl Aether {
                     Job::Build { level: windows_release::RECIPE } => format!("la compilación para Windows en «{}»", plan.machine()),
                     Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),
                 };
+                // Keep the prompt out of the receipt. The worker retains the original chat.
+                let name = match &plan.job {
+                    Job::Agent { profile, .. } => agent(profile),
+                    Job::Build { level: "release" } => "Compilación",
+                    Job::Build { level: windows_release::RECIPE } => "Compilación para Windows",
+                    Job::Build { .. } => "Pruebas",
+                };
+                let trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
                 let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
-                    move |line, ticket| line.run(ticket, |db, repo, io| {
+                    move |line, ticket| line.run(ticket, move |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
                             let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
                             let (root, project) = engine.cloud_project_of(db, repo.root.to_str())?;
                             if root != repo.root || project != plan.source.project { return Err(FOLDER.into()); }
                             if let Some(failure) = &repair { failure.recheck(db, repo, &project)?; }
                         }
-                        let r = launch(db, repo, &plan, io)?;
+                        let r = match launch(db, repo, &plan, io) {
+                            Ok(r) => r,
+                            Err(why) => {
+                                trace.finish(crate::aether::activity::Outcome::Unknown, "Sin confirmación de inicio");
+                                return Err(why);
+                            }
+                        };
                         if let Some(engine) = line.engine.upgrade() {
                             // The terminal is optional; an older host or node cannot invalidate the approved job,
                             // but tell the user why it could not open instead of failing silently.
@@ -1349,7 +1380,7 @@ impl Aether {
                                         &line.engine,
                                         Some(&engine.sink), None, &line.chat,
                                         format!(
-                                            "El agente {} @{} sigue trabajando en la nube, pero {why}",
+                                            "Solicitud en la nube: {} @{}. Sin terminal: {why}",
                                             r.agent_name(),
                                             r.plan.run.destination
                                         ), None,
@@ -1357,10 +1388,10 @@ impl Aether {
                                 }
                             }
                         }
-                        attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io)
+                        attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io, Some(trace))
                     }));
                 match started {
-                    Ok(()) => { *ran = true; format!("Empecé {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
+                    Ok(()) => { *ran = true; format!("Solicitud registrada: {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
                     Err(why) => format!("No pude hacerlo: {why}"),
                 }
             }

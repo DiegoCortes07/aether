@@ -1,8 +1,8 @@
 //! The process of a running turn, in words: what AETHER already did for this message and what it is at now, one row per
 //! call. A row says only what the engine announced: the tool that ran (`AetherEvent::ToolStart`, `Tool`), what it acted
 //! on (its hint, already short and masked) and how long it took. A long action also says its parts, as each one begins
-//! (`aether::stages`), and between two calls the row says whom the turn waits for. It never shows the name of a tool of
-//! AETHER's, a whole path, what a call returned nor what the model thinks. When the answer arrives the rows fold into the
+//! (`aether::stages`), and between two calls the row says whom the turn waits for. The live engine adds a quiet column
+//! for the tool, never its output or the model's thoughts. When the answer arrives the rows fold into the
 //! one line of the turn (`Run`), and Ctrl+O opens the trail with the names and the details.
 //!
 //! A task on the user's desktop is not a turn and goes on after the one that started it: its rows are apart (`desktop`).
@@ -376,6 +376,18 @@ pub(super) fn running(tool: &str, hint: &str, frame: usize, secs: u64, width: us
     in_course(&words, secs, &limit(secs, TOOL_TIMEOUT), frame, width)
 }
 
+/// Put the technical name in a separate, aligned column. Never displace
+/// what the tool acts on, its clock or a timeout to make room for it.
+pub(super) fn identify(row: &mut Line<'static>, tool: &str, width: usize) {
+    if words(tool).is_none() { return; } // The fallback sentence already names it.
+    let label = tool_ui_text(tool, 40);
+    let end = width.saturating_sub(MARGIN).min(100);
+    let padding = end.saturating_sub(row.width() + cells(&label) + 2);
+    if padding < 3 || label.is_empty() { return; }
+    row.spans.push(Span::styled(" ".repeat(padding), base()));
+    row.spans.push(Span::styled(format!(" {label} "), base().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
+}
+
 /// How long what already took `secs` may take, once that is long.
 fn limit(secs: u64, most: Duration) -> String {
     if secs < LONG { String::new() } else { format!(" · límite {} s", most.as_secs()) }
@@ -405,15 +417,29 @@ fn part(stage: &Stage, tense: Tense) -> String {
     }
 }
 
-/// The parts of a long action so far, one row each: the ones that are over, with their time, and the one in course. The
-/// action itself has a row only until its first part does: from then on they say it better.
+/// Keep the operation over its children: the time on the parent is for the
+/// whole action; each child has a separate clock.
 pub(super) fn parts(stages: &[(Stage, Instant)], frame: usize, width: usize) -> Vec<Line<'static>> {
     let words = |stage, tense| tool_ui_text(&part(stage, tense), 200);
-    stages.iter().enumerate().filter_map(|(i, (stage, began))| match stages.get(i + 1) {
-        Some(_) if matches!(stage, Stage::Action { .. }) => None,
-        // The next one began when this one was over.
-        Some((_, next)) => Some(over(true, &words(stage, Tense::Done), "", next.checked_duration_since(*began).map(|took| took.as_millis()), width)),
-        None => Some(in_course(&words(stage, Tense::Now), began.elapsed().as_secs(), "", frame, width)),
+    let nested = matches!(stages.first(), Some((Stage::Action { .. }, _))) && stages.len() > 1 && width >= 24;
+    stages.iter().enumerate().filter_map(|(i, (stage, began))| {
+        let next = stages.get(i + 1);
+        if let Stage::Action { tool, .. } = stage {
+            if next.is_some() && !nested { return None; }
+            let mut line = in_course(&words(stage, Tense::Now), began.elapsed().as_secs(), "", frame, width);
+            if nested { identify(&mut line, tool, width + 2 * MARGIN + INDENT); }
+            return Some(line);
+        }
+        let room = width.saturating_sub(if nested { 3 } else { 0 });
+        let mut line = match next {
+            Some((_, next)) => over(true, &words(stage, Tense::Done), "", next.checked_duration_since(*began).map(|took| took.as_millis()), room),
+            None => in_course(&words(stage, Tense::Now), began.elapsed().as_secs(), "", frame, room),
+        };
+        if nested {
+            let guide = if next.is_some() { "├─ " } else { "╰─ " };
+            line.spans.insert(1, Span::styled(guide, base().fg(theme::FAINT)));
+        }
+        Some(line)
     }).collect()
 }
 
@@ -449,7 +475,11 @@ pub(super) fn now(panel: &Panel, activity: &Activity, width: usize) -> Vec<Line<
     let calls = &running.calls[running.calls.len().saturating_sub(ROWS)..];
     let open = panel.log().trail_open();
     calls.iter().enumerate().map(|(i, call)| {
-        if !open { return self::running(&call.tool, &call.hint, activity.frame, call.secs(), room); }
+        if !open {
+            let mut row = self::running(&call.tool, &call.hint, activity.frame, call.secs(), room);
+            if activity.step.is_some() { identify(&mut row, &call.tool, width); }
+            return row;
+        }
         let guide = if i + 1 < calls.len() { TRAIL_ON } else { TRAIL_END };
         tool_line(&call.tool, &call.hint, guide, activity.frame, width, activity.step.map(|_| call.secs()))
     }).collect()

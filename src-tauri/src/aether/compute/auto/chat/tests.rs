@@ -109,7 +109,7 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     assert!(!sent(&cloud) && audited(&h).is_empty() && h.aether.background.running().is_empty());
 
     let said = h.aether.say("sí").unwrap().reply;
-    assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)") && said.contains("Te aviso aquí"), "{said}");
+    assert!(said.starts_with("Solicitud registrada: Claude en «nube» («Arregla el parser»)") && said.contains("Te aviso aquí"), "{said}");
     let text = notice(&h, "sin unir a nada");
     idle(&h);
     wakes(&h);
@@ -241,7 +241,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
     assert!(!sent(&cloud) && h.aether.launch_selection().is_none());
 
     let said = h.aether.say("sí").unwrap().reply;
-    assert!(said.starts_with("Empecé Claude en «nube» («Arregla el parser»)"), "{said}");
+    assert!(said.starts_with("Solicitud registrada: Claude en «nube» («Arregla el parser»)"), "{said}");
     idle(&h);
     let wire = started.lock().unwrap().take().expect("the agent started");
     let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
@@ -308,6 +308,53 @@ fn every_cloud_agent_reaches_its_own_approved_spec_without_a_pc_catalog() {
 }
 
 #[test]
+fn codex_on_a_vm_distinguishes_acceptance_from_running_and_keeps_the_run_identity() {
+    use crate::aether::activity::{Outcome as ResultState, Phase as State};
+    let (h, cloud, _) = rig();
+    let activity_events = h.aether.console_events();
+    cloud.caps.borrow_mut().push("agent_steps");
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        if body["op"] == "agent_steps" {
+            let steps = if body["after"] == 0 {
+                json!([{"kind":"runs","text":"cargo test -- private"},
+                       {"kind":"edits","text":"private/src/app.rs"},
+                       {"kind":"edits","text":"not a path: private text"},
+                       {"kind":"prints","text":"private output"},{"kind":"thinks","text":"private reasoning"}])
+            } else { json!([]) };
+            return Ok(json!({"ok":true,"rid":body["rid"],"result":{"steps":steps,"next":50,"more":false}}));
+        }
+        let reply = far.reply(machine, body);
+        if body["op"] == "agent_status" { far.states.set(vec![(0, "completed")]); }
+        reply
+    }));
+    let question = asked(&h, &cloud, json!({"action":"agent", "agent":"codex", "task":"revisa el parser"}));
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    assert!(!activity_events.try_iter().any(|event| matches!(event, ConsoleMessage::Activity { .. })));
+    assert!(h.aether.say("sí").unwrap().reply.starts_with("Solicitud registrada: Codex en «nube»"));
+    idle(&h);
+    let activity: Vec<_> = activity_events.try_iter().filter_map(|message| match message {
+        ConsoleMessage::Activity { conversation, update } => {
+            assert_eq!(conversation, h.aether.conversation_key());
+            Some(update)
+        }
+        _ => None,
+    }).collect();
+    let first = activity.first().unwrap();
+    assert_eq!(first.phase, State::Preparing);
+    assert_eq!((first.tool, first.label.as_str()), ("cloud_machine", "Codex · VM nube"));
+    assert!(activity.iter().all(|u| u.id == first.id && !u.detail.contains("parser")));
+    let accepted = activity.iter().position(|u| u.phase == State::Waiting).unwrap();
+    let running = activity.iter().position(|u| u.phase == State::Running).unwrap();
+    assert!(accepted < running, "{activity:?}");
+    let last = activity.last().unwrap();
+    assert_eq!(last.phase, State::Ended(ResultState::Succeeded));
+    assert_eq!(last.actions, ["$ cargo test …", "Edit · app.rs", "Edit · archivo"]);
+    assert!(last.detail.starts_with("Sesión ") && activity[running].detail.starts_with(&last.detail));
+}
+
+#[test]
 fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
@@ -333,7 +380,7 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     }
 
     let said = h.aether.say("sí").unwrap().reply;
-    assert!(said.starts_with("Empecé Claude en «nube»"), "{said}");
+    assert!(said.starts_with("Solicitud registrada: Claude en «nube»"), "{said}");
     idle(&h);
     let wire = started.lock().unwrap().take().expect("the agent started");
     let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
@@ -953,9 +1000,9 @@ fn open_view_surfaces_host_build_mismatch_and_matches_normalized_windows_paths()
     cloud2.states.set(vec![(0, "completed")]);
     asked(&h2, &cloud2, json!({"action":"agent","agent":"codex","task":"Revisa"}));
     let said = h2.aether.say("sí").unwrap().reply;
-    assert!(said.starts_with("Empecé Codex en «nube»"), "{said}");
+    assert!(said.starts_with("Solicitud registrada: Codex en «nube»"), "{said}");
     let warning = notice(&h2, "misma compilación");
-    assert!(warning.contains("sigue trabajando en la nube") && warning.contains("sigue registrado"), "{warning}");
+    assert!(warning.contains("Solicitud en la nube") && warning.contains("sigue registrado"), "{warning}");
     idle(&h2);
 
     // A host reporting a Windows verbatim prefix or different slash style still matches the approved repo root.

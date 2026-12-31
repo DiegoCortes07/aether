@@ -53,6 +53,27 @@ Para preguntar por un pasaje: selecciona texto en una respuesta completada, puls
 
 El plegado cambia solo la presentación. `/copy`, `/export` y el historial no usan el texto visualmente recortado. Las respuestas que no contienen secciones aptas para plegar permanecen completas.
 
+## Seguir una ejecución
+
+El chat separa lo que Aether propone de lo que el equipo confirma. **Solicitud registrada** indica que Aether recibió el encargo, no que la VM ya lo esté ejecutando. Cuando llega la señal de inicio, verás algo así:
+
+```text
+● Codex · VM lab-agente               cloud_machine   01:12
+├─ $ git status --short
+├─ Edit · app.rs
+├─ $ cargo test …
+╰─ En ejecución · Sesión 34fe1a70c292
+
+✓ npm run dev · sitio               project_process   3,8 s
+╰─ Completado · PC · p1 · PID 4812
+```
+
+- **Operación registrada** y **Preparando** no significan que el proceso haya arrancado. **En espera** puede indicar que la VM aceptó la solicitud o la dejó en cola. **En ejecución** requiere una señal de inicio. Si el proveedor solo comunica el resultado, la fila pasa directamente al estado final.
+- **Sin confirmar** significa que falta evidencia del resultado, no que haya fallado. Antes de repetir una acción, consulta el estado del trabajo. Para un proceso local con identificador `p1`, usa `/processes`.
+- **Turno** mide el tiempo desde tu mensaje; cada proceso tiene su propio reloj. **Paso** indica la ronda del modelo y **Llamadas**, las herramientas usadas frente al límite. No son estimaciones del tiempo restante. **Ctrl+O** permite revisar el detalle de los pasos.
+
+La fila de un proceso se actualiza en el chat que lo inició, incluso cuando Aether ya respondió. Es temporal: no forma parte del historial guardado. Los comandos son vistas abreviadas, no instrucciones para copiar y ejecutar. `…` indica argumentos omitidos. Cuando la VM informa acciones, se muestran hasta tres recientes; no se reproduce la salida privada del agente.
+
 ## Autorizar con la tarjeta a la vista
 
 Cuando una tarjeta espera una decisión, lee su texto y las consecuencias que enumera antes de elegir. La selección de mensaje o una cita no responde esa tarjeta. **Enter** puede elegir la opción resaltada; usa las teclas que aparecen en la tarjeta si deseas otra respuesta. Una respuesta por voz no concede permisos: consulta [voz](aether-voz.md).

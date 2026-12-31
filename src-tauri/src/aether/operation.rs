@@ -200,16 +200,43 @@ impl Plan {
         parts
     }
 
-    pub(super) fn execute(&self, stop: &AtomicBool, duration: &mut Option<u128>) -> Result<String, String> {
+    pub(super) fn execute(
+        &self, stop: &AtomicBool, duration: &mut Option<u128>, mut trace: super::activity::Trace, host: &str,
+    ) -> Result<String, String> {
+        use super::activity::Outcome as State;
         let spec = shell_spec(&self.folder, &self.command);
         if std::fs::create_dir(&spec.scratch).is_err() {
+            trace.finish(State::Failed, "PC · No se inició");
             return Err("No se inició la operación: no pude crear su carpeta temporal.".into());
         }
         let containment = || exec::job_containment();
-        let result = exec::run(&spec, &containment, stop);
+        let mut detail = host.to_owned();
+        let result = exec::run_observed(&spec, &containment, stop, |pid| {
+            detail = format!("{host} · PID {pid}");
+            trace.running(&detail);
+        });
+        let state = match &result.outcome {
+            Outcome::Exited(code) => {
+                detail.push_str(&format!(" · salida {code}"));
+                if *code == 0 { State::Succeeded } else { State::Failed }
+            }
+            Outcome::Stopped => State::Cancelled,
+            Outcome::TimedOut => { detail.push_str(" · tiempo agotado"); State::Failed }
+            Outcome::NotRun(_) => { detail.push_str(" · no se inició"); State::Failed }
+            Outcome::Failed(_) => State::Failed,
+        };
+        trace.finish(state, &detail);
         crate::verify::snapshot::remove_tree(&spec.scratch);
         *duration = Some(u128::from(result.duration_ms));
         outcome_text(&result)
+    }
+
+    pub(super) fn activity_label(&self) -> String {
+        super::activity::local_label(&self.command, &self.folder)
+    }
+
+    pub(super) fn activity(&self, chat: &Aether) -> super::activity::Trace {
+        chat.activity_for(Some(self.conversation.clone()), TOOL, &self.activity_label())
     }
 }
 

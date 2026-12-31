@@ -43,6 +43,19 @@ fn shell_spec_is_noninteractive_and_does_not_inject_project_path() {
 }
 
 #[test]
+fn activity_label_keeps_the_action_but_never_the_remote_or_command_arguments() {
+    let plan = Plan {
+        folder: PathBuf::from(if cfg!(windows) { r"C:\work\project" } else { "/work/project" }),
+        command: "git push https://private.example/repo secret-token".into(),
+        purpose: "publish private changes".into(),
+        conversation: "local".into(),
+    };
+    let label = plan.activity_label();
+    assert_eq!(label, "git push … · project");
+    assert!(!label.contains("private") && !label.contains("secret-token"));
+}
+
+#[test]
 fn a_nonzero_operation_is_an_error_with_a_bounded_receipt_not_a_pass() {
     let result = exec::Run { outcome: Outcome::Exited(9), duration_ms: 37, output: "diagnostic".into(), total_bytes: 10, truncated: false,
         summary: String::new(), summary_truncated: false };

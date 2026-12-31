@@ -43,6 +43,21 @@ fn the_allowed_events_and_items_are_ignored_and_text_that_is_not_json_is_skipped
 }
 
 #[test]
+fn codex_native_command_receipts_keep_only_correlated_provider_command_metadata() {
+    let dir = Tmp::new();
+    let mut s = stream();
+    s.console_folder = Some(dir.0.clone());
+    assert!(matches!(s.feed(&item("started", json!({"id":"cmd-1", "type":"command_execution", "command":"cargo check"}))),
+        Event::NativeCommandStarted { id, command } if id == "cmd-1" && command == "cargo check"));
+    assert!(matches!(s.feed(&item("updated", json!({"id":"cmd-1", "type":"command_execution", "command":"cargo check"}))),
+        Event::NativeCommandUpdated { id, finished: false, .. } if id == "cmd-1"));
+    assert!(matches!(s.feed(&item("completed", json!({"id":"cmd-1", "type":"command_execution", "command":"cargo check", "exit_code":0}))),
+        Event::NativeCommandUpdated { id, finished: true, exit_code: Some(0), .. } if id == "cmd-1"));
+    assert!(matches!(s.feed(&item("completed", json!({"id":"unknown", "type":"command_execution", "command":"cargo check"}))),
+        Event::Fail(_)), "completion without a provider-correlated start is refused");
+}
+
+#[test]
 fn a_completed_message_is_streamed_once_and_the_updates_of_a_message_stream_only_what_is_new() {
     let mut s = stream();
     assert!(matches!(s.feed(&message("m1", "Hola")), Event::Text(t) if t == "Hola"));

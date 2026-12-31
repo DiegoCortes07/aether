@@ -233,16 +233,29 @@ impl Aether {
         memory: std::sync::Arc<crate::persistence::Memory>, audit: String,
         command: std::process::Command) -> Result<String, String> {
         let task = self.processes.register_for(plan.recipe.kind, plan.target(), None, Some(plan.conversation.clone()))?;
+        let label = crate::aether::activity::local_label(&plan.recipe.display(), &plan.folder);
+        let mut trace = self.activity_for(Some(plan.conversation.clone()), "project_process", &label);
         let pid = {
             let mut child = task.child.lock().unwrap();
             if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() || !self.edits_enabled() {
+                drop(child);
+                trace.finish(crate::aether::activity::Outcome::Cancelled, &format!("PC · {}", task.id()));
                 return Err("El inicio del proceso se canceló.".into());
             }
-            let process = ManagedChild::spawn(command).map_err(|_| "No pude iniciar y contener el proceso en este equipo.")?;
+            let process = match ManagedChild::spawn(command) {
+                Ok(process) => process,
+                Err(_) => {
+                    drop(child);
+                    trace.finish(crate::aether::activity::Outcome::Failed, &format!("PC · {}", task.id()));
+                    return Err("No pude iniciar y contener el proceso en este equipo.".into());
+                }
+            };
             let pid = process.id();
             *child = Some(process);
             pid
         };
+        let handle = format!("PC · {} · PID {pid}", task.id());
+        trace.running(&handle);
         let started = format!("Inicié {} · PID {pid} · {}. {}", task.kind.label(), task.title, task.controls());
         // The list this goes to tells the model that every job opens a turn when it ends (`background::Jobs::world_text`).
         let left = if plan.recipe.leave { " · se deja en marcha: nada de él te abre un turno" } else { "" };
@@ -255,12 +268,15 @@ impl Aether {
         let mut origin = if follows { self.origin().project_job() } else { self.origin().resting() };
         std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
             let line = |state: &str| format!("{} · {}: {state}.", task.id(), task.title);
-            let result = task.wait(|state| {
+            let mut outcome = crate::aether::activity::Outcome::Unknown;
+            let result = task.wait(&mut outcome, |state| {
+                trace.progress(&format!("{handle} · servidor disponible"));
                 let output = follows.then(|| task.output());
                 Aether::arrive(&engine, &sink, &memory, &origin, line(state), output.as_deref());
                 if follows { origin = origin.up(&engine); }
             });
             let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
+            trace.finish(outcome, &handle);
             // One the user stopped leaves nothing to go on with.
             let output = (follows && !task.stopping()).then(|| task.last_words());
             let text = line(&result.unwrap_or_else(|why| why));

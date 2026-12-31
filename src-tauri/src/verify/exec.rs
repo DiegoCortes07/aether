@@ -530,9 +530,25 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
     run_in(spec, build_env(spec), effective_timeout(spec.timeout), new_containment, stop)
 }
 
+/// Runs a command and reports its PID only after it is contained and, on Windows, resumed.
+/// The callback is observational; it does not participate in admission or process control.
+pub(crate) fn run_observed(
+    spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool,
+    started: impl FnOnce(u32),
+) -> Run {
+    run_inner(spec, build_env(spec), effective_timeout(spec.timeout), new_containment, stop, started)
+}
+
 /// `run` with the environment and the time limit the caller settled: a project's declared verification names its own
 /// variables and may take longer than `MAX_TIMEOUT` (`aether::edit::declared`).
 pub(crate) fn run_in(spec: &Spec, env: Vec<(String, String)>, timeout: Duration, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
+    run_inner(spec, env, timeout, new_containment, stop, |_| {})
+}
+
+fn run_inner(
+    spec: &Spec, env: Vec<(String, String)>, timeout: Duration,
+    new_containment: &NewContainment, stop: &AtomicBool, on_start: impl FnOnce(u32),
+) -> Run {
     if stop.load(Ordering::SeqCst) {
         return not_run("la ejecución fue detenida antes de empezar");
     }
@@ -596,6 +612,7 @@ pub(crate) fn run_in(spec: &Spec, env: Vec<(String, String)>, timeout: Duration,
         let _ = child.wait();
         return not_run("no se pudo reanudar el proceso: no se ejecuta");
     }
+    on_start(child.id());
     let buf = Arc::new(Mutex::new(Buf::default()));
     let mut readers = Vec::new();
     if let Some(pipe) = child.stdout.take() { readers.push(reader(pipe, buf.clone())); }

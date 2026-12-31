@@ -3702,6 +3702,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.call, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Activity { conversation, update })) => {
+                        // Even a queued receipt may arrive after a conversation switch.
+                        if self.conversation_key() == conversation {
+                            self.log.receipt(update);
+                            changed = true;
+                        }
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::LaunchEcho { id, text })) => {
                         self.log.expect_launch_echo(&id, text);
                         continue;

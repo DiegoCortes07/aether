@@ -2,6 +2,16 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
+fn turn_clocks_keep_a_fixed_rhythm_and_explain_which_time_is_running() {
+    for (secs, clock) in [(0, "00:00"), (59, "00:59"), (60, "01:00"), (3723, "1:02:03")] {
+        let activity = Activity { step: Some(crate::aether::EngineStep::Model(4, 64)),
+            state: "resultado", frame: 7, secs, cancelling: false, progress: None };
+        let text = activity_line(&activity, 100).to_string();
+        assert!(text.contains(&format!("Paso 4/64  ·  Turno {clock}")) && text.contains("Ctrl+X"), "{text}");
+    }
+}
+
+#[test]
 fn engine_feedback_compacts_the_phase_before_losing_the_counter_clock_or_cancel_key() {
     let activity = Activity { step: Some(crate::aether::EngineStep::Model(12, 64)),
         state: "resultado", frame: 7, secs: 125, cancelling: false, progress: None };
@@ -729,6 +739,7 @@ fn the_summary_of_an_activity_names_subjects_in_the_order_they_came_up() {
     // A tool with no name here is counted, never named.
     assert_eq!(summary(&["herramienta_nueva"]), " ▸ 1 paso");
     assert_eq!(summary(&["git", "herramienta_nueva"]), " ▸ 2 pasos · git y más");
+    assert_eq!(summary(&["project_process", "run_operation", "cloud_machine"]), " ▸ 3 pasos · procesos y nube");
 }
 
 #[test]

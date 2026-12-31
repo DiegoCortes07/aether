@@ -216,6 +216,23 @@ impl Access {
     pub(crate) fn mark_used(&self) { self.used.store(true, Ordering::Release); }
     pub(crate) fn used(&self) -> bool { self.used.load(Ordering::Acquire) }
 
+    /// Native provider receipts are scoped to this live chat grant. The command itself is
+    /// reduced to the shared allowlisted label before it reaches the activity stream.
+    pub(crate) fn command_activity(&self, provider: &'static str, command: &str) -> Option<crate::aether::activity::Trace> {
+        self.scoped_activity(provider, &super::activity::local_label(command, &self.folder))
+    }
+
+    pub(crate) fn read_activity(&self, path: &str) -> Option<crate::aether::activity::Trace> {
+        self.scoped_activity("Claude Code · Read", &super::short_path(path))
+    }
+
+    fn scoped_activity(&self, provider: &'static str, label: &str) -> Option<crate::aether::activity::Trace> {
+        let (weak, grant) = self.scope.as_ref()?;
+        let chat = weak.upgrade()?;
+        if !chat.native_console.current(grant) || chat.web_tainted() { return None; }
+        Some(chat.activity_for(Some(grant.owner.chat.clone()), provider, label))
+    }
+
     pub(super) fn active(&self) -> bool {
         let Some((weak, grant)) = &self.scope else { return cfg!(test); };
         weak.upgrade().is_some_and(|chat| chat.native_console.current(grant) && !chat.web_tainted())

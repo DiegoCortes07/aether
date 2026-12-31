@@ -941,6 +941,7 @@ struct AcpSession {
     /// Exact command/cwd pairs whose matching native ACP permission was approved in this turn.
     approved_console_calls: HashMap<String, (NativeCommand, String)>,
     finished_console_calls: HashSet<String>,
+    command_traces: HashMap<String, crate::aether::activity::Trace>,
 }
 
 impl AcpSession {
@@ -966,7 +967,7 @@ impl AcpSession {
         })?;
         Ok(Self {
             child, next_id: 1, anonymous_permissions: 0, rejected_calls: HashSet::new(), pending_console_calls: HashMap::new(), pending_console_updates: HashSet::new(),
-            rejected_anonymous: 0, approved_console_calls: HashMap::new(), finished_console_calls: HashSet::new(),
+            rejected_anonymous: 0, approved_console_calls: HashMap::new(), finished_console_calls: HashSet::new(), command_traces: HashMap::new(),
             loading_history: false, replayed_answer: false, close_acked: false,
         })
     }
@@ -1168,6 +1169,9 @@ impl AcpSession {
                             };
                             self.pending_console_calls.remove(id);
                             self.pending_console_updates.remove(id);
+                            if let Some(trace) = access.command_activity("AGY · shell", &command.text) {
+                                self.command_traces.insert(id.to_owned(), trace);
+                            }
                             self.approved_console_calls.insert(id.to_owned(), (command, cwd));
                             self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
                             idle.pulse();
@@ -1312,6 +1316,9 @@ impl AcpSession {
                                     && update.get("rawOutput").is_some() && update.get("rawInput").is_some_and(|v| v.is_object())
                                     && known_command.is_some_and(|cmd| access.observed_provider_read(&cmd.text, cancel))
                                 {
+                                    if let Some(trace) = known_command.and_then(|cmd| access.command_activity("AGY · shell", &cmd.text)) {
+                                        trace.finish(crate::aether::activity::Outcome::Succeeded, "PC · diagnóstico observado");
+                                    }
                                     self.pending_console_calls.remove(id);
                                     self.finished_console_calls.insert(id.to_owned());
                                     if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
@@ -1331,6 +1338,9 @@ impl AcpSession {
                                     self.approved_console_calls.remove(id);
                                     self.finished_console_calls.insert(id.to_owned());
                                 }
+                                if approved {
+                                    crate::aether::activity::acp_update(&mut self.command_traces, id, status);
+                                }
                                 if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
                                 idle.pulse();
                                 continue;
@@ -1348,6 +1358,9 @@ impl AcpSession {
                             if matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
                                 self.approved_console_calls.remove(id);
                                 self.finished_console_calls.insert(id.to_owned());
+                            }
+                            if let Some(status) = update["status"].as_str() {
+                                crate::aether::activity::acp_update(&mut self.command_traces, id, status);
                             }
                             if let Some(t) = turn.as_deref_mut() { t.tool_update(update); }
                             idle.pulse();

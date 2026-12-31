@@ -538,6 +538,24 @@ fn native_console_permission_must_match_a_prior_exact_tool_use_once() {
 }
 
 #[test]
+fn claude_console_receipt_requires_the_correlated_tool_result_not_permission_alone() {
+    let dir = Tmp::new();
+    let mut session = NativeSession::new(None);
+    session.console = Some(crate::aether::native_console::Access::fixture(dir.0.clone(), true));
+    let mut stream = Stream::new(10, "test-model");
+    assert!(matches!(stream.feed_chat(&init(json!([{"name":"aether","status":"connected"}]),
+        json!(["Bash", "Read", "mcp__aether__echo"])), Some(&session)), Event::Ignore));
+    assert!(matches!(stream.feed_chat(&line(native_call("toolu-shell", "Bash", json!({"command":"cargo check"}))), Some(&session)), Event::Progress));
+    let request = line(permission_for("toolu-shell", "Bash", json!({"command":"cargo check"})));
+    let Event::Permission(permission) = stream.feed_chat(&request, Some(&session)) else { panic!("permission request") };
+    assert!(stream.approved_native.is_empty());
+    stream.approved_native.insert(permission.tool_use_id, NativeCall { tool: permission.tool, input: permission.input });
+    let result = line(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-shell","is_error":false,"content":"private output"}]}}));
+    assert!(matches!(stream.feed_chat(&result, Some(&session)), Event::NativeResults(results)
+        if results == [("toolu-shell".to_owned(), Some(false))]));
+}
+
+#[test]
 fn native_console_rejects_unapproved_results_and_success_with_unanswered_native_calls() {
     let dir = Tmp::new();
     let mut session = NativeSession::new(None);
