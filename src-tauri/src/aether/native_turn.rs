@@ -2265,12 +2265,26 @@ impl Aether {
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
-            // For lazy-schema runners (AGY), hoist `compact_tool_reference` out of per-turn `req.prompt`
-            // into `req.system` so it stays in the cached system prefix and hashes into the session slot.
+            // For lazy-schema runners (AGY), hoist ONLY the session-stable tool prefix out of per-turn
+            // `req.prompt` into `req.system` (and `extra_system_hash`) so volatile/domain-intent/extra
+            // tools never shift `req.system` or invalidate the resumed AGY cursor across turns.
             let (active, hoisted_schemas) = if native.runner.inline_tool_schemas() && !available.names().is_empty() {
-                let mut tools = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot);
-                tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
-                (available.prompt(context::ToolList::InlineSchemas), native_tools::compact_tool_reference(&tools))
+                let mut all_tools = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot);
+                let stable_cut = (native_tools::turn_stable_prefix_len(read_only) + TURN_TOOLS.len()).min(all_tools.len());
+                let mut volatile_tools = all_tools.split_off(stable_cut);
+                all_tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
+                volatile_tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
+                let mut active_prompt = available.prompt(context::ToolList::InlineSchemas);
+                if !volatile_tools.is_empty() {
+                    let extra_ref = native_tools::compact_tool_reference(&volatile_tools);
+                    if let Some((_, body)) = extra_ref.trim_start_matches('\n').split_once('\n') {
+                        if !body.is_empty() {
+                            active_prompt.push_str("\nAdditional turn tool schemas:\n");
+                            active_prompt.push_str(body);
+                        }
+                    }
+                }
+                (active_prompt, native_tools::compact_tool_reference(&all_tools))
             } else {
                 (available.prompt(context::ToolList::Names), String::new())
             };

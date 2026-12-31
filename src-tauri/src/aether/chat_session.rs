@@ -63,7 +63,9 @@ impl Aether {
 
     /// Compute the deterministic `(conversation, memory, turn, before, scope, slot, meter_scope)`
     /// envelope for a chat binding, factoring in capability flags, optional canonical console folder
-    /// + console rules hash, and any hoisted extra system content (such as AGY inline tool schemas).
+    /// + console rules hash, and any session-stable hoisted extra system content (such as AGY's
+    /// stable inline tool schemas; callers must exclude per-turn volatile/domain-intent tools from
+    /// `extra_system_hash` so cursors remain resumable across turns).
     fn binding_envelope(
         &self,
         provider: &str,

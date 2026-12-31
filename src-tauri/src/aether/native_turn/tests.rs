@@ -1174,10 +1174,11 @@ fn read_only_host_lists_only_read_only_tools_and_the_effect_free_ones_and_normal
     let [normal, plan] = <[Vec<String>; 2]>::try_from(listed.lock().unwrap().clone()).unwrap();
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
-    // Inactive subsystems (Engram/purposes/ui/recall/web/image), dormant domain tools, and bare extra-only stubs are excluded in both modes.
+    // Inactive subsystems (Engram/purposes/ui/web/image), dormant domain tools, and bare extra-only stubs are excluded in both modes.
+    // `conversation_recall` stays session-stable whenever `chat_history` is active.
     let inactive_in_rig: &[&str] = &[
         "memory_projects", "memory_context", "memory_search", "memory_observation", "memory_save",
-        "purpose_read", "purpose_record", "ui_read", "conversation_recall", "web_search", "web_fetch",
+        "purpose_read", "purpose_record", "ui_read", "web_search", "web_fetch",
         "pipeline_status", "workbench_status", "workbench_report", "pr_status", "ci_failure_log",
         "mcp_list", "mcp_describe_tool", "look_at_image",
         "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status",
@@ -1231,13 +1232,12 @@ fn tools_list_filters_inactive_subsystems_and_preserves_prefix_when_volatile_or_
     let lists = listed.lock().unwrap();
     let [base, with_recall, with_extra, plan_extra] = lists.as_slice() else { panic!("expected 4 snapshots") };
     fn names(v: &[Value]) -> Vec<&str> { v.iter().map(|t| t["name"].as_str().unwrap()).collect() }
-    assert!(!names(base).contains(&"conversation_recall"));
+    assert!(names(base).contains(&"conversation_recall"), "conversation_recall stays session-stable from Turn 1");
     assert!(!names(base).contains(&"pr_status") && !names(base).contains(&"look_at_image"));
-    assert!(with_recall.starts_with(base), "activating volatile conversation_recall must not shift fixed prefix");
-    assert_eq!(with_recall.len(), base.len() + 1);
-    assert_eq!(with_recall.last().unwrap()["name"], "conversation_recall");
+    assert_eq!(with_recall, base, "activating a recall page on Turn 2 must not shift or grow tools/list");
+    assert_eq!(base.last().unwrap()["name"], "conversation_recall");
 
-    assert!(with_extra.starts_with(with_recall), "activating extra read-only tools must append in suffix");
+    assert!(with_extra.starts_with(base), "activating extra read-only tools must append in suffix");
     assert!(names(with_extra).contains(&"pr_status") && names(with_extra).contains(&"look_at_image"));
     assert!(names(plan_extra).contains(&"pr_status") && names(plan_extra).contains(&"look_at_image"));
     assert!(names(plan_extra).iter().all(|n| !is_mutating(n)));
@@ -4664,4 +4664,47 @@ fn adaptive_routine_effort_and_scoped_observation_slimming() {
         Some("agy-saved-cursor-1".into()),
         "scoped observation must never clobber the saved main chat cursor",
     );
+}
+
+#[test]
+fn agy_hoisted_system_and_resumed_cursor_stay_invariant_across_volatile_and_domain_intent_tools() {
+    struct AgyResumeProbe {
+        turns: Mutex<Vec<(Option<String>, String, String)>>,
+    }
+    impl NativeRunner for AgyResumeProbe {
+        fn inline_tool_schemas(&self) -> bool { true }
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("saved chat must use run_chat");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _ = Mcp::open(&req.mcp_config).names();
+            self.turns.lock().unwrap().push((session.resume.clone(), req.system.to_owned(), req.prompt.to_owned()));
+            let sid = session.resume.clone().unwrap_or_else(|| "agy-stable-session-1".to_owned());
+            session.observe(&sid);
+            answer("ok")
+        }
+    }
+
+    let probe = Arc::new(AgyResumeProbe { turns: Mutex::new(Vec::new()) });
+    let runner: Arc<dyn NativeRunner> = probe.clone();
+    let (r, _) = engine_rig("agy", Arc::new(move |id| (id == "agy").then(|| runner.clone())));
+    r.aether.bind_conversation("tui");
+
+    // Turn 1: fresh plain turn.
+    r.aether.say("Hola, soy Diego.").unwrap();
+    // Turn 2: references prior message (activating recall page) -> system & cursor must stay identical.
+    r.aether.say("¿Cómo me llamo según mi mensaje anterior?").unwrap();
+    // Turn 3: mentions "rama" (activating turn_worktrees_intent) -> system & cursor must STILL stay identical,
+    // with volatile/worktree schemas placed in the per-turn prompt suffix.
+    r.aether.say("Comprueba la rama actual del proyecto.").unwrap();
+
+    let turns = probe.turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[0].0.is_none());
+    assert_eq!(turns[1].0.as_deref(), Some("agy-stable-session-1"), "Turn 2 must resume AGY cursor cleanly");
+    assert_eq!(turns[2].0.as_deref(), Some("agy-stable-session-1"), "Turn 3 with worktree intent must keep AGY cursor");
+    assert_eq!(turns[0].1, turns[1].1, "AGY req.system must stay byte-identical between T1 and T2");
+    assert_eq!(turns[0].1, turns[2].1, "AGY req.system must stay byte-identical when turn_worktrees_intent fires");
+    assert!(turns[2].2.contains("Additional turn tool schemas:") && turns[2].2.contains("worktrees_integrate_plan"),
+        "volatile/domain-intent schemas move to per-turn prompt: {}", turns[2].2);
 }

@@ -1900,3 +1900,31 @@ fn openai_responses_body_sets_stable_prompt_cache_key_per_model_and_system() {
     assert_ne!(body_other_sys["prompt_cache_key"].as_str(), Some(key1));
     assert_ne!(body_other_model["prompt_cache_key"].as_str(), Some(key1));
 }
+
+#[test]
+fn anthropic_cache_control_anchors_to_last_stable_tool_before_volatile_suffix() {
+    let api = runner(Wire::Anthropic, "http://127.0.0.1:1", None);
+    let stable_tools = vec![
+        json!({"name": "read_file", "description": "Read", "input_schema": schema()}),
+        json!({"name": "web_fetch", "description": "Fetch", "input_schema": schema()}),
+        json!({"name": "conversation_recall", "description": "Recall", "input_schema": schema()}),
+    ];
+    let mut with_suffix = stable_tools.clone();
+    with_suffix.push(json!({"name": "worktrees_integrate_plan", "description": "Plan", "input_schema": schema()}));
+    with_suffix.push(json!({"name": "pr_status", "description": "PR", "input_schema": schema()}));
+    let messages = vec![json!({"role": "user", "content": "turn"})];
+
+    let base_body = api.body("claude-haiku-5-5", Some("low"), "SYSTEM", &stable_tools, &messages);
+    let suffix_body = api.body("claude-haiku-5-5", Some("low"), "SYSTEM", &with_suffix, &messages);
+
+    assert_eq!(base_body["tools"][2]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(suffix_body["tools"][2]["cache_control"], json!({"type": "ephemeral"}),
+        "cache_control must stay anchored on last session-stable tool ahead of suffix tools");
+    assert!(suffix_body["tools"][3].get("cache_control").is_none());
+    assert!(suffix_body["tools"][4].get("cache_control").is_none());
+    assert_eq!(
+        &base_body["tools"].as_array().unwrap()[0..=2],
+        &suffix_body["tools"].as_array().unwrap()[0..=2],
+        "cached tool prefix must remain byte-identical when suffix tools append",
+    );
+}

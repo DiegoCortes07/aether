@@ -206,8 +206,9 @@ impl ApiNativeRunner {
         if self.wire != Wire::OpenAi && !tools.is_empty() {
             let mut tools_out = tools.to_vec();
             if self.wire == Wire::Anthropic {
-                if let Some(last) = tools_out.last_mut().and_then(Value::as_object_mut) {
-                    last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                let mark_idx = stable_anthropic_tool_breakpoint(&tools_out);
+                if let Some(target) = tools_out.get_mut(mark_idx).and_then(Value::as_object_mut) {
+                    target.insert("cache_control".into(), json!({"type": "ephemeral"}));
                 }
             }
             body["tools"] = Value::Array(tools_out);
@@ -466,6 +467,51 @@ pub(crate) fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Re
 }
 
 fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
+
+/// Tools that appear only on specific turns in the suffix after session-stable tools
+/// (domain-gated tools activated by per-turn intent and per-turn `extra` catalogs).
+const ANTHROPIC_SUFFIX_TOOLS: &[&str] = &[
+    "worktrees_integrate_plan",
+    "worktrees_integrate_apply",
+    "resolve_worktree_conflicts",
+    "integrate_agent_projects",
+    "agent_integration_status",
+    "schedule_worktree_integration",
+    "list_scheduled_integrations",
+    "cancel_scheduled_integration",
+    "ask_mission_agent",
+    "mission_followups",
+    "mission_handoff",
+    "unhide_agent",
+    "hidden_agents",
+    "pipeline_status",
+    "workbench_status",
+    "workbench_report",
+    "pr_status",
+    "ci_failure_log",
+    "mcp_list",
+    "mcp_describe_tool",
+    "look_at_image",
+    "resume_agent",
+    "cloud_status",
+    "cloud_logs",
+    "cloud_dispatch",
+    "cloud_cancel",
+    "cloud_machine_status",
+];
+
+/// Places Anthropic's tool `cache_control` breakpoint at the end of the session-stable tool prefix
+/// (immediately ahead of any per-turn domain-gated/extra suffix tools), falling back to the last tool
+/// when no suffix tools are present. Keeps the cached tool prefix byte-identical across turns.
+fn stable_anthropic_tool_breakpoint(tools: &[Value]) -> usize {
+    let suffix_start = tools.iter().position(|tool| {
+        tool["name"].as_str().is_some_and(|name| ANTHROPIC_SUFFIX_TOOLS.contains(&name))
+    });
+    match suffix_start {
+        Some(idx) if idx > 0 => idx - 1,
+        _ => tools.len().saturating_sub(1),
+    }
+}
 
 /// Deterministic routing hint for OpenAI Responses prompt caching, hashed solely from `(model, system)`
 /// so cross-turn requests with the same model and system rules land on the same cache shard without
