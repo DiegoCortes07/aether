@@ -27,6 +27,8 @@ pub(crate) struct View {
     pub models: Vec<String>,
     pub preferred: Option<String>,
     pub catalog_available: bool,
+    /// The VM supplies a default even when this PC has no model catalogue.
+    pub cloud_default: bool,
     /// Provenance of the frozen list, distinct from request warnings returned to the caller.
     pub catalog_note: Option<String>,
     /// Why what the request chose was dropped (an unknown model, an effort the model does not take, a profile that is
@@ -64,6 +66,8 @@ pub(crate) struct View {
     /// of the task's chain; this choice's own program is among them. Picking on another tab launches that agent instead.
     /// Empty when the host could not say which programs it starts: the choice is of this program alone.
     pub tabs: Vec<View>,
+    /// Profiles supported by Aether's VM path, separate from host-local ranked tabs.
+    pub cloud_tabs: Vec<View>,
     /// What choosing approves besides the agent, whichever tab it is made on. Empty on the tabs' own views.
     pub facts: Facts,
 }
@@ -320,6 +324,28 @@ pub(super) struct Selection {
 }
 
 impl View {
+    /// Project the same frozen model list into a VM choice. Neither local ranking, login profiles,
+    /// host compatibility nor recommendations based on the PC's remaining quota apply to this account.
+    fn cloud_tab(id: &str, agent: &str, catalog: &[launch_models::Choice], request: &Request) -> Self {
+        let mut tab = Self {
+            id: id.to_owned(), program: agent.to_owned(), cloud_available: true, cloud_default: true,
+            ..Self::default()
+        };
+        for choice in catalog {
+            if aether_run::agent::validate_model(agent, &choice.id).is_err() { continue; }
+            tab.models.push(choice.id.clone());
+            tab.efforts.push(choice.efforts.iter().flatten().copied()
+                .filter(|level| aether_run::agent::validate_effort(agent, level).is_ok()).map(str::to_owned).collect());
+        }
+        tab.catalog_available = !tab.models.is_empty();
+        let (requested, options) = request.options();
+        if requested == agent && options.profile.is_none() {
+            tab.preferred = options.model.clone().filter(|model| tab.models.contains(model));
+            tab.effort = options.effort.clone();
+        }
+        tab
+    }
+
     /// Whether the effort is chosen after the model, outside Gentle Shell: some model of the catalog accepts one.
     pub(crate) fn chooses_effort(&self) -> bool { self.gentle.is_none() && self.efforts.iter().any(|e| !e.is_empty()) }
 
@@ -345,8 +371,9 @@ impl Selection {
         if !self.danger.is_empty() { return Err("La nube no se ofrece para encargos que requieren esta confirmación de riesgo.".into()); }
         if !self.view.facts.queued.is_empty() { return Err("La nube no puede iniciar una selección que también ejecutaría encargos en cola.".into()); }
         if self.request.shared_mission_key().is_some() { return Err("La nube no admite imágenes compartidas de esta selección.".into()); }
+        if launch.profile.is_some() { return Err("Los perfiles guardados en este PC no se envían a la máquina virtual.".into()); }
         let agent = program.unwrap_or(&self.view.program).trim();
-        if agent != self.view.program && !self.view.tabs.iter().any(|tab| tab.program == agent) {
+        if !self.view.cloud_tabs.iter().any(|tab| tab.program == agent) {
             return Err("Ese agente no está entre los que ofrece esta elección.".into());
         }
         let (folder, task) = self.request.cloud_source().map_err(str::to_owned)?;
@@ -412,6 +439,19 @@ impl Aether {
             }
             view.tabs = tabs;
         }
+        // Missing local executables must not remove choices from the VM or become launchable on this PC.
+        if view.cloud_available && danger.is_empty() {
+            for agent in aether_run::agent::profiles() {
+                let extra;
+                let choices = if agent == program { &catalog }
+                    else if let Some((_, choices)) = catalogs.iter().find(|(p, _)| p == agent) { choices }
+                    else {
+                        extra = self.launch_catalog(agent).0.unwrap_or_default();
+                        &extra
+                    };
+                view.cloud_tabs.push(View::cloud_tab(&id, agent, choices, &request));
+            }
+        }
         view.facts = self.launch_facts(&request, &danger);
         if !danger.is_empty() {
             view.cloud_available = false;
@@ -470,6 +510,14 @@ impl Aether {
         Facts { place, also, queued: Vec::new(), danger: danger.to_vec(), asks }
     }
 
+    fn launch_catalog(&self, program: &str) -> (Option<Vec<launch_models::Choice>>, Option<String>) {
+        #[cfg(test)]
+        if let Some(choices) = self.launch_fixture.lock().unwrap().clone() {
+            return ((!choices.is_empty()).then_some(choices), None);
+        }
+        launch_models::selection(program)
+    }
+
     /// The choice of one agent for the request: its models and, for Gentle Shell, its profiles, efforts and recommended
     /// profile; what it is and why it is offered (`about`, from `ranked`); and its catalog. `own`: this is the request's
     /// own program, whose model, effort, profile and note are the request's; any other starts from nothing asked. `top`: the
@@ -486,15 +534,7 @@ impl Aether {
         let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model.clone())).map(|m| {
             if gentle_shell { canonical_model(&m) } else { m }
         });
-        #[cfg(test)]
-        let fixture = self.launch_fixture.lock().unwrap().clone();
-        #[cfg(not(test))]
-        let fixture: Option<Vec<launch_models::Choice>> = None;
-        let (catalog, mut catalog_note) = match fixture {
-            Some(v) if v.is_empty() => (None, None),
-            Some(v) => (Some(v), None),
-            None => launch_models::selection(program),
-        };
+        let (catalog, mut catalog_note) = self.launch_catalog(program);
         let catalog_available = catalog.is_some();
         let mut catalog = catalog.unwrap_or_default();
         // OpenCode accepts a safe explicit model even if discovery did not list it. Keep only the requested extra id,
@@ -569,8 +609,8 @@ impl Aether {
             None => request.agent_reason().filter(|_| own).unwrap_or_default().to_owned(),
         };
         let view = View {
-            id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, catalog_note, note,
-            gentle, efforts, effort, brief, recommended, places, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
+            id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, cloud_default: false, catalog_note, note,
+            gentle, efforts, effort, brief, recommended, places, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(), cloud_tabs: Vec::new(),
             cloud_available: request.cloud_source().is_ok(), cloud_note: request.cloud_source().err().map(str::to_owned),
             facts: Facts::default(),
         };
@@ -625,6 +665,9 @@ impl Aether {
         let Some(mut selection) = approval.selection.as_ref().map(|s| (**s).clone()) else { return false; };
         let token = pending.action_token().map(str::to_owned);
         selection.view.id = uuid::Uuid::new_v4().to_string();
+        for tab in selection.view.tabs.iter_mut().chain(&mut selection.view.cloud_tabs) {
+            tab.id.clone_from(&selection.view.id);
+        }
         *slot = Some(Pending::Selection(Box::new(selection)));
         drop(slot);
         if let Some(token) = token { self.assistant.reject_action(&token); }
@@ -689,10 +732,9 @@ impl Aether {
         self.choose_launch_held_with_selection(id, program, model, effort, profile, true)
     }
 
-    /// Validates the model, effort and profile picked for a VM launch with the exact same catalog and option rules as
-    /// local launches. An all-empty choice keeps the VM's default configuration.
+    /// Only options offered on this VM tab can override the account policy. An empty profile is the
+    /// effort picker's "none", never a request to reuse the local agent's profile.
     fn resolve_cloud_options(
-        &self,
         selection: &Selection,
         program: Option<&str>,
         model: &str,
@@ -700,61 +742,25 @@ impl Aether {
         profile: Option<&str>,
     ) -> Result<LaunchOptions, String> {
         let target = program.unwrap_or(selection.view.program.as_str()).trim();
-        if target != selection.view.program && !selection.view.tabs.iter().any(|t| t.program == target) {
-            return Err("Ese agente no está entre los que ofrece esta elección.".into());
+        let tab = selection.view.cloud_tabs.iter().find(|t| t.program == target)
+            .ok_or("Ese agente no está entre los que ofrece esta elección.")?;
+        if profile.is_some_and(|p| !p.trim().is_empty()) {
+            return Err("Los perfiles guardados en este PC no se envían a la máquina virtual.".into());
         }
-        let same_agent = target == selection.view.program;
-        if model.trim().is_empty() && effort.is_none() && profile.is_none() {
-            return Ok(LaunchOptions::default());
-        }
-        let catalog = if same_agent {
-            &selection.catalog
-        } else {
-            selection.catalogs.iter().find(|(p, _)| p == target).map(|(_, c)| c)
-                .ok_or("Ese agente no está entre los que ofrece esta elección.")?
-        };
+        let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+        if model.is_empty() && effort.is_none() { return Ok(LaunchOptions::default()); }
         let (lookup, inferred) = if target == PROGRAM_GENTLE_SHELL {
-            crate::terminal::gentle_profiles::normalize_bridge_model(model, None)
+            crate::terminal::gentle_profiles::normalize_bridge_model(model, effort.as_deref())
         } else {
             (model.to_owned(), None)
         };
-        let (chosen_model, levels) = if target == PROGRAM_OPENCODE && model.is_empty() {
-            (String::new(), None)
-        } else {
-            let choice = catalog.iter().find(|c| c.id == model || c.id == lookup)
-                .ok_or("El modelo no está disponible para este agente.")?;
-            (choice.id.clone(), choice.efforts.clone())
-        };
-        let req_options = if same_agent { Some(selection.request.options().1) } else { None };
-        let chosen = |text: &str| Some(text.trim().to_owned()).filter(|t| !t.is_empty());
-        let profile: Option<String> = match profile {
-            Some(p) => chosen(p),
-            None => req_options.and_then(|o| o.profile.clone()),
-        };
-        self.check_profile(profile.as_deref())?;
-        let saved = self.saved_profile(profile.as_deref());
-        let effort: Option<String> = match effort {
-            Some(e) => chosen(&e.to_ascii_lowercase()),
-            None => req_options.and_then(|o| o.effort.clone()).or(inferred)
-                .or_else(|| saved.as_ref().and_then(|p| p.orchestrator_thinking.clone())),
-        };
-        if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
+        let index = tab.models.iter().position(|id| id == model || id == &lookup)
+            .ok_or("El modelo no está disponible para este agente.")?;
+        let effort = effort.or(inferred);
+        if effort.as_ref().is_some_and(|e| !tab.efforts.get(index).is_some_and(|levels| levels.contains(e))) {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
-        let mut launch = launch::validate(target, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
-        if target == PROGRAM_GENTLE_SHELL {
-            if launch.model.is_none() {
-                if let Some(m) = saved.as_ref().and_then(|p| p.orchestrator_model.as_deref()) {
-                    let (norm_m, norm_e) = crate::terminal::gentle_profiles::normalize_bridge_model(m, launch.effort.as_deref());
-                    launch.model = Some(norm_m);
-                    if launch.effort.is_none() { launch.effort = norm_e; }
-                }
-            }
-            if launch.effort.is_none() {
-                launch.effort = saved.and_then(|p| p.orchestrator_thinking);
-            }
-        }
-        Ok(launch)
+        launch::validate(target, &tab.models[index], effort.as_deref().unwrap_or_default(), "")
     }
 
     /// Starts a non-blocking, read-only VM pre-survey once the user explicitly selects "Máquina virtual" in the
@@ -780,7 +786,7 @@ impl Aether {
     }
 
     /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
-    /// folder and task (or whole handoff) AND the user's chosen model, effort and profile are validated and carried to the
+    /// folder and task (or whole handoff) AND the user's chosen agent, model and effort are validated and carried to the
     /// VM confirmation card; no local launch approval or fallback is created for this route.
     pub(crate) fn choose_cloud_launch(
         &self,
@@ -798,7 +804,7 @@ impl Aether {
             Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms() => (**s).clone(),
             _ => return Err(STALE.into()),
         };
-        let options = self.resolve_cloud_options(&selection, program, model, effort, profile)?;
+        let options = Self::resolve_cloud_options(&selection, program, model, effort, profile)?;
         let launch = selection.cloud_launch(program, &options)?;
         // The same checks as the launch in this PC: the chat, its folder and what waits in it are still the ones proposed.
         if let Request::Delegation(delegation) = &selection.request {
@@ -989,7 +995,8 @@ mod cloud_location_tests {
 
     fn direct_selection() -> Selection {
         Selection {
-            view: View { id: "launch-1".into(), program: "claude".into(), cloud_available: true, ..Default::default() },
+            view: View { id: "launch-1".into(), program: "claude".into(), cloud_available: true,
+                cloud_tabs: vec![View { program: "claude".into(), ..Default::default() }], ..Default::default() },
             asked: String::new(), backlog_id: "launch-1".into(), catalog: Vec::new(), catalogs: Vec::new(),
             request: Request::Agent {
                 raw: RawProposal { title: "Iniciar un agente".into(), target_session: r"C:\work\Aether".into(), action: "term_spawn".into(),
@@ -1003,7 +1010,7 @@ mod cloud_location_tests {
     #[test]
     fn a_real_selection_builds_the_typed_vm_proposal_with_the_selected_agent_and_original_inputs() {
         let mut selection = direct_selection();
-        selection.view.tabs.push(View { program: "antigravity".into(), ..Default::default() });
+        selection.view.cloud_tabs.push(View { program: "antigravity".into(), ..Default::default() });
         let options = LaunchOptions { model: Some("gemini-4-neon-high".into()), ..Default::default() };
         let call = task(selection.cloud_launch(Some("antigravity"), &options));
         assert_eq!(call.tool, crate::aether::compute::auto::chat::TOOL);
@@ -1013,6 +1020,27 @@ mod cloud_location_tests {
         assert!(call.args.get("effort").is_none());
         assert_eq!(call.args["task"], "Lee el README");
         assert_eq!(call.args["folder"], r"C:\work\Aether");
+    }
+
+    #[test]
+    fn every_supported_vm_profile_is_an_explicit_cloud_choice_and_keeps_the_vm_default() {
+        let mut selection = direct_selection();
+        selection.view.cloud_tabs = aether_run::agent::profiles()
+            .map(|profile| View { program: profile.into(), cloud_default: true, ..Default::default() })
+            .collect();
+        let expected = ["codex", "claude", "agy", "opencode", "gentle-shell"];
+        assert_eq!(selection.view.cloud_tabs.iter().map(|view| view.program.as_str()).collect::<Vec<_>>(), expected);
+        for profile in expected {
+            let call = task(selection.cloud_launch(Some(profile), &LaunchOptions::default()));
+            assert_eq!(call.args["agent"], profile);
+            assert_eq!(call.args["task"], "Lee el README");
+            assert_eq!(call.args["folder"], r"C:\work\Aether");
+            assert!(call.args.get("model").is_none());
+            assert!(call.args.get("effort").is_none());
+        }
+        assert!(selection.cloud_launch(Some("not-a-profile"), &LaunchOptions::default()).is_err());
+        let local_profile = LaunchOptions { profile: Some("local-profile-name".into()), ..Default::default() };
+        assert!(selection.cloud_launch(Some("gentle-shell"), &local_profile).is_err());
     }
 
     #[test]

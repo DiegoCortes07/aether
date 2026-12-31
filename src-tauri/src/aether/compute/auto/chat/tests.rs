@@ -276,6 +276,38 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
 }
 
 #[test]
+fn every_cloud_agent_reaches_its_own_approved_spec_without_a_pc_catalog() {
+    for profile in aether_run::agent::profiles() {
+        let (h, cloud, _) = rig();
+        *h.aether.launch_fixture.lock().unwrap() = Some(Vec::new());
+        cloud.caps.borrow_mut().push(HANDOFFS);
+        cloud.states.set(vec![(0, "completed")]);
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let (far, kept) = (cloud.clone(), starts.clone());
+        *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+            if body["op"] == "agent_start" {
+                kept.lock().unwrap().push(body["spec"].as_str().unwrap().to_owned());
+            }
+            far.now.set(now_ms());
+            far.reply(machine, body)
+        }));
+        let view = proposed(&h, &cloud, "Conservar este encargo");
+        let tab = view.cloud_tabs.iter().find(|tab| tab.program == profile).expect("offered independently of local ranking");
+        assert!(tab.cloud_default && tab.models.is_empty() && tab.gentle.is_none());
+        let question = h.aether.choose_cloud_launch(&view.id, Some(profile), "", None, None).unwrap();
+        assert!(question.contains("¿Lo hago?") && starts.lock().unwrap().is_empty(), "{question}");
+        h.aether.say("sí").unwrap();
+        idle(&h);
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 1, "{profile}");
+        let spec = aether_run::agent::AgentSpec::parse(starts[0].as_bytes()).unwrap();
+        assert_eq!(spec.profile, profile);
+        assert!(spec.task().contains("Conservar este encargo"));
+        assert_eq!((spec.model, spec.effort), (None, None));
+    }
+}
+
+#[test]
 fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
@@ -291,7 +323,8 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     let view = proposed(&h, &cloud, "Usa el modelo elegido");
     let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
     let chosen_effort = view.efforts.first().and_then(|e| e.first()).cloned();
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), None).unwrap();
+    // The effort picker supplies an explicit empty profile, not a saved profile.
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), Some("")).unwrap();
     assert!(question.contains("¿Lo hago?"), "{question}");
     let shown = card(&h);
     assert!(shown.contains(&chosen_model), "{shown}");

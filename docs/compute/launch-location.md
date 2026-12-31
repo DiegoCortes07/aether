@@ -10,7 +10,9 @@ La ventana muestra los dos lugares, uno debajo del otro, y el agente aparece den
 
 ## Máquina virtual
 
-**Máquina virtual** sigue exactamente el mismo flujo de selección de agente, modelo, esfuerzo y perfil que **Este PC**, conservando además la carpeta absoluta del proyecto y la tarea original. Al confirmar el último paso, AETHER abre la tarjeta de confirmación tipada de `cloud_machine` con el agente, modelo y esfuerzo elegidos y espera una respuesta explícita antes de iniciar el trabajo. Rechazar o cerrar esa tarjeta no inicia un agente local ni cambia la elección a otro agente.
+Elige **Máquina virtual** y pulsa **Enter**. Con `←` y `→` puedes elegir Codex, Claude Code, Antigravity, OpenCode o Gentle Shell aunque no estén instalados en este PC. Elige **Usar configuración de la VM** para usar el modelo de esa cuenta, o elige un modelo y, si corresponde, su esfuerzo. Los perfiles de Gentle Shell guardados en este PC no se envían a la máquina.
+
+La lista muestra los agentes que admite AETHER, no las sesiones disponibles en tu cuenta. AETHER busca una máquina preparada para el agente elegido y conserva la carpeta y la tarea originales. Antes del envío, revisa la tarjeta de `cloud_machine` y confirma. Si no hay una cuenta apta, rechazas la tarjeta o la cierras, AETHER no cambia de agente ni inicia nada en tu PC.
 
 Si eliges un modelo distinto al predeterminado de la máquina virtual o un esfuerzo explícito, el nodo de la máquina debe admitir opciones por encargo (`agent_launch_options`); si es anterior, AETHER no envía el trabajo y te indica ejecutar de nuevo el [instalador](vm-installer.md).
 
