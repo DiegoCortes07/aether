@@ -33,7 +33,9 @@ impl Approved {
         let saved = profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name));
         Self {
             model: launch.model.clone().or_else(|| saved.and_then(|p| p.orchestrator_model.clone())),
-            effort: launch.effort.clone().or_else(|| saved.and_then(|p| p.orchestrator_thinking.clone())),
+            effort: launch.effort.clone()
+                .or_else(|| (launch.mode == Some(aether_run::agent::LaunchMode::Ultracode)).then(|| "xhigh".to_owned()))
+                .or_else(|| saved.and_then(|p| p.orchestrator_thinking.clone())),
             profile,
         }
     }
@@ -281,6 +283,19 @@ mod tests {
         assert_eq!(differs(&max, &started), Some(true));
         let xhigh = Approved::of(&launch(Some("claude-opus-5-6"), Some("xhigh"), None), &[]);
         assert_eq!(sentence(&xhigh, Some(&started)), "Modelo efectivo de la sesión: claude-opus-5-6 · esfuerzo xhigh; es lo aprobado.");
+    }
+
+    #[test]
+    fn an_explicit_effort_beside_ultracode_replaces_its_default_for_comparison() {
+        let model = "claude-opus-5-6";
+        for level in [None, Some("low"), Some("max")] {
+            let options = LaunchOptions { mode: Some(aether_run::agent::LaunchMode::Ultracode), ..launch(Some(model), level, None) };
+            let approved = Approved::of(&options, &[]);
+            for seen in ["xhigh", "low", "max"] {
+                let observed = Observed::from(Some(model.into()), Some(seen.into()), None).unwrap();
+                assert_eq!(differs(&approved, &observed), Some(seen != level.unwrap_or("xhigh")));
+            }
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! of the program in one step, every model of its catalogue listed or, for Gentle Shell, its profile, model and effort in
 //! three (`Flow`), with what is recommended and what the request asked for marked. It chooses nothing by itself either:
 //! Enter on its last step hands the loop a `Launch`.
+//! On that step a launch mode, where supported, can be switched with M or a click without changing the model or effort.
 //!
 //! The families of a catalogue (Claude's fable, opus, haiku and sonnet, Codex's astra, sol, terra and luna, Antigravity's
 //! models without their level) and the providers of the saved profiles are a filter of those lists, never a step
@@ -52,6 +53,7 @@ use super::theme;
 use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry, vision};
+use aether_run::agent::LaunchMode;
 use ratatui::buffer::Buffer;
 use std::{borrow::Cow, cell::Cell, time::{Duration, Instant}};
 use ratatui::layout::Rect;
@@ -204,16 +206,24 @@ fn provider_brand(provider: &str) -> Brand {
 }
 
 /// What Enter on the last step of a launch picker hands the engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Launch {
     pub(super) model: String,
     /// The effort and the profile chosen beside the model (a Gentle Shell launch; an empty one is "none"). `None`: only the
     /// model was chosen, and the rest stays as the request asked.
     pub(super) rest: Option<(String, String)>,
+    /// The final state of the launch switch. None explicitly turns off any mode from the request.
+    pub(super) mode: Option<LaunchMode>,
     /// The agent of the open tab, for a choice with agent tabs: it is what launches, whichever agent the request named.
     /// `None` without tabs: the request's own agent.
     pub(super) program: Option<String>,
     pub(super) location: Location,
+}
+
+impl Launch {
+    pub(super) fn effort_profile(&self) -> (Option<&str>, Option<&str>) {
+        self.rest.as_ref().map_or((None, None), |(effort, profile)| (Some(effort.as_str()), Some(profile.as_str())))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -550,17 +560,15 @@ impl EffortChoice {
     /// The effort step of `model`.
     fn step(&self, model: &str) -> ModelStep {
         let levels = self.levels(model);
-        // Ultracode, always the last one, is a mode and not a level above the others: it has words where they have a meter,
-        // and `max` keeps the full one.
-        let scale: Vec<&str> = levels.iter().map(String::as_str).filter(|l| *l != ULTRACODE).collect();
-        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| {
-            let beside = if l == ULTRACODE { quiet(ULTRACODE_SAYS) } else { level_meter(i, &scale, self.brand) };
-            ModelRow { cells: vec![beside], ..ModelRow::plain(l.clone(), l.clone()) }
+        // The launch catalog includes Claude's ultracode flag. It gets its own switch beside the real levels.
+        let scale: Vec<&str> = levels.iter().map(String::as_str).filter(|l| self.engine != "claude" || *l != ULTRACODE).collect();
+        let mut rows: Vec<ModelRow> = scale.iter().enumerate().map(|(i, l)| {
+            ModelRow { cells: vec![level_meter(i, &scale, self.brand)], ..ModelRow::plain(l.to_string(), l.to_string()) }
         }).collect();
         // No effort: the agent starts with the model's own default, which the row names when the catalog says it.
         let own = models::default_effort(self.engine, model).map(|own| quiet(format!("el del modelo: {own}")));
         rows.push(ModelRow { cells: own.into_iter().collect(), ..ModelRow::plain("", DEFAULT_EFFORT) });
-        let asked = self.asked.clone().filter(|a| levels.contains(a));
+        let asked = self.asked.clone().filter(|a| scale.contains(&a.as_str()));
         let cursor = asked.as_deref().and_then(|a| rows.iter().position(|r| r.name == a)).unwrap_or(rows.len() - 1);
         ModelStep {
             engine: self.engine, brand: Some(self.brand), rows, saved: asked, cursor, top: Cell::new(0), query: None, list: None,
@@ -569,9 +577,6 @@ impl EffortChoice {
         }
     }
 }
-
-/// What the ultracode row says beside its name: the level it runs at, what it adds and its price.
-const ULTRACODE_SAYS: &str = "xhigh + workflows; gasta más";
 
 /// The steps of a launch choice whose catalog confirms efforts.
 const EFFORT_STEPS: [&str; 2] = ["Modelo", "Esfuerzo"];
@@ -690,6 +695,9 @@ pub(super) struct Picker {
     /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
     /// followed by the effort of the model chosen.
     effort_choice: Option<EffortChoice>,
+    /// Each tab gets the mode from its own request. Only the open step's supported mode can reach the launch.
+    mode: Option<LaunchMode>,
+    swarm_available: bool,
     /// Before the model picker: the explicit choice between this PC and the prepared VM. Both follow the same
     /// model, effort and profile selection steps once the location is chosen.
     location_step: bool,
@@ -739,6 +747,7 @@ enum Head {
     Path,
     /// This line of the buttons of a launch choice's filter (`Filter::chips`).
     Groups(usize),
+    Mode(LaunchMode),
     Search,
 }
 
@@ -768,7 +777,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, chosen_location: Location::Local, after_location: None, guest: String::new(), cloud_available: false, cloud_note: None, tabs: Vec::new(), cloud_tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, mode: None, swarm_available: false, location_step: false, chosen_location: Location::Local, after_location: None, guest: String::new(), cloud_available: false, cloud_note: None, tabs: Vec::new(), cloud_tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -952,6 +961,9 @@ impl Picker {
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
         let brand = select::brand(&view.program);
         let chooses_effort = view.chooses_effort();
+        let mode = if engine == "claude" && view.effort.as_deref() == Some(ULTRACODE) {
+            Some(LaunchMode::Ultracode)
+        } else { view.mode };
         let recommended = view.recommended.as_deref();
         // The whole catalogue is always listed; its families only filter it, and no family is made up for its models.
         let opencode = view.program == crate::terminal::protocol::PROGRAM_OPENCODE;
@@ -989,7 +1001,8 @@ impl Picker {
         let step = ModelStep { engine, brand: Some(brand), rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, path: if effort_choice.is_some() { path(Vec::new(), &EFFORT_STEPS) } else { Vec::new() },
             why: view.brief, more: effort_choice.is_some(), filter };
-        Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note, effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }, id, &view.program)
+        Self::with_location(Self { cloud_available: view.cloud_available, cloud_note: view.cloud_note, effort_choice, mode,
+            swarm_available: view.swarm_available, ..Self::of_step(step, notice.map(str::to_owned)) }, id, &view.program)
     }
 
     /// Asks first where the agent of `program` starts, when the virtual machine can take the launch.
@@ -1024,6 +1037,27 @@ impl Picker {
 
     pub(super) fn launch_id(&self) -> Option<&str> {
         Some(&self.models.as_ref()?.launch.as_ref()?.0)
+    }
+
+    /// Swarm belongs to the AGY task, ultracode to the capabilities of the chosen Claude model.
+    fn offered_mode(&self) -> Option<LaunchMode> {
+        let step = self.models.as_ref()?;
+        if self.location_step || step.launch.is_none() || step.rows.is_empty() { return None; }
+        match step.engine {
+            "agy" if self.swarm_available && self.last_step(step) => Some(LaunchMode::Swarm),
+            "claude" => {
+                let choice = self.effort_choice.as_ref()?;
+                choice.levels(choice.model.as_deref()?).iter().any(|l| l == ULTRACODE).then_some(LaunchMode::Ultracode)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn toggle_mode(&mut self) -> bool {
+        let Some(mode) = self.offered_mode() else { return false };
+        self.mode = (self.mode != Some(mode)).then_some(mode);
+        self.told.set(false);
+        true
     }
 
     /// The model the launch choice stands on: the row under the cursor of its model step, the model already chosen once
@@ -1068,21 +1102,22 @@ impl Picker {
             return None;
         }
         let location = self.chosen_location;
+        let mode = self.offered_mode().filter(|&mode| self.mode == Some(mode));
         if let Some(choice) = self.effort_choice.as_mut() {
             // The effort step: the model chosen with this level (empty: the model's default) and no profile.
-            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program, location }) }
+            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), mode, program, location }) }
             // A model without levels launches as before; any other opens its effort step.
-            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program, location }) }
+            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, mode, program, location }) }
             self.models = Some(choice.step(&name));
             choice.model = Some(name);
             self.notice = None;
             return None;
         }
-        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program, location }) };
+        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, mode, program, location }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
             (Some(_), None) => flow.model = Some(name),
-            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program, location }),
+            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), mode, program, location }),
         }
         self.models = Some(flow.step());
         self.notice = None;
@@ -1151,6 +1186,8 @@ impl Picker {
         self.models = None;
         self.flow = None;
         self.effort_choice = None;
+        self.mode = None;
+        self.swarm_available = false;
     }
 
     /// The engine under the cursor of step 1.
@@ -1400,6 +1437,7 @@ impl Picker {
                 item
             }).collect();
         };
+        let ultracode = self.mode == Some(LaunchMode::Ultracode) && self.offered_mode() == self.mode;
         step.rows.iter().map(|row| {
             let mut item = if row.path { Item::path(&row.display) } else { Item::new(row.display.as_ref()) };
             // Without an agent of its own the list is of agents, not of models: each is named in its colour.
@@ -1408,6 +1446,7 @@ impl Picker {
                 icon => item.icon = icon,
             }
             item.cells.clone_from(&row.cells);
+            if ultracode && row.name.is_empty() { item.cells = vec![quiet("xhigh con /ultracode")]; }
             if row.default { item.marks.push((BY_DEFAULT.to_owned(), theme::MUTED)); }
             if row.blind { item.marks.push((BLIND.to_owned(), theme::MUTED)); }
             if step.saved.as_deref() == Some(row.name.as_ref()) {
@@ -1497,6 +1536,7 @@ impl Picker {
             group(step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn).take(HEAD_LINES).collect());
             if !step.path.is_empty() { group(vec![Head::Path]); }
             group(step.filter.iter().flat_map(|filter| 0..filter.lines(width)).map(Head::Groups).collect());
+            if let Some(mode) = self.offered_mode() { group(vec![Head::Mode(mode)]); }
         }
         if step.query.is_some() { group(vec![Head::Search]); }
         out
@@ -1864,6 +1904,40 @@ pub(super) fn chip_at(picker: &Picker, modal: Rect, at: ratatui::layout::Positio
     filter.chips(select::text_width(usize::from(plan.inner.width))).iter().position(|chip| chip.line == *line && (chip.start..chip.end).contains(&x))
 }
 
+/// A click on the same launch switch that M toggles, including while searching the rows.
+pub(super) fn mode_at(picker: &Picker, modal: Rect, at: ratatui::layout::Position) -> bool {
+    let Some(mode) = picker.offered_mode() else { return false };
+    let plan = plan(picker, modal);
+    if !plan.inner.contains(at) || plan.head.get(usize::from(at.y - plan.inner.y)) != Some(&Head::Mode(mode)) { return false; }
+    let width = select::text_width(usize::from(plan.inner.width));
+    let len = select::cells(&mode_button(picker, mode)).min(width);
+    (select::PAD..select::PAD + len).contains(&usize::from(at.x - plan.inner.x))
+}
+
+fn mode_button(picker: &Picker, mode: LaunchMode) -> String {
+    let (mark, action) = if picker.mode == Some(mode) { ("✓", "desactivar") } else { (" ", "activar") };
+    let key = if picker.models.as_ref().is_some_and(|step| step.query.is_some()) { "Esc y M" } else { "M" };
+    format!(" [{mark}] /{}  {key} {action} ", mode.as_str())
+}
+
+fn mode_line(picker: &Picker, mode: LaunchMode, width: usize) -> Line<'static> {
+    let style = if picker.mode == Some(mode) {
+        Style::new().fg(theme::SURFACE).bg(picker.accent().unwrap_or(theme::TEXT))
+    } else {
+        Style::new().fg(theme::TEXT).bg(theme::PILL_BG)
+    };
+    let button = select::clip(&mode_button(picker, mode), width);
+    let detail = match mode {
+        LaunchMode::Swarm => "  Subagentes de Antigravity",
+        LaunchMode::Ultracode => "  xhigh por defecto · más cuota",
+    };
+    let beside = select::clip(detail, width.saturating_sub(select::cells(&button)));
+    select::indented(Line::from(vec![
+        Span::styled(button, style.add_modifier(Modifier::BOLD)),
+        Span::styled(beside, Style::new().fg(theme::MUTED)),
+    ]))
+}
+
 /// The reason of a recommended row on a line of its own under it (`Plan::hung`): under the row's name, in the colour of
 /// what is recommended; on the selection tint when its row is the one under the cursor.
 fn reason_line(step: &ModelStep, icon: bool, selected: bool, width: usize) -> Line<'static> {
@@ -2051,9 +2125,13 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     // Enter settles what the screen says and nothing else: every line of the facts and of the risks, and at least the first
     // one of what the agent is for.
     let drawn = &plan.head[..plan.head.len().min(usize::from(plan.inner.height))];
-    let settled = |head: &[Head]| head.iter().filter(|line| matches!(line, Head::Fact(_) | Head::Risk(_))).count();
+    let settled = |head: &[Head]| head.iter().filter(|line| matches!(line, Head::Fact(_) | Head::Risk(_) | Head::Mode(_))).count();
     let purpose = picker.purpose.is_empty() || drawn.iter().any(|line| matches!(line, Head::Purpose(_)));
-    picker.told.set(purpose && settled(drawn) == settled(&picker.head_lines(text)));
+    // Two Enters can arrive between frames. A place/model frame cannot approve a preselected mode on the next step.
+    // Leave room for the ellipsis too when the button is clipped.
+    let mode_shown = picker.mode.is_none_or(|mode| drawn.contains(&Head::Mode(mode))
+        && text > select::cells(&format!(" [✓] /{}", mode.as_str())));
+    picker.told.set(purpose && mode_shown && settled(drawn) == settled(&picker.head_lines(text)));
     let step = picker.models.as_ref();
     if let Some(step) = step { window_top(step, plan.cap); }
     let (top, visible, cursor) = (picker.top(plan.cap), picker.visible(), picker.at());
@@ -2082,6 +2160,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         Head::Warn(line) => select::indented(Line::styled(line.clone(), Style::new().fg(theme::AMBER))),
         Head::Path => step.map_or_else(Line::default, |step| select::indented(path_line(step, text))),
         Head::Groups(line) => step.and_then(|step| Some(select::indented(group_line(step, step.filter.as_ref()?, *line, text)))).unwrap_or_default(),
+        Head::Mode(mode) => mode_line(picker, *mode, text),
         Head::Search => step.map_or_else(Line::default, |step| select::indented(search_line(step, text))),
     }).collect();
     let shown: Vec<usize> = visible.iter().skip(top).take(plan.cap).copied().collect();

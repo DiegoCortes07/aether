@@ -16,6 +16,8 @@ La lista muestra los agentes que admite AETHER, no las sesiones disponibles en t
 
 Si eliges un modelo distinto al predeterminado de la máquina virtual o un esfuerzo explícito, el nodo de la máquina debe admitir opciones por encargo (`agent_launch_options`); si es anterior, AETHER no envía el trabajo y te indica ejecutar de nuevo el [instalador](vm-installer.md).
 
+Los [modos de despacho](../launch-picker.md#modos-de-despacho) requieren un nodo que anuncie `agent_launch_mode`. Si falta esta capacidad, AETHER detiene el envío. La tarjeta de confirmación muestra el modo junto al modelo y al esfuerzo. Antigravity recibe `/swarm` delante del encargo completo en un solo mensaje de entrada `stream-json`.
+
 Una misión con handoff lo lleva completo, [adaptado al lugar donde se va a leer](../aether-handoffs.md#en-la-máquina-virtual). La tarjeta muestra el texto exacto que recibirá el agente. En este PC no se crea ninguna rama, carpeta ni archivo de handoff para esa misión.
 
 La opción aparece solo cuando puede conservarse la solicitud completa. No se ofrece, y verás directamente el selector local con el motivo, si:

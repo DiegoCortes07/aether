@@ -410,6 +410,8 @@ pub(crate) enum Action {
     /// Tab / Shift+Tab in a modal: the next (`true`) or previous button of a launch choice's filter (its families, its
     /// providers) is on; nothing in a list without one.
     ModalGroup(bool),
+    /// M toggles the mode offered by the current launch step.
+    ModalMode,
     ModalChoose,
     ModalClose,
     /// A chat scroll key (rule 6).
@@ -1805,6 +1807,7 @@ impl State {
             KeyCode::Up | KeyCode::Char('k') => Action::ModalMove(Dir::Up),
             KeyCode::Right | KeyCode::Char('l') => Action::ModalTab(true),
             KeyCode::Left | KeyCode::Char('h') => Action::ModalTab(false),
+            KeyCode::Char('m' | 'M') if self.modal == Some(Modal::Provider) => Action::ModalMode,
             KeyCode::Tab => Action::ModalGroup(true),
             KeyCode::BackTab => Action::ModalGroup(false),
             KeyCode::Enter => Action::ModalChoose,

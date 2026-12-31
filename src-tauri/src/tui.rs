@@ -4209,6 +4209,7 @@ where
             // The filter of a launch choice (its families, its providers): it only narrows the rows, nothing is chosen.
             Action::ModalGroup(forward) => { picker.cycle_group(*forward); }
             Action::ModalChip(chip) => { picker.toggle_group(*chip); }
+            Action::ModalMode => { picker.toggle_mode(); }
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose | Action::ModalClose if picker.launch_id().is_some() => {
@@ -4456,10 +4457,9 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
         Action::ModalChoose => {
             let was_location = picker.in_location_step();
             if let Some(chosen) = picker.launch_enter() {
-                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
                 match chosen.location {
-                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest),
-                    provider::Location::Local => panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts()),
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen),
+                    provider::Location::Local => panel.choose_launch(id, chosen, picker.launch_accepts()),
                 }
             } else if was_location && picker.chosen_location() == provider::Location::VirtualMachine {
                 panel.warm_cloud_launch(id, picker.launch_program());

@@ -907,7 +907,7 @@ fn row_of(rows: &[String], needle: &str) -> usize {
 }
 
 fn chosen(model: &str, effort: &str, profile: &str) -> Option<Launch> {
-    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), program: None, location: Location::Local })
+    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), mode: None, program: None, location: Location::Local })
 }
 
 /// The rows `p` drew on the screen `rows`, in plain words and from the top: the lines a click takes for a row, each one
@@ -1193,7 +1193,7 @@ fn catalog_view(program: &str, preferred: Option<&str>, recommended: Option<&str
 
 /// The names of the rows of the open step, without the cursor and the marks.
 fn row_names(p: &Picker) -> Vec<String> {
-    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().split(" · el del ").next().unwrap_or_default().split(" · xhigh + ").next().unwrap_or_default().to_owned()).collect()
+    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().split(" · el del ").next().unwrap_or_default().to_owned()).collect()
 }
 
 fn family_of(program: &str, model: &str) -> Option<&'static str> {
@@ -1209,12 +1209,12 @@ fn without_choosing_a_family_every_model_is_listed_and_enter_launches_the_one_un
         assert_eq!(row_names(&p), view.models, "{program}");
         assert_eq!(p.group_on(), Some(0), "{program}: «todas» is on, no family was chosen");
         assert_eq!(p.launch_model(), Some(recommended), "{program}");
-        assert_eq!(p.launch_enter(), Some(Launch { model: recommended.into(), rest: None, program: None, location: Location::Local }), "{program}: one Enter launches");
+        assert_eq!(p.launch_enter(), Some(Launch { model: recommended.into(), rest: None, mode: None, program: None, location: Location::Local }), "{program}: one Enter launches");
         // And any other model is one move away, whatever its family.
         let mut p = Picker::for_local_launch(view.clone());
         for (row, model) in view.models.iter().enumerate() {
             p.pick(row);
-            assert_eq!(p.launch_enter(), Some(Launch { model: model.clone(), rest: None, program: None, location: Location::Local }), "{program} {model}");
+            assert_eq!(p.launch_enter(), Some(Launch { model: model.clone(), rest: None, mode: None, program: None, location: Location::Local }), "{program} {model}");
         }
     }
 }
@@ -1288,7 +1288,7 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
     let mut p = Picker::for_local_launch(catalog_view("claude", None, Some("claude-opus-5-5")));
     assert_eq!(under_cursor(&p), "claude-opus-5-5  ★ recomendado");
     assert!(drawn(120, 40, &p).0.join("\n").contains("Familia   todas   sonnet   ★ opus   fable   haiku"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, mode: None, program: None, location: Location::Local }));
     // A filter that leaves the cursor's row does not move it; ↓ then walks only what the filter left.
     p.step(Dir::Down);
     assert_eq!(under_cursor(&p), "claude-fable-5-2");
@@ -1310,7 +1310,7 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
     // The family of the model asked for: that model.
     assert!(p.toggle_group(3));
     assert_eq!(under_cursor(&p), "gpt-6.1-terra (solicitado)");
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.1-terra".into(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.1-terra".into(), rest: None, mode: None, program: None, location: Location::Local }));
     // The same button again turns the filter off: every model is back and the cursor stays.
     assert!(p.toggle_group(3));
     assert_eq!((p.group_on(), rows_left(&p).len()), (Some(0), p.len()));
@@ -1327,7 +1327,7 @@ fn a_model_that_names_no_family_is_under_the_last_button_and_none_is_made_up() {
     assert!(p.toggle_group(3));
     assert_eq!(rows_left(&p), ["claude-next-preview"]);
     assert!(lit(&p, "sin familia"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-next-preview".into(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-next-preview".into(), rest: None, mode: None, program: None, location: Location::Local }));
 }
 
 #[test]
@@ -1345,7 +1345,7 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
     assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "Familia   todas "), "{}", rows.join("\n"));
     assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
     assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None, location: Location::Local }), "the model alone is chosen");
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, mode: None, program: None, location: Location::Local }), "the model alone is chosen");
     // It is a launch choice: Esc cancels it and it never saves a provider.
     assert!(!p.back() && p.cursor_model().is_none() && !p.in_models());
     // Without a note only the buttons are above the first row, a free line at each side of them.
@@ -1734,7 +1734,7 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
     assert_eq!(p.group_on(), Some(0));
     let (rows, _, _) = drawn(100, 30, &p);
     assert!(rows.join("\n").contains("Modelo de inicio · Codex") && rows.join("\n").contains("Familia   todas   astra"), "{}", rows.join("\n"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, program: Some("codex".into()), location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, mode: None, program: Some("codex".into()), location: Location::Local }));
     assert!(p.switch_tab(true));
     assert_eq!(p.launch_program(), Some("claude"), "→ from the last tab wraps to the first");
 }
@@ -1822,7 +1822,7 @@ fn vm_only_profiles_are_offered_after_location_without_adding_them_to_local_tabs
     assert_eq!(picker.chosen_location(), Location::VirtualMachine);
     assert_eq!(picker.launch_program(), Some("claude"));
     assert!(drawn(100, 30, &picker).0.join("\n").contains("Usar configuración de la VM"));
-    assert_eq!(picker.launch_enter(), Some(Launch { model: String::new(), rest: None, program: Some("claude".into()), location: Location::VirtualMachine }));
+    assert_eq!(picker.launch_enter(), Some(Launch { model: String::new(), rest: None, mode: None, program: Some("claude".into()), location: Location::VirtualMachine }));
     assert!(picker.switch_tab(true));
     assert_eq!(picker.launch_program(), Some("agy"));
     assert_eq!(picker.chosen_location(), Location::VirtualMachine);
@@ -2140,7 +2140,7 @@ fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_w
     assert_eq!(model_rows(&p, &rows, area), [format!("{CURSOR}claude-sonnet-5-5")]);
     assert!(rows.join("\n").contains("Buscar: SONNET▏") && rows.join("\n").contains("1 de 3"), "{}", rows.join("\n"));
     // Enter launches the model that was left.
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, mode: None, program: None, location: Location::Local }));
     // Accents in the query match rows without them (and the other way round): «Sín perfil» finds «sin perfil».
     let mut g = Picker::for_local_launch(gentle_view(asked(None, None, None), None));
     assert!(g.set_filter(Some("Sín perfil")));
@@ -2168,7 +2168,7 @@ fn the_search_and_the_filter_narrow_together() {
     // The filter off: the search alone narrows again.
     assert!(p.toggle_group(2));
     assert_eq!(rows_left(&p), ["claude-haiku-5-5"]);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-haiku-5-5".into(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-haiku-5-5".into(), rest: None, mode: None, program: None, location: Location::Local }));
 }
 
 #[test]
@@ -2348,40 +2348,128 @@ fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
         assert_eq!(p.launch_enter(), None, "{program}");
         assert_eq!(p.launch_model(), Some(model), "{program}");
         assert!(drawn(100, 30, &p).0.join("\n").contains(&format!("Esfuerzo de inicio · {label} (2/2)")), "{program}");
-        let mut expected = levels.clone();
+        let mut expected = levels.iter().filter(|l| *l != ULTRACODE).cloned().collect::<Vec<_>>();
         expected.push("por defecto".into());
         assert_eq!(row_names(&p), expected, "{program}: the catalogue's levels, then the model's default");
         // The cursor starts on the default row: Enter launches the model with no effort of its own.
-        assert_eq!(p.clone().launch_enter(), Some(Launch { model: model.into(), rest: Some((String::new(), String::new())), program: None, location: Location::Local }), "{program}");
+        assert_eq!(p.clone().launch_enter(), Some(Launch { model: model.into(), rest: Some((String::new(), String::new())), mode: None, program: None, location: Location::Local }), "{program}");
         assert!(p.pick(levels.iter().position(|l| l == level).unwrap()));
-        assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), program: None, location: Location::Local }), "{program}");
+        assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), mode: None, program: None, location: Location::Local }), "{program}");
     }
 }
 
 #[test]
-fn a_claude_launch_choice_offers_ultracode_under_the_levels_only_where_the_model_takes_it() {
+fn claude_offers_ultracode_alongside_every_effort_only_where_the_model_takes_it() {
     let view = effort_view("claude", None);
     let step = |model: &str| {
         let mut p = Picker::for_local_launch(view.clone());
+        assert!(!p.toggle_mode(), "the model must be chosen first");
         assert!(p.pick(view.models.iter().position(|m| m == model).expect("the model is listed")));
         assert_eq!(p.launch_enter(), None);
         p
     };
     let mut p = step("claude-opus-5-6");
-    assert_eq!(row_names(&p), ["low", "medium", "high", "xhigh", "max", "ultracode", "por defecto"]);
-    // It says what it is in words, and the level before it still fills the whole meter.
-    assert!(by_id(&p, 5).contains("ultracode · xhigh + workflows; gasta más"), "{}", by_id(&p, 5));
+    assert_eq!(row_names(&p), ["low", "medium", "high", "xhigh", "max", "por defecto"]);
+    assert!(drawn(100, 30, &p).0.join("\n").contains("[ ] /ultracode  M activar"));
     let meters = |p: &Picker| p.models.as_ref().unwrap().rows[..5].iter().map(|row| row.cells.clone()).collect::<Vec<_>>();
     let five = Picker::for_efforts("claude", "Esfuerzo".to_owned(), &CLAUDE, None, None).unwrap();
     assert_eq!(meters(&p), meters(&five));
-    assert!(p.pick(5));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None, location: Location::Local }));
-    assert!(!row_names(&step("claude-opus-4-6")).iter().any(|row| row == "ultracode"), "Opus 4.6 has no xhigh");
-    // Asked for in the chat, it is where the cursor starts.
+    assert_eq!(five.offered_mode(), None, "the chat's own /effort is unaffected");
+    assert!(p.toggle_mode());
+    assert!(by_id(&p, 5).contains("xhigh con /ultracode"));
+    for (index, level) in ["low", "medium", "high", "xhigh", "max", ""].into_iter().enumerate() {
+        p.pick(index);
+        let picked = p.launch_enter().unwrap();
+        assert_eq!(picked.mode, Some(LaunchMode::Ultracode));
+        assert_eq!(picked.effort_profile(), (Some(level), Some("")));
+    }
+    let mut unsupported = step("claude-opus-4-6");
+    assert!(!unsupported.toggle_mode() && !drawn(100, 30, &unsupported).0.join("\n").contains("/ultracode"));
+    // Legacy requests with the flag in effort open on the default level, with the mode on.
     let mut p = Picker::for_local_launch(effort_view("claude", Some("ultracode")));
     assert!(p.pick(view.models.iter().position(|m| m == "claude-opus-5-6").unwrap()));
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-6".into(), rest: Some(("ultracode".into(), String::new())), program: None, location: Location::Local }));
+    assert!(drawn(100, 30, &p).0.join("\n").contains("[✓] /ultracode  M desactivar"));
+    let default = p.launch_enter().unwrap();
+    assert_eq!(default.mode, Some(LaunchMode::Ultracode));
+    assert_eq!(default.effort_profile(), (Some(""), Some("")));
+    assert!(p.toggle_mode());
+    assert_eq!(p.launch_enter().unwrap().mode, None);
+}
+
+#[test]
+fn swarm_is_independent_of_the_agy_model_and_its_embedded_level() {
+    let agy = crate::aether::LaunchSelection { swarm_available: true, ..catalog_view("agy", None, None) };
+    let mut p = Picker::for_local_launch(agy.clone());
+    assert_eq!(p.clone().launch_enter().unwrap().mode, None);
+    assert!(drawn(100, 30, &p).0.join("\n").contains("[ ] /swarm  M activar"));
+    assert!(p.toggle_mode());
+    assert_eq!(p.launch_accepts(), None, "the newly chosen mode must be shown first");
+    assert!(drawn(100, 30, &p).0.join("\n").contains("[✓] /swarm  M desactivar"));
+    assert!(p.launch_accepts().is_some());
+    for (index, model) in agy.models.iter().enumerate() {
+        p.pick(index);
+        let launch = p.launch_enter().unwrap();
+        assert_eq!(launch.mode, Some(LaunchMode::Swarm));
+        assert_eq!(launch.model, *model);
+        assert_eq!(launch.rest, None);
+    }
+    assert!(p.toggle_mode());
+    assert_eq!(p.launch_enter().unwrap().mode, None);
+    let no_task = crate::aether::LaunchSelection { mode: Some(LaunchMode::Swarm), swarm_available: false, ..agy };
+    let mut p = Picker::for_local_launch(no_task);
+    assert!(!p.toggle_mode());
+    assert_eq!(p.launch_enter().unwrap().mode, None);
+}
+
+#[test]
+fn a_preselected_mode_needs_a_frame_showing_its_name_and_state_to_launch_directly() {
+    let agy = crate::aether::LaunchSelection {
+        cloud_available: true, swarm_available: true, mode: Some(LaunchMode::Swarm), ..catalog_view("agy", None, None)
+    };
+    let claude = crate::aether::LaunchSelection {
+        mode: Some(LaunchMode::Ultracode), preferred: Some("claude-opus-5-6".into()), ..effort_view("claude", None)
+    };
+    for view in [agy, claude] {
+        let mut p = Picker::for_launch(view);
+        p.show(100, 30);
+        assert_eq!(p.launch_enter(), None); // The place for AGY, the model for Claude.
+        assert_eq!(p.launch_accepts(), None, "a second Enter before the redraw still needs a card");
+        p.show(100, 3);
+        assert_eq!(p.launch_accepts(), None, "only the selected row fits");
+        p.show(12, 30);
+        assert_eq!(p.launch_accepts(), None, "the mode's name is clipped");
+        p.show(100, 30);
+        assert!(p.launch_accepts().is_some());
+    }
+}
+
+#[test]
+fn vm_launch_modes_follow_the_open_tab_and_its_own_settings() {
+    let common = crate::aether::LaunchSelection { id: "vm-choice".into(), cloud_available: true, cloud_default: true, ..Default::default() };
+    let agy = crate::aether::LaunchSelection { program: "agy".into(), swarm_available: true, mode: Some(LaunchMode::Swarm), ..common.clone() };
+    let claude = crate::aether::LaunchSelection {
+        cloud_available: true, cloud_default: true, mode: Some(LaunchMode::Ultracode),
+        preferred: Some("claude-opus-5-6".into()), ..effort_view("claude", Some("medium"))
+    };
+    let codex = crate::aether::LaunchSelection { program: "codex".into(), ..common };
+    let mut picker = Picker::for_launch(crate::aether::LaunchSelection { cloud_available: true,
+        cloud_tabs: vec![agy, claude, codex], ..catalog_view("agy", None, None) });
+    assert!(!picker.toggle_mode(), "the place choice has no mode");
+    picker.step(Dir::Down);
+    assert_eq!(picker.launch_enter(), None);
+    let chosen = picker.launch_enter().unwrap();
+    assert_eq!(chosen.location, Location::VirtualMachine);
+    assert_eq!(chosen.model, "", "the VM default remains an option");
+    assert_eq!(chosen.mode, Some(LaunchMode::Swarm));
+    assert!(picker.switch_tab(true));
+    assert_eq!(picker.launch_enter(), None);
+    let chosen = picker.launch_enter().unwrap();
+    assert_eq!(chosen.mode, Some(LaunchMode::Ultracode));
+    assert_eq!(chosen.effort_profile(), (Some("medium"), Some("")));
+    assert!(picker.switch_tab(true));
+    assert!(!picker.toggle_mode());
+    assert_eq!(picker.launch_enter().unwrap().mode, None);
 }
 
 #[test]
@@ -2390,12 +2478,12 @@ fn the_effort_the_request_asked_for_is_preselected_and_a_program_without_levels_
     let row = row_names(&p).iter().position(|m| m == "gpt-6.2-astra").unwrap();
     assert!(p.pick(row));
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: Some(("low".into(), String::new())), program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: Some(("low".into(), String::new())), mode: None, program: None, location: Location::Local }));
     // Antigravity carries its effort in the model id: the engine offers no levels apart, and one Enter launches as before.
     let view = catalog_view("agy", None, None);
     assert!(!view.chooses_effort());
     let mut p = Picker::for_local_launch(view.clone());
-    assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, program: None, location: Location::Local }));
+    assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, mode: None, program: None, location: Location::Local }));
 }
 
 #[test]

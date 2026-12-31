@@ -1015,7 +1015,7 @@ impl Log {
                 let line = |s: String| clean(s).replace('\n', " ");
                 Entry::Choice(crate::aether::ChosenLaunch {
                     agent: line(c.agent), model: line(c.model), effort: c.effort.map(line), profile: c.profile.map(line), task: line(c.task),
-                    purpose: line(c.purpose),
+                    purpose: line(c.purpose), mode: c.mode,
                 })
             }
             Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
@@ -2610,6 +2610,7 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
     let model = match &c.effort { Some(e) => format!("{} · {}", c.model, effort_words(e)), None => c.model.clone() };
     let quoted = |text: &str| if text.is_empty() { "sin tarea".to_owned() } else { format!("«{text}»") };
     let mut facts = vec![("Agente", c.agent.clone(), false), ("Modelo", model, true)];
+    if let Some(mode) = c.mode { facts.push(("Modo", format!("/{}", mode.as_str()), false)); }
     if let Some(profile) = &c.profile { facts.push(("Perfil", profile.clone(), false)); }
     // What the agent is for, and the task typed into it only when that is something else (a delegation's pointer to
     // its handoff).

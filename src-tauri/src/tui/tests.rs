@@ -4894,8 +4894,8 @@ impl chat::Engine for Launching {
         Some(crate::aether::LaunchSelection { id: "launch".into(), program: "codex".into(), models, catalog_available: true, cloud_available: self.cloud_available, ..Default::default() })
     }
     fn hold_launch_selection(&self, _: &str) { self.shown.get_or_init(std::time::Instant::now); }
-    fn choose_launch_for(&self, _: &str, _: Option<&str>, model: &str, _: Option<(&str, &str)>) -> Result<crate::aether::ChosenLaunch, String> {
-        self.chosen.lock().unwrap().push(model.to_owned());
+    fn choose_launch_for(&self, _: &str, launch: &provider::Launch) -> Result<crate::aether::ChosenLaunch, String> {
+        self.chosen.lock().unwrap().push(launch.model.clone());
         Err("aquí no se inicia nada".into())
     }
 }

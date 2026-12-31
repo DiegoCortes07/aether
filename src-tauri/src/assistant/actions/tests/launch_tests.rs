@@ -1,5 +1,6 @@
 //! The model, effort and profile of a new agent (odd/tasks/aether-agent-control.md, T3; S1-S3).
 use super::*;
+use aether_run::agent::LaunchMode::{Swarm, Ultracode};
 
 fn ok(program: &str, model: &str, effort: &str, profile: &str) -> LaunchOptions { launch::validate(program, model, effort, profile).unwrap() }
 fn refused(program: &str, model: &str, effort: &str, profile: &str) -> String { launch::validate(program, model, effort, profile).unwrap_err() }
@@ -67,6 +68,50 @@ fn ultracode_is_an_effort_of_a_claude_code_launch_and_of_nothing_else() {
     for engine in ["claude", "anthropic-api"] {
         for model in models::names(engine) { assert_eq!(models::find_effort(engine, model, "ultracode"), None, "{engine} {model}"); }
     }
+}
+
+#[test]
+fn a_picker_mode_preserves_the_selected_level_and_stays_with_its_agent() {
+    for model in crate::assistant::models::names("agy") {
+        let swarm = launch::validate_with_mode("agy", model, "", "", Some(Swarm)).unwrap();
+        assert_eq!((swarm.model.as_deref(), swarm.effort.as_deref(), swarm.mode), (Some(model), None, Some(Swarm)));
+        assert!(launch::describe(&swarm).ends_with("modo /swarm"));
+    }
+    for level in ["", "low", "medium", "high", "xhigh", "max"] {
+        let options = launch::validate_with_mode("claude", "opus", level, "", Some(Ultracode)).unwrap();
+        assert_eq!((options.effort.as_deref(), options.mode), ((!level.is_empty()).then_some(level), Some(Ultracode)));
+        let lines = launch::card_lines(&options, "Claude Code", "", None, false);
+        assert!(lines.iter().any(|s| s == "Modo: /ultracode"));
+        if !level.is_empty() { assert!(lines.contains(&format!("Esfuerzo: {level}"))); }
+    }
+    assert!(launch::validate_with_mode("claude", "claude-opus-4-6", "low", "", Some(Ultracode)).unwrap_err().contains("xhigh"));
+    assert!(launch::validate_with_mode("claude", "", "low", "", Some(Ultracode)).is_err());
+    assert!(launch::validate_with_mode("agy", "gemini-4-neon-high", "low", "", Some(Swarm)).is_err());
+    for (program, mode) in [("codex", Swarm), ("claude", Swarm), ("agy", Ultracode), ("gentle-shell", Ultracode)] {
+        assert!(launch::validate_with_mode(program, "", "", "", Some(mode)).is_err());
+    }
+}
+
+#[test]
+fn a_launch_mode_is_bound_to_the_approved_proposal_and_cannot_come_from_json() {
+    let parsed: LaunchOptions = serde_json::from_value(serde_json::json!({"mode":"ultracode", "effort":"low"})).unwrap();
+    assert_eq!(parsed.mode, None);
+    let w = world();
+    let reg = Registry::new();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
+    let raw = RawProposal {
+        launch: LaunchOptions { mode: Some(Ultracode), model: Some("opus".into()), ..parsed },
+        ..raw("term_spawn", &project, "claude")
+    };
+    let issued = reg.issue(&raw, &w, std::slice::from_ref(&project), NOW).unwrap();
+    assert_eq!(issued.proposal.launch.mode, Some(Ultracode));
+    assert!(issued.target_label.contains("esfuerzo low, modo /ultracode"));
+    let mut changed = issued.proposal;
+    changed.launch.mode = None;
+    assert_eq!(reg.execute(&issued.token, &changed, &w, Some(&memory()), NOW + 1).unwrap_err().code, "action_tampered");
+    assert!(w.log().is_empty());
+    let _ = std::fs::remove_dir_all(project);
 }
 
 #[test]

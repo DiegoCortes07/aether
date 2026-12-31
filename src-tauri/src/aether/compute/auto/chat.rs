@@ -24,7 +24,7 @@ use crate::{
     collector::now_ms,
     persistence::Memory,
 };
-use aether_run::{agent::{profile_name, validate_summary}, windows_release};
+use aether_run::{agent::{profile_name, validate_summary, LaunchMode}, windows_release};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -122,6 +122,7 @@ pub(in crate::aether) struct Errand {
     pub agent: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub mode: Option<LaunchMode>,
     /// What the agent is for, in the words the user knows it by: it names the job, and the branch of its result.
     pub purpose: String,
     pub handoff: String,
@@ -280,13 +281,14 @@ impl Ask {
         if let Some(failure) = repair { facts.push(("Trabajo fallido", failure.reference())); }
         if let Some(handoff) = plan.handoff() { facts.push(("Handoff que sale de este PC", format!("{}, entero", size(handoff.len() as u64)))); }
         facts.extend(notes.iter().cloned());
-        if let (Job::Agent { model, effort, .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
+        if let (Job::Agent { model, effort, mode, .. }, Some(profile)) = (&plan.job, &plan.target.profile) {
             let shown_model = model.as_deref().unwrap_or(profile.model.as_str());
             let summary = match effort.as_deref() {
                 Some(effort) => format!("{shown_model} · esfuerzo {effort} · {}", profile.session_alias),
                 None => format!("{shown_model} · {}", profile.session_alias),
             };
             facts.push(("Modelo y sesión", summary));
+            if let Some(mode) = mode { facts.push(("Modo", format!("/{}", mode.as_str()))); }
         }
         let mut code = match &plan.send {
             Some(send) => format!("{}, {}, con todo lo que traen", many(send.contents.commits as u64, "commit"), size(send.contents.bytes)),
@@ -724,15 +726,16 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
-        self.cloud_machine_tool_with_warm(call, None)
+        self.cloud_machine_tool_with_warm(call, None, None)
     }
 
-    pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>) -> ToolOutcome {
+    /// Only the launch picker supplies a dispatch mode. The tool's own `mode` belongs to VM setup.
+    pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>, mode: Option<LaunchMode>) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare) y solo sus parámetros");
         };
         if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
-        if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some()) {
+        if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some() || mode.is_some()) {
             return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
         }
         // It opens at once, and nobody asked for it.
@@ -753,7 +756,7 @@ impl Aether {
         }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
-            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask_with_warm(&req, warm).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask_with_warm(&req, warm, mode).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Deliver => return self.cloud_deliver(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
@@ -808,8 +811,8 @@ impl Aether {
     }
 
     fn cloud_errand_card(&self, errand: Errand, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
-        let Errand { folder, agent, model, effort, purpose, handoff, base, notes } = errand;
-        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort)?;
+        let Errand { folder, agent, model, effort, mode, purpose, handoff, base, notes } = errand;
+        let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort, mode)?;
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, Some(&folder))?;
         let repo = Checkout::new(self.runner.as_ref(), &root);
@@ -844,7 +847,7 @@ impl Aether {
         self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes, follows }))), danger)
     }
 
-    fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
+    fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>, mode: Option<LaunchMode>) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
             Action::Agent => {
@@ -866,7 +869,7 @@ impl Aether {
                         (validated.model, validated.effort)
                     }
                 };
-                Some(self.cloud_task(agent, given(&req.task).unwrap_or_default())?.with_launch(model, effort)?)
+                Some(self.cloud_task(agent, given(&req.task).unwrap_or_default())?.with_launch(model, effort, mode)?)
             }
             _ => Some(Work::Build { level: match given(&req.level) {
                 None if cfg!(windows) => windows_release::RECIPE,

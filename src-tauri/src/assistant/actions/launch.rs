@@ -5,6 +5,7 @@
 //! Claude Code, Codex and Antigravity (agy) have a catalog (`assistant::models`); OpenCode and Gentle Shell take any
 //! name that is safe on a command line (`protocol::validate_model`). The host validates again when it builds argv.
 use super::{spawnable, Terminals};
+use aether_run::agent::LaunchMode;
 use crate::assistant::{clean, models};
 use crate::terminal::gentle_profiles;
 use crate::terminal::protocol::{self, LaunchAdaptation, LaunchOptions, ProgramInfo, TermError, PROGRAM_TEST_SHELL};
@@ -140,6 +141,22 @@ pub fn validate(program: &str, model: &str, effort: &str, profile: &str) -> Resu
     Ok(LaunchOptions { model, effort, profile, ..LaunchOptions::default() })
 }
 
+/// Validate the picker's mode independently of the model's effort. Older callers can still request
+/// Claude's default ultracode level through the original effort spelling.
+pub fn validate_with_mode(program: &str, model: &str, effort: &str, profile: &str, mode: Option<LaunchMode>) -> Result<LaunchOptions, String> {
+    let mut options = validate(program, model, effort, profile)?;
+    if let Some(mode) = mode {
+        mode.validate(program).map_err(|_| format!("{} no admite el modo /{}.", label(program), mode.as_str()))?;
+        if mode == LaunchMode::Ultracode && options.effort.as_deref() != Some(ULTRACODE)
+            && options.model.as_deref().is_none_or(|m| !models::efforts_for("claude", m).contains(&"xhigh"))
+        {
+            return Err("El modo /ultracode requiere un modelo de Claude Code que admita el esfuerzo xhigh.".into());
+        }
+        options.mode = Some(mode);
+    }
+    Ok(options)
+}
+
 fn check_effort(program: &str, engine: Option<&str>, model: Option<&str>, effort: &str) -> Result<String, String> {
     if program == "agy" {
         return Err("En Antigravity el esfuerzo va dentro del id del modelo (por ejemplo gemini-4-hydrogen-high): elige el modelo con el esfuerzo en su nombre y no pases esfuerzo aparte.".into());
@@ -171,6 +188,7 @@ pub fn describe(launch: &LaunchOptions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(m) = &launch.model { parts.push(format!("modelo {}", clean(m, 80))); }
     if let Some(e) = &launch.effort { parts.push(format!("esfuerzo {}", clean(e, 20))); }
+    if let Some(mode) = launch.mode { parts.push(format!("modo /{}", mode.as_str())); }
     if let Some(p) = &launch.profile { parts.push(format!("perfil {}", clean(p, 60))); }
     if parts.is_empty() { String::new() } else { format!(" con {}", parts.join(", ")) }
 }
@@ -229,6 +247,7 @@ pub fn card_lines(launch: &LaunchOptions, label: &str, reason: &str, rec: Option
         None => [("Modelo", &launch.model, 80), ("Esfuerzo", &launch.effort, 20), ("Perfil", &launch.profile, 60)].into_iter()
             .filter_map(|(name, chosen, most)| chosen.as_ref().map(|value| format!("{name}: {}", clean(value, most)))).collect(),
     };
+    if let Some(mode) = launch.mode { lines.push(format!("Modo: /{}", mode.as_str())); }
     // The router heads its reason with the program, which the first line of the card already names.
     let reason = clean(reason, 160);
     let reason = reason.strip_prefix(label).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(&reason);

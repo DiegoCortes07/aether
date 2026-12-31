@@ -14,6 +14,7 @@ pub(crate) struct MissionCard {
     pub program: String,
     pub chosen_model: Option<String>,
     pub chosen_effort: Option<String>,
+    pub chosen_mode: Option<aether_run::agent::LaunchMode>,
     pub observed_model: Option<String>,
     pub observed_effort: Option<String>,
     pub phase: Phase,
@@ -202,7 +203,7 @@ mod tests {
         MissionCard {
             id: "id".into(), hosted: "host".into(), branch: None, clean: None,
             name: "pruebas".into(), program: "codex".into(), chosen_model: None,
-            chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working,
+            chosen_effort: None, chosen_mode: None, observed_model: None, observed_effort: None, phase: Phase::Working,
             started_ms: 0, age_at_ms: 0, subagents: None, commits: None, files: None, waiting: false, warning: None, doing: None,
         }
     }

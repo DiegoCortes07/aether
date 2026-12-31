@@ -1,7 +1,7 @@
-//! The launch choice of the TUI: agent, model, effort and profile, picked on one screen that is also the whole
+//! The launch choice of the TUI: agent, model, effort, mode and profile, picked on one screen that is also the whole
 //! confirmation of the launch.
 //!
-//! - A pending `Selection` holds no executable action token. Choosing derives the exact launch (`choose_launch_for`, a
+//! - A pending `Selection` holds no executable action token. Choosing derives the exact launch (`choose_launch_with_mode`, a
 //!   `LaunchApproval`), and the same Enter then starts it (`launch_chosen`): the chat asks nothing after it.
 //! - The screen says what it approves besides the choice (`Facts`): where the agent works, what goes with the task, what
 //!   else starts and the risks of the task. `launch_chosen` covers exactly that. A risk the screen did not say, a decision
@@ -9,7 +9,8 @@
 use super::*;
 use super::compute::auto::chat::Errand;
 use crate::assistant::actions::IssuedProposal;
-use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_GENTLE_SHELL, PROGRAM_OPENCODE}};
+use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_AGY, PROGRAM_GENTLE_SHELL, PROGRAM_OPENCODE}};
+use aether_run::agent::{swarm_prompt, LaunchMode};
 
 const CHOOSE: &str = "Elige el modelo del agente para lanzarlo.";
 const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode, o continúa sin elegirlo, para lanzar el agente.";
@@ -43,6 +44,9 @@ pub(crate) struct View {
     pub efforts: Vec<Vec<String>>,
     /// The effort the request itself asked for (« (solicitado)»), for every program but Gentle Shell.
     pub effort: Option<String>,
+    pub mode: Option<LaunchMode>,
+    /// Antigravity's /swarm needs a first task. An idle launch must never type anything.
+    pub swarm_available: bool,
     /// What the recommendation is for, in a few words («para interfaz», «para revisión de un diff · cuota baja en
     /// Claude»): written beside the recommended row, so the reason is read where the choice is made and is about that
     /// row. It names no model. Empty when nothing is recommended.
@@ -224,6 +228,24 @@ impl Request {
         }
     }
 
+    /// Prepare the single guarded write on a copy of the request. Retrying delivery must send exactly
+    /// this text, while reopening the picker must still have the original, unprefixed task.
+    fn apply_swarm(&mut self) -> Result<(), String> {
+        let (task, images) = match self {
+            Self::Agent { then: Some(next), no_task: false, .. } => (&mut next.task, next.images.len()),
+            Self::Agent { .. } => return Err("El modo /swarm necesita una tarea inicial.".into()),
+            Self::Mission(m) => (&mut m.task, 0),
+            Self::Delegation(d) => (&mut d.mission.task, 0),
+        };
+        if task.trim().is_empty() { return Err("El modo /swarm necesita una tarea inicial.".into()); }
+        let prompt = swarm_prompt(task);
+        if first_message_size(&prompt, images) > FIRST_TASK_CHARS {
+            return Err(format!("Con /swarm la tarea inicial supera {FIRST_TASK_CHARS} caracteres. Acórtala o desactiva el modo."));
+        }
+        *task = prompt;
+        Ok(())
+    }
+
     /// The options a read-only host compatibility check needs for `program` before the model selector: whether this
     /// launch will carry the mission's `missionWeb` and worktree's shared Cargo flag, and for Gentle Shell whether a
     /// profile or model will need the host handoff. Another agent tab drops this request's own model and effort.
@@ -241,6 +263,7 @@ impl Request {
         if !own {
             options.model = None;
             options.effort = None;
+            options.mode = None;
             options.profile = None;
             options.permissions = None;
         }
@@ -303,7 +326,7 @@ impl Request {
 /// What a choice of the user's own machine starts, always behind the card of `cloud_machine`.
 enum CloudLaunch {
     /// The task itself, through the same typed call the chat makes.
-    Task(Call),
+    Task(Call, Option<LaunchMode>),
     /// A mission whose task is its handoff.
     Handoff(Errand),
 }
@@ -329,6 +352,7 @@ impl View {
     fn cloud_tab(id: &str, agent: &str, catalog: &[launch_models::Choice], request: &Request) -> Self {
         let mut tab = Self {
             id: id.to_owned(), program: agent.to_owned(), cloud_available: true, cloud_default: true,
+            swarm_available: agent == PROGRAM_AGY && !request.task().is_empty(),
             ..Self::default()
         };
         for choice in catalog {
@@ -342,6 +366,7 @@ impl View {
         if requested == agent && options.profile.is_none() {
             tab.preferred = options.model.clone().filter(|model| tab.models.contains(model));
             tab.effort = options.effort.clone();
+            tab.mode = options.mode;
         }
         tab
     }
@@ -378,8 +403,8 @@ impl Selection {
         }
         let (folder, task) = self.request.cloud_source().map_err(str::to_owned)?;
         match &self.request {
-            Request::Delegation(delegation) => delegation.errand(folder, agent, launch.model.clone(), launch.effort.clone(), launch.profile.clone()).map(CloudLaunch::Handoff),
-            _ => cloud_agent_call(&folder, &task, agent, launch.model.as_deref(), launch.effort.as_deref()).map(CloudLaunch::Task),
+            Request::Delegation(delegation) => delegation.errand(folder, agent, launch).map(CloudLaunch::Handoff),
+            _ => cloud_agent_call(&folder, &task, agent, launch.model.as_deref(), launch.effort.as_deref()).map(|call| CloudLaunch::Task(call, launch.mode)),
         }
     }
 
@@ -611,6 +636,7 @@ impl Aether {
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, cloud_default: false, catalog_note, note,
             gentle, efforts, effort, brief, recommended, places, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(), cloud_tabs: Vec::new(),
+            mode: options.mode, swarm_available: program == PROGRAM_AGY && !request.task().is_empty(),
             cloud_available: request.cloud_source().is_ok(), cloud_note: request.cloud_source().err().map(str::to_owned),
             facts: Facts::default(),
         };
@@ -709,7 +735,7 @@ impl Aether {
         let asked = view.gentle.as_ref().map(|g| &g.asked);
         let effort = asked.and_then(|a| a.effort.clone()).or_else(|| advised.effort.clone());
         let profile = asked.and_then(|a| a.profile.clone()).or_else(|| advised.profile.clone());
-        self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref()).ok()
+        self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref(), view.mode).ok()
     }
 
     /// The model alone: the effort and the profile stay the request's own.
@@ -728,8 +754,12 @@ impl Aether {
     /// `choose_launch` on the tab of `program` (`None`: the request's own agent). Another tab's agent replaces the request's:
     /// its model is validated against that agent's catalog, and what the request chose for the first one is dropped.
     pub(crate) fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
+        self.choose_launch_with_mode(id, program, model, effort, profile, None)
+    }
+
+    pub(crate) fn choose_launch_with_mode(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>, mode: Option<LaunchMode>) -> Result<Chosen, String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
-        self.choose_launch_held_with_selection(id, program, model, effort, profile, true)
+        self.choose_launch_held_with_selection(id, program, model, effort, profile, mode, true)
     }
 
     /// Only options offered on this VM tab can override the account policy. An empty profile is the
@@ -740,6 +770,7 @@ impl Aether {
         model: &str,
         effort: Option<&str>,
         profile: Option<&str>,
+        mode: Option<LaunchMode>,
     ) -> Result<LaunchOptions, String> {
         let target = program.unwrap_or(selection.view.program.as_str()).trim();
         let tab = selection.view.cloud_tabs.iter().find(|t| t.program == target)
@@ -748,7 +779,12 @@ impl Aether {
             return Err("Los perfiles guardados en este PC no se envían a la máquina virtual.".into());
         }
         let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
-        if model.is_empty() && effort.is_none() { return Ok(LaunchOptions::default()); }
+        if mode == Some(LaunchMode::Swarm) && !tab.swarm_available {
+            return Err("El modo /swarm requiere una tarea para Antigravity.".into());
+        }
+        if model.is_empty() && effort.is_none() && mode != Some(LaunchMode::Ultracode) {
+            return launch::validate_with_mode(target, "", "", "", mode);
+        }
         let (lookup, inferred) = if target == PROGRAM_GENTLE_SHELL {
             crate::terminal::gentle_profiles::normalize_bridge_model(model, effort.as_deref())
         } else {
@@ -760,7 +796,10 @@ impl Aether {
         if effort.as_ref().is_some_and(|e| !tab.efforts.get(index).is_some_and(|levels| levels.contains(e))) {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
-        launch::validate(target, &tab.models[index], effort.as_deref().unwrap_or_default(), "")
+        if mode == Some(LaunchMode::Ultracode) && !tab.efforts.get(index).is_some_and(|levels| levels.iter().any(|e| e == launch::ULTRACODE)) {
+            return Err("El catálogo no confirma que ese modelo admita /ultracode.".into());
+        }
+        launch::validate_with_mode(target, &tab.models[index], effort.as_deref().unwrap_or_default(), "", mode)
     }
 
     /// Starts a non-blocking, read-only VM pre-survey once the user explicitly selects "Máquina virtual" in the
@@ -788,13 +827,14 @@ impl Aether {
     /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
     /// folder and task (or whole handoff) AND the user's chosen agent, model and effort are validated and carried to the
     /// VM confirmation card; no local launch approval or fallback is created for this route.
-    pub(crate) fn choose_cloud_launch(
+    pub(crate) fn choose_cloud_launch_with_mode(
         &self,
         id: &str,
         program: Option<&str>,
         model: &str,
         effort: Option<&str>,
         profile: Option<&str>,
+        mode: Option<LaunchMode>,
     ) -> Result<String, String> {
         // Keep ownership of this turn until ask_op installs the cloud confirmation.
         // The pending lock, unlike the turn, must be released before that call.
@@ -804,7 +844,7 @@ impl Aether {
             Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms() => (**s).clone(),
             _ => return Err(STALE.into()),
         };
-        let options = Self::resolve_cloud_options(&selection, program, model, effort, profile)?;
+        let options = Self::resolve_cloud_options(&selection, program, model, effort, profile, mode)?;
         let launch = selection.cloud_launch(program, &options)?;
         // The same checks as the launch in this PC: the chat, its folder and what waits in it are still the ones proposed.
         if let Request::Delegation(delegation) = &selection.request {
@@ -819,7 +859,7 @@ impl Aether {
             .take()
             .filter(|w| w.id == id);
         let outcome = match launch {
-            CloudLaunch::Task(call) => self.cloud_machine_tool_with_warm(&call, warm.as_deref()),
+            CloudLaunch::Task(call, mode) => self.cloud_machine_tool_with_warm(&call, warm.as_deref(), mode),
             CloudLaunch::Handoff(errand) => self.cloud_errand_with_warm(errand, warm.as_deref()),
         };
         match outcome {
@@ -828,12 +868,18 @@ impl Aether {
         }
     }
 
-    /// `choose_launch_for`, for a caller that already holds the turn.
-    pub(super) fn choose_launch_held(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<Chosen, String> {
-        self.choose_launch_held_with_selection(id, program, model, effort, profile, false)
+    #[cfg(test)]
+    pub(crate) fn choose_cloud_launch(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<String, String> {
+        self.choose_cloud_launch_with_mode(id, program, model, effort, profile, None)
     }
 
-    fn choose_launch_held_with_selection(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>, retain_selection: bool) -> Result<Chosen, String> {
+    /// `choose_launch_with_mode`, for a caller that already holds the turn.
+    pub(super) fn choose_launch_held(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>, mode: Option<LaunchMode>) -> Result<Chosen, String> {
+        self.choose_launch_held_with_selection(id, program, model, effort, profile, mode, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_launch_held_with_selection(&self, id: &str, program: Option<&str>, model: &str, effort: Option<&str>, profile: Option<&str>, mode: Option<LaunchMode>, retain_selection: bool) -> Result<Chosen, String> {
         let epoch = self.launch_epoch();
         let (mut request, mut danger, chosen_model, inferred_effort, levels, switch, backlog_id, saved_selection) = {
             let mut slot = self.pending.lock().unwrap();
@@ -880,9 +926,25 @@ impl Aether {
         if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
-        let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
+        if mode == Some(LaunchMode::Ultracode) && !levels.as_ref().is_some_and(|levels| levels.contains(&launch::ULTRACODE)) {
+            return Err("El catálogo no confirma que ese modelo admita /ultracode.".into());
+        }
+        let launch = launch::validate_with_mode(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default(), mode)?;
+        // An older busy host cannot apply a separate effort beside ultracode. Leave the choice open.
+        if mode == Some(LaunchMode::Ultracode) && launch.effort.is_some() {
+            if let Some(term) = self.assistant.terminals() {
+                term.preflight_launch(program, &launch).map_err(|e| {
+                    if e.code == "host_stale" {
+                        "El host de terminales abierto no admite /ultracode con un esfuerzo aparte. Elige «por defecto», desactiva el modo o actualiza el host.".to_owned()
+                    } else {
+                        launch::spawn_error(program, &e)
+                    }
+                })?;
+            }
+        }
         let confirmed = confirmation(program, &launch, request.task(), request.purpose());
-        let batch = self.list_batch(&backlog_id, program, &launch);
+        if mode == Some(LaunchMode::Swarm) { request.apply_swarm()?; }
+        let batch = self.list_batch(&backlog_id, request.options().0, &launch);
         let (pending, title, mut what, mut parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
@@ -990,7 +1052,7 @@ mod cloud_location_tests {
     use super::*;
 
     fn task(launch: Result<CloudLaunch, String>) -> Call {
-        match launch { Ok(CloudLaunch::Task(call)) => call, Ok(CloudLaunch::Handoff(_)) => panic!("a handoff"), Err(why) => panic!("{why}") }
+        match launch { Ok(CloudLaunch::Task(call, None)) => call, Ok(_) => panic!("expected a plain task"), Err(why) => panic!("{why}") }
     }
 
     fn direct_selection() -> Selection {
@@ -1020,6 +1082,30 @@ mod cloud_location_tests {
         assert!(call.args.get("effort").is_none());
         assert_eq!(call.args["task"], "Lee el README");
         assert_eq!(call.args["folder"], r"C:\work\Aether");
+    }
+
+    #[test]
+    fn swarm_stays_separate_from_the_vm_task_and_is_allowed_with_its_default_model() {
+        let mut selection = direct_selection();
+        selection.view.cloud_tabs.push(View::cloud_tab("launch-1", "agy", &[], &selection.request));
+        let options = Aether::resolve_cloud_options(&selection, Some("agy"), "", None, None, Some(LaunchMode::Swarm)).unwrap();
+        let Ok(CloudLaunch::Task(call, Some(LaunchMode::Swarm))) = selection.cloud_launch(Some("agy"), &options) else { panic!("missing swarm") };
+        assert_eq!(call.args["task"], "Lee el README");
+        assert!(call.args.get("mode").is_none() && call.args.get("effort").is_none() && call.args.get("model").is_none());
+        assert!(Aether::resolve_cloud_options(&selection, Some("claude"), "", None, None, Some(LaunchMode::Swarm)).is_err());
+        assert!(Aether::resolve_cloud_options(&selection, Some("agy"), "", None, None, Some(LaunchMode::Ultracode)).is_err());
+    }
+
+    #[test]
+    fn a_local_swarm_never_truncates_the_approved_task_or_creates_an_idle_command() {
+        let mut request = direct_selection().request;
+        let Request::Agent { then: Some(next), .. } = &mut request else { unreachable!() };
+        next.task = "a".repeat(FIRST_TASK_CHARS);
+        assert!(request.apply_swarm().is_err());
+        assert_eq!(request.task(), "a".repeat(FIRST_TASK_CHARS));
+        let Request::Agent { then, .. } = &mut request else { unreachable!() };
+        *then = None;
+        assert!(request.apply_swarm().is_err());
     }
 
     #[test]
@@ -1105,6 +1191,7 @@ pub(crate) struct Chosen {
     /// The model id, or a description of the absence of a model override.
     pub model: String,
     pub effort: Option<String>,
+    pub mode: Option<LaunchMode>,
     pub profile: Option<String>,
     /// The task on one line; empty for a start without one.
     pub task: String,
@@ -1116,7 +1203,7 @@ impl Chosen {
     /// The same in one sentence: «Escogiste el modelo X (esfuerzo Y, perfil Z) para la tarea «T».», and that the start still
     /// waits for its confirmation. A start without a task says which agent it is for instead.
     pub(crate) fn text(&self) -> String {
-        let beside: Vec<String> = [self.effort.as_deref().map(|e| format!("esfuerzo {e}")), self.profile.as_deref().map(|p| format!("perfil {p}"))]
+        let beside: Vec<String> = [self.effort.as_deref().map(|e| format!("esfuerzo {e}")), self.mode.map(|m| format!("modo /{}", m.as_str())), self.profile.as_deref().map(|p| format!("perfil {p}"))]
             .into_iter().flatten().collect();
         let beside = if beside.is_empty() { String::new() } else { format!(" ({})", beside.join(", ")) };
         // A delegation's typed task only points to its handoff: what the agent is for is what tells the request apart.
@@ -1147,6 +1234,7 @@ pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str, pu
             if program == PROGRAM_OPENCODE { NO_MODEL_CHOSEN } else { "por defecto" }.to_owned()
         }, |m| clean(m, 80)),
         effort: launch.effort.as_deref().map(|e| clean(e, 20)),
+        mode: launch.mode,
         profile: launch.profile.as_deref().map(|p| clean(p, 60)),
         task: dispatch::router::brief(task, CONFIRMED_TASK_CHARS),
         purpose: dispatch::router::brief(purpose, PURPOSE_CHARS),

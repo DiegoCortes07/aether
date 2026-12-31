@@ -389,6 +389,47 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
 }
 
 #[test]
+fn the_vm_picker_binds_the_mode_to_the_approved_model_effort_and_whole_handoff() {
+    use aether_run::agent::{AgentSpec, MODE_CAPABILITY, OPTIONS_CAPABILITY};
+    for (agent, model, effort, mode) in [
+        ("agy", "gemini-4-hydrogen-xhigh", None, LaunchMode::Swarm),
+        ("agy", "claude-opus-5-5-low", None, LaunchMode::Swarm),
+        ("claude", "claude-opus-5-6", Some("low"), LaunchMode::Ultracode),
+    ] {
+        let (h, cloud, _) = rig();
+        cloud.caps.borrow_mut().extend([HANDOFFS, OPTIONS_CAPABILITY, MODE_CAPABILITY]);
+        cloud.states.set(vec![(0, "completed")]);
+        let started = Arc::new(Mutex::new(None::<String>));
+        let (far, kept) = (cloud.clone(), started.clone());
+        *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+            if body["op"] == "agent_start" { *kept.lock().unwrap() = body["spec"].as_str().map(str::to_owned); }
+            far.now.set(now_ms());
+            far.reply(machine, body)
+        }));
+        let view = proposed(&h, &cloud, "Conserva este contexto");
+        let question = h.aether.choose_cloud_launch_with_mode(&view.id, Some(agent), model, effort, None, Some(mode)).unwrap();
+        assert!(question.contains("¿Lo hago?") && !sent(&cloud), "{question}");
+        let shown = card(&h);
+        assert!(shown.contains(&format!("Modo: /{}", mode.as_str())) && shown.contains(model), "{shown}");
+        h.aether.say("sí").unwrap();
+        idle(&h);
+        let wire = started.lock().unwrap().take().expect("agent_start after approval");
+        let spec = AgentSpec::parse(wire.as_bytes()).unwrap();
+        assert_eq!((spec.profile.as_str(), spec.model.as_deref(), spec.effort.as_deref(), spec.mode), (agent, Some(model), effort, Some(mode)));
+        assert!(spec.task().contains("Conserva este contexto") && !spec.task().starts_with("/swarm"), "only the node formats CLI input");
+    }
+}
+
+#[test]
+fn older_vm_refuses_swarm_before_sending_any_task_or_falling_back_to_normal() {
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
+    let view = proposed(&h, &cloud, "Conservar este encargo");
+    let error = h.aether.choose_cloud_launch_with_mode(&view.id, Some("agy"), "", None, None, Some(LaunchMode::Swarm)).unwrap_err();
+    assert!(error.contains("/swarm") && !sent(&cloud) && h.aether.missions.lock().unwrap().is_empty(), "{error}");
+}
+
+#[test]
 fn warm_cloud_launch_pre_surveys_vm_once_before_choose_cloud_launch() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);

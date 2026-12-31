@@ -757,6 +757,19 @@ fn a_click_on_a_suggested_reply_fills_the_input_and_never_submits() {
 }
 
 #[test]
+fn a_click_on_swarm_toggles_the_mode_without_picking_a_model_or_launching() {
+    let picker = Picker::for_local_launch(crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "agy".into(), models: vec!["gemini-4-neon-high".into()],
+        catalog_available: true, swarm_available: true, ..Default::default()
+    });
+    let rows = models_frame(&picker, 120, 30);
+    let (x, y) = find(&rows, "/swarm");
+    assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalMode);
+    let (x, y) = find(&rows, "gemini-4-neon-high");
+    assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(0));
+}
+
+#[test]
 fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head_lines() {
     use crate::terminal::gentle_profiles::ProfileInfo;
     let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: None, orchestrator_thinking: None, worker_model: None, active: false };

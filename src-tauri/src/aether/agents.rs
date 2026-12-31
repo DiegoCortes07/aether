@@ -39,7 +39,11 @@ pub(crate) const HANDOFF_TASK: &str = "Lee primero el handoff:";
 
 /// The mission whose handoff a task points to: AETHER's own «Lee primero el handoff: …handoffs\<id>.md». Any other
 /// text names none, so a session is tied to a mission by what it was typed, never by a guess.
-pub(crate) fn handoff_mission(text: &str) -> Option<&str> { handoff_pointer(text).map(|(mission, _)| mission) }
+pub(crate) fn handoff_mission(text: &str) -> Option<&str> {
+    // The local transcript includes the approved command. A VM handoff uses the original pointer and a separate mode.
+    let text = text.trim_start();
+    handoff_pointer(text.strip_prefix("/swarm ").unwrap_or(text)).map(|(mission, _)| mission)
+}
 
 /// The same with what the text says after the path.
 pub(super) fn handoff_pointer(text: &str) -> Option<(&str, &str)> {
