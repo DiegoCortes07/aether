@@ -32,7 +32,10 @@ pub(crate) struct Trace {
 
 impl Aether {
     pub(crate) fn activity(&self, tool: &'static str, label: &str) -> Trace {
-        let conversation = self.conversation_key();
+        self.activity_for(self.conversation_key(), tool, label)
+    }
+
+    pub(super) fn activity_for(&self, conversation: Option<String>, tool: &'static str, label: &str) -> Trace {
         let sender = self.console_events.lock().unwrap().clone();
         Trace::new(sender, conversation, tool, label)
     }
@@ -98,6 +101,21 @@ impl Drop for Trace {
     fn drop(&mut self) {
         if self.update.duration.is_none() { self.end(Outcome::Unknown, ""); }
     }
+}
+
+/// Only called after the adapter has validated the session, id and transition.
+pub(crate) fn acp_update(traces: &mut std::collections::HashMap<String, Trace>, id: &str, status: &str) {
+    let outcome = match status {
+        "in_progress" => {
+            if let Some(trace) = traces.get_mut(id) { trace.running("PC"); }
+            return;
+        }
+        "completed" => Outcome::Succeeded,
+        "failed" | "error" => Outcome::Failed,
+        "cancelled" => Outcome::Cancelled,
+        _ => return,
+    };
+    if let Some(trace) = traces.remove(id) { trace.finish(outcome, "PC"); }
 }
 
 pub(super) fn local_label(command: &str, folder: &std::path::Path) -> String {
@@ -180,6 +198,25 @@ mod tests {
         assert!(updates.iter().all(|u| u.id == updates[0].id));
         assert_eq!(updates[2].detail, "VM · run-17");
         assert!(updates[2].duration.is_some());
+    }
+
+    #[test]
+    fn acp_updates_only_advance_registered_commands_and_end_once() {
+        let (sender, events) = console_queue::channel();
+        let mut traces = std::collections::HashMap::new();
+        for provider in ["AGY · shell", "OpenCode · shell"] {
+            let trace = Trace::new(Some(sender.clone()), None, provider, "git status");
+            traces.insert(provider.to_owned(), trace);
+            acp_update(&mut traces, "not registered", "completed");
+            acp_update(&mut traces, provider, "in_progress");
+            acp_update(&mut traces, provider, "failed");
+            acp_update(&mut traces, provider, "completed");
+            let phases: Vec<_> = events.try_iter().filter_map(|message| match message {
+                ConsoleMessage::Activity { update, .. } => Some(update.phase),
+                _ => None,
+            }).collect();
+            assert_eq!(phases, [Phase::Preparing, Phase::Running, Phase::Ended(Outcome::Failed)]);
+        }
     }
 
     #[test]

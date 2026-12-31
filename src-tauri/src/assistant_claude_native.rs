@@ -75,6 +75,7 @@ pub(crate) enum Event {
     Text(String),
     /// A native tool request which the Aether chat must authorize before Claude continues.
     Permission(NativePermission),
+    NativeResults(Vec<(String, Option<bool>)>),
     /// The run's final answer.
     Done(NativeAnswer),
     /// The run must stop now (the CLI is killed by the caller) with this error.
@@ -333,13 +334,16 @@ impl Stream {
     fn user(&mut self, message: &Value, console: bool) -> Event {
         if !console { return Event::Ignore; }
         let Some(blocks) = message["message"]["content"].as_array() else { return Event::Ignore };
+        let mut results = Vec::new();
         for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
             let Some(id) = block["tool_use_id"].as_str().filter(|id| valid_control_id(id)) else { return Event::Fail(tool_use()) };
-            if self.approved_native.remove(id).is_none() && !self.pending_aether.remove(id) {
+            if self.approved_native.remove(id).is_some() {
+                results.push((id.to_owned(), block["is_error"].as_bool()));
+            } else if !self.pending_aether.remove(id) {
                 return Event::Fail(tool_use());
             }
         }
-        Event::Ignore
+        if results.is_empty() { Event::Ignore } else { Event::NativeResults(results) }
     }
 
     fn result(&mut self, result: &Value) -> Event {
@@ -698,6 +702,7 @@ impl ClaudeNativeRunner {
 
     /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
     fn drive(child: &mut PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+        let mut command_traces: HashMap<String, crate::aether::activity::Trace> = HashMap::new();
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
             let left = req.idle.remaining();
@@ -728,7 +733,29 @@ impl ClaudeNativeRunner {
                             });
                             child.write_line(response.to_string().as_bytes())
                                 .map_err(|_| disconnected("Claude Code terminó al recibir la autorización de consola"))?;
+                            let trace = match permission.tool.as_str() {
+                                "Bash" => permission.input["command"].as_str().and_then(|cmd| access.command_activity("Claude Code · shell", cmd)),
+                                "Read" => permission.input["file_path"].as_str().and_then(|path| access.read_activity(path)),
+                                _ => None,
+                            };
+                            if let Some(trace) = trace {
+                                command_traces.insert(permission.tool_use_id, trace);
+                            }
                             req.idle.pulse();
+                        }
+                        Event::NativeResults(results) => {
+                            // A result can close several approved calls. Claude
+                            // does not give us their individual start times.
+                            use crate::aether::activity::Outcome;
+                            for (id, is_error) in results {
+                                let Some(trace) = command_traces.remove(&id) else { continue };
+                                let outcome = match is_error {
+                                    Some(false) => Outcome::Succeeded,
+                                    Some(true) => Outcome::Failed,
+                                    None => Outcome::Unknown,
+                                };
+                                trace.finish(outcome, "PC");
+                            }
                         }
                         Event::Done(answer) => return Ok(answer),
                         Event::Fail(error) => return Err(error),

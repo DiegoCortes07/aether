@@ -342,6 +342,7 @@ struct Turn<'a> {
     in_flight: HashSet<String>,
     console: Option<Arc<Access>>,
     shell_calls: Option<Arc<Mutex<HashMap<String, NativeShellCall>>>>,
+    command_traces: HashMap<String, crate::aether::activity::Trace>,
 }
 
 impl<'a> Turn<'a> {
@@ -350,7 +351,7 @@ impl<'a> Turn<'a> {
             session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(),
             tools: Vec::new(), preserved: String::new(), compaction_failed: false,
             messages: None, batch_open: false, in_flight: HashSet::new(),
-            console: None, shell_calls: None,
+            console: None, shell_calls: None, command_traces: HashMap::new(),
         }
     }
 
@@ -467,13 +468,22 @@ impl<'a> Turn<'a> {
             Some("pending") if call.state == ShellState::Announced => Ok(()),
             Some("in_progress") if call.state == ShellState::Approved => {
                 call.state = ShellState::Running;
+                let command = call.command.as_deref().unwrap_or("").to_owned();
                 drop(calls);
-                self.record_call("shell", id)
+                self.record_call("shell", id)?;
+                if let Some(mut trace) = self.console.as_ref().and_then(|access| access.command_activity("OpenCode · shell", &command)) {
+                    trace.running("PC");
+                    self.command_traces.insert(id.to_owned(), trace);
+                }
+                Ok(())
             }
             Some("completed" | "failed" | "error" | "cancelled") if call.state == ShellState::Running || call.state == ShellState::Denied => {
+                let status = update["status"].as_str().unwrap_or("");
                 call.state = ShellState::Finished;
                 self.in_flight.remove(id);
                 if self.in_flight.is_empty() { self.batch_open = false; }
+                drop(calls);
+                crate::aether::activity::acp_update(&mut self.command_traces, id, status);
                 Ok(())
             }
             _ => Err(tool_use("shell", "update")),

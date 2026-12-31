@@ -64,7 +64,8 @@ pub(crate) enum Event {
     Thread(String),
     Progress,
     /// A native, read-only Codex command has started inside the granted folder.
-    NativeCommandStarted,
+    NativeCommandStarted { id: String, command: String },
+    NativeCommandUpdated { id: String, finished: bool, exit_code: Option<i64> },
     /// A piece of the model's text, as it is written.
     Text(String),
     /// The run's final answer.
@@ -197,14 +198,18 @@ impl Stream {
                 {
                     return Event::Fail(tool_use());
                 }
-                Event::NativeCommandStarted
+                Event::NativeCommandStarted { id: id.to_owned(), command: item["command"].as_str().unwrap_or_default().to_owned() }
             }
             "item.updated" | "item.completed" => {
                 if !self.native_commands.contains(id) { return Event::Fail(tool_use()); }
                 if item.get("cwd").is_some_and(|v| !v.as_str().is_some_and(|cwd| !cwd.is_empty() && same_local_folder(cwd, folder))) { return Event::Fail(tool_use()); }
                 if item["command"].as_str().is_some_and(|command| command.is_empty() || command.len() > 32 * 1024) { return Event::Fail(tool_use()); }
                 if phase == "item.completed" { self.native_commands.remove(id); }
-                Event::Progress
+                Event::NativeCommandUpdated {
+                    id: id.to_owned(),
+                    finished: phase == "item.completed",
+                    exit_code: item["exit_code"].as_i64(),
+                }
             }
             _ => Event::Fail(tool_use()),
         }
@@ -392,6 +397,7 @@ impl CodexNativeRunner {
 
     /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
     fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
+        let mut command_traces: Vec<(String, crate::aether::activity::Trace)> = Vec::new();
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
             let left = req.idle.remaining();
@@ -408,7 +414,30 @@ impl CodexNativeRunner {
                             session.observe(&id);
                             if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
                         },
-                        Event::Progress | Event::NativeCommandStarted => { req.idle.pulse(); }
+                        Event::Progress => { req.idle.pulse(); }
+                        Event::NativeCommandStarted { id, command } => {
+                            req.idle.pulse();
+                            if let Some(access) = session.and_then(|session| session.console.as_ref()) {
+                                if let Some(mut trace) = access.command_activity("Codex · shell", &command) {
+                                    trace.running("PC");
+                                    command_traces.push((id, trace));
+                                }
+                            }
+                        }
+                        Event::NativeCommandUpdated { id, finished, exit_code } => {
+                            req.idle.pulse();
+                            if finished {
+                                if let Some(index) = command_traces.iter().position(|(active, _)| active == &id) {
+                                    let (_, trace) = command_traces.remove(index);
+                                    let (outcome, detail) = match exit_code {
+                                        Some(0) => (crate::aether::activity::Outcome::Succeeded, "PC · salida 0".to_owned()),
+                                        Some(code) => (crate::aether::activity::Outcome::Failed, format!("PC · salida {code}")),
+                                        None => (crate::aether::activity::Outcome::Unknown, "Resultado no observado".to_owned()),
+                                    };
+                                    trace.finish(outcome, &detail);
+                                }
+                            }
+                        }
                         Event::Text(text) => { req.idle.pulse(); clock.text(&text); on_text(&text); }
                         Event::Done(answer) => return Ok(answer),
                         Event::Fail(error) => return Err(error),
