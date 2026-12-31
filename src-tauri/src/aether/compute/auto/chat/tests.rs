@@ -1932,8 +1932,28 @@ fn cloud_delivery_attaches_gcloud_vm_preflight_for_stopped_google_vm_under_one_c
 }
 
 #[test]
+fn machine_slot_count_reflects_the_same_refresh_as_the_visible_jobs() {
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
+    cloud.now.set(now_ms());
+    let repo = Checkout::new(&crate::aether::workspace::SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("codex"), "Comprueba las notas").unwrap();
+    let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, io)).unwrap();
+    let run = cloud.with(|io| launch(&mut db, &repo, &plan, io)).unwrap();
+
+    let status = |db: &mut Store| cloud.with(|io| overview(db, Some((&repo, &cloud.project)), &[], true, io)).unwrap();
+    let running = status(&mut db);
+    assert!(running.contains("1 en marcha"), "{running}");
+    cloud.states.set(vec![(0, "failed")]);
+    let refreshed = status(&mut db);
+    assert!(open(&db, &cloud.project).unwrap().is_empty(), "{refreshed}");
+    assert!(refreshed.contains(&format!("- {:.8} · Codex en «nube»", run.id())), "{refreshed}");
+    assert!(!refreshed.contains("1 en marcha"), "{refreshed}");
+}
+
+#[test]
 fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct_missions() {
-    let (h, cloud, _) = rig();
+    let (h, cloud, data) = rig();
     cloud.caps.borrow_mut().push(aether_run::agent::CONCURRENCY_CAPABILITY);
     cloud.leaves(&[("src/parallel.rs", "pub fn parallel() -> bool { true }\n")]);
 
@@ -1945,10 +1965,16 @@ fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct
 
     asked(&h, &cloud, json!({"action": "agent", "agent": "codex", "task": "Arregla el bug"}));
     h.aether.say("sí").unwrap();
-    until("two concurrent cloud threads", || {
+    // A reserved background ticket is not a confirmed remote start. Do not
+    // race the two writes which persist each simulated agent's admission.
+    let db = Store::open(&data).unwrap();
+    until("two concurrent registered agents", || {
         let running = h.aether.background.running();
-        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:"))).then_some(())
+        let admitted = jobs(&db, Some(&cloud.project)).unwrap().into_iter()
+            .filter(|r| r.phase == Phase::Active).count();
+        (running.len() == 2 && running.iter().all(|j| j.target.starts_with("nube-run:")) && admitted == 2).then_some(())
     });
+    drop(db);
 
     let status = answered(&h, &cloud, json!({"action": "status"}));
     assert!(status.contains("2 en marcha"), "{status}");

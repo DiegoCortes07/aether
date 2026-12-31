@@ -463,16 +463,42 @@ fn overview(
     machines::initialize(&db.conn)?;
     let known = registered(db, None)?;
     if known.is_empty() { return nobody(db, "", &Work::Build { level: "full" }, None); }
-    let mut lines = vec!["Máquinas".to_owned()];
-    let mut active_by_machine: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let _ = Store::visit_occupied(&db.conn, |r| {
+    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
+    let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
+    let owned_runs = match repo {
+        Some((_, project)) => delivery::delivery_owned_run_ids(db, project)?,
+        None => Default::default(),
+    };
+    if let Some((repo, project)) = repo.filter(|_| ask) {
+        for r in open(db, project)? {
+            if owned_runs.contains(r.id()) { continue; }
+            let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
+            let watched = find_followed(followed, &r).is_some();
+            // Whatever goes wrong here, the job stays as it was and its line says so.
+            if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
+        }
+    }
+
+    // A refresh can free a slot. Count after probing and read the project
+    // rows in the same snapshot, without keeping a transaction across I/O.
+    let snapshot = db.conn.unchecked_transaction().map_err(|e| format!("registro de Compute: {e}"))?;
+    let mut active_by_machine = std::collections::HashMap::<String, usize>::new();
+    Store::visit_occupied(&snapshot, |r| {
         if r.plan.run.recipe.name != "source-pack" {
             *active_by_machine.entry(r.plan.run.destination.clone()).or_default() += 1;
         }
         Ok(())
-    });
-    let answers = if ask { answers(db, &known, io.request) } else { Vec::new() };
-    let on = |id: &str| answers.iter().find(|(name, _)| name == id).map(|(_, same_boot)| *same_boot);
+    })?;
+    let (deliveries, all) = match repo {
+        Some((_, project)) => (
+            delivery::delivery_status(db, project, None)?,
+            jobs(db, Some(project))?.into_iter().filter(|r| !owned_runs.contains(r.id())).collect::<Vec<_>>(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    snapshot.commit().map_err(|e| format!("registro de Compute: {e}"))?;
+
+    let mut lines = vec!["Máquinas".to_owned()];
     for machine in &known {
         let role = machines::role(&db.conn, &machine.id)?;
         let mut line = format!("- {} · {}", machine.id, match role {
@@ -525,19 +551,7 @@ fn overview(
         }
         lines.push(line);
     }
-    let Some((repo, project)) = repo else { return Ok(lines.join("\n")) };
-    let deliveries = delivery::delivery_status(db, project, None)?;
-    let owned_runs = delivery::delivery_owned_run_ids(db, project)?;
-    if ask {
-        for r in open(db, project)? {
-            if owned_runs.contains(r.id()) { continue; }
-            let answered = matches!(on(&r.plan.run.destination), Some(Some(_)));
-            let watched = find_followed(followed, &r).is_some();
-            // Whatever goes wrong here, the job stays as it was and its line says so.
-            if answered && !watched { let _ = step(db, repo, &r, Message::Status, io.now, io.request); }
-        }
-    }
-    let all: Vec<_> = jobs(db, Some(project))?.into_iter().filter(|r| !owned_runs.contains(r.id())).collect();
+    if repo.is_none() { return Ok(lines.join("\n")); }
     let shown: Vec<_> = all.iter().filter(|r| r.phase != Phase::Ended)
         .chain(all.iter().filter(|r| r.phase == Phase::Ended).take(FINISHED)).collect();
     let shown_deliveries: Vec<_> = deliveries.iter().filter(|d| !d.phase.is_terminal())
