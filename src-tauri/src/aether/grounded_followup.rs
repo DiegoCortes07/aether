@@ -6,7 +6,7 @@ use serde_json::json;
 
 const MAX_PROMPT_BYTES: usize = 8_192;
 const MAX_FACT_CHARS: usize = 450;
-const MAX_ACTIVITY: usize = 4;
+const MAX_ACTIVITY: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Question { Why, Alternatives, Judgment, Status, Estimate, MemoryDecision }
@@ -103,8 +103,8 @@ impl Question {
             Self::Why => "Explain the recorded launch rationale and the agent's stated approach separately, when available. Treat a captured claim as rationale only if its content explains the approach. Do not mistake the objective for a reason or give a status recap.",
             Self::Alternatives => "Distinguish recorded alternatives from options you suggest now. Compare relevant trade-offs; never claim a suggestion was considered.",
             Self::Judgment => "Give a qualified judgment on the observed approach against the objective and explain the main trade-off or missing verification.",
-            Self::Status => "Start with what the agent last did in plain language and roughly how long ago, when known. Say what this tells the user in 1–3 sentences. Last seen is not live status; tool success does not prove task completion or acceptance.",
-            Self::Estimate => "Answer in up to three short sentences. Give a conditional time range only with a defensible duration basis, not edit counts or elapsed time. Name the main unknown check or blocker and the next concrete signal that would narrow the estimate. Prior durations are context, not a deadline.",
+            Self::Status => "Start with what the agent last did in plain language and roughly how long ago, when known. Elaborate clearly in 3–9 sentences covering the objective, recent observed steps, edited files or blockers, and what this tells the user or the next step when supported by the evidence. Last seen is not live status; tool success does not prove task completion or acceptance.",
+            Self::Estimate => "Answer in up to nine sentences. Give a conditional time range only with a defensible duration basis, not edit counts or elapsed time. Explain the observed progress, the main unknown check or blocker, and the next concrete signal that would narrow the estimate. Prior durations are context, not a deadline.",
             Self::MemoryDecision => unreachable!("memory clarification does not call the provider"),
         }
     }
