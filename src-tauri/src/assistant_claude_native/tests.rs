@@ -2,7 +2,7 @@ use super::*;
 use crate::aether::native_turn::NativeSession;
 use crate::assistant::availability::tests::Tmp;
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -408,6 +408,206 @@ function run(input) {{ {body} }}
 }
 
 fn beat_len(dir: &Tmp) -> u64 { std::fs::metadata(dir.0.join("beat")).map(|m| m.len()).unwrap_or(0) }
+
+/// The launch-capture fake keeps the ordinary fake CLI protocol and records only its local argv for assertions.
+fn fake_with_args(body: &str) -> (ClaudeNativeRunner, Tmp, std::path::PathBuf) {
+    let (runner, dir) = fake(body);
+    let script = dir.0.join("fake-claude.js");
+    let args_path = dir.0.join("argv.json");
+    let path = args_path.to_string_lossy().replace('\\', "/");
+    let source = std::fs::read_to_string(&script).unwrap();
+    let old = "const argv = process.argv.slice(2);";
+    let new = format!("{old}\nfs.writeFileSync('{path}', JSON.stringify(argv));");
+    assert!(source.contains(old), "the fake's argv capture point changed");
+    std::fs::write(&script, source.replace(old, &new)).unwrap();
+    (runner, dir, args_path)
+}
+
+fn permission_request(tool: &str, command: &str) -> String {
+    permission_request_input(tool, json!({"command": command}))
+}
+
+fn permission_request_input(tool: &str, input: Value) -> String {
+    let call = json!({"type":"assistant", "message":{"id":"message-1", "content":[
+        {"type":"tool_use", "id":"toolu-1", "name":tool, "input":input}
+    ]}});
+    let request = json!({
+        "type": "control_request", "request_id": "request-1",
+        "request": {"subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "toolu-1", "input": input}
+    });
+    let result = json!({"type":"user", "message":{"content":[
+        {"type":"tool_result", "tool_use_id":"toolu-1", "content":"synthetic provider output"}
+    ]}});
+    format!("emit({call}); emit({request}); emit({result});")
+}
+
+#[test]
+fn native_console_grant_keeps_aether_mcp_and_uses_host_permission_requests() {
+    let body = format!("init(['Bash', 'mcp__aether__echo']); {}; done('answer');",
+        permission_request("Bash", "echo test"));
+    let (runner, _dir, args_path) = fake_with_args(&body);
+    let access = crate::aether::native_console::Access::fixture(runner.workspace.clone(), true);
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let req = request(&config(), 20, Duration::from_secs(5));
+
+    let result = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session);
+
+    assert!(result.is_ok(), "a granted console request should complete: {result:?}");
+    assert!(access.used(), "the granted native permission request must be consumed");
+    let args: Vec<String> = serde_json::from_slice(&std::fs::read(args_path).unwrap()).unwrap();
+    let value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1)).map(String::as_str);
+    assert_eq!(value("--permission-prompts"), Some("host"));
+    assert_eq!(value("--permission-mode"), Some("manual"));
+    assert_eq!(value("--tools"), Some("Bash,Read"));
+    assert_eq!(value("--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(value("--settings"), Some(r#"{"permissions":{"ask":["Bash","Read"]}}"#));
+    assert!(args.iter().any(|arg| arg == "--mcp-config"), "the ordinary Aether MCP config stays loaded");
+    assert!(args.iter().any(|arg| arg == "mcp__aether"), "Aether tools remain available alongside the console");
+    assert!(!args.iter().any(|arg| arg.eq_ignore_ascii_case("bypassPermissions")), "native console access must not bypass Claude permission checks");
+}
+
+#[test]
+fn console_turn_never_resumes_or_persists_a_provider_session() {
+    let (runner, _dir, args_path) = fake_with_args("init(['Bash', 'mcp__aether__echo']); emit({type:'result', subtype:'success', is_error:false, result:'fresh console turn', session_id:'123e4567-e89b-12d3-a456-426614174000'});");
+    let mut session = NativeSession::new(Some("not-a-provider-session".into()));
+    session.console = Some(crate::aether::native_console::Access::fixture(runner.workspace.clone(), true));
+    let req = request(&config(), 20, Duration::from_secs(5));
+
+    let result = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session);
+
+    assert!(result.is_ok(), "a console turn ignores an unusable saved provider resume id");
+    assert!(session.observed().is_none(), "console provider identity is not persisted back into Aether's chat session");
+    let args: Vec<String> = serde_json::from_slice(&std::fs::read(args_path).unwrap()).unwrap();
+    assert!(!args.iter().any(|arg| arg == "--resume"), "a console grant always starts a fresh provider turn");
+    assert!(args.iter().any(|arg| arg == "--no-session-persistence"), "provider state is not persisted across console turns");
+}
+
+#[test]
+fn console_paths_are_canonical_and_platform_case_rules_do_not_escape_the_grant() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+    assert!(scoped_existing_path(&root, "Cargo.toml").is_some());
+    let outside = root.parent().unwrap();
+    assert!(scoped_existing_path(&root, outside.to_str().unwrap()).is_none());
+    #[cfg(windows)] {
+        let differently_cased = root.to_string_lossy().to_uppercase();
+        let actual = scoped_existing_path(&root, &differently_cased).expect("Windows path comparison is case-insensitive after canonicalization");
+        assert!(same_canonical_path(&actual, &root));
+    }
+}
+
+fn native_call(id: &str, tool: &str, input: Value) -> Value {
+    json!({"type":"assistant", "message":{"id":"message-1", "content":[
+        {"type":"tool_use", "id":id, "name":tool, "input":input}
+    ]}})
+}
+
+fn permission_for(id: &str, tool: &str, input: Value) -> Value {
+    json!({"type":"control_request", "request_id":"request-1", "request":{
+        "subtype":"can_use_tool", "tool_name":tool, "tool_use_id":id, "input":input
+    }})
+}
+
+#[test]
+fn native_console_permission_must_match_a_prior_exact_tool_use_once() {
+    let dir = Tmp::new();
+    let mut session = NativeSession::new(None);
+    session.console = Some(crate::aether::native_console::Access::fixture(dir.0.clone(), true));
+    let init = init(json!([{"name":"aether","status":"connected"}]), json!(["Bash", "Read", "mcp__aether__echo"]));
+    let request = line(permission_for("toolu-1", "Bash", json!({"command":"echo ok"})));
+
+    let mut stale = Stream::new(10, "test-model");
+    assert!(matches!(stale.feed_chat(&init, Some(&session)), Event::Ignore));
+    assert!(matches!(stale.feed_chat(&request, Some(&session)), Event::Fail(_)), "request without its assistant declaration is stale");
+
+    let mut mismatch = Stream::new(10, "test-model");
+    assert!(matches!(mismatch.feed_chat(&init, Some(&session)), Event::Ignore));
+    let declared = line(native_call("toolu-1", "Bash", json!({"command":"echo original"})));
+    assert!(matches!(mismatch.feed_chat(&declared, Some(&session)), Event::Progress));
+    assert!(matches!(mismatch.feed_chat(&request, Some(&session)), Event::Fail(_)), "host request input must exactly match the declaration");
+
+    let mut duplicate = Stream::new(10, "test-model");
+    assert!(matches!(duplicate.feed_chat(&init, Some(&session)), Event::Ignore));
+    assert!(matches!(duplicate.feed_chat(&declared, Some(&session)), Event::Progress));
+    assert!(matches!(duplicate.feed_chat(&line(permission_for("toolu-1", "Bash", json!({"command":"echo original"}))), Some(&session)), Event::Permission(_)));
+    assert!(matches!(duplicate.feed_chat(&line(permission_for("toolu-1", "Bash", json!({"command":"echo original"}))), Some(&session)), Event::Fail(_)), "the same request cannot be replayed");
+}
+
+#[test]
+fn native_console_rejects_unapproved_results_and_success_with_unanswered_native_calls() {
+    let dir = Tmp::new();
+    let mut session = NativeSession::new(None);
+    session.console = Some(crate::aether::native_console::Access::fixture(dir.0.clone(), true));
+    let init = init(json!([{"name":"aether","status":"connected"}]), json!(["Bash", "Read", "mcp__aether__echo"]));
+
+    let mut result = Stream::new(10, "test-model");
+    assert!(matches!(result.feed_chat(&init, Some(&session)), Event::Ignore));
+    let orphan = line(json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"unknown", "content":"not authorized"}]}}));
+    assert!(matches!(result.feed_chat(&orphan, Some(&session)), Event::Fail(_)), "a result without a tracked Aether or approved native call is not implicit authorization");
+
+    let mut unanswered = Stream::new(10, "test-model");
+    assert!(matches!(unanswered.feed_chat(&init, Some(&session)), Event::Ignore));
+    assert!(matches!(unanswered.feed_chat(&line(native_call("toolu-2", "Read", json!({"file_path":"README.md"}))), Some(&session)), Event::Progress));
+    assert!(matches!(unanswered.feed_chat(&line(json!({"type":"result", "subtype":"success", "is_error":false, "result":"answer"})), Some(&session)), Event::Fail(_)), "provider success cannot bypass a pending permission request");
+}
+
+#[test]
+fn native_console_refusal_does_not_accept_a_success_result_from_claude() {
+    let body = format!("init(['Bash', 'mcp__aether__echo']); {}; done('must not be accepted');",
+        permission_request("Bash", "echo denied"));
+    let (runner, _dir, _args_path) = fake_with_args(&body);
+    let access = crate::aether::native_console::Access::fixture(runner.workspace.clone(), false);
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let req = request(&config(), 20, Duration::from_secs(5));
+
+    let result = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session);
+
+    assert!(result.is_err(), "a denied host permission must fail closed, not accept the fake CLI's later result");
+    assert!(access.used(), "the refused native permission request must be recorded as used");
+}
+
+#[test]
+fn an_ungranted_native_tool_request_fails_closed_without_console_access() {
+    let body = format!("init(['Bash', 'mcp__aether__echo']); {}; done('must not be accepted');",
+        permission_request("Bash", "echo ungranted"));
+    let (runner, _dir, _args_path) = fake_with_args(&body);
+    let session = NativeSession::new(None);
+    let req = request(&config(), 20, Duration::from_secs(5));
+
+    let result = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session);
+
+    assert!(result.is_err(), "a native permission event cannot create console authority on its own");
+}
+
+#[test]
+fn native_console_permission_requests_reject_unknown_malformed_and_out_of_scope_calls() {
+    let dir = Tmp::new();
+    let access = crate::aether::native_console::Access::fixture(dir.0.join("workspace"), true);
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let mut stream = Stream::new(10, "test-model");
+    assert!(matches!(stream.feed_chat(&init(json!([{"name":"aether","status":"connected"}]),
+        json!(["Bash", "Read", "mcp__aether__echo"])), Some(&session)), Event::Ignore));
+    for request in [
+        json!({"type":"control_request", "request_id":"r1", "request":{"subtype":"other", "tool_name":"Bash", "tool_use_id":"u1", "input":{"command":"echo x"}}}),
+        json!({"type":"control_request", "request":{"subtype":"can_use_tool", "tool_name":"Bash", "tool_use_id":"u1", "input":{"command":"echo x"}}}),
+        json!({"type":"control_request", "request_id":"r1", "request":{"subtype":"can_use_tool", "tool_name":"Write", "tool_use_id":"u1", "input":{"path":"x"}}}),
+    ] {
+        let event = stream.feed_chat(&line(request), Some(&session));
+        assert!(matches!(event, Event::Fail(_)), "unknown or malformed permission must fail closed");
+    }
+
+    let (runner, _fake, _args_path) = fake_with_args(&format!(
+        "init(['Bash', 'mcp__aether__echo']); {}; done('must not be accepted');",
+        permission_request_input("Bash", json!({"command":"echo out of scope", "cwd": dir.0.to_string_lossy()}))));
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let req = request(&config(), 20, Duration::from_secs(5));
+    let result = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session);
+    assert!(result.is_err(), "a path outside the granted folder must not reach Claude's shell");
+    assert!(access.used(), "malformed and out-of-scope requests consume the one-shot access to prevent replay");
+}
 
 /// Waits (bounded) until the fake has started, so a loaded machine that boots node late does not eat the timing under test.
 fn wait_for_beat(beat: &std::path::Path) {
