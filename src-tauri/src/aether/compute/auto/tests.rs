@@ -226,6 +226,7 @@ impl Cloud {
             "agent_status" => match state {
                 "completed" => agent("ended", json!("completed"), json!(0)),
                 "failed" => agent("ended", json!("agent_failed"), json!(1)),
+                "failed_153" => agent("ended", json!("agent_failed"), json!(153)),
                 "quota" => agent("waiting", json!("quota"), json!(1)),
                 "lost" => agent("not_found", Value::Null, Value::Null),
                 "mismatch" => Err(("conflict", "attempt_identity_mismatch")),
@@ -678,6 +679,38 @@ fn finish_reads_a_burst_longer_than_one_poll_before_publishing_turn_end() {
     let seen = events.snapshot();
     assert_eq!(seen.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>(), ["p1", "p2", "p3"]);
     assert_eq!(seen.last().unwrap().kind, Kind::TurnEnd);
+}
+
+#[test]
+fn an_accepted_opencode_job_shows_steps_before_the_next_status_receipt() {
+    use crate::{model::{Agent, Kind}, store::EventStore};
+    let (cloud, mut db) = lab(VM);
+    cloud.caps.borrow_mut().push("agent_steps");
+    let plan = ask(&cloud, &mut db, &Work::agent(Some("opencode"), "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    assert_eq!(r.receipt.as_ref().unwrap()["state"], "accepted");
+    let events = EventStore::new(32);
+    let mut feed = live::Feed::with_steps(&events, &cloud.pc, true);
+    let calls = Cell::new(0u64);
+    let request = |_: &Path, machine: &Machine, body: &Value| {
+        assert_eq!(machine.id, "nube");
+        assert_eq!(body["op"], "agent_steps");
+        assert_eq!(body["run"], r.id());
+        assert_eq!(body["after"], calls.get());
+        let next = calls.get() + 1;
+        calls.set(next);
+        Ok(json!({"ok":true,"rid":body["rid"],"result":{
+            "steps":[{"kind":"says","text":format!("step {next}")}],"next":next,"more":false
+        }}))
+    };
+    let now = cloud.now.get();
+    for elapsed in [0, 1_999, 2_000] { feed.poll(&db, &r, &|| now + elapsed, &request); }
+    let seen = events.snapshot();
+    assert_eq!(calls.get(), 2);
+    assert_eq!(seen[0].kind, Kind::SessionStart);
+    assert!(seen.iter().all(|e| e.agent == Agent::Opencode && e.source.as_deref() == Some("cloud:OpenCode@nube")));
+    assert_eq!(seen.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>(), ["step 1", "step 2"]);
+    assert!(!seen.iter().any(|e| e.kind == Kind::TurnEnd));
 }
 
 #[test]

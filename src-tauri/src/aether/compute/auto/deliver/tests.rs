@@ -208,6 +208,40 @@ fn an_agent_without_changes_or_without_success_leaves_no_branch() {
     assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
 }
 
+#[test]
+fn an_observed_signal_and_the_provider_message_reach_chat_and_continuation_together() {
+    let (cloud, mut db) = lab(super::super::tests::VM);
+    *cloud.answer.borrow_mut() = "Aether: el proceso terminó por SIGXFSZ (señal de límite de tamaño por archivo). El proveedor se desconectó.";
+    let r = finish(&cloud, &mut db, &Work::agent(Some("codex"), "Revisa").unwrap(), "failed");
+    let report = tell(&cloud, &db, &r, false);
+    assert!(!report.ok && report.landed.is_none());
+    for text in [report.text.as_str(), report.output.as_deref().unwrap()] {
+        assert!(text.contains("SIGXFSZ") && text.contains("El proveedor se desconectó"), "{text}");
+        assert!(!text.contains("Código de salida: 153"), "{text}");
+    }
+}
+
+#[test]
+fn exit_153_reaches_chat_and_continuation_without_turning_a_clue_into_a_diagnosis() {
+    let (cloud, mut db) = lab(super::super::tests::VM);
+    *cloud.answer.borrow_mut() = "Voy a revisar el recorrido de la respuesta.";
+    let r = finish(&cloud, &mut db, &Work::agent(Some("codex"), "Revisa").unwrap(), "failed_153");
+    for error in [false, true] {
+        if error {
+            cloud.then(0, "failed");
+            *cloud.answer.borrow_mut() = "El proveedor se desconectó.";
+        }
+        let report = tell(&cloud, &db, &r, false);
+        assert!(!report.ok && report.landed.is_none());
+        for text in [report.text.as_str(), report.output.as_deref().unwrap()] {
+            assert!(text.contains(*cloud.answer.borrow()), "{text}");
+            assert!(text.contains("Código de salida: 153") && text.contains("SIGXFSZ"), "{text}");
+            assert!(text.contains("no confirma la causa") && !text.contains("64 MiB"), "{text}");
+        }
+    }
+    assert!(!tell(&cloud, &db, &r, true).text.contains("SIGXFSZ"));
+}
+
 /// A model that is not told promises to bring the reason later, and it never comes.
 #[test]
 fn a_reason_that_cannot_be_read_is_said_to_be_missing() {

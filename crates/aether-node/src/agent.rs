@@ -11,6 +11,7 @@ mod result;
 mod checkpoint;
 mod events;
 mod launch;
+mod overflow;
 mod preflight;
 mod programs;
 mod quota;
@@ -29,9 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -43,7 +44,19 @@ const MAX_AGENT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 /// The error output of the agent, next to its log. One that falls before its first event says why only here (`answer`).
 const ERRORS: &str = "agent.err";
+/// Keep only the private diagnostic suffix the answer reader can return.
+const STDERR_TAIL_BYTES: usize = 4 * 1024;
+// Only the supervisor writes this file. The child can print any bytes it likes on stderr.
+const SIGNAL: &str = "agent.signal";
+const FILE_SIZE_SIGNAL: &[u8] = b"SIGXFSZ";
+const SIGXFSZ_NOTE: &str = "\nAether: el proceso terminó por SIGXFSZ (señal de límite de tamaño por archivo).";
 const VERSION: u8 = 1;
+
+/// Older attempts have no separate evidence. Never infer a signal from 153 or provider text.
+fn observed_file_limit(dir: &Path, status: &StatusRecord) -> bool {
+    status.state == "ended" && status.reason.as_deref() == Some("agent_failed") && status.exit_code.is_none()
+        && read_private(&dir.join(SIGNAL), FILE_SIZE_SIGNAL.len()).is_ok_and(|bytes| bytes == FILE_SIZE_SIGNAL)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -726,8 +739,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Failures in this preparation block all prove that the agent process
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
-    let direct = programs::writes_directly(&spec.profile);
-    let prepared = (|| -> Result<(PathBuf, fs::File, fs::File, AgentProgram), String> {
+    let prepared = (|| -> Result<(launch::Logs, AgentProgram), String> {
         let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
         let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
@@ -738,17 +750,13 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
 
         // No shell, resume/session selector, account material, SSH agent or API
         // key inherited from the initiating client. Auth stays on the trusted VM.
-        let log_path = dir.join("agent.log");
-        let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(&log_path).map_err(|_| "agent log unavailable")?;
-        let errors = OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(dir.join(ERRORS)).map_err(|_| "agent log unavailable")?;
+        let logs = launch::Logs::create(&dir).map_err(|_| "agent log unavailable")?;
         // Validate the checkout and all mount paths before running the version probe.
         programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
-        Ok((log_path, log, errors, program))
+        Ok((logs, program))
     })();
-    let (log_path, log, errors, program) = match prepared {
+    let (logs, program) = match prepared {
         Ok(values) => values,
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
@@ -791,8 +799,9 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    command.stdin(Stdio::piped()).stderr(Stdio::from(errors));
-    let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
+    // Never let an agent inherit a capped regular file. Both streams are drained
+    // concurrently so neither a noisy stderr nor stdout can stall the other pipe.
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -800,17 +809,16 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
+    let Ok(drains) = launch::Drains::start(&mut child, logs) else {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        drop(guard);
+        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+    };
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
         budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref(), spec.repair)).is_ok()
-    });
-    // The channel closes when the last event is stored. A process the agent left behind can keep its output open, so
-    // the wait for it is bounded; the unit stops that process when this one returns.
-    let recorded = log.zip(child.stdout.take()).map(|(log, output)| {
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        thread::spawn(move || { let _ = programs::record(output, log, MAX_LOG_BYTES); drop(done); });
-        wait
     });
     drop(guard);
     let outcome = if delivered {
@@ -830,8 +838,11 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    if let Some(recorded) = recorded { let _ = recorded.recv_timeout(Duration::from_secs(10)); }
-    let verdict = programs::verdict(&spec.profile, exit.code(), &log_path);
+    // Both streams must have reached EOF and flushed before we use the final event as evidence.
+    if !drains.finish(Duration::from_secs(10), &exit) {
+        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+    }
+    let verdict = programs::verdict(&spec.profile, exit.code(), &dir.join("agent.log"));
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
     if latest.state == "running" {

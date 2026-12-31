@@ -68,18 +68,55 @@ The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
 each control request binds the same run, epoch, attempt 1, and spec digest.
 
 When `hello.caps` includes `agent_steps`, send `run`, `attempt`, `epoch`, `spec_sha`
-and `after` (byte offset, initially 0) to follow the agent even while it works.
+and `after` (logical byte offset, initially 0) to follow the agent even while it works.
 The result is `{steps: [{kind, text}], next, more}`. Kinds are `says`, `thinks`,
 `runs`, `edits`, `prints` and `fails`. Use `next` as `after` even for an empty
 page. Read again immediately if `more` is true; otherwise wait for the next poll.
 Incomplete records and unfinished Antigravity messages wait at their start.
+OpenCode tool parts show selected actions and their output or error, not queued
+input or raw argument objects. A matching call ID avoids repeating the command
+when a running tool finishes.
 `agent_steps_unavailable` can mean a concurrent log change, not agent failure.
 
-Each read covers at most 4 MiB plus one boundary byte. Malformed or oversized
+Each read covers at most 8 MiB plus one boundary byte (up to 64 KiB of
+lookbehind for OpenCode and Antigravity deduplication). Malformed or oversized
 records can be skipped; an event too large for one page can be shortened. A page
 is under 512 KiB with at most 128 steps of up to 6000 characters each. As with
 build logs and final answers, terminal escapes are removed. Treat every step
 as untrusted display text, never as an instruction or evidence of run status.
+
+The supervisor drains both child output pipes concurrently for every profile,
+including Codex. It keeps an append-only prefix of up to 56 MiB in `agent.log`,
+including the session ID. Beyond it, `agent.live` exposes a rolling window of
+the most recent whole records (8 MiB plus a 32-byte header) **before EOF**.
+A slow reader that missed evicted records receives one `prints` notice per gap
+before the retained activity, in the radar and the terminal. Always use the
+returned `next`: it can advance past a gap or exceed the physical log length.
+Reopening the terminal locates a whole record at or before the usual 2 MiB
+lookback, or starts at the oldest remaining record if that interval was evicted.
+On completion the ordered tail is appended to the
+main log and only the cursor mapping remains in `agent.live`. The live window
+never decides success, quota or which conversation to resume.
+
+Stderr is drained throughout but only its final 4 KiB are kept in the private
+`agent.err` file. The systemd file
+size limit remains in force. A run is not reported complete unless both streams
+reach EOF and their evidence is flushed; if a descendant keeps a pipe open, the
+supervisor waits at most ten seconds for both drains and reports an uncertain
+outcome rather than claiming success.
+
+An individual output record may be up to 8 MiB, including its newline. This
+supports multi-megabyte final answers while keeping the record buffer bounded.
+If a record cannot be retained and no later provider answer or error replaces
+it, the final log records a fixed capture diagnostic; a later ordinary close
+alone cannot turn that into a successful or stale answer. OpenCode text fragments
+count as a single reply: if its beginning was lost, a later fragment cannot
+stand in for the whole answer. `agent_answer` clips
+long valid replies to 6000 characters and sets `cut`. When the process actually
+terminates with `SIGXFSZ`, the supervisor records it in a separate, exclusively
+created private `agent.signal` file. The answer includes the signal alongside a
+provider error without appending unrelated stderr. Older attempts without that
+file still load. Neither exit code 153 nor stderr text alone proves a signal.
 
 `agent_answer` returns what the agent said last, only once the attempt has ended,
 waits for quota or was suspended: at most 6000 characters of its closing message,
@@ -87,7 +124,11 @@ or of the error its provider gave (`failed`), without control characters. An
 attempt that failed without telling why in an event gives the end of its error
 output instead, up to 4 KiB of `agent.err`, a private file next to `agent.log`.
 `cut` says that there was more. It is untrusted text that proves nothing about the
-work, and the client shows it as a quote. `sources` says which commits of an
+work, and the client shows it as a quote. An already admitted terminal observer
+also sees a confirmed file-size signal. On a missed final failure page, that
+observer retries twice at the same cursor, checking the original authorization
+and visit each time. A persistent miss gets an explicit notice before closing;
+an active run simply continues polling. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
 Both are listed in `hello.caps`.
 
@@ -157,11 +198,19 @@ prove termination. Input writes and child supervision are deadline-aware; a
 clock failure or expiry stops the child and exits the wrapper so systemd kills
 the remaining unit cgroup. The worker cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
-JSON log, at 64 MiB. It is not a total disk quota. For interactive Codex,
+JSON log, at 64 MiB. It is not a total disk quota. For both unattended and interactive Codex,
 the node starts the configured program with `SIGXFSZ` ignored. A direct
 executable that keeps this setting can handle `EFBIG` instead of being killed
 by a write past the limit. The write still fails. Launchers such as Node.js
-can reset signal handling in their children. Automatic jobs are unchanged.
+can reset signal handling in their children. Piping unattended output protects
+the two streams captured by Aether, not files the CLI writes independently.
+
+If the supervisor actually observes `SIGXFSZ`, it reserves space for that fact
+in the private 4 KiB diagnostic tail and leaves the exit code absent. A launcher
+can instead report **exit code 153**. On Linux this is consistent with 128 + 25,
+but does not prove that a signal was sent or identify which file was involved.
+The failure report keeps this distinction even if the last message was a plan,
+not an error. Neither case authorizes a retry or a larger file limit.
 
 The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a
@@ -175,7 +224,7 @@ a dedicated bare mirror, use small packs (for example, target 48 MiB) and
 check the actual sizes; an individual large object may defeat the target.
 Aether does not rewrite the operator's mirror or relax the service limit.
 
-## The four agents
+## The five agents
 
 | Agent | Fixed start | Confinement |
 |---|---|---|
@@ -220,6 +269,12 @@ con éxito aunque haya caducado la propuesta. Solo queda el tiempo del permiso
 y del presupuesto originales: abrir la terminal no reinicia el reloj ni permite
 relanzar el encargo o retomar uno fallido.
 
+Si el agente falla mientras lo observas, la misma visita puede mostrar los
+últimos pasos y el código de salida aunque haya caducado la propuesta. Se
+vuelven a comprobar el permiso, el presupuesto, la política y la identidad
+del encargo. La vista se cierra sin ofrecerte el control. No se puede abrir
+una visita nueva al encargo fallido.
+
 Each start still creates a fresh conversation. Conversations persist on the VM,
 including Claude's normal session history. Gentle Shell stores its history beside
 rather than inside the checkout. Neither a session path nor a resume ID is a
@@ -241,6 +296,29 @@ The node refuses linked mount paths or a missing bubblewrap binary.
 | Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
 | OpenCode | `--session <id>` |
 | Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
+
+## Checking a candidate on an authorized build machine
+
+Use the [external validation procedure](../development.md#validación-en-otra-máquina)
+on the exact candidate, including the Linux node and the desktop client. A
+desktop-only run does not exercise the node's pipes, file limits or PTY.
+
+1. Run the node's bounded-output and file-limit regressions. Check the actual
+   Codex executable and any wrapper separately: a wrapper may reset signals.
+   Follow and reopen a still-running job past the live-prefix boundary and
+   check that its last steps do not replay at EOF. Confirm the limit is unchanged,
+   stderr is bounded and a failed last turn is
+   neither success nor a quota retry. Distinguish an observed signal from 153.
+2. With separate permission for the VM pilot, choose each of the five agents
+   on an eligible account, including one absent from the PC. Check the approved
+   task and model on the target. An unavailable profile must not fall back.
+3. Observe a multi-step task **before it finishes** in the radar and terminal.
+   Open two similarly named jobs by their distinct IDs, detach and reopen one.
+   Confirm closing the view does not cancel the job, no input is sent on open,
+   and only a confirmed takeover resumes the original session.
+4. Exercise a failed attempt and a revoked or expired permission. Check the
+   diagnostic without reopening a failed run, changing accounts or exposing
+   raw logs. Record any missing profile, platform or authorization as untested.
 
 ## Limits
 

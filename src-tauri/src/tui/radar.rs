@@ -211,18 +211,31 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
     radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
+<<<<<<< HEAD
+/// Display and direct opening use the same identity, not a nickname or a shortened run.
+/// This is only a selection: Compute checks it against the approved record before opening.
+pub(super) fn cloud_identity<'a>(id: &'a str, source: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let run = id.strip_prefix("cloud-")?;
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
+    let (name, machine) = source.strip_prefix("cloud:")?.split_once('@')?;
+    if !aether_run::agent::profiles().any(|id| aether_run::agent::profile_name(id) == Some(name))
+        || !(1..=32).contains(&machine.len())
+        || !machine.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') { return None; }
+    Some((run, name, machine))
+}
+
 /// Only accept a run and destination from the cloud adapter. Resolve its display
 /// name against the same catalog the node uses, including OpenCode and Gentle Shell.
 fn cloud_profile(id: &str, name: &str, machine: &str) -> Option<&'static str> {
     let run = id.strip_prefix("cloud-")?;
-    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
     if !(1..=32).contains(&machine.len())
         || !machine.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') { return None; }
     aether_run::agent::profiles().find(|profile| aether_run::agent::profile_name(profile) == Some(name))
 }
 
 pub(super) fn cloud_session(row: &SessionRow) -> Option<(&'static str, String)> {
-    let (name, machine) = row.source.as_deref()?.strip_prefix("cloud:")?.split_once('@')?;
+    let (_, name, machine) = cloud_identity(&row.id, row.source.as_deref()?)?;
     Some((cloud_profile(&row.id, name, machine)?, format!("{name} @{machine}")))
 }
 

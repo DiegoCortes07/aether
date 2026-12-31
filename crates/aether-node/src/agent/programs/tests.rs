@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::{AgentPolicy, ProjectPolicy};
+use crate::agent::{AgentPolicy, ProjectPolicy, MAX_LOG_BYTES};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
 const OPENCODE_ID: &str = "ses_0123456789abcdef0123456789abcdef";
@@ -412,24 +412,37 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
 }
 
 #[test]
-fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
-    use std::os::unix::process::CommandExt;
+fn unattended_codex_can_recover_from_a_full_file_without_extending_it() {
+    codex_at_file_limit(false);
+}
 
+#[test]
+fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
     // As for containment itself, execution requires a host permitting user namespaces.
     if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
         .status().is_ok_and(|s| s.success()) {
         eprintln!("bubblewrap unavailable: cannot exercise interactive Codex");
         return;
     }
-    let state = scratch("fsize");
+    codex_at_file_limit(true);
+}
+
+fn codex_at_file_limit(tty: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let state = scratch(if tty { "tty-fsize" } else { "exec-fsize" });
     let checkout = scratch_in(&state, "checkout");
     let path = checkout.join("codex");
     fs::write(&path, b"#!/bin/sh\nif printf x 2>/dev/null >> full; then exit 2; fi\nprintf continued\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let full = checkout.join("full");
     fs::write(&full, b"1234").unwrap();
-    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, None, None, &state, &checkout,
-        "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
+    let program = AgentProgram { path, ..program() };
+    let mut cmd = if tty {
+        interactive("codex", &program, None, None, &state, &checkout, "01940baa-b63a-724a-81a1-3ea5267d0ff0")
+    } else {
+        command("codex", &program, None, None, &state, &checkout)
+    }.unwrap();
     unsafe {
         cmd.pre_exec(|| {
             let limit = libc::rlimit { rlim_cur: 4, rlim_max: 4 };
@@ -502,12 +515,14 @@ fn an_agent_succeeds_only_when_its_last_event_says_so() {
 
 #[test]
 fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
+    let folder = scratch("session-log");
+    let live = || fs::File::create(folder.join(overflow::NAME)).unwrap();
     let mut events = vec![json!({"type":"session"}), json!({"type":"message_update","text":"partial"}), json!({"type":"agent_end","messages":["all"]})];
     events.extend((0..50).map(|n| json!({"type":"tool_execution_end","n":n,"text":"x".repeat(100)})));
     events.push(json!({"type":"agent_settled","aborted":false}));
     let sent: String = events.iter().map(|event| format!("{event}\n")).collect();
     let mut kept = Vec::new();
-    record(sent.as_bytes(), &mut kept, 2_000).unwrap();
+    record(sent.as_bytes(), &mut kept, 2_000, &live()).unwrap();
     assert!(kept.len() <= 2_000);
     let kept = String::from_utf8(kept).unwrap();
     assert!(kept.starts_with("{\"type\":\"session\"}") && kept.ends_with("{\"aborted\":false,\"type\":\"agent_settled\"}\n"), "{kept}");
@@ -515,8 +530,145 @@ fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
 
     let mut kept = Vec::new();
     let oversized = [vec![b'x'; MAX_LINE as usize + 10], b"\n{\"type\":\"result\"}\n".to_vec()].concat();
-    record(oversized.as_slice(), &mut kept, MAX_LINE * 2).unwrap();
+    record(oversized.as_slice(), &mut kept, MAX_LINE * 2, &live()).unwrap();
     assert_eq!(kept, b"{\"type\":\"result\"}\n");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_full_log_keeps_the_first_session_and_the_actual_last_records_not_an_earlier_error() {
+    let folder = scratch("full-agent-log");
+    let path = folder.join("agent.log");
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let started = json!({"type":"thread.started","thread_id":id});
+    let noisy = json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x".repeat(180)}});
+    let old = json!({"type":"error","code":"quota_exceeded"});
+    let answer = json!({"type":"item.completed","item":{"type":"agent_message","text":"done"}});
+    let prefix = format!("{started}\n{}", format!("{noisy}\n{old}\n").repeat(100));
+    for (end, code, expected) in [
+        (json!({"type":"turn.completed"}), 0, Verdict::Completed),
+        (json!({"type":"turn.failed","error":{"code":"quota_exceeded"}}), 1, Verdict::Quota),
+        (json!({"type":"turn.failed","error":{"message":"network unavailable"}}), 1, Verdict::Failed),
+    ] {
+        let input = format!("{prefix}{answer}\n{end}\n");
+        let mut kept = Vec::new();
+        let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+        record(input.as_bytes(), &mut kept, 1024, &live).unwrap();
+        assert!(kept.len() <= 1024 && kept.ends_with(format!("{answer}\n{end}\n").as_bytes()));
+        assert!(kept.split(|b| *b == b'\n').filter(|line| !line.is_empty()).all(|line| serde_json::from_slice::<Value>(line).is_ok()));
+        fs::write(&path, kept).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(session(PROFILE_CODEX, &path).unwrap(), id);
+        assert_eq!(verdict(PROFILE_CODEX, Some(code), &path), expected);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn five_mib_final_message_survives_a_following_completion_for_verdict_and_answer() {
+    let folder = scratch("five-mib-answer");
+    let final_message = format!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}\n", "x".repeat(5 * 1024 * 1024));
+    let input = format!("{final_message}{{\"type\":\"turn.completed\"}}\n");
+    let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+    let mut kept = Vec::new();
+    record(input.as_bytes(), &mut kept, MAX_LOG_BYTES, &live).unwrap();
+    assert!(kept.ends_with(b"{\"type\":\"turn.completed\"}\n"));
+    let path = folder.join("agent.log");
+    fs::write(&path, kept).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(verdict(PROFILE_CODEX, Some(0), &path), Verdict::Completed);
+    let tail = quota::final_tail(&path).unwrap();
+    assert!(tail.windows(b"item.completed".len()).any(|w| w == b"item.completed"));
+    let Some((reply, failed)) = crate::agent::answer::last_words(PROFILE_CODEX, &tail) else { panic!("final answer was not recoverable") };
+    assert!(!failed && reply.len() == 5 * 1024 * 1024);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_close_cannot_silently_push_a_full_size_reply_out_of_the_answer_window() {
+    let folder = scratch("reply-evicted-at-close");
+    let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+    let mut input = b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"".to_vec();
+    let end = b"\"}}\n";
+    input.resize(MAX_LINE as usize - end.len(), b'x');
+    input.extend_from_slice(end);
+    input.extend_from_slice(b"{\"type\":\"turn.completed\"}"); // provider exited without the last newline
+    let mut kept = Vec::new();
+    record(&input[..], &mut kept, MAX_LOG_BYTES, &live).unwrap();
+    assert!(kept.ends_with(CAPTURE_ERROR));
+    let path = folder.join("agent.log");
+    fs::write(&path, &kept).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(verdict(PROFILE_CODEX, Some(0), &path), Verdict::Failed);
+    assert_eq!(final_capture_diagnostic(&quota::final_tail(&path).unwrap()), Some(CAPTURE_ERROR_TEXT));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn opencode_cannot_report_a_retained_suffix_as_a_complete_reply() {
+    let folder = scratch("opencode-fragment-window");
+    let path = folder.join("agent.log");
+    let fragment = |text: String| format!("{}\n", json!({"type":"text","part":{"type":"text","text":text}}));
+    let stop = b"{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}\n";
+    let five_mib = 5 * 1024 * 1024;
+    for (first, second) in [(five_mib, five_mib), (MAX_LINE as usize, 3), (2, 3)] {
+        let left = fragment("a".repeat(first));
+        let right = fragment("b".repeat(second));
+        let input = left.as_bytes().chain(right.as_bytes()).chain(&stop[..]);
+        let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+        let mut kept = Vec::new();
+        record(input, &mut kept, MAX_LINE * 2, &live).unwrap();
+        fs::write(&path, kept).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let tail = quota::final_tail(&path).unwrap();
+        let answer = crate::agent::answer::last_words(PROFILE_OPENCODE, &tail);
+        if first == 2 {
+            assert_eq!(verdict(PROFILE_OPENCODE, Some(0), &path), Verdict::Completed);
+            assert_eq!(answer, Some(("aabbb".into(), false)));
+        } else {
+            assert_eq!(verdict(PROFILE_OPENCODE, Some(0), &path), Verdict::Failed);
+            assert_eq!(answer, Some((CAPTURE_ERROR_TEXT.into(), true)));
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn an_unretainable_record_is_diagnostic_unless_a_real_final_answer_follows_it() {
+    let folder = scratch("unretainable-answer");
+    let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+    let huge_tool = format!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"aggregated_output\":\"{}\"}}}}\n", "x".repeat(overflow::CAPACITY as usize));
+    let good = format!("{}{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"fresh answer\"}}}}\n{{\"type\":\"turn.completed\"}}\n", huge_tool);
+    let mut kept = Vec::new();
+    record(good.as_bytes(), &mut kept, MAX_LOG_BYTES, &live).unwrap();
+    assert!(!String::from_utf8_lossy(&kept).contains("aether.capture_error"));
+    let path = folder.join("agent.log");
+    fs::write(&path, &kept).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(verdict(PROFILE_CODEX, Some(0), &path), Verdict::Completed);
+
+    let final_unretainable = format!("{{\"type\":\"turn.failed\",\"error\":{{\"code\":\"quota_exceeded\"}}}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}\n{{\"type\":\"turn.completed\"}}\n", "x".repeat(overflow::CAPACITY as usize));
+    let mut kept = Vec::new();
+    record(final_unretainable.as_bytes(), &mut kept, MAX_LOG_BYTES, &live).unwrap();
+    assert!(String::from_utf8_lossy(&kept).ends_with("aether.capture_error\",\"reason\":\"provider_record_unretainable\"}\n"));
+    fs::write(&path, kept).unwrap();
+    assert_eq!(verdict(PROFILE_CODEX, Some(0), &path), Verdict::Failed);
+    assert_eq!(verdict(PROFILE_CODEX, Some(1), &path), Verdict::Failed, "an older quota is not authoritative after an unretainable final response");
+    let tail = quota::final_tail(&path).unwrap();
+    assert_eq!(crate::agent::answer::last_words(PROFILE_CODEX, &tail), Some((CAPTURE_ERROR_TEXT.into(), true)));
+    let no_reply = format!("{final_unretainable}{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\" \"}}}}\n");
+    let mut kept = Vec::new();
+    record(no_reply.as_bytes(), &mut kept, MAX_LOG_BYTES, &live).unwrap();
+    assert!(kept.ends_with(CAPTURE_ERROR), "a blank event is not a recovered answer");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn stderr_capture_drains_all_input_and_keeps_only_the_private_tail() {
+    let input = format!("{}last useful error", "x".repeat(STDERR_TAIL_BYTES * 3));
+    let kept = capture_stderr(input.as_bytes()).unwrap();
+    assert_eq!(kept.len(), STDERR_TAIL_BYTES);
+    assert!(String::from_utf8(kept).unwrap().ends_with("last useful error"));
 }
 
 #[test]

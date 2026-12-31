@@ -702,6 +702,8 @@ pub(super) struct Picker {
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
+    /// VM-only profile choices; never mixed into the host-local ranked tabs.
+    cloud_tabs: Vec<crate::aether::LaunchSelection>,
     tab: usize,
     /// What the agent of a launch choice is for (`LaunchSelection::task`), said above its rows.
     purpose: String,
@@ -766,7 +768,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, chosen_location: Location::Local, after_location: None, guest: String::new(), cloud_available: false, cloud_note: None, tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, location_step: false, chosen_location: Location::Local, after_location: None, guest: String::new(), cloud_available: false, cloud_note: None, tabs: Vec::new(), cloud_tabs: Vec::new(), tab: 0, purpose: String::new(), facts: Default::default(), told: Cell::new(false), settles: None, choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -808,6 +810,7 @@ impl Picker {
     /// With agent tabs (`LaunchSelection::tabs`) it opens on the request's own agent, its tab among the others.
     pub(super) fn for_launch(mut view: crate::aether::LaunchSelection) -> Self {
         let tabs = std::mem::take(&mut view.tabs);
+        let cloud_tabs = std::mem::take(&mut view.cloud_tabs);
         let tab = tabs.iter().position(|t| t.program == view.program).unwrap_or(0);
         let purpose = view.task.clone();
         let mut facts = std::mem::take(&mut view.facts);
@@ -815,6 +818,7 @@ impl Picker {
         if tabs.is_empty() { facts.queued.retain(|queued| queued.follows.as_deref().is_none_or(|program| program == view.program)); }
         let mut picker = Self::launch_choice(view);
         picker.tabs = tabs;
+        picker.cloud_tabs = cloud_tabs;
         picker.tab = tab;
         picker.purpose = purpose;
         picker.facts = facts;
@@ -919,6 +923,7 @@ impl Picker {
         next.purpose = std::mem::take(&mut self.purpose);
         next.facts = std::mem::take(&mut self.facts);
         next.settles = self.settles;
+        next.cloud_tabs = std::mem::take(&mut self.cloud_tabs);
         next.tabs = tabs;
         next.tab = tab;
         *self = next;
@@ -952,16 +957,23 @@ impl Picker {
         let opencode = view.program == crate::terminal::protocol::PROGRAM_OPENCODE;
         let mut models = view.models;
         let has_models = !models.is_empty();
-        if opencode { models.insert(0, String::new()); }
+        if opencode || view.cloud_default {
+            models.insert(0, String::new());
+            // EffortChoice indexes levels by the displayed model row, including the default.
+            view.efforts.insert(0, Vec::new());
+        }
         let filter = Filter::families(engine, &models, recommended);
         let rows: Vec<_> = models.into_iter().map(|id| {
+            if view.cloud_default && id.is_empty() { return ModelRow::plain("", "Usar configuración de la VM"); }
             if opencode && id.is_empty() { return ModelRow::plain("", "Sin elegir modelo"); }
             let place = view.places.iter().find(|(model, _)| *model == id).map(|(_, place)| *place);
             ModelRow { place, ..ModelRow::launched(engine, brand, &id, recommended == Some(id.as_str())) }
         }).collect();
         // Keep "Sin elegir modelo" available, but start on a valid recommendation when one exists.
         let cursor = [view.preferred.as_deref(), recommended].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
-        let notice = if !view.catalog_available {
+        let notice = if view.cloud_default {
+            None
+        } else if !view.catalog_available {
             Some("Catálogo no disponible para este agente.")
         } else if !has_models {
             Some("No hay modelos disponibles para este agente.")
@@ -1036,6 +1048,21 @@ impl Picker {
         if self.location_step {
             self.chosen_location = if name == place::VM { Location::VirtualMachine } else { Location::Local };
             self.location_step = false;
+            if self.chosen_location == Location::VirtualMachine && !self.cloud_tabs.is_empty() {
+                let tabs = std::mem::take(&mut self.cloud_tabs);
+                let tab = tabs.iter().position(|view| view.program == self.guest).unwrap_or(0);
+                let mut next = Self::launch_choice(tabs[tab].clone());
+                next.tabs = tabs;
+                next.tab = tab;
+                next.purpose = std::mem::take(&mut self.purpose);
+                next.facts = std::mem::take(&mut self.facts);
+                next.settles = self.settles;
+                next.chosen_location = Location::VirtualMachine;
+                next.location_step = false;
+                next.models = next.after_location.take();
+                *self = next;
+                return None;
+            }
             self.models = self.after_location.take();
             self.notice = None;
             return None;

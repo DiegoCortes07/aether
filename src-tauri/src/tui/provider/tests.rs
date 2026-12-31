@@ -1803,6 +1803,64 @@ fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and
     assert!(codex_launched.rest.is_some());
 }
 
+#[test]
+fn vm_only_profiles_are_offered_after_location_without_adding_them_to_local_tabs_or_requiring_a_pc_catalog() {
+    let mut view = crate::aether::LaunchSelection {
+        id: "vm-only-agents".into(), program: "claude".into(), cloud_available: true,
+        models: vec!["claude-opus-5-5".into()], catalog_available: true,
+        tabs: vec![crate::aether::LaunchSelection { program: "claude".into(), ..Default::default() }],
+        cloud_tabs: ["codex", "claude", "agy", "opencode", "gentle-shell"].into_iter().map(|program| crate::aether::LaunchSelection {
+            id: "vm-only-agents".into(), program: program.into(), cloud_available: true, cloud_default: true,
+            catalog_available: false, ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    assert_eq!(view.tabs.iter().map(|tab| tab.program.as_str()).collect::<Vec<_>>(), ["claude"]);
+    let mut picker = Picker::for_launch(view.clone());
+    picker.step(Dir::Down);
+    assert_eq!(picker.launch_enter(), None);
+    assert_eq!(picker.chosen_location(), Location::VirtualMachine);
+    assert_eq!(picker.launch_program(), Some("claude"));
+    assert!(drawn(100, 30, &picker).0.join("\n").contains("Usar configuración de la VM"));
+    assert_eq!(picker.launch_enter(), Some(Launch { model: String::new(), rest: None, program: Some("claude".into()), location: Location::VirtualMachine }));
+    assert!(picker.switch_tab(true));
+    assert_eq!(picker.launch_program(), Some("agy"));
+    assert_eq!(picker.chosen_location(), Location::VirtualMachine);
+    view.cloud_available = false;
+    let local = Picker::for_launch(view);
+    assert_eq!(local.launch_program(), Some("claude"));
+    assert!(!local.location_step);
+}
+
+#[test]
+fn vm_tabs_survive_switching_at_the_location_step_and_keep_efforts_aligned() {
+    let mut view = placed_view();
+    let vm = crate::aether::LaunchSelection {
+        id: view.id.clone(), program: "codex".into(), cloud_available: true, cloud_default: true,
+        catalog_available: true, models: vec!["gpt-6.2-astra".into()], efforts: vec![vec!["high".into()]],
+        ..Default::default()
+    };
+    view.cloud_tabs = vec![vm, crate::aether::LaunchSelection {
+        id: view.id.clone(), program: "opencode".into(), cloud_available: true, cloud_default: true, ..Default::default()
+    }];
+    let mut p = Picker::for_launch(view);
+    assert!(p.switch_tab(false)); // Codex on the PC side.
+    p.step(Dir::Down);
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(p.launch_program(), Some("codex"));
+    assert_eq!(p.launch_model(), Some(""));
+    p.step(Dir::Down);
+    assert_eq!(p.launch_model(), Some("gpt-6.2-astra"));
+    assert_eq!(p.launch_enter(), None, "the explicit first model, not the VM default row, owns its levels");
+    let launch = p.launch_enter().unwrap();
+    assert_eq!(launch.location, Location::VirtualMachine);
+    assert_eq!(launch.model, "gpt-6.2-astra");
+    assert!(launch.rest.is_some());
+    assert!(p.switch_tab(true));
+    assert_eq!(p.launch_program(), Some("opencode"));
+    assert_eq!(p.chosen_location(), Location::VirtualMachine);
+}
+
 /// A launch that the virtual machine can take too: Claude Code first, then Gentle Shell and Codex.
 fn placed_view() -> crate::aether::LaunchSelection {
     let mut view = tabbed_view();

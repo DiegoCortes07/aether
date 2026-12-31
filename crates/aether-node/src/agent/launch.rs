@@ -4,7 +4,66 @@
 #[cfg(test)]
 mod tests;
 
-use super::{write_status, AgentNode, AgentPolicy};
+use super::{overflow, programs, write_status, AgentNode, AgentPolicy, ERRORS, FILE_SIZE_SIGNAL, MAX_LOG_BYTES,
+    SIGNAL, SIGXFSZ_NOTE, STDERR_TAIL_BYTES};
+use std::{fs::File, io, process::{Child, ExitStatus}, sync::mpsc, thread, time::{Duration, Instant}};
+
+/// Open all outputs exclusively under the original attempt before spawning. No path is reopened to write.
+pub(super) struct Logs { events: File, errors: File, signal: File, live: File }
+
+impl Logs {
+    pub(super) fn create(dir: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let create = |name: &str| std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join(name));
+        Ok(Self { events: create("agent.log")?, errors: create(ERRORS)?, signal: create(SIGNAL)?, live: create(overflow::NAME)? })
+    }
+}
+
+/// One completion per pipe. Never join a reader unconditionally: a descendant may still have the write end.
+pub(super) struct Drains {
+    events: mpsc::Receiver<io::Result<()>>,
+    stderr: mpsc::Receiver<io::Result<Vec<u8>>>,
+    errors: File,
+    signal: File,
+}
+
+impl Drains {
+    pub(super) fn start(child: &mut Child, logs: Logs) -> io::Result<Self> {
+        let Logs { events: log, live, errors, signal } = logs;
+        let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let stderr = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let (recorded, events) = mpsc::channel();
+        let (captured, tail) = mpsc::channel();
+        thread::Builder::new().name("agent-events".into()).spawn(move || {
+            let _ = recorded.send(programs::record(output, log, MAX_LOG_BYTES, &live));
+        })?;
+        thread::Builder::new().name("agent-errors".into()).spawn(move || {
+            let _ = captured.send(programs::capture_stderr(stderr));
+        })?;
+        Ok(Self { events, stderr: tail, errors, signal })
+    }
+
+    pub(super) fn finish(self, timeout: Duration, exit: &ExitStatus) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(Ok(tail)) = self.stderr.recv_timeout(timeout) else { return false };
+        if write_errors(self.errors, self.signal, &tail, exit).is_err() { return false; }
+        matches!(self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())), Ok(Ok(())))
+    }
+}
+
+/// Keep the human-readable tail, but record the observed cause separately from provider bytes.
+fn write_errors(mut file: impl io::Write, mut signal: impl io::Write, tail: &[u8], exit: &ExitStatus) -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let note = if exit.signal() == Some(libc::SIGXFSZ) {
+        signal.write_all(FILE_SIZE_SIGNAL)?;
+        signal.flush()?;
+        SIGXFSZ_NOTE
+    } else { "" };
+    let skip = tail.len().saturating_sub(STDERR_TAIL_BYTES - note.len());
+    file.write_all(&tail[skip..])?;
+    file.write_all(note.as_bytes())?;
+    file.flush()
+}
 
 /// The longest handoff in the JSON message of Antigravity, where each character takes two at most, with the fixed text
 /// around it.

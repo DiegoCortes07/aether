@@ -68,29 +68,105 @@ fn eligible(status: &StatusRecord) -> bool {
         (status.state == "ended" && status.reason.as_deref() == Some("completed")))
 }
 
-/// Canonical input and ISIG still belong to the SSH terminal. Ctrl+C stops only this view.
-fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
-    let log = node.run_dir(run, 1).join("agent.log");
-    let mut cursor = fs::symlink_metadata(&log).map_or(0, |m| m.len().saturating_sub(2 * 1024 * 1024));
-    let mut last = String::new();
-    let mut out = io::stdout();
-    let closed = |_| "viewer closed";
-    loop {
-        let (status, spec) = node.checked_terminal(run, digest)?;
-        if status.state != "accepted" && !eligible(&status) { return Ok(None); }
+#[derive(Default)]
+struct Viewer { cursor: u64, observed: Option<u64> }
+
+enum Frame { More, Listen { changed: bool }, Close }
+
+const PAGE_RETRIES: usize = 2;
+
+/// A running observer has another poll. A failed one is about to close, so give the
+/// final page two more chances. Authorization failures are never display misses.
+fn read_failed_page(
+    cursor: u64,
+    mut revalidate: impl FnMut() -> Result<(), String>,
+    mut read: impl FnMut(u64) -> Result<view::Page, String>,
+) -> Result<Option<view::Page>, String>
+{
+    let mut page = read(cursor);
+    for retry in 1..=PAGE_RETRIES {
+        if page.is_ok() { break; }
+        thread::sleep(Duration::from_millis(25 * retry as u64));
+        revalidate()?;
+        page = read(cursor);
+    }
+    Ok(page.ok())
+}
+
+impl Viewer {
+    fn observed_failure(&self, status: &StatusRecord) -> bool {
+        self.observed == Some(status.visit) && status.state == "ended" && status.reason.as_deref() == Some("agent_failed")
+    }
+
+    fn refresh(&mut self, node: &AgentNode, run: &str, digest: &str, out: impl Write)
+        -> Result<(StatusRecord, AgentSpec, Frame), String>
+    {
+        let (status, spec) = node.checked_watch(run, digest, self.observed)?;
+        let read = |after| view::read(node, run, 1, 1, digest, after);
+        let frame = if self.observed_failure(&status) {
+            let page = read_failed_page(self.cursor, || {
+                let (latest, _) = node.checked_watch(run, digest, self.observed)?;
+                if !self.observed_failure(&latest) { return Err("visit changed".into()); }
+                Ok(())
+            }, read)?;
+            let file_limit = observed_file_limit(&node.run_dir(run, 1), &status);
+            self.show(&status, file_limit, out, |_| page)
+        } else {
+            self.show(&status, false, out, |after| read(after).ok())
+        }.map_err(|_| "viewer closed")?;
+        Ok((status, spec, frame))
+    }
+
+    /// Called only after the terminal authorization check. An existing observer can see
+    /// the last failed page, but a failed attempt never opens a view or accepts input.
+    fn show(&mut self, status: &StatusRecord, file_limit: bool, mut out: impl Write, read: impl FnOnce(u64) -> Option<view::Page>)
+        -> io::Result<Frame>
+    {
+        let failed = self.observed_failure(status);
+        if status.state != "accepted" && !eligible(status) && !failed { return Ok(Frame::Close); }
+        self.observed = Some(status.visit);
         let mut changed = false;
-        if let Ok(page) = view::read(node, run, 1, 1, digest, cursor) {
-            cursor = page.next;
+        if let Some(page) = read(self.cursor) {
+            self.cursor = page.next;
             for step in page.steps {
                 let tag = match step.kind {
                     "says" => "dice", "thinks" => "piensa", "runs" => "ejecuta", "edits" => "edita",
                     "fails" => "error", _ => "salida",
                 };
-                for line in step.text.lines() { writeln!(out, "  {tag} │ {line}").map_err(closed)?; }
+                for line in step.text.lines() { writeln!(out, "  {tag} │ {line}")?; }
                 changed = true;
             }
-            if page.more { last.clear(); continue; }
+            if page.more { return Ok(Frame::More); }
+        } else if failed {
+            writeln!(out, "\nAether · No se pudo leer la última actividad del agente.")?;
         }
+        if failed {
+            self.observed = None;
+            if file_limit { writeln!(out, "{SIGXFSZ_NOTE}")?; }
+            let code = status.exit_code.map(|n| format!(" · código de salida: {n}")).unwrap_or_default();
+            writeln!(out, "\nAether · el agente terminó con error{code}")?;
+            out.flush()?;
+            return Ok(Frame::Close);
+        }
+        Ok(Frame::Listen { changed })
+    }
+}
+
+/// Canonical input and ISIG still belong to the SSH terminal. Ctrl+C stops only this view.
+fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
+    let dir = node.run_dir(run, 1);
+    let log = dir.join("agent.log");
+    let mut viewer = Viewer { cursor: view::tail_cursor(&dir), ..Viewer::default() };
+    let mut last = String::new();
+    let mut out = io::stdout();
+    let closed = |_| "viewer closed";
+    loop {
+        let (status, spec, frame) = viewer.refresh(node, run, digest, &mut out)?;
+        let changed = match frame {
+            Frame::More => { last.clear(); continue; }
+            Frame::Close => return Ok(None),
+            Frame::Listen { changed } => changed,
+        };
         if changed || last != status.state {
             let state = match status.state.as_str() { "accepted" => "arrancando", "running" => "trabajando", _ => "terminado" };
             writeln!(out, "\nAether · {} @{} · {state} · Intro: tomar el control · Ctrl+C: salir de la vista", spec.profile, node.policy.machine).map_err(closed)?;

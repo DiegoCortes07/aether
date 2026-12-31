@@ -7,11 +7,12 @@ mod tests;
 
 pub(super) use session::session;
 
-use super::{quota, AgentPolicy};
+use super::{overflow, quota, AgentPolicy, STDERR_TAIL_BYTES};
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -19,9 +20,9 @@ use std::{
 };
 
 pub(super) const BWRAP: &str = "/usr/bin/bwrap";
-/// Room kept in the log for the closing events once ordinary ones no longer fit.
-const RESERVED_LOG: u64 = 8 * 1024 * 1024;
-const MAX_LINE: u64 = 4 * 1024 * 1024;
+const MAX_LINE: u64 = overflow::CAPACITY;
+pub(super) const CAPTURE_ERROR_TEXT: &str = "No se pudo conservar un registro final del agente; no se puede confirmar su respuesta.";
+const CAPTURE_ERROR: &[u8] = b"{\"type\":\"aether.capture_error\",\"reason\":\"provider_record_unretainable\"}\n";
 
 /// Claude must confine its own commands or refuse to start: writes stay in the checkout and commands have no network.
 const CLAUDE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
@@ -407,9 +408,9 @@ fn build(
     command.args(arguments(profile, program, model, effort, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
     if tty { command.env("TERM", "xterm-256color"); }
-    if tty && profile == PROFILE_CODEX {
-        // Let Codex handle EFBIG on a full log instead of losing the entire
-        // terminal to SIGXFSZ. The unit's hard and soft file limits still apply.
+    if profile == PROFILE_CODEX {
+        // A CLI-owned file can fill independently of the captured output. Both exec
+        // and resume get EFBIG rather than a fatal signal; neither limit changes.
         use std::os::unix::process::CommandExt;
         // SAFETY: change only the child, using async-signal-safe operations before exec.
         unsafe {
@@ -433,36 +434,125 @@ fn build(
     Ok(command)
 }
 
-/// Codex writes its own log. The others go through [`record`], which leaves out what they repeat.
-pub(super) fn writes_directly(profile: &str) -> bool { profile == PROFILE_CODEX }
-
-/// Copies the events of an agent to its log. Repeated partial events are left out, and a very long session loses
-/// ordinary events instead of dying at the size limit of the unit; its closing events always fit.
-pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std::io::Result<()> {
-    let ordinary = limit.saturating_sub(RESERVED_LOG.min(limit / 2));
+/// Stream a live, append-only prefix (including the session id). After that fills, keep the newest whole
+/// records in the reserved suffix. Guessing which events close a turn can strand an old "quota" or "success"
+/// as the last line if a noisy provider fills even the reserve. Never stop draining the child's pipe at the cap.
+pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64, live: &std::fs::File) -> std::io::Result<()> {
+    let reserve = overflow::CAPACITY.min(limit / 2);
+    let mut room = limit - reserve;
+    let (mut prefix, mut end) = (0, 0u64);
+    let mut tail = VecDeque::<u8>::new();
+    // The diagnostic takes the same bounded path and logical cursor as a provider record.
+    let mut append = |bytes: &[u8]| -> std::io::Result<bool> {
+        let size = bytes.len() as u64;
+        if size <= room {
+            log.write_all(bytes)?;
+            room -= size;
+            prefix += size;
+            end = prefix;
+            return Ok(true);
+        }
+        room = 0;
+        if size > reserve { return Ok(false); }
+        while tail.len() + bytes.len() > reserve as usize {
+            let count = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
+            tail.drain(..count);
+        }
+        tail.extend(bytes);
+        end = end.checked_add(size).ok_or(std::io::ErrorKind::InvalidData)?;
+        overflow::publish(live, prefix, end, tail.len(), bytes)?;
+        Ok(true)
+    };
     let mut reader = BufReader::new(output);
-    let mut written = 0u64;
     let mut line = Vec::new();
-    loop {
+    let mut unretainable = false;
+    let mut answer_span: Option<u64> = None;
+    'events: loop {
         line.clear();
-        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { return log.flush(); }
+        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break; }
         if line.last() != Some(&b'\n') && line.len() as u64 == MAX_LINE {
             // Not an event anybody can read back: skip it whole.
+            unretainable = true;
             while line.last() != Some(&b'\n') {
                 line.clear();
-                if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { return log.flush(); }
+                if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break 'events; }
             }
             continue;
         }
-        let kind = serde_json::from_slice::<Value>(&line).ok()
-            .and_then(|event| event["type"].as_str().or_else(|| event["event"].as_str()).map(str::to_owned)).unwrap_or_default();
-        if matches!(kind.as_str(), "message_update" | "message_start" | "tool_execution_update" | "turn_end" | "agent_end") { continue; }
-        let closing = matches!(kind.as_str(), "result" | "message_end" | "agent_settled");
-        let room = if closing { limit } else { ordinary };
-        if written + line.len() as u64 > room { continue; }
-        log.write_all(&line)?;
-        written += line.len() as u64;
+        // EOF can terminate a JSON record too. Never splice our diagnostic onto that record.
+        if line.last() != Some(&b'\n') { line.push(b'\n'); }
+        let event = serde_json::from_slice::<Value>(&line).ok();
+        let kind = event.as_ref().and_then(|event| event["type"].as_str().or_else(|| event["event"].as_str()));
+        if matches!(kind, Some("message_update" | "message_start" | "tool_execution_update" | "turn_end" | "agent_end")) { continue; }
+        if !append(&line)? {
+            unretainable = true;
+            continue;
+        }
+        if resolves_unretained_record(event.as_ref()) {
+            unretainable = false;
+            answer_span = Some(0);
+        } else if kind == Some("text") && event.as_ref().is_some_and(|v| v["part"]["type"] == "text") {
+            // OpenCode joins all text through step_finish(stop), even across tool steps.
+            // Count from the first fragment; a continuation cannot replace missing bytes.
+            answer_span.get_or_insert(0);
+        }
+        // An otherwise valid reply can itself fill the entire final window. A trailing
+        // turn.completed must not make the reader mistake an earlier answer for the last one.
+        if let Some(span) = &mut answer_span {
+            *span = span.saturating_add(line.len() as u64);
+            if *span > reserve { unretainable = true; }
+        }
     }
+    if unretainable && !append(CAPTURE_ERROR)? { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let (a, b) = tail.as_slices();
+    log.write_all(a)?;
+    log.write_all(b)?;
+    log.flush()?;
+    // Keep only the cursor mapping once the same complete records are available in the main log.
+    if !tail.is_empty() { live.set_len(overflow::HEADER)?; }
+    Ok(())
+}
+
+/// A later provider answer or typed error supersedes an omitted tool/progress record. A plain
+/// turn-completed marker does not: it cannot prove that the missing final response was retained.
+fn resolves_unretained_record(event: Option<&Value>) -> bool {
+    let Some(event) = event else { return false };
+    let has_text = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    if event["event"] == "result" { return true; }
+    match event["type"].as_str() {
+        Some("item.completed") => event["item"]["type"] == "agent_message" && has_text(&event["item"]["text"]),
+        Some("turn.failed" | "error" | "result") => true,
+        Some("message_end") => {
+            let message = &event["message"];
+            message["role"] == "assistant" && (message["stopReason"] == "error"
+                || message["content"].as_array().is_some_and(|parts| parts.iter()
+                    .any(|part| part["type"] == "text" && has_text(&part["text"]))))
+        }
+        _ => false,
+    }
+}
+
+/// Drain continuously; keep only the suffix until the supervisor also has the child's termination status.
+pub(super) fn capture_stderr(mut output: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::with_capacity(STDERR_TAIL_BYTES);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match output.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if read >= STDERR_TAIL_BYTES {
+            tail.clear();
+            tail.extend_from_slice(&chunk[read - STDERR_TAIL_BYTES..read]);
+        } else {
+            let excess = (tail.len() + read).saturating_sub(STDERR_TAIL_BYTES);
+            if excess > 0 { tail.drain(..excess); }
+            tail.extend_from_slice(&chunk[..read]);
+        }
+    }
+    Ok(tail)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,15 +561,33 @@ pub(super) enum Verdict { Completed, Quota, Failed }
 /// What the attempt achieved. Codex is judged by its exit code; the others may leave with zero after an error, so they
 /// also have to say in their last event that the turn finished.
 pub(super) fn verdict(profile: &str, code: Option<i32>, log: &Path) -> Verdict {
-    if profile == PROFILE_CODEX {
-        return if code == Some(0) { Verdict::Completed } else if quota::is_quota_exit(code, log) { Verdict::Quota } else { Verdict::Failed };
+    if profile == PROFILE_CODEX && code != Some(0) {
+        // Only a final typed quota error can pass this check; a capture diagnostic cannot.
+        return if quota::is_quota_exit(code, log) { Verdict::Quota } else { Verdict::Failed };
     }
     let Ok(tail) = quota::final_tail(log) else { return Verdict::Failed };
+    if profile == PROFILE_CODEX {
+        return if final_capture_diagnostic(&tail).is_some() { Verdict::Failed } else { Verdict::Completed };
+    }
     match (code, closing_event(profile, &tail)) {
         (Some(0), Closing::Done) => Verdict::Completed,
         (Some(1..=255), Closing::Quota) => Verdict::Quota,
         _ => Verdict::Failed,
     }
+}
+
+pub(super) fn capture_diagnostic(event: &Value) -> Option<&'static str> {
+    (event["type"] == "aether.capture_error" && event["reason"] == "provider_record_unretainable")
+        .then_some(CAPTURE_ERROR_TEXT)
+}
+
+pub(super) fn final_capture_diagnostic(tail: &[u8]) -> Option<&'static str> {
+    // Only our fixed-size record can be the supervisor's marker. Avoid decoding a multi-MiB
+    // provider reply twice just to check for it.
+    tail.rsplit(|byte| *byte == b'\n').find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .filter(|line| line.len() + 1 == CAPTURE_ERROR.len())
+        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+        .and_then(|event| capture_diagnostic(&event))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

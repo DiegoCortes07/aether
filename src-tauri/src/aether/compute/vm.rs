@@ -41,6 +41,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/Cargo.lock", "crates/aether-node/Cargo.toml",
     "crates/aether-node/src/agent.rs", "crates/aether-node/src/agent/answer.rs", "crates/aether-node/src/agent/checkpoint.rs",
     "crates/aether-node/src/agent/events.rs", "crates/aether-node/src/agent/launch.rs",
+    "crates/aether-node/src/agent/overflow.rs",
     "crates/aether-node/src/agent/preflight.rs", "crates/aether-node/src/agent/programs.rs",
     "crates/aether-node/src/agent/programs/session.rs",
     "crates/aether-node/src/agent/terminal.rs", "crates/aether-node/src/agent/terminal/pty.rs",

@@ -85,6 +85,22 @@ fn cloud_portraits_follow_the_run_profile_not_the_underlying_provider() {
 }
 
 #[test]
+fn only_a_canonical_cloud_row_identifies_a_remote_terminal() {
+    let run = "0123456789abcdef0123456789abcdef";
+    let id = format!("cloud-{run}");
+    for agent in ["Codex", "Claude", "Antigravity", "OpenCode", "Gentle Shell"] {
+        let source = format!("cloud:{agent}@nube-2");
+        assert_eq!(cloud_identity(&id, &source), Some((run, agent, "nube-2")));
+    }
+    for source in ["OpenCode@nube-2", "cloud:Other@nube-2", "cloud:OpenCode@", "cloud:OpenCode@nube/2"] {
+        assert!(cloud_identity(&id, source).is_none());
+    }
+    for other in ["local", "cloud-01234567", "cloud-0123456789ABCDEF0123456789ABCDEF"] {
+        assert!(cloud_identity(other, "cloud:OpenCode@nube-2").is_none());
+    }
+}
+
+#[test]
 fn a_session_is_one_exact_line_with_agent_project_word_age_and_open_tools() {
     let events = vec![
         with_project(ev("s1", Kind::Prompt, NOW - 200_000), "C:\\work\\agent-radar"),
