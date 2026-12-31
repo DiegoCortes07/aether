@@ -8,6 +8,7 @@ mod view;
 mod terminal;
 pub(super) use terminal::attach;
 mod result;
+mod snapshot;
 mod checkpoint;
 mod events;
 mod launch;
@@ -136,6 +137,10 @@ enum Request {
     ResultOffer { #[serde(default)] visit: Option<u64>, v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
     #[serde(rename = "agent_recv")]
     ResultChunk { #[serde(default)] visit: Option<u64>, v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, sha256: String, offset: u64 },
+    #[serde(rename = "agent_snapshot")]
+    SnapshotOffer { #[serde(default)] visit: Option<u64>, v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, snapshot: String },
+    #[serde(rename = "agent_snapshot_recv")]
+    SnapshotChunk { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, snapshot: String, sha256: String, offset: u64 },
     #[serde(rename = "agent_suspend")]
     Suspend { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, exit_code: i32 },
     #[serde(rename = "agent_checkpoint")]
@@ -156,11 +161,11 @@ enum Request {
 
 impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
-        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::Events { rid, .. }
+        | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::SnapshotOffer { rid, .. } | Self::SnapshotChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
         | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
-        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::Events { v, .. }
+        | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::SnapshotOffer { v, .. } | Self::SnapshotChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
         | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } => *v } }
 }
@@ -193,7 +198,7 @@ impl AgentNode {
 
     fn capabilities(&self) -> Vec<&'static str> {
         let mut caps = vec!["hello", "probe", "agent_preflight", "agent_start", "agent_status", "agent_cancel",
-            "agent_events", "agent_result", "agent_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
+            "agent_events", "agent_result", "agent_recv", "agent_snapshot", "agent_snapshot_recv", "agent_suspend", "agent_checkpoint", "agent_checkpoint_recv",
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
             aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
             aether_run::agent::CONCURRENCY_CAPABILITY,
@@ -335,6 +340,18 @@ impl AgentNode {
                 match result::chunk_visit(self, &run, attempt, epoch, &spec_sha, &sha256, offset, visit) {
                     Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
                     Err(_) => failure(rid, "denied", "agent_result_unavailable"),
+                }
+            }
+            Request::SnapshotOffer { run, attempt, epoch, spec_sha, snapshot, visit, .. } => {
+                match snapshot::offer(self, &run, attempt, epoch, &spec_sha, &snapshot, visit) {
+                    Ok(bundle) => json!({"ok":true,"rid":rid,"result":bundle}),
+                    Err(_) => failure(rid, "denied", "agent_snapshot_unavailable"),
+                }
+            }
+            Request::SnapshotChunk { run, attempt, epoch, spec_sha, snapshot, sha256, offset, .. } => {
+                match snapshot::chunk(self, &run, attempt, epoch, &spec_sha, &snapshot, &sha256, offset) {
+                    Ok(chunk) => json!({"ok":true,"rid":rid,"result":chunk}),
+                    Err(_) => failure(rid, "denied", "agent_snapshot_unavailable"),
                 }
             }
             Request::Suspend { run, attempt, epoch, spec_sha, exit_code, .. } => {
