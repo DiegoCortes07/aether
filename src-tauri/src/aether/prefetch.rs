@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 /// Files read for a question that names them; searches for one that names distinctive things but no file.
 const MAX_FILES: usize = 3;
 const MAX_SEARCHES: usize = 2;
+/// Hard wall-clock budget for speculative pre-turn prefetch so it never adds >350 ms to TTFT.
+pub(super) const PREFETCH_BUDGET_MS: u64 = 350;
+/// Cap total prefetched `<tool_results>` bytes so speculative reads never bloat step-1 prompts.
+pub(super) const PREFETCH_MAX_BYTES: usize = 16 * 1024;
+const PREFETCH_CAP_NOTE: &str = "\n…[prefetch cap]\n";
 /// File kinds a question names when it means a file of the project.
 const EXTENSIONS: [&str; 33] = ["rs", "toml", "md", "json", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "yml", "yaml", "lock", "txt", "css",
     "scss", "html", "sh", "ps1", "vue", "svelte", "java", "kt", "c", "h", "cpp", "cs", "rb", "php", "swift", "sql"];
@@ -36,14 +41,89 @@ fn names_local_file_or_worktree(user: &str) -> bool {
     words(user).any(|word| file_word(word).is_some() || word.eq_ignore_ascii_case("worktree"))
 }
 
+fn explicit_git_source(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    words(&lower).any(|w| matches!(
+        w,
+        "worktree" | "worktrees" | "rama" | "ramas" | "commit" | "commits" | "git" | "diff" | "branch" | "branches"
+    )) || lower.contains("cambios locales")
+}
+
+fn has_distinctive_anchor(user: &str) -> bool {
+    words(user).any(|w| name_word(w).is_some())
+        || user.split('`').skip(1).step_by(2).any(|piece| is_anchor_token(piece.trim()))
+}
+
 /// A source the user named explicitly, not a guess from words like “project” or “agent”.
 /// Explicit web searches mentioning a CLI product («busca en internet qué trae Claude») skip
 /// agent prefetch so automatic local reads do not taint outgoing web calls.
 pub(super) fn explicit_source(user: &str) -> bool {
-    names_local_file_or_worktree(user)
-        || (!super::research::is_explicit_web_turn(user)
-            && asks_about_an_agent(user)
-            && named_harness(user).is_some())
+    if names_local_file_or_worktree(user) { return true; }
+    if super::research::is_explicit_web_turn(user) { return false; }
+    (asks_about_an_agent(user) && named_harness(user).is_some())
+        || explicit_git_source(user)
+        || (asks_how(user) && has_distinctive_anchor(user))
+}
+
+/// Identifies `(source, session_id)` for a `session_read` prefetch seed so the caller can
+/// short-circuit duplicate `session_read` calls for the same session after a miss.
+#[allow(dead_code)]
+pub(super) fn session_read_key(call: &Call) -> Option<(&str, &str)> {
+    if call.tool != "session_read" { return None; }
+    let id = call.args["sessionId"].as_str().filter(|s| !s.is_empty())?;
+    let source = call.args["source"].as_str().filter(|s| !s.is_empty()).unwrap_or("pi");
+    Some((source, id))
+}
+
+/// Detects a missing-session response from `session_read` so repeated speculative reads for
+/// the same unpersisted/synthetic session are skipped in the current turn.
+#[allow(dead_code)]
+pub(super) fn is_session_miss(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("session not found")
+        || lower.contains("transcript not found")
+        || lower.contains("no se encontró la sesión")
+        || lower.contains("no se encontro la sesion")
+        || lower.contains("sesión no encontrada")
+        || lower.contains("sesion no encontrada")
+        || (lower.contains("\"error\"") && lower.contains("not found"))
+}
+
+/// Head-preserving UTF-8-safe byte cap for prefetched `[0.n]` envelopes.
+/// Preserving the head keeps multi-page continuations (e.g. paged README reads) intact within the 16 KiB budget.
+#[allow(dead_code)]
+pub(super) fn clip_prefetch_envelope(envelope: &str, remaining: usize) -> (String, bool) {
+    if envelope.len() <= remaining {
+        return (envelope.to_owned(), false);
+    }
+    if remaining == 0 {
+        return (String::new(), true);
+    }
+    if remaining <= PREFETCH_CAP_NOTE.len() {
+        let cut = envelope.floor_char_boundary(remaining);
+        return (envelope[..cut].to_owned(), true);
+    }
+    let keep = envelope.floor_char_boundary(remaining - PREFETCH_CAP_NOTE.len());
+    (format!("{}{PREFETCH_CAP_NOTE}", &envelope[..keep]), true)
+}
+
+/// Compact RAM-backed git summary line when `ProjectState` already has a fresh observation for `folder`,
+/// allowing pure git status prefetch to avoid spawning a `git` subprocess.
+#[allow(dead_code)]
+pub(super) fn ram_git_status_summary(
+    project_state: &super::project_state::ProjectState,
+    folder: &Path,
+    saved_roots: &[String],
+) -> Option<String> {
+    let key = folder.to_string_lossy();
+    let git = project_state.cached_git_summary(&key, saved_roots).filter(|g| !g.stale)?;
+    let limited = if git.status_limited { " (status_limited=true)" } else { "" };
+    Some(format!(
+        "branch: {} · last commit: {} · observed_change_entries: {}{limited} [fresh RAM cache, non-live]",
+        crate::assistant::clean(&git.branch, 64),
+        crate::assistant::clean(&git.commit, 120),
+        git.observed_change_entries,
+    ))
 }
 
 /// A name worth searching for: an identifier, a binary or a flag (`aether-observer`, `--terminal-host`, `crate-type`),
@@ -431,10 +511,78 @@ fn is_safe_source_rel(folder: &Path, rel: &str) -> bool {
     !crate::assistant::lookups::agent_data_path(&folder.join(rel))
 }
 
-/// Bounded `git -C <folder> ls-files --cached --others --exclude-standard -z` fast-path.
+const GIT_PATHS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_GIT_PATHS_CACHE: usize = 32;
+
+struct GitPathsCacheEntry {
+    index_mtime: Option<std::time::SystemTime>,
+    cached_at: std::time::Instant,
+    paths: std::sync::Arc<Vec<String>>,
+}
+
+static GIT_PATHS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, GitPathsCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn git_index_mtime(folder: &Path) -> Option<Option<std::time::SystemTime>> {
+    let mut cur = Some(folder);
+    for _ in 0..32 {
+        let Some(dir) = cur else { break };
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            cur = dir.parent();
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let raw = std::fs::read_to_string(&dot_git).ok()?;
+            let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+            if rest.is_empty() { return None; }
+            let path = PathBuf::from(rest);
+            if path.is_absolute() { path } else { dir.join(path) }
+        } else {
+            return None;
+        };
+        let mtime = std::fs::metadata(git_dir.join("index")).ok().and_then(|m| m.modified().ok());
+        return Some(mtime);
+    }
+    None
+}
+
+fn git_source_paths_cached(folder: &Path) -> Option<std::sync::Arc<Vec<String>>> {
+    let index_mtime = git_index_mtime(folder)?;
+    let cache_key = folder.canonicalize().ok()?;
+    let cache = GIT_PATHS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&cache_key) {
+            if entry.index_mtime == index_mtime && entry.cached_at.elapsed() <= GIT_PATHS_CACHE_TTL {
+                return Some(std::sync::Arc::clone(&entry.paths));
+            }
+        }
+    }
+    let paths = std::sync::Arc::new(git_source_paths_bounded(folder, MAX_WALK, GIT_LIST_TIMEOUT)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    guard.retain(|_, v| now.saturating_duration_since(v.cached_at) <= GIT_PATHS_CACHE_TTL);
+    if guard.len() >= MAX_GIT_PATHS_CACHE && !guard.contains_key(&cache_key) {
+        if let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.cached_at).map(|(k, _)| k.clone()) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(cache_key, GitPathsCacheEntry {
+        index_mtime,
+        cached_at: now,
+        paths: std::sync::Arc::clone(&paths),
+    });
+    Some(paths)
+}
+
+/// Bounded `git -C <folder> ls-files --cached --others --exclude-standard -z` fast-path with a 15s
+/// `(repo_root, .git/index mtime)` TTL cache so repeated queries avoid respawning `git`.
 /// Returns `None` if `folder` is not inside a Git repo, if `git` is unavailable/errors/times out, or if cancelled.
 fn git_source_paths(folder: &Path) -> Option<Vec<String>> {
-    git_source_paths_bounded(folder, MAX_WALK, GIT_LIST_TIMEOUT)
+    git_source_paths_cached(folder).map(|p| (*p).clone())
 }
 
 fn git_source_paths_bounded(folder: &Path, max_entries: usize, timeout: std::time::Duration) -> Option<Vec<String>> {
@@ -637,10 +785,10 @@ fn verify_safe_file(
 /// [`MAX_WALK`]) without calling `metadata()` on non-matching files unless the caller asks for it.
 /// Uses a bounded `git ls-files` fast-path inside Git repositories and falls back seamlessly to a directory walk.
 fn walk_source_entries(folder: &Path, mut each: impl FnMut(&mut SourceEntry<'_>)) {
-    if let Some(paths) = git_source_paths(folder) {
+    if let Some(paths) = git_source_paths_cached(folder) {
         if let Ok(folder_canon) = folder.canonicalize() {
             let mut dir_cache = std::collections::HashMap::<PathBuf, bool>::new();
-            for rel in &paths {
+            for rel in paths.iter() {
                 let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
                 let mut resolve = || verify_safe_file(folder, &folder_canon, rel, &mut dir_cache);
                 let mut entry = SourceEntry { file_name, rel: rel.as_str(), resolve: &mut resolve };
@@ -803,10 +951,9 @@ pub(super) fn seeds_for(user: &str, target: &TurnTarget, events: &[AgentEvent], 
             out.push(tree);
             out.extend(histories);
         }
-        // The files its agents wrote, last: what an answer about their work says changed, and how much of the task
-        // list is done, read from the files themselves as the user would (kept whole when older results are shortened).
-        // Skip auto-reading unrelated touched files when the question is specifically about worktrees/integration.
-        if !asks_about_worktrees(user) {
+        // The files its agents wrote, last: only for file-review / touched-file / change / task-progress questions.
+        // Pure status questions skip touched-file reads to avoid bloating step-1 prompts and scanning the worktree.
+        if !asks_about_worktrees(user) && wants_touched_files(user) {
             let root = folder.to_string_lossy().into_owned();
             let named: Vec<String> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str().map(str::to_owned)).collect();
             let mut touched = touched_files(events, folder);
@@ -821,6 +968,22 @@ pub(super) fn seeds_for(user: &str, target: &TurnTarget, events: &[AgentEvent], 
         }
     }
     out
+}
+
+/// Whether an agent question asks about edited/changed files, code review, or task progress/remaining work,
+/// rather than a pure high-level status check.
+fn wants_touched_files(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    TOUCHES.iter().any(|p| lower.contains(p))
+        || [
+            "qué archivos", "que archivos", "qué archivo", "que archivo",
+            "qué cambió", "que cambio", "qué cambiaron", "que cambiaron",
+            "qué escribió", "que escribio", "qué creó", "que creo",
+            "le falta", "tareas", "progreso", "plan", "todo", "revisa", "review",
+            "diff", "bug", "bugs", "fallo", "error", "errores", "defect",
+            "what files", "which files", "what changed", "how much is left",
+            "progress", "tasks",
+        ].iter().any(|p| lower.contains(p))
 }
 
 /// A question about an agent whose seeds read its session (index, latest text, tree) next to the git state: everything
@@ -1050,6 +1213,12 @@ pub(super) fn session_list_followups(call: &Call, text: &str) -> Vec<Call> {
     let mut picked: Vec<&str> = Vec::new();
     for pass in [true, false] {
         for row in rows {
+            if row["readable"].as_bool() == Some(false) || row["missing"].as_bool() == Some(true) {
+                continue;
+            }
+            if row["path"].as_str().is_some_and(|p| !p.is_empty() && !Path::new(p).is_file()) {
+                continue;
+            }
             let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else { continue };
             let is_root = row["parentSessionId"].is_null();
             if pass && !is_root { continue; }
@@ -1746,6 +1915,116 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(outside);
         let _ = std::fs::remove_dir_all(non_git);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prefetch_budget_cap_and_session_miss_guards_enforce_bounds() {
+        assert_eq!(PREFETCH_BUDGET_MS, 350);
+        assert_eq!(PREFETCH_MAX_BYTES, 16 * 1024);
+
+        let big = format!("cabecera-línea-1\n{}", "línea de texto con acentos\n".repeat(900));
+        assert!(big.len() > PREFETCH_MAX_BYTES);
+        let (clipped, was_clipped) = clip_prefetch_envelope(&big, PREFETCH_MAX_BYTES);
+        assert!(was_clipped);
+        assert!(clipped.len() <= PREFETCH_MAX_BYTES, "clipped len {}", clipped.len());
+        assert!(clipped.starts_with("cabecera-línea-1\n"), "must preserve head");
+        assert!(clipped.ends_with(PREFETCH_CAP_NOTE));
+        assert_eq!(clip_prefetch_envelope("short", 100), ("short".to_owned(), false));
+        assert_eq!(clip_prefetch_envelope("anything", 0), (String::new(), true));
+
+        let read_call = Call { tool: "session_read".into(), args: json!({"source": "claude", "sessionId": "sess-ctrl", "view": "index"}) };
+        assert_eq!(session_read_key(&read_call), Some(("claude", "sess-ctrl")));
+        assert_eq!(session_read_key(&Call { tool: "git".into(), args: json!({}) }), None);
+        assert!(is_session_miss(r#"{"error":"session not found: sess-ctrl"}"#));
+        assert!(is_session_miss("Sesión no encontrada en el almacén."));
+        assert!(!is_session_miss("{\"messages\":[{\"role\":\"user\"}]}"));
+
+        // session_list_followups skips unreadable/missing rows and stays bounded to <= 2 targets.
+        let list_call = Call { tool: "session_list".into(), args: json!({"source": "claude", "limit": 10}) };
+        let payload = r#"{"sessions":[
+            {"id":"missing-1","parentSessionId":null,"readable":false},
+            {"id":"ghost-2","parentSessionId":null,"path":"C:/nonexistent/aether-missing-transcript.jsonl"},
+            {"id":"ok-1","parentSessionId":null},
+            {"id":"ok-2","parentSessionId":null},
+            {"id":"ok-3","parentSessionId":null}
+        ]}"#;
+        let follow = session_list_followups(&list_call, payload);
+        let ids: Vec<&str> = follow.iter().filter_map(|c| c.args["sessionId"].as_str()).collect();
+        assert_eq!(ids, ["ok-1", "ok-1", "ok-2", "ok-2"]);
+    }
+
+    #[test]
+    fn explicit_source_enables_git_and_anchored_how_without_breaking_generic_questions() {
+        assert!(explicit_source("¿En qué rama estamos y cuáles fueron los últimos commits?"));
+        assert!(explicit_source("¿Qué cambios locales hay en el proyecto?"));
+        assert!(explicit_source("¿Cómo funciona aether-observer internamente?"));
+        assert!(explicit_source("¿Cómo funciona `status_brief` internamente?"));
+        // Generic questions & web queries must NOT trigger automatic prefetch.
+        assert!(!explicit_source("¿Qué hace este repositorio?"));
+        assert!(!explicit_source("¿Quién es Inés Lagos?"));
+        assert!(!explicit_source("¿Cómo funciona este proyecto?"));
+        assert!(!explicit_source("¿Qué tareas pendientes tengo?"));
+        assert!(!explicit_source("Busca en internet cómo funciona `aether-observer`"));
+    }
+
+    #[test]
+    fn pure_status_questions_omit_touched_files_while_file_review_keeps_them() {
+        let dir = repo();
+        std::fs::write(dir.join("README.md"), "# Control\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("config.rs"), "pub const X: u8 = 1;\n").unwrap();
+        let t0 = crate::collector::now_ms() + 60_000;
+        let events = vec![tool_event("live", &dir, t0, "Edit", "README.md")];
+        let turn = TurnTarget {
+            target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None },
+            recognized: vec![dir.clone()],
+            roots: vec![],
+            pointed: Default::default(),
+            said: String::new(),
+        };
+
+        let status_calls = seeds("¿Qué está haciendo el agente activo con src/config.rs ahora mismo?", &turn, &events);
+        let status_files: Vec<&str> = status_calls.iter()
+            .filter(|c| c.tool == "read_file")
+            .filter_map(|c| c.args["path"].as_str())
+            .collect();
+        assert_eq!(status_files, ["src/config.rs"], "pure status keeps named file but omits unrelated touched README.md");
+
+        let review_calls = seeds("¿Qué archivos tocó el agente y qué cambió?", &turn, &events);
+        assert!(review_calls.iter().any(|c| c.tool == "read_file" && c.args["path"] == "README.md"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn git_source_paths_cache_hits_and_invalidates_on_index_mtime_change() {
+        let dir = std::env::temp_dir().join(format!("aether-prefetch-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git").current_dir(&dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(dir.join("src").join("one.rs"), "pub fn one() {}\n").unwrap();
+        run_git(&["add", "src/one.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let first = git_source_paths(&dir).expect("initial git_source_paths");
+        assert!(first.iter().any(|p| p == "src/one.rs"));
+        let second = git_source_paths(&dir).expect("cached git_source_paths");
+        assert_eq!(first, second);
+
+        // Stage a new file and advance `.git/index` mtime so invalidation is deterministic even on coarse filesystems.
+        std::fs::write(dir.join("src").join("two.rs"), "pub fn two() {}\n").unwrap();
+        run_git(&["add", "src/two.rs"]);
+        let idx = dir.join(".git").join("index");
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&idx).unwrap().set_modified(bumped).unwrap();
+
+        let third = git_source_paths(&dir).expect("refreshed git_source_paths");
+        assert!(third.iter().any(|p| p == "src/two.rs"), "index mtime change must invalidate cache: {third:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

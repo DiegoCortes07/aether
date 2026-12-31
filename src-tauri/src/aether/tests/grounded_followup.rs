@@ -381,3 +381,65 @@ fn read_only_host_keeps_the_existing_gate_for_standalone_followups() {
     assert_eq!(r.aether.say_scoped("What other options were there?", false, Some("radar-1")).unwrap().reply, ANSWER);
     assert!(r.prompts()[0].contains("Read-only service:"));
 }
+
+#[test]
+fn waiting_permission_and_waiting_answer_surface_directly_in_one_roundtrip_without_leaking_command_args() {
+    let seq = Arc::new(Seq { replies: Mutex::new([SCRIPT.to_owned(), SCRIPT.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+        let now = crate::collector::now_ms();
+        let mut perm = AgentEvent::new(Agent::Codex, "perm-scope", now, Kind::PermissionRequest);
+        perm.project = Some(cwd.into());
+        perm.tool = Some("Bash".into());
+        perm.detail = Some("PRIVATE_COMMAND_ARG".into());
+        perm.text = Some("PRIVATE_PERMISSION_TEXT".into());
+        store.push(perm);
+
+        for (offset, kind, tool, call_id) in [
+            (0, Kind::ToolStart, "read", "read-1"),
+            (1, Kind::ToolStart, "ask_user", "ask-1"),
+            (2, Kind::ToolEnd, "read", "read-1"),
+        ] {
+            let mut event = AgentEvent::new(Agent::Claude, "ask-scope", now + offset, kind);
+            event.project = Some(cwd.into());
+            event.source = Some("gentle-shell".into());
+            event.tool = Some(tool.into());
+            event.call_id = Some(call_id.into());
+            store.push(event);
+        }
+    });
+
+    assert_eq!(r.aether.say_scoped("Por favor, dime ¿está esperando permiso el agente ahora mismo?", false, Some("perm-scope")).unwrap().reply, ANSWER);
+    assert_eq!(r.aether.say_scoped("Please tell me, what is the agent waiting for right now?", false, Some("ask-scope")).unwrap().reply, ANSWER);
+
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    let perm_input = followup_input(&prompts[0]);
+    assert_eq!(perm_input["waiting_state"], "waiting-permission");
+    assert_eq!(perm_input["waiting_tool"], "Bash");
+    assert!(perm_input.get("waiting_edit_path").is_none());
+    assert!(!prompts[0].contains("PRIVATE_COMMAND_ARG") && !prompts[0].contains("PRIVATE_PERMISSION_TEXT"));
+
+    let ask_input = followup_input(&prompts[1]);
+    assert_eq!(ask_input["waiting_state"], "waiting-answer");
+    assert_eq!(ask_input["waiting_tool"], "ask_user");
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn broadened_spanish_and_english_followups_strip_fillers_and_reject_compound_actions() {
+    for (question, expected_fact) in [
+        ("Por favor dime, ¿cómo va el agente ahora mismo?", PROGRESS),
+        ("Hey, can you tell me how is the agent doing right now?", PROGRESS),
+        ("Oye, ¿por qué eligió este enfoque?", REASON),
+        ("Please tell me, were there other alternatives?", REASON),
+        ("A ver, ¿te parece un buen enfoque?", REASON),
+        ("¿Cuánto le queda para terminar por favor?", PROGRESS),
+    ] {
+        let (r, _) = fixture();
+        assert_eq!(r.aether.say_scoped(question, false, Some("radar-1")).unwrap().reply, ANSWER, "{question}");
+        let prompts = r.prompts();
+        assert_eq!(prompts.len(), 1, "{question}");
+        assert!(prompts[0].contains(expected_fact), "{question}: missing fact");
+        assert!(!prompts[0].contains(FOREIGN) && !prompts[0].contains(SECRET), "{question}: leaked data");
+    }
+}
