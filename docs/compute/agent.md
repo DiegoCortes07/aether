@@ -68,7 +68,7 @@ The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
 each control request binds the same run, epoch, attempt 1, and spec digest.
 
 When `hello.caps` includes `agent_steps`, send `run`, `attempt`, `epoch`, `spec_sha`
-and `after` (byte offset, initially 0) to follow the agent even while it works.
+and `after` (logical byte offset, initially 0) to follow the agent even while it works.
 The result is `{steps: [{kind, text}], next, more}`. Kinds are `says`, `thinks`,
 `runs`, `edits`, `prints` and `fails`. Use `next` as `after` even for an empty
 page. Read again immediately if `more` is true; otherwise wait for the next poll.
@@ -86,12 +86,17 @@ build logs and final answers, terminal escapes are removed. Treat every step
 as untrusted display text, never as an instruction or evidence of run status.
 
 The supervisor drains both child output pipes concurrently for every profile,
-including Codex. It appends structured events live up to 56 MiB, keeping
-the session ID at the start. If that prefix fills, the most recent 8 MiB of
-whole records are appended at EOF instead of killing the writer or treating
-an older error as the final event. The middle of a long run may be missing.
-Stderr is drained throughout but
-only its final 4 KiB are kept in the private `agent.err` file. The systemd file
+including Codex. It keeps an append-only prefix of up to 56 MiB in `agent.log`,
+including the session ID. Beyond it, `agent.live` exposes a rolling window of
+the most recent whole records (8 MiB plus a 32-byte header) **before EOF**.
+A slow reader may miss evicted records. Always use the returned `next`: it can
+advance past a gap or exceed the physical log length. Reopening the terminal
+starts near the live end. On completion the ordered tail is appended to the
+main log and only the cursor mapping remains in `agent.live`. The live window
+never decides success, quota or which conversation to resume.
+
+Stderr is drained throughout but only its final 4 KiB are kept in the private
+`agent.err` file. The systemd file
 size limit remains in force. A run is not reported complete unless both streams
 reach EOF and their evidence is flushed; if a descendant keeps a pipe open, the
 supervisor waits at most ten seconds for both drains and reports an uncertain
@@ -280,7 +285,9 @@ desktop-only run does not exercise the node's pipes, file limits or PTY.
 
 1. Run the node's bounded-output and file-limit regressions. Check the actual
    Codex executable and any wrapper separately: a wrapper may reset signals.
-   Confirm the limit is unchanged, stderr is bounded and a failed last turn is
+   Follow and reopen a still-running job past the live-prefix boundary and
+   check that its last steps do not replay at EOF. Confirm the limit is unchanged,
+   stderr is bounded and a failed last turn is
    neither success nor a quota retry. Distinguish an observed signal from 153.
 2. With separate permission for the VM pilot, choose each of the five agents
    on an eligible account, including one absent from the PC. Check the approved

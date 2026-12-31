@@ -4,8 +4,19 @@
 #[cfg(test)]
 mod tests;
 
-use super::{programs, write_status, AgentNode, AgentPolicy, MAX_LOG_BYTES, STDERR_TAIL_BYTES};
+use super::{overflow, programs, write_status, AgentNode, AgentPolicy, ERRORS, MAX_LOG_BYTES, STDERR_TAIL_BYTES};
 use std::{fs::File, io, process::{Child, ExitStatus}, sync::mpsc, thread, time::{Duration, Instant}};
+
+/// Open all outputs exclusively under the original attempt before spawning. No path is reopened to write.
+pub(super) struct Logs { events: File, errors: File, live: File }
+
+impl Logs {
+    pub(super) fn create(dir: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let create = |name: &str| std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join(name));
+        Ok(Self { events: create("agent.log")?, errors: create(ERRORS)?, live: create(overflow::NAME)? })
+    }
+}
 
 /// One completion per pipe. Never join a reader unconditionally: a descendant may still have the write end.
 pub(super) struct Drains {
@@ -15,13 +26,14 @@ pub(super) struct Drains {
 }
 
 impl Drains {
-    pub(super) fn start(child: &mut Child, log: File, errors: File) -> io::Result<Self> {
+    pub(super) fn start(child: &mut Child, logs: Logs) -> io::Result<Self> {
+        let Logs { events: log, live, errors } = logs;
         let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let stderr = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let (recorded, events) = mpsc::channel();
         let (captured, tail) = mpsc::channel();
         thread::Builder::new().name("agent-events".into()).spawn(move || {
-            let _ = recorded.send(programs::record(output, log, MAX_LOG_BYTES));
+            let _ = recorded.send(programs::record(output, log, MAX_LOG_BYTES, &live));
         })?;
         thread::Builder::new().name("agent-errors".into()).spawn(move || {
             let _ = captured.send(programs::capture_stderr(stderr));

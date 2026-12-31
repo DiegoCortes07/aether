@@ -7,7 +7,7 @@ mod tests;
 
 pub(super) use session::session;
 
-use super::{quota, AgentPolicy, STDERR_TAIL_BYTES};
+use super::{overflow, quota, AgentPolicy, STDERR_TAIL_BYTES};
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,8 +20,6 @@ use std::{
 };
 
 pub(super) const BWRAP: &str = "/usr/bin/bwrap";
-/// Room kept in the log for the closing events once ordinary ones no longer fit.
-const RESERVED_LOG: u64 = 8 * 1024 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
 /// Claude must confine its own commands or refuse to start: writes stay in the checkout and commands have no network.
@@ -437,9 +435,10 @@ fn build(
 /// Stream a live, append-only prefix (including the session id). After that fills, keep the newest whole
 /// records in the reserved suffix. Guessing which events close a turn can strand an old "quota" or "success"
 /// as the last line if a noisy provider fills even the reserve. Never stop draining the child's pipe at the cap.
-pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std::io::Result<()> {
-    let reserve = RESERVED_LOG.min(limit / 2);
+pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64, live: &std::fs::File) -> std::io::Result<()> {
+    let reserve = overflow::CAPACITY.min(limit / 2);
     let mut room = limit - reserve;
+    let (mut prefix, mut end) = (0, 0u64);
     let mut tail = VecDeque::<u8>::new();
     let mut reader = BufReader::new(output);
     let mut line = Vec::new();
@@ -463,6 +462,8 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std:
         if line.len() as u64 <= room {
             log.write_all(&line)?;
             room -= line.len() as u64;
+            prefix += line.len() as u64;
+            end = prefix;
             continue;
         }
         room = 0;
@@ -475,12 +476,17 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std:
             tail.drain(..count);
         }
         tail.extend(&line);
+        end = end.checked_add(line.len() as u64).ok_or(std::io::ErrorKind::InvalidData)?;
+        overflow::publish(live, prefix, end, tail.len(), &line)?;
     }
     if skipped_last { return Err(std::io::ErrorKind::InvalidData.into()); }
     let (a, b) = tail.as_slices();
     log.write_all(a)?;
     log.write_all(b)?;
-    log.flush()
+    log.flush()?;
+    // Keep only the cursor mapping once the same complete records are available in the main log.
+    if !tail.is_empty() { live.set_len(overflow::HEADER)?; }
+    Ok(())
 }
 
 /// Drain continuously; keep only the suffix until the supervisor also has the child's termination status.

@@ -117,9 +117,9 @@ impl Viewer {
 
 /// Canonical input and ISIG still belong to the SSH terminal. Ctrl+C stops only this view.
 fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
-    let log = node.run_dir(run, 1).join("agent.log");
-    let cursor = fs::symlink_metadata(&log).map_or(0, |m| m.len().saturating_sub(2 * 1024 * 1024));
-    let mut viewer = Viewer { cursor, ..Viewer::default() };
+    let dir = node.run_dir(run, 1);
+    let log = dir.join("agent.log");
+    let mut viewer = Viewer { cursor: view::tail_cursor(&dir), ..Viewer::default() };
     let mut last = String::new();
     let mut out = io::stdout();
     let closed = |_| "viewer closed";

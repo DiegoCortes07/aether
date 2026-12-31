@@ -515,12 +515,14 @@ fn an_agent_succeeds_only_when_its_last_event_says_so() {
 
 #[test]
 fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
+    let folder = scratch("session-log");
+    let live = || fs::File::create(folder.join(overflow::NAME)).unwrap();
     let mut events = vec![json!({"type":"session"}), json!({"type":"message_update","text":"partial"}), json!({"type":"agent_end","messages":["all"]})];
     events.extend((0..50).map(|n| json!({"type":"tool_execution_end","n":n,"text":"x".repeat(100)})));
     events.push(json!({"type":"agent_settled","aborted":false}));
     let sent: String = events.iter().map(|event| format!("{event}\n")).collect();
     let mut kept = Vec::new();
-    record(sent.as_bytes(), &mut kept, 2_000).unwrap();
+    record(sent.as_bytes(), &mut kept, 2_000, &live()).unwrap();
     assert!(kept.len() <= 2_000);
     let kept = String::from_utf8(kept).unwrap();
     assert!(kept.starts_with("{\"type\":\"session\"}") && kept.ends_with("{\"aborted\":false,\"type\":\"agent_settled\"}\n"), "{kept}");
@@ -528,8 +530,9 @@ fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
 
     let mut kept = Vec::new();
     let oversized = [vec![b'x'; MAX_LINE as usize + 10], b"\n{\"type\":\"result\"}\n".to_vec()].concat();
-    record(oversized.as_slice(), &mut kept, MAX_LINE * 2).unwrap();
+    record(oversized.as_slice(), &mut kept, MAX_LINE * 2, &live()).unwrap();
     assert_eq!(kept, b"{\"type\":\"result\"}\n");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -549,7 +552,8 @@ fn a_full_log_keeps_the_first_session_and_the_actual_last_records_not_an_earlier
     ] {
         let input = format!("{prefix}{answer}\n{end}\n");
         let mut kept = Vec::new();
-        record(input.as_bytes(), &mut kept, 1024).unwrap();
+        let live = fs::File::create(folder.join(overflow::NAME)).unwrap();
+        record(input.as_bytes(), &mut kept, 1024, &live).unwrap();
         assert!(kept.len() <= 1024 && kept.ends_with(format!("{answer}\n{end}\n").as_bytes()));
         assert!(kept.split(|b| *b == b'\n').filter(|line| !line.is_empty()).all(|line| serde_json::from_slice::<Value>(line).is_ok()));
         fs::write(&path, kept).unwrap();

@@ -4,14 +4,14 @@ mod events;
 #[cfg(test)]
 mod tests;
 
-use super::{AgentNode, MAX_LOG_BYTES};
+use super::{overflow, AgentNode, MAX_LOG_BYTES};
 use crate::private_state::{private_regular, same_file_state};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::Path,
 };
 
 const WINDOW: usize = 4 * 1024 * 1024;
@@ -32,6 +32,13 @@ pub(super) struct Page {
     pub more: bool,
 }
 
+/// A reopened terminal starts near the live tip, not the end of a frozen prefix.
+pub(super) fn tail_cursor(dir: &Path) -> u64 {
+    let len = fs::symlink_metadata(dir.join("agent.log")).map_or(0, |m| m.len());
+    let end = overflow::Window::open(dir, len).ok().flatten().map_or(len, |window| window.end);
+    end.saturating_sub(2 * 1024 * 1024)
+}
+
 /// Start at zero or an arbitrary tail offset; subsequent polls use `next`, even for empty pages.
 pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str, after: u64)
     -> Result<Page, String>
@@ -40,31 +47,43 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
     let (_, spec) = { let _guard = node.guard()?; node.checked(run, Some(spec_sha), false)? };
     let dir = node.run_dir(run, attempt);
     let path = dir.join("agent.log");
-    let mut file = OpenOptions::new().read(true)
+    let file = OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path).map_err(|_| "agent log unavailable")?;
     let before = file.metadata().map_err(|_| "agent log unavailable")?;
-    if !private_regular(&before) || before.len() > MAX_LOG_BYTES || after > before.len() {
+    if !private_regular(&before) || before.len() > MAX_LOG_BYTES {
         return Err("invalid agent log or offset".into());
     }
+    let window = overflow::Window::open(&dir, before.len()).map_err(|_| "agent log unavailable")?;
+    let tail = window.as_ref().filter(|w| after >= w.prefix);
+    // Never parse across an evicted interval. A slow follower resumes on a whole record
+    // and retains the same logical cursor when the recorder seals the tail at EOF.
+    let (first, end) = match tail {
+        Some(w) => (w.first, w.end),
+        None => (0, window.as_ref().map_or(before.len(), |w| w.prefix)),
+    };
+    if after > end { return Err("invalid agent log or offset".into()); }
+    let after = after.max(first);
     // Keep a bounded lookbehind for repeated tool updates and the final Antigravity summary.
     let context = match spec.profile.as_str() {
         aether_run::agent::PROFILE_ANTIGRAVITY | aether_run::agent::PROFILE_OPENCODE => 64 * 1024,
         _ => 1,
     };
-    let start = after.saturating_sub(context);
-    let size = (before.len() - after).min(WINDOW as u64) as usize;
+    let start = after.saturating_sub(context).max(first);
+    let size = (end - after).min(WINDOW as u64) as usize;
     let prefix = (after - start) as usize;
     let mut bytes = vec![0; size + prefix];
-    file.seek(SeekFrom::Start(start)).and_then(|_| file.read_exact(&mut bytes))
-        .map_err(|_| "agent log unavailable")?;
+    match tail {
+        Some(w) => w.read(&dir, &file, start, &mut bytes),
+        None => file.read_exact_at(&mut bytes, start),
+    }.map_err(|_| "agent log unavailable")?;
     let current = fs::symlink_metadata(&path).map_err(|_| "agent log unavailable")?;
     let opened = file.metadata().map_err(|_| "agent log unavailable")?;
     if !same_file_state(&before, &opened) || !same_file_state(&before, &current) {
         return Err("agent log changed".into());
     }
-    Ok(page(&spec.profile, &dir.join("checkout").to_string_lossy(), &bytes[prefix..], after,
-        &bytes[..prefix], before.len() > after + size as u64))
+    let more = end > after + size as u64 || (window.is_some() && tail.is_none());
+    Ok(page(&spec.profile, &dir.join("checkout").to_string_lossy(), &bytes[prefix..], after, &bytes[..prefix], more))
 }
 
 fn page(profile: &str, folder: &str, bytes: &[u8], after: u64, previous: &[u8], beyond: bool) -> Page {

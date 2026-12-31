@@ -11,6 +11,7 @@ mod result;
 mod checkpoint;
 mod events;
 mod launch;
+mod overflow;
 mod preflight;
 mod programs;
 mod quota;
@@ -29,9 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -728,7 +729,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Failures in this preparation block all prove that the agent process
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
-    let prepared = (|| -> Result<(PathBuf, fs::File, fs::File, AgentProgram), String> {
+    let prepared = (|| -> Result<(launch::Logs, AgentProgram), String> {
         let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
         let source = super::incoming::source_for(&node.root, &project.source_bare, &spec.run.project,
@@ -739,17 +740,13 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
 
         // No shell, resume/session selector, account material, SSH agent or API
         // key inherited from the initiating client. Auth stays on the trusted VM.
-        let log_path = dir.join("agent.log");
-        let log = OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(&log_path).map_err(|_| "agent log unavailable")?;
-        let errors = OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(dir.join(ERRORS)).map_err(|_| "agent log unavailable")?;
+        let logs = launch::Logs::create(&dir).map_err(|_| "agent log unavailable")?;
         // Validate the checkout and all mount paths before running the version probe.
         programs::command(&spec.profile, &program, spec.model.as_deref(), spec.effort.as_deref(), &node.root, &checkout)?;
         if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
-        Ok((log_path, log, errors, program))
+        Ok((logs, program))
     })();
-    let (log_path, log, errors, program) = match prepared {
+    let (logs, program) = match prepared {
         Ok(values) => values,
         Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
     };
@@ -802,7 +799,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    let Ok(drains) = launch::Drains::start(&mut child, log, errors) else {
+    let Ok(drains) = launch::Drains::start(&mut child, logs) else {
         let _ = child.kill();
         let _ = child.try_wait();
         drop(guard);
@@ -835,7 +832,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     if !drains.finish(Duration::from_secs(10), &exit) {
         return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
     }
-    let verdict = programs::verdict(&spec.profile, exit.code(), &log_path);
+    let verdict = programs::verdict(&spec.profile, exit.code(), &dir.join("agent.log"));
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;
     if latest.state == "running" {
