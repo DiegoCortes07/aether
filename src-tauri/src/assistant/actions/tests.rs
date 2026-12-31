@@ -18,6 +18,69 @@ fn aether_confirmation_token_has_no_deadline_but_regular_tokens_keep_the_ttl() {
     assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + TOKEN_TTL_MS + 1).is_ok());
 }
 
+#[test]
+fn chat_request_runs_its_exact_write_once_without_claiming_a_user_click() {
+    for payload in ["hola", "git push --force"] {
+        let host = Echoing::new("codex", |text| format!("›{text}"), Some(3));
+        let mem = memory();
+        let registry = Registry::new();
+        let raw = raw(ACTION_WRITE, "t-a1", payload);
+        let chat = TargetContext { chat: true, visible: &|_| true };
+        let Issued::Pending(p) = registry.issue_in_context(&raw, &host, &[], &switches_on(&mem, &[], true), NOW, chat).unwrap()
+            else { panic!("expected a prepared action") };
+        assert_eq!(!p.danger.is_empty(), payload != "hola");
+        let execute = || registry.execute_chat_request(&p.token, &p.proposal, &host, Some(&mem), &[], NOW);
+        assert_eq!(execute().unwrap().status, "ok");
+        assert_eq!(execute().unwrap_err().code, "action_unknown");
+        let audit = mem.audit_list(10);
+        assert_eq!(audit.len(), 1);
+        assert!(!audit[0].approved_by_user);
+        assert_eq!(audit[0].execution_status, "ok");
+    }
+}
+
+#[test]
+fn chat_restart_requires_a_decision_only_when_it_would_stop_a_live_agent() {
+    let project = dir();
+    let host = Fake { supports_resume: true, ..Fake::default() };
+    *host.programs.lock().unwrap() = vec![program("claude", "Claude Code", true)];
+    let mem = memory();
+    let registry = Registry::new();
+    for alive in [true, false] {
+        *host.sessions.lock().unwrap() = vec![SessionInfo {
+            cwd: project.clone(), ..session("one", "claude", Some("session-123"), NOW, alive)
+        }];
+        let raw = raw(ACTION_RESTART, "t-one", "");
+        let context = TargetContext { chat: true, visible: &|_| true };
+        let Issued::Pending(p) = registry.issue_in_context(&raw, &host, &[project.clone()], &switches_on(&mem, &[], true), NOW, context).unwrap()
+            else { panic!("expected a prepared restart") };
+        let result = registry.execute_chat_request(&p.token, &p.proposal, &host, Some(&mem), &[], NOW);
+        if alive {
+            assert_eq!(result.unwrap_err().code, "chat_action_blocked");
+            assert!(host.log().is_empty());
+        } else {
+            assert_eq!(result.unwrap().spawned.as_deref(), Some("resumed-1"));
+            assert_eq!(host.log(), [format!("resume claude {project} one session-123")]);
+        }
+    }
+}
+
+#[test]
+fn chat_execution_rejects_terminal_removal_and_non_chat_tokens() {
+    let host = world();
+    let mem = memory();
+    let registry = Registry::new();
+    for (action, target, chat) in [(ACTION_KILL, "t-gs1", true), (ACTION_WRITE, "t-gs1", false)] {
+        let raw = raw(action, target, if action == ACTION_WRITE { "hola" } else { "" });
+        let context = TargetContext { chat, visible: &|_| true };
+        let Issued::Pending(p) = registry.issue_in_context(&raw, &host, &[], &switches_on(&mem, &[], true), NOW, context).unwrap()
+            else { panic!("expected a prepared action") };
+        let error = registry.execute_chat_request(&p.token, &p.proposal, &host, Some(&mem), &[], NOW).unwrap_err();
+        assert_eq!(error.code, if chat { "chat_action_blocked" } else { "action_unknown" });
+    }
+    assert!(host.log().is_empty());
+}
+
 #[derive(Default)]
 struct Fake {
     sessions: Mutex<Vec<SessionInfo>>,

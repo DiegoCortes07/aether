@@ -2132,7 +2132,17 @@ impl Assistant {
         self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 
-    /// Executes one already user-approved `term_write` inside a confirmed global multi-agent operation.
+    /// Executes one exact, single-use chat proposal after Aether's interactive policy has permitted this route.
+    /// This is not a user click: destructive actions stay on the explicit confirmation API, and the audit records false.
+    pub(crate) fn execute_chat_request(&self, token: &str, proposal: &actions::Proposal) -> Result<actions::ActionOutcome, AssistantError> {
+        let term = self.terminals.lock().unwrap().clone()
+            .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
+        let memory = self.memory.lock().unwrap().clone();
+        let waiting = waiting_sessions(&self.store.snapshot());
+        self.actions.execute_chat_request(token, proposal, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
+    }
+
+    /// Executes one frozen target inside a multi-agent operation, preserving its audit origin.
     pub(crate) fn execute_approved_global_write(
         &self,
         target: &actions::Target,

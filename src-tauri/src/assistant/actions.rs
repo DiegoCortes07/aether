@@ -669,6 +669,17 @@ impl super::Assistant {
     pub(crate) fn resumes_terminal(&self, token: &str, prior: &SessionInfo) -> bool {
         self.actions.resumes_terminal(token, prior)
     }
+
+    pub(crate) fn removes_terminal(&self, token: &str) -> bool {
+        self.actions.pending.lock().unwrap().get(token).is_none_or(|item| item.plan.removes_terminal())
+    }
+}
+
+impl Plan {
+    /// The frozen restart plan, not the caller, knows whether a live session would be lost.
+    fn removes_terminal(&self) -> bool {
+        matches!(self, Self::Kill { .. } | Self::Forget { .. } | Self::Restart { stop: Some(_), .. })
+    }
 }
 
 impl Registry {
@@ -954,21 +965,37 @@ impl Registry {
         self.execute_confirmed(token, proposal, None, term, memory, &[], now)
     }
 
+    /// Only the interactive Aether host uses a request instead of a card.
+    pub(super) fn execute_chat_request(&self, token: &str, proposal: &Proposal, term: &dyn Terminals, memory: Option<&Memory>, waiting: &[String], now: u64) -> Result<ActionOutcome, AssistantError> {
+        self.execute_with_approval(token, proposal, None, term, memory, waiting, now, false)
+    }
+
     /// Same, for a proposal that may need the maximum-permission phrase. A wrong or missing phrase does
     /// not burn the token (the phrase is not a secret, only a deliberate extra step) and runs nothing.
     /// `waiting`: the sessions waiting at their own permission prompt now (`waiting_sessions`); an answer key runs only
     /// while its agent is still one of them.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_confirmed(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, waiting: &[String], now: u64) -> Result<ActionOutcome, AssistantError> {
-        {
-            let pending = self.pending.lock().unwrap();
+        self.execute_with_approval(token, proposal, confirmation, term, memory, waiting, now, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_approval(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, waiting: &[String], now: u64, approved_by_user: bool) -> Result<ActionOutcome, AssistantError> {
+        let stored = {
+            let mut pending = self.pending.lock().unwrap();
             if let Some(s) = pending.get(token) {
-                if !s.danger.is_empty() && confirmation.map(str::trim) != Some(super::policy::MAX_PHRASE) {
+                if !approved_by_user && s.expires_at != NO_DEADLINE {
+                    return Err(AssistantError::new("action_unknown", "Esta acción no es una propuesta vigente de chat"));
+                }
+                if !approved_by_user && s.plan.removes_terminal() {
+                    return Err(AssistantError::new("chat_action_blocked", "Cerrar o eliminar una terminal requiere tu confirmación."));
+                }
+                if approved_by_user && !s.danger.is_empty() && confirmation.map(str::trim) != Some(super::policy::MAX_PHRASE) {
                     return Err(AssistantError::new("action_phrase", format!("Esta acción es peligrosa: escribe exactamente \"{}\" para autorizarla.", super::policy::MAX_PHRASE)));
                 }
             }
+            pending.remove(token)
         }
-        let stored = self.pending.lock().unwrap().remove(token)
             .ok_or_else(|| AssistantError::new("action_unknown", "Esta acción ya se usó, caducó o no existe"))?;
         let record = |approved: bool, status: &str| memory.map(|m| m.audit_insert(&entry(&stored.proposal, &stored.audit_target, now, approved, status)));
         if now > stored.expires_at {
@@ -983,7 +1010,7 @@ impl Registry {
         let Some(memory) = memory else {
             return Err(AssistantError::new("audit_unavailable", "No hay registro de auditoría disponible; no se ejecuta nada sin dejar constancia."));
         };
-        let audit = entry(&stored.proposal, &stored.audit_target, now, true, "pending");
+        let audit = entry(&stored.proposal, &stored.audit_target, now, approved_by_user, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
         let result = run_detailed(&stored.plan, term, waiting, echo::Pace::of_run());
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
