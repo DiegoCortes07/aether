@@ -34,6 +34,36 @@ fn admit(mut f: Fixture, expired: bool) -> (Fixture, String, StatusRecord) {
 }
 
 #[test]
+fn an_open_view_prints_the_last_failed_page_without_offering_takeover_or_opening_a_new_view() {
+    let (_f, _, mut status) = admitted("last-page", false);
+    let mut screen = Vec::new();
+    let mut viewer = Viewer::default();
+    status.state = "running".into();
+    let action = viewer.show(&status, &mut screen, |after| {
+        assert_eq!(after, 0);
+        Some(view::Page { steps: vec![], next: 24, more: false })
+    }).unwrap();
+    assert!(matches!(action, Frame::Listen { .. }));
+
+    status.state = "ended".into();
+    status.reason = Some("agent_failed".into());
+    status.exit_code = Some(153);
+    let action = viewer.show(&status, &mut screen, |after| {
+        assert_eq!(after, 24);
+        let step = view::Step { kind: "fails", text: "last diagnostic".into() };
+        Some(view::Page { steps: vec![step], next: 50, more: false })
+    }).unwrap();
+    assert!(matches!(action, Frame::Close));
+    let text = String::from_utf8(screen).unwrap();
+    assert!(text.contains("error │ last diagnostic") && text.contains("código de salida: 153"), "{text}");
+    assert!(!text.contains("tomar el control") && !eligible(&status));
+
+    let mut fresh = Viewer::default();
+    let action = fresh.show(&status, &mut Vec::new(), |_| panic!("a failed run cannot be reopened")).unwrap();
+    assert!(matches!(action, Frame::Close));
+}
+
+#[test]
 fn terminal_outlives_proposal_but_cannot_launch_again() {
     let (f, digest, mut status) = admitted("proposal", false);
     let dir = f.0.run_dir(RUN, 1);

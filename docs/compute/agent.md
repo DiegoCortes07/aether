@@ -244,6 +244,10 @@ con éxito aunque haya caducado la propuesta. Solo queda el tiempo del permiso
 y del presupuesto originales: abrir la terminal no reinicia el reloj ni permite
 relanzar el encargo o retomar uno fallido.
 
+Si el agente falla mientras lo observas, la vista que aún tiene permiso muestra
+los últimos pasos disponibles y el código de salida, si lo hay. Se cierra sin
+ofrecerte el control de un proceso que ya terminó.
+
 Each start still creates a fresh conversation. Conversations persist on the VM,
 including Claude's normal session history. Gentle Shell stores its history beside
 rather than inside the checkout. Neither a session path nor a resume ID is a
@@ -265,6 +269,27 @@ The node refuses linked mount paths or a missing bubblewrap binary.
 | Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
 | OpenCode | `--session <id>` |
 | Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
+
+## Checking a candidate on an authorized build machine
+
+Use the [external validation procedure](../development.md#validación-en-otra-máquina)
+on the exact candidate, including the Linux node and the desktop client. A
+desktop-only run does not exercise the node's pipes, file limits or PTY.
+
+1. Run the node's bounded-output and file-limit regressions. Check the actual
+   Codex executable and any wrapper separately: a wrapper may reset signals.
+   Confirm the limit is unchanged, stderr is bounded and a failed last turn is
+   neither success nor a quota retry. Distinguish an observed signal from 153.
+2. With separate permission for the VM pilot, choose each of the five agents
+   on an eligible account, including one absent from the PC. Check the approved
+   task and model on the target. An unavailable profile must not fall back.
+3. Observe a multi-step task **before it finishes** in the radar and terminal.
+   Open two similarly named jobs by their distinct IDs, detach and reopen one.
+   Confirm closing the view does not cancel the job, no input is sent on open,
+   and only a confirmed takeover resumes the original session.
+4. Exercise a failed attempt and a revoked or expired permission. Check the
+   diagnostic without reopening a failed run, changing accounts or exposing
+   raw logs. Record any missing profile, platform or authorization as untested.
 
 ## Limits
 
