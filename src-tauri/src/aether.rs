@@ -102,6 +102,7 @@ pub mod world;
 pub(crate) mod agents;
 pub(crate) mod live_wait;
 pub(crate) mod mission_card;
+pub(crate) mod activity;
 mod mission_question;
 pub(crate) mod conversation;
 mod continuous;
@@ -349,6 +350,8 @@ impl TurnStopReason {
 
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
+    /// A local display receipt, never model input, persisted history or a permission.
+    Activity { conversation: Option<String>, update: activity::Update },
     EngineStep(EngineStep),
     /// The actual cause of a completed stop, carried only to the chat.
     TurnStopped(TurnStopReason),

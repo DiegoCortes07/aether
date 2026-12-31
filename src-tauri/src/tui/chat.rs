@@ -128,6 +128,7 @@ mod merge;
 mod context_window;
 mod mission_card;
 mod process;
+mod receipts;
 mod constellation;
 mod memory_confirmation;
 mod selector;
@@ -345,6 +346,8 @@ pub(super) enum Entry {
     /// never stored with the conversation and never sent to the model.
     Output { title: String, body: String },
     Integrator { id: String, title: String, body: String },
+    /// An observed subprocess stays visible even when the tool trail is folded.
+    Receipt(receipts::Row),
     /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
     Usage(UsageCard),
     /// The measured answers compared by `/benchmarks`.
@@ -579,6 +582,7 @@ impl Laid {
             Entry::Tool { tool, summary, duration_ms, times, .. } => (tool, summary, duration_ms, times).hash(&mut hasher),
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
+            Entry::Receipt(row) => row.id().hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
             Entry::ConsolePermission(body) => body.hash(&mut hasher),
             Entry::MissionCard(card) => card.hash(&mut hasher),
@@ -1015,7 +1019,7 @@ impl Log {
                 })
             }
             Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
-            Entry::Plan(_) | Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
+            Entry::Plan(_) | Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } | Entry::Receipt(_) => entry,
         };
         // An in-flight reply must stay last so the next delta still appends
         // to it. Apply the normal tool sanitization before inserting the row.
@@ -1108,6 +1112,7 @@ impl Log {
         };
         let mut changed = false;
         for entry in &mut self.entries {
+            if let Entry::Receipt(row) = entry { changed |= row.tick(); }
             if let Entry::MissionCard(card) = entry {
                 let at = card.call_ms().map_or(0, ticked).max(ticked(card.started_ms));
                 if card.age_at_ms != at { card.age_at_ms = at; changed = true; }
@@ -3111,6 +3116,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, place.user_expanded, hits),
         Entry::Notice(text) => notice_lines(text, inner),
+        Entry::Receipt(row) => row.lines(inner),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => error_lines(text, inner, place.resend),
