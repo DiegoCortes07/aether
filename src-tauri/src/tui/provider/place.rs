@@ -83,7 +83,7 @@ pub(super) fn lines(place: &Place, chosen: Option<(Color, &str)>, width: usize) 
         None => (Style::new().fg(theme::NEUTRAL), theme::MUTED, theme::FAINT),
     };
     let portrait = match chosen {
-        Some((ink, agent)) if place.key == VM => sprite::miniature(agent, ink).into_iter().map(Line::from).collect(),
+        Some((_, agent)) if place.key == VM => sprite::portrait(agent, None, None).miniature().into_iter().map(Line::from).collect(),
         Some((_, agent)) => sprite::mascot(agent, None),
         None => Vec::new(),
     };

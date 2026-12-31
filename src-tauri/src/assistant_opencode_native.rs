@@ -498,7 +498,7 @@ impl<'a> Turn<'a> {
                 let command = call.command.as_deref().unwrap_or("").to_owned();
                 drop(calls);
                 self.record_call("shell", id)?;
-                if let Some(mut trace) = self.console.as_ref().and_then(|access| access.command_activity("OpenCode · shell", &command)) {
+                if let Some(mut trace) = self.console_slot.current().as_ref().and_then(|access| access.command_activity("OpenCode · shell", &command)) {
                     trace.running("PC");
                     self.command_traces.insert(id.to_owned(), trace);
                 }
