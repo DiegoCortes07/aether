@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum Outcome { Succeeded, Failed, Cancelled, Unknown }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase { Preparing, Running, Ended(Outcome) }
+pub(crate) enum Phase { Preparing, Waiting, Running, Ended(Outcome) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Update {
@@ -16,6 +16,7 @@ pub(crate) struct Update {
     pub tool: &'static str,
     pub label: String,
     pub detail: String,
+    pub actions: Vec<String>,
     pub phase: Phase,
     pub since: Instant,
     pub duration: Option<Duration>,
@@ -42,7 +43,7 @@ impl Trace {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let update = Update {
             id: NEXT.fetch_add(1, Ordering::Relaxed), tool, label: clean(label, 144), detail: String::new(),
-            phase: Phase::Preparing, since: Instant::now(), duration: None,
+            phase: Phase::Preparing, since: Instant::now(), duration: None, actions: Vec::new(),
         };
         let trace = Self { sender, conversation, update };
         trace.publish();
@@ -58,11 +59,23 @@ impl Trace {
     }
 
     pub(crate) fn running(&mut self, detail: &str) {
-        if self.update.phase == Phase::Preparing {
-            self.update.phase = Phase::Running;
-            self.update.since = Instant::now();
-        }
+        if self.update.phase == Phase::Running && self.update.detail == detail { return; }
+        if self.update.phase != Phase::Running { self.update.since = Instant::now(); }
+        self.update.phase = Phase::Running;
         self.progress(detail);
+    }
+
+    pub(super) fn waiting(&mut self, detail: &str) {
+        if self.update.phase == Phase::Waiting && self.update.detail == detail { return; }
+        self.update.phase = Phase::Waiting;
+        self.progress(detail);
+    }
+
+    pub(super) fn actions(&mut self, recent: &[String]) {
+        if self.update.actions != recent {
+            self.update.actions = recent.to_vec();
+            self.publish();
+        }
     }
 
     pub(crate) fn progress(&mut self, detail: &str) {

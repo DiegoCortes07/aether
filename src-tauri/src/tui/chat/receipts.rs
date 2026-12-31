@@ -28,6 +28,7 @@ impl Row {
     fn new(mut job: Update) -> Self {
         job.label = tool_ui_text(&job.label, 144);
         job.detail = tool_ui_text(&job.detail, 128);
+        for action in &mut job.actions { *action = tool_ui_text(action, 96); }
         let seconds = job.duration.unwrap_or_else(|| job.since.elapsed()).as_secs();
         Self { job, seconds }
     }
@@ -44,6 +45,7 @@ impl Row {
         let job = &self.job;
         let (mark, state, ink) = match job.phase {
             Phase::Preparing => ("○", "Preparando", theme::NEUTRAL),
+            Phase::Waiting => ("◷", "En espera", theme::NEUTRAL),
             Phase::Running => ("●", "En ejecución", theme::CYAN),
             Phase::Ended(Outcome::Succeeded) => ("✓", "Completado", theme::EMERALD),
             Phase::Ended(Outcome::Failed) => ("✕", "Falló", theme::RUBY),
@@ -78,6 +80,9 @@ impl Row {
             margin(), Span::styled(guide, rail), Span::styled(tool_cell_clip(text, child), style),
         ]);
         if split { lines.push(branch("│  ", &job.label, base().fg(CODE))); }
+        for action in &job.actions {
+            lines.push(branch("├─ ", action, base().fg(theme::NEUTRAL)));
+        }
         let state = tool_cell_clip(state, child);
         let spare = child - cells(&state);
         let below = !job.detail.is_empty() && cells(&job.detail) + 3 > spare;
@@ -110,7 +115,7 @@ mod tests {
         log.apply(&AetherEvent::SayDelta { text: "Una ".into() });
         let job = |id| Update {
             id, tool: "cloud_machine", label: "Codex · 東京".into(), detail: format!("VM · run-{id}"),
-            phase: Phase::Running, since: Instant::now(), duration: None,
+            phase: Phase::Running, since: Instant::now(), duration: None, actions: vec!["$ cargo test".into()],
         };
         log.receipt(job(1));
         log.receipt(job(2));
@@ -120,7 +125,7 @@ mod tests {
         assert!(matches!(log.entries().last(), Some(Entry::Aether { text, .. }) if text.contains("Una respuesta")));
         let rows = super::super::window(&log, 80, 20, 0);
         let words = rows.iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
-        for part in ["cloud_machine", "Codex · 東京", "run-1", "Falló", "325 ms", "run-2", "En ejecución"] {
+        for part in ["cloud_machine", "Codex · 東京", "├─ $ cargo test", "run-1", "Falló", "325 ms", "run-2", "En ejecución"] {
             assert!(words.contains(part), "{words}");
         }
         for width in 8..=80 {

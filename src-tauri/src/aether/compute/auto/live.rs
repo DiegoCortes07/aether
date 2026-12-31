@@ -47,6 +47,8 @@ pub(in crate::aether::compute) struct Feed<'a> {
     started: bool,
     steps: bool,
     provider: Option<Agent>,
+    /// Last observed actions for the chat, never output or reasoning.
+    pub(super) recent: Vec<String>,
 }
 
 impl<'a> Feed<'a> {
@@ -57,7 +59,7 @@ impl<'a> Feed<'a> {
 
     pub(in crate::aether::compute) fn with_steps(events: &'a EventStore, root: &Path, steps: bool) -> Self {
         Self { events, project: root.to_string_lossy().into_owned(), epoch: events.highwater().epoch,
-            after: 0, due: 0, started: false, steps, provider: None }
+            after: 0, due: 0, started: false, steps, provider: None, recent: Vec::new() }
     }
 
     /// Emits `SessionStart` immediately once the cloud agent job is accepted/active so the sidebar lists it without
@@ -73,6 +75,7 @@ impl<'a> Feed<'a> {
         let epoch = self.events.highwater().epoch;
         if self.epoch != epoch {
             self.epoch = epoch;
+            self.recent.clear();
             self.after = 0;
             self.started = false;
         }
@@ -138,7 +141,7 @@ impl<'a> Feed<'a> {
         e
     }
 
-    fn push(&self, r: &Record, ts: u64, step: Step) {
+    fn push(&mut self, r: &Record, ts: u64, step: Step) {
         use ActionKind::*;
         let lines = crate::terminal::protocol::strip_ansi(step.text.as_bytes());
         let plain: String = lines.join(" ").chars().filter(|c| !matches!(*c,
@@ -155,6 +158,15 @@ impl<'a> Feed<'a> {
             Fails => (Kind::Error, None),
         };
         let mut e = self.event(r, ts, kind);
+        if let Some(tool) = tool {
+            let label = if tool == "Bash" {
+                format!("$ {}", crate::aether::activity::command_label(&text))
+            } else {
+                "Edit · archivo".to_owned()
+            };
+            if self.recent.len() == 3 { self.recent.remove(0); }
+            self.recent.push(label);
+        }
         if matches!(kind, Kind::Message | Kind::Reasoning) { e.text = Some(text); }
         else { e.detail = Some(text); }
         e.tool = tool.map(str::to_owned);

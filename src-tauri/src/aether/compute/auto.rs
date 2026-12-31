@@ -842,17 +842,51 @@ fn absent(r: &Record, request: &Value, reply: &Value) -> bool {
 }
 
 pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, io: &Io<'_>) -> Result<End, String> {
+    follow_observed(db, repo, project, id, io, None)
+}
+
+/// Project only typed observations from the normal follower. An accepted
+/// request and a queued build both have an active record, but neither proves
+/// that the worker has begun executing the command.
+fn show_run(trace: &mut crate::aether::activity::Trace, r: &Record) {
+    let identity = format!("Sesión {:.12}", r.id());
+    let state = r.receipt.as_ref().and_then(|v| v["state"].as_str());
+    if r.stop_requested {
+        trace.waiting(&format!("{identity} · deteniendo"));
+    } else if r.phase != Phase::Active {
+        trace.waiting(&format!("{identity} · sin respuesta de la máquina"));
+    } else if state == Some("running") {
+        let step = node::step_label(r).map_or(String::new(), |s| format!(" · {s}"));
+        trace.running(&format!("{identity}{step}"));
+    } else {
+        let pending = node::queue_label(r).unwrap_or_else(|| match state {
+            Some("accepted") => "solicitud aceptada",
+            Some("waiting" | "suspended") => "en pausa",
+            _ => "pendiente de inicio",
+        }.into());
+        trace.waiting(&format!("{identity} · {pending}"));
+    }
+}
+
+fn follow_observed(
+    db: &mut Store, repo: &Checkout<'_>, project: &str, id: &str, io: &Io<'_>,
+    mut trace: Option<&mut crate::aether::activity::Trace>,
+) -> Result<End, String> {
     let mut live: Option<live::Feed<'_>> = None;
     let (mut quiet, mut lost) = (None, None);
     let (mut asked, mut failures, mut closed) = (false, 0, false);
     loop {
         let r = db.lookup(project, id)?;
         if r.phase == Phase::Ended {
-            if let Some(mut feed) = live { feed.finish(db, &r, io.now, io.request); }
+            if let Some(mut feed) = live {
+                feed.finish(db, &r, io.now, io.request);
+                if let Some(t) = trace.as_deref_mut() { t.actions(&feed.recent); }
+            }
             // It may also have ended by itself while it was being closed.
             let lost = closed && matches!(r.outcome, Some(Outcome::Cancelled | Outcome::Incomplete));
             return Ok(if lost { End::Lost(r) } else { End::Done(r) });
         }
+        if let Some(t) = trace.as_deref_mut() { show_run(t, &r); }
         let now = (io.now)();
         let since = |start: Option<u64>| start.map_or(0, |start| now.saturating_sub(start));
         if !asked && r.agent().is_some() {
@@ -890,6 +924,7 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
                 quiet = if known { None } else { quiet.or(Some(now)) };
                 lost = if !known && missing.get() { lost.or(Some(now)) } else { None };
                 if next.phase == Phase::Ended { continue; }
+                if let Some(t) = trace.as_deref_mut() { show_run(t, &next); }
             }
             // Another window may be asking the same at this moment.
             Err(why) => {
@@ -905,6 +940,7 @@ pub(super) fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, id: &st
             if current.phase == Phase::Ended { break; }
             if let Some(feed) = &mut live {
                 feed.poll(db, &current, io.now, io.request);
+                if let Some(t) = trace.as_deref_mut() { t.actions(&feed.recent); }
             }
         }
     }

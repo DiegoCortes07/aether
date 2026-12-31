@@ -276,6 +276,51 @@ fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_c
 }
 
 #[test]
+fn codex_on_a_vm_distinguishes_acceptance_from_running_and_keeps_the_run_identity() {
+    use crate::aether::activity::{Outcome as ResultState, Phase as State};
+    let (h, cloud, _) = rig();
+    let activity_events = h.aether.console_events();
+    cloud.caps.borrow_mut().push("agent_steps");
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        if body["op"] == "agent_steps" {
+            let steps = if body["after"] == 0 {
+                json!([{"kind":"runs","text":"cargo test -- private"},
+                       {"kind":"prints","text":"private output"},{"kind":"thinks","text":"private reasoning"}])
+            } else { json!([]) };
+            return Ok(json!({"ok":true,"rid":body["rid"],"result":{"steps":steps,"next":50,"more":false}}));
+        }
+        let reply = far.reply(machine, body);
+        if body["op"] == "agent_status" { far.states.set(vec![(0, "completed")]); }
+        reply
+    }));
+    let question = asked(&h, &cloud, json!({"action":"agent", "agent":"codex", "task":"revisa el parser"}));
+    assert!(question.contains("¿Lo hago?"), "{question}");
+    assert!(!activity_events.try_iter().any(|event| matches!(event, ConsoleMessage::Activity { .. })));
+    assert!(h.aether.say("sí").unwrap().reply.starts_with("Empecé Codex en «nube»"));
+    idle(&h);
+    let activity: Vec<_> = activity_events.try_iter().filter_map(|message| match message {
+        ConsoleMessage::Activity { conversation, update } => {
+            assert_eq!(conversation, h.aether.conversation_key());
+            Some(update)
+        }
+        _ => None,
+    }).collect();
+    let first = activity.first().unwrap();
+    assert_eq!(first.phase, State::Preparing);
+    assert_eq!((first.tool, first.label.as_str()), ("cloud_machine", "Codex · VM nube"));
+    assert!(activity.iter().all(|u| u.id == first.id && !u.detail.contains("parser")));
+    let accepted = activity.iter().position(|u| u.phase == State::Waiting).unwrap();
+    let running = activity.iter().position(|u| u.phase == State::Running).unwrap();
+    assert!(accepted < running, "{activity:?}");
+    let last = activity.last().unwrap();
+    assert_eq!(last.phase, State::Ended(ResultState::Succeeded));
+    assert_eq!(last.actions, ["$ cargo test …"]);
+    assert!(last.detail.starts_with("Sesión ") && activity[running].detail.starts_with(&last.detail));
+}
+
+#[test]
 fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
