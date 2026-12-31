@@ -922,3 +922,64 @@ fn submit_keeps_large_answers_in_separate_frames() {
     wake(&label);
     server.join().unwrap();
 }
+
+#[test]
+fn concurrent_clients_run_interleaved_rpcs_and_stop_joins_all_threads() {
+    let mut engine = Engine::start();
+    let mut c1 = engine.client().expect("c1 connects");
+    let mut c2 = engine.client().expect("c2 connects while c1 is open");
+    let mut c3 = engine.client().expect("c3 connects while c1 and c2 are open");
+
+    // Interleaved RPCs across all three simultaneous authenticated relays.
+    assert_eq!(parse(&c2.exchange(&request(20, "tools/list", json!({}))).unwrap())[0]["id"], 20);
+    assert_eq!(parse(&c1.exchange(&request(10, "tools/call", json!({"name": "echo", "arguments": {"from": 1}}))).unwrap())[0]["result"]["content"][0]["text"], "ok {\"from\":1}");
+    assert_eq!(parse(&c3.exchange(&request(30, "tools/call", json!({"name": "echo", "arguments": {"from": 3}}))).unwrap())[0]["result"]["content"][0]["text"], "ok {\"from\":3}");
+
+    // Dropping one relay leaves the remaining relays unaffected.
+    drop(c2);
+    assert_eq!(parse(&c1.exchange(&request(11, "ping", json!({}))).unwrap())[0]["id"], 11);
+    assert_eq!(parse(&c3.exchange(&request(31, "ping", json!({}))).unwrap())[0]["id"], 31);
+
+    // Stopping while c1 and c3 are still open and idle must unwind and join all connection threads promptly.
+    engine.stop.store(true, Ordering::SeqCst);
+    wake(&engine.label);
+    let thread = engine.thread.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || { let _ = thread.join(); let _ = done.send(()); });
+    finished.recv_timeout(Duration::from_secs(2)).expect("stop must join all idle concurrent connection threads");
+    drop((c1, c3));
+}
+
+#[test]
+fn concurrency_cap_bounds_simultaneous_relays_and_releases_slots_on_disconnect() {
+    let mut engine = Engine::start();
+    let mut held: Vec<Client> = (0..MAX_CONCURRENT_RELAYS)
+        .map(|_| engine.client().expect("within MAX_CONCURRENT_RELAYS"))
+        .collect();
+    for (idx, client) in held.iter_mut().enumerate() {
+        assert_eq!(parse(&client.exchange(&request(idx as u64 + 1, "ping", json!({}))).unwrap())[0]["id"], idx as u64 + 1);
+    }
+
+    // While all MAX_CONCURRENT_RELAYS slots are occupied, an extra relay waits rather than spawning unboundedly.
+    let (label, token) = (engine.label.clone(), engine.token.clone());
+    let (authed_tx, authed_rx) = mpsc::channel();
+    let extra = std::thread::spawn(move || {
+        let mut client = Client::connect(&label, &token, Duration::from_secs(5)).expect("served once a slot opens");
+        let _ = authed_tx.send(());
+        parse(&client.exchange(&request(99, "ping", json!({}))).unwrap())
+    });
+    assert!(
+        authed_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "relay beyond MAX_CONCURRENT_RELAYS must wait while all slots are active",
+    );
+
+    // Closing one active relay releases its slot and unblocks the waiting relay promptly.
+    drop(held.pop());
+    authed_rx.recv_timeout(Duration::from_secs(2)).expect("waiting relay must authenticate once a slot frees up");
+    assert_eq!(extra.join().unwrap()[0]["id"], 99);
+
+    drop(held);
+    engine.stop.store(true, Ordering::SeqCst);
+    wake(&engine.label);
+    engine.thread.take().unwrap().join().unwrap();
+}

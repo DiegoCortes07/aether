@@ -208,6 +208,9 @@ impl Drop for ConsoleSlotGuard<'_> {
 }
 
 /// Long-lived local `mcp_bridge` endpoint bound to a [`TurnSlot`] for warm CLI workers.
+/// Serves bounded concurrent authenticated relay connections (e.g. per-thread relays spawned by
+/// `codex app-server`) against the same turn-gated [`TurnSlot`], and joins all connection threads
+/// cleanly on [`Drop`].
 pub(crate) struct PersistentBridge {
     label: String,
     secret: SecretFile,
@@ -412,5 +415,87 @@ mod tests {
         drop(client);
         drop(bridge);
         assert!(!token_path.exists(), "SecretFile must be removed when PersistentBridge drops");
+    }
+
+    #[test]
+    fn persistent_bridge_serves_concurrent_relays_and_tears_down_cleanly_while_idle() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let bridge = PersistentBridge::start().expect("bridge starts");
+        let token_path = bridge.token_path().to_path_buf();
+        let token = mcp_bridge::read_token_file(&token_path).expect("token readable");
+        let reach = bridge.reach().clone();
+
+        let rpc = |client: &mut mcp_bridge::Client, id: u64, method: &str, params: Value| -> Value {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+            let lines = client.exchange(&req).expect("exchange");
+            serde_json::from_str(&lines[0]).expect("json reply")
+        };
+
+        // Connection #1 authenticates on Turn 1 and stays open idle (simulating a warm Codex thread).
+        let mut first = mcp_bridge::Client::connect(bridge.label(), &token, Duration::from_secs(2))
+            .expect("first relay connects");
+        {
+            let _g1 = bridge.attach(StubHost::new("thread1"));
+            let init = rpc(&mut first, 1, "initialize", json!({"protocolVersion": "2024-11-05"}));
+            assert!(init.get("result").is_some(), "initialize must succeed: {init}");
+            let call = rpc(&mut first, 2, "tools/call", json!({"name": "ping", "arguments": {}}));
+            assert_eq!(call["result"]["content"][0]["text"], json!("thread1:ping"));
+        }
+        assert!(reach.authenticated());
+        assert_eq!(reach.active_authenticated(), 1);
+
+        // Connection #2 connects concurrently on Turn 2 while Connection #1 remains open and idle.
+        let mut second = {
+            let _g2 = bridge.attach(StubHost::new("thread2"));
+            let started = Instant::now();
+            let mut second = mcp_bridge::Client::connect(bridge.label(), &token, Duration::from_millis(500))
+                .expect("second relay must connect concurrently without blocking on idle Connection #1");
+            let rpc_started = Instant::now();
+            let init = rpc(&mut second, 10, "initialize", json!({"protocolVersion": "2024-11-05"}));
+            assert!(init.get("result").is_some(), "second initialize must succeed: {init}");
+            let list = rpc(&mut second, 11, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"][0]["name"], json!("thread2"));
+            let call = rpc(&mut second, 12, "tools/call", json!({"name": "status", "arguments": {}}));
+            assert_eq!(call["result"]["content"][0]["text"], json!("thread2:status"));
+            assert!(
+                rpc_started.elapsed() < Duration::from_millis(100),
+                "concurrent initialize+tools/list+tools/call took {:?} (total {:?})",
+                rpc_started.elapsed(),
+                started.elapsed(),
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "concurrent connect+RPCs stalled for {:?}",
+                started.elapsed(),
+            );
+            assert_eq!(reach.active_authenticated(), 2);
+
+            // Connection #1 remains live and undisturbed, now observing Turn 2's host.
+            let c1_call = rpc(&mut first, 3, "tools/call", json!({"name": "still_alive", "arguments": {}}));
+            assert_eq!(c1_call["result"]["content"][0]["text"], json!("thread2:still_alive"));
+            second
+        };
+
+        // Drop PersistentBridge while BOTH authenticated relays are still open and idle:
+        // must stop the listener and join every connection thread promptly without hanging.
+        let (done_tx, done_rx) = mpsc::channel();
+        let drop_started = Instant::now();
+        std::thread::spawn(move || {
+            drop(bridge);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("PersistentBridge::drop must join all idle concurrent relay threads promptly");
+        assert!(drop_started.elapsed() < Duration::from_secs(2));
+        assert!(reach.authenticated(), "Reach::authenticated remains monotonic");
+        assert_eq!(reach.active_authenticated(), 0, "all connection threads must have exited before drop returned");
+        assert!(!token_path.exists(), "SecretFile must be removed when PersistentBridge drops");
+
+        // Both closed client handles now fail closed on any further exchange.
+        assert!(first.exchange(&json!({"jsonrpc": "2.0", "id": 99, "method": "ping", "params": {}}).to_string()).is_err());
+        assert!(second.exchange(&json!({"jsonrpc": "2.0", "id": 100, "method": "ping", "params": {}}).to_string()).is_err());
     }
 }

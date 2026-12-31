@@ -464,11 +464,7 @@ impl LocalSocketEndpoint {
         Ok(Self { listener, path, identity, lease: Arc::new(()) })
     }
 
-    /// Waits for one client (`poll`, interrupted waits resumed against the same deadline) and returns the server
-    /// stream with `SO_RCVTIMEO`/`SO_SNDTIMEO` set to `timeout`. `TimedOut` leaves the endpoint listening. While a
-    /// previous stream is alive the call fails and touches nothing. The peer is not checked here: `Session::accept`
-    /// runs `verify_peer_user` before any protocol byte, and closes the connection when it refuses.
-    pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<SocketStream> {
+    fn accept_raw(&mut self, timeout: Duration) -> io::Result<SocketStream> {
         if Arc::strong_count(&self.lease) > 1 {
             return Err(still_open());
         }
@@ -491,9 +487,24 @@ impl LocalSocketEndpoint {
             break;
         }
         let (stream, _) = self.listener.accept()?;
-        let mut stream = SocketStream::new(stream, timeout)?;
+        SocketStream::new(stream, timeout)
+    }
+
+    /// Waits for one client (`poll`, interrupted waits resumed against the same deadline) and returns the server
+    /// stream with `SO_RCVTIMEO`/`SO_SNDTIMEO` set to `timeout`. `TimedOut` leaves the endpoint listening. While a
+    /// previous stream is alive the call fails and touches nothing. The peer is not checked here: `Session::accept`
+    /// runs `verify_peer_user` before any protocol byte, and closes the connection when it refuses.
+    pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<SocketStream> {
+        let mut stream = self.accept_raw(timeout)?;
         stream._lease = Some(Arc::clone(&self.lease));
         Ok(stream)
+    }
+
+    /// Waits for one client and returns an independently owned [`SocketStream`] without attaching the
+    /// endpoint's single-connection lease, so additional clients can stay connected concurrently while
+    /// earlier streams remain open. Still refuses mixing with a live leased [`accept`] stream.
+    pub(crate) fn accept_concurrent(&mut self, timeout: Duration) -> io::Result<SocketStream> {
+        self.accept_raw(timeout)
     }
 
     /// Nothing to reset: a socket serves its next client as soon as the previous stream is dropped. Kept so the server

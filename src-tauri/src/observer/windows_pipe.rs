@@ -6,7 +6,7 @@
 //! Creates only the first instance of `\\.\pipe\aether-observer-<label>` and checks the
 //! live handle's owner/DACL metadata. The label is injected: 1..=96 ASCII alphanumeric
 //! or `-` characters (so the full name stays far below the 256-character pipe limit).
-use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata};
+use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata, PIPE_ACCESS_MASK};
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{mpsc::RecvTimeoutError, Arc};
 use std::time::{Duration, Instant};
@@ -44,15 +44,50 @@ unsafe extern "system" {
     fn GetNamedPipeClientProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
     fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
 }
+#[repr(C)]
+struct UnicodeString { length: u16, maximum_length: u16, buffer: *mut u16 }
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: *mut c_void,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+#[repr(C)]
+struct IoStatusBlock { status_or_pointer: usize, information: usize }
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateNamedPipeFile(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        named_pipe_type: u32,
+        read_mode: u32,
+        completion_mode: u32,
+        maximum_instances: u32,
+        inbound_quota: u32,
+        outbound_quota: u32,
+        default_timeout: *const i64,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
 // Native OVERLAPPED layout (the offset union is unused for pipes).
 #[repr(C)]
 struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: *mut c_void }
 // DUPLEX | FIRST_PIPE_INSTANCE | OVERLAPPED; BYTE | READMODE_BYTE | WAIT | REJECT_REMOTE_CLIENTS.
 const OPEN_MODE: u32 = 3 | 0x0008_0000 | 0x4000_0000;
 const PIPE_MODE: u32 = 8;
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
 const MAX_LABEL: usize = 96;
 const PREFIX: &str = "\\\\.\\pipe\\aether-observer-";
+const NT_PREFIX: &str = "\\??\\pipe\\aether-observer-";
 /// Default per-operation (and connect) deadline; callers pass the value they want.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const BUFFER: usize = 65536;
@@ -285,20 +320,85 @@ impl Write for PipeStream {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-/// The single server instance of a private local pipe, owned for the endpoint's whole
-/// lifetime so the name is never released between connections. Dropping the endpoint closes
-/// the instance; the name disappears once every handle (including a live stream's duplicate)
-/// is closed. Not constructible from an arbitrary handle. `accept` hands out one connection at
-/// a time as a `PipeStream` on a duplicated handle; `reset` makes the instance listen again.
-pub(crate) struct LocalPipeEndpoint { handle: OwnedHandle, event: OwnedHandle, lease: Arc<()>, timeout: Duration }
+/// Server endpoint of a private local pipe, owned for the endpoint's whole lifetime so the
+/// name is never released between connections. Dropping the endpoint closes its listening
+/// instance; the name disappears once every handle (including live server streams) is closed.
+/// Not constructible from an arbitrary handle. `accept` hands out one leased connection at a
+/// time on a duplicated handle (`reset` makes that instance listen again); `accept_concurrent`
+/// hands out each connected instance directly and immediately provisions a new private
+/// listening instance so multiple clients can stay connected concurrently.
+pub(crate) struct LocalPipeEndpoint {
+    nt_name: Vec<u16>,
+    handle: OwnedHandle,
+    event: OwnedHandle,
+    lease: Arc<()>,
+    timeout: Duration,
+}
 
 fn still_open() -> io::Error { io::Error::other("observer pipe connection still open") }
 
 impl LocalPipeEndpoint {
+    /// Opens a subsequent listening instance of an already-created pipe using `NtCreateNamedPipeFile`
+    /// with the exact `PIPE_ACCESS_MASK` (Win32 `CreateNamedPipeW` internally requests EA/write-attr
+    /// rights intentionally omitted from our private DACL) and `FILE_OPEN` (fail-closed: never
+    /// creates a default-DACL pipe if the first instance disappeared).
+    fn create_next_instance(&self) -> io::Result<OwnedHandle> {
+        let chars = self.nt_name.len().saturating_sub(1);
+        let length = u16::try_from(chars.saturating_mul(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid observer pipe label"))?;
+        let maximum_length = u16::try_from(self.nt_name.len().saturating_mul(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid observer pipe label"))?;
+        let mut unicode_name = UnicodeString {
+            length,
+            maximum_length,
+            buffer: self.nt_name.as_ptr().cast_mut(),
+        };
+        let mut object_attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: null_mut(),
+            object_name: &mut unicode_name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: null_mut(),
+            security_quality_of_service: null_mut(),
+        };
+        let mut io_status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+        let default_timeout: i64 = -500_000;
+        let mut raw = null_mut();
+        let status = unsafe {
+            NtCreateNamedPipeFile(
+                &mut raw,
+                PIPE_ACCESS_MASK,
+                &mut object_attributes,
+                &mut io_status,
+                3, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                1, // FILE_OPEN: fail closed if the first instance is gone
+                0, // asynchronous (overlapped) IO
+                2, // FILE_PIPE_BYTE_STREAM_TYPE | FILE_PIPE_REJECT_REMOTE_CLIENTS
+                0, // FILE_PIPE_BYTE_STREAM_MODE
+                0, // FILE_PIPE_QUEUE_OPERATION
+                255,
+                BUFFER as u32,
+                BUFFER as u32,
+                &default_timeout,
+            )
+        };
+        if status != 0 {
+            let dos = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(dos as i32));
+        }
+        if raw.is_null() || raw == INVALID_HANDLE {
+            return Err(io::Error::other("invalid pipe handle"));
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        validate_pipe_metadata(handle.as_handle())?; // Drop closes the handle on rejection.
+        Ok(handle)
+    }
+
     /// Validates the label before any OS call, then refuses to return an endpoint
     /// whose actual owner/DACL does not match the private policy.
     pub(crate) fn create(label: &str) -> io::Result<Self> {
         let name = pipe_name(label)?;
+        let nt_name: Vec<u16> = NT_PREFIX.encode_utf16().chain(label.encode_utf16()).chain(Some(0)).collect();
         // Must outlive CreateNamedPipeW; the OS copies the descriptor into the object.
         let descriptor = PrivatePipeDescriptor::current_user()?;
         let mut attributes = SecurityAttributes {
@@ -312,7 +412,7 @@ impl LocalPipeEndpoint {
         if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let event = create_manual_event()?;
-        let endpoint = Self { handle, event, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
+        let endpoint = Self { nt_name, handle, event, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
         endpoint.validate_metadata()?; // Drop closes the handle on rejection.
         Ok(endpoint)
     }
@@ -348,6 +448,25 @@ impl LocalPipeEndpoint {
             Role::Server, timeout)?;
         stream._lease = Some(Arc::clone(&self.lease));
         Ok(stream)
+    }
+
+    /// Waits for one client, immediately provisions a fresh private listening pipe instance on
+    /// the same name (before handing away the connected handle so the name is never vacant), and
+    /// returns an independently owned [`PipeStream`] with no endpoint lease. Subsequent clients
+    /// connect immediately while earlier streams remain open. Still refuses mixing with a live
+    /// leased [`accept`] stream.
+    pub(crate) fn accept_concurrent(&mut self, timeout: Duration) -> io::Result<PipeStream> {
+        if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
+        let handle = self.handle.as_raw_handle();
+        match unsafe { run_overlapped(handle, &self.event, timeout, |o| ConnectNamedPipe(handle, o)) } {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(CONNECTED) => {}
+            Err(error) => return Err(error),
+        }
+        self.timeout = timeout;
+        let next = self.create_next_instance()?;
+        let connected = std::mem::replace(&mut self.handle, next);
+        PipeStream::try_new(connected, Role::Server, timeout)
     }
 
     /// Ends the current connection (`DisconnectNamedPipe`) so `accept` can listen again; the
