@@ -224,11 +224,15 @@ enum Approval {
     RestartVm(Box<PowerCycle>),
     Deliver { plan: Box<delivery::DeliveryPlan>, details: String, parts: Vec<ConfirmPart> },
     VmManage { plan: Box<vm::gcloud::VmPlan>, details: String, parts: Vec<ConfirmPart> },
-    Stop { project: String, root: PathBuf, id: String, what: String, machine: String },
+    Stop { project: String, root: PathBuf, id: String, what: String, machine: String, agent: bool },
     StopDelivery { project: String, root: PathBuf, id: String, what: String, target: String },
 }
 
 impl Ask {
+    pub(in crate::aether) fn stops_agent(&self) -> bool {
+        matches!(&self.0, Approval::Stop { agent: true, .. })
+    }
+
     pub(in crate::aether) fn kind(&self) -> &'static str {
         match &self.0 {
             Approval::Deliver { .. } => delivery::AUDIT,
@@ -1010,6 +1014,9 @@ impl Aether {
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let plan = delivery::prepare_delivery(&mut db, &repo, &project, &dreq, &io)?;
+        if !self.requested_delivery(&plan.target_branch, plan.included_branches.iter().map(|source| source.branch.as_str())) {
+            return Err("El destino de compilación ya está elegido, pero no pude vincular las ramas de esta entrega con el encargo. Aclara solo qué ramas o misiones integrar y en cuál; no incluyas otras.".into());
+        }
         let details = plan.details(&db);
         let parts = plan.parts(&db);
         Ok(self.ask_op(
@@ -1045,7 +1052,7 @@ impl Aether {
         }
         let r = pick(&db, &project, id, |r| r.phase != Phase::Ended, "no hay ningún trabajo en marcha en la nube en este proyecto")?;
         if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(&r))); }
-        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(&r), machine: r.plan.run.destination.clone() });
+        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(&r), machine: r.plan.run.destination.clone(), agent: r.agent().is_some() });
         Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()))
     }
 

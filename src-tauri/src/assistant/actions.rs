@@ -310,7 +310,7 @@ pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
     }).collect()
 }
 
-pub(crate) enum ApprovedWriteOrigin { Global, Compute }
+pub(crate) enum ApprovedWriteOrigin { Global, RequestedGlobal, Compute }
 
 /// Direct Compute notices must never answer an interactive question or follow a
 /// rebound session. The terminal host still enforces the owner under its lock.
@@ -1047,8 +1047,10 @@ impl Registry {
             return Err(AssistantError::new("audit_unavailable", "No hay registro de auditoría disponible; no se ejecuta nada sin dejar constancia."));
         };
         let target_label = label(target);
+        let approved = !matches!(origin, ApprovedWriteOrigin::RequestedGlobal);
         let (title, explanation) = match origin {
             ApprovedWriteOrigin::Global => ("Mensaje global a agentes", "Acción global confirmada por el usuario"),
+            ApprovedWriteOrigin::RequestedGlobal => ("Mensaje global a agentes", "Mensaje solicitado en el chat"),
             ApprovedWriteOrigin::Compute => ("Aviso de Compute a una misión", "Fallos nuevos confirmados por el usuario"),
         };
         let proposal = Proposal {
@@ -1061,7 +1063,7 @@ impl Registry {
         };
         let plan = Plan::Write { hosted_id: target.hosted_id.clone(), owner: owner.clone(), text };
         let audit_target = format!("{} | {} | host={} owner={}", proposal.target_session, target_label, target.hosted_id, owner.session_id);
-        let audit = entry(&proposal, &audit_target, now, true, "pending");
+        let audit = entry(&proposal, &audit_target, now, approved, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
         let result = run_detailed(&plan, term, waiting, echo::Pace::of_run());
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };

@@ -859,6 +859,7 @@ impl Aether {
             .take()
             .filter(|w| w.id == id);
         let intent = if shown && !selection.view.facts.asks { LaunchIntent::Picked } else { LaunchIntent::Propose };
+        let _request = self.enter_request(None);
         let outcome = match launch {
             CloudLaunch::Task(call, mode) => self.cloud_machine_tool_for(&call, intent, warm.as_deref(), mode),
             CloudLaunch::Handoff(errand) => self.cloud_errand_for(errand, intent, warm.as_deref()),

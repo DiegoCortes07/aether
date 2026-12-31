@@ -14,7 +14,7 @@ use crate::persistence::{AutonomySettings, Memory};
 use std::sync::Arc;
 
 const NO_MEMORY: &str = "La memoria de AETHER no está disponible: /autonomy no puede leer ni guardar la autonomía.";
-const CEILING: &str = "Las acciones que exigen «AUTORIZO PELIGRO» (push inicial, publicar ramas, repos públicos, borrar agentes, añadir raíces, borrados irreversibles) nunca son automáticas: ningún perfil ni interruptor las salta.";
+const CEILING: &str = "En el chat, tu pedido basta para ejecutar sus pasos. Solo se pide confirmación para cerrar o eliminar terminales de agentes o reiniciar agentes activos, incluso con auto_kill. Los bloqueos de seguridad siguen vigentes.";
 const AUTO_VERIFY_NOTE: &str = "auto_verify queda guardada, pero ninguna función lo usa todavía.";
 
 /// A preset that waits for the user's answer.

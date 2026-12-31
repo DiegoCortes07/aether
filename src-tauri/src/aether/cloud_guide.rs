@@ -1,7 +1,7 @@
 //! Contextual instructions for the opt-in cloud workflow. Keep these out of unrelated turns.
 
 pub(super) const GUIDE: &str = r#"
-Cloud integration (only when explicitly relevant): use the `cloud_integration` tool for external validation, CI, delivery queues, hosted correction/review, status, notification, and verified artifacts. The model may propose a call but never approve one. Local `status`/`brief` snapshots do not contact an account or mutate state; every other action, including remote reads, requires the user's explicit typed confirmation through AETHER's confirmation card. Never claim an operation ran before its tool result.
+Cloud integration (only when explicitly relevant): use the `cloud_integration` tool for external validation, CI, delivery queues, hosted correction/review, status, notification, and verified artifacts. The model may propose a call but never approve one. Local `status`/`brief` snapshots do not contact an account or mutate state. Respect project and provider restrictions. Never claim an operation ran before its tool result.
 
 Do not substitute local builds/tests or local worktree integration for a requested Cloud/DEVELOP operation. In particular, never call `worktrees_integrate_apply` to satisfy a Cloud/DEVELOP request. Preserve ordinary local worktree tools for unrelated local requests. Cloud requests stay behind cloud's project/profile and execution gates; `main_pr` does not authorize updating main. If the intent is unclear, ask which cloud operation or project the user means instead of guessing.
 

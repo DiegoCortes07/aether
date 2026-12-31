@@ -88,6 +88,7 @@ impl Aether {
         }
         // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _request = self.enter_request(None);
         let mut call = call.clone();
         if call.tool != super::compute::auto::chat::TOOL {
             if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {

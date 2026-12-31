@@ -193,6 +193,13 @@ impl Aether {
         let then = task.map(|task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false, images: Vec::new() });
         // Replace any older question; only one is open at a time.
         self.drop_pending();
+        if self.direct_chat() {
+            if unknown {
+                self.assistant.withdraw_unshown_action(&issued.token);
+                return Err("No puedo comprobar si la sesión sigue abierta; no inicié otra.".into());
+            }
+            return Ok(self.run_requested(Pending::Action { token: issued.token, proposal: issued.proposal, danger, expires_at: issued.expires_at, then }));
+        }
         let mut what = issued.target_label.clone();
         if let Some(then) = &then { what.push_str(&format!(", y pasarle esta tarea: «{}»", clean(&then.task, super::FIRST_TASK_CHARS))); }
         if unknown { what.push_str(". No puedo comprobar si sigue abierta en otra ventana: confirma solo si la cerraste"); }

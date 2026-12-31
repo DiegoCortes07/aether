@@ -2148,12 +2148,14 @@ impl Assistant {
         target: &actions::Target,
         owner: &crate::terminal::protocol::ExpectedOwner,
         text: &str,
+        approved_by_user: bool,
     ) -> Result<actions::ActionOutcome, AssistantError> {
         let term = self.terminals.lock().unwrap().clone()
             .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
         let memory = self.memory.lock().unwrap().clone();
         let waiting = waiting_sessions(&self.store.snapshot());
-        self.actions.execute_approved_write(actions::ApprovedWriteOrigin::Global, target, owner, text, &*term,
+        let origin = if approved_by_user { actions::ApprovedWriteOrigin::Global } else { actions::ApprovedWriteOrigin::RequestedGlobal };
+        self.actions.execute_approved_write(origin, target, owner, text, &*term,
             memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 

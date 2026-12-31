@@ -56,7 +56,8 @@ fn bare_autonomy_shows_global_and_project_tables_with_limits_and_the_hard_ceilin
     assert!(body.contains("strict"), "{body}");
     assert!(body.contains("create_project: máx. 5 cada 5 min"), "{body}");
     assert!(body.contains("acciones automáticas: máx. 6 cada 5 min (paradas: máx. 3)"), "{body}");
-    assert!(body.contains("AUTORIZO PELIGRO") && body.contains("nunca son automáticas"), "{body}");
+    assert!(body.contains("cerrar o eliminar terminales") && body.contains("reiniciar agentes activos"), "{body}");
+    assert!(!body.contains("AUTORIZO PELIGRO"), "{body}");
     assert_eq!(audits(&memory), 0, "reading changes nothing");
 
     memory.set_autonomy(&Scope::Global, dev(), "test", 1).unwrap();

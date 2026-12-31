@@ -218,7 +218,11 @@ impl Aether {
         if self.stop.load(Ordering::SeqCst) || self.read_only_host() { return self.refuse(TOOL, "lote cancelado"); }
         let batch = Batch { id: uuid::Uuid::new_v4().to_string(), summary: summary.clone(), danger: danger.clone(),
             expires_at, items: COLLECT.take().unwrap() };
-        *self.pending.lock().unwrap() = Some(Pending::Batch(batch));
+        let pending = Pending::Batch(batch);
+        if self.direct_chat() && !pending.removes_terminal(&self.assistant) {
+            return self.run_requested(pending);
+        }
+        *self.pending.lock().unwrap() = Some(pending);
         self.emit(AetherEvent::Confirm { title: "action_batch".into(), what: summary, danger: danger.clone(), parts,
             question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
@@ -234,7 +238,7 @@ impl Aether {
         }
     }
 
-    pub(super) fn run_batch(&self, batch: Batch, confirmation: Option<&str>, ran: &mut bool) -> String {
+    pub(super) fn run_batch(&self, batch: Batch, decision: super::request_policy::Decision<'_>, ran: &mut bool) -> String {
         let mut report = Vec::new();
         *ran = true;
         for (i, item) in batch.items.into_iter().enumerate() {
@@ -245,8 +249,12 @@ impl Aether {
             } else {
                 match item.job {
                     Job::Pending(p) => {
-                        let phrase = if p.danger().is_empty() { None } else { confirmation };
-                        self.run_pending(p, phrase, crate::collector::now_ms(), &mut done)
+                        use super::request_policy::Decision;
+                        let child = match decision {
+                            Decision::Confirmed(_) if p.danger().is_empty() => Decision::Confirmed(None),
+                            other => other,
+                        };
+                        self.execute_prepared(p, child, crate::collector::now_ms(), &mut done, &mut None)
                     }
                     Job::Visibility { hide, sessions } => match self.apply_visibility(hide, &sessions) {
                         Ok(text) => { done = true; text }
