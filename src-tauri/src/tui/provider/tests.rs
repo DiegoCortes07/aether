@@ -1750,6 +1750,7 @@ fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and
     let screen = rows.join("\n");
     assert!(screen.contains("Lugar de inicio") && screen.contains("Este PC") && screen.contains("Máquina virtual"), "{screen}");
     assert_eq!(local.launch_accepts(), None, "the location choice alone cannot authorize the task");
+    assert!(!local.cloud_launch_shown());
 
     let mut switched_location = Picker::for_launch(view.clone());
     assert!(switched_location.switch_tab(true));
@@ -1765,10 +1766,13 @@ fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and
     assert!(drawn(100, 30, &vm).0.join("\n").contains("Enter elige el modelo · Esc cancela"));
     assert_eq!(vm.launch_enter(), None, "selecting Máquina virtual immediately moves to the model step with zero blocking I/O");
     assert_eq!(vm.chosen_location(), Location::VirtualMachine);
+    assert!(!vm.cloud_launch_shown(), "the model step has not been drawn yet");
     let vm_model_screen = drawn(100, 30, &vm).0.join("\n");
     assert!(vm_model_screen.contains("Modelo de inicio · Claude Code"), "{vm_model_screen}");
     assert!(vm_model_screen.contains("en la máquina virtual, desde tu último commit"), "{vm_model_screen}");
-    assert_eq!(vm.launch_accepts(), None, "a VM choice always confirms through its typed cloud card");
+    assert!(vm_model_screen.contains("Enter lanza · Esc cancela"), "{vm_model_screen}");
+    assert!(vm.cloud_launch_shown());
+    assert_eq!(vm.launch_accepts(), None, "a VM choice never authorizes a local launch");
     let launched = vm.launch_enter().expect("final step returns the selected model with VirtualMachine location");
     assert_eq!(launched.location, Location::VirtualMachine);
     assert_eq!(launched.model, "claude-sonnet-5-5");
@@ -1795,9 +1799,11 @@ fn launch_location_is_an_explicit_first_choice_and_vm_follows_the_same_model_and
     let mut vm_effort = Picker::for_launch(effort_vm_view);
     vm_effort.step(Dir::Down);
     assert_eq!(vm_effort.launch_enter(), None);
-    assert!(drawn(100, 30, &vm_effort).0.join("\n").contains("Modelo de inicio · Codex (1/2)"));
+    let model = drawn(100, 30, &vm_effort).0.join("\n");
+    assert!(model.contains("Modelo de inicio · Codex (1/2)") && model.contains("Enter sigue"), "{model}");
     assert_eq!(vm_effort.launch_enter(), None);
-    assert!(drawn(100, 30, &vm_effort).0.join("\n").contains("Esfuerzo de inicio · Codex (2/2)"));
+    let effort = drawn(100, 30, &vm_effort).0.join("\n");
+    assert!(effort.contains("Esfuerzo de inicio · Codex (2/2)") && effort.contains("Enter lanza"), "{effort}");
     let codex_launched = vm_effort.launch_enter().expect("Codex effort step completes VM launch");
     assert_eq!(codex_launched.location, Location::VirtualMachine);
     assert!(codex_launched.rest.is_some());
@@ -1821,7 +1827,9 @@ fn vm_only_profiles_are_offered_after_location_without_adding_them_to_local_tabs
     assert_eq!(picker.launch_enter(), None);
     assert_eq!(picker.chosen_location(), Location::VirtualMachine);
     assert_eq!(picker.launch_program(), Some("claude"));
-    assert!(drawn(100, 30, &picker).0.join("\n").contains("Usar configuración de la VM"));
+    let screen = drawn(100, 30, &picker).0.join("\n");
+    assert!(screen.contains("Usar configuración de la VM") && screen.contains("Enter lanza"), "{screen}");
+    assert!(picker.cloud_launch_shown());
     assert_eq!(picker.launch_enter(), Some(Launch { model: String::new(), rest: None, program: Some("claude".into()), location: Location::VirtualMachine }));
     assert!(picker.switch_tab(true));
     assert_eq!(picker.launch_program(), Some("agy"));
@@ -1849,8 +1857,11 @@ fn vm_tabs_survive_switching_at_the_location_step_and_keep_efforts_aligned() {
     assert_eq!(p.launch_enter(), None);
     assert_eq!(p.launch_program(), Some("codex"));
     assert_eq!(p.launch_model(), Some(""));
+    let default_row = drawn(100, 30, &p).0.join("\n");
+    assert!(p.cloud_launch_shown() && default_row.contains("Enter lanza"), "{default_row}");
     p.step(Dir::Down);
     assert_eq!(p.launch_model(), Some("gpt-6.2-astra"));
+    assert!(drawn(100, 30, &p).0.join("\n").contains("Enter sigue"));
     assert_eq!(p.launch_enter(), None, "the explicit first model, not the VM default row, owns its levels");
     let launch = p.launch_enter().unwrap();
     assert_eq!(launch.location, Location::VirtualMachine);

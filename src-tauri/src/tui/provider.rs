@@ -878,6 +878,12 @@ impl Picker {
         (!self.location_step && self.chosen_location == Location::Local && self.told.get()).then_some(self.facts.danger.as_slice())
     }
 
+    /// The VM picker can authorize the displayed task, never an additional risk or decision.
+    pub(super) fn cloud_launch_shown(&self) -> bool {
+        self.chosen_location == Location::VirtualMachine && !self.location_step && self.told.get()
+            && !self.facts.asks && self.facts.danger.is_empty()
+    }
+
     pub(super) fn in_location_step(&self) -> bool { self.location_step }
 
     pub(super) fn chosen_location(&self) -> Location { self.chosen_location }
@@ -1048,6 +1054,7 @@ impl Picker {
         if self.location_step {
             self.chosen_location = if name == place::VM { Location::VirtualMachine } else { Location::Local };
             self.location_step = false;
+            if self.chosen_location == Location::VirtualMachine { self.told.set(false); }
             if self.chosen_location == Location::VirtualMachine && !self.cloud_tabs.is_empty() {
                 let tabs = std::mem::take(&mut self.cloud_tabs);
                 let tab = tabs.iter().position(|view| view.program == self.guest).unwrap_or(0);
@@ -1553,7 +1560,7 @@ impl Picker {
             (Some(_), _) if step.rows.is_empty() => "Esc cancela",
             // A choice that starts nothing yet goes on in the chat: one with a decision of its own (`LaunchFacts::asks`) or
             // with something that this screen had no room to say (`launch_accepts`).
-            (Some(_), _) if self.chosen_location == Location::VirtualMachine || self.facts.asks || !self.last_step(step) || !self.told.get() => LAUNCH_NEXT_HINT,
+            (Some(_), _) if self.facts.asks || !self.last_step(step) || !self.told.get() => LAUNCH_NEXT_HINT,
             (Some(_), _) if self.facts.danger.is_empty() => LAUNCH_HINT,
             (Some(_), _) => LAUNCH_RISK_HINT,
             (None, Some((kind, _))) => kind.hint(),

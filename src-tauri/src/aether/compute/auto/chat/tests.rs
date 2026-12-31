@@ -91,6 +91,14 @@ fn audited(h: &Harness) -> Vec<(String, bool)> {
     h.memory.audit_list(20).into_iter().filter(|row| row.action_kind == AUDIT).map(|row| (row.execution_status, row.approved_by_user)).collect()
 }
 
+fn launched_from_picker(h: &Harness, reply: &str) {
+    assert!(reply.starts_with("Solicitud registrada: ") && !reply.contains("¿Lo hago?"), "{reply}");
+    assert!(h.aether.pending.lock().unwrap().is_none());
+    assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
+    idle(h);
+    assert_eq!(audited(h), [("ok".to_owned(), true)]);
+}
+
 #[test]
 fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
     let (h, cloud, _) = rig();
@@ -218,6 +226,56 @@ fn proposed(h: &Harness, cloud: &Cloud, context: &str) -> crate::aether::LaunchS
     }
 }
 
+fn task_picker(h: &Harness, cloud: &Cloud, task: &str) -> crate::aether::LaunchSelection {
+    use crate::aether::{launch_selection, Followup, RawProposal};
+    h.aether.enable_launch_selection();
+    let request = launch_selection::Request::Agent {
+        raw: RawProposal {
+            title: "Iniciar un agente".into(), target_session: cloud.pc.to_string_lossy().into_owned(),
+            action: "term_spawn".into(), payload: "claude".into(), explanation: String::new(), launch: Default::default(),
+        },
+        then: Some(Followup { task: task.into(), automatic: false, images: Vec::new() }),
+        no_task: false, recommended: None,
+    };
+    h.aether.stage_launch(request, Vec::new(), h.aether.launch_epoch());
+    h.aether.launch_selection().expect("the launch screen")
+}
+
+#[test]
+fn only_the_final_vm_choice_sends_the_plain_task() {
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "completed")]);
+    let view = task_picker(&h, &cloud, "Revisa el parser");
+    assert!(h.aether.choose_cloud_launch(&view.id, Some("claude"), "not-a-model", None, None, true).is_err());
+    assert!(!sent(&cloud) && audited(&h).is_empty());
+    let reply = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, true).unwrap();
+    assert!(reply.contains("Claude en «nube» («Revisa el parser»)"), "{reply}");
+    launched_from_picker(&h, &reply);
+    assert_eq!(cloud.seen.borrow().iter().filter(|op| *op == "agent_start nube").count(), 1);
+}
+
+#[test]
+fn a_vm_choice_that_could_not_show_the_task_only_proposes_it() {
+    let (h, cloud, _) = rig();
+    let view = task_picker(&h, &cloud, "Revisa el parser");
+    h.aether.warm_cloud_launch(&view.id, Some("claude"));
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, false).unwrap();
+    assert!(question.contains("¿Lo hago?") && card(&h).contains("Revisa el parser"), "{question}");
+    assert_eq!(*cloud.seen.borrow(), ["hello nube", "probe nube", "sources nube"]);
+    assert!(!sent(&cloud) && audited(&h).is_empty());
+}
+
+#[test]
+fn a_risk_not_shown_in_the_picker_still_requires_the_exact_phrase() {
+    let (h, cloud, _) = rig();
+    // The selection had no warnings, but the final plan detects a risky command.
+    let view = task_picker(&h, &cloud, "Ejecuta git push");
+    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, true).unwrap();
+    assert!(question.contains("AUTORIZO PELIGRO"), "{question}");
+    assert!(h.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Confirm { danger, .. } if !danger.is_empty())));
+    assert!(!sent(&cloud) && audited(&h).is_empty());
+}
+
 /// 2026-12-29: «necesito que al igual que funciona en mi pc local, se pueda enviar handoffs de lo mas normal».
 #[test]
 fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
@@ -234,22 +292,16 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 
     let view = proposed(&h, &cloud, "Falla con «comillas»\ny con dos líneas");
     assert!(view.cloud_available, "{:?}", view.cloud_note);
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap();
-    assert!(question.contains("lanzar Claude con su handoff en tu máquina «nube», desde el commit") && question.contains("¿Lo hago?"), "{question}");
-    let shown = card(&h);
-    assert!(shown.contains("Tarea para Claude: Arregla el parser") && shown.contains("Handoff que sale de este PC: "), "{shown}");
-    assert!(!sent(&cloud) && h.aether.launch_selection().is_none());
-
-    let said = h.aether.say("sí").unwrap().reply;
+    let said = h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, true).unwrap();
     assert!(said.starts_with("Solicitud registrada: Claude en «nube» («Arregla el parser»)"), "{said}");
-    idle(&h);
+    launched_from_picker(&h, &said);
+    assert!(h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, true).is_err());
     let wire = started.lock().unwrap().take().expect("the agent started");
     let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
     let handoff = spec.task();
     for text in ["## objective\n\nArregla el parser\n", "Falla con «comillas»\ny con dos líneas", "Que alguien arregle el parser", "parte de `main` en el commit `", "sin crear ramas ni hacer commits"] {
         assert!(handoff.contains(text), "«{text}» is missing in {handoff}");
     }
-    assert!(shown.contains(&format!("Handoff completo: {handoff}")), "what was approved is what arrived: {shown}");
     assert!(!handoff.contains(cloud.pc.to_str().unwrap()) && !handoff.contains(&format!("aether/parser-{ERRAND}")), "{handoff}");
     // Nothing was prepared in this PC for a mission that is not in it.
     assert!(h.aether.missions.lock().unwrap().is_empty() && !handoffs(&cloud).path_for(ERRAND).unwrap().exists());
@@ -259,7 +311,7 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
 #[test]
 fn a_mission_with_its_handoff_is_not_sent_to_an_older_machine_nor_from_another_commit_nor_in_read_only_host() {
     let (h, cloud, _) = rig();
-    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None).unwrap_err();
+    let refused = |view: &crate::aether::LaunchSelection| h.aether.choose_cloud_launch(&view.id, Some("claude"), "", None, None, true).unwrap_err();
     let why = refused(&proposed(&h, &cloud, "Falla con tildes"));
     assert!(why.contains("no recibe handoffs") && why.contains("no se envió nada") && !why.starts_with("refused"), "{why}");
 
@@ -294,10 +346,8 @@ fn every_cloud_agent_reaches_its_own_approved_spec_without_a_pc_catalog() {
         let view = proposed(&h, &cloud, "Conservar este encargo");
         let tab = view.cloud_tabs.iter().find(|tab| tab.program == profile).expect("offered independently of local ranking");
         assert!(tab.cloud_default && tab.models.is_empty() && tab.gentle.is_none());
-        let question = h.aether.choose_cloud_launch(&view.id, Some(profile), "", None, None).unwrap();
-        assert!(question.contains("¿Lo hago?") && starts.lock().unwrap().is_empty(), "{question}");
-        h.aether.say("sí").unwrap();
-        idle(&h);
+        let reply = h.aether.choose_cloud_launch(&view.id, Some(profile), "", None, None, true).unwrap();
+        launched_from_picker(&h, &reply);
         let starts = starts.lock().unwrap();
         assert_eq!(starts.len(), 1, "{profile}");
         let spec = aether_run::agent::AgentSpec::parse(starts[0].as_bytes()).unwrap();
@@ -355,7 +405,7 @@ fn codex_on_a_vm_distinguishes_acceptance_from_running_and_keeps_the_run_identit
 }
 
 #[test]
-fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
+fn a_vm_launch_carries_selected_model_and_effort_directly_to_the_agent_spec() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
     cloud.states.set(vec![(0, "completed")]);
@@ -371,17 +421,8 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
     let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
     let chosen_effort = view.efforts.first().and_then(|e| e.first()).cloned();
     // The effort picker supplies an explicit empty profile, not a saved profile.
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), Some("")).unwrap();
-    assert!(question.contains("¿Lo hago?"), "{question}");
-    let shown = card(&h);
-    assert!(shown.contains(&chosen_model), "{shown}");
-    if let Some(effort) = &chosen_effort {
-        assert!(shown.contains(&format!("esfuerzo {effort}")), "{shown}");
-    }
-
-    let said = h.aether.say("sí").unwrap().reply;
-    assert!(said.starts_with("Solicitud registrada: Claude en «nube»"), "{said}");
-    idle(&h);
+    let reply = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, chosen_effort.as_deref(), Some(""), true).unwrap();
+    launched_from_picker(&h, &reply);
     let wire = started.lock().unwrap().take().expect("the agent started");
     let spec = aether_run::agent::AgentSpec::parse(wire.as_bytes()).unwrap();
     assert_eq!(spec.model.as_deref(), Some(chosen_model.as_str()));
@@ -392,16 +433,18 @@ fn a_vm_launch_carries_selected_model_and_effort_to_card_and_agent_spec() {
 fn warm_cloud_launch_pre_surveys_vm_once_before_choose_cloud_launch() {
     let (h, cloud, _) = rig();
     cloud.caps.borrow_mut().extend([HANDOFFS, aether_run::agent::OPTIONS_CAPABILITY]);
-    let view = proposed(&h, &cloud, "Calienta la VM antes de confirmar");
+    cloud.states.set(vec![(0, "completed")]);
+    let view = proposed(&h, &cloud, "Comprueba la VM antes de lanzar");
     h.aether.warm_cloud_launch(&view.id, Some("claude"));
+    assert!(!sent(&cloud) && audited(&h).is_empty());
     let chosen_model = view.models.first().cloned().expect("claude catalog has a model");
-    let question = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, None, None).unwrap();
-    assert!(question.contains("¿Lo hago?"), "{question}");
-    assert_eq!(
-        *cloud.seen.borrow(),
-        ["hello nube", "probe nube", "sources nube"],
-        "warm + choose must not duplicate hello/probe/sources"
-    );
+    let reply = h.aether.choose_cloud_launch(&view.id, Some("claude"), &chosen_model, None, None, true).unwrap();
+    launched_from_picker(&h, &reply);
+    // The launch itself rechecks the machine, but must not repeat the source survey.
+    let seen = cloud.seen.borrow();
+    assert!(seen.starts_with(&["hello nube".into(), "probe nube".into(), "sources nube".into()]));
+    assert_eq!(seen.iter().filter(|op| *op == "sources nube").count(), 1);
+    assert_eq!(seen.iter().filter(|op| *op == "agent_start nube").count(), 1);
 }
 
 #[test]

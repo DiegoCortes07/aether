@@ -202,7 +202,15 @@ fn verify_grant(db: &Store, project: &str, alias: &str) -> Result<(), String> {
     }
 }
 
-/// What a yes in the chat approves.
+/// Only the final picker choice authorizes an agent without a card. Neither a warm
+/// survey nor anything the model can put in a Request counts as that choice.
+#[derive(Clone, Copy)]
+pub(in crate::aether) enum LaunchIntent {
+    Propose,
+    Picked,
+}
+
+/// The operation authorized by the user, in the chat or the launch picker.
 #[derive(Clone)]
 pub(in crate::aether) struct Ask(Approval);
 
@@ -724,10 +732,10 @@ impl Aether {
     }
 
     pub(in crate::aether) fn cloud_machine_tool(&self, call: &Call) -> ToolOutcome {
-        self.cloud_machine_tool_with_warm(call, None)
+        self.cloud_machine_tool_for(call, LaunchIntent::Propose, None)
     }
 
-    pub(in crate::aether) fn cloud_machine_tool_with_warm(&self, call: &Call, warm: Option<&WarmSurvey>) -> ToolOutcome {
+    pub(in crate::aether) fn cloud_machine_tool_for(&self, call: &Call, intent: LaunchIntent, warm: Option<&WarmSurvey>) -> ToolOutcome {
         let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
             return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare) y solo sus parámetros");
         };
@@ -753,7 +761,7 @@ impl Aether {
         }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
-            Action::Agent | Action::Build | Action::Repair => return self.cloud_ask_with_warm(&req, warm).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::Agent | Action::Build | Action::Repair => return self.cloud_launch_request(&req, intent, warm).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Deliver => return self.cloud_deliver(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Result => self.cloud_result(&req),
@@ -799,15 +807,15 @@ impl Aether {
 
     /// The card of a launch whose task is a whole handoff. The handoff comes from AETHER, never from an argument of a model.
     pub(in crate::aether) fn cloud_errand(&self, errand: Errand) -> ToolOutcome {
-        self.cloud_errand_with_warm(errand, None)
+        self.cloud_errand_for(errand, LaunchIntent::Propose, None)
     }
 
-    pub(in crate::aether) fn cloud_errand_with_warm(&self, errand: Errand, warm: Option<&WarmSurvey>) -> ToolOutcome {
+    pub(in crate::aether) fn cloud_errand_for(&self, errand: Errand, intent: LaunchIntent, warm: Option<&WarmSurvey>) -> ToolOutcome {
         if self.read_only_host() { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
-        self.cloud_errand_card(errand, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
+        self.cloud_launch_errand(errand, intent, warm).unwrap_or_else(|why| self.refuse(TOOL, &why))
     }
 
-    fn cloud_errand_card(&self, errand: Errand, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
+    fn cloud_launch_errand(&self, errand: Errand, intent: LaunchIntent, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
         let Errand { folder, agent, model, effort, purpose, handoff, base, notes } = errand;
         let work = Work::agent(Some(&agent), &named(&purpose))?.with_handoff(handoff)?.with_launch(model, effort)?;
         let mut db = self.cloud_store()?;
@@ -821,7 +829,7 @@ impl Aether {
         let link = self.cloud_link();
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let prepared = prepare_for_chat(&mut db, &repo, &project, &work, None, &io, warm)?;
-        self.offer_prepared(&db, prepared, work, None, notes)
+        self.offer_prepared(&db, prepared, work, None, notes, intent)
     }
 
     /// The task someone wrote for an agent. One that only points to a handoff of this PC takes its text along, because no
@@ -839,12 +847,22 @@ impl Aether {
         Work::agent(agent, &named(&purpose))?.with_handoff(handoff)
     }
 
-    fn cloud_card(&self, db: &Store, plan: Plan, repair: Option<super::repair::Failure>, notes: Vec<(&'static str, String)>) -> ToolOutcome {
+    fn offer_cloud_start(&self, db: &Store, plan: Plan, repair: Option<super::repair::Failure>,
+        notes: Vec<(&'static str, String)>, intent: LaunchIntent) -> ToolOutcome {
         let (danger, until, follows) = (plan.danger(), db.clock(plan.ends_ms), self.goes_on_alone());
-        self.ask_op(Op::CloudMachine(Box::new(Ask(Approval::Start { plan, until, repair, notes, follows }))), danger)
+        // The final plan can reveal a risk in the full handoff that the picker did not show.
+        let picked = matches!(intent, LaunchIntent::Picked) && matches!(plan.job, Job::Agent { .. })
+            && repair.is_none() && danger.is_empty();
+        let ask = Ask(Approval::Start { plan, until, repair, notes, follows });
+        if !picked {
+            return self.ask_op(Op::CloudMachine(Box::new(ask)), danger);
+        }
+        let mut ran = false;
+        let reply = self.start_cloud_machine(ask, &mut ran);
+        if ran { ToolOutcome::Result(reply) } else { self.refuse(TOOL, &reply) }
     }
 
-    fn cloud_ask_with_warm(&self, req: &Request, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
+    fn cloud_launch_request(&self, req: &Request, intent: LaunchIntent, warm: Option<&WarmSurvey>) -> Result<ToolOutcome, String> {
         let work = match req.action {
             Action::Repair => None, // Requires a verified receipt from this project.
             Action::Agent => {
@@ -894,11 +912,11 @@ impl Aether {
             }
         };
         let prepared = prepare_for_chat(&mut db, &repo, &project, &work, given(&req.machine), &io, warm)?;
-        self.offer_prepared(&db, prepared, work, repair, Vec::new())
+        self.offer_prepared(&db, prepared, work, repair, Vec::new(), intent)
     }
 
     fn offer_prepared(&self, db: &Store, prepared: super::Prepared, work: Work, repair: Option<super::repair::Failure>,
-        notes: Vec<(&'static str, String)>) -> Result<ToolOutcome, String> {
+        notes: Vec<(&'static str, String)>, intent: LaunchIntent) -> Result<ToolOutcome, String> {
         let plan = match prepared {
             super::Prepared::Ready(plan) => plan,
             super::Prepared::Short(shortage, source) => {
@@ -914,7 +932,7 @@ impl Aether {
             }
         };
         if let Some(failure) = &repair { failure.plan(&plan)?; }
-        Ok(self.cloud_card(db, plan, repair, notes))
+        Ok(self.offer_cloud_start(db, plan, repair, notes, intent))
     }
 
     /// Reprobe and build a fresh ordinary approval. A stale launch must never trigger a second power cycle.
@@ -932,7 +950,7 @@ impl Aether {
             return Err("la rama o el commit cambiaron durante la comprobación".into());
         }
         if let Some(failure) = &next.repair { failure.plan(&plan)?; }
-        match self.cloud_card(&db, plan, next.repair, next.notes) {
+        match self.offer_cloud_start(&db, plan, next.repair, next.notes, LaunchIntent::Propose) {
             ToolOutcome::Ask(question) => Ok(question),
             ToolOutcome::Result(why) => Err(why),
         }

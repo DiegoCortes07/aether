@@ -223,7 +223,7 @@ const NOT_STARTED: &str = "no se pudo iniciar el turno";
 const STATE_IDLE: &str = "reposo";
 /// The state a turn starts in, before the engine reports one: the message was taken.
 const STATE_HEARD: &str = "escuchando";
-/// Shown in the chat's live row while a VM launch prepares its confirmation card off the UI thread.
+/// Shown in the chat's live row while a VM launch is prepared off the UI thread.
 const STATE_CLOUD_PREP: &str = "preparando la máquina virtual…";
 /// How long one frame of the live rows (a running turn, its tool row, a `!` line) lasts: the animations' frame
 /// (`motion.rs`, 10 fps). While one of them is on screen the loop wakes for every frame.
@@ -337,8 +337,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
             None => self.choose_launch_model(id, model),
         }
     }
-    /// Stages the selected agent, model, effort and profile on the prepared VM behind its typed cloud approval card.
-    fn choose_cloud_launch(&self, _id: &str, _program: Option<&str>, _model: &str, _rest: Option<(&str, &str)>) -> Result<String, String> { Err(NO_DIRECT.into()) }
+    /// Launches the selected VM agent if the picker showed everything this choice authorizes.
+    fn choose_cloud_launch(&self, _id: &str, _program: Option<&str>, _model: &str, _rest: Option<(&str, &str)>, _shown: bool) -> Result<String, String> { Err(NO_DIRECT.into()) }
     /// Starts a read-only VM pre-survey in the background once the user selects "Máquina virtual" in the launch picker.
     fn warm_cloud_launch(&self, _id: &str, _program: Option<&str>) {}
     /// Starts the launch `id` the user just chose on its screen, which said the risks `accepted`: that choice was the
@@ -493,9 +493,9 @@ impl Engine for aether::Aether {
         let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
         aether::Aether::choose_launch_for(self, id, program, model, effort, profile)
     }
-    fn choose_cloud_launch(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<String, String> {
+    fn choose_cloud_launch(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, shown: bool) -> Result<String, String> {
         let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
-        aether::Aether::choose_cloud_launch(self, id, program, model, effort, profile)
+        aether::Aether::choose_cloud_launch(self, id, program, model, effort, profile, shown)
     }
     fn warm_cloud_launch(&self, id: &str, program: Option<&str>) {
         aether::Aether::warm_cloud_launch(self, id, program);
@@ -2350,16 +2350,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if let Some(engine) = &self.engine { engine.warm_cloud_launch(id, program); }
     }
 
-    /// Requests the VM's typed agent approval with the chosen agent, model, effort and profile, without creating a local
-    /// launch choice. Does not freeze the picker modal so the chat immediately shows live progress while SSH prepares the card.
-    pub(in crate::tui) fn choose_cloud_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) {
+    /// Keep the chat responsive while preparing the selected VM launch, without creating a local choice.
+    pub(in crate::tui) fn choose_cloud_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>, shown: bool) {
         if self.turn.is_some() || self.picked.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
         let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
         let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
         self.start(engine, STATE_CLOUD_PREP, move |engine| {
-            let question = engine.choose_cloud_launch(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())))?;
-            Ok(Finished { note: Some(question), ..Finished::default() })
+            let reply = engine.choose_cloud_launch(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())), shown)?;
+            Ok(Finished { note: Some(reply), ..Finished::default() })
         });
     }
 

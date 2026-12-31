@@ -7,7 +7,7 @@
 //!   else starts and the risks of the task. `launch_chosen` covers exactly that. A risk the screen did not say, a decision
 //!   of its own (`Approval::asks`) or a choice typed in the chat keeps the card, with its «sí» or its phrase.
 use super::*;
-use super::compute::auto::chat::Errand;
+use super::compute::auto::chat::{Errand, LaunchIntent};
 use crate::assistant::actions::IssuedProposal;
 use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_GENTLE_SHELL, PROGRAM_OPENCODE}};
 
@@ -300,7 +300,7 @@ impl Request {
     }
 }
 
-/// What a choice of the user's own machine starts, always behind the card of `cloud_machine`.
+/// The one agent launch authorized by finishing the VM picker.
 enum CloudLaunch {
     /// The task itself, through the same typed call the chat makes.
     Task(Call),
@@ -785,9 +785,8 @@ impl Aether {
         *warm = self.warm_cloud_survey(id, &folder, (!agent.is_empty()).then_some(agent.as_str()));
     }
 
-    /// Stages the existing, separately confirmed cloud-machine agent action from the launch picker. The request's exact
-    /// folder and task (or whole handoff) AND the user's chosen agent, model and effort are validated and carried to the
-    /// VM confirmation card; no local launch approval or fallback is created for this route.
+    /// The final VM choice authorizes this task or handoff with the selected agent and options.
+    /// A separate decision (e.g. restarting the VM) still gets its own card. Never fall back to this PC.
     pub(crate) fn choose_cloud_launch(
         &self,
         id: &str,
@@ -795,9 +794,9 @@ impl Aether {
         model: &str,
         effort: Option<&str>,
         profile: Option<&str>,
+        shown: bool,
     ) -> Result<String, String> {
-        // Keep ownership of this turn until ask_op installs the cloud confirmation.
-        // The pending lock, unlike the turn, must be released before that call.
+        // Consume the selection once, holding the turn but not the pending lock during preparation.
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }
         let selection = match self.pending.lock().unwrap().as_ref() {
@@ -818,13 +817,17 @@ impl Aether {
         let warm = self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|w| w.id == id);
+        let intent = if shown && !selection.view.facts.asks { LaunchIntent::Picked } else { LaunchIntent::Propose };
         let outcome = match launch {
-            CloudLaunch::Task(call) => self.cloud_machine_tool_with_warm(&call, warm.as_deref()),
-            CloudLaunch::Handoff(errand) => self.cloud_errand_with_warm(errand, warm.as_deref()),
+            CloudLaunch::Task(call) => self.cloud_machine_tool_for(&call, intent, warm.as_deref()),
+            CloudLaunch::Handoff(errand) => self.cloud_errand_for(errand, intent, warm.as_deref()),
         };
         match outcome {
             ToolOutcome::Ask(question) => Ok(question),
-            ToolOutcome::Result(why) => Err(why.strip_prefix("refused: ").unwrap_or(&why).to_owned()),
+            ToolOutcome::Result(reply) => match reply.strip_prefix("refused: ") {
+                Some(why) => Err(why.to_owned()),
+                None => Ok(reply),
+            },
         }
     }
 

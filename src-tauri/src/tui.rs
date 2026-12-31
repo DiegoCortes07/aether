@@ -4451,14 +4451,13 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let Some(id) = picker.launch_id().map(str::to_owned) else { return };
     let id = id.as_str();
     match action {
-        // Enter chooses on the last step: the local model at once, or for Gentle Shell after its profile and model;
-        // Máquina virtual instead stages cloud_machine's separate typed approval and never confirms it here.
+        // Only the last Enter can authorize a launch, and only for the facts the picker showed.
         Action::ModalChoose => {
             let was_location = picker.in_location_step();
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
                 match chosen.location {
-                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest),
+                    provider::Location::VirtualMachine => panel.choose_cloud_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.cloud_launch_shown()),
                     provider::Location::Local => panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest, picker.launch_accepts()),
                 }
             } else if was_location && picker.chosen_location() == provider::Location::VirtualMachine {
