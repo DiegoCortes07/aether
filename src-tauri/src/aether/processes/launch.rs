@@ -234,7 +234,7 @@ impl Aether {
         command: std::process::Command) -> Result<String, String> {
         let task = self.processes.register_for(plan.recipe.kind, plan.target(), None, Some(plan.conversation.clone()))?;
         let label = crate::aether::activity::local_label(&plan.recipe.display(), &plan.folder);
-        let mut trace = self.activity("project_process", &label);
+        let mut trace = self.activity_for(Some(plan.conversation.clone()), "project_process", &label);
         let pid = {
             let mut child = task.child.lock().unwrap();
             if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() || !self.edits_enabled() {

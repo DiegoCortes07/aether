@@ -138,12 +138,10 @@ pub(crate) fn command_label(command: &str) -> String {
     };
     let mut name = program(first);
     if matches!(name.as_str(), "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd") {
-        for word in words.by_ref().take(6) {
-            if matches!(word.to_ascii_lowercase().as_str(), "-command" | "-c" | "-lc" | "/c") {
-                name = program(words.next().unwrap_or_default());
-                break;
-            }
-        }
+        let inline = words.by_ref().take(6).any(|word|
+            matches!(word.to_ascii_lowercase().as_str(), "-command" | "-c" | "-lc" | "/c"));
+        if !inline { return format!("{name} …"); }
+        name = program(words.next().unwrap_or_default());
     }
     if !matches!(name.as_str(),
         "git" | "gh" | "cargo" | "rustc" | "rustup" | "rg" | "grep" | "find" | "fd" | "ls" | "dir" |
@@ -222,6 +220,7 @@ mod tests {
     #[test]
     fn command_previews_name_the_action_not_arbitrary_shell_data() {
         assert_eq!(command_label("git status --short --branch"), "git status --short --branch");
+        assert_eq!(command_label("sh private.sh"), "sh …");
         assert_eq!(command_label(r#"C:\bin\pwsh.exe -Command "cargo test -p private""#), "cargo test …");
         for command in ["curl --user alice:secret https://private", "git push https://private",
                         "bash -lc 'echo private'", "key=secret npm test", "cat private", "git status;secret"] {

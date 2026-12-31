@@ -234,6 +234,10 @@ impl Plan {
     pub(super) fn activity_label(&self) -> String {
         super::activity::local_label(&self.command, &self.folder)
     }
+
+    pub(super) fn activity(&self, chat: &Aether) -> super::activity::Trace {
+        chat.activity_for(Some(self.conversation.clone()), TOOL, &self.activity_label())
+    }
 }
 
 pub(super) fn checked_folder(chat: &Aether, raw: &str) -> Result<PathBuf, String> {

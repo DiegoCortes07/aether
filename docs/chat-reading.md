@@ -68,7 +68,7 @@ El chat separa lo que Aether propone de lo que el equipo confirma. **Solicitud r
 ╰─ Completado · PC · p1 · PID 4812
 ```
 
-- **Preparando** no significa que el proceso haya arrancado. **En espera** puede indicar que la VM aceptó la solicitud o la dejó en cola. **En ejecución** requiere una señal de inicio. Si el proveedor solo comunica el resultado, la fila pasa directamente al estado final.
+- **Operación registrada** y **Preparando** no significan que el proceso haya arrancado. **En espera** puede indicar que la VM aceptó la solicitud o la dejó en cola. **En ejecución** requiere una señal de inicio. Si el proveedor solo comunica el resultado, la fila pasa directamente al estado final.
 - **Sin confirmar** significa que falta evidencia del resultado, no que haya fallado. Antes de repetir una acción, consulta el estado del trabajo. Para un proceso local con identificador `p1`, usa `/processes`.
 - **Turno** mide el tiempo desde tu mensaje; cada proceso tiene su propio reloj. **Paso** indica la ronda del modelo y **Llamadas**, las herramientas usadas frente al límite. No son estimaciones del tiempo restante. **Ctrl+O** permite revisar el detalle de los pasos.
 

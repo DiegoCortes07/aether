@@ -29,7 +29,7 @@ impl Aether {
                 let op = Op::Operation(Box::new(plan.clone()));
                 let result = self.run_audited(&op, false, |_| {
                     let diagnostic = plan.diagnostic().ok_or("El diagnóstico cambió.")?;
-                    let trace = self.activity(TOOL, &plan.activity_label());
+                    let trace = plan.activity(self);
                     let result = diagnostic.run(self, plan.project());
                     use super::activity::Outcome;
                     trace.finish(if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed }, "PC · Diagnóstico");
@@ -62,7 +62,7 @@ impl Aether {
         }
         let mut duration = None;
         let result = self.run_audited(op, true, |_| {
-            let trace = self.activity(TOOL, &plan.activity_label());
+            let trace = plan.activity(self);
             let result = plan.execute(&self.stop, &mut duration, trace, "PC");
             if !self.stop.load(Ordering::SeqCst) {
                 *receipt = Some(observation(plan, &result));
@@ -84,12 +84,12 @@ impl Aether {
             if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() || !self.edits_enabled() {
                 return Err("Inicio cancelado.".into());
             }
-            let started = format!("Operación en marcha. {} Cuando termine, seguiré con tu petición.", task.controls());
+            let started = format!("Operación registrada. {} Cuando termine, seguiré con tu petición.", task.controls());
             ticket.step(task.id());
             let (memory, audit) = (memory.clone(), audit.clone());
             let engine = self.me.get().cloned().unwrap_or_default();
             let (sink, plan) = (self.sink.clone(), plan.clone());
-            let trace = self.activity(TOOL, &plan.activity_label());
+            let trace = plan.activity(self);
             std::thread::Builder::new().name(format!("aether-{}", task.id())).spawn(move || {
                 let result = plan.execute(&task.stop, &mut None, trace, &format!("PC · {}", task.id()));
                 let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
