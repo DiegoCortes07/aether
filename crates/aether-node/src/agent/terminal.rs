@@ -69,19 +69,28 @@ fn eligible(status: &StatusRecord) -> bool {
 }
 
 #[derive(Default)]
-struct Viewer { cursor: u64, observing: bool }
+struct Viewer { cursor: u64, observed: Option<u64> }
 
 enum Frame { More, Listen { changed: bool }, Close }
 
 impl Viewer {
+    fn refresh(&mut self, node: &AgentNode, run: &str, digest: &str, out: impl Write)
+        -> Result<(StatusRecord, AgentSpec, Frame), String>
+    {
+        let (status, spec) = node.checked_watch(run, digest, self.observed)?;
+        let read = |after| view::read(node, run, 1, 1, digest, after).ok();
+        let frame = self.show(&status, out, read).map_err(|_| "viewer closed")?;
+        Ok((status, spec, frame))
+    }
+
     /// Called only after the terminal authorization check. An existing observer can see
     /// the last failed page, but a failed attempt never opens a view or accepts input.
     fn show(&mut self, status: &StatusRecord, mut out: impl Write, read: impl FnOnce(u64) -> Option<view::Page>)
         -> io::Result<Frame>
     {
-        let failed = self.observing && status.state == "ended" && status.reason.as_deref() == Some("agent_failed");
+        let failed = self.observed == Some(status.visit) && status.state == "ended" && status.reason.as_deref() == Some("agent_failed");
         if status.state != "accepted" && !eligible(status) && !failed { return Ok(Frame::Close); }
-        self.observing = true;
+        self.observed = Some(status.visit);
         let mut changed = false;
         if let Some(page) = read(self.cursor) {
             self.cursor = page.next;
@@ -96,6 +105,7 @@ impl Viewer {
             if page.more { return Ok(Frame::More); }
         }
         if failed {
+            self.observed = None;
             let code = status.exit_code.map(|n| format!(" · código de salida: {n}")).unwrap_or_default();
             writeln!(out, "\nAether · el agente terminó con error{code}")?;
             out.flush()?;
@@ -109,14 +119,13 @@ impl Viewer {
 fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
     let log = node.run_dir(run, 1).join("agent.log");
     let cursor = fs::symlink_metadata(&log).map_or(0, |m| m.len().saturating_sub(2 * 1024 * 1024));
-    let mut viewer = Viewer { cursor, observing: false };
+    let mut viewer = Viewer { cursor, ..Viewer::default() };
     let mut last = String::new();
     let mut out = io::stdout();
     let closed = |_| "viewer closed";
     loop {
-        let (status, spec) = node.checked_terminal(run, digest)?;
-        let read = |after| view::read(node, run, 1, 1, digest, after).ok();
-        let changed = match viewer.show(&status, &mut out, read).map_err(closed)? {
+        let (status, spec, frame) = viewer.refresh(node, run, digest, &mut out)?;
+        let changed = match frame {
             Frame::More => { last.clear(); continue; }
             Frame::Close => return Ok(None),
             Frame::Listen { changed } => changed,

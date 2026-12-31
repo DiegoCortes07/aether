@@ -35,32 +35,34 @@ fn admit(mut f: Fixture, expired: bool) -> (Fixture, String, StatusRecord) {
 
 #[test]
 fn an_open_view_prints_the_last_failed_page_without_offering_takeover_or_opening_a_new_view() {
-    let (_f, _, mut status) = admitted("last-page", false);
+    use std::os::unix::fs::OpenOptionsExt;
+    // The proposal has expired; the execution permit and budget are still valid.
+    let (f, digest, mut status) = admitted("last-page", false);
+    let dir = f.0.run_dir(RUN, 1);
+    let mut log = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join("agent.log")).unwrap();
     let mut screen = Vec::new();
     let mut viewer = Viewer::default();
     status.state = "running".into();
-    let action = viewer.show(&status, &mut screen, |after| {
-        assert_eq!(after, 0);
-        Some(view::Page { steps: vec![], next: 24, more: false })
-    }).unwrap();
+    write_status(&dir, &status).unwrap();
+    log.write_all(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"working\"}}\n").unwrap();
+    let (_, _, action) = viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
     assert!(matches!(action, Frame::Listen { .. }));
 
+    log.write_all(b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"last diagnostic\"}}\n").unwrap();
     status.state = "ended".into();
     status.reason = Some("agent_failed".into());
     status.exit_code = Some(153);
-    let action = viewer.show(&status, &mut screen, |after| {
-        assert_eq!(after, 24);
-        let step = view::Step { kind: "fails", text: "last diagnostic".into() };
-        Some(view::Page { steps: vec![step], next: 50, more: false })
-    }).unwrap();
+    write_status(&dir, &status).unwrap();
+    let (_, _, action) = viewer.refresh(&f.0, RUN, &digest, &mut screen).unwrap();
     assert!(matches!(action, Frame::Close));
     let text = String::from_utf8(screen).unwrap();
+    assert_eq!(text.matches("working").count(), 1, "{text}");
     assert!(text.contains("error │ last diagnostic") && text.contains("código de salida: 153"), "{text}");
     assert!(!text.contains("tomar el control") && !eligible(&status));
 
-    let mut fresh = Viewer::default();
-    let action = fresh.show(&status, &mut Vec::new(), |_| panic!("a failed run cannot be reopened")).unwrap();
-    assert!(matches!(action, Frame::Close));
+    assert!(Viewer::default().refresh(&f.0, RUN, &digest, &mut Vec::new()).is_err());
+    assert!(f.0.checked_watch(RUN, &digest, Some(status.visit + 1)).is_err());
+    assert!(start(&f.0, RUN, &digest, 0).is_err());
 }
 
 #[test]

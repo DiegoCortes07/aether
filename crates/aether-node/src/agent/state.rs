@@ -88,7 +88,7 @@ pub(super) fn valid_identity(run: &str, attempt: u32, epoch: u64, digest: &str) 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Access { Inspect, Launch, Terminal }
+enum Access { Inspect, Launch, Terminal(Option<u64>) }
 
 impl AgentNode {
     pub(super) fn guard(&self) -> Result<File, String> {
@@ -161,7 +161,14 @@ impl AgentNode {
     pub(super) fn checked_terminal(&self, run: &str, digest: &str)
         -> Result<(StatusRecord, AgentSpec), String>
     {
-        self.check_access(run, Some(digest), Access::Terminal)
+        self.checked_watch(run, digest, None)
+    }
+
+    /// Only the in-process watcher has a previously admitted visit. Entry and takeover never supply one.
+    pub(super) fn checked_watch(&self, run: &str, digest: &str, observed: Option<u64>)
+        -> Result<(StatusRecord, AgentSpec), String>
+    {
+        self.check_access(run, Some(digest), Access::Terminal(observed))
     }
 
     fn check_access(&self, run: &str, requested: Option<&str>, access: Access)
@@ -195,8 +202,12 @@ impl AgentNode {
             budget.remaining_secs()?;
             // Only a terminal continuing an admitted conversation may outlive the proposal.
             // Initial spawn rechecks approval even after marking the attempt running.
-            let continuing = access == Access::Terminal && (matches!(status.state.as_str(), "running" | "attended")
-                || (status.state == "ended" && status.reason.as_deref() == Some("completed")));
+            let continuing = if let Access::Terminal(observed) = access {
+                if observed.is_some_and(|visit| visit != status.visit) { return Err("visit changed".into()); }
+                matches!(status.state.as_str(), "running" | "attended") || (status.state == "ended"
+                    && (status.reason.as_deref() == Some("completed")
+                        || (observed.is_some() && status.reason.as_deref() == Some("agent_failed"))))
+            } else { false };
             let valid = if continuing {
                 approval == spec.approval(&bytes, approval.expires_ms)?
             } else {

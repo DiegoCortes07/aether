@@ -244,9 +244,11 @@ con éxito aunque haya caducado la propuesta. Solo queda el tiempo del permiso
 y del presupuesto originales: abrir la terminal no reinicia el reloj ni permite
 relanzar el encargo o retomar uno fallido.
 
-Si el agente falla mientras lo observas, la vista que aún tiene permiso muestra
-los últimos pasos disponibles y el código de salida, si lo hay. Se cierra sin
-ofrecerte el control de un proceso que ya terminó.
+Si el agente falla mientras lo observas, la misma visita puede mostrar los
+últimos pasos y el código de salida aunque haya caducado la propuesta. Se
+vuelven a comprobar el permiso, el presupuesto, la política y la identidad
+del encargo. La vista se cierra sin ofrecerte el control. No se puede abrir
+una visita nueva al encargo fallido.
 
 Each start still creates a fresh conversation. Conversations persist on the VM,
 including Claude's normal session history. Gentle Shell stores its history beside
