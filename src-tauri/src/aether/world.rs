@@ -17,7 +17,43 @@ const WORLD_CHARS: usize = 9_000;
 const MAX_TERMINALS: usize = 12;
 const MAX_ALERTS: usize = 8;
 const MAX_PROJECTS: usize = super::ambient::MAX_PROJECT_MEMORIES;
+const MAX_EDITED_FILES: usize = 5;
 const WORLD_TRUNCATED_NOTICE: &str = "\n[World truncated: limit reached; use session_list, agent_status, or list_projects for omitted details]";
+
+/// Compact RAM mission metadata passed into `<world>` so live mission sessions inline
+/// their recorded objective directly instead of prompting extra `agent_tree`/`mission_status` rounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorldMissionHint {
+    pub id: String,
+    pub slug: String,
+    pub objective: String,
+}
+
+/// Append volatile per-turn UI/purpose context at the tail of `<world>` instead of
+/// prepending at byte 0, keeping the static + semi-stable prefix KV-cacheable across turns.
+pub(crate) fn append_volatile_tail(
+    world: &mut String,
+    ui_hint: Option<&str>,
+    view: Option<&super::visible_context::ChatView>,
+    purpose: Option<&str>,
+) {
+    let ensure_nl = |s: &mut String| {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+    };
+    if let Some(purpose) = purpose.filter(|p| !p.is_empty()) {
+        ensure_nl(world);
+        world.push_str(purpose);
+    }
+    if let Some(view) = view {
+        view.append_to(world);
+    }
+    if let Some(hint) = ui_hint.filter(|h| !h.is_empty()) {
+        ensure_nl(world);
+        world.push_str(hint);
+    }
+}
 
 /// Discovery polls host, links and digests independently of this event ring.
 /// A recently answered poll can still carry a backlog or only old activity.
@@ -108,9 +144,21 @@ struct Trace {
     thinking: Option<String>,
     open: Vec<(Option<String>, String)>,
     launched: Vec<String>,
+    edited_files: Vec<String>,
     recent: Vec<String>,
     last_ts: u64,
     ended: bool,
+}
+
+fn short_edited_path(raw: &str) -> String {
+    let clean_raw = line(raw, 120);
+    let trimmed = clean_raw.trim().trim_matches(['"', '\'', '`']);
+    let mut parts = trimmed.rsplit(['/', '\\']).filter(|p| !p.is_empty());
+    let Some(file) = parts.next() else { return String::new() };
+    match parts.next() {
+        Some(parent) if !parent.ends_with(':') => cap(&format!("{parent}/{file}"), 48),
+        _ => cap(file, 48),
+    }
 }
 
 fn launches_subagent(tool: &str) -> bool {
@@ -119,7 +167,7 @@ fn launches_subagent(tool: &str) -> bool {
         || tool.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"subagent"))
 }
 
-fn trace(events: &[&AgentEvent]) -> Trace {
+fn trace(events: &[&AgentEvent], missions: &[WorldMissionHint]) -> Trace {
     enum RecentRef<'a> {
         ToolStart(&'a AgentEvent),
         ToolFailed(&'a str),
@@ -136,6 +184,7 @@ fn trace(events: &[&AgentEvent]) -> Trace {
     let mut last_thinking: Option<&str> = None;
     let mut open_refs: Vec<(Option<&str>, &AgentEvent)> = Vec::new();
     let mut launched_refs: Vec<&AgentEvent> = Vec::new();
+    let mut edited_refs: Vec<&str> = Vec::new();
     let mut recent_refs: Vec<RecentRef<'_>> = Vec::new();
     for &e in events {
         t.last_ts = t.last_ts.max(e.ts);
@@ -152,6 +201,11 @@ fn trace(events: &[&AgentEvent]) -> Trace {
                 t.ended = false;
                 open_refs.push((e.call_id.as_deref(), e));
                 if launches_subagent(tool) { launched_refs.push(e); }
+                if super::agents::is_edit(tool) {
+                    if let Some(detail) = super::agents::tool_detail(e).map(str::trim).filter(|s| !s.is_empty()) {
+                        edited_refs.push(detail);
+                    }
+                }
                 recent_refs.push(RecentRef::ToolStart(e));
             }
             Kind::ToolEnd => {
@@ -172,7 +226,18 @@ fn trace(events: &[&AgentEvent]) -> Trace {
     if let Some(p) = last_prompt {
         // AETHER's pointer to a mission's handoff is no prompt to show, and its path is nobody's business.
         t.prompt = Some(match super::agents::handoff_mission(p) {
-            Some(id) => format!("handoff de la misión {id} (su objetivo y su motivo: agent_tree y mission_status)"),
+            Some(id) => match missions.iter().find(|m| m.id == id && !m.objective.trim().is_empty()) {
+                Some(m) => {
+                    let slug = line(&m.slug, 40);
+                    let obj = line(&m.objective, 180);
+                    if slug.is_empty() {
+                        format!("misión {id}: {obj}")
+                    } else {
+                        format!("misión {slug} ({id}): {obj}")
+                    }
+                }
+                None => format!("handoff de la misión {id} (su objetivo y su motivo: agent_tree y mission_status)"),
+            },
             None => line(p, 200),
         });
     }
@@ -183,6 +248,19 @@ fn trace(events: &[&AgentEvent]) -> Trace {
     let keep_launched = LEVELS[0].launched.0;
     let skip_launched = launched_refs.len().saturating_sub(keep_launched);
     t.launched = launched_refs[skip_launched..].iter().map(|e| clean_tool_start(e)).collect();
+    if !edited_refs.is_empty() {
+        let mut seen_edited = HashSet::new();
+        let mut newest = Vec::with_capacity(MAX_EDITED_FILES);
+        for raw in edited_refs.into_iter().rev() {
+            let short = short_edited_path(raw);
+            if !short.is_empty() && seen_edited.insert(short.clone()) {
+                newest.push(short);
+                if newest.len() == MAX_EDITED_FILES { break; }
+            }
+        }
+        newest.reverse();
+        t.edited_files = newest;
+    }
     let keep_recent = LEVELS[0].recent.0;
     let skip_recent = recent_refs.len().saturating_sub(keep_recent);
     t.recent = recent_refs[skip_recent..].iter().map(|r| match r {
@@ -262,6 +340,19 @@ impl Node {
                     return false;
                 }
             }
+            if level.recent.0 > 0 && !t.edited_files.is_empty() {
+                if !append_bounded(out, chars, budget, |s| {
+                    s.push_str(&pad);
+                    s.push_str("  edited: ");
+                    for (i, f) in t.edited_files.iter().enumerate() {
+                        if i > 0 { s.push_str(", "); }
+                        s.push_str(f);
+                    }
+                    s.push('\n');
+                }) {
+                    return false;
+                }
+            }
             if level.recent.0 > 0 && !t.recent.is_empty() {
                 let skip = t.recent.len().saturating_sub(level.recent.0);
                 if !append_bounded(out, chars, budget, |s| {
@@ -328,12 +419,37 @@ fn compact_tree(roots: &[Node], mut budget: usize, out: &mut String) -> usize {
 
 /// The session tree: orchestrators with their subagents nested, live ones in detail, the rest compact.
 /// Detail shrinks before sessions are dropped; whatever is still cut is counted.
-fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64, waits: &[super::live_wait::Signal], scope: &Ambient) -> String {
+fn session_tree(
+    events: &[AgentEvent],
+    rows: &[assistant::SessionRow],
+    terminals: &[SessionInfo],
+    now: u64,
+    waits: &[super::live_wait::Signal],
+    scope: &Ambient,
+    missions: &[WorldMissionHint],
+) -> String {
     let rows: Vec<_> = rows.iter().filter(|r| scope.includes(&r.id)).collect();
     let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     let parents: HashMap<&str, &str> = rows.iter().filter_map(|r| r.parent.as_deref().filter(|p| ids.contains(p) && *p != r.id).map(|p| (r.id.as_str(), p))).collect();
     // Depth through known parents; a cycle never settles, so its members stay roots.
     let depth = |id: &str| { let (mut d, mut cur) = (0, id); while let Some(p) = parents.get(cur) { d += 1; cur = p; if d > 8 { return None; } } Some(d) };
+    let mut linked_term: HashMap<&str, String> = HashMap::new();
+    for term in terminals.iter().filter(|t| t.alive) {
+        let Some(tid) = id_text(&term.id) else { continue };
+        let tref = format!("t-{tid}");
+        if let Some(sid) = term.linked_session_id.as_deref().filter(|s| !s.is_empty()) {
+            linked_term.entry(sid).or_insert_with(|| tref.clone());
+            let bare = sid.rsplit(':').next().unwrap_or(sid);
+            linked_term.entry(bare).or_insert_with(|| tref.clone());
+        }
+        for a in &term.agents {
+            if let Some(sid) = a.session_id.as_deref().filter(|s| !s.is_empty()) {
+                linked_term.entry(sid).or_insert_with(|| tref.clone());
+                let bare = sid.rsplit(':').next().unwrap_or(sid);
+                linked_term.entry(bare).or_insert_with(|| tref.clone());
+            }
+        }
+    }
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
     for e in events.iter().filter(|e| scope.includes(&e.session_id)) {
         by_session.entry(e.session_id.as_str()).or_default().push(e);
@@ -345,7 +461,7 @@ fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64,
         // Gentle Shell child sessions carry the task id on their own events.
         // Don't invent a second, apparently live Claude actor for that id.
         let own = super::agents::own_events(r.parent.is_some(), &evs);
-        let mut t = trace(&own);
+        let mut t = trace(&own, missions);
         let waiting = super::live_wait::for_session(waits, r);
         if waiting.is_some() {
             // A requested command is not necessarily executing.
@@ -365,13 +481,22 @@ fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64,
         let project = r.project.as_deref().map(|p| line(assistant::base_name(p), 40)).unwrap_or_else(|| "project unknown".into());
         let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
         let role = match parents.get(r.id.as_str()) { Some(p) => format!(" (subagent of {})", assistant::short_session(p)), None => String::new() };
+        let term_part = if live {
+            linked_term
+                .get(r.id.as_str())
+                .or_else(|| linked_term.get(r.id.rsplit(':').next().unwrap_or(&r.id)))
+                .map(|tr| format!(" · term {tr}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut actors: Vec<(&str, Vec<&AgentEvent>)> = Vec::new();
         for e in evs.iter().copied().filter(|e| r.parent.is_none() && e.parent_session_id.is_none() && e.actor_id.is_some()) {
             let id = e.actor_id.as_deref().unwrap_or_default();
             match actors.iter_mut().find(|(a, _)| *a == id) { Some((_, v)) => v.push(e), None => actors.push((id, vec![e])) }
         }
         let children = actors.into_iter().map(|(id, aev)| {
-            let at = trace(&aev);
+            let at = trace(&aev, missions);
             let kind = line(aev.iter().find_map(|e| e.actor.as_deref()).unwrap_or("subagent"), 30);
             let live = !at.ended && now.saturating_sub(at.last_ts) <= assistant::LIVE_WINDOW_MS;
             let st = if live { "working" } else if at.ended { "ended" } else { "observation_lost" };
@@ -384,7 +509,7 @@ fn session_tree(events: &[AgentEvent], rows: &[assistant::SessionRow], now: u64,
             }
         }).collect();
         nodes.insert(r.id.clone(), Node {
-            head: format!("{tag}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
+            head: format!("{tag}{role} {agent} · {project} · {model} · {state}{term_part} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
             compact_head: format!("{tag}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
             live, last: r.last_ts, trace: t, children,
         });
@@ -467,23 +592,47 @@ pub(super) fn world_with_waits(w: &WorldInput, waits: &[super::live_wait::Signal
 }
 
 pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wait::Signal], precomputed_rows: Option<&[assistant::SessionRow]>, scope: &Ambient) -> String {
-    let mut out = format!("## Now\n{}\n\n", fmt_utc(w.now));
+    world_with_events_and_rows_tuned(w, waits, precomputed_rows, scope, &[], false)
+}
+
+/// Ordered strictly static → semi-stable → volatile tail so prompt KV prefixes stay byte-identical
+/// across turns while keeping priority alerts and remembered project facts ahead of the session tree.
+pub(crate) fn world_with_events_and_rows_tuned(
+    w: &WorldInput,
+    waits: &[super::live_wait::Signal],
+    precomputed_rows: Option<&[assistant::SessionRow]>,
+    scope: &Ambient,
+    missions: &[WorldMissionHint],
+    omit_static_boilerplate: bool,
+) -> String {
     let s = w.settings.effective();
-    out.push_str(&format!(
+    let mut out = format!(
         "## What you may do alone (user switches)\nmaster {} | investigate {} | proactive {} | simple messages {} | start agents {} | stop terminals {} | create projects {}\nAnything else waits for the user's yes in the chat.\n\n",
         on(w.settings.enabled), on(s.investigate), on(s.proactive), on(s.auto_message), on(s.auto_spawn), on(s.auto_kill), on(s.auto_create),
-    ));
-    out.push_str("## Working roots (you may create folders, projects and agents inside them)\n");
-    if w.roots.is_empty() { out.push_str("(none)\n"); }
-    for r in w.roots { out.push_str(&format!("- {}\n", line(r, 200))); }
-    out.push('\n');
-    out.push_str("## Programs you can start\n");
-    let progs: Vec<String> = w.programs.iter().filter(|p| p.available && p.id != "shell" && p.id != "test-shell").map(|p| format!("{} ({})", line(&p.id, 30), line(&p.label, 30))).collect();
-    // Observed unavailable rows are negative facts, not missing discovery data.
-    out.push_str(&if w.programs.is_empty() { "sin datos de programas disponibles en esta instantánea.\n\n".to_owned() }
-        else if progs.is_empty() { "(none available)\n\n".to_owned() }
-        else { format!("{}\n\n", progs.join(", ")) });
-    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history: unobserved means sin datos, not zero activity. source_coverage has capabilities and per-harness live coverage; session_list/session_read, retained or newer evidence; external terminal buffers are not attached.\n\n");
+    );
+    if !omit_static_boilerplate {
+        out.push_str("## Working roots (you may create folders, projects and agents inside them)\n");
+        if w.roots.is_empty() { out.push_str("(none)\n"); }
+        for r in w.roots { out.push_str(&format!("- {}\n", line(r, 200))); }
+        out.push('\n');
+        out.push_str("## Programs you can start\n");
+        let progs: Vec<String> = w.programs.iter().filter(|p| p.available && p.id != "shell" && p.id != "test-shell").map(|p| format!("{} ({})", line(&p.id, 30), line(&p.label, 30))).collect();
+        // Observed unavailable rows are negative facts, not missing discovery data.
+        out.push_str(&if w.programs.is_empty() { "sin datos de programas disponibles en esta instantánea.\n\n".to_owned() }
+            else if progs.is_empty() { "(none available)\n\n".to_owned() }
+            else { format!("{}\n\n", progs.join(", ")) });
+        out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history: unobserved means sin datos, not zero activity. source_coverage has capabilities and per-harness live coverage; session_list/session_read, retained or newer evidence; external terminal buffers are not attached.\n\n");
+    }
+    if !w.memory.is_empty() {
+        out.push_str("## Remembered about projects\n");
+        for m in w.memory.iter().take(MAX_PROJECTS) {
+            out.push_str(&format!("- {}: {}\n", line(&m.project_key, 80), line(&m.summary, 200)));
+        }
+        if w.memory.len() > MAX_PROJECTS {
+            let _ = writeln!(out, "(+{} more remembered projects not shown)", w.memory.len() - MAX_PROJECTS);
+        }
+        out.push('\n');
+    }
     let owned_rows;
     let rows: &[assistant::SessionRow] = match precomputed_rows {
         Some(rows) => rows,
@@ -493,9 +642,6 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
         }
     };
     let has_gentle = w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE));
-    out.push_str(&coverage_section_from_rows(has_gentle, rows));
-    out.push_str(w.quota);
-    out.push('\n');
     out.push_str("## Open alerts\n");
     if w.alerts.is_empty() { out.push_str("(none)\n"); }
     for a in w.alerts.iter().take(MAX_ALERTS) {
@@ -508,16 +654,7 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
         let _ = writeln!(out, "(+{} more open alerts not shown)", w.alerts.len() - MAX_ALERTS);
     }
     out.push('\n');
-    if !w.memory.is_empty() {
-        out.push_str("## Remembered about projects\n");
-        for m in w.memory.iter().take(MAX_PROJECTS) {
-            out.push_str(&format!("- {}: {}\n", line(&m.project_key, 80), line(&m.summary, 200)));
-        }
-        if w.memory.len() > MAX_PROJECTS {
-            let _ = writeln!(out, "(+{} more remembered projects not shown)", w.memory.len() - MAX_PROJECTS);
-        }
-        out.push('\n');
-    }
+    out.push_str(&coverage_section_from_rows(has_gentle, rows));
     out.push_str("## Agents and sessions\n");
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
     else {
@@ -528,7 +665,7 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
             if !questions.is_empty() { let _ = writeln!(out, "Other sessions waiting for an answer: {}", questions.join(", ")); }
         }
         if scope.has_detail() {
-            out.push_str(&session_tree(w.events, rows, w.now, waits, scope));
+            out.push_str(&session_tree(w.events, rows, w.terminals, w.now, waits, scope, missions));
         }
         if has_gentle && scope.has_detail() {
             out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
@@ -593,6 +730,13 @@ pub(super) fn world_with_waits_and_rows(w: &WorldInput, waits: &[super::live_wai
         }
         out.push('\n');
     }
+    // Volatile tail: provider quota and current clock sit at the end so static/semi-stable prefixes stay KV-cacheable.
+    if !w.quota.is_empty() {
+        out.push_str(w.quota);
+        if !w.quota.ends_with('\n') { out.push('\n'); }
+        out.push('\n');
+    }
+    let _ = writeln!(out, "## Now\n{}\n", fmt_utc(w.now));
     cap_world(&out, WORLD_CHARS)
 }
 
@@ -628,7 +772,7 @@ mod opencode_world_tests {
         sub.text = Some("Revisa mouse.rs".into());
 
         let events = [p, t, sub];
-        let rendered = session_tree(&events, &assistant::session_rows(&events), now, &[], &Ambient::Overview);
+        let rendered = session_tree(&events, &assistant::session_rows(&events), &[], now, &[], &Ambient::Overview, &[]);
         assert!(rendered.contains("shell node scripts/verify.mjs quick"), "open shell command missing in world tree:\n{rendered}");
         assert!(rendered.contains("opencode:child") || rendered.contains("child"), "subagent missing in world tree:\n{rendered}");
     }

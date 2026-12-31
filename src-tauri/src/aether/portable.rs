@@ -8,7 +8,7 @@ use crate::assistant::engine::EngineSnapshot;
 use crate::persistence::{chat_events::{Exchange, ReadReceipt as Pair, SavedExchange}, Memory};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 pub(super) struct Context {
     pub messages: Vec<(String, String)>,
@@ -85,6 +85,16 @@ struct Frame {
     last_run: Option<String>,
 }
 
+struct DeferredSynthesis {
+    chat: String,
+    target: u64,
+    current_turn: i64,
+    current_bytes: usize,
+    budget: super::context::Budget,
+    measured: Option<u64>,
+    history: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct Journal {
     partial_saved: bool,
@@ -99,6 +109,7 @@ struct Journal {
     purposes: Option<(crate::persistence::purposes::Scope, i64)>,
     purpose_reads: std::collections::BTreeSet<i64>,
     purpose_writes: u8,
+    deferred_synthesis: Option<DeferredSynthesis>,
 }
 
 #[derive(Default)]
@@ -266,14 +277,30 @@ impl State {
         let chat = id.as_ref();
         if chat.zip(db).is_some_and(|(chat, db)| db.purposes_excluded(chat)) { return Cow::Borrowed(history); }
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
+        // Always run local SQLite/WorkState compaction synchronously (fast, 0 network latency) and render
+        // any already-stored syntheses; never block pre-dispatch on a synchronous AI synthesis HTTP call.
+        let mut deferred = None;
         let compacted = if self.persistent_chat() {
             chat.zip(db).zip(current).and_then(|((chat, db), id)| {
                 let measured = saved.as_deref().and_then(|rows| measured_input(rows, &requested));
-                budget.compact_session_with(db, chat, target, id, current_bytes, history, measured, synth)
+                let result = budget.compact_session_with(db, chat, target, id, current_bytes, history, measured, None);
+                if synth.is_some() && result.is_some() && db.memory_synthesis_enabled() {
+                    deferred = Some(DeferredSynthesis {
+                        chat: chat.clone(),
+                        target,
+                        current_turn: id,
+                        current_bytes,
+                        budget,
+                        measured,
+                        history: history.to_vec(),
+                    });
+                }
+                result
             })
         } else { None };
         let history = compacted.map_or(Cow::Borrowed(history), Cow::Owned);
         let mut journal = self.0.lock().unwrap();
+        journal.deferred_synthesis = deferred;
         let Some(frame) = &journal.pending else { return history };
         let brain = &frame.event.requested;
         let volatile = frame.volatile;
@@ -494,6 +521,15 @@ impl State {
         self.0.lock().unwrap().recent.retain(|frame| frame.chat.as_ref() != chat);
     }
 
+    fn take_deferred_synthesis(&self) -> Option<DeferredSynthesis> {
+        self.0.lock().unwrap().deferred_synthesis.take()
+    }
+
+    #[cfg(test)]
+    fn has_deferred_synthesis(&self) -> bool {
+        self.0.lock().unwrap().deferred_synthesis.is_some()
+    }
+
     fn last_chat_run(&self, chat: Option<&String>) -> Option<String> {
         self.0.lock().unwrap().recent.iter().rev()
             .find(|frame| frame.chat.as_ref() == chat)
@@ -539,6 +575,126 @@ impl super::Aether {
     pub(crate) fn last_chat_run(&self) -> Option<String> {
         let chat = self.conversation_id();
         self.thread.portable.last_chat_run(chat.as_ref())
+    }
+
+    /// Run any deferred optional AI synthesis refresh off the hot path on a single detached
+    /// background worker so the next turn reads the stored synthesis from SQLite at 0 ms cost.
+    #[allow(dead_code)]
+    pub(crate) fn flush_deferred_synthesis(&self) {
+        static SYNTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        let Some(job) = self.thread.portable.take_deferred_synthesis() else { return };
+        let Some(db) = self.assistant.memory() else { return };
+        if !db.memory_synthesis_enabled() {
+            return;
+        }
+        if SYNTH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let assistant = Arc::clone(&self.assistant);
+        let spawned = std::thread::Builder::new()
+            .name("aether-memory-synthesis".into())
+            .spawn(move || {
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(&SYNTH_IN_FLIGHT);
+                let stop = AtomicBool::new(false);
+                let engine = assistant.engine_snapshot();
+                let selected_engine = engine.effective_engine();
+                let synthesizer = super::context::synthesis::ProviderSynthesizer::new(
+                    selected_engine,
+                    engine.provider_for(selected_engine),
+                    engine.limits_for(selected_engine),
+                    &stop,
+                ).or_else(|| {
+                    let triage_choice = db.triage_model();
+                    super::context::synthesis::ProviderSynthesizer::from_triage_fallback(
+                        &assistant,
+                        &engine,
+                        selected_engine,
+                        &triage_choice,
+                        &stop,
+                    )
+                });
+                if let Some(synth) = synthesizer {
+                    let _ = job.budget.compact_session_with(
+                        &db,
+                        &job.chat,
+                        job.target,
+                        job.current_turn,
+                        job.current_bytes,
+                        &job.history,
+                        job.measured,
+                        Some(&synth),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            SYNTH_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod async_synthesis_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSynth(AtomicUsize);
+    impl super::super::context::synthesis::Synthesizer for CountingSynth {
+        fn label(&self) -> (String, String) { ("test".into(), "model".into()) }
+        fn synthesize(&self, _: &str) -> Result<(String, Option<u64>, Option<u64>), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(("summary [t1]".into(), Some(10), Some(5)))
+        }
+    }
+
+    struct DummyProvider;
+    impl crate::assistant::Provider for DummyProvider {
+        fn name(&self) -> &'static str { "deepseek" }
+        fn model(&self) -> String { "deepseek-chat".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+            Ok(crate::assistant::ProviderReply { response: String::new(), model: "deepseek-chat".into(), usage: None })
+        }
+    }
+
+    #[test]
+    fn project_with_runs_local_compaction_synchronously_and_defers_ai_synthesis_off_hot_path() {
+        let db = Memory::open_in_memory().unwrap();
+        db.set_memory_synthesis(true).unwrap();
+        let chat = "chat-async-synth".to_owned();
+        let mut history: Vec<(String, String)> = Vec::new();
+        for n in 0..30u64 {
+            let u = format!("Pregunta {n}: conservar la API pública sin romper compatibilidad {}", "x".repeat(80));
+            let a = format!("Respuesta {n}: entendido, conservamos la API pública {}", "y".repeat(80));
+            db.conversation_add_turn(&chat, "user", &u, n * 2 + 1).unwrap();
+            db.conversation_add_turn(&chat, "aether", &a, n * 2 + 2).unwrap();
+            history.push(("user".into(), u));
+            history.push(("aether".into(), a));
+        }
+        db.conversation_add_turn(&chat, "user", "siguiente paso", 1_000).unwrap();
+        let current = db.conversation_turns(&chat, 1)[0].id;
+
+        let store = Arc::new(crate::store::EventStore::new(16));
+        let assistant = crate::assistant::Assistant::new(store, Arc::new(DummyProvider), None, crate::assistant::Limits::default());
+        let engine = assistant.engine_snapshot();
+        let state = State::default();
+        let scope = Scope { roots: vec![], read_only: false, permissions: (false, false, false, false, false, false, false, false, false) };
+        let _turn = state.begin(Some(&chat), scope, &engine, false, false, Some(&db), None);
+        let budget = super::super::context::Budget::for_model(2_000, "local", "small", 0);
+        let synth = CountingSynth(AtomicUsize::new(0));
+
+        let projected = state.project_with(Some(&db), None, &history, budget, Some(current), 20, Some(&synth));
+        assert_eq!(synth.0.load(Ordering::SeqCst), 0, "pre-dispatch project_with must never invoke AI synthesis synchronously");
+        assert!(projected.first().is_some_and(|(role, _)| role == "memory"), "local compaction still runs synchronously");
+        assert!(state.has_deferred_synthesis(), "optional AI synthesis must be queued for async post-turn refresh");
     }
 }
 

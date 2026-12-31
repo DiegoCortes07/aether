@@ -3,7 +3,7 @@
 //! Only the readings the providers themselves reported are described: source, window,
 //! age and confidence. A missing reading is `sin datos`, never 0 %, and OpenCode's local
 //! token/cost stats are not provider quota.
-use crate::assistant::clean;
+use crate::assistant::{clean, fmt_utc};
 use crate::model::Agent;
 use crate::opencode_usage::Report;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
@@ -25,7 +25,7 @@ pub fn brief(usage: &[PlanUsage], claude: &ClaudeUsageStatus, opencode: &Report,
             None => out.push_str(&format!("{label}: sin datos ({})\n", missing_reason(agent, claude))),
         }
     }
-    // Antigravity's reading is passive (the `agy` status line, `agy_statusline`): its age is in «leído hace», and a
+    // Antigravity's reading is passive (the `agy` status line, `agy_statusline`): its timestamp is in «actualizado», and a
     // reading with no window in use is no reading.
     match usage.iter().find(|u| u.agent == Agent::Agy).filter(|u| !u.windows.is_empty()) {
         Some(u) => push_reading(&mut out, "Antigravity", u, &[], now),
@@ -84,8 +84,11 @@ fn missing_reason(agent: Agent, claude: &ClaudeUsageStatus) -> String {
 }
 
 fn push_reading(out: &mut String, label: &str, u: &PlanUsage, expected: &[(&str, u64)], now: u64) {
-    let age = now.saturating_sub(u.updated_ms);
-    out.push_str(&format!("{label} · fuente: {} · confianza: informe del proveedor · leído hace {}\n", clean(&u.source, 60), span(age)));
+    out.push_str(&format!(
+        "{label} · fuente: {} · confianza: informe del proveedor · actualizado {}\n",
+        clean(&u.source, 60),
+        fmt_utc(u.updated_ms),
+    ));
     let usable = u.windows.iter().filter(|w| w.used_percent.is_finite());
     for (name, mins) in expected {
         match usable.clone().find(|w| w.window_mins == Some(*mins)) {
@@ -103,27 +106,11 @@ fn push_reading(out: &mut String, label: &str, u: &PlanUsage, expected: &[(&str,
 
 fn push_window(out: &mut String, label: &str, name: &str, w: &UsageWindow, now: u64) {
     let reset = match w.resets_at {
-        Some(t) if t > now => format!(" · reinicia en {}", span(t - now)),
+        Some(t) if t > now => format!(" · reinicia {}", fmt_utc(t)),
         Some(_) => " · ventana reiniciada".to_owned(),
         None => String::new(),
     };
     out.push_str(&format!("{label} · {}: {:.0}% usado{}\n", clean(name, 40), w.used_percent, reset));
-}
-
-/// Short human span: seconds, minutes, hours or days, never a fabricated precision.
-fn span(ms: u64) -> String {
-    let s = ms / 1_000;
-    if s < 60 {
-        format!("{s} s")
-    } else if s < 3_600 {
-        format!("{} min", s / 60)
-    } else if s < 172_800 {
-        let (h, m) = (s / 3_600, (s % 3_600) / 60);
-        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
-    } else {
-        let (d, h) = (s / 86_400, (s % 86_400) / 3_600);
-        if h == 0 { format!("{d} d") } else { format!("{d} d {h} h") }
-    }
 }
 
 /// Threshold at or below which a provider's remaining quota is considered low/exhausted (`falta cuota`).
@@ -263,13 +250,16 @@ mod tests {
     #[test]
     fn a_reading_carries_source_window_confidence_and_age() {
         let u = snapshot(Agent::Codex, vec![UsageWindow { label: "5 hours".into(), used_percent: 37.0, window_mins: Some(300), resets_at: Some(3_661_000) }], 1_000, "Codex app-server");
-        let text = brief(&[u], &ClaudeUsageStatus::default(), &Report::default(), 61_000);
+        let text = brief(&[u.clone()], &ClaudeUsageStatus::default(), &Report::default(), 61_000);
         assert!(text.contains("Codex · 5 hours: 37% usado"));
         assert!(text.contains("fuente: Codex app-server"));
         assert!(text.contains("confianza: informe del proveedor"));
-        assert!(text.contains("leído hace 1 min"));
-        assert!(text.contains("reinicia en 1 h"));
+        assert!(text.contains(&format!("actualizado {}", fmt_utc(1_000))), "{text}");
+        assert!(text.contains(&format!("reinicia {}", fmt_utc(3_661_000))), "{text}");
         assert!(text.contains("sin datos de esta ventana"), "the absent weekly window is not zero");
+        // Stable UTC timestamps keep the rendered quota block byte-identical across turns until refresh/reset.
+        let later = brief(&[u], &ClaudeUsageStatus::default(), &Report::default(), 120_000);
+        assert_eq!(text, later, "quota brief must stay byte-identical across clock ticks for KV cache stability");
     }
 
     #[test]

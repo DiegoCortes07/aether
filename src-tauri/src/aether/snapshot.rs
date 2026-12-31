@@ -40,9 +40,12 @@ impl Data {
         match observed {
             None if failed => format!("{name}: unavailable; sin datos"),
             None => format!("{name}: warming; sin datos"),
-            Some((at, age)) => format!("{name}: {} (observed at {at} ms{})",
-                if failed || age.elapsed() > STALE { "stale" } else { "fresh" },
-                if failed { "; refresh unavailable" } else { "" }),
+            // Fresh labels stay timestamp-free so 2s background polls never bust prompt KV caches.
+            Some((_, age)) if !failed && age.elapsed() <= STALE => format!("{name}: fresh"),
+            Some((at, _)) => format!(
+                "{name}: stale (observed at {at} ms{})",
+                if failed { "; refresh unavailable" } else { "" }
+            ),
         }
     }
     pub fn label(&self) -> String {
@@ -150,6 +153,9 @@ impl Snapshot {
                     }
                 }
                 if let Some(memory) = assistant.memory() { updates.flush(&memory); }
+                // Non-blocking prewarm of disk/store session-id cache so cold 40-char git SHA walks drop to 0 ms.
+                #[cfg(not(test))]
+                super::known_sessions::prewarm_store_session_ids();
                 #[cfg(test)]
                 state.completed.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
                 let control = state.control.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,6 +225,39 @@ mod tests {
         assert!(terminals.iter().all(|t| t.id == "valid"));
         assert_eq!(programs.len(), MAX_HOST - 1);
         assert!(programs.iter().all(|p| p.label == "ok"));
+    }
+
+    #[test]
+    fn fresh_snapshot_labels_are_timestamp_free_while_stale_keeps_observed_ms() {
+        let now = Instant::now();
+        let a = Data {
+            host_observed: Some((1_000, now)),
+            links_observed: Some((2_000, now)),
+            digests_observed: Some((3_000, now)),
+            ..Default::default()
+        };
+        let b = Data {
+            host_observed: Some((99_000, now)),
+            links_observed: Some((99_500, now)),
+            digests_observed: Some((99_900, now)),
+            ..Default::default()
+        };
+        assert_eq!(a.label(), b.label(), "fresh labels must stay byte-identical across polls");
+        assert!(a.label().contains("Host: fresh\n") && !a.label().contains("observed at"), "{}", a.label());
+
+        let old = now.checked_sub(STALE + Duration::from_secs(2)).unwrap_or(now);
+        let stale = Data {
+            host_observed: Some((123, now)),
+            host_failed: true,
+            digests_observed: Some((456, old)),
+            ..Default::default()
+        };
+        let rendered = stale.label();
+        assert!(rendered.contains("Host: stale (observed at 123 ms; refresh unavailable)"), "{rendered}");
+        assert!(rendered.contains("Session links: warming; sin datos"), "{rendered}");
+        if old < now {
+            assert!(rendered.contains("Derived evidence: stale (observed at 456 ms)"), "{rendered}");
+        }
     }
 }
 

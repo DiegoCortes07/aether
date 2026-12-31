@@ -494,3 +494,33 @@ fn u5_a_small_budget_trims_whole_results_and_a_large_one_keeps_them_all() {
         if !trims { assert_eq!((1..=9).filter(|n| prompt.contains(&format!("[{n}.1] read_file"))).count(), 9); }
     }
 }
+
+#[test]
+fn evidence_with_rows_is_compact_and_deduplicated_against_world_tree() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let now = 30_000;
+    let mut events = Vec::new();
+    for i in 0..4u64 {
+        let sid = format!("ctx-agent-{i}");
+        let mut p = AgentEvent::new(Agent::Claude, &sid, now - 1_000 + i * 10, Kind::Prompt);
+        p.text = Some(format!("task-{i}"));
+        p.model = Some("claude-sonnet".into());
+        let mut t = AgentEvent::new(Agent::Claude, &sid, now - 500 + i * 10, Kind::ToolStart);
+        t.tool = Some("Bash".into());
+        t.detail = Some("cargo check".into());
+        events.push(p);
+        events.push(t);
+    }
+    let rows = crate::assistant::session_rows(&events);
+    let snap = crate::aether::snapshot::Data::default();
+    let scope = crate::aether::ambient::Ambient::Overview;
+    let raw = crate::aether::context::evidence_with_rows(&events, &rows, &snap, None, "¿cómo van todos?", now, &[], &scope);
+    let json_str = raw.trim().strip_prefix("## First-turn observed agent evidence\n").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+    assert!(json_str.len() < 2_500, "compact evidence without recent dumps should stay small: {}", json_str.len());
+    for row in parsed["live"].as_array().unwrap() {
+        assert!(row.get("recent").is_none());
+        assert!(row["actorId"].is_null());
+        assert_eq!(row["model"], "claude-sonnet");
+    }
+}
