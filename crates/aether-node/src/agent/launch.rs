@@ -4,31 +4,50 @@
 #[cfg(test)]
 mod tests;
 
-use super::{programs, write_status, AgentNode, AgentPolicy, MAX_LOG_BYTES};
-use std::{fs::File, io, process::Child, sync::mpsc, thread, time::{Duration, Instant}};
+use super::{programs, write_status, AgentNode, AgentPolicy, MAX_LOG_BYTES, STDERR_TAIL_BYTES};
+use std::{fs::File, io, process::{Child, ExitStatus}, sync::mpsc, thread, time::{Duration, Instant}};
 
 /// One completion per pipe. Never join a reader unconditionally: a descendant may still have the write end.
-pub(super) struct Drains(mpsc::Receiver<io::Result<()>>);
+pub(super) struct Drains {
+    events: mpsc::Receiver<io::Result<()>>,
+    stderr: mpsc::Receiver<io::Result<Vec<u8>>>,
+    errors: File,
+}
 
 impl Drains {
     pub(super) fn start(child: &mut Child, log: File, errors: File) -> io::Result<Self> {
         let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let stderr = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        let (done, wait) = mpsc::channel();
-        let recorded = done.clone();
+        let (recorded, events) = mpsc::channel();
+        let (captured, tail) = mpsc::channel();
         thread::Builder::new().name("agent-events".into()).spawn(move || {
             let _ = recorded.send(programs::record(output, log, MAX_LOG_BYTES));
         })?;
         thread::Builder::new().name("agent-errors".into()).spawn(move || {
-            let _ = done.send(programs::capture_stderr(stderr, errors));
+            let _ = captured.send(programs::capture_stderr(stderr));
         })?;
-        Ok(Self(wait))
+        Ok(Self { events, stderr: tail, errors })
     }
 
-    pub(super) fn finish(self, timeout: Duration) -> bool {
+    pub(super) fn finish(self, timeout: Duration, exit: &ExitStatus) -> bool {
         let deadline = Instant::now() + timeout;
-        (0..2).all(|_| matches!(self.0.recv_timeout(deadline.saturating_duration_since(Instant::now())), Ok(Ok(()))))
+        let Ok(Ok(tail)) = self.stderr.recv_timeout(timeout) else { return false };
+        if write_errors(self.errors, &tail, exit).is_err() { return false; }
+        matches!(self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())), Ok(Ok(())))
     }
+}
+
+/// A launcher may reset signal handling. Record a real signal in the existing private diagnostic
+/// file, not as a fabricated exit code, provider event or quota receipt. Never reopen the path.
+fn write_errors(mut file: impl io::Write, tail: &[u8], exit: &ExitStatus) -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let note = if exit.signal() == Some(libc::SIGXFSZ) {
+        "\nAether: el proceso terminó por SIGXFSZ (señal de límite de tamaño por archivo)."
+    } else { "" };
+    let skip = tail.len().saturating_sub(STDERR_TAIL_BYTES - note.len());
+    file.write_all(&tail[skip..])?;
+    file.write_all(note.as_bytes())?;
+    file.flush()
 }
 
 /// The longest handoff in the JSON message of Antigravity, where each character takes two at most, with the fixed text

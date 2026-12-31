@@ -408,9 +408,9 @@ fn build(
     command.args(arguments(profile, program, model, effort, resume, dir)?).current_dir(checkout).env_clear()
         .env("PATH", search_path(profile)).env("HOME", &home).env("LANG", "C.UTF-8");
     if tty { command.env("TERM", "xterm-256color"); }
-    if tty && profile == PROFILE_CODEX {
-        // Let Codex handle EFBIG on a full log instead of losing the entire
-        // terminal to SIGXFSZ. The unit's hard and soft file limits still apply.
+    if profile == PROFILE_CODEX {
+        // A CLI-owned file can fill independently of the captured output. Both exec
+        // and resume get EFBIG rather than a fatal signal; neither limit changes.
         use std::os::unix::process::CommandExt;
         // SAFETY: change only the child, using async-signal-safe operations before exec.
         unsafe {
@@ -483,9 +483,8 @@ pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std:
     log.flush()
 }
 
-/// Drains stderr continuously but stores only its bounded suffix. The caller supplies a private file so
-/// diagnostics remain available to the existing answer reader without letting a child write into a capped file.
-pub(super) fn capture_stderr(mut output: impl Read, mut log: impl Write) -> std::io::Result<()> {
+/// Drain continuously; keep only the suffix until the supervisor also has the child's termination status.
+pub(super) fn capture_stderr(mut output: impl Read) -> std::io::Result<Vec<u8>> {
     let mut tail = Vec::with_capacity(STDERR_TAIL_BYTES);
     let mut chunk = [0u8; 8192];
     loop {
@@ -504,8 +503,7 @@ pub(super) fn capture_stderr(mut output: impl Read, mut log: impl Write) -> std:
             tail.extend_from_slice(&chunk[..read]);
         }
     }
-    log.write_all(&tail)?;
-    log.flush()
+    Ok(tail)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

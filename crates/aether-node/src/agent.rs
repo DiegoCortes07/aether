@@ -832,7 +832,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         }
     };
     // Both streams must have reached EOF and flushed before we use the final event as evidence.
-    if !drains.finish(Duration::from_secs(10)) {
+    if !drains.finish(Duration::from_secs(10), &exit) {
         return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
     }
     let verdict = programs::verdict(&spec.profile, exit.code(), &log_path);

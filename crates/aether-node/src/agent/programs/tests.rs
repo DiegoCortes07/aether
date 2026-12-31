@@ -412,24 +412,37 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
 }
 
 #[test]
-fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
-    use std::os::unix::process::CommandExt;
+fn unattended_codex_can_recover_from_a_full_file_without_extending_it() {
+    codex_at_file_limit(false);
+}
 
+#[test]
+fn interactive_codex_can_recover_from_a_full_file_without_extending_it() {
     // As for containment itself, execution requires a host permitting user namespaces.
     if !Command::new(BWRAP).args(["--unshare-pid", "--ro-bind", "/", "/", "--", "/bin/true"])
         .status().is_ok_and(|s| s.success()) {
         eprintln!("bubblewrap unavailable: cannot exercise interactive Codex");
         return;
     }
-    let state = scratch("fsize");
+    codex_at_file_limit(true);
+}
+
+fn codex_at_file_limit(tty: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let state = scratch(if tty { "tty-fsize" } else { "exec-fsize" });
     let checkout = scratch_in(&state, "checkout");
     let path = checkout.join("codex");
     fs::write(&path, b"#!/bin/sh\nif printf x 2>/dev/null >> full; then exit 2; fi\nprintf continued\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let full = checkout.join("full");
     fs::write(&full, b"1234").unwrap();
-    let mut cmd = interactive("codex", &AgentProgram { path, ..program() }, None, None, &state, &checkout,
-        "01940baa-b63a-724a-81a1-3ea5267d0ff0").unwrap();
+    let program = AgentProgram { path, ..program() };
+    let mut cmd = if tty {
+        interactive("codex", &program, None, None, &state, &checkout, "01940baa-b63a-724a-81a1-3ea5267d0ff0")
+    } else {
+        command("codex", &program, None, None, &state, &checkout)
+    }.unwrap();
     unsafe {
         cmd.pre_exec(|| {
             let limit = libc::rlimit { rlim_cur: 4, rlim_max: 4 };
@@ -550,8 +563,7 @@ fn a_full_log_keeps_the_first_session_and_the_actual_last_records_not_an_earlier
 #[test]
 fn stderr_capture_drains_all_input_and_keeps_only_the_private_tail() {
     let input = format!("{}last useful error", "x".repeat(STDERR_TAIL_BYTES * 3));
-    let mut kept = Vec::new();
-    capture_stderr(input.as_bytes(), &mut kept).unwrap();
+    let kept = capture_stderr(input.as_bytes()).unwrap();
     assert_eq!(kept.len(), STDERR_TAIL_BYTES);
     assert!(String::from_utf8(kept).unwrap().ends_with("last useful error"));
 }

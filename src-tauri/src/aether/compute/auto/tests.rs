@@ -226,6 +226,7 @@ impl Cloud {
             "agent_status" => match state {
                 "completed" => agent("ended", json!("completed"), json!(0)),
                 "failed" => agent("ended", json!("agent_failed"), json!(1)),
+                "failed_153" => agent("ended", json!("agent_failed"), json!(153)),
                 "quota" => agent("waiting", json!("quota"), json!(1)),
                 "lost" => agent("not_found", Value::Null, Value::Null),
                 "mismatch" => Err(("conflict", "attempt_identity_mismatch")),

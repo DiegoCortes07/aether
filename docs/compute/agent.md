@@ -173,12 +173,19 @@ prove termination. Input writes and child supervision are deadline-aware; a
 clock failure or expiry stops the child and exits the wrapper so systemd kills
 the remaining unit cgroup. The worker cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
-JSON log, at 64 MiB. It is not a total disk quota. For interactive Codex,
+JSON log, at 64 MiB. It is not a total disk quota. For both unattended and interactive Codex,
 the node starts the configured program with `SIGXFSZ` ignored. A direct
 executable that keeps this setting can handle `EFBIG` instead of being killed
 by a write past the limit. The write still fails. Launchers such as Node.js
 can reset signal handling in their children. Piping unattended output protects
 the two streams captured by Aether, not files the CLI writes independently.
+
+If the supervisor actually observes `SIGXFSZ`, it reserves space for that fact
+in the private 4 KiB diagnostic tail and leaves the exit code absent. A launcher
+can instead report **exit code 153**. On Linux this is consistent with 128 + 25,
+but does not prove that a signal was sent or identify which file was involved.
+The failure report keeps this distinction even if the last message was a plan,
+not an error. Neither case authorizes a retry or a larger file limit.
 
 The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a

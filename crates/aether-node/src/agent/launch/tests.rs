@@ -69,14 +69,30 @@ fn a_noisy_child_finishes_with_its_own_file_limit_and_both_pipes_drained() {
         printf 'end of stderr' >&2
     "#]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let drains = Drains::start(&mut child, fs::File::create(&log).unwrap(), fs::File::create(&errors).unwrap()).unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(0));
-    assert!(drains.finish(Duration::from_secs(5)));
+    let exit = child.wait().unwrap();
+    assert_eq!(exit.code(), Some(0));
+    assert!(drains.finish(Duration::from_secs(5), &exit));
     let out = fs::read_to_string(log).unwrap();
     assert_eq!(out.lines().count(), 2049);
     assert!(out.ends_with("{\"type\":\"turn.completed\"}\n"));
     let err = fs::read(errors).unwrap();
     assert_eq!(err.len(), crate::agent::STDERR_TAIL_BYTES);
     assert!(err.ends_with(b"end of stderr"));
+}
+
+#[test]
+fn only_an_observed_file_size_signal_is_recorded_as_such_and_stderr_remains_bounded() {
+    use std::os::unix::process::ExitStatusExt;
+    let bytes = vec![b'x'; crate::agent::STDERR_TAIL_BYTES];
+    let mut kept = Vec::new();
+    let signal = ExitStatus::from_raw(libc::SIGXFSZ);
+    write_errors(&mut kept, &bytes, &signal).unwrap();
+    assert_eq!(signal.code(), None, "do not manufacture a shell exit code");
+    assert_eq!(kept.len(), bytes.len());
+    assert!(String::from_utf8(kept).unwrap().contains("SIGXFSZ"));
+    let mut kept = Vec::new();
+    write_errors(&mut kept, &bytes, &ExitStatus::from_raw(153 << 8)).unwrap();
+    assert_eq!(kept, bytes, "exit code 153 alone is not proof of a signal");
 }
 
 #[test]
