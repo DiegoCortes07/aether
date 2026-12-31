@@ -65,6 +65,13 @@ impl ClaudeProvider {
     /// The runner of native turns (odd/tasks/aether-mcp-native.md T6): the same CLI, folder, model and effort, talking to the MCP bridge.
     pub(crate) fn native_runner(&self) -> crate::assistant_claude_native::ClaudeNativeRunner {
         crate::assistant_claude_native::ClaudeNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
+            .with_warm_pool(true)
+    }
+
+    /// Non-blocking standby pre-warm for the persistent Claude Code native worker (zero API calls; no-op in tests).
+    #[allow(dead_code)]
+    pub(crate) fn prewarm_native_worker(&self, bridge_exe: PathBuf, system: String) {
+        crate::assistant_claude_native::prewarm_claude_worker(bridge_exe, self.model.clone(), self.effort.clone(), system);
     }
 
     #[cfg(test)]
@@ -78,12 +85,25 @@ impl ClaudeProvider {
 /// before) for any other prompt, or when the file cannot be written. The file is named by its content, so a new build
 /// with other rules writes another one instead of racing on the same name.
 fn system_rules<'p>(prompt: &'p str, workspace: &std::path::Path) -> Option<(PathBuf, &'p str)> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, usize)>>> = OnceLock::new();
+    const MAX_CACHE_ENTRIES: usize = 64;
+
     let rules = crate::aether::stable_prompt_prefix();
     let rest = prompt.strip_prefix(rules)?;
-    use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     rules.hash(&mut hash);
-    let file = workspace.join(format!("aether-rules-{:016x}.txt", hash.finish()));
+    let digest = hash.finish();
+    let file = workspace.join(format!("aether-rules-{digest:016x}.txt"));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if cache.lock().unwrap_or_else(|e| e.into_inner()).get(&file) == Some(&(digest, rules.len()))
+        && std::fs::metadata(&file).ok().is_some_and(|m| m.is_file() && m.len() == rules.len() as u64)
+    {
+        return Some((file, rest));
+    }
     if std::fs::read(&file).ok().as_deref() != Some(rules.as_bytes()) {
         let tmp = workspace.join(format!(".aether-rules-{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, rules).ok()?;
@@ -93,6 +113,11 @@ fn system_rules<'p>(prompt: &'p str, workspace: &std::path::Path) -> Option<(Pat
             if std::fs::read(&file).ok().as_deref() != Some(rules.as_bytes()) { return None; }
         }
     }
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.len() >= MAX_CACHE_ENTRIES && !entries.contains_key(&file) {
+        entries.clear();
+    }
+    entries.insert(file.clone(), (digest, rules.len()));
     Some((file, rest))
 }
 

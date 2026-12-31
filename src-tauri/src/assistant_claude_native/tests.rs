@@ -1082,3 +1082,507 @@ fn claude_transport_failures_are_distinguished_without_exposing_provider_text() 
     assert_eq!(e.code, "provider");
     assert!(e.message.contains("límite"));
 }
+
+// --- persistent multi-turn warm worker pool, console_resumable, and shared_file cache -----------
+
+static WARM_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct WarmTestGuard(std::sync::MutexGuard<'static, ()>);
+impl WarmTestGuard {
+    fn lock() -> Self {
+        let guard = WARM_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        clear_warm_pool();
+        Self(guard)
+    }
+}
+impl Drop for WarmTestGuard {
+    fn drop(&mut self) {
+        clear_warm_pool();
+    }
+}
+
+struct TaggedHost {
+    tag: &'static str,
+    extra_tool: Option<&'static str>,
+    listed: Arc<AtomicBool>,
+}
+
+impl TaggedHost {
+    fn new(tag: &'static str, extra_tool: Option<&'static str>, listed: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self { tag, extra_tool, listed })
+    }
+}
+
+impl ToolHost for TaggedHost {
+    fn tools(&self) -> Vec<Value> {
+        self.listed.store(true, Ordering::SeqCst);
+        let mut out = vec![json!({"name": "echo", "description": "Echo tool", "inputSchema": {"type": "object", "properties": {}}})];
+        if let Some(extra) = self.extra_tool {
+            out.push(json!({"name": extra, "description": "Extra tool", "inputSchema": {"type": "object", "properties": {}}}));
+        }
+        out
+    }
+
+    fn call(&self, name: &str, _args: Value) -> (String, bool) {
+        (format!("{}:{name}", self.tag), false)
+    }
+}
+
+fn bridge_rpc(client: &mut crate::aether::mcp_bridge::Client, id: u64, method: &str, params: Value) -> Value {
+    let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+    let lines = client.exchange(&req).expect("bridge exchange");
+    serde_json::from_str(&lines[0]).expect("bridge json reply")
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.is_file(), "timed out waiting for {}", path.display());
+}
+
+fn connect_from_info(info_path: &Path) -> crate::aether::mcp_bridge::Client {
+    wait_for_file(info_path);
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(info_path).unwrap()).unwrap();
+    let pipe = info["pipe"].as_str().unwrap();
+    let token_file = Path::new(info["tokenFile"].as_str().unwrap());
+    let token = crate::aether::mcp_bridge::read_token_file(token_file).unwrap();
+    crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap()
+}
+
+fn write_warm_script(dir: &Path, body: &str) -> (ClaudeNativeRunner, PathBuf, PathBuf) {
+    let spawns_path = dir.join("spawns.jsonl");
+    let info_path = dir.join("bridge-info.json");
+    let spawns_js = spawns_path.to_string_lossy().replace('\\', "/");
+    let info_js = info_path.to_string_lossy().replace('\\', "/");
+    let src = format!(r#"
+const fs = require('fs');
+const argv = process.argv.slice(2);
+const flag = name => {{ const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; }};
+fs.appendFileSync('{spawns_js}', JSON.stringify({{pid: process.pid, argv}}) + '\n');
+const cfgPath = flag('--mcp-config');
+const publishBridgeInfo = () => {{
+  if (!cfgPath) return;
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  const args = cfg.mcpServers.aether.args;
+  const pipe = args[args.indexOf('--pipe') + 1];
+  const tokenFile = args[args.indexOf('--token-file') + 1];
+  const tmp = '{info_js}.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify({{pipe, tokenFile}}));
+  fs.renameSync(tmp, '{info_js}');
+}};
+const emit = o => process.stdout.write(JSON.stringify(o) + '\n');
+const init = (sid, tools = ['mcp__aether__echo']) => emit({{type: 'system', subtype: 'init', session_id: sid, mcp_servers: [{{name: 'aether', status: 'connected'}}], tools}});
+const delta = text => emit({{type: 'stream_event', event: {{type: 'content_block_delta', index: 0, delta: {{type: 'text_delta', text}}}}}});
+const done = (sid, text) => emit({{type: 'result', subtype: 'success', is_error: false, session_id: sid, num_turns: 1, result: text, permission_denials: [], modelUsage: {{'fake-model': {{}}}}}});
+const waitFile = (p, cb) => {{
+  const t = setInterval(() => {{ if (fs.existsSync(p)) {{ clearInterval(t); cb(); }} }}, 10);
+}};
+let buf = '', turn = 0;
+const onMsg = [];
+process.stdin.on('data', chunk => {{
+  buf += chunk;
+  while (true) {{
+    const nl = buf.indexOf('\n');
+    if (nl < 0) break;
+    const raw = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!raw.trim()) continue;
+    const msg = JSON.parse(raw);
+    if (onMsg.length > 0 && msg.type === 'control_response') {{ onMsg.shift()(msg); continue; }}
+    if (msg.type === 'user') {{ turn += 1; if (turn === 1) publishBridgeInfo(); handleTurn(turn, msg); }}
+  }}
+}});
+function handleTurn(turn, input) {{ {body} }}
+"#);
+    let script = dir.join("fake-warm-claude.js");
+    std::fs::write(&script, src).unwrap();
+    let runner = ClaudeNativeRunner::with("node", &[script.as_path()], &dir.join("workspace"), "test-model")
+        .with_warm_pool(true);
+    (runner, spawns_path, info_path)
+}
+
+#[test]
+fn warm_pool_reuses_live_claude_process_and_persistent_bridge_across_turns() {
+    let _serial = WarmTestGuard::lock();
+    const UUID: &str = "11111111-2222-4333-8444-555555555555";
+    let dir = Tmp::new();
+    let t1_ready = dir.0.join("t1-ready");
+    let t2_ready = dir.0.join("t2-ready");
+    let t3_ready = dir.0.join("t3-ready");
+    let t1_js = t1_ready.to_string_lossy().replace('\\', "/");
+    let t2_js = t2_ready.to_string_lossy().replace('\\', "/");
+    let t3_js = t3_ready.to_string_lossy().replace('\\', "/");
+    let body = format!(r#"
+      const resume = flag('--resume');
+      if (resume) {{
+        waitFile('{t3_js}', () => {{ init('{UUID}'); done('{UUID}', 'respawn-after-catalog-change'); }});
+      }} else if (turn === 1) {{
+        waitFile('{t1_js}', () => {{ init('{UUID}'); delta('one-'); done('{UUID}', 'turn-1-ok'); }});
+      }} else if (turn === 2) {{
+        // Real Claude CLI does not re-emit system/init on Turn 2 of the same live process.
+        waitFile('{t2_js}', () => {{ delta('two-'); done('{UUID}', 'turn-2-ok'); }});
+      }}
+    "#);
+    let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
+    let cancel = AtomicBool::new(false);
+
+    // Turn 1: cold spawn + PersistentBridge tools/list + tools/call on host-1.
+    let listed1 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed1);
+    runner.attach_host(TaggedHost::new("host-1", None, listed1.clone()));
+    let s1 = NativeSession::new(None);
+    let req1 = request(&config(), 8, Duration::from_secs(15));
+    let mut client = std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = t1_ready.clone();
+        let handle = scope.spawn(move || {
+            let mut client = connect_from_info(&info_p);
+            let list = bridge_rpc(&mut client, 1, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"][0]["name"], json!("echo"));
+            let call = bridge_rpc(&mut client, 2, "tools/call", json!({"name": "echo", "arguments": {}}));
+            assert_eq!(call["result"]["content"][0]["text"], json!("host-1:echo"));
+            std::fs::write(&ready_p, b"ok").unwrap();
+            client
+        });
+        let ans1 = runner.run_chat(&req1, &cancel, &|_| {}, &s1).unwrap();
+        assert_eq!(ans1.text, "turn-1-ok");
+        handle.join().unwrap()
+    });
+    assert_eq!(s1.observed().as_deref(), Some(UUID));
+    assert!(listed1.load(Ordering::SeqCst));
+
+    // Between turns: TurnSlot on PersistentBridge MUST fail closed.
+    let between = bridge_rpc(&mut client, 3, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert_eq!(between["result"]["isError"], json!(true), "TurnSlot must fail closed while parked");
+
+    // Turn 2: reuses the SAME live process & SAME PersistentBridge (0 new spawns, no second system/init).
+    let listed2 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed2);
+    runner.attach_host(TaggedHost::new("host-2", None, listed2.clone()));
+    let s2 = NativeSession::new(Some(UUID.into()));
+    let req2 = request(&config(), 8, Duration::from_secs(15));
+    let deltas2 = Mutex::new(Vec::new());
+    let mut client = std::thread::scope(|scope| {
+        let ready_p = t2_ready.clone();
+        let handle = scope.spawn(move || {
+            // Wait briefly for Turn 2 to attach host-2 onto TurnSlot, then verify call hits host-2.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let call = bridge_rpc(&mut client, 4, "tools/call", json!({"name": "echo", "arguments": {}}));
+                if call["result"]["isError"] != json!(true) {
+                    assert_eq!(call["result"]["content"][0]["text"], json!("host-2:echo"));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "host-2 never attached");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(&ready_p, b"ok").unwrap();
+            client
+        });
+        let ans2 = runner.run_chat(&req2, &cancel, &|d| deltas2.lock().unwrap().push(d.to_owned()), &s2).unwrap();
+        assert_eq!(ans2.text, "turn-2-ok");
+        handle.join().unwrap()
+    });
+    assert_eq!(deltas2.into_inner().unwrap(), ["two-"]);
+    assert_eq!(s2.observed().as_deref(), Some(UUID));
+    assert!(listed2.load(Ordering::SeqCst), "reused turn must still mark host.listed");
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "Turn 2 must reuse the exact live process (zero respawn): {spawns:?}");
+    drop(client);
+
+    // Turn 3: tool catalog changed -> evicts old worker cleanly and spawns fresh with --resume.
+    let _ = std::fs::remove_file(&info_path);
+    let listed3 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed3);
+    runner.attach_host(TaggedHost::new("host-3", Some("extra_tool"), listed3.clone()));
+    let s3 = NativeSession::new(Some(UUID.into()));
+    let req3 = request(&config(), 8, Duration::from_secs(15));
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = t3_ready.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let list = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        let ans3 = runner.run_chat(&req3, &cancel, &|_| {}, &s3).unwrap();
+        assert_eq!(ans3.text, "respawn-after-catalog-change");
+    });
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 2, "changed tool catalog must respawn fresh worker");
+    assert!(spawns[1]["argv"].as_array().unwrap().iter().any(|a| a == "--resume"));
+}
+
+#[test]
+fn warm_pool_supports_console_resumable_and_enforces_fail_closed_console_slot() {
+    let _serial = WarmTestGuard::lock();
+    const UUID: &str = "22222222-3333-4444-8555-666666666666";
+    let dir = Tmp::new();
+    let ws = dir.0.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let t1_ready = dir.0.join("c1-ready");
+    let t1_js = t1_ready.to_string_lossy().replace('\\', "/");
+    let body = format!(r#"
+      const askBash = (id, reqId, cmd, replyText) => {{
+        emit({{type:'assistant', message:{{id:'m' + turn, content:[{{type:'tool_use', id, name:'Bash', input:{{command: cmd}}}}]}}}});
+        onMsg.push(resp => {{
+          emit({{type:'user', message:{{content:[{{type:'tool_result', tool_use_id: id, content:'ok'}}]}}}});
+          done('{UUID}', replyText);
+        }});
+        emit({{type:'control_request', request_id: reqId, request:{{subtype:'can_use_tool', tool_name:'Bash', tool_use_id: id, input:{{command: cmd}}}}}});
+      }};
+      if (turn === 1) {{
+        waitFile('{t1_js}', () => {{ init('{UUID}', ['Bash', 'mcp__aether__echo']); askBash('toolu-1', 'req-1', 'echo turn1', 'console-1'); }});
+      }} else if (turn === 2) {{
+        askBash('toolu-2', 'req-2', 'echo turn2', 'console-2');
+      }} else if (turn === 3) {{
+        askBash('toolu-3', 'req-3', 'echo denied', 'must-not-finish');
+      }}
+    "#);
+    let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
+    let cancel = AtomicBool::new(false);
+
+    // Turn 1 with console_resumable == true: persists session & parks warm console worker.
+    let listed1 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed1);
+    runner.attach_host(TaggedHost::new("c1", None, listed1.clone()));
+    let access1 = crate::aether::native_console::Access::fixture(ws.clone(), true);
+    let mut s1 = NativeSession::new(None);
+    s1.console = Some(access1.clone());
+    s1.console_resumable = true;
+    let req1 = request(&config(), 8, Duration::from_secs(15));
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = t1_ready.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let _ = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        let ans1 = runner.run_chat(&req1, &cancel, &|_| {}, &s1).unwrap();
+        assert_eq!(ans1.text, "console-1");
+    });
+    assert_eq!(s1.observed().as_deref(), Some(UUID));
+    assert!(access1.used());
+
+    // Between turns: parked worker's ConsoleSlot MUST be None and fail closed.
+    {
+        let pool = claude_warm_pool();
+        let guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.workers.len(), 1);
+        let parked = &guard.workers[0];
+        assert!(parked.console_slot.current().is_none(), "ConsoleSlot must detach between turns");
+        assert!(parked.console_slot.approve("Bash", "echo leaked", &ws, &cancel).is_err());
+    }
+
+    // Turn 2 on same folder with fresh access2: reuses the SAME live console worker!
+    let listed2 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed2);
+    runner.attach_host(TaggedHost::new("c2", None, listed2.clone()));
+    let access2 = crate::aether::native_console::Access::fixture(ws.clone(), true);
+    let mut s2 = NativeSession::new(Some(UUID.into()));
+    s2.console = Some(access2.clone());
+    s2.console_resumable = true;
+    let req2 = request(&config(), 8, Duration::from_secs(15));
+    let ans2 = runner.run_chat(&req2, &cancel, &|_| {}, &s2).unwrap();
+    assert_eq!(ans2.text, "console-2");
+    assert!(access2.used(), "Turn 2 approval must consume Turn 2's fresh ConsoleSlot access");
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "console_resumable Turn 2 must reuse same live process");
+    assert!(!spawns[0]["argv"].as_array().unwrap().iter().any(|a| a == "--no-session-persistence"));
+
+    // Turn 3 with denied console access: fails closed AND immediately evicts worker.
+    let listed3 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed3);
+    runner.attach_host(TaggedHost::new("c3", None, listed3.clone()));
+    let access3 = crate::aether::native_console::Access::fixture(ws.clone(), false);
+    let mut s3 = NativeSession::new(Some(UUID.into()));
+    s3.console = Some(access3.clone());
+    s3.console_resumable = true;
+    let req3 = request(&config(), 8, Duration::from_secs(15));
+    let err = runner.run_chat(&req3, &cancel, &|_| {}, &s3).unwrap_err();
+    assert_eq!(err.code, "permission_denied");
+    assert!(access3.used());
+    assert!(claude_warm_pool().state.lock().unwrap().workers.is_empty(), "denied console turn must evict worker");
+}
+
+#[test]
+fn warm_pool_evicts_worker_immediately_on_error_cancel_and_respawns_on_eof() {
+    let _serial = WarmTestGuard::lock();
+    const UUID: &str = "33333333-4444-4555-8666-777777777777";
+
+    // A) Error (`tool_use`) and Cancel immediately evict the parked worker.
+    for mode in ["error", "cancel"] {
+        clear_warm_pool();
+        let dir = Tmp::new();
+        let ready = dir.0.join("ready");
+        let ready_js = ready.to_string_lossy().replace('\\', "/");
+        let turn2_body = if mode == "error" {
+            "emit({type:'assistant', message:{id:'bad', content:[{type:'tool_use', id:'b1', name:'Bash', input:{}}]}});"
+        } else {
+            "delta('working'); setTimeout(() => done('33333333-4444-4555-8666-777777777777', 'late'), 60000);"
+        };
+        let body = format!(r#"
+          if (turn === 1) {{
+            waitFile('{ready_js}', () => {{ init('{UUID}'); done('{UUID}', 'ok-1'); }});
+          }} else {{ {turn2_body} }}
+        "#);
+        let (runner, _, info_path) = write_warm_script(&dir.0, &body);
+        let listed1 = Arc::new(AtomicBool::new(false));
+        runner.watch_listing(&listed1);
+        runner.attach_host(TaggedHost::new("h1", None, listed1.clone()));
+        let s1 = NativeSession::new(None);
+        std::thread::scope(|scope| {
+            let info_p = info_path.clone();
+            let ready_p = ready.clone();
+            scope.spawn(move || {
+                let mut c = connect_from_info(&info_p);
+                let _ = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+                std::fs::write(&ready_p, b"ok").unwrap();
+            });
+            assert_eq!(runner.run_chat(&request(&config(), 8, Duration::from_secs(15)), &AtomicBool::new(false), &|_| {}, &s1).unwrap().text, "ok-1");
+        });
+        assert_eq!(claude_warm_pool().state.lock().unwrap().workers.len(), 1);
+
+        let listed2 = Arc::new(AtomicBool::new(false));
+        runner.watch_listing(&listed2);
+        runner.attach_host(TaggedHost::new("h2", None, listed2.clone()));
+        let s2 = NativeSession::new(Some(UUID.into()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_flag = cancel.clone();
+        let err = runner.run_chat(
+            &request(&config(), 8, Duration::from_secs(15)),
+            &cancel,
+            &move |_| { if mode == "cancel" { c_flag.store(true, Ordering::SeqCst); } },
+            &s2,
+        ).unwrap_err();
+        assert_eq!(err.code, if mode == "error" { "tool_use" } else { "cancelled" });
+        assert!(claude_warm_pool().state.lock().unwrap().workers.is_empty(), "{mode} must evict dirty worker immediately");
+    }
+
+    // B) Parked worker that exits cleanly with 0 frames on Turn 2 -> Turn 2 transparently respawns with --resume.
+    clear_warm_pool();
+    let dir = Tmp::new();
+    let r1 = dir.0.join("eof-r1");
+    let r2 = dir.0.join("eof-r2");
+    let r1_js = r1.to_string_lossy().replace('\\', "/");
+    let r2_js = r2.to_string_lossy().replace('\\', "/");
+    let body = format!(r#"
+      const resume = flag('--resume');
+      if (!resume) {{
+        if (turn === 1) {{
+          waitFile('{r1_js}', () => {{ init('{UUID}'); done('{UUID}', 'first'); }});
+        }} else {{
+          process.exit(0);
+        }}
+      }} else {{
+        waitFile('{r2_js}', () => {{ init('{UUID}'); done('{UUID}', 'respawned-ok'); }});
+      }}
+    "#);
+    let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
+    let listed1 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed1);
+    runner.attach_host(TaggedHost::new("e1", None, listed1.clone()));
+    let s1 = NativeSession::new(None);
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = r1.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let _ = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        assert_eq!(runner.run_chat(&request(&config(), 8, Duration::from_secs(15)), &AtomicBool::new(false), &|_| {}, &s1).unwrap().text, "first");
+    });
+    // Turn 2 claims the parked worker, which exits with 0 frames -> runner rolls back `listed` and respawns transparently.
+    let _ = std::fs::remove_file(&info_path);
+    let listed2 = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed2);
+    runner.attach_host(TaggedHost::new("e2", None, listed2.clone()));
+    let s2 = NativeSession::new(Some(UUID.into()));
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = r2.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let _ = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        assert_eq!(runner.run_chat(&request(&config(), 8, Duration::from_secs(15)), &AtomicBool::new(false), &|_| {}, &s2).unwrap().text, "respawned-ok");
+    });
+    assert!(listed2.load(Ordering::SeqCst));
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 2);
+    assert!(spawns[1]["argv"].as_array().unwrap().iter().any(|a| a == "--resume"));
+}
+
+#[test]
+fn warm_pool_standby_prewarm_and_shared_file_cache() {
+    let _serial = WarmTestGuard::lock();
+    const UUID: &str = "44444444-5555-4666-8777-888888888888";
+    let dir = Tmp::new();
+    let ws = dir.0.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1) shared_file in-memory cache returns identical path and recovers if removed or truncated on disk.
+    let rules = "REGLAS EN CACHE DE MEMORIA 1234567890";
+    let p1 = shared_file(&ws, rules).unwrap();
+    let p2 = shared_file(&ws, rules).unwrap();
+    assert_eq!(p1, p2);
+    assert_eq!(std::fs::read_to_string(&p1).unwrap(), rules);
+    std::fs::remove_file(&p1).unwrap();
+    let p3 = shared_file(&ws, rules).unwrap();
+    assert_eq!(p3, p1);
+    assert_eq!(std::fs::read_to_string(&p3).unwrap(), rules);
+    std::fs::write(&p1, "short").unwrap();
+    let p4 = shared_file(&ws, rules).unwrap();
+    assert_eq!(p4, p1);
+    assert_eq!(std::fs::read_to_string(&p4).unwrap(), rules);
+
+    // 2) Standby pre-warm boots 1 process with zero stdin; Turn 1 claims that exact live PID.
+    let ready = dir.0.join("prewarm-ready");
+    let ready_js = ready.to_string_lossy().replace('\\', "/");
+    let body = format!(r#"
+      waitFile('{ready_js}', () => {{ init('{UUID}'); done('{UUID}', 'claimed-standby'); }});
+    "#);
+    let (runner, spawns_path, info_path) = write_warm_script(&dir.0, &body);
+    assert!(runner.prewarm_standby(Path::new("aether-tui"), "test-model", None, "REGLAS DEL SISTEMA").unwrap());
+    // Second prewarm with identical key is a no-op.
+    assert!(!runner.prewarm_standby(Path::new("aether-tui"), "test-model", None, "REGLAS DEL SISTEMA").unwrap());
+    wait_for_file(&spawns_path);
+    assert!(!info_path.exists(), "standby process must receive zero stdin before Turn 1");
+    {
+        let guard = claude_warm_pool().state.lock().unwrap();
+        assert_eq!(guard.workers.len(), 1);
+        assert!(guard.workers[0].active_session_id.is_none() && guard.workers[0].turns == 0);
+    }
+
+    let listed = Arc::new(AtomicBool::new(false));
+    runner.watch_listing(&listed);
+    runner.attach_host(TaggedHost::new("prewarm", None, listed.clone()));
+    let s1 = NativeSession::new(None);
+    let req = request(&config(), 8, Duration::from_secs(15));
+    std::thread::scope(|scope| {
+        let info_p = info_path.clone();
+        let ready_p = ready.clone();
+        scope.spawn(move || {
+            let mut c = connect_from_info(&info_p);
+            let list = bridge_rpc(&mut c, 1, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"][0]["name"], json!("echo"));
+            std::fs::write(&ready_p, b"ok").unwrap();
+        });
+        let ans = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &s1).unwrap();
+        assert_eq!(ans.text, "claimed-standby");
+    });
+    assert_eq!(s1.observed().as_deref(), Some(UUID));
+    let spawns: Vec<Value> = std::fs::read_to_string(&spawns_path).unwrap()
+        .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(spawns.len(), 1, "Turn 1 must claim the pre-warmed standby worker (0 extra spawns): {spawns:?}");
+}

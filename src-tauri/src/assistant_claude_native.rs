@@ -7,9 +7,12 @@
 //! `--allowedTools mcp__aether` carry the isolation, and anything that is not an AETHER tool fails closed.
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
-use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::mcp_rpc::{ToolHost, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::aether::turn_progress::MessageCalls;
+use crate::aether::warm_slot::{
+    bridge_exe_from_config, tools_signature, ConsoleSlot, PersistentBridge, WARM_IDLE_LIMIT, WARM_MAX_SESSIONS,
+};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_claude::{parse_usage, provider_error, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
@@ -20,10 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
-use std::time::Duration;
-#[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A stream line longer than this is a protocol error, not something to keep reading.
 pub(crate) const MAX_LINE: usize = 1 << 20;
@@ -131,8 +132,16 @@ pub(crate) struct Stream {
 
 impl Stream {
     pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
+        Self::with_checked(max_turns, requested, false)
+    }
+
+    fn new_reused(max_turns: u32, requested: &str) -> Self {
+        Self::with_checked(max_turns, requested, true)
+    }
+
+    fn with_checked(max_turns: u32, requested: &str, checked: bool) -> Self {
         Self {
-            max_turns, requested: requested.to_owned(), checked: false, turns: HashSet::new(), anonymous: 0,
+            max_turns, requested: requested.to_owned(), checked, turns: HashSet::new(), anonymous: 0,
             current_msg_id: None, current_text: String::new(), current_tools: Vec::new(),
             pending_native: HashMap::new(), approved_native: HashMap::new(), pending_aether: HashSet::new(), control_requests: HashSet::new(),
             last_text_only: String::new(), preserved_text: String::new(), message: Arc::default(),
@@ -147,24 +156,32 @@ impl Stream {
     #[cfg(test)]
     pub(crate) fn feed(&mut self, raw: &[u8]) -> Event { self.feed_chat(raw, None) }
 
+    #[cfg(test)]
     fn feed_chat(&mut self, raw: &[u8], session: Option<&NativeSession>) -> Event {
+        let slot = ConsoleSlot::new();
+        let _guard = slot.attach(session.and_then(|s| s.console.clone()));
+        self.feed_chat_with_console(raw, session, &slot)
+    }
+
+    fn feed_chat_with_console(&mut self, raw: &[u8], session: Option<&NativeSession>, console_slot: &ConsoleSlot) -> Event {
         let mut raw = raw;
         while let [rest @ .., b'\n' | b'\r'] = raw { raw = rest; }
         if raw.len() > MAX_LINE { return Event::Fail(provider("Claude Code envió una línea demasiado larga")); }
         let Ok(value) = serde_json::from_slice::<Value>(raw) else { return Event::Ignore };
-        if let Some(session) = session.filter(|session| session.console.is_none()) {
+        if let Some(session) = session.filter(|session| session.console.is_none() || session.console_resumable) {
             if value["type"] == "result" || (value["type"] == "system" && value["subtype"] == "init") {
                 if let Some(id) = value["session_id"].as_str().filter(|id| strict_session_uuid(id)) {
                     session.observe(id);
                 }
             }
         }
+        let console = console_slot.current();
         #[cfg(test)]
         self.seen.push(format!("{}/{}", value["type"].as_str().unwrap_or("?"), value["subtype"].as_str().or(value["event"]["type"].as_str()).unwrap_or("")));
         match value["type"].as_str() {
-            Some("system") if value["subtype"] == "init" => self.init(&value, session.is_some_and(|s| s.console.is_some())),
+            Some("system") if value["subtype"] == "init" => self.init(&value, console.is_some()),
             Some("control_request") => {
-                if let Some(access) = session.and_then(|s| s.console.as_ref()) { access.mark_used(); }
+                if let Some(access) = &console { access.mark_used(); }
                 if !self.checked { return Event::Fail(tool_use()); }
                 let Ok(permission) = parse_native_permission(&value) else { return Event::Fail(tool_use()) };
                 let Some(declared) = self.pending_native.remove(&permission.tool_use_id) else { return Event::Fail(tool_use()) };
@@ -189,13 +206,12 @@ impl Stream {
                 _ => Event::Ignore,
             } },
             Some("assistant") => {
-                let console = session.and_then(|s| s.console.as_ref());
-                if let Some(access) = console {
+                if let Some(access) = &console {
                     if has_native_tool_use(&value["message"]) { access.mark_used(); }
                 }
                 self.assistant(&value["message"], console.is_some())
             }
-            Some("user") => self.user(&value, session.is_some_and(|s| s.console.is_some())),
+            Some("user") => self.user(&value, console.is_some()),
             Some("result") => self.result(&value),
             _ => Event::Ignore,
         }
@@ -215,6 +231,7 @@ impl Stream {
     }
 
     fn init(&mut self, init: &Value, console: bool) -> Event {
+        self.checked = false;
         // What the live probe reports, kept before any check so a run that fails closed still shows what the CLI listed.
         #[cfg(test)]
         self.seen.push(format!("init: {}", serde_json::json!({"mcp_servers": init["mcp_servers"], "tools": init["tools"], "plugins": init["plugins"], "skills": init["skills"], "slash_commands": init["slash_commands"]})));
@@ -556,13 +573,31 @@ fn sweep_stale_configs(workspace: &Path, older_than: Duration) {
     }
 }
 
+/// Deterministic 64-bit FNV-1a digest for rule-file and warm-worker key fingerprints.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// `text` as a file in `workspace` named by its content, so another build with other rules writes another file instead of
 /// racing on the same name (`assistant_claude::system_rules` does the same for the one-shot provider).
+/// Uses an in-memory `(path, hash, len)` + `stat` cache to avoid re-reading 43+ KB from disk on every turn.
 fn shared_file(workspace: &Path, text: &str) -> Option<PathBuf> {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hash);
-    let file = workspace.join(format!("aether-native-rules-{:016x}.txt", hash.finish()));
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, usize)>>> = OnceLock::new();
+    const MAX_CACHE_ENTRIES: usize = 64;
+
+    let digest = fnv1a_64(text.as_bytes());
+    let file = workspace.join(format!("aether-native-rules-{digest:016x}.txt"));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if cache.lock().unwrap_or_else(|e| e.into_inner()).get(&file) == Some(&(digest, text.len()))
+        && std::fs::metadata(&file).ok().is_some_and(|m| m.is_file() && m.len() == text.len() as u64)
+    {
+        return Some(file);
+    }
     if std::fs::read(&file).ok().as_deref() != Some(text.as_bytes()) {
         let tmp = workspace.join(format!(".aether-native-rules-{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, text).ok()?;
@@ -572,7 +607,311 @@ fn shared_file(workspace: &Path, text: &str) -> Option<PathBuf> {
             if std::fs::read(&file).ok().as_deref() != Some(text.as_bytes()) { return None; }
         }
     }
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.len() >= MAX_CACHE_ENTRIES && !entries.contains_key(&file) {
+        entries.clear();
+    }
+    entries.insert(file.clone(), (digest, text.len()));
     Some(file)
+}
+
+/// Small 2-slot LRU pool for live multi-turn `claude -p --input-format stream-json` workers.
+const CLAUDE_WARM_SLOTS: usize = 2;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClaudeWarmKey {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    bridge_exe: PathBuf,
+    model: String,
+    effort: Option<String>,
+    system_hash: u64,
+    persistent: bool,
+    /// Canonical console folder when `console.is_some() && console_resumable`; `None` for plain turns.
+    console_folder: Option<String>,
+}
+
+struct ClaudeWarmWorker {
+    key: ClaudeWarmKey,
+    // Drop order is critical: kill `child` (closing stdin and terminating the job/process group,
+    // which also stops Claude's `aether-tui --mcp-bridge` relay child) BEFORE removing `_config`
+    // and BEFORE stopping `bridge` (which joins the bridge server thread and deletes SecretFile).
+    child: PersistentChild,
+    _config: TempFile,
+    bridge: PersistentBridge,
+    console_slot: Arc<ConsoleSlot>,
+    active_session_id: Option<String>,
+    init_verified: bool,
+    turns: usize,
+    idle_since: Instant,
+}
+
+struct WarmPoolState {
+    workers: Vec<ClaudeWarmWorker>,
+    reaper_started: bool,
+}
+
+struct WarmPool {
+    state: Mutex<WarmPoolState>,
+    cv: Condvar,
+}
+
+static CLAUDE_WARM_POOL: OnceLock<Arc<WarmPool>> = OnceLock::new();
+
+fn claude_warm_pool() -> &'static Arc<WarmPool> {
+    CLAUDE_WARM_POOL.get_or_init(|| Arc::new(WarmPool {
+        state: Mutex::new(WarmPoolState { workers: Vec::new(), reaper_started: false }),
+        cv: Condvar::new(),
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_warm_pool() {
+    let pool = claude_warm_pool();
+    let drained: Vec<ClaudeWarmWorker> = {
+        let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let drained = std::mem::take(&mut guard.workers);
+        pool.cv.notify_all();
+        drained
+    };
+    drop(drained);
+}
+
+enum WarmHit {
+    Standby(ClaudeWarmWorker),
+    Active { worker: ClaudeWarmWorker, prev_listed: Option<bool> },
+}
+
+/// Drains any harmless idle keepalive frames (`rate_limit_event` / blank lines) buffered on a
+/// parked worker's stdout. Returns `false` if the child disconnected or emitted unexpected output.
+fn drain_idle_stdout(child: &PersistentChild) -> bool {
+    for _ in 0..8 {
+        match child.recv_line(Duration::ZERO) {
+            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+            Ok(line) => {
+                let trimmed = line.trim_ascii();
+                if trimmed.is_empty() { continue; }
+                let harmless = serde_json::from_slice::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v["type"].as_str().map(|t| t == "rate_limit_event"))
+                    .unwrap_or(false);
+                if !harmless { return false; }
+            }
+        }
+    }
+    false
+}
+
+fn take_claude_warm_worker(
+    key: &ClaudeWarmKey,
+    resume: Option<&str>,
+    turn_host: &dyn ToolHost,
+    listed: Option<&Arc<AtomicBool>>,
+) -> Option<WarmHit> {
+    let pool = claude_warm_pool();
+    let (candidate, evicted) = {
+        let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < guard.workers.len() {
+            let stale_same_session = resume.is_some_and(|expected_sid| {
+                guard.workers[i].active_session_id.as_deref() == Some(expected_sid)
+                    && !(guard.workers[i].key == *key
+                        && guard.workers[i].init_verified
+                        && guard.workers[i].turns < WARM_MAX_SESSIONS
+                        && guard.workers[i].bridge.slot().listed_ever()
+                        && guard.workers[i].bridge.reach().authenticated())
+            });
+            if guard.workers[i].idle_since.elapsed() >= WARM_IDLE_LIMIT
+                || !guard.workers[i].child.is_alive()
+                || stale_same_session
+            {
+                evicted.push(guard.workers.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let pos = match resume {
+            None => guard.workers.iter().rposition(|w| {
+                w.key == *key
+                    && w.active_session_id.is_none()
+                    && w.turns == 0
+                    && !w.init_verified
+                    // Never reuse a standby worker that already authenticated and received an empty tool list.
+                    && (!w.bridge.reach().authenticated() || w.bridge.slot().listed_ever())
+            }),
+            Some(expected_sid) => guard.workers.iter().rposition(|w| {
+                w.key == *key
+                    && w.active_session_id.as_deref() == Some(expected_sid)
+                    && w.init_verified
+                    && w.turns < WARM_MAX_SESSIONS
+                    && w.bridge.slot().listed_ever()
+                    && w.bridge.reach().authenticated()
+            }),
+        };
+        let picked = pos.map(|idx| guard.workers.remove(idx));
+        (picked, evicted)
+    };
+    drop(evicted);
+    let worker = candidate?;
+    if !drain_idle_stdout(&worker.child) {
+        drop(worker);
+        return None;
+    }
+    if resume.is_none() {
+        // Double-check after lock release: if the standby process connected eagerly before Turn 1
+        // attached its host and received an empty tool list, evict instead of running with 0 tools.
+        if worker.bridge.reach().authenticated() && !worker.bridge.slot().listed_ever() {
+            drop(worker);
+            return None;
+        }
+        return Some(WarmHit::Standby(worker));
+    }
+    // Verify the active tool catalog still matches what Claude already listed on this warm worker
+    // (also marks the new turn's `TurnTools::listed` flag so 0-tool follow-up replies pass validation).
+    let prev_listed = listed.map(|f| f.load(Ordering::SeqCst));
+    let current_sig = tools_signature(&turn_host.tools());
+    if !current_sig.is_empty() && current_sig == worker.bridge.slot().known_tools_sig() {
+        return Some(WarmHit::Active { worker, prev_listed });
+    }
+    if let (Some(flag), Some(prev)) = (listed, prev_listed) {
+        flag.store(prev, Ordering::SeqCst);
+    }
+    drop(worker);
+    None
+}
+
+fn park_claude_warm_worker(mut worker: ClaudeWarmWorker) {
+    worker.idle_since = Instant::now();
+    let pool = claude_warm_pool().clone();
+    let evicted = {
+        let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < guard.workers.len() {
+            let duplicate = match &worker.active_session_id {
+                Some(sid) => guard.workers[i].active_session_id.as_deref() == Some(sid.as_str()),
+                None => guard.workers[i].active_session_id.is_none() && guard.workers[i].key == worker.key,
+            };
+            if duplicate
+                || guard.workers[i].idle_since.elapsed() >= WARM_IDLE_LIMIT
+                || !guard.workers[i].child.is_alive()
+            {
+                evicted.push(guard.workers.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        guard.workers.push(worker);
+        while guard.workers.len() > CLAUDE_WARM_SLOTS {
+            evicted.push(guard.workers.remove(0));
+        }
+        if !guard.reaper_started {
+            guard.reaper_started = true;
+            let reaper_pool = pool.clone();
+            let _ = std::thread::Builder::new().name("aether-claude-reaper".into()).spawn(move || {
+                loop {
+                    let mut expired = Vec::new();
+                    {
+                        let mut g = reaper_pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let mut idx = 0;
+                            while idx < g.workers.len() {
+                                if g.workers[idx].idle_since.elapsed() >= WARM_IDLE_LIMIT || !g.workers[idx].child.is_alive() {
+                                    expired.push(g.workers.remove(idx));
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            if !expired.is_empty() { break; }
+                            if let Some(wait) = g.workers.iter()
+                                .map(|w| WARM_IDLE_LIMIT.saturating_sub(w.idle_since.elapsed()))
+                                .min()
+                            {
+                                let (next, _) = reaper_pool.cv
+                                    .wait_timeout(g, wait.max(Duration::from_millis(50)))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                g = next;
+                            } else {
+                                g = reaper_pool.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    }
+                    drop(expired);
+                }
+            });
+        }
+        pool.cv.notify_one();
+        evicted
+    };
+    drop(evicted);
+}
+
+fn has_standby_worker(key: &ClaudeWarmKey) -> bool {
+    let pool = claude_warm_pool();
+    let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.workers.iter_mut().any(|w| {
+        w.key == *key
+            && w.active_session_id.is_none()
+            && w.turns == 0
+            && w.idle_since.elapsed() < WARM_IDLE_LIMIT
+            && w.child.is_alive()
+    })
+}
+
+/// Non-blocking standby pre-warm hook for Claude Code stream-json native turns.
+/// Spawns a standby `PersistentBridge` + `claude` process without writing anything to stdin
+/// (strictly zero API requests/quota). Always a no-op under `#[cfg(test)]`.
+#[allow(dead_code)]
+pub(crate) fn prewarm_claude_worker(
+    bridge_exe: PathBuf,
+    model: String,
+    effort: Option<String>,
+    system: String,
+) {
+    #[cfg(test)]
+    {
+        let _ = (bridge_exe, model, effort, system);
+    }
+    #[cfg(not(test))]
+    {
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        struct ResetFlag(&'static AtomicBool);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        }
+
+        if !valid_model(&model) || !bridge_exe.is_file() { return; }
+        let host = crate::assistant::availability::Host::current();
+        if crate::assistant::availability::claude(&host) != crate::assistant::availability::Availability::Ready {
+            return;
+        }
+        let runner = crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner();
+        let effort = effort.as_deref()
+            .and_then(|e| crate::assistant::models::find_effort("claude", &model, e))
+            .map(str::to_owned);
+        let key = ClaudeWarmKey {
+            program: runner.program.clone(),
+            prefix: runner.prefix.clone(),
+            workspace: runner.workspace.clone(),
+            bridge_exe: bridge_exe.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
+            system_hash: fnv1a_64(system.as_bytes()),
+            persistent: true,
+            console_folder: None,
+        };
+        if has_standby_worker(&key) { return; }
+        if IN_FLIGHT.swap(true, Ordering::AcqRel) { return; }
+        if std::thread::Builder::new().name("aether-claude-prewarm".into()).spawn(move || {
+            let _reset = ResetFlag(&IN_FLIGHT);
+            let _ = runner.prewarm_standby(&bridge_exe, &model, effort.as_deref(), &system);
+        }).is_err() {
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Runs `claude` for native turns: the same CLI, folder, model and effort as `ClaudeProvider`.
@@ -582,6 +921,9 @@ pub(crate) struct ClaudeNativeRunner {
     workspace: PathBuf,
     model: String,
     effort: Option<String>,
+    pooled: bool,
+    listed: Mutex<Option<Arc<AtomicBool>>>,
+    attached_host: Mutex<Option<Arc<dyn ToolHost + Send + Sync>>>,
     /// What the last run's stream showed, by type (the live test reports it).
     #[cfg(test)]
     pub(crate) trace: Mutex<Vec<String>>,
@@ -590,10 +932,22 @@ pub(crate) struct ClaudeNativeRunner {
 impl ClaudeNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String, effort: Option<String>) -> Self {
         Self {
-            program, prefix, workspace, model, effort,
+            program,
+            prefix,
+            workspace,
+            model,
+            effort,
+            pooled: false,
+            listed: Mutex::new(None),
+            attached_host: Mutex::new(None),
             #[cfg(test)]
             trace: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_warm_pool(mut self, pooled: bool) -> Self {
+        self.pooled = pooled;
+        self
     }
 
     #[cfg(test)]
@@ -608,55 +962,329 @@ impl ClaudeNativeRunner {
     }
 
     fn command_with_session(&self, model: &str, effort: Option<&str>, config: &Path, system: &Path, persistent: bool, resume: Option<&str>) -> Command {
-        self.command_with_console(model, effort, config, system, persistent, resume, None)
+        self.command_with_console(model, effort, config, system, persistent, resume, None, false)
     }
 
     fn command_with_console(
-        &self, model: &str, effort: Option<&str>, config: &Path, system: &Path, persistent: bool,
-        resume: Option<&str>, console: Option<&crate::aether::native_console::Access>,
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        config: &Path,
+        system: &Path,
+        persistent: bool,
+        resume: Option<&str>,
+        console_folder: Option<&Path>,
+        console_resumable: bool,
     ) -> Command {
+        let has_console = console_folder.is_some();
+        let persist_session = persistent && (!has_console || console_resumable);
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix);
         let mut index = 0;
         while index < ARGS.len() {
             match ARGS[index] {
                 "--tools" => {
-                    cmd.arg("--tools").arg(if console.is_some() { "Bash,Read" } else { "" });
+                    cmd.arg("--tools").arg(if has_console { "Bash,Read" } else { "" });
                     index += 2;
                 }
                 "--permission-mode" => {
-                    cmd.arg("--permission-mode").arg(if console.is_some() { "manual" } else { "dontAsk" });
+                    cmd.arg("--permission-mode").arg(if has_console { "manual" } else { "dontAsk" });
                     index += 2;
                 }
                 "--permission-prompts" => {
-                    cmd.arg("--permission-prompts").arg(if console.is_some() { "host" } else { "none" });
+                    cmd.arg("--permission-prompts").arg(if has_console { "host" } else { "none" });
                     index += 2;
                 }
                 arg => {
-                    if !persistent || console.is_some() || arg != "--no-session-persistence" { cmd.arg(arg); }
+                    if !persist_session || arg != "--no-session-persistence" { cmd.arg(arg); }
                     index += 1;
                 }
             }
         }
-        if console.is_some() {
+        if has_console {
             // Route one-shot asks through the same process's stdin/stdout control channel; never persist this setting.
             cmd.args(["--permission-prompt-tool", "stdio", "--settings", r#"{"permissions":{"ask":["Bash","Read"]}}"#]);
         }
         if let Some(session) = resume { cmd.args(["--resume", session]); }
         cmd.arg("--mcp-config").arg(config).args(["--model", model]);
         if let Some(effort) = effort { cmd.args(["--effort", effort]); }
-        let cwd = console.map_or(self.workspace.as_path(), |access| access.folder());
+        let cwd = console_folder.unwrap_or(self.workspace.as_path());
         cmd.arg("--system-prompt-file").arg(system).current_dir(cwd);
         crate::assistant_claude::isolate_chat(&mut cmd);
         cmd
     }
 
+    /// Spawns a fresh warm `claude` process wired to a new `PersistentBridge` + fail-closed `ConsoleSlot`.
+    fn spawn_warm_worker(
+        &self,
+        key: ClaudeWarmKey,
+        model: &str,
+        effort: Option<&str>,
+        resume: Option<&str>,
+        console_folder: Option<&Path>,
+        console_resumable: bool,
+        system_path: &Path,
+    ) -> Result<ClaudeWarmWorker, AssistantError> {
+        let bridge = PersistentBridge::start()
+            .map_err(|_| provider("Radar no pudo preparar el puente persistente de herramientas para Claude Code"))?;
+        let mcp_json = bridge.mcp_config(&key.bridge_exe);
+        let config = TempFile::create(
+            &self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())),
+            mcp_json.to_string().as_bytes(),
+        ).map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
+        let command = self.command_with_console(
+            model,
+            effort,
+            config.path(),
+            system_path,
+            key.persistent,
+            resume,
+            console_folder,
+            console_resumable,
+        );
+        let child = PersistentChild::spawn(command).map_err(|failure| match failure {
+            Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+            _ => provider("No se pudo iniciar Claude Code"),
+        })?;
+        Ok(ClaudeWarmWorker {
+            key,
+            child,
+            _config: config,
+            bridge,
+            console_slot: Arc::new(ConsoleSlot::new()),
+            active_session_id: resume.map(str::to_owned),
+            init_verified: false,
+            turns: 0,
+            idle_since: Instant::now(),
+        })
+    }
+
+    /// Spawns and parks a zero-turn standby worker (nothing written to stdin -> zero API quota).
+    fn prewarm_standby(
+        &self,
+        bridge_exe: &Path,
+        model: &str,
+        effort: Option<&str>,
+        system: &str,
+    ) -> Result<bool, AssistantError> {
+        if !valid_model(model) { return Err(provider("El modelo pedido para Claude Code no es válido")); }
+        std::fs::create_dir_all(&self.workspace)
+            .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
+        let system_path = shared_file(&self.workspace, system)
+            .ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
+        let key = ClaudeWarmKey {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            workspace: self.workspace.clone(),
+            bridge_exe: bridge_exe.to_path_buf(),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+            system_hash: fnv1a_64(system.as_bytes()),
+            persistent: true,
+            console_folder: None,
+        };
+        if has_standby_worker(&key) { return Ok(false); }
+        let worker = self.spawn_warm_worker(key, model, effort, None, None, false, &system_path)?;
+        park_claude_warm_worker(worker);
+        Ok(true)
+    }
+
+    fn execute_on_warm_worker(
+        &self,
+        worker: &mut ClaudeWarmWorker,
+        active_reuse: bool,
+        req: &NativeRequest<'_>,
+        cancel: &AtomicBool,
+        on_text: &(dyn Fn(&str) + Sync),
+        session: &NativeSession,
+        model: &str,
+        message_line: &str,
+        turn_host: Arc<dyn ToolHost + Send + Sync>,
+        console_access: Option<Arc<crate::aether::native_console::Access>>,
+        received_any: &mut bool,
+    ) -> Result<NativeAnswer, AssistantError> {
+        let _turn_guard = worker.bridge.attach(turn_host);
+        let _console_guard = worker.console_slot.attach(console_access);
+        worker.child.write_line(message_line.as_bytes())
+            .map_err(|_| disconnected("Claude Code terminó con un error"))?;
+        let mut stream = if active_reuse {
+            Stream::new_reused(req.max_turns, model)
+        } else {
+            Stream::new(req.max_turns, model)
+        };
+        stream.message = req.idle.message.clone();
+        let result = Self::drive_with_console(
+            &mut worker.child,
+            &mut stream,
+            req,
+            cancel,
+            on_text,
+            Some(session),
+            &worker.console_slot,
+            received_any,
+        );
+        #[cfg(test)]
+        { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
+        if result.is_ok() {
+            worker.init_verified = stream.checked;
+            worker.turns += 1;
+            if let Some(id) = session.observed().filter(|id| strict_session_uuid(id)) {
+                worker.active_session_id = Some(id);
+            }
+        }
+        result
+    }
+
+    fn run_pooled_turn(
+        &self,
+        req: &NativeRequest<'_>,
+        cancel: &AtomicBool,
+        on_text: &(dyn Fn(&str) + Sync),
+        session: &NativeSession,
+        model: &str,
+        effort: Option<&str>,
+        resume: Option<&str>,
+        console_access: Option<Arc<crate::aether::native_console::Access>>,
+        canonical_console_folder: Option<PathBuf>,
+        system_path: &Path,
+        message_line: &str,
+        bridge_exe: &Path,
+        turn_host: Arc<dyn ToolHost + Send + Sync>,
+        listed: Option<Arc<AtomicBool>>,
+    ) -> Result<NativeAnswer, AssistantError> {
+        let key = ClaudeWarmKey {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            workspace: self.workspace.clone(),
+            bridge_exe: bridge_exe.to_path_buf(),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+            system_hash: fnv1a_64(req.system.as_bytes()),
+            persistent: true,
+            console_folder: canonical_console_folder.as_deref().map(canonical_path_text),
+        };
+
+        if let Some(hit) = take_claude_warm_worker(&key, resume, turn_host.as_ref(), listed.as_ref()) {
+            let (mut worker, active_reuse, prev_listed) = match hit {
+                WarmHit::Standby(worker) => (worker, false, None),
+                WarmHit::Active { worker, prev_listed } => (worker, true, prev_listed),
+            };
+            let mut received_any = false;
+            let outcome = self.execute_on_warm_worker(
+                &mut worker,
+                active_reuse,
+                req,
+                cancel,
+                on_text,
+                session,
+                model,
+                message_line,
+                turn_host.clone(),
+                console_access.clone(),
+                &mut received_any,
+            );
+            match outcome {
+                Ok(answer) => {
+                    if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
+                        println!("PERF claude reused_worker=true");
+                    }
+                    if let Some(flag) = &listed {
+                        if worker.bridge.slot().listed_ever() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let keep = worker.init_verified
+                        && worker.active_session_id.is_some()
+                        && worker.turns < WARM_MAX_SESSIONS
+                        && !cancel.load(Ordering::SeqCst)
+                        && worker.bridge.slot().in_flight() == 0
+                        && worker.child.is_alive();
+                    if keep {
+                        park_claude_warm_worker(worker);
+                    } else {
+                        drop(worker);
+                    }
+                    return Ok(answer);
+                }
+                Err(err)
+                    if err.detail.as_deref() == Some(DISCONNECTED)
+                        && !received_any
+                        && !cancel.load(Ordering::SeqCst)
+                        && worker.bridge.slot().in_flight() == 0 =>
+                {
+                    // Parked worker exited before emitting any frame (e.g. idle exit or 1-turn script).
+                    // Drop it cleanly and transparently respawn once on the cold path.
+                    drop(worker);
+                    if let (Some(flag), Some(prev)) = (&listed, prev_listed) {
+                        flag.store(prev, Ordering::SeqCst);
+                    }
+                }
+                Err(err) => {
+                    drop(worker);
+                    return Err(err);
+                }
+            }
+        }
+
+        if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
+            println!("PERF claude reused_worker=false");
+        }
+        let mut worker = self.spawn_warm_worker(
+            key,
+            model,
+            effort,
+            resume,
+            console_access.as_deref().map(|a| a.folder()),
+            session.console_resumable,
+            system_path,
+        )?;
+        let mut received_any = false;
+        let outcome = self.execute_on_warm_worker(
+            &mut worker,
+            false,
+            req,
+            cancel,
+            on_text,
+            session,
+            model,
+            message_line,
+            turn_host,
+            console_access,
+            &mut received_any,
+        );
+        match outcome {
+            Ok(answer) => {
+                let keep = worker.init_verified
+                    && worker.active_session_id.is_some()
+                    && worker.turns < WARM_MAX_SESSIONS
+                    && !cancel.load(Ordering::SeqCst)
+                    && worker.bridge.slot().in_flight() == 0
+                    && worker.child.is_alive();
+                if keep {
+                    park_claude_warm_worker(worker);
+                } else {
+                    drop(worker);
+                }
+                Ok(answer)
+            }
+            Err(err) => {
+                drop(worker);
+                Err(err)
+            }
+        }
+    }
+
     fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+        let turn_host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) { return Err(provider("El modelo pedido para Claude Code no es válido")); }
-        let console = session.and_then(|session| session.console.as_deref());
-        let resume = session.filter(|session| session.console.is_none()).and_then(|session| session.resume.as_deref());
+        let console_arc = session.and_then(|session| session.console.clone());
+        let console_resumable = session.is_some_and(|session| session.console_resumable);
+        let resume = session
+            .filter(|session| session.console.is_none() || session.console_resumable)
+            .and_then(|session| session.resume.as_deref());
         if resume.is_some_and(|id| !strict_session_uuid(id)) {
             return Err(provider("El identificador de sesión de Claude Code no es un UUID válido"));
         }
@@ -666,30 +1294,75 @@ impl ClaudeNativeRunner {
         // The turn's images ride in the same message, before the text (aether-documents-and-images S4).
         let content = crate::aether::images::anthropic_blocks(req.prompt, req.images);
         let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
+        let message_line = message.to_string();
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
         crate::sweep::in_background("aether-claude-sweep", &self.workspace, STALE_CONFIG, |workspace| sweep_stale_configs(workspace, STALE_CONFIG));
         let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
-        // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
-        let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
-            .map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
-        if let Some(access) = console {
+        let canonical_console_folder = if let Some(access) = &console_arc {
             if !access.folder().is_absolute() || !access.folder().is_dir() {
                 return Err(provider("La carpeta de consola autorizada ya no está disponible"));
             }
+            Some(std::fs::canonicalize(access.folder()).unwrap_or_else(|_| access.folder().to_path_buf()))
+        } else {
+            None
+        };
+
+        if self.pooled {
+            if let (Some(chat_session), Some(host), Some(bridge_exe)) = (
+                session.filter(|s| s.console.is_none() || s.console_resumable),
+                turn_host,
+                bridge_exe_from_config(&req.mcp_config),
+            ) {
+                return self.run_pooled_turn(
+                    req,
+                    cancel,
+                    on_text,
+                    chat_session,
+                    model,
+                    effort,
+                    resume,
+                    console_arc,
+                    canonical_console_folder,
+                    &system,
+                    &message_line,
+                    &bridge_exe,
+                    host,
+                    listed,
+                );
+            }
+            if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
+                println!("PERF claude reused_worker=false");
+            }
         }
+
+        // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
+        let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
+            .map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
         let command = match session {
-            Some(_) => self.command_with_console(model, effort, config.path(), &system, true, resume, console),
+            Some(_) => self.command_with_console(
+                model,
+                effort,
+                config.path(),
+                &system,
+                true,
+                resume,
+                console_arc.as_deref().map(|a| a.folder()),
+                console_resumable,
+            ),
             None => self.command(model, effort, config.path(), &system),
         };
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar Claude Code"),
         })?;
+        let console_slot = ConsoleSlot::new();
+        let _console_guard = console_slot.attach(console_arc);
         // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
-        child.write_line(message.to_string().as_bytes()).map_err(|_| disconnected("Claude Code terminó con un error"))?;
+        child.write_line(message_line.as_bytes()).map_err(|_| disconnected("Claude Code terminó con un error"))?;
         let mut stream = Stream::new(req.max_turns, model);
         stream.message = req.idle.message.clone();
-        let result = Self::drive(&mut child, &mut stream, req, cancel, on_text, session);
+        let mut received_any = false;
+        let result = Self::drive_with_console(&mut child, &mut stream, req, cancel, on_text, session, &console_slot, &mut received_any);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         drop(child);
@@ -697,15 +1370,25 @@ impl ClaudeNativeRunner {
     }
 
     /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
-    fn drive(child: &mut PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn drive_with_console(
+        child: &mut PersistentChild,
+        stream: &mut Stream,
+        req: &NativeRequest<'_>,
+        cancel: &AtomicBool,
+        on_text: &(dyn Fn(&str) + Sync),
+        session: Option<&NativeSession>,
+        console_slot: &ConsoleSlot,
+        received_any: &mut bool,
+    ) -> Result<NativeAnswer, AssistantError> {
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
             let left = req.idle.remaining();
             if left.is_zero() { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
             match child.recv_line(left.min(POLL)) {
                 Ok(line) => {
+                    *received_any = true;
                     let before = stream.turns.len() + stream.anonymous as usize;
-                    match stream.feed_chat(&line, session) {
+                    match stream.feed_chat_with_console(&line, session, console_slot) {
                         Event::Ignore => {}
                         Event::Progress => {
                             req.idle.pulse();
@@ -714,8 +1397,8 @@ impl ClaudeNativeRunner {
                         }
                         Event::Text(text) => { req.idle.pulse(); on_text(&text); }
                         Event::Permission(permission) => {
-                            let Some(access) = session.and_then(|session| session.console.as_ref()) else { return Err(tool_use()) };
-                            authorize_native_permission(access, &permission, cancel)?;
+                            let Some(access) = console_slot.current() else { return Err(tool_use()) };
+                            authorize_native_permission(&access, &permission, cancel)?;
                             let call = NativeCall { tool: permission.tool.clone(), input: permission.input.clone() };
                             if stream.approved_native.insert(permission.tool_use_id.clone(), call).is_some() { return Err(tool_use()); }
                             let response = serde_json::json!({
@@ -742,6 +1425,14 @@ impl ClaudeNativeRunner {
 }
 
 impl NativeRunner for ClaudeNativeRunner {
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) {
+        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone());
+    }
+
+    fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
+        *self.attached_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    }
+
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_turn(req, cancel, on_text, None)
     }
