@@ -994,8 +994,12 @@ impl Drop for MockBridgeDriver {
 }
 
 /// Builds a mock Node.js `codex app-server --stdio` script backed by `turn_body` (JS executed on each `turn/start`
-/// with `msg`, `turnId`, `threadId`, `turnNum`, `emit`, `note`, `pendingApprovals` in scope).
+/// with `msg`, `turnId`, `threadId`, `turnNum`, `emit`, `note`, `pendingApprovals`, `pipe`, `tokenFile`, `baseDir` in scope).
 fn fake_app_server(turn_body: &str) -> (CodexNativeRunner, Tmp, PathBuf) {
+    fake_app_server_with_hooks("", turn_body)
+}
+
+fn fake_app_server_with_hooks(thread_start_hook: &str, turn_body: &str) -> (CodexNativeRunner, Tmp, PathBuf) {
     let dir = Tmp::new();
     let home = dir.0.join("fake-codex-home");
     std::fs::create_dir_all(&home).unwrap();
@@ -1078,6 +1082,7 @@ rl.on('line', (line) => {{
     // no reply
   }} else if (msg.method === 'thread/start') {{
     ensureBridge(() => {{
+      {thread_start_hook}
       emit({{ id: msg.id, result: {{ thread: {{ id: '{THREAD_ID}' }} }} }});
     }});
   }} else if (msg.method === 'thread/resume') {{
@@ -1534,4 +1539,212 @@ fn resolve_native_codex_prefers_direct_windows_binary_and_falls_back_safely() {
     assert_eq!(resolved, native);
     #[cfg(not(windows))]
     assert_eq!(resolved, shim);
+}
+
+#[test]
+fn app_server_ignores_remote_control_status_changed_during_thread_start() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    // Codex 0.180.0 emits `remoteControl/status/changed` immediately after `initialized` during `thread/start`.
+    let (runner, dir, _home) = fake_app_server_with_hooks(
+        r#"
+        emit({ method: 'remoteControl/status/changed', params: { status: 'disabled' } });
+        emit({ method: 'mcpServer/event/stream/notification', params: { server: 'aether' } });
+        "#,
+        r#"
+        emit({ method: 'remoteControl/status/changed', params: { status: 'disabled' } });
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: 'remote-control-ok' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+        "#,
+    );
+    let _driver = MockBridgeDriver::start(&dir.0);
+    let (host, listed) = CountingHost::new();
+    runner.watch_listing(&listed);
+    runner.attach_host(host);
+    let ans = runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_or_else(|e| panic!("benign remoteControl/status/changed must not fail turn: {}", show(&e)));
+    assert_eq!(ans.text, "remote-control-ok");
+
+    clear_warm_pool();
+
+    // A disallowed file-change notification during `thread/start` MUST still fail closed with `tool_use`.
+    let (bad_runner, bad_dir, _bad_home) = fake_app_server_with_hooks(
+        r#"
+        emit({ method: 'item/fileChange/outputDelta', params: { delta: '--- a/file' } });
+        "#,
+        r#"
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm1', text: 'must-fail' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+        "#,
+    );
+    let _bad_driver = MockBridgeDriver::start(&bad_dir.0);
+    let (bad_host, bad_listed) = CountingHost::new();
+    bad_runner.watch_listing(&bad_listed);
+    bad_runner.attach_host(bad_host);
+    let err = bad_runner
+        .run_native(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {})
+        .unwrap_err();
+    assert_eq!(err.code, "tool_use");
+
+    clear_warm_pool();
+}
+
+#[test]
+fn app_server_reuses_warm_worker_across_tools_sig_drift_via_list_changed() {
+    let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_warm_pool();
+
+    struct DynamicHost {
+        tools: Vec<Value>,
+        listed: Arc<AtomicBool>,
+    }
+
+    impl DynamicHost {
+        fn new(names: &[&str]) -> (Arc<Self>, Arc<AtomicBool>) {
+            let listed = Arc::new(AtomicBool::new(false));
+            let tools = names
+                .iter()
+                .map(|name| json!({
+                    "name": name,
+                    "description": "dynamic stub tool",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }))
+                .collect();
+            (Arc::new(Self { tools, listed: listed.clone() }), listed)
+        }
+    }
+
+    impl crate::aether::mcp_rpc::ToolHost for DynamicHost {
+        fn tools(&self) -> Vec<Value> {
+            self.listed.store(true, Ordering::SeqCst);
+            self.tools.clone()
+        }
+
+        fn call(&self, _name: &str, _args: Value) -> (String, bool) {
+            ("ok".into(), false)
+        }
+    }
+
+    let (runner, dir, _home) = fake_app_server(r#"
+        if (turnNum === 2 || turnNum === 3) {
+          const probePath = path.join(baseDir, 'drift-probe-' + turnNum + '.json');
+          const probeTmp = probePath + '.tmp';
+          const donePath = path.join(baseDir, 'drift-done-' + turnNum);
+          fs.writeFileSync(probeTmp, JSON.stringify({ pipe, tokenFile }));
+          fs.renameSync(probeTmp, probePath);
+          const waitDone = () => {
+            if (fs.existsSync(donePath)) {
+              emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-' + turnNum, text: 'turn-' + turnNum + '-ok' } } });
+              emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+            } else {
+              setTimeout(waitDone, 10);
+            }
+          };
+          waitDone();
+          return;
+        }
+        emit({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'm-1', text: 'turn-1-ok' } } });
+        emit({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [], error: null } } });
+    "#);
+    let _driver = MockBridgeDriver::start(&dir.0);
+
+    // Turn 1: 1-tool catalog ["echo"] -> parks warm PID 1.
+    let (host1, listed1) = DynamicHost::new(&["echo"]);
+    runner.watch_listing(&listed1);
+    runner.attach_host(host1);
+    let session1 = NativeSession::new(None);
+    let ans1 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session1)
+        .unwrap_or_else(|e| panic!("turn 1 failed: {}", show(&e)));
+    assert_eq!(ans1.text, "turn-1-ok");
+    assert_eq!(session1.observed().as_deref(), Some(THREAD_ID));
+
+    // Turn 2: drifted 2-tool catalog ["echo", "conversation_recall"] -> MUST reuse SAME PID 1 &
+    // same thread AND emit `notifications/tools/list_changed` on the live PersistentBridge!
+    let (host2, listed2) = DynamicHost::new(&["echo", "conversation_recall"]);
+    runner.watch_listing(&listed2);
+    runner.attach_host(host2);
+    let session2 = NativeSession::new(session1.observed());
+    let probe2_dir = dir.0.clone();
+    let probe2 = std::thread::spawn(move || {
+        let probe_path = probe2_dir.join("drift-probe-2.json");
+        let done_path = probe2_dir.join("drift-done-2");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(raw) = std::fs::read_to_string(&probe_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let pipe = v["pipe"].as_str().unwrap();
+                    let token_file = v["tokenFile"].as_str().unwrap();
+                    let token = crate::aether::mcp_bridge::read_token_file(Path::new(token_file)).unwrap();
+                    let mut client = crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap();
+                    let call_req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "echo", "arguments": {}}}).to_string();
+                    let call_lines = client.exchange(&call_req).unwrap();
+                    let list_req = json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}}).to_string();
+                    let list_lines = client.exchange(&list_req).unwrap();
+                    let _ = std::fs::write(&done_path, "ok");
+                    return (call_lines, list_lines);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for Turn 2 drift probe");
+    });
+    let ans2 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session2)
+        .unwrap_or_else(|e| panic!("turn 2 failed: {}", show(&e)));
+    let (call_lines2, list_lines2) = probe2.join().unwrap();
+    assert_eq!(ans2.text, "turn-2-ok");
+    assert!(listed2.load(Ordering::SeqCst));
+    assert_eq!(call_lines2.len(), 2, "drifted catalog must prepend notifications/tools/list_changed: {call_lines2:?}");
+    let notif2: Value = serde_json::from_str(&call_lines2[0]).unwrap();
+    assert_eq!(notif2["method"], json!("notifications/tools/list_changed"));
+    let list_reply2: Value = serde_json::from_str(list_lines2.last().unwrap()).unwrap();
+    assert_eq!(list_reply2["result"]["tools"].as_array().unwrap().len(), 2);
+
+    // Turn 3: same 2-tool catalog -> reuses SAME PID 1 with NO redundant `list_changed`!
+    let (host3, listed3) = DynamicHost::new(&["echo", "conversation_recall"]);
+    runner.watch_listing(&listed3);
+    runner.attach_host(host3);
+    let session3 = NativeSession::new(session2.observed());
+    let probe3_dir = dir.0.clone();
+    let probe3 = std::thread::spawn(move || {
+        let probe_path = probe3_dir.join("drift-probe-3.json");
+        let done_path = probe3_dir.join("drift-done-3");
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(raw) = std::fs::read_to_string(&probe_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let pipe = v["pipe"].as_str().unwrap();
+                    let token_file = v["tokenFile"].as_str().unwrap();
+                    let token = crate::aether::mcp_bridge::read_token_file(Path::new(token_file)).unwrap();
+                    let mut client = crate::aether::mcp_bridge::Client::connect(pipe, &token, Duration::from_secs(5)).unwrap();
+                    let call_req = json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "echo", "arguments": {}}}).to_string();
+                    let call_lines = client.exchange(&call_req).unwrap();
+                    let _ = std::fs::write(&done_path, "ok");
+                    return call_lines;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for Turn 3 probe");
+    });
+    let ans3 = runner
+        .run_chat(&request(&config(), 10, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session3)
+        .unwrap_or_else(|e| panic!("turn 3 failed: {}", show(&e)));
+    let call_lines3 = probe3.join().unwrap();
+    assert_eq!(ans3.text, "turn-3-ok");
+    assert_eq!(call_lines3.len(), 1, "refreshed catalog must not re-emit list_changed on Turn 3: {call_lines3:?}");
+
+    let events = read_events(&dir.0);
+    let pids: HashSet<i64> = events.iter().filter_map(|e| e["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "all 3 turns must reuse ONE warm app-server PID across catalog drift: {events:?}");
+    let methods: Vec<&str> = events.iter().filter_map(|e| e["method"].as_str()).collect();
+    assert_eq!(methods.iter().filter(|&&m| m == "initialize").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/start").count(), 1);
+    assert_eq!(methods.iter().filter(|&&m| m == "thread/resume").count(), 0);
+    assert_eq!(methods.iter().filter(|&&m| m == "turn/start").count(), 3);
+
+    clear_warm_pool();
 }

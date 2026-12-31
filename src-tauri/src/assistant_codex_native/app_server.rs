@@ -623,9 +623,48 @@ fn ensure_reaper_started(pool: &'static CodexWarmPool) {
     }
 }
 
+/// Wraps a turn's `ToolHost` so a reused warm worker whose tool catalog drifted emits
+/// MCP `notifications/tools/list_changed` on the next bridge RPC instead of cold-restarting
+/// the live `codex app-server` process.
+struct CatalogAwareHost {
+    inner: Arc<dyn ToolHost + Send + Sync>,
+    notify_list_changed: AtomicBool,
+}
+
+impl CatalogAwareHost {
+    fn new(inner: Arc<dyn ToolHost + Send + Sync>, notify: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            notify_list_changed: AtomicBool::new(notify),
+        })
+    }
+}
+
+impl ToolHost for CatalogAwareHost {
+    fn tools(&self) -> Vec<Value> {
+        self.notify_list_changed.store(false, Ordering::Release);
+        self.inner.tools()
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.inner.call(name, args)
+    }
+
+    fn call_rich(&self, name: &str, args: Value) -> crate::aether::mcp_rpc::ToolResult {
+        self.inner.call_rich(name, args)
+    }
+
+    fn take_list_changed(&self) -> bool {
+        let local = self.notify_list_changed.swap(false, Ordering::AcqRel);
+        let inner = self.inner.take_list_changed();
+        local || inner
+    }
+}
+
 struct TakenWorker {
     worker: CodexWarmWorker,
     already_listed: bool,
+    catalog_drifted: bool,
 }
 
 fn take_warm_worker(
@@ -646,8 +685,8 @@ fn take_warm_worker(
             }
         }
 
-        // Priority 1: warm already-listed worker that ALREADY has `resume_id` resident in RAM.
-        let mut pick: Option<(usize, bool)> = None;
+        // Priority 1: warm already-listed worker with `resume_id` resident in RAM and exact catalog match.
+        let mut pick: Option<(usize, bool, bool)> = None;
         if let Some(tid) = resume_id {
             if let Some(idx) = guard.iter().rposition(|w| {
                 w.key == *key
@@ -658,11 +697,28 @@ fn take_warm_worker(
                     && !current_sig.is_empty()
                     && w.tools_sig == current_sig
             }) {
-                pick = Some((idx, true));
+                pick = Some((idx, true, false));
             }
         }
 
-        // Priority 2: any warm already-listed worker matching `key` and exact `current_sig`.
+        // Priority 2: warm already-listed worker with `resume_id` resident in RAM despite minor
+        // tool-catalog drift (refreshed in place via `notifications/tools/list_changed`).
+        if pick.is_none() {
+            if let Some(tid) = resume_id {
+                if let Some(idx) = guard.iter().rposition(|w| {
+                    w.key == *key
+                        && !w.prewarmed
+                        && w.rpc.live_threads.contains(tid)
+                        && w.bridge.slot().listed_ever()
+                        && w.bridge.reach().authenticated()
+                }) {
+                    let drifted = current_sig.is_empty() || guard[idx].tools_sig != current_sig;
+                    pick = Some((idx, true, drifted));
+                }
+            }
+        }
+
+        // Priority 3: any warm already-listed worker matching `key` and exact `current_sig`.
         if pick.is_none() {
             if let Some(idx) = guard.iter().rposition(|w| {
                 w.key == *key
@@ -672,11 +728,24 @@ fn take_warm_worker(
                     && !current_sig.is_empty()
                     && w.tools_sig == current_sig
             }) {
-                pick = Some((idx, true));
+                pick = Some((idx, true, false));
             }
         }
 
-        // Priority 3: pristine prewarmed worker that has NOT yet connected to the MCP bridge.
+        // Priority 4: any warm already-listed worker matching `key` (refresh catalog via `list_changed`).
+        if pick.is_none() {
+            if let Some(idx) = guard.iter().rposition(|w| {
+                w.key == *key
+                    && !w.prewarmed
+                    && w.bridge.slot().listed_ever()
+                    && w.bridge.reach().authenticated()
+            }) {
+                let drifted = current_sig.is_empty() || guard[idx].tools_sig != current_sig;
+                pick = Some((idx, true, drifted));
+            }
+        }
+
+        // Priority 5: pristine prewarmed worker that has NOT yet connected to the MCP bridge.
         if pick.is_none() {
             if let Some(idx) = guard.iter().rposition(|w| {
                 w.key == *key
@@ -684,13 +753,14 @@ fn take_warm_worker(
                     && !w.bridge.slot().listed_ever()
                     && !w.bridge.reach().authenticated()
             }) {
-                pick = Some((idx, false));
+                pick = Some((idx, false, false));
             }
         }
 
-        let taken = pick.map(|(idx, already_listed)| TakenWorker {
+        let taken = pick.map(|(idx, already_listed, catalog_drifted)| TakenWorker {
             worker: guard.remove(idx),
             already_listed,
+            catalog_drifted,
         });
         (taken, evicted)
     };
@@ -772,18 +842,35 @@ fn is_harmless_lifecycle_notification(method: &str) -> bool {
     matches!(
         method,
         "turn/started"
+            | "turn/moderationMetadata"
             | "thread/started"
             | "thread/status/changed"
+            | "thread/readState/changed"
+            | "thread/closed"
             | "thread/compacted"
             | "thread/name/updated"
+            | "thread/settings/updated"
+            | "thread/environment/connected"
+            | "thread/environment/disconnected"
             | "mcpServer/startupStatus/updated"
+            | "mcpServer/event/stream/notification"
             | "serverRequest/resolved"
+            | "remoteControl/status/changed"
             | "configWarning"
             | "warning"
+            | "guardianWarning"
             | "deprecationNotice"
             | "model/rerouted"
+            | "model/verification"
+            | "model/safetyBuffering/updated"
+            | "modelProvider/authRecoveryStarted"
+            | "modelProvider/authRecoveryCompleted"
             | "account/rateLimits/updated"
             | "account/updated"
+            | "account/gatewayOAuth/changed"
+            | "account/login/completed"
+            | "app/list/updated"
+            | "skills/changed"
             | "windows/worldWritableWarning"
             | "windowsSandbox/setupCompleted"
     )
@@ -1463,7 +1550,7 @@ pub(super) fn run_pooled(
     let prev_listed = cfg.listed.map(|f| f.load(Ordering::SeqCst));
     let current_sig = tools_signature(&cfg.turn_host.tools());
 
-    let (mut worker, reused_worker, already_listed) =
+    let (mut worker, reused_worker, already_listed, catalog_drifted) =
         match take_warm_worker(&key, resume.as_deref(), &current_sig) {
             Some(taken) => {
                 if taken.already_listed {
@@ -1474,7 +1561,7 @@ pub(super) fn run_pooled(
                     flag.store(prev, Ordering::SeqCst);
                 }
                 taken.worker.staged.renew();
-                (taken.worker, true, taken.already_listed)
+                (taken.worker, true, taken.already_listed, taken.catalog_drifted)
             }
             None => {
                 if let (Some(flag), Some(prev)) = (cfg.listed, prev_listed) {
@@ -1545,7 +1632,7 @@ pub(super) fn run_pooled(
                     }
                     return outcome;
                 }
-                (fresh, false, false)
+                (fresh, false, false, false)
             }
         };
 
@@ -1558,8 +1645,13 @@ pub(super) fn run_pooled(
 
     // Attach this turn's `ToolHost` and `ConsoleSlot` via RAII guards that always reset to `None`
     // before the worker can ever be parked (including during panic unwind).
+    let attached_host: Arc<dyn ToolHost + Send + Sync> = if catalog_drifted {
+        CatalogAwareHost::new(cfg.turn_host, true)
+    } else {
+        cfg.turn_host
+    };
     let outcome: Result<NativeAnswer, AssistantError> = {
-        let _turn_guard = worker.bridge.attach(cfg.turn_host);
+        let _turn_guard = worker.bridge.attach(attached_host);
         let _console_guard = worker.console_slot.attach(console.cloned());
         let rpc = &mut worker.rpc;
         let console_slot = &worker.console_slot;
