@@ -1816,7 +1816,7 @@ pub(in crate::aether) mod tests {
         let before = git_head(&repo.repo);
         let call = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy(), "rebuild": true }));
         let h = harness(&[&call], &repo.root);
-        h.aether.say("integra y recompila").unwrap();
+        h.aether.say("integra y recompila en mi PC").unwrap();
         let answer = integration_outcome(&h);
         assert!(answer.contains("Agente pendiente") && answer.contains("shared.txt"), "{answer}");
         assert!(answer.contains("Recompilación omitida") && !answer.contains("resolve_worktree_conflicts"), "{answer}");
@@ -1998,7 +1998,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             json!({ "folder": repo.repo.to_string_lossy(), "rebuild": true }),
         );
         let h_ok = harness(&[&call_ok], &repo.root);
-        let q = h_ok.aether.say("integra y recompila").unwrap().reply;
+        let q = h_ok.aether.say("integra y recompila en mi PC").unwrap().reply;
         assert!(q.contains("recompilar"), "{q}");
         let ans = integration_outcome(&h_ok);
         assert!(ans.starts_with("Hecho."), "{ans}");
@@ -2022,7 +2022,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             json!({ "folder": repo_c.repo.to_string_lossy(), "rebuild": true }),
         );
         let h_c = harness(&[&call_c], &repo_c.root);
-        let _ = h_c.aether.say("integra y recompila").unwrap();
+        let _ = h_c.aether.say("integra y recompila en mi PC").unwrap();
         let ans_c = integration_outcome(&h_c);
         assert!(ans_c.starts_with("No pude hacerlo:"), "{ans_c}");
         assert!(ans_c.contains("shared.txt"), "must report conflicted file: {ans_c}");
@@ -2045,7 +2045,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             json!({ "folder": repo_f.repo.to_string_lossy(), "rebuild": true }),
         );
         let h_f = harness(&[&call_f], &repo_f.root);
-        let _ = h_f.aether.say("integra y recompila").unwrap();
+        let _ = h_f.aether.say("integra y recompila en mi PC").unwrap();
         let ans_f = integration_outcome(&h_f);
         assert!(ans_f.starts_with("No pude hacerlo:"), "{ans_f}");
         assert!(ans_f.contains("feat/f") && ans_f.contains("integrada"), "{ans_f}");

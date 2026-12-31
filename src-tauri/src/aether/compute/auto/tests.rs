@@ -307,6 +307,40 @@ fn tools(role: Role, agents: &[(&str, &str)]) -> Vec<String> {
     found.into_iter().map(str::to_owned).collect()
 }
 
+#[test]
+fn builder_discovery_requires_a_confirmed_active_build_role_and_project_grant() {
+    let (agent_cloud, agent_db) = lab(&[("agent-only", "agent.invalid", Role::Agent, &[])]);
+    assert!(!has_build_builder(&agent_db, Some(&agent_cloud.project)).unwrap());
+    assert!(!has_build_builder(&agent_db, None).unwrap(), "an Agent role is not a build capability");
+
+    let (cloud, db) = lab(&[
+        ("build-ready", "builder.invalid", Role::Build, &[]),
+    ]);
+    assert!(has_build_builder(&db, Some(&cloud.project)).unwrap());
+    assert!(has_build_builder(&db, None).unwrap(), "unknown project accepts any explicit build grant");
+    assert!(!has_build_builder(&db, Some(&"f".repeat(64))).unwrap(), "a known project without a build grant is insufficient");
+
+    let machine = machines::get(&db.conn, "build-ready").unwrap().unwrap();
+    machines::pause(&db.conn, &machine.id, machine.revision, 10).unwrap();
+    assert!(!has_build_builder(&db, Some(&cloud.project)).unwrap(), "a paused VM is not locally available");
+}
+
+#[test]
+fn built_in_build_selection_prefers_an_unoccupied_eligible_builder() {
+    let (cloud, mut db) = lab(&[
+        ("builder-a", "builder-a.invalid", Role::Build, &[]),
+        ("builder-b", "builder-b.invalid", Role::Build, &[]),
+    ]);
+    cloud.commit(SCRIPT, "// verify\n", "Verificación");
+    let work = Work::Build { level: "full" };
+    let first = ask(&cloud, &mut db, &work, None).unwrap();
+    assert_eq!(first.machine(), "builder-a", "the original configured order starts with the first equally eligible builder");
+    start(&cloud, &mut db, &first).unwrap();
+
+    let next = choices(&db, &cloud.project, &work, None).unwrap();
+    assert_eq!(next.first().map(|(machine, _)| machine.id.as_str()), Some("builder-b"));
+}
+
 fn ask(cloud: &Cloud, db: &mut Store, work: &Work, wanted: Option<&str>) -> Result<Plan, String> {
     let repo = Checkout::new(&SystemRunner, &cloud.pc);
     cloud.with(|io| prepare(db, &repo, &cloud.project, work, wanted, io))

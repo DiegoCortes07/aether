@@ -735,6 +735,12 @@ mod visibility_tests;
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum HostAccess { Interactive, Chat, Inspector }
 
+struct OfferedOptions {
+    labels: Vec<String>,
+    // Only a build picker offered by the host can bind a number to a prior order.
+    build_request: Option<String>,
+}
+
 /// Short-lived cache for `projects_and_active_roots` avoiding repeated filesystem canonicalization on rapid turns.
 struct ProjectsCache {
     at: std::time::Instant,
@@ -859,7 +865,7 @@ pub struct Aether {
     /// What each conversation keeps while the client runs: direct-API turns and the session it is reading.
     thread: thread::State,
     /// Last options offered to the user per conversation key, so follow-up turns (even after a stop) know what options 1-3 were.
-    last_options: Mutex<HashMap<Option<String>, Vec<String>>>,
+    last_options: Mutex<HashMap<Option<String>, OfferedOptions>>,
     /// The form each conversation has waiting for its answers, for this run only (`questionnaire.rs`).
     forms: Mutex<HashMap<Option<String>, questionnaire::Open>>,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
@@ -2889,7 +2895,13 @@ impl Aether {
 
     pub(super) fn record_offered_options(&self, options: &[String]) {
         if options.is_empty() { return; }
-        self.last_options.lock().unwrap_or_else(|e| e.into_inner()).insert(self.conversation_key(), options.to_vec());
+        self.remember_options(options, None);
+    }
+
+    fn remember_options(&self, options: &[String], build_request: Option<String>) {
+        let offer = OfferedOptions { labels: options.to_vec(), build_request };
+        let key = self.conversation_key();
+        self.last_options.lock().unwrap_or_else(|e| e.into_inner()).insert(key, offer);
     }
 
     /// The answer of a turn nobody wrote moves past nothing: what the one before it offered still waits for the user.
@@ -2898,7 +2910,8 @@ impl Aether {
     }
 
     pub(super) fn drop_offered_options(&self) {
-        self.last_options.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.conversation_key());
+        let conversation = self.conversation_key();
+        self.last_options.lock().unwrap_or_else(|e| e.into_inner()).remove(&conversation);
     }
 
     /// "Olvida lo que hablamos": drops the conversation, any pending question and what waited behind it.
@@ -3373,8 +3386,15 @@ impl Aether {
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
         let limit = user_chars(engine.input_limit(None));
         let total = user.chars().count();
+        let (saved_options, build_request) = if answers.is_none() {
+            let mut offers = self.last_options.lock().unwrap_or_else(|e| e.into_inner());
+            offers.get_mut(&key).map(|o| (Some(o.labels.clone()), o.build_request.take())).unwrap_or_default()
+        } else { (None, None) };
+        let build_choice = build_request.as_deref().filter(|_| !voice && paths.is_empty()
+            && picked.is_none() && total <= limit && self.pending.lock().unwrap().is_none())
+            .and_then(|order| build_location::complete_choice(order, text, saved_options.as_deref()?));
         let _request = (!woken && !voice && total <= limit && !request_text.trim().is_empty())
-            .then(|| self.enter_request(Some(request_text)));
+            .then(|| self.enter_request(Some(build_choice.as_deref().unwrap_or(request_text))));
         // The files' lines come after the cut: what the user was told was read is the words, never the paths.
         let user_words: String = user.chars().take(limit).collect();
         let user: String = if key.is_some() { attached.history_text(&user_words) } else { attached.turn_text(&user_words) };
@@ -3498,7 +3518,6 @@ impl Aether {
             projected.original = Some(self.thread.portable.offer_selection(selection));
         } else if paths.is_empty() { self.thread.portable.offer_original(projected.original.as_deref()); }
         let history = &mut projected.messages;
-        let saved_options = self.last_options.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned().filter(|_| answers.is_none());
         let mut effective_user = user.clone();
         if let Some(opts) = saved_options.as_deref().filter(|o| !o.is_empty()) {
             let summary = opts.iter().enumerate().map(|(i, o)| format!("{}) {}", i + 1, o)).collect::<Vec<_>>().join(" | ");
@@ -3578,11 +3597,15 @@ impl Aether {
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
             && !self.thread.continuation_is_fresh(key.as_ref()) && build_location::needs_choice(&effective_user)
         {
-            let options = build_location::CHOICE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>();
-            self.record_offered_options(&options);
-            let reply = self.finish_turn(build_location::QUESTION, save_transcript);
-            self.emit(AetherEvent::Options { options });
-            return Ok(TurnOutcome { reply });
+            if build_location::route(request_text, || self.direct_chat() && self.has_cloud_builder()) == build_location::Destination::Cloud {
+                effective_user.push_str("\n[Destino predeterminado de Aether: compilar en la nube. Usa cloud_machine sin fijar una VM. Si no hay una compatible disponible, pregunta antes de usar este PC.]");
+            } else {
+                let options = build_location::CHOICE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>();
+                self.remember_options(&options, Some(request_text.to_owned()));
+                let reply = self.finish_turn(build_location::QUESTION, save_transcript);
+                self.emit(AetherEvent::Options { options });
+                return Ok(TurnOutcome { reply });
+            }
         }
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
@@ -3598,7 +3621,7 @@ impl Aether {
         let web_direct_prefix = answers.is_none() && text.trim().starts_with("Buscar en internet: ");
         let option_reply = saved_options.as_deref()
             .is_some_and(|opts| !opts.is_empty() && protocol::resolve_option_choice(text, opts).is_some());
-        if self.pending.lock().unwrap().is_none()
+        if build_request.is_some() && self.pending.lock().unwrap().is_none()
             && saved_options.as_deref().is_some_and(|opts| build_location::is_cancel_choice(text, opts))
         {
             self.clear_offered_options();
@@ -3731,7 +3754,8 @@ impl Aether {
                                 self.think_with_context(&answers.brief, limit, &history, session_id, &engine, profile.as_deref(), Vec::new(), steps,
                                     MAX_STEPS, false, None, Some(&answers.request), None, Some(&purpose), backlog::ToolGate::Normal)?
                             } else {
-                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), text, view, &purpose)?
+                                self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(),
+                                    build_choice.as_deref().unwrap_or(text), view, &purpose)?
                             }
                         }
                         Err(why) => self.finish_turn(&why, save_transcript),
@@ -6181,7 +6205,6 @@ impl Aether {
 
     fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
         if let Some(original) = original {
-            let destination = build_location::classify_request(original);
             let build_action = match call.tool.as_str() {
                 "project_process" | operation::TOOL => processes::is_build_command(&call.text("command")),
                 "run_command" => call.args["command"] == "build",
@@ -6189,8 +6212,17 @@ impl Aether {
                     || call.args["action"] == "deliver",
                 _ => false,
             };
-            if build_action && build_location::blocks_tool(destination, &call.tool) {
-                return self.refuse(&call.tool, "Primero hay que elegir el destino del build en Aether; una pregunta o una petición ambigua no autoriza ejecución local ni en la nube.");
+            if build_action {
+                let destination = build_location::route(original, || self.direct_chat() && self.has_cloud_builder());
+                if build_location::blocks_tool(destination, &call.tool) {
+                    let reason = match destination {
+                        build_location::Destination::Cloud => "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC.",
+                        build_location::Destination::Local => "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube.",
+                        build_location::Destination::Ask => "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo.",
+                        build_location::Destination::NotBuild => "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git.",
+                    };
+                    return self.refuse(&call.tool, reason);
+                }
             }
         }
         // From here the order is the user's own request; only the brief of a mission also takes what a form decided.
