@@ -297,6 +297,26 @@ impl Access {
         }) };
         let op = operation::Plan::prepare(&chat, &call)?;
         if op.project() != grant.folder { return Err(EXPIRED.into()); }
+        // In the interactive Aether chat the user's current typed request is
+        // the authorization for ordinary terminal work. Keep the existing
+        // Plan and all turn/folder checks, but do not ask for a redundant
+        // second confirmation. Terminal-control actions stay on their
+        // dedicated Aether tools; other host types retain the supervised flow.
+        if chat.direct_chat() {
+            if !chat.requested_action() || operation::terminal_control(exact_command) {
+                return Err("La consola no puede eliminar ni controlar terminales. Usa las herramientas dedicadas de Aether dentro de una petición activa.".into());
+            }
+            grant.validate(&chat)?;
+            if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) {
+                return Err(EXPIRED.into());
+            }
+            op.check(&chat, true)?;
+            grant.audit(&chat, "interactive_request", None)?;
+            if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) {
+                return Err(EXPIRED.into());
+            }
+            return Ok(());
+        }
         if op.routine_diagnostic() {
             grant.validate(&chat)?;
             if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) {

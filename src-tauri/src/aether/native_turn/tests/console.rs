@@ -113,6 +113,54 @@ fn native_console_approves_once_without_queueing_or_replaying_a_provider_call() 
 }
 
 #[test]
+fn interactive_native_console_skips_extra_permission_but_refuses_terminal_control() {
+    struct InteractiveProbe;
+
+    impl NativeRunner for InteractiveProbe {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected interactive chat session");
+        }
+
+        fn run_chat(&self, _: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let access = session.console.as_ref().expect("workspace not attached");
+            assert!(access.approve("Bash", "git status", access.folder(), cancel).is_ok(),
+                "the user's active interactive request must not need a second Aether prompt");
+            for command in ["aether stop example", "taskkill /PID 123"] {
+                assert!(access.approve("Bash", command, access.folder(), cancel).is_err(),
+                    "terminal deletion must stay on the dedicated Aether tools: {command}");
+            }
+            answer("ok")
+        }
+    }
+
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    let chat = &r.aether;
+    chat.attach();
+    chat.bind_conversation("tui");
+    chat.assistant.set_claude(provider);
+    chat.assistant.set_engine("claude", false, 1).unwrap();
+    chat.assistant.set_terminals(Arc::new(NoTerminals));
+    let fixture = dispatch::worktree_tests::temp_repo();
+    let folder = workspace::real_path(&fixture.repo).unwrap();
+    r.memory.aether_add_root(&fixture.root.to_string_lossy(), 1).unwrap();
+    chat.set_edits_enabled(true).unwrap();
+    let console = chat.console_events();
+    let runner: Arc<dyn NativeRunner> = Arc::new(InteractiveProbe);
+    chat.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+
+    let result = chat.say(&format!("Comprueba el estado de este repositorio: {}", folder.display())).unwrap();
+    assert!(result.reply.contains("ok"));
+    assert!(console.try_iter().all(|event| !matches!(event, ConsoleMessage::ConsolePermission(_))),
+        "interactive terminal commands must not trigger Aether permission cards");
+    let log = r.memory.audit_list(20);
+    assert!(log.iter().any(|row| row.action_kind == "aether_console_permission"
+        && row.payload.contains("interactive_request") && row.execution_status == "automatic"
+        && !row.approved_by_user), "automatic authorization is not a user click");
+}
+
+#[test]
 fn native_console_first_use_never_overrides_a_saved_denial_or_enables_automation() {
     let (r, _) = saved_chat();
     let chat = &r.aether;
