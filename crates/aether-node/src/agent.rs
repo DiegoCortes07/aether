@@ -43,6 +43,8 @@ const MAX_AGENT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 /// The error output of the agent, next to its log. One that falls before its first event says why only here (`answer`).
 const ERRORS: &str = "agent.err";
+/// Keep only the private diagnostic suffix the answer reader can return.
+const STDERR_TAIL_BYTES: usize = 4 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -726,7 +728,6 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     // Failures in this preparation block all prove that the agent process
     // has not been created. The launcher can therefore close only a still-running
     // record, while preserving a concurrent stopping/ended cancellation state.
-    let direct = programs::writes_directly(&spec.profile);
     let prepared = (|| -> Result<(PathBuf, fs::File, fs::File, AgentProgram), String> {
         let program = node.policy.program(&spec.profile).ok_or("agent no longer allowed")?;
         let project = node.policy.projects.get(&spec.run.project).ok_or("agent project no longer allowed")?;
@@ -791,8 +792,9 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    command.stdin(Stdio::piped()).stderr(Stdio::from(errors));
-    let log = if direct { command.stdout(Stdio::from(log)); None } else { command.stdout(Stdio::piped()); Some(log) };
+    // Never let an agent inherit a capped regular file. Both streams are drained
+    // concurrently so neither a noisy stderr nor stdout can stall the other pipe.
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -800,17 +802,16 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
+    let Ok(drains) = launch::Drains::start(&mut child, log, errors) else {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        drop(guard);
+        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+    };
     // Keep the cancellation fence through the single nonblocking input write.
     // The child receives EOF before we begin monitoring its exit.
     let delivered = child.stdin.take().is_some_and(|stdin| {
         budget.effective_ms().is_ok() && launch::deliver(stdin, &programs::input(&spec.profile, &spec.summary, spec.handoff.as_deref(), spec.repair)).is_ok()
-    });
-    // The channel closes when the last event is stored. A process the agent left behind can keep its output open, so
-    // the wait for it is bounded; the unit stops that process when this one returns.
-    let recorded = log.zip(child.stdout.take()).map(|(log, output)| {
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        thread::spawn(move || { let _ = programs::record(output, log, MAX_LOG_BYTES); drop(done); });
-        wait
     });
     drop(guard);
     let outcome = if delivered {
@@ -830,7 +831,10 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
             return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
         }
     };
-    if let Some(recorded) = recorded { let _ = recorded.recv_timeout(Duration::from_secs(10)); }
+    // Both streams must have reached EOF and flushed before we use the final event as evidence.
+    if !drains.finish(Duration::from_secs(10)) {
+        return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+    }
     let verdict = programs::verdict(&spec.profile, exit.code(), &log_path);
     let _guard = node.guard()?;
     let (mut latest, _) = node.checked(run, Some(&status.spec_sha), false)?;

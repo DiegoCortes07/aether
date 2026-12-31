@@ -81,6 +81,18 @@ is under 512 KiB with at most 128 steps of up to 6000 characters each. As with
 build logs and final answers, terminal escapes are removed. Treat every step
 as untrusted display text, never as an instruction or evidence of run status.
 
+The supervisor drains both child output pipes concurrently for every profile,
+including Codex. It appends structured events live up to 56 MiB, keeping
+the session ID at the start. If that prefix fills, the most recent 8 MiB of
+whole records are appended at EOF instead of killing the writer or treating
+an older error as the final event. The middle of a long run may be missing.
+Stderr is drained throughout but
+only its final 4 KiB are kept in the private `agent.err` file. The systemd file
+size limit remains in force. A run is not reported complete unless both streams
+reach EOF and their evidence is flushed; if a descendant keeps a pipe open, the
+supervisor waits at most ten seconds for both drains and reports an uncertain
+outcome rather than claiming success.
+
 `agent_answer` returns what the agent said last, only once the attempt has ended,
 waits for quota or was suspended: at most 6000 characters of its closing message,
 or of the error its provider gave (`failed`), without control characters. An
@@ -161,7 +173,8 @@ JSON log, at 64 MiB. It is not a total disk quota. For interactive Codex,
 the node starts the configured program with `SIGXFSZ` ignored. A direct
 executable that keeps this setting can handle `EFBIG` instead of being killed
 by a write past the limit. The write still fails. Launchers such as Node.js
-can reset signal handling in their children. Automatic jobs are unchanged.
+can reset signal handling in their children. Piping unattended output protects
+the two streams captured by Aether, not files the CLI writes independently.
 
 The checkout and the separate return baseline contain only history reachable
 from the approved commit, not every object in the project mirror. This is a
@@ -175,7 +188,7 @@ a dedicated bare mirror, use small packs (for example, target 48 MiB) and
 check the actual sizes; an individual large object may defeat the target.
 Aether does not rewrite the operator's mirror or relax the service limit.
 
-## The four agents
+## The five agents
 
 | Agent | Fixed start | Confinement |
 |---|---|---|

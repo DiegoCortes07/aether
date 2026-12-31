@@ -47,6 +47,38 @@ impl Fixture {
 }
 impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.node.root); } }
 
+/// The child sees a much smaller per-file limit than its output. Both streams exceed pipe capacity.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_noisy_child_finishes_with_its_own_file_limit_and_both_pipes_drained() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let fixture = Fixture::new("running");
+    let dir = fixture.node.run_dir(RUN, 1);
+    let log = dir.join("agent.log");
+    let errors = dir.join("agent.err");
+    let mut child = Command::new("/usr/bin/timeout").args(["15", "/bin/sh", "-c", r#"
+        ulimit -f 2 || exit 2
+        i=0
+        while [ "$i" -lt 2048 ]; do
+            printf '{"type":"progress","value":"%0128d"}\n' "$i"
+            printf '%0128d' "$i" >&2
+            i=$((i+1))
+        done
+        printf '{"type":"turn.completed"}\n'
+        printf 'end of stderr' >&2
+    "#]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let drains = Drains::start(&mut child, fs::File::create(&log).unwrap(), fs::File::create(&errors).unwrap()).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(drains.finish(Duration::from_secs(5)));
+    let out = fs::read_to_string(log).unwrap();
+    assert_eq!(out.lines().count(), 2049);
+    assert!(out.ends_with("{\"type\":\"turn.completed\"}\n"));
+    let err = fs::read(errors).unwrap();
+    assert_eq!(err.len(), crate::agent::STDERR_TAIL_BYTES);
+    assert!(err.ends_with(b"end of stderr"));
+}
+
 #[test]
 fn proven_pre_spawn_failure_ends_running_attempt_once() {
     let fixture = Fixture::new("running");

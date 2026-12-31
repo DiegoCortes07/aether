@@ -4,14 +4,12 @@
 #[cfg(test)]
 mod tests;
 
-use super::{quota, AgentNode};
+use super::{quota, AgentNode, STDERR_TAIL_BYTES};
 use crate::private_state::read_tail;
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde_json::{json, Value};
 
 const MAX_CHARS: usize = 6000;
-/// Of what a failed agent wrote to its error output: the end, where the reason is.
-const ERROR_BYTES: usize = 4096;
 
 pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str) -> Result<Value, String> {
     if !super::valid_identity(run, attempt, epoch, spec_sha) { return Err("invalid agent identity".into()); }
@@ -32,7 +30,7 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
 
 /// The end of an error output. None of an attempt that an older node ran, which kept none.
 fn complaint(path: &std::path::Path) -> Option<(String, bool)> {
-    let (tail, _) = read_tail(path, ERROR_BYTES).ok()?;
+    let (tail, _) = read_tail(path, STDERR_TAIL_BYTES).ok()?;
     said(&json!(String::from_utf8_lossy(&tail)), true)
 }
 

@@ -7,11 +7,12 @@ mod tests;
 
 pub(super) use session::session;
 
-use super::{quota, AgentPolicy};
+use super::{quota, AgentPolicy, STDERR_TAIL_BYTES};
 use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROFILE_GENTLE_SHELL, PROFILE_OPENCODE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -433,36 +434,78 @@ fn build(
     Ok(command)
 }
 
-/// Codex writes its own log. The others go through [`record`], which leaves out what they repeat.
-pub(super) fn writes_directly(profile: &str) -> bool { profile == PROFILE_CODEX }
-
-/// Copies the events of an agent to its log. Repeated partial events are left out, and a very long session loses
-/// ordinary events instead of dying at the size limit of the unit; its closing events always fit.
+/// Stream a live, append-only prefix (including the session id). After that fills, keep the newest whole
+/// records in the reserved suffix. Guessing which events close a turn can strand an old "quota" or "success"
+/// as the last line if a noisy provider fills even the reserve. Never stop draining the child's pipe at the cap.
 pub(super) fn record(output: impl Read, mut log: impl Write, limit: u64) -> std::io::Result<()> {
-    let ordinary = limit.saturating_sub(RESERVED_LOG.min(limit / 2));
+    let reserve = RESERVED_LOG.min(limit / 2);
+    let mut room = limit - reserve;
+    let mut tail = VecDeque::<u8>::new();
     let mut reader = BufReader::new(output);
-    let mut written = 0u64;
     let mut line = Vec::new();
-    loop {
+    let mut skipped_last = false;
+    'events: loop {
         line.clear();
-        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { return log.flush(); }
+        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break; }
         if line.last() != Some(&b'\n') && line.len() as u64 == MAX_LINE {
             // Not an event anybody can read back: skip it whole.
+            skipped_last = true;
             while line.last() != Some(&b'\n') {
                 line.clear();
-                if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { return log.flush(); }
+                if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)? == 0 { break 'events; }
             }
             continue;
         }
-        let kind = serde_json::from_slice::<Value>(&line).ok()
-            .and_then(|event| event["type"].as_str().or_else(|| event["event"].as_str()).map(str::to_owned)).unwrap_or_default();
-        if matches!(kind.as_str(), "message_update" | "message_start" | "tool_execution_update" | "turn_end" | "agent_end") { continue; }
-        let closing = matches!(kind.as_str(), "result" | "message_end" | "agent_settled");
-        let room = if closing { limit } else { ordinary };
-        if written + line.len() as u64 > room { continue; }
-        log.write_all(&line)?;
-        written += line.len() as u64;
+        let event = serde_json::from_slice::<Value>(&line).ok();
+        let kind = event.as_ref().and_then(|event| event["type"].as_str().or_else(|| event["event"].as_str()));
+        if matches!(kind, Some("message_update" | "message_start" | "tool_execution_update" | "turn_end" | "agent_end")) { continue; }
+        if !line.iter().all(u8::is_ascii_whitespace) { skipped_last = false; }
+        if line.len() as u64 <= room {
+            log.write_all(&line)?;
+            room -= line.len() as u64;
+            continue;
+        }
+        room = 0;
+        if line.len() as u64 > reserve {
+            skipped_last = true;
+            continue;
+        }
+        while tail.len() + line.len() > reserve as usize {
+            let count = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
+            tail.drain(..count);
+        }
+        tail.extend(&line);
     }
+    if skipped_last { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let (a, b) = tail.as_slices();
+    log.write_all(a)?;
+    log.write_all(b)?;
+    log.flush()
+}
+
+/// Drains stderr continuously but stores only its bounded suffix. The caller supplies a private file so
+/// diagnostics remain available to the existing answer reader without letting a child write into a capped file.
+pub(super) fn capture_stderr(mut output: impl Read, mut log: impl Write) -> std::io::Result<()> {
+    let mut tail = Vec::with_capacity(STDERR_TAIL_BYTES);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match output.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if read >= STDERR_TAIL_BYTES {
+            tail.clear();
+            tail.extend_from_slice(&chunk[read - STDERR_TAIL_BYTES..read]);
+        } else {
+            let excess = (tail.len() + read).saturating_sub(STDERR_TAIL_BYTES);
+            if excess > 0 { tail.drain(..excess); }
+            tail.extend_from_slice(&chunk[..read]);
+        }
+    }
+    log.write_all(&tail)?;
+    log.flush()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

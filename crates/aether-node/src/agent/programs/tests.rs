@@ -520,6 +520,43 @@ fn a_long_session_keeps_its_closing_events_within_the_log_limit() {
 }
 
 #[test]
+fn a_full_log_keeps_the_first_session_and_the_actual_last_records_not_an_earlier_error() {
+    let folder = scratch("full-agent-log");
+    let path = folder.join("agent.log");
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let started = json!({"type":"thread.started","thread_id":id});
+    let noisy = json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x".repeat(180)}});
+    let old = json!({"type":"error","code":"quota_exceeded"});
+    let answer = json!({"type":"item.completed","item":{"type":"agent_message","text":"done"}});
+    let prefix = format!("{started}\n{}", format!("{noisy}\n{old}\n").repeat(100));
+    for (end, code, expected) in [
+        (json!({"type":"turn.completed"}), 0, Verdict::Completed),
+        (json!({"type":"turn.failed","error":{"code":"quota_exceeded"}}), 1, Verdict::Quota),
+        (json!({"type":"turn.failed","error":{"message":"network unavailable"}}), 1, Verdict::Failed),
+    ] {
+        let input = format!("{prefix}{answer}\n{end}\n");
+        let mut kept = Vec::new();
+        record(input.as_bytes(), &mut kept, 1024).unwrap();
+        assert!(kept.len() <= 1024 && kept.ends_with(format!("{answer}\n{end}\n").as_bytes()));
+        assert!(kept.split(|b| *b == b'\n').filter(|line| !line.is_empty()).all(|line| serde_json::from_slice::<Value>(line).is_ok()));
+        fs::write(&path, kept).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(session(PROFILE_CODEX, &path).unwrap(), id);
+        assert_eq!(verdict(PROFILE_CODEX, Some(code), &path), expected);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn stderr_capture_drains_all_input_and_keeps_only_the_private_tail() {
+    let input = format!("{}last useful error", "x".repeat(STDERR_TAIL_BYTES * 3));
+    let mut kept = Vec::new();
+    capture_stderr(input.as_bytes(), &mut kept).unwrap();
+    assert_eq!(kept.len(), STDERR_TAIL_BYTES);
+    assert!(String::from_utf8(kept).unwrap().ends_with("last useful error"));
+}
+
+#[test]
 fn versions_are_one_plain_line_and_a_pin_must_match() {
     assert_eq!(version_line(b"2.1.358 (Claude Code)\n").as_deref(), Some("2.1.358 (Claude Code)"));
     for bad in [&b""[..], b"\n", b"one\ntwo\n", b"bad\x1b[0m\n"] { assert_eq!(version_line(bad), None); }
