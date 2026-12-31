@@ -114,9 +114,9 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 }
 
 /// Helper-mode dispatch of `aether-tui`, which is copied and respawned as the observer and the terminal host.
-/// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
-/// (`--terminal-host`, `--aether-cloud-terminal`, `--observer-stop`, `--setup`, `--agy-quota`, `--mcp-bridge`, `--pick-images`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
-/// to run the normal entry. Must run before any terminal-UI or watcher work.
+/// `args` is the full argv (program name first). If argv[1] selects a helper, including
+/// `--cli <provider> --root <folder>`, pass the remaining arguments through unconverted and
+/// return its exit code. Otherwise return `None` to run the normal entry. Call before starting the UI or watchers.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
     if first == aether::native_cli::FLAG {

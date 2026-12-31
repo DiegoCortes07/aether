@@ -86,11 +86,12 @@ fn own_tool(name: &str) -> Option<&str> {
     clean.then_some(tool)
 }
 
-/// The turn's whole OpenCode configuration: AETHER tools only, plus one asked native shell tool for a chat session.
+#[cfg(test)]
 fn config(model: &str, system: &str) -> Value {
     config_for_console(model, system, false)
 }
 
+/// Aether tools and, only in eligible chat turns, a native shell that requests permission.
 fn config_for_console(model: &str, system: &str, console: bool) -> Value {
     let mut rules = json!([
         {"action": "*", "resource": "*", "effect": "deny"},
