@@ -733,7 +733,7 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
 #[test]
 fn comparison_badge_is_drawn_on_the_real_session_row_without_replacing_its_agent_name() {
     let row = RadarRow {
-        id: "session-a".into(), depth: 0, agent: "claude".into(), source: None,
+        id: "session-a".into(), depth: 0, agent: "claude".into(), source: None, cloud_profile: None,
         project: Some("C:/repo-worktrees/one".into()), model: Some("claude-sonnet".into()),
         state: "working", word: "ejecutando", age_ms: 1_000, open_tools: 0, role: None,
         unread: false, alias: None, done: false, tool: None, nick: Some("≋pair001 · A · tests".into()), task: None,
@@ -1039,8 +1039,7 @@ pub(super) fn brief(tree: &[TreeLine], selected: Option<usize>, stages: &[(Strin
 /// of the two existing rows.
 fn orbit_portrait(row: &RadarRow) -> Option<[Vec<Span<'static>>; 2]> {
     if super::interface::current() != super::interface::Interface::Orbit { return None; }
-    let (agent, source) = (row.agent.as_str(), row.source.as_deref());
-    Some(super::sprite::miniature(theme::display_name(agent, source), theme::identity_of(agent, source).color))
+    Some(super::sprite::portrait(&row.agent, row.source.as_deref(), row.cloud_profile).miniature())
 }
 
 /// The two rows of a named session in `brief`.

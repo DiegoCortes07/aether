@@ -36,6 +36,7 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
         depth,
         agent: agent.to_owned(),
         source: None,
+        cloud_profile: None,
         project: None,
         model: None,
         state,
