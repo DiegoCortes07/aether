@@ -285,16 +285,27 @@ const LAPTOP = plate((x, y) => {
   const inside = x >= 2 && x <= 29 && y >= 1 && y <= 21, corner = (x === 2 || x === 29) && y === 1;
   return inside && !corner && (x < 4 || x > 27 || y < 3 || y > 20);
 });
-const inCloud = (x, y, grow) => [[5.6, 17, 5.6], [15.6, 11, 9], [26, 16.4, 6]].some(([cx, cy, r]) => Math.hypot(x - cx, y - cy) <= r + grow)
-  || (y >= 14 && y <= 22.4 + grow && x >= 5.6 - grow && x <= 26 + grow);
-const CLOUD = plate((x, y) => inCloud(x, y, 0) && !inCloud(x, y, -1.8));
+// The same outline as tui/provider/place.rs, with room for the miniature in the middle.
+const CLOUD = [
+  '    ⣀⣤⠶⠶⠶⣤⣀     ',
+  '  ⢀⣾⠋     ⠹⣧    ',
+  ' ⣠⠾⠃       ⠻⠶⢶⣄ ',
+  '⣼⠏            ⠙⣧',
+  '⢿⡄            ⢠⡿',
+  '⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠛⠁',
+];
 
 const PICTURE = { cols: 16, rows: 6 };
-/** A place: empty and quiet, or lit with its guest. The cloud opens at the top for whoever rides it. */
+/** A place: empty and quiet, or lit with its guest. */
 const picture = (g, x, y, cloud, guest, T) => {
-  const ink = () => (guest ? T.neutral : T.faint), open = cloud && guest ? 2 : 0;
-  stamp(g, x, y + open, (cloud ? CLOUD : LAPTOP).slice(open * 4), ink);
-  if (guest) portrait(g, x + 2, y + (cloud ? 0 : 1), guest, T);
+  const ink = guest ? T.neutral : T.faint;
+  if (cloud) {
+    CLOUD.forEach((row, j) => g.put(x, y + j, row, ink));
+    if (guest) miniature(g, x + 5, y + 2, guest, T);
+  } else {
+    stamp(g, x, y, LAPTOP, () => ink);
+    if (guest) portrait(g, x + 2, y + 1, guest, T);
+  }
 };
 
 // ---------- What the launch says ----------

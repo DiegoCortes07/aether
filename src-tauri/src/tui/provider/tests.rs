@@ -1820,7 +1820,7 @@ fn on_the_vm() -> Picker {
     p
 }
 
-/// `docs/prototipos/lugar-de-inicio.html`, which the user approved on 2026-12-30.
+/// Both states of the pictures in `docs/prototipos/lugar-de-inicio.html`.
 #[test]
 fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
     // What is between the borders, from the first line of the first place to the last one of the second.
@@ -1840,12 +1840,12 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
         "    ⣿  ⣿⠛⣿⠛⠛⣿⠛⣿  ⣿    Ahora eliges el modelo.",
         "   ⢤⣿⣶⣶⣶⣶⣖⣒⣒⣲⣶⣶⣶⣶⣿⡤",
         "",
-        "         ⣀⣀⣀⣀",
-        "       ⣰⠟⠉  ⠉⠻⣦       Máquina virtual",
-        "      ⢰⡏      ⢸⣇⣀⡀",
-        "   ⢠⡶⠛⠛⠃      ⠘⠉⠉⠙⣧   Trabaja en la nube, desde tu último commit.",
-        "   ⢺⡀             ⣼   Ahora eliges el modelo.",
-        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
+        "       ⣀⣤⠶⠶⠶⣤⣀",
+        "     ⢀⣾⠋     ⠹⣧       Máquina virtual",
+        "    ⣠⠾⠃       ⠻⠶⢶⣄",
+        "   ⣼⠏            ⠙⣧   Trabaja en la nube, desde tu último commit.",
+        "   ⢿⡄            ⢠⡿   Ahora eliges el modelo.",
+        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠛⠁",
     ]);
     assert_eq!(places(&on_the_vm()), [
         "    ⣴⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⣦",
@@ -1855,19 +1855,19 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
         "    ⣿            ⣿    Ahora eliges el modelo.",
         "   ⢤⣿⣶⣶⣶⣶⣖⣒⣒⣲⣶⣶⣶⣶⣿⡤",
         "",
-        "       ⣠⣤⣤⣤⣤⣤⣤⣄",
-        "       ⣿⣿⠛⣿⣿⠛⣿⣿       Máquina virtual",
-        " ❯    ⣿⣿⣿⣤⣿⣿⣤⣿⣿⣿⣀⡀",
-        "   ⢠⡶⠛⠛⣿⠛⣿⠛⠛⣿⠛⣿⠉⠉⠙⣧   Trabaja en la nube, desde tu último commit.",
-        "   ⢺⡀             ⣼   Ahora eliges el modelo.",
-        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
+        "       ⣀⣤⠶⠶⠶⣤⣀",
+        "     ⢀⣾⠋     ⠹⣧       Máquina virtual",
+        " ❯  ⣠⠾⠃ ⢰⡶⣶⢶⡆ ⠻⠶⢶⣄",
+        "   ⣼⠏   ⢻⢷⠿⡾⡟    ⠙⣧   Trabaja en la nube, desde tu último commit.",
+        "   ⢿⡄            ⢠⡿   Ahora eliges el modelo.",
+        "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠛⠁",
     ]);
 }
 
 #[test]
 fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agent() {
     let mut p = on_the_vm();
-    for agent in ["claude", "gentle-shell", "codex"] {
+    for (agent, head) in [("claude", "⢰⡶⣶⢶⡆"), ("gentle-shell", "⢰⣞⠭⢷⡆"), ("codex", "⢐⣤⣤⣤⡂")] {
         assert_eq!(p.launch_program(), Some(agent));
         assert_eq!(accents(&p), [own(agent); 3], "{agent}");
         let cell = |row: &str, needle: &str| cell_of(&p, 156, 41, row, needle);
@@ -1875,7 +1875,8 @@ fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agen
         assert!(chosen.fg == theme::TEXT && chosen.modifier.contains(Modifier::BOLD) && chosen.bg == theme::SELECTED_BG, "{chosen:?}");
         assert!(other.fg == theme::NEUTRAL && !other.modifier.contains(Modifier::BOLD) && other.bg == theme::SURFACE, "{other:?}");
         assert_eq!([cell("Trabaja en la nube", "Trabaja").fg, cell("Trabaja aquí", "Trabaja").fg], [theme::NEUTRAL, theme::MUTED]);
-        // The picture: the cloud is lit and the empty laptop is not.
+        // The miniature changes with the agent, inside the same lit outline.
+        assert_eq!(cell(&format!("⣠⠾⠃ {head} ⠻⠶⢶⣄"), head).fg, own(agent));
         assert_eq!([cell("Trabaja en la nube", "⣧").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
         assert!(p.switch_tab(true));
     }

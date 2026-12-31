@@ -4,7 +4,7 @@
 //! lists both in two plain rows (`select::line`) that say the same in fewer words.
 //!
 //! `docs/prototipos/lugar-de-inicio.html` shows both forms, with every agent and in several themes.
-use super::super::{select, theme};
+use super::super::{select, sprite, theme};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -13,8 +13,6 @@ pub(super) const ROWS: usize = 6;
 const COLS: usize = 16;
 /// The rows both places take, the free one between them included.
 pub(super) const HEIGHT: usize = 2 * ROWS + 1;
-/// The cells of a picture before its agent.
-const SEAT: usize = 2;
 /// The free cells between a picture and its words.
 const GAP: usize = 3;
 /// The name of the row that starts the agent in the virtual machine.
@@ -33,10 +31,6 @@ pub(super) struct Place {
     /// Where the agent works there. `None`: what the request says of this PC (`LaunchFacts::place`).
     pub(super) works: Option<&'static str>,
     picture: [&'static str; ROWS],
-    /// The first row of the agent in the picture.
-    seat: usize,
-    /// The rows the picture gives up at its top when the agent is in it.
-    open: usize,
 }
 
 pub(super) static PLACES: [Place; 2] = [
@@ -55,8 +49,6 @@ pub(super) static PLACES: [Place; 2] = [
             " ⣿            ⣿ ",
             "⢤⣿⣶⣶⣶⣶⣖⣒⣒⣲⣶⣶⣶⣶⣿⡤",
         ],
-        seat: 1,
-        open: 0,
     },
     Place {
         key: VM,
@@ -65,17 +57,15 @@ pub(super) static PLACES: [Place; 2] = [
         short: "En la nube. Ahora eliges el modelo.",
         hint: "Enter elige el modelo · Esc cancela",
         works: Some("en la máquina virtual, desde tu último commit; aquí no se crea rama ni carpeta y tus cambios sin commitear no entran"),
-        // The agent rides it, over the hollow that its two first rows leave.
+        // The crown leaves a clear cell on either side of the five-cell miniature.
         picture: [
-            "      ⣀⣀⣀⣀      ",
-            "    ⣰⠟⠉  ⠉⠻⣦    ",
-            "   ⢰⡏      ⢸⣇⣀⡀ ",
-            "⢠⡶⠛⠛⠃      ⠘⠉⠉⠙⣧",
-            "⢺⡀             ⣼",
-            "⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠞⠁",
+            "    ⣀⣤⠶⠶⠶⣤⣀     ",
+            "  ⢀⣾⠋     ⠹⣧    ",
+            " ⣠⠾⠃       ⠻⠶⢶⣄ ",
+            "⣼⠏            ⠙⣧",
+            "⢿⡄            ⢠⡿",
+            "⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠛⠁",
         ],
-        seat: 0,
-        open: 2,
     },
 ];
 
@@ -86,19 +76,25 @@ pub(super) fn width() -> usize {
 }
 
 /// The `ROWS` lines of a place with its picture, `width` cells each. `chosen`: the colour of the cursor's mark and the
-/// sprite of the agent, for the place under the cursor.
-pub(super) fn lines(place: &Place, chosen: Option<(Color, &[Line<'static>])>, width: usize) -> Vec<Line<'static>> {
+/// name of the agent, for the place under the cursor.
+pub(super) fn lines(place: &Place, chosen: Option<(Color, &str)>, width: usize) -> Vec<Line<'static>> {
     let (name, said, dots) = match chosen {
         Some(_) => (Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD), theme::NEUTRAL, theme::NEUTRAL),
         None => (Style::new().fg(theme::NEUTRAL), theme::MUTED, theme::FAINT),
     };
+    let portrait = match chosen {
+        Some((ink, agent)) if place.key == VM => sprite::miniature(agent, ink).into_iter().map(Line::from).collect(),
+        Some((_, agent)) => sprite::mascot(agent, None),
+        None => Vec::new(),
+    };
+    let top = (ROWS - portrait.len()) / 2;
     place.picture.iter().enumerate().map(|(row, picture)| {
-        let open = chosen.is_some() && row < place.open;
-        let mut cells: Vec<Span> = picture.chars().map(|c| if open { Span::raw(" ") } else { Span::styled(c.to_string(), Style::new().fg(dots)) }).collect();
-        // The agent takes the cells it touches: a cell of dots has one ink.
-        let agent = chosen.and_then(|(_, sprite)| sprite.get(row.checked_sub(place.seat)?));
-        for (col, cell) in agent.into_iter().flat_map(|line| line.spans.iter().enumerate()).filter(|(_, cell)| cell.content != " ") {
-            cells[SEAT + col] = cell.clone();
+        let mut cells: Vec<Span> = picture.chars().map(|c| Span::styled(c.to_string(), Style::new().fg(dots))).collect();
+        if let Some(line) = row.checked_sub(top).and_then(|i| portrait.get(i)) {
+            // A miniature can colour several cells with one span. Centre by cells, not spans.
+            let cols = line.width();
+            let left = (COLS - cols) / 2;
+            cells.splice(left..left + cols, line.spans.iter().cloned());
         }
         let mark = match chosen {
             Some((ink, _)) if row == 2 => Span::styled("❯", Style::new().fg(ink).add_modifier(Modifier::BOLD)),

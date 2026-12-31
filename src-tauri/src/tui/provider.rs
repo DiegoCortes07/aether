@@ -48,7 +48,7 @@
 use super::commands::choices::Choice;
 use super::keys::Dir;
 use super::select::{self, Brand, Columns, Item};
-use super::{sprite, theme};
+use super::theme;
 use crate::assistant::actions::launch::ULTRACODE;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry, vision};
@@ -2061,10 +2061,10 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let row_width = width - plan.sample;
     let icon = plan.items.iter().any(|item| item.icon.is_some());
     if plan.pictured {
-        let agent = sprite::mascot(&picker.guest, None);
         for (i, place) in place::PLACES.iter().enumerate() {
             if i > 0 { lines.push(Line::default()); }
-            lines.extend(place::lines(place, (i == cursor).then(|| (accent.unwrap_or(theme::CYAN), agent.as_slice())), width));
+            let chosen = (i == cursor).then(|| (accent.unwrap_or(theme::CYAN), picker.guest.as_str()));
+            lines.extend(place::lines(place, chosen, width));
         }
     }
     for &i in shown.iter().filter(|_| !plan.pictured) {
