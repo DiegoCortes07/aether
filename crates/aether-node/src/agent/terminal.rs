@@ -35,10 +35,10 @@ fn entry(state: &str, run: &str, digest: &str) -> Result<(), String> {
     let node = current()?;
     let now = crate::clock_ms().ok_or("clock unavailable")?;
     crate::gate::authorize_state(&node.root, "attach", now, Some(state), Some(now))?;
-    let (status, _) = node.checked_terminal(run, digest)?;
+    let (status, spec) = node.checked_terminal(run, digest)?;
     unsafe { libc::tcflush(0, libc::TCIFLUSH); }
     let visit = if status.state == "attended" { status.visit } else {
-        let Some(visit) = watch(&node, run, digest)? else { return Ok(()) };
+        let Some(visit) = watch(&node, run, digest, &spec.profile)? else { return Ok(()) };
         start(&node, run, digest, visit)?;
         visit
     };
@@ -94,6 +94,13 @@ fn read_failed_page(
 }
 
 impl Viewer {
+    fn open(dir: &std::path::Path, profile: &str) -> Self {
+        // A single Claude tool result can exceed the entire near-live lookback.
+        // Read retained events through the same bounded, sanitized pages as live output.
+        let cursor = if profile == aether_run::agent::PROFILE_CLAUDE { 0 } else { view::tail_cursor(dir) };
+        Self { cursor, ..Self::default() }
+    }
+
     fn observed_failure(&self, status: &StatusRecord) -> bool {
         self.observed == Some(status.visit) && status.state == "ended" && status.reason.as_deref() == Some("agent_failed")
     }
@@ -153,10 +160,10 @@ impl Viewer {
 }
 
 /// Canonical input and ISIG still belong to the SSH terminal. Ctrl+C stops only this view.
-fn watch(node: &AgentNode, run: &str, digest: &str) -> Result<Option<u64>, String> {
+fn watch(node: &AgentNode, run: &str, digest: &str, profile: &str) -> Result<Option<u64>, String> {
     let dir = node.run_dir(run, 1);
     let log = dir.join("agent.log");
-    let mut viewer = Viewer { cursor: view::tail_cursor(&dir), ..Viewer::default() };
+    let mut viewer = Viewer::open(&dir, profile);
     let mut last = String::new();
     let mut out = io::stdout();
     let closed = |_| "viewer closed";

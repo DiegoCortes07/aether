@@ -92,8 +92,17 @@ the most recent whole records (8 MiB plus a 32-byte header) **before EOF**.
 A slow reader that missed evicted records receives one `prints` notice per gap
 before the retained activity, in the radar and the terminal. Always use the
 returned `next`: it can advance past a gap or exceed the physical log length.
-Reopening the terminal locates a whole record at or before the usual 2 MiB
-lookback, or starts at the oldest remaining record if that interval was evicted.
+Claude's cloud terminal starts at the oldest retained record, rather than
+the near-live 2 MiB cursor used by the other agents. It pages the retained
+prefix and rolling tail forward before following new output, with each page
+under 512 KiB and at most 128 projected steps. The source log is capped at
+64 MiB; a prefix evicted from the rolling window remains an explicit gap, not
+reconstructed. In a plain cloud observer, use `PageUp` or the wheel to look
+back through the pane's retained lines, `PageDown` to move forward and `End`
+to return to live output. For history mode, press `Ctrl+B` then `[`; `Home`
+jumps to the oldest line in the pane, `/` searches and `q` or `Esc` exits
+history mode. Interactive alternate screens keep their own keys. `Ctrl+C`
+in the cloud observer exits only the view, not the agent.
 On completion the ordered tail is appended to the
 main log and only the cursor mapping remains in `agent.live`. The live window
 never decides success, quota or which conversation to resume.

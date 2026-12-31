@@ -38,6 +38,49 @@ fn a_gap_warning_is_terminal_output_and_does_not_change_run_status() {
 }
 
 #[test]
+fn a_reopened_observer_prints_claude_history_before_a_large_recent_record_and_follows_without_replay() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let (f, _, mut status) = admitted("reopen-claude-history", false);
+    let dir = f.0.run_dir(RUN, 1);
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    let event = |text: &str| serde_json::json!({
+        "type":"assistant","message":{"content":[{"type":"text","text":text}]}
+    }).to_string() + "\n";
+    let earlier = event("earlier Claude output");
+    let large = event(&"x".repeat(3 * 1024 * 1024));
+    let latest = event("latest Claude output");
+    let mut log = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(dir.join("agent.log")).unwrap();
+    log.write_all(format!("{earlier}{large}{latest}").as_bytes()).unwrap();
+    log.flush().unwrap();
+
+    let mut viewer = Viewer::open(&dir, "claude");
+    assert_eq!(viewer.cursor, 0);
+    assert_eq!(Viewer::open(&dir, "codex").cursor, earlier.len() as u64);
+    let read = |after: u64| {
+        let bytes = std::fs::read(dir.join("agent.log")).unwrap();
+        Some(view::page("claude", "/work", &bytes[after as usize..], after, &[], false))
+    };
+    let mut screen = Vec::new();
+    let frame = viewer.show(&status, false, &mut screen, read).unwrap();
+    assert!(matches!(frame, Frame::Listen { changed: true }));
+    let text = std::str::from_utf8(&screen).unwrap();
+    assert!(text.contains("earlier Claude output"), "{text}");
+    assert!(text.contains("latest Claude output"), "{text}");
+    assert_eq!(viewer.cursor, (earlier.len() + large.len() + latest.len()) as u64);
+
+    let next = event("new live Claude output");
+    log.write_all(next.as_bytes()).unwrap();
+    log.flush().unwrap();
+    screen.clear();
+    let frame = viewer.show(&status, false, &mut screen, read).unwrap();
+    assert!(matches!(frame, Frame::Listen { changed: true }));
+    let text = String::from_utf8(screen).unwrap();
+    assert!(text.contains("new live Claude output") && !text.contains("earlier Claude output"), "{text}");
+}
+
+#[test]
 fn exhausted_or_unauthorized_page_retries_never_return_stale_data() {
     use std::cell::Cell;
     let (reads, checks) = (Cell::new(0), Cell::new(0));

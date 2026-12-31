@@ -32,7 +32,7 @@ pub(super) struct Page {
     pub more: bool,
 }
 
-/// A reopened terminal starts near the live tip, not the end of a frozen prefix.
+/// A reopened feed starts near the live tip, not the end of a frozen prefix.
 pub(super) fn tail_cursor(dir: &Path) -> u64 {
     let path = dir.join("agent.log");
     let Ok(file) = OpenOptions::new().read(true)
@@ -111,7 +111,7 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
 }
 
 #[cfg(test)]
-fn page(profile: &str, folder: &str, bytes: &[u8], after: u64, previous: &[u8], beyond: bool) -> Page {
+pub(super) fn page(profile: &str, folder: &str, bytes: &[u8], after: u64, previous: &[u8], beyond: bool) -> Page {
     page_with_gap(profile, folder, bytes, after, previous, beyond, false)
 }
 
