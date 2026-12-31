@@ -3693,6 +3693,8 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
 fn fleet_pulse_is_distinct_from_a_delivery_diagnosis_in_both_prompts() {
     for rules in [delivered_status_guidance(), native_tools::turn_rules()] {
         let pulse = rules.find("Fleet pulse only").expect("bounded overview guidance");
+        assert!(rules[..pulse].contains("Dispatch is not a request for progress"));
+        assert!(rules[..pulse].contains("a snapshot, not a subscription"));
         let diagnosis = rules.find("Staff Engineer diagnosis, for what").unwrap();
         let summary = &rules[pulse..diagnosis];
         for hint in ["<world>", "pending permissions", "coverage gaps", "agent_tree", "agent_status", "not Git"] {

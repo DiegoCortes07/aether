@@ -2509,8 +2509,12 @@ fn terminal_agents_flags_only_truly_merged_worktree_branches_never_fresh_or_dirt
 
 /// Dispatches one mission with `slug` and approves it.
 fn dispatch(r: &Rig, slug: &str) -> String {
+    dispatch_requested(r, slug, "lanza una misión")
+}
+
+fn dispatch_requested(r: &Rig, slug: &str, request: &str) -> String {
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": slug}))]);
-    let q = r.aether.say("lanza una misión").unwrap().reply;
+    let q = r.aether.say(request).unwrap().reply;
     if q.starts_with("refused") || !q.starts_with("Para esto necesito tu OK") { return q; }
     r.aether.say("sí").unwrap().reply
 }
@@ -3406,7 +3410,7 @@ fn cancelling_an_unrelated_turn_does_not_end_a_missions_watch() {
 #[test]
 fn an_agent_quiet_at_a_question_is_not_reported_as_finished() {
     let r = rig();
-    assert!(dispatch(&r, "pregunta").starts_with("Hecho."));
+    assert!(dispatch_requested(&r, "pregunta", FOLLOW_MISSION).starts_with("Hecho."));
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     // It works, then stops at a permission prompt.
     r.host.idle.store(0, Ordering::SeqCst);
@@ -6030,7 +6034,7 @@ fn a_zero_exit_after_abort_is_not_success_and_rebinding_does_not_resend_the_task
 fn silence_alone_cannot_promote_a_partial_commit_or_hide_a_later_exit() {
     let r = rig();
     r.aether.attach();
-    assert!(dispatch(&r, "partial").starts_with("Hecho."));
+    assert!(dispatch_requested(&r, "partial", FOLLOW_MISSION).starts_with("Hecho."));
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     let worktree = r.t.root.join("proj-worktrees/partial");
     std::fs::write(worktree.join("first"), "work in progress").unwrap();
@@ -6054,7 +6058,7 @@ fn a_delayed_turn_end_after_silence_needs_no_more_screen_output_and_new_work_wit
     use crate::model::Kind;
     let r = rig();
     r.aether.attach();
-    assert!(dispatch(&r, "delay").starts_with("Hecho."));
+    assert!(dispatch_requested(&r, "delay", FOLLOW_MISSION).starts_with("Hecho."));
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     let worktree = r.t.root.join("proj-worktrees/delay");
     std::fs::write(worktree.join("first"), "work in progress").unwrap();
@@ -6492,7 +6496,13 @@ fn mixed_batch_with_normal_git_repo_and_zero_commit_or_no_git_folder_prepares_bo
     }
 }
 
-// What a mission leaves for the chat that launched it (`waits.rs`): its news open a turn of the model by themselves.
+// The user can opt into a mission's news in the request that dispatches it.
+const FOLLOW_MISSION: &str = "lanza una misión y mantenme al tanto";
+
+fn followed_mission(r: &Rig, slug: &str) {
+    assert!(dispatch_requested(r, slug, FOLLOW_MISSION).starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+}
 
 /// What the turn nobody wrote reads: what the user had asked for and, one by one, the news that opened it.
 fn woken(r: &Rig) -> String {
@@ -6532,10 +6542,28 @@ fn agent_turn(r: &Rig, said: &str) {
 }
 
 #[test]
+fn a_plain_dispatch_keeps_the_result_available_without_reopening_the_chat() {
+    let r = rig();
+    r.aether.attach();
+    running_mission(&r, "sin-seguimiento");
+    assert!(wait_for(|| !following(&r)), "delivery is not a promise to come back");
+    agent_turn(&r, "Terminé el CSS.");
+    assert!(wait_for(|| !notices(&r, "sin-seguimiento").is_empty()), "{:?}", r.says());
+    assert!(!r.aether.wake_due() && !following(&r));
+    let status = result(r.aether.run_tool(&Call {
+        tool: "mission_status".into(), args: serde_json::json!({"mission": "sin-seguimiento"}),
+    }, 16_000));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["rows"][0]["slug"], "sin-seguimiento");
+    assert!(!r.aether.wake_due() && !following(&r));
+    r.host.alive.store(false, Ordering::SeqCst);
+}
+
+#[test]
 fn the_end_of_a_mission_brings_the_model_back_with_the_last_words_of_its_agent() {
     let r = rig();
     r.aether.attach();
-    running_mission(&r, "vuelve");
+    followed_mission(&r, "vuelve");
     session_event(&r, crate::model::Kind::Message, |e| e.text = Some("Arreglé el menú.\nLa clave era sk-syntheticCredential987654321".into()));
     assert!(!r.aether.wake_due(), "its agent has not finished");
     r.host.alive.store(false, Ordering::SeqCst);
@@ -6555,7 +6583,8 @@ fn the_model_is_back_when_the_agent_closes_its_turn_and_the_report_is_only_a_lin
     use crate::model::Kind;
     let r = rig();
     r.aether.attach();
-    running_mission(&r, "pronto");
+    assert!(dispatch_requested(&r, "pronto", "lanza una misión y avísame cuando termine").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     session_event(&r, Kind::Prompt, |_| {});
     works(&r);
     session_event(&r, Kind::Message, |e| e.text = Some("Arreglé el menú.".into()));
@@ -6569,6 +6598,9 @@ fn the_model_is_back_when_the_agent_closes_its_turn_and_the_report_is_only_a_lin
     assert!(wait_for(|| !notices(&r, "pronto").is_empty()), "{:?}", r.says());
     std::thread::sleep(Duration::from_millis(100));
     assert!(notices(&r, "pronto").len() == 1 && !r.aether.wake_due(), "{:?}", r.says());
+    session_event(&r, Kind::Prompt, |_| {});
+    works(&r);
+    assert!(!following(&r), "a single requested result is not a subscription to the next task");
     r.host.alive.store(false, Ordering::SeqCst);
 }
 
@@ -6578,7 +6610,7 @@ fn the_end_of_a_mission_waits_in_the_chat_that_launched_it() {
     r.aether.bind_conversation("tui");
     // Not `attach`: its look-out takes the turn of a bound chat now and then, and another chat would not open.
     let _ = r.aether.me.set(Arc::downgrade(&r.aether));
-    running_mission(&r, "espera");
+    followed_mission(&r, "espera");
     r.aether.new_conversation().unwrap();
     r.host.alive.store(false, Ordering::SeqCst);
     let kept = || r.memory.conversation_turns("tui", 20).iter().filter(|turn| turn.text.starts_with("Misión «espera»")).count();
@@ -6595,7 +6627,7 @@ fn a_chat_counts_on_a_mission_only_while_its_agent_works() {
     let r = rig();
     r.aether.attach();
     assert!(!following(&r));
-    running_mission(&r, "cuenta");
+    followed_mission(&r, "cuenta");
     assert!(following(&r));
     for said in ["Primera vuelta.", "Segunda vuelta."] {
         agent_turn(&r, said);
@@ -6615,7 +6647,7 @@ fn the_end_of_a_mission_the_user_already_closed_is_only_a_line() {
     for (closed, said) in [("stopped", "la detuviste tú"), ("discarded", "La descartaste con /discard"), ("integrated", "ya se integró en tu árbol")] {
         let r = rig();
         r.aether.attach();
-        running_mission(&r, "cerrada");
+        followed_mission(&r, "cerrada");
         match closed {
             "stopped" => {
                 ask(&r, "stop_agent", serde_json::json!({"target": "cerrada"}));
@@ -6635,7 +6667,7 @@ fn the_end_of_a_mission_the_user_already_closed_is_only_a_line() {
 fn a_pause_of_the_agent_is_only_a_line_and_its_end_brings_the_model_back() {
     let r = rig();
     r.aether.attach();
-    running_mission(&r, "pausada");
+    followed_mission(&r, "pausada");
     let worktree = r.t.root.join("proj-worktrees/pausada");
     std::fs::write(worktree.join("first"), "work in progress").unwrap();
     git(&worktree, &["add", "first"]);
@@ -6654,7 +6686,7 @@ fn a_pause_of_the_agent_is_only_a_line_and_its_end_brings_the_model_back() {
 fn a_question_of_the_agent_brings_the_model_back_only_with_its_words() {
     let r = rig();
     r.aether.attach();
-    running_mission(&r, "pregunta");
+    followed_mission(&r, "pregunta");
     // It asks for a permission, and its screen does not say which.
     *r.host.tail.lock().unwrap() = vec!["Working".into()];
     works(&r);

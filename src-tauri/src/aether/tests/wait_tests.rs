@@ -120,7 +120,7 @@ fn the_user_stops_a_wait_and_nothing_comes_of_it() {
 fn a_chat_that_closes_keeps_a_line_of_what_it_no_longer_waits_for() {
     for jobs in [false, true] {
         let (r, console) = chat(&[QUIET], none());
-        r.aether.say(ASK).unwrap();
+        r.aether.say("avísame qué dice el agente y revisa el despliegue en un minuto").unwrap();
         waits_for(&r, json!({"agent": "t-gs1"}));
         waits_for(&r, json!({"minutes": 1}));
         // What a job in the cloud holds while it runs.
@@ -201,17 +201,21 @@ fn a_while_passes_and_the_model_goes_on() {
     let (r, console) = chat(&[QUIET, r#"{"say":"Ya está desplegado."}"#], none());
     *r.aether.settle.lock().unwrap() = Settle { max_ms: 150, ..S };
     r.aether.say("mira el despliegue en un rato").unwrap();
+    assert!(r.aether.wait_for(&json!({"agent": "t-gs1", "minutes": 1})).unwrap_err().contains("solo minutes"));
     let left = waits_for(&r, json!({"minutes": 1, "then": "Mirar el despliegue."}));
     assert!(left.contains("a los 1 min (p1)"), "{left}");
     assert!(wait_for(|| r.aether.wake_due()));
     let line = console.try_iter().find_map(|m| if let ConsoleMessage::BackgroundSay(text) = m { Some(text) } else { None }).unwrap();
     assert_eq!(line, "p1 · Pasaron 1 min: Mirar el despliegue.");
     assert_eq!(r.aether.wake().unwrap().reply, "Ya está desplegado.");
+    assert!(r.aether.wait_for(&json!({"minutes": 1})).unwrap_err().contains("seguimiento"));
+    assert!(!r.aether.comes_back() && r.aether.process_indicator().is_none());
 }
 
 #[test]
 fn what_cannot_be_waited_for_says_why_and_promises_nothing() {
     let (r, _console) = chat(&[QUIET], none());
+    r.aether.say("avísame qué dice el agente y revisa el despliegue en una hora").unwrap();
     let refused = |args: serde_json::Value| r.aether.wait_for(&args).unwrap_err();
     assert!(refused(json!({})).contains("di a qué agente esperas"));
     assert!(refused(json!({"agent": "t-nadie"})).contains("no veo ninguna terminal activa «t-nadie»"));
@@ -227,13 +231,22 @@ fn what_cannot_be_waited_for_says_why_and_promises_nothing() {
 }
 
 #[test]
-fn a_message_that_reaches_an_agent_is_followed_by_its_answer() {
+fn sending_a_message_does_not_subscribe_the_chat_to_its_answer() {
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let (r, _console) = chat(&[&msg_call("continúa"), r#"{"say":"Enviado."}"#], on);
+    r.aether.say("dile que continúe").unwrap();
+    assert!(r.prompts()[1].contains("done: Mensaje enviado.") && !r.prompts()[1].contains("Espero su respuesta"));
+    assert!(!r.aether.comes_back() && r.aether.process_indicator().is_none());
+}
+
+#[test]
+fn a_message_that_reaches_an_agent_is_followed_by_its_answer_when_requested() {
     const AWAITED: &str = "Mensaje enviado. Espero su respuesta (p1) y sigo aquí en cuanto llegue.";
     // With the user's yes, or alone when they allow it: then the model reads it.
     let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     for settings in [none(), on] {
         let (r, _console) = chat(&[&msg_call("continúa"), r#"{"say":"Listo, se lo dije."}"#], settings);
-        let mut reply = r.aether.say("dile que continúe").unwrap().reply;
+        let mut reply = r.aether.say("dile que continúe y dime qué contesta").unwrap().reply;
         if settings.auto_message {
             assert!(r.prompts()[1].contains(&format!("message_agent -> done: {AWAITED}")), "{}", r.prompts()[1]);
         } else {
@@ -249,7 +262,7 @@ fn a_message_that_reaches_an_agent_is_followed_by_its_answer() {
     }
     // Without a terminal chat the answer opens no turn, and nothing says it will.
     let r = rig(&[&msg_call("continúa"), QUIET], on);
-    r.aether.say("dile que continúe").unwrap();
+    r.aether.say("dile que continúe y dime qué contesta").unwrap();
     assert!(r.prompts()[1].contains("done: Mensaje enviado.") && !r.prompts()[1].contains("Espero su respuesta"));
 }
 
@@ -258,7 +271,7 @@ fn a_message_that_reaches_an_agent_is_followed_by_its_answer() {
 fn the_turn_a_message_interrupts_is_not_its_answer() {
     let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     let (r, _console) = chat(&[&msg_call("continúa"), QUIET], on);
-    r.aether.say("dile que continúe").unwrap();
+    r.aether.say("dile que continúe y espera su respuesta").unwrap();
     r.store.push(ev(Agent::Claude, "radar-1", Kind::TurnEnd, now_ms(), None, None));
     r.store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, now_ms(), None, None));
     std::thread::sleep(Duration::from_millis(4 * S.active_ms));
@@ -268,7 +281,7 @@ fn the_turn_a_message_interrupts_is_not_its_answer() {
 }
 
 /// A new agent and its first task, in a chat that is open in its terminal. `asks`: it stands at a question of its own.
-fn first_task(asks: bool) -> Build2 {
+fn first_task(asks: bool, request: &str) -> Build2 {
     let mut b = build(vec![], none());
     if asks {
         Arc::get_mut(&mut b.aether).unwrap().task_wait = Duration::from_millis(200);
@@ -280,7 +293,7 @@ fn first_task(asks: bool) -> Build2 {
     *b.aether.settle.lock().unwrap() = S;
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, "crea el esqueleto"), QUIET.into()]);
-    b.aether.say("crea un Claude que haga el esqueleto").unwrap();
+    b.aether.say(request).unwrap();
     b.aether.say("sí").unwrap();
     b
 }
@@ -289,8 +302,20 @@ fn first_task(asks: bool) -> Build2 {
 fn kept(b: &Build2) -> Vec<String> { b.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect() }
 
 #[test]
-fn a_new_agent_is_waited_for_from_its_first_task() {
-    let b = first_task(false);
+fn delivery_alone_leaves_no_agent_wait_or_five_minute_timer() {
+    let b = first_task(false, "crea un Claude que haga el esqueleto");
+    assert!(wait_for(|| kept(&b).iter().any(|s| s.starts_with("Ya le pasé la tarea al agente nuevo"))));
+    for args in [json!({"minutes": 5}), json!({"agent": "t-n1"}), json!({"agent": "t-n1", "minutes": 5})] {
+        assert!(b.aether.wait_for(&args).unwrap_err().contains("seguimiento"));
+    }
+    assert!(!kept(&b).iter().any(|s| s.contains("Espero su respuesta")));
+    assert!(wait_for(|| !b.aether.comes_back()));
+    assert!(b.aether.process_indicator().is_none() && !b.aether.wake_due());
+}
+
+#[test]
+fn a_new_agent_is_waited_for_from_its_first_task_when_requested() {
+    let b = first_task(false, "crea un Claude que haga el esqueleto y avísame cuando termine");
     let told = |s: &String| s.starts_with("Ya le pasé la tarea al agente nuevo") && s.ends_with("Espero su respuesta (p1) y sigo aquí en cuanto llegue.");
     assert!(wait_for(|| kept(&b).iter().any(told)), "{:?}", kept(&b));
     assert!(b.aether.comes_back() && !b.aether.wake_due());
@@ -305,7 +330,7 @@ fn a_new_agent_is_waited_for_from_its_first_task() {
 
 #[test]
 fn a_first_task_that_never_got_there_brings_the_model_back() {
-    let b = first_task(true);
+    let b = first_task(true, "crea un Claude que haga el esqueleto");
     assert!(wait_for(|| b.aether.wake_due()), "{:?}", kept(&b));
     assert!(kept(&b).last().unwrap().contains("parece estar preguntándote algo") && b.aether.process_indicator().is_none(), "{:?}", kept(&b));
     b.aether.wake().unwrap();

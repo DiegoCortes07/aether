@@ -57,15 +57,17 @@ Se rechaza si el turno ya consultó la web, para que el texto de una página no 
 
 ## Quedar pendiente de verdad
 
-`wait_for` hace cierta una frase como «te aviso cuando conteste». El modelo la llama antes de terminar su respuesta y dice a quién espera (`agent`: una terminal, una misión o una sesión), cuánto (`minutes`) o las dos cosas, y qué hará después (`then`). La llamada vuelve enseguida: la respuesta termina y puedes seguir conversando. Cuando el agente cierra su turno, pregunta, falla o termina, o cuando pasa el tiempo, llega una línea al chat y [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo) con lo que dijo el agente. Si el agente ya había terminado, no deja ninguna espera y devuelve su último mensaje.
+`wait_for` solo admite una espera que hayas pedido: por la respuesta de un agente (`agent`: una terminal, una misión o una sesión) o por tiempo (`minutes`). Una consulta como «¿cómo va?» no activa avisos. La nota del modelo (`then`) no sustituye tu petición.
 
-No hace falta para lo que ya vuelve por sí mismo: procesos, operaciones en segundo plano, misiones, trabajos en la nube y mensajes que el chat envía a un agente.
+La llamada vuelve enseguida y puedes seguir conversando. Cuando el agente cierra su turno, pregunta, falla o termina, o cuando pasa el tiempo, llega una línea al chat y [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo). Si el agente ya había terminado, normalmente devuelve su último mensaje sin esperar.
+
+No hace falta duplicar una espera confirmada. Los procesos supervisados, las operaciones en segundo plano y los trabajos en la nube tienen su propia continuación. Lanzar una misión o enviar una tarea no pide un informe: para eso indica, por ejemplo, «mantenme al tanto» o «dime qué contesta».
 
 `background_status` dice qué dejó en marcha el chat y, con `id`, las últimas líneas de un proceso. Sirve para contestar «¿cómo va?».
 
-`wait_for` solo se ofrece en la terminal, donde un turno puede abrirse solo. Los motores sin adaptador nativo no las tienen, pero todo lo que vuelve por sí mismo también les abre un turno.
+`wait_for` solo se ofrece en la terminal cuando Aether reconoce una petición de seguimiento. Los motores sin adaptador nativo no tienen estas herramientas, pero reciben los resultados de las operaciones que continúan por sí mismas.
 
-Si una respuesta promete volver y no quedó nada en marcha, Aether le da al modelo un paso más para dejar la espera o corregir lo que dijo. Si insiste, la respuesta termina con una nota que lo aclara.
+Si una respuesta promete volver y no quedó nada en marcha, Aether le da al modelo un paso más para corregir lo que dijo o dejar la espera que pediste. Si insiste sin haberla dejado, la respuesta termina con una nota que lo aclara.
 
 ## Lista de solo lectura
 

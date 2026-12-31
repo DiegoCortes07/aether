@@ -7,6 +7,7 @@ use crate::aether::console_queue::Receiver;
 use crate::aether::ConsoleMessage;
 
 const ASK: &str = "¿por qué falló el agente?";
+const TIMED: &str = "¿por qué falló el agente? Vuelve a revisar en 30 minutos.";
 const PROMISE: &str = "El agente sigue trabajando. En cuanto me llegue su error real, te lo paso.";
 const LEFT: &str = "Dejé una espera de 30 min.";
 const NOTE: &str = "No queda nada en marcha que me haga volver por mi cuenta. Para continuar, escribe un mensaje.";
@@ -24,6 +25,30 @@ fn leaves_a_wait(mcp: &mut Mcp) {
 }
 
 #[test]
+fn asking_for_a_snapshot_does_not_let_a_promise_schedule_a_recheck() {
+    let (r, chat) = chat(|turn, mcp| {
+        let names = mcp.names();
+        assert!(!names.iter().any(|name| name == "wait_for") && names.iter().any(|name| name == "background_status"));
+        if turn == 1 {
+            assert!(!mcp.call("agent_status", json!({})).1);
+            return answer(PROMISE);
+        }
+        for args in [
+            json!({"minutes": 5, "then": "avísame cuando termine"}),
+            json!({"agent": "t-gs1", "minutes": 5}),
+        ] {
+            let (text, failed) = mcp.call("wait_for", args);
+            assert!(failed && text.contains("seguimiento"), "{text}");
+        }
+        answer("No dejé ninguna espera.")
+    });
+    let _console = r.aether.console_events();
+    r.aether.say(ASK).unwrap();
+    assert_eq!(chat.turns().len(), 2);
+    assert!(!r.aether.comes_back() && r.aether.process_indicator().is_none());
+}
+
+#[test]
 fn a_promise_nothing_would_keep_takes_one_more_step_that_only_looks_or_waits() {
     let (r, chat) = chat(|turn, mcp| {
         if turn == 1 {
@@ -37,7 +62,7 @@ fn a_promise_nothing_would_keep_takes_one_more_step_that_only_looks_or_waits() {
         answer(LEFT)
     });
     let console = r.aether.console_events();
-    r.aether.say(ASK).unwrap();
+    r.aether.say(TIMED).unwrap();
     let turns = chat.turns();
     assert_eq!(turns.len(), 2);
     for part in [PROMISE, &nudge(false), "tool: agent_status -> "] { assert!(turns[1].1.contains(part), "{part}: {}", turns[1].1); }
@@ -63,7 +88,7 @@ fn a_plan_the_user_still_has_to_choose_promises_nothing_yet() {
 fn a_promise_something_will_keep_is_left_alone() {
     let (r, chat) = chat(|_, mcp| { leaves_a_wait(mcp); answer(PROMISE) });
     let console = r.aether.console_events();
-    r.aether.say(ASK).unwrap();
+    r.aether.say(TIMED).unwrap();
     assert_eq!(said(&console), [PROMISE]);
     assert_eq!(chat.turns().len(), 1);
     // The next turn waits for the same thing.
@@ -89,7 +114,7 @@ fn a_step_that_fails_leaves_no_promise_uncorrected() {
             Err(AssistantError::new("provider", "sin conexión"))
         });
         let console = r.aether.console_events();
-        let reply = r.aether.say(ASK).unwrap().reply;
+        let reply = r.aether.say(if waits { TIMED } else { ASK }).unwrap().reply;
         let expected = if waits { vec![PROMISE] } else { vec![PROMISE, NOTE] };
         assert_eq!((said(&console), reply), (expected.iter().map(|text| text.to_string()).collect(), expected.join("\n\n")), "waits: {waits}");
     }
@@ -132,7 +157,7 @@ fn a_promise_takes_the_step_whatever_the_answer_closes_with() {
             answer(LEFT)
         });
         let console = r.aether.console_events();
-        r.aether.say(ASK).unwrap();
+        r.aether.say(TIMED).unwrap();
         assert_eq!((said(&console), chat.turns().len()), (vec![first.to_owned(), LEFT.to_owned()], 2));
         assert!(r.aether.comes_back(), "{first}");
     }
@@ -219,6 +244,6 @@ fn read_only_host_can_wait_too() {
     });
     let console = r.aether.console_events();
     r.aether.restrict_fixture(true);
-    r.aether.say(ASK).unwrap();
+    r.aether.say(TIMED).unwrap();
     assert_eq!(said(&console).last().map(String::as_str), Some(PROMISE));
 }
