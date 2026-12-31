@@ -48,6 +48,9 @@ impl Aether {
         let engram = self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         // Without a terminal chat nothing opens a turn by itself, so there is nothing to wait with.
         let alone = self.goes_on_alone();
+        let (_, worktrees_cap, missions_ext, hidden_cap) = self.domain_capabilities();
+        let worktrees = worktrees_cap || self.turn_worktrees_intent.load(std::sync::atomic::Ordering::Acquire);
+        let hidden_mgmt = hidden_cap || self.turn_hidden_intent.load(std::sync::atomic::Ordering::Acquire);
         move |name| gate.advertises(name) && web(name) && match name {
             waits::wait_for::TOOL => alone,
             chat_history::TOOL => history,
@@ -56,6 +59,16 @@ impl Aether {
             "memory_projects" | "memory_context" | "memory_search" | "memory_observation" | "memory_save" => engram,
             visible_context::TOOL => ui,
             image_reading::TOOL => image_guide,
+            "worktrees_integrate_plan"
+            | "worktrees_integrate_apply"
+            | "resolve_worktree_conflicts"
+            | "integrate_agent_projects"
+            | "agent_integration_status"
+            | "schedule_worktree_integration"
+            | "list_scheduled_integrations"
+            | "cancel_scheduled_integration" => worktrees,
+            "ask_mission_agent" | "mission_followups" | "mission_handoff" => missions_ext,
+            "unhide_agent" | "hidden_agents" => hidden_mgmt,
             _ => true,
         }
     }

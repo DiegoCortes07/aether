@@ -3669,23 +3669,26 @@ fn first_request_guidance_answers_without_tools_only_when_world_suffices() {
     assert!(!rules.contains("To learn what a running Pi/Gentle Shell session is doing now, read its recent activity"));
 }
 
-/// S1, S2: what an agent does, its goal, what it delivered or how much it has left needs Git, not only World.
+/// S1, S2: live fleet/status pulse answers directly from fresh World + Background Git; deep delivery/change/audit
+/// questions triangulate with batched Git (`git` / `git_status` with `includePrs:false`) and workspace artifacts.
 #[test]
 fn first_request_guidance_triangulates_agent_work_with_git() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("If the user asks what an agent is doing, what its goal is, what it delivered or how much it has left, <world> only gives the immediate pulse and is not enough: triangulate with Git and the workspace artifacts."));
+    assert!(rules.contains("For live fleet pulse, active-agent status, or which projects/worktrees are busy, answer directly in 1 step when fresh <world>"));
+    assert!(rules.contains("Only when the user asks for a deep delivery diagnosis (exact changes, what it delivered, how much it has left, or audit/proof), triangulate with Git and workspace artifacts."));
     for phrase in [
-        "Trajectory and deliverables first: in 1-2 parallel steps (at most 6 calls per step) call git_status on the agent's repository or worktree (its workingDirectory)",
-        r#"git with ["log","-n","5","--stat"], ["diff","--stat"] and, when there are parallel fronts, ["worktree","list"]"#,
-        "If a task document or a key module was just created, read its header with read_file.",
-        "Live pulse as a complement: cross that Git evidence with <world>, mission_status and terminal_agents only to place the current sub-step and to detect blockers (waiting for a confirmation or input, error loops).",
+        "Trajectory and deliverables first: in 1 parallel step (at most 6 calls) prefer git",
+        r#"["status","--short","--branch"], ["log","-n","5","--stat"], ["diff","--stat"]"#,
+        "git_status with includePrs:false unless PRs/GitHub were explicitly asked",
+        "If a task document or key module was just created, read its header with read_file.",
+        "Live pulse as a complement: cross that Git evidence with <world>, mission_status and one batched terminal_agents",
     ] {
         assert!(rules.contains(phrase), "missing Staff Engineer step: {phrase}");
     }
-    // The other two places that used to make World or a terminal tail enough say the same thing now.
+    // Terminal tails stay complementary on deep delivery questions, never the sole source.
     assert!(rules.contains("it is never the only source for those"), "terminal_agents is the live pulse, not the whole answer");
     assert!(!rules.contains(r#"use it for "cómo va", "qué está haciendo" and "qué te respondió""#));
-    assert!(rules.contains("for what an agent delivered, its goal or how much it has left, triangulate with Git as in the Staff Engineer diagnosis"));
+    assert!(rules.contains("for deep delivery/changes/remaining work triangulate with Git as in the Staff Engineer diagnosis"));
     assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
 }
 

@@ -37,6 +37,35 @@ fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
     (registry::get(engine).is_some_and(|e| e.models == models::Catalogue::Claude) && model.starts_with("claude-haiku-")).then_some("low")
 }
 
+/// Adaptive reasoning effort for ordinary routine chat turns and scoped read-only observations
+/// when the user did not save an explicit `/effort` for `engine` and the turn is neither `deep`
+/// nor a file review (`EngineSnapshot::is_deeper`). Never overrides an explicit `/effort`.
+pub(crate) fn routine_turn_effort(engine: &str, model: &str, scoped_observation: bool) -> Option<&'static str> {
+    if scoped_observation {
+        if let Some(level) = models::find_effort(engine, model, "low") {
+            return Some(level);
+        }
+        if engine == "openai" && model == "gpt-6.3-astra" {
+            return Some("low");
+        }
+        return None;
+    }
+    // Codex (`openai`) `default` / `gpt-6.3-astra` defaults to `medium` in Codex CLI;
+    // everyday routine chat turns stay responsive at `low` while deep turns and reviews keep full effort.
+    if engine == "openai" && matches!(model, "default" | "gpt-6.3-astra") {
+        return models::find_effort(engine, model, "low").or(Some("low"));
+    }
+    None
+}
+
+/// For engines whose effort is encoded in the model id (AGY), returns the `low`-effort sibling
+/// model for scoped observation turns when the user has not explicitly pinned a model/effort.
+pub(crate) fn scoped_observation_model(engine: &str, model: &str) -> Option<&'static str> {
+    if !models::effort_is_in_model(engine) { return None; }
+    let sibling = models::with_effort(engine, model, "low")?;
+    (sibling != model).then_some(sibling)
+}
+
 #[cfg(test)]
 mod turn_effort_pins {
     use super::turn_effort;
@@ -413,7 +442,7 @@ impl Assistant {
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Arc::from([]), image_text: None, #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deeper, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Arc::from([]), image_text: None, #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -441,6 +470,8 @@ impl Assistant {
 /// No AGY readiness probe is needed to construct or use this routing plan.
 pub(crate) struct EngineSnapshot {
     settings: crate::persistence::EngineSettings,
+    /// True for file-review snapshots (`engine_snapshot_deeper`), which must keep deeper effort.
+    deeper: bool,
     primary: Arc<dyn Provider>,
     deepseek: Option<Arc<dyn Provider>>,
     deepseek_ready: bool,
@@ -468,6 +499,8 @@ pub(crate) type ImageText = Arc<dyn Fn(&'static str) -> String + Send + Sync>;
 
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
+
+    pub(crate) fn is_deeper(&self) -> bool { self.deeper }
 
     /// Screen-derived data must never be retried against a second provider.
     pub(crate) fn pin_window_provider(&mut self) {
@@ -1889,5 +1922,23 @@ mod tests {
         assert_eq!(state(&a), (true, Some(false), Some(crate::assistant_local::BAD_URL)));
         a.set_api(api::Engine::Local, local(Some("qwen3:4b")));
         assert_eq!(state(&a), (true, Some(true), None));
+    }
+
+    #[test]
+    fn routine_turn_effort_lowers_unconfigured_codex_and_scoped_observations_without_touching_others() {
+        assert_eq!(routine_turn_effort("openai", "default", false), Some("low"));
+        assert_eq!(routine_turn_effort("openai", "gpt-6.3-astra", false), Some("low"));
+        assert_eq!(routine_turn_effort("openai", "gpt-6.2-sol", false), None);
+        assert_eq!(routine_turn_effort("claude", "claude-sonnet-5-5", false), None);
+        assert_eq!(routine_turn_effort("claude", "claude-sonnet-5-5", true), Some("low"));
+        assert_eq!(routine_turn_effort("openai", "gpt-6.2-sol", true), Some("low"));
+        assert_eq!(scoped_observation_model("agy", "gemini-4-hydrogen-medium"), Some("gemini-4-hydrogen-low"));
+        assert_eq!(scoped_observation_model("agy", "gemini-4-hydrogen-low"), None);
+        assert_eq!(scoped_observation_model("openai", "default"), None);
+
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "agy", false);
+        assert!(!a.engine_snapshot().is_deeper());
+        assert!(a.engine_snapshot_deeper().is_deeper());
     }
 }

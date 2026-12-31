@@ -793,14 +793,14 @@ fn engine_feedback_reports_native_terminal_errors_even_without_partial_answers()
 }
 
 #[test]
-fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tools() {
+fn engine_feedback_streams_api_prose_and_closes_silent_tools() {
     use super::super::ConsoleMessage;
     let r = rig(true);
     let events = r.aether.console_events();
     let fake = Fake::new(|mcp, _, on_text| {
         mcp.names();
         mcp.call("list_workspaces", json!({}));
-        on_text("PRIVATE_DRAFT");
+        on_text("STREAMED_DRAFT");
         on_text(" continues");
         answer("Lista preparada.")
     });
@@ -808,9 +808,8 @@ fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tool
     req.engine = "anthropic-api";
     assert!(r.aether.native_turn(&req, &fake).unwrap().contains("Lista preparada."));
     let events: Vec<_> = events.try_iter().collect();
-    assert_eq!(events.iter().filter(|m| matches!(m, ConsoleMessage::Writing)).count(), 1);
     assert!(events.iter().any(|m| matches!(m, ConsoleMessage::ToolReturned { tool, ok: true, .. } if tool == "list_workspaces")));
-    assert!(!events.iter().any(|m| matches!(m, ConsoleMessage::Event(e) if matches!(e.event, AetherEvent::SayDelta { .. }))));
+    assert!(events.iter().any(|m| matches!(m, ConsoleMessage::Event(e) if matches!(&e.event, AetherEvent::SayDelta { text } if text == "STREAMED_DRAFT"))));
 }
 
 #[test]
@@ -1175,12 +1174,14 @@ fn read_only_host_lists_only_read_only_tools_and_the_effect_free_ones_and_normal
     let [normal, plan] = <[Vec<String>; 2]>::try_from(listed.lock().unwrap().clone()).unwrap();
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
-    // Inactive subsystems (Engram/purposes/ui/recall/web/image) and bare extra-only stubs are excluded in both modes.
+    // Inactive subsystems (Engram/purposes/ui/recall/web/image), dormant domain tools, and bare extra-only stubs are excluded in both modes.
     let inactive_in_rig: &[&str] = &[
         "memory_projects", "memory_context", "memory_search", "memory_observation", "memory_save",
         "purpose_read", "purpose_record", "ui_read", "conversation_recall", "web_search", "web_fetch",
         "pipeline_status", "workbench_status", "workbench_report", "pr_status", "ci_failure_log",
         "mcp_list", "mcp_describe_tool", "look_at_image",
+        "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status",
+        "mission_followups", "mission_handoff", "hidden_agents",
     ];
     for &hidden in inactive_in_rig {
         assert!(!normal.iter().any(|n| n == hidden), "inactive tool {hidden} leaked into normal tools/list");
@@ -2730,7 +2731,17 @@ fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let system = fake.seen().system;
     let expected = native_tools::turn_rules_for_capabilities(
         "claude",
-        native_tools::RuleCapabilities { read_only: false, engram: false, web: true, purposes: false, ui: false },
+        native_tools::RuleCapabilities {
+            read_only: false,
+            engram: false,
+            web: true,
+            purposes: false,
+            ui: false,
+            cloud: false,
+            worktrees: false,
+            missions_ext: false,
+            hidden_mgmt: false,
+        },
     );
     assert_eq!(system, format!("{}\n{expected}", crate::assistant::INFERENCE_MARKER));
     assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
@@ -2752,29 +2763,50 @@ fn inline_tool_schemas_runner_receives_engine_rules_and_plan_filtered_parameter_
     let normal = fake.seen();
     let expected_normal = native_tools::turn_rules_for_capabilities(
         "agy",
-        native_tools::RuleCapabilities { read_only: false, engram: false, web: true, purposes: false, ui: false },
+        native_tools::RuleCapabilities {
+            read_only: false,
+            engram: false,
+            web: true,
+            purposes: false,
+            ui: false,
+            cloud: false,
+            worktrees: false,
+            missions_ext: false,
+            hidden_mgmt: false,
+        },
     );
-    assert_eq!(normal.system, format!("{}\n{expected_normal}", crate::assistant::INFERENCE_MARKER));
+    assert!(normal.system.starts_with(&format!("{}\n{expected_normal}", crate::assistant::INFERENCE_MARKER)));
     assert!(normal.prompt.contains("Active tools: "), "keeps disclosure header");
     assert!(normal.prompt.contains("Sources: ") && normal.prompt.contains("chat_history"), "routes survive lazy schema loading");
     assert!(!normal.prompt.lines().find(|l| l.starts_with("Active tools: ")).unwrap().contains("stop_agent"),
         "the inline schema already lists each tool");
-    assert!(normal.prompt.contains("Tool schemas (required params marked *"), "appends inline schemas");
-    assert!(normal.prompt.contains("- search(folder*:str, pattern*:str") && normal.prompt.contains("- stop_agent(target:str, targets:str[])"), "{}", normal.prompt);
+    assert!(!normal.prompt.contains("Tool schemas (required params marked *"), "inline schemas are hoisted out of per-turn prompt into system");
+    assert!(normal.system.contains("Tool schemas (required params marked *"), "hoists inline schemas into system");
+    assert!(normal.system.contains("- search(folder*:str, pattern*:str") && normal.system.contains("- stop_agent(target:str, targets:str[])"), "{}", normal.system);
 
     r.aether.restrict_fixture(true);
     r.aether.say("describe el plan").unwrap();
     let plan = fake.seen();
     let expected_plan = native_tools::turn_rules_for_capabilities(
         "agy",
-        native_tools::RuleCapabilities { read_only: true, engram: false, web: false, purposes: false, ui: false },
+        native_tools::RuleCapabilities {
+            read_only: true,
+            engram: false,
+            web: false,
+            purposes: false,
+            ui: false,
+            cloud: false,
+            worktrees: false,
+            missions_ext: false,
+            hidden_mgmt: false,
+        },
     );
-    assert_eq!(plan.system, format!("{}\n{expected_plan}", crate::assistant::INFERENCE_MARKER));
-    assert!(plan.system.len() + 11_500 < normal.system.len(), "read-only access must substantially shrink system rules: {} -> {}", normal.system.len(), plan.system.len());
-    assert!(plan.prompt.contains("- search(folder*:str, pattern*:str") && !plan.prompt.contains("- stop_agent("), "read-only access removes mutating schemas");
-    assert!(!plan.prompt.contains("- ui_read(") && !plan.prompt.contains("- conversation_recall("));
+    assert!(plan.system.starts_with(&format!("{}\n{expected_plan}", crate::assistant::INFERENCE_MARKER)));
+    assert!(plan.system.len() + 7_500 < normal.system.len(), "read-only access must substantially shrink system rules + hoisted schemas: {} -> {}", normal.system.len(), plan.system.len());
+    assert!(plan.system.contains("- search(folder*:str, pattern*:str") && !plan.system.contains("- stop_agent("), "read-only access removes mutating schemas");
+    assert!(!plan.system.contains("- ui_read(") && !plan.system.contains("- conversation_recall("));
     assert!(plan.prompt.contains("Read-only service:") && !plan.prompt.contains(&READ_ONLY_TOOLS.join(", ")));
-    assert!(!plan.prompt.contains("- memory_search(") && plan.prompt.contains("- memory_status("));
+    assert!(!plan.system.contains("- memory_search(") && plan.system.contains("- memory_status("));
 }
 
 #[test]
@@ -2953,9 +2985,8 @@ fn persistent_chat_native_api_handoff_saves_only_visible_text_and_rotates_the_br
         let rows = r.memory.conversation_turns("tui", 8);
         assert_eq!(rows.len(), 2, "{id}");
         assert!(rows.iter().all(|row| !row.text.contains("hidden-") && !row.text.contains("draft-only")));
-        if id != "deepseek" {
-            assert!(!r.events().iter().any(|ev| matches!(ev, AetherEvent::SayDelta { text } if text.contains("draft-only"))));
-        }
+        assert!(r.events().iter().any(|ev| matches!(ev, AetherEvent::SayDelta { text } if text.contains("draft-only"))),
+            "{id}: direct APIs stream SayDelta visibly while saving only final text");
         let next = Arc::new(Fake::new(|_, _, _| answer("Recibido.")));
         a.set_native_runner_for(every_id(&next));
         a.assistant.set_engine("openai", false, 2).unwrap();
@@ -4444,4 +4475,193 @@ fn raised_budgets_work_across_call_based_and_turn_based_engines_with_six_call_wr
     assert!(out[..budget - 7].iter().all(|text| !text.contains("[AETHER: ")), "no wrap-up note while 7+ calls remain");
     assert!(out[budget - 7].ends_with("[AETHER: 6 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 7]);
     assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
+}
+
+#[test]
+fn direct_runner_with_needs_bridge_false_skips_bridge_and_dispatches_via_attach_host() {
+    struct DirectRunner {
+        host: Mutex<Option<Arc<dyn mcp_rpc::ToolHost + Send + Sync>>>,
+        saw_null_config: AtomicBool,
+        called_tool: AtomicBool,
+    }
+    impl NativeRunner for DirectRunner {
+        fn needs_bridge(&self) -> bool { false }
+        fn attach_host(&self, host: Arc<dyn mcp_rpc::ToolHost + Send + Sync>) {
+            *self.host.lock().unwrap() = Some(host);
+        }
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            self.saw_null_config.store(req.mcp_config.is_null(), Ordering::SeqCst);
+            let host = self.host.lock().unwrap().take().expect("direct host attached");
+            let tools = host.tools();
+            assert!(tools.iter().any(|t| t["name"] == "list_workspaces"));
+            let (out, failed) = host.call("list_workspaces", json!({}));
+            assert!(!failed && !out.is_empty(), "{out}");
+            self.called_tool.store(true, Ordering::SeqCst);
+            answer("Direct API listo.")
+        }
+    }
+    let runner = Arc::new(DirectRunner {
+        host: Mutex::new(None),
+        saw_null_config: AtomicBool::new(false),
+        called_tool: AtomicBool::new(false),
+    });
+    let dyn_runner: Arc<dyn NativeRunner> = runner.clone();
+    let (r, _) = engine_rig("anthropic-api", Arc::new(move |id| (id == "anthropic-api").then(|| dyn_runner.clone())));
+    let reply = r.aether.say("Mira mis espacios").unwrap().reply;
+    assert!(reply.contains("Direct API listo."), "{reply}");
+    assert!(runner.saw_null_config.load(Ordering::SeqCst), "must not create mcp_config when needs_bridge() is false");
+    assert!(runner.called_tool.load(Ordering::SeqCst));
+    assert!(r.memory.audit_list(20).iter().all(|e| e.action_kind != "mcp_bridge_session"),
+        "direct API turns with needs_bridge() == false must not open a bridge session");
+}
+
+#[test]
+fn warm_continuation_resumes_observed_session_and_bounds_promise_mending_while_skipping_read_only_doubtful() {
+    struct SeqRunner {
+        turns: Mutex<Vec<(Option<String>, u32, Option<String>)>>,
+        reply_first: &'static str,
+    }
+    impl NativeRunner for SeqRunner {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("saved chat must use run_chat");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let mut mcp = Mcp::open(&req.mcp_config);
+            mcp.names();
+            let mut log = self.turns.lock().unwrap();
+            let turn = log.len() + 1;
+            log.push((session.resume.clone(), req.max_turns, req.effort.map(str::to_owned)));
+            drop(log);
+            if turn == 1 {
+                let (_, failed) = mcp.call("agent_status", json!({}));
+                assert!(!failed);
+                session.observe("20202020-0011-4111-8212-223344556677");
+                answer(self.reply_first)
+            } else {
+                session.observe("20202020-0011-4111-8212-223344556677");
+                answer("OK")
+            }
+        }
+    }
+
+    // 1) Clear promise after read-only tool still runs bounded (max_turns=2, effort=low) on the SAME observed cursor.
+    let (r, _) = saved_chat();
+    r.aether.assistant.set_claude(Arc::new(Lv { model: "claude-sonnet-5-5".into(), effort: None }));
+    let _console = r.aether.console_events();
+    let clear = Arc::new(SeqRunner {
+        turns: Mutex::new(Vec::new()),
+        reply_first: "El agente sigue trabajando. En cuanto me llegue su error real, te lo paso.",
+    });
+    let runner: Arc<dyn NativeRunner> = clear.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    r.aether.say("¿por qué falló el agente?").unwrap();
+    let seen = clear.turns.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "clear promise must still run mending turn: {seen:?}");
+    assert_eq!(seen[1].0.as_deref(), Some("20202020-0011-4111-8212-223344556677"), "mending turn must resume observed warm session");
+    assert_eq!(seen[1].1, 2, "mending turn must cap max_turns to 2");
+    assert_eq!(seen[1].2.as_deref(), Some("low"), "mending turn must use low effort");
+
+    // 2) Doubtful promise on a pure read-only observation turn (read tools ran, 0 mutating calls) skips hidden mending.
+    let (r2, _) = saved_chat();
+    r2.aether.assistant.set_claude(Arc::new(Lv { model: "claude-sonnet-5-5".into(), effort: None }));
+    let _console2 = r2.aether.console_events();
+    let doubtful = Arc::new(SeqRunner {
+        turns: Mutex::new(Vec::new()),
+        reply_first: "Sigo investigando por qué falla el segundo nodo.",
+    });
+    let runner2: Arc<dyn NativeRunner> = doubtful.clone();
+    r2.aether.set_native_runner_for(Arc::new(move |_| Some(runner2.clone())));
+    r2.aether.say("¿cómo va el segundo nodo?").unwrap();
+    assert_eq!(doubtful.turns.lock().unwrap().len(), 1, "pure read-only observation turn must skip Doubtful mending");
+}
+
+#[test]
+fn adaptive_routine_effort_and_scoped_observation_slimming() {
+    struct NamedModel {
+        engine: &'static str,
+        model: String,
+        effort: Option<String>,
+    }
+    impl Provider for NamedModel {
+        fn name(&self) -> &'static str { self.engine }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            let level = crate::assistant::models::find_effort(self.engine, &self.model, effort)?;
+            Some(Arc::new(NamedModel { engine: self.engine, model: self.model.clone(), effort: Some(level.to_owned()) }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: ENVELOPE_SAY.into(), model: self.model.clone(), usage: None })
+        }
+    }
+
+    // 1) Unconfigured Codex `default` uses `low` effort on routine turns, while explicit `/effort` is preserved.
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = engine_rig("openai", every_id(&fake));
+    r.aether.assistant.set_openai(Arc::new(NamedModel { engine: "openai", model: "default".into(), effort: None }));
+    r.aether.say("hola").unwrap();
+    assert_eq!(fake.seen().effort.as_deref(), Some("low"), "unconfigured Codex default routine turn uses low effort");
+
+    r.aether.assistant.set_effort("openai", "high", 2).unwrap();
+    r.aether.say("hola otra vez").unwrap();
+    assert_eq!(fake.seen().effort.as_deref(), Some("high"), "explicit /effort must never be downgraded");
+
+    // 2) Scoped `ToolGate::Observations` uses compact grounded rules + OBSERVATION_TOOLS only,
+    //    swaps unconfigured AGY medium -> low, and leaves any saved chat cursor untouched.
+    let agy_fake = Arc::new(Fake::new(|mcp, _, _| {
+        let names = mcp.names();
+        for name in &names {
+            assert!(native_tools::OBSERVATION_TOOLS.contains(&name.as_str()), "unexpected tool in Observations gate: {name}");
+        }
+        assert!(!names.iter().any(|n| n == "start_agent" || n == "run_operation"));
+        answer("Observación lista.")
+    }));
+    let r_obs = rig_with(true, Arc::new(NamedModel { engine: "agy", model: "gemini-4-hydrogen-medium".into(), effort: None }));
+    r_obs.aether.assistant.set_engine("agy", false, 1).unwrap();
+    r_obs.aether.set_native_runner_for(every_id(&agy_fake));
+    r_obs.aether.bind_conversation("tui");
+    let t1 = r_obs.memory.insert_chat_turn("tui", "user", "saved", 1).unwrap();
+    r_obs.memory.insert_chat_turn("tui", "aether", "reply", 2).unwrap();
+    assert!(r_obs.memory.save_chat_session("tui", "agy:slot", 1, t1, "agy-saved-cursor-1").unwrap());
+
+    let snapshot = r_obs.aether.assistant.engine_snapshot();
+    let mut sources = response::Sources::default();
+    let guests = super::super::known_sessions::Guests::none();
+    let reply = r_obs.aether.native_branch(super::NativeTurn {
+        user: "¿Qué agentes están activos?",
+        original: None,
+        user_limit: 4096,
+        history: &[],
+        session_id: None,
+        engine: &snapshot,
+        profile: None,
+        world: "active agents snapshot",
+        digest: "",
+        cut: "",
+        deep: false,
+        terminals: &[],
+        results: &[],
+        omitted: false,
+        shortened: false,
+        sources: &mut sources,
+        guests: &guests,
+        continuing: false,
+        remaining_steps: &[],
+        gate: backlog::ToolGate::Observations("active agents snapshot"),
+        max_steps: MAX_STEPS,
+    }).expect("native branch applies").expect("observation succeeds");
+    assert!(reply.contains("Observación lista."), "{reply}");
+    let seen = agy_fake.seen();
+    let expected_grounded = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::grounded_rules_for("agy"));
+    assert_eq!(seen.system, expected_grounded, "Observations gate must use compact grounded rules");
+    assert_eq!(seen.model.as_deref(), Some("gemini-4-hydrogen-low"), "unconfigured AGY observation swaps medium -> low");
+    // Main chat cursor row in SQLite must remain untouched by scoped observation turn.
+    // (`delta.is_empty()` is false because the observation turn appended its own saved reply row.)
+    let next = r_obs.memory.insert_chat_turn("tui", "user", "after", 3).unwrap();
+    assert_eq!(
+        r_obs.memory.take_chat_session("tui", "agy:slot", 1, next).unwrap().map(|(id, _)| id),
+        Some("agy-saved-cursor-1".into()),
+        "scoped observation must never clobber the saved main chat cursor",
+    );
 }

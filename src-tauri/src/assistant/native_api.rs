@@ -17,7 +17,7 @@ mod tool_images;
 
 use crate::aether::images::{self, ImageInput};
 use crate::aether::mcp_bridge;
-use crate::aether::mcp_rpc::{self, PROTOCOL_VERSION, SERVER_NAME, ToolImage, ToolResult};
+use crate::aether::mcp_rpc::{self, PROTOCOL_VERSION, SERVER_NAME, ToolHost, ToolImage, ToolResult};
 use crate::aether::native_turn::{HistoryTurn, NativeAnswer, NativeRequest, NativeRunner};
 use crate::assistant::registry::{MaxTokensField, Quirks};
 use crate::assistant::{models, usage::Usage, valid_model, vision, AssistantError};
@@ -25,7 +25,7 @@ use crate::assistant_deepseek::{KeySource, SpendLog};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use stream::{Reply, ToolCall};
 
@@ -88,6 +88,9 @@ pub struct ApiNativeRunner {
     spend: Option<Arc<SpendLog>>,
     /// Told of every answered request (`Metered`): where the envelope's calls of a metered engine are counted.
     on_call: Option<CallHook>,
+    /// In-process per-turn `ToolHost` attached by `native_turn` so direct API turns dispatch tools directly
+    /// with zero `SecretFile` / `mcp_bridge` pipe / JSON-RPC overhead; falls back to `Bridge` when absent.
+    direct_host: Arc<Mutex<Option<Arc<dyn ToolHost + Send + Sync>>>>,
 }
 
 /// What a metered engine does with each answered request of a native run: its model and what the request used.
@@ -95,7 +98,16 @@ pub type CallHook = Arc<dyn Fn(&str, &Usage) + Send + Sync>;
 
 impl ApiNativeRunner {
     pub fn new(wire: Wire, key: KeySource, url: &str, model: &str, effort: Option<&str>) -> Self {
-        Self { wire, key, url: url.to_owned(), model: model.to_owned(), effort: effort.map(str::to_owned), spend: None, on_call: None }
+        Self {
+            wire,
+            key,
+            url: url.to_owned(),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+            spend: None,
+            on_call: None,
+            direct_host: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn with_spend(mut self, spend: Arc<SpendLog>) -> Self { self.spend = Some(spend); self }
@@ -136,7 +148,13 @@ impl ApiNativeRunner {
     /// The body of one request: the same model and effort rules as the provider's envelope request, plus `tools`.
     fn body(&self, model: &str, effort: Option<&str>, system: &str, tools: &[Value], messages: &[Value]) -> Value {
         let mut body = match self.wire {
-            Wire::OpenAi => crate::assistant_openai_api::responses::body(model, effort, system, tools, messages),
+            Wire::OpenAi => {
+                let mut request = crate::assistant_openai_api::responses::body(model, effort, system, tools, messages);
+                if !system.is_empty() || !tools.is_empty() {
+                    request["prompt_cache_key"] = json!(openai_prompt_cache_key(model, system));
+                }
+                request
+            }
             Wire::Anthropic => {
                 // At most four breakpoints: last tool, system, completed history
                 // (prior_messages) and the latest user block in this tool loop.
@@ -449,6 +467,82 @@ pub(crate) fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Re
 
 fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
 
+/// Deterministic routing hint for OpenAI Responses prompt caching, hashed solely from `(model, system)`
+/// so cross-turn requests with the same model and system rules land on the same cache shard without
+/// exposing user text or secrets.
+fn openai_prompt_cache_key(model: &str, system: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in model.as_bytes().iter().chain(std::iter::once(&0u8)).chain(system.as_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("aether-{hash:016x}")
+}
+
+/// Direct in-process tool host (zero IPC/JSON-RPC) or legacy pipe `Bridge` fallback for standalone callers/tests.
+enum ToolTransport {
+    Direct(Arc<dyn ToolHost + Send + Sync>),
+    Pipe(Bridge),
+}
+
+impl ToolTransport {
+    fn tools(&mut self) -> Result<Vec<Value>> {
+        match self {
+            Self::Direct(host) => Ok(host.tools()),
+            Self::Pipe(bridge) => bridge.tools(),
+        }
+    }
+
+    fn refresh_tools(&mut self, skip_ping: bool) -> Result<Option<Vec<Value>>> {
+        match self {
+            Self::Direct(host) => {
+                if host.take_list_changed() { Ok(Some(host.tools())) } else { Ok(None) }
+            }
+            Self::Pipe(bridge) => bridge.refresh_tools(skip_ping),
+        }
+    }
+
+    fn normalize_direct_result(mut result: ToolResult, allow_images: bool) -> ToolResult {
+        if !allow_images || result.is_error {
+            result.images.clear();
+        } else if result.images.len() > 1 {
+            result.images.truncate(1);
+        }
+        result
+    }
+
+    fn call(&mut self, name: &str, args: Value, allow_images: bool) -> Result<ToolResult> {
+        match self {
+            Self::Direct(host) => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.call_rich(name, args)))
+                    .map_err(|_| bridge_down())?;
+                Ok(Self::normalize_direct_result(result, allow_images))
+            }
+            Self::Pipe(bridge) => bridge.call(name, args, allow_images),
+        }
+    }
+
+    fn call_batch(&mut self, calls: &[(&str, &Value)], allow_images: bool) -> Result<Vec<ToolResult>> {
+        match self {
+            Self::Direct(host) => {
+                let results: Vec<Result<ToolResult>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = calls.iter().map(|&(name, args)| {
+                        let host = Arc::clone(host);
+                        scope.spawn(move || {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.call_rich(name, args.clone())))
+                                .map_err(|_| bridge_down())?;
+                            Ok(Self::normalize_direct_result(res, allow_images))
+                        })
+                    }).collect();
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(bridge_down()))).collect()
+                });
+                results.into_iter().collect()
+            }
+            Self::Pipe(bridge) => bridge.call_batch(calls, allow_images),
+        }
+    }
+}
+
 /// The MCP client side of the bridge: the lines the CLI would have written to the relay's stdin.
 struct Bridge { client: mcp_bridge::Client, next: u64, list_changed: bool }
 
@@ -582,6 +676,12 @@ fn sum(total: &mut Usage, more: &Usage) {
 }
 
 impl NativeRunner for ApiNativeRunner {
+    fn needs_bridge(&self) -> bool { false }
+
+    fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
+        *self.direct_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    }
+
     fn accepts_history(&self, effort: Option<&str>) -> bool {
         match self.wire {
             Wire::Anthropic | Wire::OpenAi => true,
@@ -605,12 +705,16 @@ impl NativeRunner for ApiNativeRunner {
             else if idle.expired() { Err(wire.fail("timeout")) }
             else { Ok(()) }
         };
+        let direct_host = self.direct_host.lock().unwrap_or_else(|e| e.into_inner()).take();
         check()?;
         let key = if wire.keyless() { None } else { Some(self.key().ok_or_else(|| wire.fail("no_key"))?) };
         // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.or(self.effort.as_deref()).and_then(|e| models::find_effort(wire.engine(), model, e));
-        let mut bridge = Bridge::open(&req.mcp_config, idle.remaining())?;
+        let mut transport = match direct_host {
+            Some(host) => ToolTransport::Direct(host),
+            None => ToolTransport::Pipe(Bridge::open(&req.mcp_config, idle.remaining())?),
+        };
         idle.renew();
         let mut messages = Vec::new();
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
@@ -626,9 +730,9 @@ impl NativeRunner for ApiNativeRunner {
             // Re-list only on the first step or after a read-only/catalog change (S2), avoiding
             // serializing and converting the full tool schema catalog on every loop iteration.
             if cached_tools.is_none() {
-                let listed = bridge.tools()?;
+                let listed = transport.tools()?;
                 cached_tools = Some(self.convert(&listed));
-            } else if let Some(listed) = bridge.refresh_tools(ran_tool_rpc)? {
+            } else if let Some(listed) = transport.refresh_tools(ran_tool_rpc)? {
                 cached_tools = Some(self.convert(&listed));
             }
             ran_tool_rpc = false;
@@ -707,7 +811,7 @@ impl NativeRunner for ApiNativeRunner {
                         let batch: Vec<(&str, &Value)> = reply.calls[i..end].iter()
                             .map(|c| (c.name.as_str(), c.args.as_ref().expect("checked")))
                             .collect();
-                        let batch_results = bridge.call_batch(&batch, allow_images)?;
+                        let batch_results = transport.call_batch(&batch, allow_images)?;
                         ran_tool_rpc = true;
                         idle.renew();
                         for (call, res) in reply.calls[i..end].iter().zip(batch_results) {
@@ -720,7 +824,7 @@ impl NativeRunner for ApiNativeRunner {
                 let call = &reply.calls[i];
                 let result = match &call.args {
                     Some(args) => {
-                        let out = bridge.call(&call.name, args.clone(), allow_images);
+                        let out = transport.call(&call.name, args.clone(), allow_images);
                         ran_tool_rpc = true;
                         out
                     }

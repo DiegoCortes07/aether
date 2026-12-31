@@ -26,6 +26,7 @@ impl Aether {
     /// system rules (`native_branch`) and provider cursor scoping (`chat_binding`).
     pub(super) fn rule_capabilities(&self) -> super::native_tools::RuleCapabilities {
         let read_only = self.read_only_host();
+        let (cloud, worktrees, missions_ext, hidden_mgmt) = self.domain_capabilities();
         super::native_tools::RuleCapabilities {
             read_only,
             engram: self.memory_client.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
@@ -34,6 +35,10 @@ impl Aether {
                 && crate::web_research::settings::load().mode != crate::web_research::settings::Mode::Local,
             purposes: self.thread.portable.has_purpose_access(),
             ui: self.ui_bridge.is_active(),
+            cloud,
+            worktrees,
+            missions_ext,
+            hidden_mgmt,
         }
     }
 
@@ -42,9 +47,10 @@ impl Aether {
     pub(super) fn chat_binding(
         &self, provider: &str, model: &str, profile: Option<&str>,
     ) -> Option<ChatBinding> {
-        self.chat_binding_with_caps(provider, model, profile, self.rule_capabilities())
+        self.chat_binding_for(provider, model, profile, self.rule_capabilities(), None, None, 0)
     }
 
+    #[cfg(test)]
     fn chat_binding_with_caps(
         &self,
         provider: &str,
@@ -52,6 +58,22 @@ impl Aether {
         profile: Option<&str>,
         caps: super::native_tools::RuleCapabilities,
     ) -> Option<ChatBinding> {
+        self.chat_binding_for(provider, model, profile, caps, None, None, 0)
+    }
+
+    /// Compute the deterministic `(conversation, memory, turn, before, scope, slot, meter_scope)`
+    /// envelope for a chat binding, factoring in capability flags, optional canonical console folder
+    /// + console rules hash, and any hoisted extra system content (such as AGY inline tool schemas).
+    fn binding_envelope(
+        &self,
+        provider: &str,
+        model: &str,
+        profile: Option<&str>,
+        caps: super::native_tools::RuleCapabilities,
+        console_folder: Option<&std::path::Path>,
+        console_rules_hash: Option<u64>,
+        extra_system_hash: u64,
+    ) -> Option<(String, Arc<Memory>, i64, i64, i64, String, u64)> {
         if !matches!(provider, "openai" | "claude" | "agy" | "opencode") { return None; }
         let conversation = self.conversation_key()?;
         let memory = self.assistant.memory()?;
@@ -78,18 +100,46 @@ impl Aether {
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
         (profile, destination, std::env::current_dir().ok()?,
-            (caps.read_only, caps.engram, caps.web, caps.purposes, caps.ui),
+            caps.slot_tag(),
             self.turn_edits_frozen(),
-            shared_rules_hash()).hash(&mut fingerprint);
-        // A model switch keeps other compatible cursors. A changed authority
-        // invalidates every parked variant, including a model we just left.
+            shared_rules_hash(),
+            console_folder.map(|p| p.to_string_lossy().into_owned())).hash(&mut fingerprint);
+        // A model switch keeps other compatible cursors. A changed authority or console
+        // folder invalidates every parked variant, isolating console and plain turns strictly.
         let scope = fingerprint.finish() as i64;
-        // Include a deterministic hash of the active engine's capability-gated turn rules in the slot
-        // fingerprint so any rule change forces a fresh CLI thread instead of reusing a stale one,
-        // while keeping `scope` identical across providers so parked cross-provider cursors survive switches.
-        let (slot, mut fingerprint) = slot_for(fingerprint, provider, model, engine_rules_hash(provider, caps));
+        // Include a deterministic hash of the active engine's capability-gated rules (or console
+        // rules) and any hoisted system schemas in the slot fingerprint so any rule/schema change
+        // forces a fresh CLI thread instead of reusing a stale one, while keeping `scope` identical
+        // across providers so parked cross-provider cursors survive switches.
+        let rules_hash = console_rules_hash.unwrap_or_else(|| engine_rules_hash(provider, caps));
+        let (slot, mut fingerprint) = slot_for(
+            fingerprint,
+            provider,
+            model,
+            rules_hash,
+            console_folder.is_some(),
+            extra_system_hash,
+        );
         // A turn nobody wrote has no line of its own: the session is given all that was said since it last answered.
         let before = self.waits.boundary().unwrap_or(turn);
+        conversation.hash(&mut fingerprint);
+        let meter_scope = fingerprint.finish();
+        Some((conversation, memory, turn, before, scope, slot, meter_scope))
+    }
+
+    pub(super) fn chat_binding_for(
+        &self,
+        provider: &str,
+        model: &str,
+        profile: Option<&str>,
+        caps: super::native_tools::RuleCapabilities,
+        console_folder: Option<&std::path::Path>,
+        console_rules_hash: Option<u64>,
+        extra_system_hash: u64,
+    ) -> Option<ChatBinding> {
+        let (conversation, memory, turn, before, scope, slot, meter_scope) = self.binding_envelope(
+            provider, model, profile, caps, console_folder, console_rules_hash, extra_system_hash,
+        )?;
         let previous = memory.take_chat_session_delta(
             &conversation, &slot, scope, turn, before, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
@@ -111,14 +161,49 @@ impl Aether {
             return None;
         };
         let mut session = NativeSession::new(resume);
-        conversation.hash(&mut fingerprint);
-        session.meter_scope = fingerprint.finish();
+        session.console_resumable = console_folder.is_some();
+        session.meter_scope = meter_scope;
         Some(ChatBinding {
             lease,
             memory, conversation, provider: provider.to_owned(), slot, scope, turn, before, claimed_cursor,
             session: Arc::new(session),
         })
     }
+
+    /// Re-binds an already-observed provider session cursor for a same-turn continuation
+    /// (`Again::Steps`, `Again::Search`, `Again::Promise`) without consuming or deleting the
+    /// persisted cursor row in SQLite.
+    pub(super) fn chat_binding_continuation(
+        &self,
+        provider: &str,
+        model: &str,
+        profile: Option<&str>,
+        caps: super::native_tools::RuleCapabilities,
+        extra_system_hash: u64,
+        resume_id: &str,
+    ) -> Option<ChatBinding> {
+        if !valid_for(provider, resume_id) { return None; }
+        let (conversation, memory, turn, before, scope, slot, meter_scope) = self.binding_envelope(
+            provider, model, profile, caps, None, None, extra_system_hash,
+        )?;
+        let lease = self.thread.leases.checkout(
+            super::lease::Key { chat: conversation.clone(), provider: slot.clone(), scope },
+            Some(resume_id),
+            std::time::Instant::now(),
+        )?;
+        let mut session = NativeSession::new(Some(resume_id.to_owned()));
+        session.meter_scope = meter_scope;
+        Some(ChatBinding {
+            lease,
+            memory, conversation, provider: provider.to_owned(), slot, scope, turn, before, claimed_cursor: None,
+            session: Arc::new(session),
+        })
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash so rule and schema fingerprints stay stable across builds.
+pub(super) fn hash_text(text: &str) -> u64 {
+    fnv1a_64(text.as_bytes())
 }
 
 /// Deterministic 64-bit FNV-1a hash so rule fingerprints stay stable across builds.
@@ -145,16 +230,10 @@ fn shared_rules_hash() -> u64 {
     })
 }
 
-const fn cap_index(caps: super::native_tools::RuleCapabilities) -> usize {
-    (caps.read_only as usize)
-        | ((caps.engram as usize) << 1)
-        | ((caps.web as usize) << 2)
-        | ((caps.purposes as usize) << 3)
-        | ((caps.ui as usize) << 4)
-}
-
 fn engine_rules_hash(provider: &str, caps: super::native_tools::RuleCapabilities) -> u64 {
-    static CACHE: [[OnceLock<u64>; 32]; 5] = [const { [const { OnceLock::new() }; 32] }; 5];
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<(usize, String), u64>>> = OnceLock::new();
     let engine_idx = match provider {
         "claude" => 0,
         "agy" => 1,
@@ -162,16 +241,28 @@ fn engine_rules_hash(provider: &str, caps: super::native_tools::RuleCapabilities
         "openai" => 3,
         _ => 4,
     };
-    *CACHE[engine_idx][cap_index(caps)].get_or_init(|| {
-        fnv1a_64(super::native_tools::turn_rules_for_capabilities(provider, caps).as_bytes())
-    })
+    let key = (engine_idx, caps.slot_tag());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hash) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hash;
+    }
+    let computed = fnv1a_64(super::native_tools::turn_rules_for_capabilities(provider, caps).as_bytes());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, computed);
+    computed
 }
 
 fn slot_for(
-    mut fingerprint: DefaultHasher, provider: &str, model: &str, rules_hash: u64,
+    mut fingerprint: DefaultHasher,
+    provider: &str,
+    model: &str,
+    rules_hash: u64,
+    console: bool,
+    extra_system_hash: u64,
 ) -> (String, DefaultHasher) {
     model.hash(&mut fingerprint);
     rules_hash.hash(&mut fingerprint);
+    if console { "console".hash(&mut fingerprint); }
+    if extra_system_hash != 0 { extra_system_hash.hash(&mut fingerprint); }
     // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
     if provider == "opencode" { "acp".hash(&mut fingerprint); }
     let slot = format!("{provider}:{:016x}", fingerprint.finish());
@@ -247,9 +338,9 @@ impl ChatBinding {
     }
 
     pub(super) fn completed(&self) {
-        // A CLI in a user-granted directory must never become a cursor of
-        // the regular MCP-only session, not even for the very next turn.
-        if self.session.console.is_some() { return; }
+        // A CLI in a user-granted directory may only persist a cursor when the binding
+        // was explicitly scoped to that canonical console folder and console rules.
+        if self.session.console.is_some() && !self.session.console_resumable { return; }
         if let Some(id) = self.session.observed().filter(|id| valid_for(&self.provider, id)) {
             // Caching is best effort; a failed save only costs the next turn its cursor.
             let _ = self.memory.save_chat_session(&self.conversation, &self.slot, self.scope, self.turn, &id);
@@ -397,9 +488,9 @@ mod tests {
 
         let mut base_fp = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&42u64, &mut base_fp);
-        let (slot_a, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
-        let (slot_b, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1);
-        let (slot_changed, _) = super::slot_for(base_fp, "openai", "gpt-5.4", h_changed);
+        let (slot_a, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1, false, 0);
+        let (slot_b, _) = super::slot_for(base_fp.clone(), "openai", "gpt-5.4", h1, false, 0);
+        let (slot_changed, _) = super::slot_for(base_fp, "openai", "gpt-5.4", h_changed, false, 0);
         assert_eq!(slot_a, slot_b);
         assert_ne!(slot_a, slot_changed, "changed turn_rules_str must produce a distinct slot");
 
@@ -463,6 +554,7 @@ mod tests {
                     web: (bits & 4) != 0,
                     purposes: (bits & 8) != 0,
                     ui: (bits & 16) != 0,
+                    ..RuleCapabilities::all()
                 };
                 let expected = super::fnv1a_64(turn_rules_for_capabilities(provider, caps).as_bytes());
                 assert_eq!(super::engine_rules_hash(provider, caps), expected, "{provider} {caps:?}");
@@ -562,6 +654,10 @@ mod tests {
                 ("web", RuleCapabilities { web: !base.web, ..base }),
                 ("purposes", RuleCapabilities { purposes: !base.purposes, ..base }),
                 ("ui", RuleCapabilities { ui: !base.ui, ..base }),
+                ("cloud", RuleCapabilities { cloud: !base.cloud, ..base }),
+                ("worktrees", RuleCapabilities { worktrees: !base.worktrees, ..base }),
+                ("missions_ext", RuleCapabilities { missions_ext: !base.missions_ext, ..base }),
+                ("hidden_mgmt", RuleCapabilities { hidden_mgmt: !base.hidden_mgmt, ..base }),
             ] {
                 let t_seed = memory.insert_chat_turn("tui", "user", &format!("seed {label}"), ts).unwrap();
                 ts += 1;
@@ -752,6 +848,113 @@ mod tests {
         assert_ne!(b_plan.slot, purposes_codex_slot);
         assert!(b_plan.session.resume.is_none());
         drop(b_plan);
+    }
+
+    #[test]
+    fn console_scoped_binding_resumes_same_folder_and_isolates_other_folders_and_plain_turns() {
+        use crate::aether::native_console::Access;
+        use crate::aether::native_tools::RuleCapabilities;
+        use crate::aether::workspace::SystemRunner;
+        use crate::aether::{Aether, AetherEvent};
+        use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+        use crate::monitor::Monitor;
+        use crate::persistence::Memory;
+        use crate::store::EventStore;
+        use std::path::Path;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+
+        struct Stub;
+        impl Provider for Stub {
+            fn name(&self) -> &'static str { "claude" }
+            fn model(&self) -> String { "claude-opus-4-6".into() }
+            fn readiness(&self) -> Result<(), String> { Ok(()) }
+            fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+        }
+
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(8)), Arc::new(Stub), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        let aether = Aether::with(
+            assistant,
+            Arc::new(Monitor::new(Arc::new(|_| {}))),
+            Arc::new(|_: &AetherEvent| {}),
+            Arc::new(SystemRunner),
+            Duration::from_secs(1),
+        );
+        aether.bind_conversation("tui");
+
+        let caps = RuleCapabilities::all();
+        let folder_a = Path::new("C:/repos/alpha");
+        let folder_b = Path::new("C:/repos/beta");
+        let rules_a = super::hash_text("console rules alpha");
+        let rules_b = super::hash_text("console rules beta");
+        let sid_a = uuid::Uuid::new_v4().to_string();
+
+        // Turn 1 in console folder A saves its scoped cursor.
+        let t1 = memory.insert_chat_turn("tui", "user", "t1", 10).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t1);
+        let mut b1 = aether.chat_binding_for("claude", "claude-sonnet-5-5", None, caps, Some(folder_a), Some(rules_a), 0).unwrap();
+        assert!(b1.session.console_resumable);
+        assert!(b1.session.resume.is_none());
+        Arc::get_mut(&mut b1.session).unwrap().console = Some(Access::fixture(folder_a.to_path_buf(), true));
+        b1.dispatch();
+        b1.session.observe(&sid_a);
+        memory.insert_chat_turn("tui", "aether", "r1", 11).unwrap();
+        b1.completed();
+        drop(b1);
+
+        // Turn 2 in same console folder A resumes the saved cursor.
+        let t2 = memory.insert_chat_turn("tui", "user", "t2", 20).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t2);
+        let mut b2 = aether.chat_binding_for("claude", "claude-sonnet-5-5", None, caps, Some(folder_a), Some(rules_a), 0).unwrap();
+        assert_eq!(b2.session.resume.as_deref(), Some(sid_a.as_str()));
+        b2.dispatch();
+        b2.session.observe(&sid_a);
+        memory.insert_chat_turn("tui", "aether", "r2", 21).unwrap();
+        b2.completed();
+        drop(b2);
+
+        // Turn 3 in console folder B must NOT inherit folder A's cursor.
+        let t3 = memory.insert_chat_turn("tui", "user", "t3", 30).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t3);
+        let b3 = aether.chat_binding_for("claude", "claude-sonnet-5-5", None, caps, Some(folder_b), Some(rules_b), 0).unwrap();
+        assert!(b3.session.resume.is_none(), "different console folder must invalidate prior cursor");
+        drop(b3);
+
+        // Re-seed folder A and verify a plain (non-console) turn never inherits it.
+        let t4 = memory.insert_chat_turn("tui", "user", "t4", 40).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t4);
+        let mut b4 = aether.chat_binding_for("claude", "claude-sonnet-5-5", None, caps, Some(folder_a), Some(rules_a), 0).unwrap();
+        b4.dispatch();
+        b4.session.observe(&sid_a);
+        memory.insert_chat_turn("tui", "aether", "r4", 41).unwrap();
+        b4.completed();
+        drop(b4);
+
+        let t5 = memory.insert_chat_turn("tui", "user", "t5", 50).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t5);
+        let b5 = aether.chat_binding_for("claude", "claude-sonnet-5-5", None, caps, None, None, 0).unwrap();
+        assert!(!b5.session.console_resumable);
+        assert!(b5.session.resume.is_none(), "plain non-console turn must never reuse console cursor");
+        drop(b5);
+
+        // Extra system hash (hoisted AGY schemas) invalidates cursor when schemas change.
+        let agy_id = "agy-hoist-session-1";
+        let t6 = memory.insert_chat_turn("tui", "user", "t6", 60).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t6);
+        let mut b6 = aether.chat_binding_for("agy", "gemini-4-hydrogen-medium", None, caps, None, None, super::hash_text("schemas-v1")).unwrap();
+        b6.dispatch();
+        b6.session.observe(agy_id);
+        memory.insert_chat_turn("tui", "aether", "r6", 61).unwrap();
+        b6.completed();
+        drop(b6);
+
+        let t7 = memory.insert_chat_turn("tui", "user", "t7", 70).unwrap();
+        *aether.current_turn_id.lock().unwrap() = Some(t7);
+        let b7 = aether.chat_binding_for("agy", "gemini-4-hydrogen-medium", None, caps, None, None, super::hash_text("schemas-v2")).unwrap();
+        assert!(b7.session.resume.is_none(), "changed extra_system_hash must invalidate AGY cursor");
+        drop(b7);
     }
 
 }

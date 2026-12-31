@@ -2704,7 +2704,7 @@ const PANE_TICK: Duration = Duration::from_millis(30);
 
 /// A running turn can deliver progress or a question between spinner frames. Check just its queue,
 /// without advancing the animation, polling the radar or redrawing an unchanged screen.
-const TURN_POLL: Duration = Duration::from_millis(25);
+const TURN_POLL: Duration = Duration::from_millis(10);
 
 /// How often the answer of an open file picker (`attachments::dialog`) is looked for.
 const PICKER_POLL: Duration = Duration::from_millis(100);
@@ -3065,7 +3065,7 @@ where
                 let moving = panel.as_ref().is_some_and(Panel::moving);
                 let until_frame = if moving { board.motion.until_next() } else { None };
                 let until_update = if panel.as_ref().is_some_and(Panel::busy) {
-                    until_frame.map(|wait| wait.min(TURN_POLL))
+                    Some(until_frame.map_or(TURN_POLL, |wait| wait.min(TURN_POLL)))
                 } else {
                     until_frame
                 };

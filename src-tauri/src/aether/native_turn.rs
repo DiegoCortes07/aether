@@ -162,6 +162,9 @@ pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model
 /// (including an independent review) must never attach to an ambient CLI conversation.
 pub struct NativeSession {
     pub(crate) console: Option<Arc<super::native_console::Access>>,
+    /// True only when this session's `ChatBinding` explicitly hashed the canonical console folder
+    /// and console rules into its `(slot, scope)`, permitting safe per-folder cursor persistence.
+    pub(crate) console_resumable: bool,
     pub(crate) resume: Option<String>,
     pub(crate) meter_scope: u64,
     pub(crate) timing: Mutex<Option<super::latency::NativeTiming>>,
@@ -173,7 +176,7 @@ pub struct NativeSession {
 
 impl NativeSession {
     pub(crate) fn new(resume: Option<String>) -> Self {
-        Self { resume, console: None, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+        Self { resume, console: None, console_resumable: false, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
     }
 
     /// Only transport control frames may report identity, never assistant/tool text.
@@ -224,8 +227,13 @@ pub(crate) trait NativeRunner: Send + Sync {
     /// check before it sends the question; the host checks it again after the answer.
     fn watch_listing(&self, _listed: &Arc<AtomicBool>) {}
 
-    /// Optional per-turn tool host for warm ACP workers that keep a single persistent MCP bridge relay alive across turns.
+    /// Optional per-turn tool host for warm ACP workers that keep a single persistent MCP bridge relay alive across turns,
+    /// and for direct API runners that dispatch tools in-process without spawning `mcp_bridge`.
     fn attach_host(&self, _host: Arc<dyn mcp_rpc::ToolHost + Send + Sync>) {}
+
+    /// Whether this runner requires a per-turn `mcp_bridge` pipe and secret handoff file.
+    /// Direct API runners return `false` and use `attach_host` directly.
+    fn needs_bridge(&self) -> bool { true }
 
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
@@ -386,6 +394,9 @@ struct ToolLog {
 struct TurnTools {
     draft: Arc<Mutex<Draft>>,
     stream_visible: bool,
+    /// Whether streamed pre-tool prose may be promoted into a confirmation card (`BeforeAsk`).
+    /// Direct API engines stream `SayDelta` live for low TTFT while keeping pre-question drafts out of confirmation cards.
+    promote_before_ask: bool,
     idle: IdleClock,
     window: Option<super::computer::Access>,
     ticket: Option<super::lease::Ticket>,
@@ -451,7 +462,7 @@ struct TurnTools {
 
 impl TurnTools {
     fn before_ask(&self) -> Option<BeforeAsk> {
-        (self.stream_visible && self.delegation_only.is_none()).then(|| BeforeAsk::Stream(self.draft.clone()))
+        (self.promote_before_ask && self.delegation_only.is_none()).then(|| BeforeAsk::Stream(self.draft.clone()))
     }
 
     fn effect_free_tools() -> Vec<Value> {
@@ -784,8 +795,13 @@ impl TurnTools {
     }
 
     fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>, skipped: &mut bool) -> (String, bool) {
-        if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_)) && !self.gate.advertises(name) {
-            return ("refused: Solo se permiten lecturas de las fuentes solicitadas.".into(), true);
+        if matches!(self.gate, backlog::OwnedToolGate::LocalSources(_) | backlog::OwnedToolGate::Observations) && !self.gate.advertises(name) {
+            let msg = if matches!(self.gate, backlog::OwnedToolGate::Observations) {
+                "refused: Solo se permiten lecturas de observación en este turno."
+            } else {
+                "refused: Solo se permiten lecturas de las fuentes solicitadas."
+            };
+            return (msg.into(), true);
         }
         if !matches!(name, ASK_USER | PROPOSE_TASKS) && !self.questions.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return (questionnaire::WAITS.to_owned(), false);
@@ -954,6 +970,7 @@ enum NativeOutcome {
         sources: response::Sources,
         committed: Vec<String>,
         sent_on: Option<usize>,
+        carry_session: Option<String>,
         why: Again,
     },
 }
@@ -1007,20 +1024,27 @@ impl Aether {
         let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return NativeOutcome::Done(Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into()))) };
-        // Only a CLI starts the relay: the API engines speak to the bridge from this process and need no file on disk.
-        let spawns_relay = crate::assistant::registry::get(input.engine).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli);
-        let exe = match bridge_exe() {
-            Ok(exe) => exe,
-            Err(e) => return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))),
-        };
-        // Said before the CLI starts: it would only answer that the server «failed», a second later and without a reason.
-        if spawns_relay && !exe.is_file() {
-            return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo de {}: {}. Recompila aether-tui y reinicia AETHER; mientras tanto puedes usar un motor por API con /provider.", engine_label(input.engine), missing_exe(&exe)))));
-        }
-        let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
-        let secret = match mcp_bridge::SecretFile::create(&token) {
-            Ok(secret) => secret,
-            Err(_) => return NativeOutcome::Done(Err(unavailable("No pude preparar el secreto privado del puente MCP; no se inició el proveedor.".into()))),
+        let needs_bridge = runner.needs_bridge();
+        // Only a CLI starts the relay: the API engines speak to the host in-process and need no bridge pipe or secret file.
+        let spawns_relay = needs_bridge
+            && crate::assistant::registry::get(input.engine).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli);
+        let bridge_setup = if needs_bridge {
+            let exe = match bridge_exe() {
+                Ok(exe) => exe,
+                Err(e) => return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))),
+            };
+            // Said before the CLI starts: it would only answer that the server «failed», a second later and without a reason.
+            if spawns_relay && !exe.is_file() {
+                return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo de {}: {}. Recompila aether-tui y reinicia AETHER; mientras tanto puedes usar un motor por API con /provider.", engine_label(input.engine), missing_exe(&exe)))));
+            }
+            let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+            let secret = match mcp_bridge::SecretFile::create(&token) {
+                Ok(secret) => secret,
+                Err(_) => return NativeOutcome::Done(Err(unavailable("No pude preparar el secreto privado del puente MCP; no se inició el proveedor.".into()))),
+            };
+            Some((exe, label, token, secret))
+        } else {
+            None
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let initial_plan = if !input.remaining_steps.is_empty() {
@@ -1037,9 +1061,10 @@ impl Aether {
         let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
-            stream_visible: input.save_transcript && input.mending.is_none() && crate::assistant::api::Engine::from_id(input.engine).is_none(),
+            stream_visible: input.save_transcript && input.mending.is_none(),
+            promote_before_ask: input.save_transcript && input.mending.is_none() && crate::assistant::api::Engine::from_id(input.engine).is_none(),
             idle: idle_timeout.into(),
-            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
+            window: if matches!(input.gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_) | backlog::OwnedToolGate::Observations) { None }
                 else { self.computer_access(input.engine, input.model.unwrap_or_default()) },
             ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
@@ -1081,21 +1106,36 @@ impl Aether {
                     && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
             }),
         });
-        let bridge_stop = Arc::new(AtomicBool::new(false));
         let reach = Arc::new(mcp_bridge::Reach::default());
-        let bridge = match mcp_bridge::serve_watched(&label, &token, host.clone(), bridge_stop.clone(), reach.clone()) {
-            Ok(bridge) => bridge,
-            Err(e) => {
-                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
-                return NativeOutcome::Done(Err(unavailable(format!("No pude abrir el puente MCP para el turno nativo: {e}. Comprueba permisos locales o reinicia AETHER e inténtalo de nuevo."))));
-            }
-        };
-        // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
-        if let Some(memory) = self.assistant.memory() {
-            if memory.audit_bridge_session(input.engine, input.model.unwrap_or(""), &token, crate::collector::now_ms()).is_err() {
-                self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
-            }
+        struct ActiveBridge {
+            exe: PathBuf,
+            label: String,
+            _secret: mcp_bridge::SecretFile,
+            stop: Arc<AtomicBool>,
+            thread: std::thread::JoinHandle<()>,
         }
+        let (mcp_config, active_bridge) = match bridge_setup {
+            Some((exe, label, token, secret)) => {
+                let bridge_stop = Arc::new(AtomicBool::new(false));
+                let bridge = match mcp_bridge::serve_watched(&label, &token, host.clone(), bridge_stop.clone(), reach.clone()) {
+                    Ok(bridge) => bridge,
+                    Err(e) => {
+                        *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
+                        return NativeOutcome::Done(Err(unavailable(format!("No pude abrir el puente MCP para el turno nativo: {e}. Comprueba permisos locales o reinicia AETHER e inténtalo de nuevo."))));
+                    }
+                };
+                // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
+                if let Some(memory) = self.assistant.memory() {
+                    if memory.audit_bridge_session(input.engine, input.model.unwrap_or(""), &token, crate::collector::now_ms()).is_err() {
+                        self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
+                    }
+                }
+                let cfg = mcp_bridge::mcp_config(&exe, &label, secret.path());
+                (cfg, Some(ActiveBridge { exe, label, _secret: secret, stop: bridge_stop, thread: bridge }))
+            }
+            None => (Value::Null, None),
+        };
+        let bridge_exe_path = active_bridge.as_ref().map(|b| b.exe.clone());
         let model_step = |n: u32| EngineStep::Model(n as usize, max_turns as usize);
         let report = |n| {
             // Step one is already visible while the provider starts up.
@@ -1104,7 +1144,7 @@ impl Aether {
         let request = NativeRequest {
             system: input.system,
             prompt: input.prompt,
-            mcp_config: mcp_bridge::mcp_config(&exe, &label, secret.path()),
+            mcp_config,
             max_turns,
             on_step: &report,
             idle: host.idle.clone(),
@@ -1130,14 +1170,19 @@ impl Aether {
                 draft.push_str(text);
                 first
             };
+            // Drop `input.draft` lock before emitting UI/console events so listeners cannot contend on `Draft`.
+            let mut emit_delta = false;
             input.draft.lock().unwrap_or_else(|e| e.into_inner()).stream(text, || {
+                emit_delta = true;
+            });
+            if emit_delta {
                 if first_words { self.latency.first_text(); }
                 if host.stream_visible {
                     self.emit(AetherEvent::SayDelta { text: text.to_owned() });
                 } else if input.save_transcript && first_words && input.mending.is_none() {
                     self.emit_console_block(|| ConsoleMessage::Writing);
                 }
-            });
+            }
         };
         runner.watch_listing(&host.listed);
         runner.attach_host(host.clone());
@@ -1192,9 +1237,17 @@ impl Aether {
             if !current_lease { chat.session.invalidate(); }
             chat.lease.ticket.revoke();
         }
-        bridge_stop.store(true, Ordering::SeqCst);
-        mcp_bridge::wake(&label);
-        let _ = bridge.join();
+        if let Some(active) = active_bridge {
+            active.stop.store(true, Ordering::SeqCst);
+            mcp_bridge::wake(&active.label);
+            let _ = active.thread.join();
+        }
+        // Observed non-console session id eligible for warm same-turn continuations.
+        let carry_session = if current_lease && console.is_none() {
+            binding.and_then(|chat| chat.session.observed())
+        } else {
+            None
+        };
         // Provider calls do not pass through the MCP counter. Once one was
         // attempted, a transport error must never silently replay the turn.
         let native_used = console.as_ref().is_some_and(|access| access.used());
@@ -1470,7 +1523,7 @@ impl Aether {
                 report_stop(TurnStopReason::BridgeUnavailable);
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas{}). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine),
-                    if spawns_relay { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
+                    if spawns_relay { bridge_exe_path.as_deref().map_or_else(String::new, |exe| format!("; {}", bridge_cause(exe, &reach))) } else { String::new() }))))
             }
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
@@ -1507,6 +1560,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: if owed { Some(agents_left) } else { input.sent_on },
+                        carry_session,
                         why: Again::Steps,
                     };
                 }
@@ -1534,6 +1588,7 @@ impl Aether {
                         sources,
                         committed,
                         sent_on: input.sent_on,
+                        carry_session,
                         why: Again::Search,
                     };
                 }
@@ -1609,8 +1664,16 @@ impl Aether {
                 // clearly promises again, the answer itself says how it is. What it says it will do once the user picks an
                 // option promises nothing yet.
                 let unkept = promise.filter(|_| closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said));
-                let mend = unkept.filter(|_| !native_used && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
-                    && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal));
+                // Pure read-only observation turns (read tools ran, zero mutating actions/launches)
+                // never warrant a hidden mending turn for a merely Doubtful phrase.
+                let pure_read_only_obs = host.calls.load(Ordering::SeqCst) > 0
+                    && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty()
+                    && launches.is_empty();
+                let mend = unkept.filter(|sure| {
+                    !(*sure == super::promises::Promise::Doubtful && pure_read_only_obs)
+                        && !native_used && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                        && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal)
+                });
                 if mend.is_none() && unkept == Some(super::promises::Promise::Clear) { said = format!("{said}\n\n{}", super::promises::note(self.server_up())); }
                 let text = if let Some(reason) = closing {
                     let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
@@ -1660,6 +1723,7 @@ impl Aether {
                         sources: Default::default(),
                         committed,
                         sent_on: input.sent_on,
+                        carry_session,
                         why: Again::Promise(sure),
                     };
                 }
@@ -1749,7 +1813,9 @@ impl Aether {
                 let detail = format!(
                     "{}{}",
                     e.message.trim_end_matches('.'),
-                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }
+                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) {
+                        bridge_exe_path.as_deref().map_or_else(String::new, |exe| format!("; {}", bridge_cause(exe, &reach)))
+                    } else { String::new() }
                 );
                 let message = if input.continuing {
                     format!("La continuación del turno nativo de {label} falló antes de hacer nuevas llamadas a herramientas de AETHER: {detail}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.")
@@ -1964,7 +2030,15 @@ fn engine_label(id: &str) -> &'static str {
 }
 
 /// A native runner the turn can use, with the model and effort it asks for.
-pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>, model: String, effort: Option<String>, meter: Option<Arc<dyn crate::assistant::Provider>> }
+pub(super) struct NativeEngine {
+    id: &'static str,
+    runner: Arc<dyn NativeRunner>,
+    model: String,
+    effort: Option<String>,
+    saved_effort_explicit: bool,
+    saved_model_explicit: bool,
+    meter: Option<Arc<dyn crate::assistant::Provider>>,
+}
 
 /// The part of the turn's loop state a native turn is built from (everything is what the first envelope step would use).
 pub(super) struct NativeTurn<'a> {
@@ -2046,38 +2120,75 @@ impl Aether {
         // What the turn's own snapshot provider carries is what the envelope sends on this turn (a file review's snapshot
         // thinks one effort level deeper); without one, the saved choices.
         let saved_effort = self.assistant.memory().and_then(|m| m.engine_efforts().remove(id));
+        let saved_effort_explicit = saved_effort.is_some();
+        let saved_model_explicit = self.assistant.memory().and_then(|m| m.engine_models().remove(id)).is_some()
+            || self.conversation_key().is_some_and(|chat| {
+                self.thread.chat_models(Some(&chat)).iter().any(|(engine, _)| engine == id)
+            });
         let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
         let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
         // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
         let meter = provider.filter(|_| crate::assistant::registry::get(id).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli));
-        Some(NativeEngine { id, runner, model, effort, meter })
+        Some(NativeEngine { id, runner, model, effort, saved_effort_explicit, saved_model_explicit, meter })
     }
 
     /// The native turn, when it applies and its engine has native tools. `None` means the turn goes on exactly as it
     /// would have without it: the envelope loop, with the inputs it was given.
     pub(super) fn native_branch(&self, t: NativeTurn<'_>) -> Option<Result<String, AssistantError>> {
         let native = self.native_engine(t.engine)?;
-        let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
-        // The tool lines of these sections become the tool list; the prose stays in the message.
-        let image_guide = self.image_prompt(t.engine, native.id, &native.model);
-        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
-            super::cloud_guide::prompt_for(t.user).to_owned(), self.cloud_machine_prompt(t.user).to_owned(), self.local_checks.guide(t.original).to_owned(),
-            image_guide.to_owned()];
-        // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
-        let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);
-        let autonomy = native_tools::strip_catalog_lines(&autonomy);
-        let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
+        let is_observation = matches!(t.gate, backlog::ToolGate::Observations(_));
+        let (catalogs, autonomy, prose, image_guide) = if is_observation {
+            (String::new(), String::new(), String::new(), "")
+        } else {
+            let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
+            // The tool lines of these sections become the tool list; the prose stays in the message.
+            let image_guide = self.image_prompt(t.engine, native.id, &native.model);
+            let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
+                super::cloud_guide::prompt_for(t.user).to_owned(), self.cloud_machine_prompt(t.user).to_owned(), self.local_checks.guide(t.original).to_owned(),
+                image_guide.to_owned()];
+            // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
+            let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);
+            let autonomy = native_tools::strip_catalog_lines(&autonomy);
+            let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
+            (catalogs, autonomy, prose, image_guide)
+        };
+        let turn_model: std::borrow::Cow<'_, str> = if is_observation && !native.saved_model_explicit && !t.deep && !t.engine.is_deeper() {
+            crate::assistant::engine::scoped_observation_model(native.id, &native.model)
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Borrowed(&native.model))
+        } else {
+            std::borrow::Cow::Borrowed(&native.model)
+        };
+        let turn_effort: Option<&str> = if !native.saved_effort_explicit && !t.deep && !t.engine.is_deeper() {
+            if is_observation {
+                crate::assistant::engine::routine_turn_effort(native.id, &turn_model, true)
+                    .or(native.effort.as_deref())
+            } else {
+                native.effort.as_deref()
+                    .or_else(|| crate::assistant::engine::routine_turn_effort(native.id, &turn_model, false))
+            }
+        } else {
+            native.effort.as_deref()
+        };
         let limit = t.engine.input_limit(None);
-        let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
+        let budget = context::Budget::for_model(limit, native.id, &turn_model, catalogs.len())
             .with_persistent_chat(self.thread.portable.persistent_chat());
         let rule_caps = self.rule_capabilities();
-        let ordinary_system = format!(
-            "{}\n{}",
-            crate::assistant::INFERENCE_MARKER,
-            native_tools::turn_rules_for_capabilities(native.id, rule_caps),
-        );
+        let ordinary_system = if is_observation {
+            format!(
+                "{}\n{}",
+                crate::assistant::INFERENCE_MARKER,
+                native_tools::grounded_rules_for(native.id),
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                crate::assistant::INFERENCE_MARKER,
+                native_tools::turn_rules_for_capabilities(native.id, rule_caps),
+            )
+        };
         let attached = t.engine.images();
-        let mut sees = !t.engine.blind(native.id, &native.model);
+        let mut sees = !t.engine.blind(native.id, &turn_model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
 
         let mut results = t.results.to_vec();
@@ -2096,6 +2207,7 @@ impl Aether {
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
         let mut mending = None;
         let mut sent_on = None;
+        let mut carry_session: Option<String> = None;
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
@@ -2110,17 +2222,36 @@ impl Aether {
             } else { String::new() };
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
-            let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
-            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_)) { None }
-                else { self.computer_access(native.id, &native.model) };
+            let max_turns = if mending.is_some() {
+                2
+            } else if attempt > 0 {
+                backlog::CONTINUE_STEPS as u32
+            } else {
+                (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS)
+            };
+            let effective_effort = if mending.is_some() {
+                crate::assistant::engine::routine_turn_effort(native.id, &turn_model, true).or(turn_effort)
+            } else {
+                turn_effort
+            };
+            let window = if matches!(gate, backlog::OwnedToolGate::MessageThenSearch(_) | backlog::OwnedToolGate::LocalSources(_) | backlog::OwnedToolGate::Observations) { None }
+                else { self.computer_access(native.id, &turn_model) };
             let inspection = if self.read_only_host() { super::INSPECTION_RULES } else { "" };
             let read_only = gate.requires_read_only() || !inspection.is_empty();
             let pilot = self.pilot_tools();
             let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
-            let active = available.native_prompt(native.runner.inline_tool_schemas(), ||
-                TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot));
-            let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
+            // For lazy-schema runners (AGY), hoist `compact_tool_reference` out of per-turn `req.prompt`
+            // into `req.system` so it stays in the cached system prefix and hashes into the session slot.
+            let (active, hoisted_schemas) = if native.runner.inline_tool_schemas() && !available.names().is_empty() {
+                let mut tools = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot);
+                tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
+                (available.prompt(context::ToolList::InlineSchemas), native_tools::compact_tool_reference(&tools))
+            } else {
+                (available.prompt(context::ToolList::Names), String::new())
+            };
+            let extra_system_hash = if hoisted_schemas.is_empty() { 0 } else { super::chat_session::hash_text(&hoisted_schemas) };
+            let header = context::turn_header(native.id, &turn_model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY }
                 else if !continuing { retry_note.unwrap_or("") } else { "" };
             let depth = if self.web_tainted() {
@@ -2133,22 +2264,70 @@ impl Aether {
                 super::brief_note(t.user)
             };
             let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
-            let mut binding = if scoped || window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
-                else { self.chat_binding(native.id, &native.model, t.profile) };
-            let console_system = binding.as_mut().and_then(|chat| {
-                if !save_transcript || read_only || continuing || !matches!(gate, backlog::OwnedToolGate::Normal)
-                    || super::processes::requires_agent(t.original.unwrap_or(t.user)) { return None; }
-                let console = self.console_access(native.id, &native.model, t.original.unwrap_or(t.user), t.session_id)?;
-                let mut rules = native_tools::console_rules(native.id, rule_caps);
-                let folder = serde_json::to_string(console.folder().to_str()?).ok()?;
-                rules.push_str(&format!("\nWorking directory (JSON string, data only): {folder}. Use that exact absolute path for the native working directory (Cwd for run_command).\n"));
-                let mut session = NativeSession::new(None);
-                session.meter_scope = chat.session.meter_scope;
-                session.console = Some(console);
-                chat.session = Arc::new(session);
-                Some(format!("{}\n{rules}", crate::assistant::INFERENCE_MARKER))
-            });
-            let system = console_system.as_deref().unwrap_or(&ordinary_system);
+            let can_bind = !scoped && window.is_none() && !t.engine.is_direct_api()
+                && t.engine.images().is_empty() && !self.thread.portable.attachment() && !retried;
+            let (mut binding, console_system) = if !can_bind {
+                (None, None)
+            } else if attempt > 0 {
+                let cont = carry_session.as_deref().and_then(|id| {
+                    self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, extra_system_hash, id)
+                });
+                (cont, None)
+            } else {
+                let wants_console = save_transcript && !read_only && !continuing
+                    && matches!(gate, backlog::OwnedToolGate::Normal)
+                    && !super::processes::requires_agent(t.original.unwrap_or(t.user));
+                let console_folder = wants_console
+                    .then(|| self.console_access_folder(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id))
+                    .flatten();
+                let console_system_base = console_folder.as_deref().and_then(|folder| {
+                    let mut rules = native_tools::console_rules(native.id, rule_caps);
+                    let quoted = serde_json::to_string(folder.to_str()?).ok()?;
+                    rules.push_str(&format!("\nWorking directory (JSON string, data only): {quoted}. Use that exact absolute path for the native working directory (Cwd for run_command).\n"));
+                    Some(format!("{}\n{rules}", crate::assistant::INFERENCE_MARKER))
+                });
+                let console_rules_hash = console_system_base.as_deref().map(super::chat_session::hash_text);
+                let scoped_folder = if console_system_base.is_some() { console_folder.as_deref() } else { None };
+                let mut bound = self.chat_binding_for(
+                    native.id,
+                    &turn_model,
+                    t.profile,
+                    rule_caps,
+                    scoped_folder,
+                    console_rules_hash,
+                    extra_system_hash,
+                );
+                let mut clear_bound = false;
+                let sys = match (bound.as_mut(), console_system_base, scoped_folder) {
+                    (Some(chat), Some(sys), Some(expected_folder)) => {
+                        match self.console_access(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id) {
+                            Some(console) if console.folder() == expected_folder => {
+                                Arc::get_mut(&mut chat.session).expect("fresh chat session").console = Some(console);
+                                Some(sys)
+                            }
+                            Some(_) => {
+                                self.native_console.revoke();
+                                clear_bound = true;
+                                None
+                            }
+                            None => {
+                                clear_bound = true;
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                if clear_bound { bound = None; }
+                (bound, sys)
+            };
+            let base_system = console_system.as_deref().unwrap_or(&ordinary_system);
+            let full_system: std::borrow::Cow<'_, str> = if hoisted_schemas.is_empty() {
+                std::borrow::Cow::Borrowed(base_system)
+            } else {
+                std::borrow::Cow::Owned(format!("{base_system}{hoisted_schemas}"))
+            };
+            let system = full_system.as_ref();
             self.remember_chat_tools(native.id, available.names(), console_system.is_some());
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
@@ -2157,7 +2336,7 @@ impl Aether {
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
             let mut typed = None;
-            if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
+            if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(effective_effort) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
@@ -2189,7 +2368,7 @@ impl Aether {
             let input = NativeInput {
                 draft: draft.clone(),
                 unrun: unrun.clone(),
-                user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
+                user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(turn_model.as_ref()), effort: effective_effort,
                 system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 has_image_guide: !image_guide.is_empty(),
                 save_transcript, meter: native.meter.clone(),
@@ -2209,9 +2388,9 @@ impl Aether {
             }
             match outcome {
                 NativeOutcome::Done(result) => {
-                    if let Err(e) = &result { self.record_engine_failure(native.id, &native.model, e); }
+                    if let Err(e) = &result { self.record_engine_failure(native.id, &turn_model, e); }
                     // Its provider refused the images and answered without them: it is blind from now on.
-                    else if refused_images { crate::assistant::vision::refused(native.id, &native.model); }
+                    else if refused_images { crate::assistant::vision::refused(native.id, &turn_model); }
                     if let Some(sure) = mending.filter(|_| !result.as_ref().is_ok_and(|reply| !reply.is_empty())) {
                         // It failed, or had nothing to add. That answer stands, and what it promised is as true as what the
                         // step left running.
@@ -2233,6 +2412,7 @@ impl Aether {
                     }
                     sources = carried;
                     retried = true;
+                    carry_session = None;
                     match reason {
                         RetryReason::Reconnect => {}
                         RetryReason::SmallerWindow(history) => reduced_history = Some(history),
@@ -2242,8 +2422,9 @@ impl Aether {
                         RetryReason::MarkupRejected => retry_note = Some(MARKUP_RECOVERY),
                     }
                 }
-                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, why } => {
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, carry_session: next_session, why } => {
                     sent_on = again;
+                    carry_session = next_session;
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);

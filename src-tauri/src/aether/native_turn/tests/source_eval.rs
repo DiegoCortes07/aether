@@ -211,7 +211,17 @@ fn scenario<T>(challenge: Challenge, engine: &str, model: &str, inline: bool, ru
         "{INFERENCE_MARKER}\n{}",
         native_tools::turn_rules_for_capabilities(
             engine,
-            native_tools::RuleCapabilities { read_only: false, engram: true, web: false, purposes: true, ui: false },
+            native_tools::RuleCapabilities {
+                read_only: false,
+                engram: true,
+                web: false,
+                purposes: true,
+                ui: false,
+                cloud: false,
+                worktrees: false,
+                missions_ext: false,
+                hidden_mgmt: false,
+            },
         ),
     );
     let mut history = Vec::new();

@@ -1557,7 +1557,8 @@ impl<'a> ToolGate<'a> {
             Self::Normal => OwnedToolGate::Normal,
             Self::MessageThenSearch(query) => OwnedToolGate::MessageThenSearch((*query).clone()),
             Self::LocalSources(scope) => OwnedToolGate::LocalSources((*scope).clone()),
-            Self::ReadOnly | Self::Observations(_) => OwnedToolGate::ReadOnly,
+            Self::ReadOnly => OwnedToolGate::ReadOnly,
+            Self::Observations(_) => OwnedToolGate::Observations,
             Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
             Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
         }
@@ -1570,6 +1571,8 @@ pub(super) enum OwnedToolGate {
     #[default]
     Normal,
     ReadOnly,
+    /// Grounded status/observation turn: advertises only the 13 compact observation tools and blocks mutations.
+    Observations,
     LocalSources(super::direct_investigation::Scope),
     MessageThenSearch(super::research::Request),
     PairRecover(MissingAgent),
@@ -1577,7 +1580,9 @@ pub(super) enum OwnedToolGate {
 }
 
 impl OwnedToolGate {
-    pub(super) fn requires_read_only(&self) -> bool { matches!(self, Self::ReadOnly | Self::LocalSources(_)) }
+    pub(super) fn requires_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Observations | Self::LocalSources(_))
+    }
 
     /// Prompt discovery only. The actual call still needs its arguments,
     /// authorization and the exact pending scope checked by `block_reason`.
@@ -1585,6 +1590,7 @@ impl OwnedToolGate {
         match self {
             Self::Normal => true,
             Self::LocalSources(_) => name == "read_file",
+            Self::Observations => super::native_tools::OBSERVATION_TOOLS.contains(&name),
             Self::MessageThenSearch(_) => handoff_tool(name),
             // What a turn waits for, or left running, changes nothing either (`native_turn::TURN_TOOLS`).
             Self::ReadOnly => READ_ONLY_TOOLS.contains(&name) || matches!(name, native_turn::WAIT_FOR | native_turn::BACKGROUND_STATUS),
@@ -1599,6 +1605,8 @@ impl OwnedToolGate {
             Self::Normal => None,
             Self::LocalSources(scope) => scope.block_reason(call),
             Self::MessageThenSearch(_) => handoff_block(call),
+            Self::Observations => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+                .then_some("Esta consulta de estado solo permite lecturas."),
             Self::ReadOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
                 .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
             Self::PairRecover(agent) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call))
