@@ -1949,7 +1949,7 @@ fn start_build_run(
         dirty: false,
     };
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
-    Origin::save(db, &id, &source, false, false)?;
+    Origin::save(db, &r, &source, false, false)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         let current = db.lookup(project, &id)?;
         if current.phase != Phase::Proposed {
@@ -2004,7 +2004,7 @@ fn start_agent_run(
     };
     let (id, key) = (r.id().to_owned(), r.challenge().to_owned());
     let steps = checked.caps.iter().any(|cap| cap == "agent_steps");
-    Origin::save(db, &id, &source, steps, false)?;
+    Origin::save(db, &r, &source, steps, false)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         let current = db.lookup(project, &id)?;
         if current.phase != Phase::Proposed {

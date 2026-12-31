@@ -637,16 +637,27 @@ impl Board {
         self.hosted.iter().find(|s| radar::host_row_id(s) == id)
     }
 
-    /// A job can be on the radar before it has a hosted view. Capture this selection
-    /// now, so a refresh or a second job with the same name cannot redirect the open.
+    /// A job can be on the radar before it has a hosted view. Use the exact same
+    /// identity for its terminal and handoff, even when two agents have the same name.
+    fn selected_cloud_tab(&self) -> Option<crate::aether::compute::CloudTab> {
+        let id = self.selected_session()?;
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        let (run, agent, machine) = if let Some(source) = row.source.as_deref() {
+            radar::cloud_identity(id, source)?
+        } else {
+            // Before the first activity event the only identity is the linked host terminal.
+            let host = self.selected_terminal()?;
+            radar::cloud_host(host)?;
+            let (agent, machine) = host.title.split_once(" @")?;
+            (id.strip_prefix("cloud-")?, agent, machine)
+        };
+        Some(crate::aether::compute::CloudTab {
+            agent: agent.into(), machine: machine.into(), root: self.row_folder(row)?.into(), run: run.into(),
+        })
+    }
+
     fn open_cloud_row(&mut self, panel: &mut Panel) {
-        let tab = self.selected_session().and_then(|id| self.rows.iter().find(|row| row.id == id)).and_then(|row| {
-            let (run, agent, machine) = radar::cloud_identity(&row.id, row.source.as_deref()?)?;
-            Some(crate::aether::compute::CloudTab {
-                agent: agent.into(), machine: machine.into(), root: self.row_folder(row)?.into(), run: run.into(),
-            })
-        });
-        let Some(tab) = tab else { return panel.tell(no_terminal()); };
+        let Some(tab) = self.selected_cloud_tab() else { return panel.tell(no_terminal()); };
         match panel.cloud_picker(Some(tab.clone())) {
             Ok(reply) => self.manage = Some(picker::Manage::New(picker::Launcher::opening(tab, reply))),
             Err(why) => panel.tell(why),
@@ -2346,7 +2357,7 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
 }
 
 /// `h` on the radar (rule 21): a sheet (`handoff`) shows what AETHER sent the selected agent (`Aether::sent_request`: its
-/// mission's handoff, else the task it typed), found by its host terminal or by the handoff its first prompt points to;
+/// mission's handoff, else the task it typed), found by its exact cloud run, host terminal or first prompt;
 /// otherwise the chat says why there is nothing to show.
 fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> bool {
     let Some(panel) = panel else { return false };
@@ -2354,8 +2365,15 @@ fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> 
         panel.tell(NO_SESSION_HANDOFF.to_owned());
         return true;
     };
-    let hosted = board.selected_terminal().map(|s| s.id.clone());
-    match panel.sent_request(hosted.as_deref(), board.first_prompt(session)) {
+    let request = if let Some(tab) = board.selected_cloud_tab() {
+        panel.cloud_handoff(&tab)
+    } else if session.starts_with("cloud-") {
+        Err("No se pudo identificar el encargo de esta máquina virtual.".into())
+    } else {
+        let hosted = board.selected_terminal().map(|s| s.id.as_str());
+        panel.sent_request(hosted, board.first_prompt(session))
+    };
+    match request {
         Ok(sent) => {
             let who = board.rows.iter().find(|row| row.id == session).map(|row| handoff::Who {
                 agent: row.agent.clone(),

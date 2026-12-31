@@ -18,7 +18,9 @@ La lista muestra los agentes que admite AETHER, no las sesiones disponibles en t
 
 Si eliges un modelo distinto al predeterminado de la máquina virtual o un esfuerzo explícito, el nodo de la máquina debe admitir opciones por encargo (`agent_launch_options`); si es anterior, AETHER no envía el trabajo y te indica ejecutar de nuevo el [instalador](vm-installer.md).
 
-Una misión con handoff lo lleva completo, [adaptado al lugar donde se va a leer](../aether-handoffs.md#en-la-máquina-virtual). En este PC no se crea ninguna rama, carpeta ni archivo de handoff para esa misión.
+**Para leer el encargo, selecciona el agente en el radar y pulsa `h`.** No hace falta abrir su terminal ni volver a conectarse a la VM. Antes de iniciar el agente, AETHER guarda una copia privada en Markdown para esa ejecución. No crea una rama ni un worktree local para el inicio.
+
+Si la misión lleva un handoff, verás el documento completo [adaptado a la VM](../aether-handoffs.md#en-la-máquina-virtual). Si solo enviaste una tarea breve, AETHER prepara el documento a partir de esa tarea y del commit de origen. El agente ya está en la nube: debe compilar y ejecutar las pruebas pertinentes allí, respetando las restricciones del encargo.
 
 La opción aparece solo cuando puede conservarse la solicitud completa. No se ofrece, y verás directamente el selector local con el motivo, si:
 

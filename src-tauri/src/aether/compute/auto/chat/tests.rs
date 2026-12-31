@@ -287,7 +287,7 @@ fn a_risk_not_shown_in_the_picker_still_requires_the_exact_phrase() {
 /// 2026-12-29: «necesito que al igual que funciona en mi pc local, se pueda enviar handoffs de lo mas normal».
 #[test]
 fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
-    let (h, cloud, _) = rig();
+    let (h, cloud, data) = rig();
     cloud.caps.borrow_mut().push(HANDOFFS);
     cloud.states.set(vec![(0, "completed")]);
     let started = Arc::new(Mutex::new(None::<String>));
@@ -311,7 +311,15 @@ fn a_mission_with_its_handoff_chosen_for_the_machine_reaches_its_agent_whole() {
         assert!(handoff.contains(text), "«{text}» is missing in {handoff}");
     }
     assert!(!handoff.contains(cloud.pc.to_str().unwrap()) && !handoff.contains(&format!("aether/parser-{ERRAND}")), "{handoff}");
-    // Nothing was prepared in this PC for a mission that is not in it.
+    // The radar can read the exact portable handoff even without a terminal or a live chat.
+    let tab = crate::aether::compute::CloudTab {
+        root: cloud.pc.clone(), run: spec.run.id.clone(), machine: "nube".into(), agent: "Claude".into(),
+    };
+    let reopened = open_aether(&cloud, &data);
+    let sent = reopened.aether.cloud_handoff(&tab).unwrap();
+    assert_eq!(sent.text, handoff);
+    assert!(sent.title.contains("Claude") && sent.title.contains("nube"));
+    // The VM copy does not create a local mission, worktree or local-agent handoff.
     assert!(h.aether.missions.lock().unwrap().is_empty() && !handoffs(&cloud).path_for(ERRAND).unwrap().exists());
     assert_eq!(git(&cloud.pc, &["branch", "--list", "aether/*"]), "");
 }
@@ -949,6 +957,11 @@ fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
     assert_eq!(tab.run, run.id());
     assert_eq!(tab.machine, run.plan.run.destination);
     assert_eq!(tab.agent, run.agent_name());
+    let saved = fs::read_to_string(Origin::handoff_path(&db, run.id())).unwrap();
+    assert!(saved.starts_with("# AETHER handoff") && saved.contains("## objective\n\nRevisa\n"), "{saved}");
+    assert!(saved.contains("## machine") && saved.contains("## finish") && !saved.contains("## build_location"));
+    assert_eq!(h.aether.cloud_handoff(tab).unwrap().text, saved);
+    assert!(cloud.seen.borrow().is_empty(), "reading a handoff is local");
     assert!(host.list().unwrap().is_empty());
     let first = h.aether.open_cloud_tab(tab).unwrap();
     assert_eq!(first.linked_session_id, Some(format!("cloud-{}", run.id())));
@@ -958,19 +971,26 @@ fn remote_tabs_reuse_only_the_approved_host_and_recheck_the_origin() {
     assert_ne!(h.aether.open_cloud_tab(tab).unwrap().id, first.id);
     let mut wrong = tab.clone();
     wrong.run.truncate(8);
+    assert!(h.aether.cloud_handoff(&wrong).is_err());
     assert!(h.aether.open_cloud_tab(&wrong).is_err());
     wrong = tab.clone();
     wrong.root = data.clone();
+    assert!(h.aether.cloud_handoff(&wrong).is_err());
     assert!(h.aether.open_cloud_tab(&wrong).is_err());
     wrong = tab.clone();
     wrong.machine.push('x');
+    assert!(h.aether.cloud_handoff(&wrong).is_err());
     assert!(h.aether.open_cloud_tab(&wrong).is_err());
     wrong = tab.clone();
     wrong.agent.push('x');
+    assert!(h.aether.cloud_handoff(&wrong).is_err());
     assert!(h.aether.open_cloud_tab(&wrong).is_err());
     host.0.lock().unwrap()[1].cwd = data.to_string_lossy().into_owned();
     assert!(h.aether.open_cloud_tab(tab).is_err());
+    fs::write(Origin::handoff_path(&db, run.id()), "another assignment").unwrap();
+    assert!(h.aether.cloud_handoff(tab).is_err());
     fs::remove_file(Origin::path(&db, run.id())).unwrap();
+    assert!(h.aether.cloud_handoff(tab).is_err());
     assert!(h.aether.cloud_tabs().unwrap().is_empty());
     assert!(h.aether.open_cloud_tab(tab).is_err());
     assert_eq!(host.list().unwrap().len(), 2);

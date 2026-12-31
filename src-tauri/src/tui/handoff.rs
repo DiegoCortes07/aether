@@ -39,10 +39,11 @@ const BESIDE: u16 = INDEX + 4;
 /// Under this width inside the sheet there is no index.
 const INDEX_MIN: u16 = 88;
 /// The sections of a handoff in the order the file has them: its name there and here, and whether it binds the agent.
-const SECTIONS: [(&str, &str, bool); 13] = [
+const SECTIONS: [(&str, &str, bool); 14] = [
     ("objective", "Objetivo", false),
     ("context", "Contexto", false),
     ("project", "Proyecto", false),
+    ("machine", "Máquina virtual", true),
     ("related_agents", "Agentes relacionados", false),
     ("conversation", "Conversación", false),
     ("constraints", "Condiciones", true),
@@ -444,8 +445,8 @@ fn thumb(buf: &mut Buffer, parts: &Parts, scroll: usize, max: usize) {
 #[cfg(test)]
 #[test]
 fn a_labelled_fence_keeps_inner_headings_and_releases_later_sections() {
-    let parts = split("# AETHER handoff\n\n## context\n\n```rust\n## project\n```\n\n## project\n\nActual project\n\n## finish\n\nDone\n");
-    assert_eq!(parts.iter().filter_map(|(at, _)| at.map(|i| SECTIONS[i].0)).collect::<Vec<_>>(), ["context", "project", "finish"]);
+    let parts = split("# AETHER handoff\n\n## context\n\n```rust\n## project\n```\n\n## project\n\nActual project\n\n## machine\n\nVM\n\n## finish\n\nDone\n");
+    assert_eq!(parts.iter().filter_map(|(at, _)| at.map(|i| SECTIONS[i].0)).collect::<Vec<_>>(), ["context", "project", "machine", "finish"]);
     assert!(parts[0].1.contains("```rust\n## project\n```"));
     assert!(parts[1].1.contains("Actual project"));
 }

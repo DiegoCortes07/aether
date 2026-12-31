@@ -293,6 +293,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// What AETHER sent the agent of host terminal `hosted` or whose first prompt is `prompt` (`Aether::sent_request`).
     /// An engine without missions has none to show.
     fn sent_request(&self, _hosted: Option<&str>, _prompt: Option<&str>) -> Result<aether::SentRequest, String> { Err(NO_SENT.to_owned()) }
+    fn cloud_handoff(&self, _tab: &aether::compute::CloudTab) -> Result<aether::SentRequest, String> { Err(NO_SENT.to_owned()) }
     /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
     /// the turn thread. The default engine has none.
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
@@ -454,6 +455,7 @@ impl Engine for aether::Aether {
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.agent_integration_progress() }
     fn cloud_projects(&self) -> Result<Vec<crate::aether::cloud::Project>, String> { aether::Aether::cloud_projects(self) }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
+    fn cloud_handoff(&self, tab: &aether::compute::CloudTab) -> Result<aether::SentRequest, String> { aether::Aether::cloud_handoff(self, tab) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
     }
@@ -1102,6 +1104,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// What AETHER sent an agent, for the help window (`h` on the radar): its handoff, else the task it typed.
     pub(in crate::tui) fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> {
         self.engine.as_ref().map_or_else(|| Err(NO_SENT.to_owned()), |engine| engine.sent_request(hosted, prompt))
+    }
+
+    pub(in crate::tui) fn cloud_handoff(&self, tab: &aether::compute::CloudTab) -> Result<aether::SentRequest, String> {
+        self.engine.as_ref().ok_or(NO_SENT)?.cloud_handoff(tab)
     }
 
     /// AETHER's question that waits for the user's «sí», for the Bandeja (bandeja S2): only while its keys may answer

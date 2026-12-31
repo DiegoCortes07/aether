@@ -275,14 +275,27 @@ struct Origin {
     steps: bool,
     #[serde(default)]
     terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_sha: Option<String>,
 }
 
 impl Origin {
     fn path(db: &Store, id: &str) -> PathBuf { db.dir.join("chat").join(format!("{id}.json")) }
 
-    fn save(db: &Store, id: &str, source: &Source, steps: bool, terminal: bool) -> Result<(), String> {
+    fn handoff_path(db: &Store, id: &str) -> PathBuf { Self::path(db, id).with_extension("md") }
+
+    fn save(db: &Store, record: &Record, source: &Source, steps: bool, terminal: bool) -> Result<(), String> {
+        let id = record.id();
         store::private_dir(&db.dir.join("chat"))?;
-        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone(), steps, terminal }).to_string();
+        // Publish before agent_start, never on a proposal or warm survey. A VM run has
+        // its own identity, not a local six-character mission or a worktree.
+        let handoff_sha = if record.agent().is_some() {
+            let text = continuity::handoff(record, &source.root, source.branch.clone())?;
+            private::publish(&Self::handoff_path(db, id), |file| file.write_all(text.as_bytes())
+                .map_err(|_| "no se pudo guardar el handoff del agente en la nube".to_owned()))?;
+            Some(aether_run::sha256(text.as_bytes()))
+        } else { None };
+        let text = json!(Self { root: source.root.clone(), branch: source.branch.clone(), steps, terminal, handoff_sha }).to_string();
         private::publish(&Self::path(db, id), |file| file.write_all(text.as_bytes()).map_err(|_| "no se pudo guardar el encargo".into()))
     }
 
@@ -797,7 +810,7 @@ pub(super) fn launch(db: &mut Store, repo: &Checkout<'_>, plan: &Plan, io: &Io<'
     let steps = r.agent().is_some() && checked.caps.iter().any(|cap| cap == "agent_steps");
     let terminal = r.agent().is_some() && ["attach", "agent_visit"].iter()
         .all(|name| checked.caps.iter().any(|cap| cap == name));
-    Origin::save(db, &id, source, steps, terminal)?;
+    Origin::save(db, &r, source, steps, terminal)?;
     step(db, repo, &r, Action::Start(&key), io.now, io.request).or_else(|why| {
         // Once the order may have left, what became of it is asked and never assumed.
         let r = db.lookup(&source.project, &id)?;

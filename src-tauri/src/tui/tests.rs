@@ -5610,6 +5610,7 @@ fn opening_a_fresh_cloud_radar_row_attaches_the_exact_run_without_input() {
     board.reveal(&selected);
     assert_eq!(board.selected_session(), Some(selected.as_str()));
     assert!(board.selected_terminal().is_none());
+    assert_eq!(board.selected_cloud_tab(), Some(expected.clone()));
 
     let mut target = hosted("cloud-host-exact");
     target.program = crate::terminal::protocol::PROGRAM_CLOUD.into();
