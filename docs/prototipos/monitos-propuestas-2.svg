@@ -1,0 +1,830 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1664" height="1428" viewBox="0 0 1664 1428" lang="es"
+     role="img" aria-labelledby="title description">
+  <title id="title">Monitos de Aether · Segunda ronda</title>
+  <desc id="description">Siete personajes. Cada fila compara el diseño original con D, Fauna; E, Órbita; y F, Fantasía.
+    A la izquierda de cada pareja está el monito local; a la derecha, su versión de nube.
+    Las siluetas están dibujadas en 24 por 16 puntos, con una tinta por celda de braille.</desc>
+  <style>
+    text { font-family: "Segoe UI", system-ui, sans-serif; fill: #f1f4fd; }
+    .brand, .letter, .small { font-family: "Cascadia Mono", Consolas, monospace; font-weight: 600; }
+    .brand { font-size: 17px; letter-spacing: 3px; fill: #ffd18e; }
+    .heading { font-size: 44px; letter-spacing: -1.5px; font-weight: 650; }
+    .concept { font-size: 25px; letter-spacing: -.6px; font-weight: 600; }
+    .agent { font-size: 21px; font-weight: 600; letter-spacing: -.4px; }
+    .letter { font-size: 21px; fill: #ffd18e; }
+    .note { font-size: 17px; fill: #aabacf; }
+    .small { font-size: 14px; fill: #bbcbe1; letter-spacing: 2.2px; }
+    .caption { text-anchor: middle; font-size: 17px; fill: #cad5e5; }
+    .line { stroke: #283445; fill: none; }
+    .tile { fill: #1e2a40; fill-opacity: 0; transition: fill-opacity 150ms ease-out; }
+    .pair:hover .tile { fill-opacity: 1; }
+    .pair:hover .caption { fill: #fff1d6; }
+    /* Horizontal runs of one round dot per unit, starting at the centre of each cell. */
+    .matrix { fill: none; stroke-width: .76; stroke-linecap: round; stroke-dasharray: .01 .99; }
+  </style>
+  <rect width="1664" height="1428" fill="#0c111c"/>
+  <path fill="#101927" d="M264 144H600V1356H264Z"/>
+  <path fill="#141e2d" d="M56 144H1608V264H56Z"/>
+  <g transform="translate(56 34)" fill="#ffd18e">
+    <path d="M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0Z"/>
+    <circle cx="24" cy="2" r="2"/>
+    <circle cx="2" cy="22" r="1.75"/>
+  </g>
+  <text class="brand" x="96" y="53">AETHER  /  02</text>
+  <text class="heading" x="55" y="108">Siete agentes, tres mundos</text>
+  <g transform="translate(1526 53)" fill="#ffd18e">
+    <circle r="23" fill="#b39bfc"/>
+    <path d="M-23 1Q4 5 16-17Q30 0 15 17Q-8 33-23 1Z" fill="#866ada"/>
+    <ellipse rx="48" ry="10" transform="rotate(-21)" stroke="#ffe1b4" fill="none" stroke-width="3.5"/>
+    <path d="M-22-3Q-21-16-8-21Q2-26 13-19L6-11L-21 0Z" fill="#b39bfc"/>
+    <path d="M-61-22Q-60-14-53-14Q-60-13-61-6Q-62-13-69-14Q-62-14-61-22Z"/>
+    <circle cx="58" cy="6" r="3"/><circle cx="34" cy="-25" r="2"/><circle cx="-52" cy="7" r="1.7"/>
+  </g>
+  <text class="note" text-anchor="end" x="1608" y="106">En cada pareja: el monito local a la izquierda y el de nube a la derecha.</text>
+  <text class="small" x="85" y="247">AGENTE</text>
+  <g transform="translate(264 0)">
+    <path class="line" d="M0 157V1356"/>
+    <text class="concept" text-anchor="middle" x="168" y="182">Original</text>
+    <text class="note" text-anchor="middle" x="168" y="208">Diseños actuales</text>
+    <text class="small" text-anchor="middle" x="84" y="247">LOCAL</text>
+    <text class="small" text-anchor="middle" x="252" y="247">NUBE</text>
+  </g>
+  <g transform="translate(600 0)">
+    <path class="line" d="M0 157V1356"/>
+    <text class="letter" text-anchor="middle" x="119" y="181">D</text>
+    <text class="concept" text-anchor="middle" x="184" y="182">Fauna</text>
+    <text class="note" text-anchor="middle" x="168" y="208">Animales y bichitos</text>
+    <text class="small" text-anchor="middle" x="84" y="247">LOCAL</text>
+    <text class="small" text-anchor="middle" x="252" y="247">NUBE</text>
+  </g>
+  <g transform="translate(936 0)">
+    <path class="line" d="M0 157V1356"/>
+    <text class="letter" text-anchor="middle" x="117" y="181">E</text>
+    <text class="concept" text-anchor="middle" x="184" y="182">Órbita</text>
+    <text class="note" text-anchor="middle" x="168" y="208">Exploradores del espacio</text>
+    <text class="small" text-anchor="middle" x="84" y="247">LOCAL</text>
+    <text class="small" text-anchor="middle" x="252" y="247">NUBE</text>
+  </g>
+  <g transform="translate(1272 0)">
+    <path class="line" d="M0 157V1356"/>
+    <text class="letter" text-anchor="middle" x="106" y="181">F</text>
+    <text class="concept" text-anchor="middle" x="184" y="182">Fantasía</text>
+    <text class="note" text-anchor="middle" x="168" y="208">Criaturas de otro mundo</text>
+    <text class="small" text-anchor="middle" x="84" y="247">LOCAL</text>
+    <text class="small" text-anchor="middle" x="252" y="247">NUBE</text>
+  </g>
+  <!-- Reference pairs from monitos-nube.html; D, E and F are concept art only. -->
+  <g id="row-codex">
+    <path class="line" d="M56 264H1608"/>
+    <circle cx="66" cy="340" r="5" fill="#52d0a6"/>
+    <text class="agent" x="85" y="347">Codex</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="268" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="codex-o-local" transform="translate(282 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Original · Marciano · Local</title>
+          <path stroke="#b1ead7" d="M4 0H5.5 M18 0H19.5 M5 1H6.5 M17 1H18.5 M6 2H7.5 M16 2H17.5 M7 3H8.5 M15 3H16.5"/>
+          <path stroke="#52d0a6" d="M5 4H18.5 M3 5H20.5 M2 6H6.5 M9 6H14.5 M17 6H21.5 M2 7H6.5 M9 7H14.5 M17 7H21.5 M1 8H6.5 M9 8H14.5 M17 8H22.5 M1 9H6.5 M9 9H14.5 M17 9H22.5 M1 10H22.5 M1 11H22.5 M2 12H21.5 M4 13H19.5 M5 14H8.5 M15 14H18.5 M5 15H8.5 M15 15H18.5"/>
+        </g>
+        <g id="codex-o-nube" transform="translate(450 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Original · Marciano · Nube</title>
+          <path stroke="#52d0a6" d="M4 0H5.5 M18 0H19.5 M5 1H6.5 M17 1H18.5 M6 2H17.5 M4 3H19.5 M3 4H5.5 M8 4H15.5 M18 4H20.5 M2 5H5.5 M8 5H15.5 M18 5H21.5 M2 6H5.5 M8 6H15.5 M18 6H21.5 M4 7H9.5 M14 7H19.5"/>
+          <path stroke="#b1ead7" d="M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="399">Marciano</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="268" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="codex-d-local" transform="translate(618 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Fauna · Rana · Local</title>
+          <path stroke="#81ddbe" d="M5 0H8.5 M15 0H18.5 M4 1H9.5 M14 1H19.5 M4 2H5.5 M8 2H9.5 M14 2H15.5 M18 2H19.5 M4 3H5.5 M8 3H15.5 M18 3H19.5"/>
+          <path stroke="#6ed8b4" d="M4 4H5.5 M4 5H5.5 M3 6H5.5 M3 7H5.5 M3 8H5.5 M4 9H5.5 M3 10H4.5 M3 11H5.5"/>
+          <path stroke="#52d0a6" d="M8 4H15.5 M6 5H17.5 M6 6H17.5 M6 7H6.5 M9 7H14.5 M17 7H17.5 M6 8H7.5 M16 8H17.5 M6 9H7.5 M16 9H17.5 M6 10H7.5 M16 10H17.5 M7 11H7.5 M16 11H16.5"/>
+          <path stroke="#48b495" d="M18 4H19.5 M18 5H19.5 M18 6H20.5 M18 7H20.5 M18 8H20.5 M18 9H19.5 M19 10H20.5 M18 11H20.5"/>
+          <path stroke="#fff2d5" d="M8 8H8.5 M15 8H15.5 M8 9H15.5 M8 10H15.5 M8 11H15.5"/>
+          <path stroke="#43a68c" d="M4 12H7.5 M16 12H19.5 M4 13H7.5 M16 13H19.5 M4 14H7.5 M16 14H19.5 M3 15H5.5 M18 15H20.5"/>
+          <path stroke="#d5f99e" d="M8 12H15.5 M8 13H15.5 M9 14H10.5 M13 14H14.5 M9 15H10.5 M13 15H14.5"/>
+        </g>
+        <g id="codex-d-nube" transform="translate(786 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Fauna · Rana · Nube</title>
+          <path stroke="#81ddbe" d="M5 0H8.5 M15 0H18.5 M4 1H9.5 M14 1H19.5 M4 2H5.5 M8 2H9.5 M14 2H15.5 M18 2H19.5 M4 3H5.5 M8 3H15.5 M18 3H19.5"/>
+          <path stroke="#6ed8b4" d="M4 4H5.5 M4 5H5.5 M3 6H5.5 M3 7H5.5 M3 8H5.5 M4 9H5.5 M4 11H5.5"/>
+          <path stroke="#52d0a6" d="M8 4H15.5 M6 5H17.5 M6 6H17.5 M6 7H6.5 M9 7H14.5 M17 7H17.5 M6 8H7.5 M16 8H17.5 M6 9H7.5 M16 9H17.5"/>
+          <path stroke="#48b495" d="M18 4H19.5 M18 5H19.5 M18 6H20.5 M18 7H20.5 M18 8H20.5 M18 9H19.5"/>
+          <path stroke="#eaf6ff" d="M8 8H8.5 M15 8H15.5 M8 9H15.5 M9 10H14.5 M8 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="399">Rana</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="268" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="codex-e-local" transform="translate(954 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Órbita · Astronauta · Local</title>
+          <path stroke="#ffd278" d="M17 0H18.5 M17 1H18.5 M17 2H17.5 M16 3H17.5"/>
+          <path stroke="#a9e8d3" d="M7 2H14.5 M5 3H15.5 M4 4H5.5 M4 5H4.5 M4 6H4.5 M4 7H4.5"/>
+          <path stroke="#d6faff" d="M6 4H9.5 M12 4H15.5 M7 6H8.5 M13 6H14.5 M7 7H8.5 M13 7H14.5 M7 8H8.5 M13 8H14.5 M6 10H9.5 M12 10H15.5 M6 11H9.5 M12 11H15.5"/>
+          <path stroke="#52d0a6" d="M10 4H11.5 M16 4H17.5 M17 5H17.5 M17 6H17.5 M17 7H17.5 M17 8H17.5 M17 9H17.5 M10 10H11.5 M16 10H17.5 M10 11H11.5 M16 11H16.5"/>
+          <path stroke="#6ed8b4" d="M3 5H3.5 M1 6H3.5 M1 7H3.5 M1 8H4.5 M3 9H4.5 M4 10H5.5 M5 11H5.5"/>
+          <path stroke="#48b495" d="M18 5H18.5 M18 6H20.5 M18 7H20.5 M18 8H20.5 M18 9H18.5"/>
+          <path stroke="#43a68c" d="M3 12H5.5 M8 12H13.5 M16 12H18.5 M2 13H5.5 M8 13H13.5 M16 13H19.5 M2 14H3.5 M8 14H13.5 M18 14H19.5 M8 15H8.5 M13 15H13.5"/>
+          <path stroke="#fff2d5" d="M6 12H7.5 M14 12H15.5 M6 13H7.5 M14 13H15.5 M6 14H7.5 M14 14H15.5 M6 15H7.5 M14 15H15.5"/>
+        </g>
+        <g id="codex-e-nube" transform="translate(1122 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Órbita · Astronauta · Nube</title>
+          <path stroke="#ffd278" d="M17 0H18.5 M17 1H17.5 M16 2H17.5 M16 3H17.5"/>
+          <path stroke="#a9e8d3" d="M7 1H14.5 M5 2H15.5 M4 3H15.5"/>
+          <path stroke="#6ed8b4" d="M3 4H4.5 M1 5H4.5 M1 6H4.5 M1 7H4.5 M3 8H4.5 M5 9H5.5 M4 11H5.5"/>
+          <path stroke="#52d0a6" d="M17 4H17.5 M17 5H17.5 M17 6H17.5 M17 7H17.5 M17 8H17.5 M6 9H7.5 M16 9H16.5 M6 11H6.5 M16 11H16.5"/>
+          <path stroke="#48b495" d="M18 4H18.5 M18 5H20.5 M18 6H20.5 M18 7H20.5 M18 8H18.5"/>
+          <path stroke="#d6faff" d="M7 5H8.5 M13 5H14.5 M7 6H8.5 M13 6H14.5 M7 7H8.5 M13 7H14.5"/>
+          <path stroke="#eaf6ff" d="M8 9H15.5 M9 10H14.5 M9 11H10.5 M14 11H15.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="399">Astronauta</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="268" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="codex-f-local" transform="translate(1290 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Fantasía · Mago · Local</title>
+          <path stroke="#a9e8d3" d="M13 0H18.5 M11 1H18.5 M10 2H17.5 M10 3H16.5"/>
+          <path stroke="#81ddbe" d="M9 3H9.5"/>
+          <path stroke="#52d0a6" d="M8 4H9.5 M14 4H17.5 M7 5H9.5 M14 5H17.5 M6 6H9.5 M14 6H17.5 M6 7H9.5 M14 7H17.5"/>
+          <path stroke="#ffd278" d="M10 4H13.5 M10 5H13.5 M10 6H13.5 M10 7H13.5 M2 10H2.5 M1 11H3.5 M2 12H2.5 M10 12H11.5 M2 13H2.5 M10 13H11.5 M2 14H2.5 M10 14H11.5 M2 15H3.5 M10 15H11.5"/>
+          <path stroke="#48b495" d="M18 5H18.5 M18 6H19.5 M18 7H22.5"/>
+          <path stroke="#6ed8b4" d="M3 7H5.5"/>
+          <path stroke="#3b907e" d="M5 8H6.5 M18 8H19.5 M5 9H6.5 M18 9H19.5 M5 10H6.5 M18 10H19.5 M5 11H6.5 M18 11H19.5"/>
+          <path stroke="#d6faff" d="M9 9H10.5 M14 9H15.5 M9 10H10.5 M14 10H15.5"/>
+          <path stroke="#43a68c" d="M6 12H9.5 M12 12H18.5 M5 13H9.5 M12 13H19.5 M4 14H9.5 M12 14H20.5 M4 15H9.5 M12 15H22.5"/>
+        </g>
+        <g id="codex-f-nube" transform="translate(1458 280) scale(5.5) translate(.5 .5)">
+          <title>Codex · Fantasía · Mago · Nube</title>
+          <path stroke="#ffd278" d="M13 0H13.5 M10 1H13.5 M10 2H13.5 M10 3H13.5 M3 4H3.5 M2 7H2.5 M1 8H3.5 M2 9H2.5"/>
+          <path stroke="#a9e8d3" d="M14 0H18.5 M14 1H17.5 M14 2H17.5 M14 3H18.5"/>
+          <path stroke="#81ddbe" d="M8 2H9.5 M7 3H9.5"/>
+          <path stroke="#3b907e" d="M4 4H7.5 M18 4H19.5 M5 5H6.5 M18 5H19.5 M5 6H6.5 M18 6H19.5 M5 7H6.5 M18 7H19.5 M5 8H6.5 M18 8H19.5 M6 9H7.5 M18 9H18.5 M7 11H7.5 M18 11H19.5"/>
+          <path stroke="#d6faff" d="M8 4H11.5 M14 4H15.5 M9 6H10.5 M14 6H15.5 M9 7H10.5 M14 7H15.5"/>
+          <path stroke="#52d0a6" d="M12 4H13.5 M16 4H17.5 M14 9H17.5 M14 11H14.5 M17 11H17.5"/>
+          <path stroke="#48b495" d="M20 4H22.5"/>
+          <path stroke="#eaf6ff" d="M8 9H13.5 M10 10H13.5 M8 11H13.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="399">Mago</text>
+    </g>
+  </g>
+  <g id="row-claude">
+    <path class="line" d="M56 420H1608"/>
+    <circle cx="66" cy="496" r="5" fill="#f0936a"/>
+    <text class="agent" x="85" y="503">Claude Code</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="424" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="claude-o-local" transform="translate(282 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Original · Cuatro patitas · Local</title>
+          <path stroke="#f0936a" d="M5 2H18.5 M4 3H19.5 M4 4H19.5 M4 5H19.5 M4 6H7.5 M10 6H13.5 M16 6H19.5 M4 7H7.5 M10 7H13.5 M16 7H19.5 M2 8H7.5 M10 8H13.5 M16 8H21.5 M2 9H7.5 M10 9H13.5 M16 9H21.5 M2 10H21.5 M2 11H21.5 M4 12H19.5 M4 13H19.5 M4 14H5.5 M8 14H9.5 M14 14H15.5 M18 14H19.5 M4 15H5.5 M8 15H9.5 M14 15H15.5 M18 15H19.5"/>
+        </g>
+        <g id="claude-o-nube" transform="translate(450 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Original · Cuatro patitas · Nube</title>
+          <path stroke="#f0936a" d="M6 0H17.5 M5 1H18.5 M5 2H7.5 M10 2H13.5 M16 2H18.5 M5 3H7.5 M10 3H13.5 M16 3H18.5 M3 4H7.5 M10 4H13.5 M16 4H20.5 M3 5H20.5 M5 6H18.5 M5 7H6.5 M8 7H9.5 M14 7H15.5 M17 7H18.5"/>
+          <path stroke="#f8cebc" d="M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="555">Cuatro patitas</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="424" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="claude-d-local" transform="translate(618 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Fauna · Cangrejo · Local</title>
+          <path stroke="#f4b092" d="M2 0H2.5 M21 0H21.5 M1 1H3.5 M6 1H6.5 M17 1H17.5 M20 1H22.5 M0 2H3.5 M5 2H6.5 M17 2H18.5 M20 2H23.5 M0 3H6.5 M17 3H23.5"/>
+          <path stroke="#f2a482" d="M1 4H5.5 M2 5H4.5 M3 6H4.5 M3 7H5.5 M5 8H5.5 M1 9H3.5 M5 9H5.5 M0 10H1.5 M4 10H5.5 M2 11H5.5"/>
+          <path stroke="#f0936a" d="M9 4H10.5 M13 4H14.5 M9 5H10.5 M13 5H14.5 M7 6H16.5 M6 7H17.5 M6 8H7.5 M10 8H13.5 M16 8H17.5 M6 9H7.5 M10 9H13.5 M16 9H17.5 M6 10H17.5 M6 11H17.5"/>
+          <path stroke="#ce8162" d="M18 4H22.5 M19 5H21.5 M19 6H20.5 M18 7H20.5 M18 8H18.5 M18 9H18.5 M20 9H22.5 M18 10H19.5 M22 10H23.5 M18 11H21.5"/>
+          <path stroke="#bc775e" d="M1 12H2.5 M5 12H18.5 M21 12H22.5 M3 13H6.5 M9 13H14.5 M17 13H20.5 M2 14H3.5 M20 14H21.5 M2 15H2.5 M21 15H21.5"/>
+        </g>
+        <g id="claude-d-nube" transform="translate(786 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Fauna · Cangrejo · Nube</title>
+          <path stroke="#f4b092" d="M1 0H3.5 M6 0H6.5 M17 0H17.5 M20 0H22.5 M0 1H3.5 M5 1H6.5 M17 1H18.5 M20 1H23.5 M0 2H6.5 M17 2H23.5 M1 3H5.5 M9 3H10.5 M13 3H14.5 M18 3H22.5"/>
+          <path stroke="#f2a482" d="M3 4H4.5 M5 5H5.5 M1 6H3.5 M5 6H5.5 M0 7H1.5 M4 7H5.5 M2 8H5.5 M1 9H2.5 M5 9H5.5 M4 11H5.5"/>
+          <path stroke="#f0936a" d="M7 4H16.5 M6 5H7.5 M10 5H13.5 M16 5H17.5 M6 6H7.5 M10 6H13.5 M16 6H17.5 M6 7H17.5 M6 8H9.5 M14 8H17.5 M6 9H9.5 M14 9H17.5 M9 10H9.5 M14 10H14.5 M8 11H9.5 M14 11H15.5"/>
+          <path stroke="#ce8162" d="M19 4H20.5 M18 5H18.5 M18 6H18.5 M20 6H22.5 M18 7H19.5 M22 7H23.5 M18 8H21.5 M18 9H18.5 M21 9H22.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="555">Cangrejo</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="424" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="claude-e-local" transform="translate(954 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Órbita · Módulo lunar · Local</title>
+          <path stroke="#ffd278" d="M8 0H9.5 M8 1H9.5 M8 2H8.5 M8 3H9.5 M11 12H12.5 M10 13H13.5 M10 14H13.5 M11 15H12.5"/>
+          <path stroke="#f4b092" d="M7 3H7.5 M10 3H16.5"/>
+          <path stroke="#f0936a" d="M6 4H7.5 M16 4H17.5 M6 5H7.5 M16 5H17.5 M6 6H6.5 M17 6H17.5 M6 7H6.5 M17 7H17.5 M6 8H7.5 M16 8H17.5 M6 9H17.5 M9 10H14.5 M7 11H16.5"/>
+          <path stroke="#fff2d5" d="M8 4H15.5 M9 6H10.5 M13 6H14.5 M9 7H10.5 M13 7H14.5"/>
+          <path stroke="#f2a482" d="M5 5H5.5 M4 6H5.5 M4 7H5.5 M5 8H5.5"/>
+          <path stroke="#ce8162" d="M18 5H18.5 M18 6H19.5 M18 7H19.5 M18 8H18.5"/>
+          <path stroke="#bc775e" d="M4 12H8.5 M15 12H19.5 M4 13H5.5 M18 13H19.5 M4 14H5.5 M18 14H19.5 M3 15H6.5 M17 15H20.5"/>
+        </g>
+        <g id="claude-e-nube" transform="translate(1122 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Órbita · Módulo lunar · Nube</title>
+          <path stroke="#ffd278" d="M8 0H9.5 M8 1H8.5 M8 2H9.5"/>
+          <path stroke="#f4b092" d="M7 2H7.5 M10 2H16.5 M5 3H7.5 M16 3H18.5"/>
+          <path stroke="#f2a482" d="M4 4H5.5 M4 5H5.5 M4 8H5.5 M3 9H5.5 M4 11H5.5"/>
+          <path stroke="#f0936a" d="M6 4H6.5 M17 4H17.5 M6 5H6.5 M17 5H17.5 M6 6H7.5 M16 6H17.5 M7 7H7.5 M16 7H16.5 M6 8H7.5 M16 8H17.5 M6 9H6.5 M17 9H17.5 M6 11H6.5 M16 11H16.5"/>
+          <path stroke="#fff2d5" d="M9 4H10.5 M13 4H14.5 M9 5H10.5 M13 5H14.5 M8 6H15.5 M8 7H15.5"/>
+          <path stroke="#ce8162" d="M18 4H19.5 M18 5H19.5 M18 8H19.5 M18 9H20.5"/>
+          <path stroke="#eaf6ff" d="M8 8H8.5 M11 8H12.5 M15 8H15.5 M11 9H12.5 M9 10H14.5 M9 11H10.5 M14 11H15.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="555">Módulo lunar</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="424" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="claude-f-local" transform="translate(1290 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Fantasía · Fuego fatuo · Local</title>
+          <path stroke="#ffd383" d="M13 0H14.5 M12 1H14.5 M10 2H14.5 M9 3H14.5 M19 3H19.5"/>
+          <path stroke="#f2a482" d="M5 4H5.5 M4 5H5.5 M3 6H5.5 M3 7H5.5 M2 8H5.5 M2 9H5.5 M2 10H5.5 M2 11H5.5"/>
+          <path stroke="#f0936a" d="M8 4H15.5 M8 5H17.5 M6 6H6.5 M8 6H17.5 M6 7H17.5"/>
+          <path stroke="#ce8162" d="M18 4H19.5 M18 5H19.5 M18 6H20.5 M18 7H21.5 M18 8H21.5 M18 9H21.5 M18 10H21.5 M18 11H21.5"/>
+          <path stroke="#ffd278" d="M6 8H17.5 M6 9H17.5 M6 10H7.5 M10 10H13.5 M16 10H17.5 M6 11H7.5 M10 11H13.5 M16 11H17.5 M6 12H17.5 M6 13H10.5 M13 13H17.5 M6 14H17.5 M8 15H15.5"/>
+          <path stroke="#bc775e" d="M3 12H5.5 M18 12H20.5 M4 13H5.5 M18 13H19.5"/>
+        </g>
+        <g id="claude-f-nube" transform="translate(1458 436) scale(5.5) translate(.5 .5)">
+          <title>Claude Code · Fantasía · Fuego fatuo · Nube</title>
+          <path stroke="#ffd383" d="M12 0H14.5 M9 1H14.5 M19 1H19.5 M4 2H5.5 M8 2H19.5 M3 3H6.5 M8 3H20.5"/>
+          <path stroke="#f2a482" d="M2 4H5.5 M2 5H5.5 M2 6H5.5 M2 7H5.5 M3 8H5.5"/>
+          <path stroke="#ffd278" d="M6 4H17.5 M6 5H17.5 M6 6H7.5 M10 6H13.5 M16 6H17.5 M6 7H7.5 M10 7H13.5 M16 7H17.5 M6 8H9.5 M14 8H17.5 M6 9H9.5 M14 9H17.5 M7 11H9.5 M14 11H14.5 M17 11H17.5"/>
+          <path stroke="#ce8162" d="M18 4H21.5 M18 5H21.5 M18 6H21.5 M18 7H21.5 M18 8H20.5 M18 11H19.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="555">Fuego fatuo</text>
+    </g>
+  </g>
+  <g id="row-agy">
+    <path class="line" d="M56 576H1608"/>
+    <circle cx="66" cy="652" r="5" fill="#b79bff"/>
+    <text class="agent" x="85" y="659">Antigravity CLI</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="580" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="agy-o-local" transform="translate(282 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Original · Flotante · Local</title>
+          <path stroke="#b79bff" d="M9 0H14.5 M7 1H16.5 M6 2H17.5 M5 3H18.5 M4 4H7.5 M10 4H13.5 M16 4H19.5 M4 5H7.5 M10 5H13.5 M16 5H19.5 M4 6H7.5 M10 6H13.5 M16 6H19.5 M4 7H7.5 M10 7H13.5 M16 7H19.5 M4 8H19.5 M4 9H19.5 M5 10H9.5 M14 10H18.5 M6 11H8.5 M15 11H17.5"/>
+          <path stroke="#5c4e80" d="M7 14H16.5 M9 15H14.5"/>
+        </g>
+        <g id="agy-o-nube" transform="translate(450 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Original · Flotante · Nube</title>
+          <path stroke="#b79bff" d="M9 0H14.5 M7 1H16.5 M6 2H7.5 M10 2H13.5 M16 2H17.5 M5 3H7.5 M10 3H13.5 M16 3H18.5 M5 4H7.5 M10 4H13.5 M16 4H18.5 M5 5H18.5 M6 6H8.5 M15 6H17.5"/>
+          <path stroke="#dfd2ff" d="M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="711">Flotante</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="580" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="agy-d-local" transform="translate(618 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Fauna · Mariposa · Local</title>
+          <path stroke="#cab6ff" d="M6 0H7.5 M16 0H17.5 M7 1H8.5 M15 1H16.5 M1 2H2.5 M8 2H9.5 M14 2H15.5 M21 2H22.5 M1 3H4.5 M9 3H10.5 M13 3H14.5 M19 3H22.5"/>
+          <path stroke="#c3abff" d="M1 4H1.5 M1 5H1.5 M3 9H3.5 M2 10H3.5 M2 11H3.5"/>
+          <path stroke="#dbcdff" d="M2 4H5.5 M18 4H21.5 M2 5H5.5 M18 5H21.5 M2 6H5.5 M18 6H21.5 M3 7H5.5 M18 7H20.5 M5 8H7.5 M16 8H18.5 M4 9H7.5 M16 9H19.5 M4 10H7.5 M16 10H19.5 M4 11H7.5 M16 11H19.5"/>
+          <path stroke="#b79bff" d="M6 4H6.5 M17 4H17.5 M6 5H7.5 M16 5H17.5 M6 6H8.5 M15 6H17.5 M6 7H8.5 M15 7H17.5 M8 8H8.5 M15 8H15.5 M8 10H8.5 M15 10H15.5 M8 11H8.5 M15 11H15.5"/>
+          <path stroke="#ffd278" d="M11 4H12.5 M10 5H13.5 M10 6H13.5 M10 7H13.5 M10 8H13.5 M10 9H13.5 M10 10H13.5 M11 11H12.5 M11 12H12.5 M11 13H12.5"/>
+          <path stroke="#9e87e1" d="M22 4H22.5 M22 5H22.5 M20 9H20.5 M20 10H21.5 M20 11H21.5"/>
+          <path stroke="#917dd0" d="M3 12H7.5 M16 12H20.5 M4 13H6.5 M17 13H19.5 M4 14H5.5 M16 14H17.5 M4 15H4.5 M17 15H17.5"/>
+        </g>
+        <g id="agy-d-nube" transform="translate(786 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Fauna · Mariposa · Nube</title>
+          <path stroke="#cab6ff" d="M6 0H7.5 M16 0H17.5 M1 1H1.5 M8 1H9.5 M14 1H15.5 M22 1H22.5 M1 2H1.5 M6 2H6.5 M17 2H17.5 M22 2H22.5 M1 3H1.5 M6 3H7.5 M16 3H17.5 M22 3H22.5"/>
+          <path stroke="#dbcdff" d="M2 1H2.5 M21 1H21.5 M2 2H5.5 M18 2H21.5 M2 3H5.5 M18 3H21.5 M4 4H7.5 M16 4H19.5 M4 5H7.5 M16 5H19.5 M4 6H7.5 M16 6H19.5 M4 7H7.5 M16 7H19.5 M4 8H7.5 M16 8H19.5 M4 9H5.5 M18 9H19.5 M4 11H5.5"/>
+          <path stroke="#ffd278" d="M11 2H12.5 M10 3H13.5 M10 4H13.5 M10 5H13.5 M10 6H13.5 M10 7H13.5"/>
+          <path stroke="#c3abff" d="M2 4H3.5 M3 5H3.5 M3 6H3.5 M2 7H3.5 M2 8H3.5 M3 9H3.5"/>
+          <path stroke="#b79bff" d="M8 4H8.5 M15 4H15.5 M8 5H8.5 M15 5H15.5 M8 7H8.5 M15 7H15.5"/>
+          <path stroke="#9e87e1" d="M20 4H21.5 M20 5H20.5 M20 6H20.5 M20 7H21.5 M20 8H21.5 M20 9H20.5"/>
+          <path stroke="#eaf6ff" d="M8 8H8.5 M11 8H12.5 M15 8H15.5 M11 9H12.5 M9 10H14.5 M8 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="711">Mariposa</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="580" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="agy-e-local" transform="translate(954 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Órbita · Platillo volador · Local</title>
+          <path stroke="#cab6ff" d="M9 0H14.5 M8 1H15.5 M7 2H8.5 M15 2H16.5 M6 3H7.5 M16 3H17.5"/>
+          <path stroke="#c3abff" d="M5 4H5.5 M5 5H5.5 M5 6H5.5 M3 7H5.5 M0 8H1.5 M0 9H1.5"/>
+          <path stroke="#b79bff" d="M6 4H6.5 M17 4H17.5 M6 5H6.5 M17 5H17.5 M6 6H7.5 M16 6H17.5 M6 7H7.5 M16 7H17.5 M6 8H7.5 M12 8H13.5 M6 9H7.5 M12 9H13.5 M6 10H7.5 M12 10H13.5 M6 11H7.5 M12 11H13.5"/>
+          <path stroke="#fff2d5" d="M9 4H10.5 M13 4H14.5 M9 5H10.5 M13 5H14.5 M8 6H8.5 M15 6H15.5 M8 7H15.5"/>
+          <path stroke="#9e87e1" d="M18 4H18.5 M18 5H18.5 M18 6H18.5 M18 7H20.5 M18 8H19.5 M22 8H23.5 M18 9H19.5 M22 9H23.5 M18 10H19.5 M18 11H19.5"/>
+          <path stroke="#ffd278" d="M2 8H3.5 M8 8H9.5 M14 8H15.5 M2 9H3.5 M8 9H9.5 M14 9H15.5 M2 10H3.5 M8 10H9.5 M14 10H15.5 M8 11H9.5 M14 11H15.5"/>
+          <path stroke="#ffcc80" d="M4 8H5.5 M10 8H11.5 M16 8H17.5 M20 8H21.5 M4 9H5.5 M10 9H11.5 M16 9H17.5 M20 9H21.5 M4 10H5.5 M10 10H11.5 M16 10H17.5 M20 10H21.5 M4 11H5.5 M10 11H11.5 M16 11H17.5"/>
+          <path stroke="#68dbf9" d="M7 12H8.5 M15 12H16.5 M6 13H7.5 M16 13H17.5 M5 14H6.5 M17 14H18.5 M4 15H5.5 M18 15H19.5"/>
+        </g>
+        <g id="agy-e-nube" transform="translate(1122 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Órbita · Platillo volador · Nube</title>
+          <path stroke="#fff2d5" d="M9 0H14.5 M8 1H8.5 M15 1H15.5 M9 2H10.5 M13 2H14.5 M9 3H10.5 M13 3H14.5"/>
+          <path stroke="#cab6ff" d="M7 1H7.5 M16 1H16.5 M5 2H6.5 M17 2H18.5 M5 3H6.5 M17 3H18.5"/>
+          <path stroke="#c3abff" d="M5 4H5.5 M4 5H5.5 M0 6H1.5 M4 6H5.5 M0 7H1.5 M4 7H5.5 M2 8H3.5"/>
+          <path stroke="#b79bff" d="M6 4H7.5 M16 4H17.5 M6 5H7.5 M10 5H13.5 M16 5H17.5 M6 6H7.5 M10 6H13.5 M16 6H17.5 M6 7H7.5 M10 7H13.5 M16 7H17.5 M6 8H9.5 M12 8H15.5 M6 9H9.5 M12 9H15.5 M9 10H9.5 M12 10H14.5 M6 11H6.5 M9 11H9.5 M14 11H15.5"/>
+          <path stroke="#ffd278" d="M8 4H8.5 M15 4H15.5 M3 5H3.5 M8 5H9.5 M14 5H15.5 M20 5H20.5 M2 6H3.5 M8 6H9.5 M14 6H15.5 M20 6H21.5 M2 7H3.5 M8 7H9.5 M14 7H15.5 M20 7H21.5"/>
+          <path stroke="#9e87e1" d="M18 4H18.5 M18 5H19.5 M18 6H19.5 M22 6H23.5 M18 7H19.5 M22 7H23.5 M18 8H19.5 M18 9H19.5"/>
+          <path stroke="#ffcc80" d="M4 8H5.5 M10 8H11.5 M16 8H17.5 M20 8H21.5 M4 9H5.5 M10 9H11.5 M16 9H17.5 M10 10H11.5 M4 11H5.5 M10 11H10.5 M16 11H16.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="711">Platillo volador</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="580" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="agy-f-local" transform="translate(1290 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Fantasía · Murciélago · Local</title>
+          <path stroke="#cab6ff" d="M2 0H3.5 M20 0H21.5 M2 1H4.5 M19 1H21.5 M2 2H5.5 M18 2H21.5 M2 3H6.5 M9 3H10.5 M13 3H14.5 M17 3H21.5"/>
+          <path stroke="#986bdd" d="M1 4H3.5 M5 4H5.5 M18 4H18.5 M20 4H22.5 M1 5H2.5 M21 5H22.5 M1 6H1.5 M4 6H5.5 M18 6H19.5 M22 6H22.5 M3 7H5.5 M18 7H20.5"/>
+          <path stroke="#b79bff" d="M6 4H7.5 M9 4H14.5 M16 4H17.5 M6 5H17.5 M6 6H8.5 M11 6H12.5 M15 6H17.5 M6 7H8.5 M11 7H12.5 M15 7H17.5 M6 8H8.5 M15 8H17.5 M7 9H9.5 M14 9H16.5 M8 10H9.5 M14 10H15.5 M9 11H9.5 M14 11H14.5"/>
+          <path stroke="#c3abff" d="M3 8H5.5 M2 9H5.5 M2 10H4.5 M2 11H3.5"/>
+          <path stroke="#fff2d5" d="M11 8H12.5 M10 9H13.5 M10 10H13.5 M10 11H10.5 M13 11H13.5"/>
+          <path stroke="#9e87e1" d="M18 8H20.5 M18 9H21.5 M19 10H21.5 M20 11H21.5"/>
+          <path stroke="#917dd0" d="M2 12H2.5 M10 12H13.5 M21 12H21.5 M11 13H12.5 M11 14H12.5"/>
+        </g>
+        <g id="agy-f-nube" transform="translate(1458 592) scale(5.5) translate(.5 .5)">
+          <title>Antigravity CLI · Fantasía · Murciélago · Nube</title>
+          <path stroke="#cab6ff" d="M2 0H4.5 M19 0H21.5 M2 1H5.5 M18 1H21.5 M2 2H6.5 M9 2H10.5 M13 2H14.5 M17 2H21.5 M1 3H3.5 M5 3H7.5 M9 3H14.5 M16 3H18.5 M20 3H22.5"/>
+          <path stroke="#986bdd" d="M1 4H2.5 M21 4H22.5 M1 5H1.5 M4 5H5.5 M18 5H19.5 M22 5H22.5 M3 6H5.5 M18 6H20.5 M3 7H5.5 M18 7H20.5"/>
+          <path stroke="#b79bff" d="M6 4H17.5 M6 5H8.5 M11 5H12.5 M15 5H17.5 M6 6H8.5 M11 6H12.5 M15 6H17.5 M6 7H8.5 M11 7H12.5 M15 7H17.5 M7 8H9.5 M14 8H16.5 M8 9H9.5 M14 9H15.5 M7 11H9.5 M14 11H14.5 M17 11H17.5"/>
+          <path stroke="#c3abff" d="M2 8H5.5 M2 9H4.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#9e87e1" d="M18 8H21.5 M19 9H21.5 M18 11H19.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="711">Murciélago</text>
+    </g>
+  </g>
+  <g id="row-opencode">
+    <path class="line" d="M56 732H1608"/>
+    <circle cx="66" cy="808" r="5" fill="#7fb0ff"/>
+    <text class="agent" x="85" y="815">OpenCode</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="736" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="opencode-o-local" transform="translate(282 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Original · Pantalla · Local</title>
+          <path stroke="#7fb0ff" d="M4 0H19.5 M2 1H21.5 M2 2H5.5 M18 2H21.5 M2 3H3.5 M20 3H21.5 M2 4H3.5 M20 4H21.5 M2 5H3.5 M20 5H21.5 M2 6H3.5 M20 6H21.5 M2 7H3.5 M20 7H21.5 M2 8H3.5 M20 8H21.5 M2 9H5.5 M18 9H21.5 M2 10H21.5 M4 11H19.5"/>
+          <path stroke="#c5dbff" d="M8 4H9.5 M14 4H15.5 M8 5H9.5 M14 5H15.5 M8 6H9.5 M14 6H15.5 M8 7H9.5 M14 7H15.5"/>
+          <path stroke="#405880" d="M7 12H8.5 M15 12H16.5 M7 13H8.5 M15 13H16.5 M5 14H8.5 M15 14H18.5 M5 15H8.5 M15 15H18.5"/>
+        </g>
+        <g id="opencode-o-nube" transform="translate(450 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Original · Pantalla · Nube</title>
+          <path stroke="#7fb0ff" d="M4 0H7.5 M16 0H19.5 M3 1H4.5 M19 1H20.5 M3 2H4.5 M19 2H20.5 M3 3H4.5 M19 3H20.5 M3 4H4.5 M19 4H20.5 M3 5H4.5 M19 5H20.5 M4 6H7.5 M16 6H19.5 M6 7H7.5 M16 7H17.5"/>
+          <path stroke="#c5dbff" d="M8 0H15.5 M8 2H9.5 M14 2H15.5 M8 3H9.5 M14 3H15.5 M8 4H9.5 M14 4H15.5 M8 6H15.5 M8 7H8.5 M15 7H15.5 M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="867">Pantalla</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="736" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="opencode-d-local" transform="translate(618 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Fauna · Búho · Local</title>
+          <path stroke="#a2c5ff" d="M4 0H5.5 M18 0H19.5 M4 1H7.5 M16 1H19.5 M4 2H19.5 M3 3H20.5"/>
+          <path stroke="#93bdff" d="M3 4H3.5 M3 5H3.5 M3 6H3.5 M3 7H3.5"/>
+          <path stroke="#fff2d5" d="M4 4H19.5 M4 5H6.5 M9 5H14.5 M17 5H19.5 M4 6H6.5 M9 6H14.5 M17 6H19.5 M4 7H19.5 M6 8H9.5 M14 8H17.5 M6 9H9.5 M14 9H17.5 M6 10H9.5 M14 10H17.5 M6 11H8.5 M15 11H17.5"/>
+          <path stroke="#6e99e1" d="M20 4H20.5 M20 5H20.5 M20 6H20.5 M20 7H20.5"/>
+          <path stroke="#587bb8" d="M3 8H5.5 M18 8H20.5 M3 9H5.5 M18 9H20.5 M3 10H5.5 M18 10H20.5 M3 11H5.5 M18 11H20.5 M3 12H5.5 M18 12H20.5 M5 13H5.5 M18 13H18.5"/>
+          <path stroke="#ffca73" d="M10 8H13.5 M10 9H13.5 M10 10H13.5 M11 11H12.5 M6 12H6.5 M9 12H9.5 M14 12H14.5 M17 12H17.5 M6 13H9.5 M14 13H17.5 M7 14H9.5 M14 14H16.5 M7 15H9.5 M14 15H16.5"/>
+          <path stroke="#658dd0" d="M10 12H13.5 M10 13H13.5"/>
+        </g>
+        <g id="opencode-d-nube" transform="translate(786 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Fauna · Búho · Nube</title>
+          <path stroke="#a2c5ff" d="M4 0H5.5 M18 0H19.5 M4 1H5.5 M18 1H19.5 M3 2H5.5 M10 2H13.5 M18 2H20.5 M3 3H5.5 M10 3H13.5 M18 3H20.5"/>
+          <path stroke="#fff2d5" d="M6 1H7.5 M16 1H17.5 M6 2H9.5 M14 2H17.5 M6 3H9.5 M14 3H17.5 M4 4H6.5 M9 4H9.5 M14 4H14.5 M17 4H19.5 M4 5H6.5 M9 5H9.5 M14 5H14.5 M17 5H19.5 M4 6H9.5 M14 6H19.5 M4 7H9.5 M14 7H19.5"/>
+          <path stroke="#93bdff" d="M3 4H3.5 M3 5H3.5 M3 6H3.5 M3 7H3.5"/>
+          <path stroke="#ffca73" d="M10 4H13.5 M10 5H13.5 M10 6H13.5 M10 7H13.5"/>
+          <path stroke="#6e99e1" d="M20 4H20.5 M20 5H20.5 M20 6H20.5 M20 7H20.5"/>
+          <path stroke="#587bb8" d="M3 8H5.5 M18 8H20.5 M3 9H5.5 M18 9H20.5 M4 11H5.5"/>
+          <path stroke="#7fb0ff" d="M6 8H7.5 M16 8H17.5 M6 9H6.5 M17 9H17.5"/>
+          <path stroke="#eaf6ff" d="M8 8H15.5 M9 9H14.5 M9 10H14.5 M8 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="867">Búho</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="736" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="opencode-e-local" transform="translate(954 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Órbita · Satélite · Local</title>
+          <path stroke="#ffd278" d="M11 0H12.5 M11 1H12.5 M11 2H12.5 M10 3H13.5 M11 12H12.5 M8 13H9.5 M11 13H12.5 M14 13H15.5 M9 14H14.5 M11 15H12.5"/>
+          <path stroke="#a2c5ff" d="M8 3H9.5 M14 3H15.5"/>
+          <path stroke="#9fdafa" d="M1 4H3.5 M5 4H6.5 M17 4H18.5 M20 4H22.5 M1 5H3.5 M5 5H6.5 M17 5H18.5 M20 5H22.5 M1 6H3.5 M5 6H7.5 M16 6H18.5 M20 6H22.5"/>
+          <path stroke="#7fb0ff" d="M8 4H9.5 M14 4H15.5 M8 5H9.5 M14 5H15.5 M8 6H8.5 M15 6H15.5 M8 7H8.5 M15 7H15.5 M8 8H8.5 M15 8H15.5 M8 9H9.5 M14 9H15.5 M8 10H9.5 M14 10H15.5 M8 11H9.5 M14 11H15.5"/>
+          <path stroke="#fff2d5" d="M10 4H13.5 M10 6H13.5 M10 7H13.5 M10 8H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#5c9adc" d="M1 8H3.5 M5 8H7.5 M16 8H18.5 M20 8H22.5 M1 9H3.5 M5 9H6.5 M17 9H18.5 M20 9H22.5 M1 10H3.5 M5 10H6.5 M17 10H18.5 M20 10H22.5"/>
+        </g>
+        <g id="opencode-e-nube" transform="translate(1122 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Órbita · Satélite · Nube</title>
+          <path stroke="#ffd278" d="M11 0H12.5 M11 1H12.5 M10 2H13.5 M10 3H13.5"/>
+          <path stroke="#a2c5ff" d="M8 2H9.5 M14 2H15.5 M8 3H9.5 M14 3H15.5"/>
+          <path stroke="#5c9adc" d="M1 3H3.5 M5 3H6.5 M17 3H18.5 M20 3H22.5 M1 8H3.5 M5 8H6.5 M17 8H18.5 M20 8H22.5 M4 11H6.5 M16 11H16.5"/>
+          <path stroke="#9fdafa" d="M1 4H3.5 M5 4H6.5 M17 4H18.5 M20 4H22.5 M1 5H3.5 M5 5H7.5 M16 5H18.5 M20 5H22.5 M1 6H3.5 M5 6H7.5 M16 6H18.5 M20 6H22.5 M1 7H3.5 M5 7H6.5 M17 7H18.5 M20 7H22.5"/>
+          <path stroke="#7fb0ff" d="M8 4H9.5 M14 4H15.5 M8 5H8.5 M15 5H15.5 M8 6H8.5 M15 6H15.5 M8 7H9.5 M14 7H15.5 M8 8H15.5 M8 9H15.5 M9 10H14.5 M9 11H10.5 M14 11H15.5"/>
+          <path stroke="#fff2d5" d="M10 5H13.5 M10 6H13.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="867">Satélite</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="736" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="opencode-f-local" transform="translate(1290 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Fantasía · Caballero · Local</title>
+          <path stroke="#ffbc70" d="M9 0H16.5 M7 1H18.5 M6 2H10.5 M16 2H19.5 M6 3H8.5 M17 3H18.5"/>
+          <path stroke="#bfd8ff" d="M5 4H9.5 M4 5H9.5 M4 6H9.5 M4 7H9.5"/>
+          <path stroke="#7fb0ff" d="M10 4H16.5 M10 5H17.5 M10 6H17.5 M10 7H17.5 M17 8H17.5 M17 9H17.5 M10 10H11.5 M16 10H17.5 M10 11H11.5 M16 11H17.5"/>
+          <path stroke="#93bdff" d="M3 6H3.5 M3 7H3.5 M3 8H4.5 M3 9H4.5 M3 10H5.5 M3 11H5.5"/>
+          <path stroke="#6e99e1" d="M18 6H18.5 M18 7H18.5 M18 8H18.5 M18 9H18.5 M18 10H18.5 M18 11H18.5"/>
+          <path stroke="#fff2d5" d="M7 9H8.5 M13 9H14.5 M6 10H9.5 M12 10H15.5 M6 11H9.5 M12 11H15.5"/>
+          <path stroke="#658dd0" d="M4 12H6.5 M8 12H8.5 M10 12H11.5 M13 12H13.5 M15 12H17.5 M4 13H6.5 M8 13H8.5 M10 13H11.5 M13 13H13.5 M15 13H17.5 M5 14H16.5 M7 15H14.5"/>
+        </g>
+        <g id="opencode-f-nube" transform="translate(1458 748) scale(5.5) translate(.5 .5)">
+          <title>OpenCode · Fantasía · Caballero · Nube</title>
+          <path stroke="#ffbc70" d="M9 0H16.5 M7 1H18.5 M6 2H8.5 M17 2H18.5 M5 3H16.5"/>
+          <path stroke="#93bdff" d="M3 4H3.5 M3 5H3.5 M3 6H3.5 M3 7H3.5 M4 8H5.5 M5 9H5.5"/>
+          <path stroke="#bfd8ff" d="M4 4H5.5 M4 5H4.5 M4 6H4.5 M4 7H5.5"/>
+          <path stroke="#fff2d5" d="M6 4H9.5 M12 4H15.5 M7 6H8.5 M13 6H14.5 M6 7H9.5 M12 7H15.5"/>
+          <path stroke="#7fb0ff" d="M10 4H11.5 M16 4H17.5 M17 5H17.5 M17 6H17.5 M10 7H11.5 M16 7H17.5 M6 8H6.5 M8 8H8.5 M15 8H17.5 M6 9H9.5 M14 9H16.5 M7 11H9.5 M14 11H14.5 M17 11H17.5"/>
+          <path stroke="#6e99e1" d="M18 4H18.5 M18 5H18.5 M18 6H18.5 M18 7H18.5"/>
+          <path stroke="#eaf6ff" d="M10 8H11.5 M13 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5 M18 11H19.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="867">Caballero</text>
+    </g>
+  </g>
+  <g id="row-rose">
+    <path class="line" d="M56 888H1608"/>
+    <circle cx="66" cy="964" r="5" fill="#ff6aa8"/>
+    <text class="agent" x="85" y="971">Gentle Shell</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="892" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="rose-o-local" transform="translate(282 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Original · Rosa · Local</title>
+          <path stroke="#ff1f7a" d="M8 0H15.5 M6 1H17.5 M4 2H9.5 M14 2H19.5 M4 3H8.5 M15 3H19.5 M4 4H7.5 M10 4H19.5 M4 5H7.5 M10 5H19.5 M4 6H9.5 M16 6H19.5 M5 7H10.5 M15 7H18.5"/>
+          <path stroke="#c2185b" d="M6 8H17.5 M8 9H15.5 M11 10H12.5 M6 11H6.5 M11 11H12.5 M17 11H17.5"/>
+          <path stroke="#3f9d5a" d="M1 10H4.5 M19 10H22.5 M1 11H5.5 M18 11H22.5 M3 12H8.5 M15 12H20.5 M5 13H9.5 M14 13H18.5 M7 14H9.5 M14 14H16.5"/>
+          <path stroke="#2e7d46" d="M11 12H12.5 M11 13H12.5 M10 14H13.5 M11 15H12.5"/>
+        </g>
+        <g id="rose-o-nube" transform="translate(450 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Original · Rosa · Nube</title>
+          <path stroke="#ff1f7a" d="M8 0H15.5 M6 1H9.5 M14 1H17.5 M6 2H8.5 M12 2H17.5 M6 3H9.5 M16 3H17.5"/>
+          <path stroke="#3f9d5a" d="M2 4H4.5 M19 4H21.5 M2 5H5.5 M18 5H21.5 M4 6H5.5 M18 6H19.5"/>
+          <path stroke="#c2185b" d="M7 4H16.5 M6 5H6.5 M9 5H14.5 M17 5H17.5 M6 6H8.5 M11 6H12.5 M15 6H17.5 M6 7H9.5 M14 7H17.5"/>
+          <path stroke="#ffbcd8" d="M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="1023">Rosa</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="892" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="rose-d-local" transform="translate(618 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Fauna · Caracol · Local</title>
+          <path stroke="#ff92bf" d="M14 0H17.5 M12 1H19.5 M11 2H14.5 M17 2H20.5 M10 3H12.5 M19 3H21.5"/>
+          <path stroke="#a3edbb" d="M1 3H2.5 M7 3H8.5"/>
+          <path stroke="#6ed39f" d="M1 4H2.5 M7 4H8.5 M2 5H2.5 M7 5H7.5 M2 6H7.5 M1 7H8.5 M0 8H1.5 M4 8H5.5 M8 8H9.5 M0 9H1.5 M4 9H5.5 M8 9H9.5 M0 10H9.5 M1 11H9.5 M2 12H21.5 M3 13H22.5 M4 14H20.5"/>
+          <path stroke="#ff6aa8" d="M10 4H11.5 M14 4H17.5 M10 5H11.5 M13 5H14.5 M17 5H17.5 M10 6H11.5 M13 6H14.5 M17 6H17.5 M10 7H11.5 M13 7H17.5 M12 8H12.5 M12 9H17.5 M13 10H17.5"/>
+          <path stroke="#db5e97" d="M20 4H21.5 M18 5H18.5 M20 5H21.5 M18 6H18.5 M20 6H21.5 M18 7H18.5 M20 7H21.5"/>
+          <path stroke="#71d2a1" d="M11 8H11.5 M19 8H21.5 M11 9H11.5 M18 9H20.5 M18 10H18.5 M10 11H11.5 M19 11H20.5"/>
+        </g>
+        <g id="rose-d-nube" transform="translate(786 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Fauna · Caracol · Nube</title>
+          <path stroke="#ff92bf" d="M12 0H19.5 M10 1H12.5 M19 1H21.5 M10 2H11.5 M14 2H17.5 M20 2H21.5 M10 3H11.5 M13 3H14.5 M17 3H18.5 M20 3H21.5"/>
+          <path stroke="#a3edbb" d="M1 1H2.5 M7 1H8.5 M1 2H2.5 M7 2H8.5 M2 3H2.5 M7 3H7.5"/>
+          <path stroke="#6ed39f" d="M2 4H7.5 M1 5H8.5 M0 6H1.5 M4 6H5.5 M8 6H9.5 M0 7H1.5 M4 7H5.5 M8 7H9.5 M0 8H9.5 M2 9H9.5 M9 10H9.5 M4 11H5.5 M8 11H9.5"/>
+          <path stroke="#ff6aa8" d="M10 4H11.5 M13 4H14.5 M17 4H17.5 M10 5H11.5 M13 5H17.5 M11 6H12.5 M11 7H17.5"/>
+          <path stroke="#db5e97" d="M18 4H18.5 M20 4H21.5 M18 5H18.5 M20 5H21.5 M19 6H21.5 M18 7H20.5"/>
+          <path stroke="#eaf6ff" d="M13 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#71d2a1" d="M14 8H18.5 M14 9H21.5 M14 10H14.5 M14 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="1023">Caracol</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="892" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="rose-e-local" transform="translate(954 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Órbita · Planeta con anillos · Local</title>
+          <path stroke="#ffe7ac" d="M20 0H21.5 M20 1H21.5 M2 13H3.5 M2 14H3.5"/>
+          <path stroke="#ffb5d4" d="M10 1H11.5 M10 2H11.5 M10 3H11.5 M8 4H11.5 M8 5H11.5 M8 6H11.5 M8 7H11.5"/>
+          <path stroke="#ff92bf" d="M12 1H15.5 M8 2H9.5 M12 2H17.5 M6 3H9.5 M12 3H18.5"/>
+          <path stroke="#ff82b6" d="M5 4H5.5 M4 5H5.5 M4 6H5.5 M3 7H5.5"/>
+          <path stroke="#ff6aa8" d="M6 4H7.5 M6 5H7.5 M6 6H7.5 M6 7H7.5 M14 8H17.5 M14 9H17.5 M14 10H17.5 M14 11H17.5"/>
+          <path stroke="#71d2a1" d="M12 4H13.5 M12 5H13.5 M12 6H13.5 M12 7H13.5 M10 8H13.5 M20 8H21.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#8ce5ae" d="M14 4H19.5 M22 4H23.5 M14 5H23.5 M14 6H19.5 M22 6H23.5 M14 7H19.5 M21 7H22.5 M2 8H9.5 M1 9H9.5 M0 10H9.5 M0 11H3.5 M6 11H9.5"/>
+          <path stroke="#db5e97" d="M18 8H19.5 M18 9H19.5 M18 10H18.5"/>
+          <path stroke="#c8578d" d="M6 12H16.5 M7 13H15.5 M9 14H13.5"/>
+        </g>
+        <g id="rose-e-nube" transform="translate(1122 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Órbita · Planeta con anillos · Nube</title>
+          <path stroke="#ffb5d4" d="M10 0H11.5 M8 1H11.5 M8 2H11.5 M8 3H11.5"/>
+          <path stroke="#ff92bf" d="M12 0H15.5 M12 1H17.5 M5 2H7.5 M12 2H17.5 M4 3H7.5 M12 3H17.5"/>
+          <path stroke="#ffe7ac" d="M20 0H21.5 M20 3H21.5"/>
+          <path stroke="#71d2a1" d="M18 2H19.5 M22 2H23.5 M18 3H19.5 M22 3H23.5 M6 4H13.5 M3 5H3.5 M6 5H13.5 M2 6H3.5 M6 6H13.5 M1 7H3.5 M6 7H13.5"/>
+          <path stroke="#ff82b6" d="M4 4H5.5 M4 5H5.5 M4 6H5.5 M4 7H5.5"/>
+          <path stroke="#8ce5ae" d="M14 4H19.5 M22 4H23.5 M14 5H19.5 M21 5H22.5 M14 6H21.5 M14 7H19.5 M0 8H3.5 M6 8H9.5 M2 9H3.5 M7 9H9.5 M9 10H9.5 M6 11H6.5 M9 11H9.5"/>
+          <path stroke="#ff6aa8" d="M10 8H17.5 M10 9H15.5 M10 10H14.5 M10 11H10.5 M14 11H16.5"/>
+          <path stroke="#eaf6ff" d="M4 11H5.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="1023">Planeta con anillos</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="892" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="rose-f-local" transform="translate(1290 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Fantasía · Hada del jardín · Local</title>
+          <path stroke="#ffd278" d="M11 0H12.5 M10 1H13.5 M10 2H13.5 M10 3H13.5 M6 4H9.5 M14 4H17.5 M6 5H8.5 M15 5H17.5 M6 6H8.5 M15 6H17.5 M6 7H7.5 M16 7H17.5"/>
+          <path stroke="#ff92bf" d="M5 1H6.5 M17 1H18.5 M4 2H7.5 M9 2H9.5 M14 2H14.5 M16 2H19.5 M4 3H9.5 M14 3H19.5"/>
+          <path stroke="#ff82b6" d="M5 4H5.5 M3 5H5.5 M3 6H5.5 M4 7H5.5 M4 8H5.5 M4 9H5.5 M5 10H5.5"/>
+          <path stroke="#ff6aa8" d="M10 4H13.5 M6 8H6.5 M17 8H17.5 M6 9H6.5 M17 9H17.5 M6 10H7.5 M16 10H17.5 M6 11H7.5 M16 11H17.5"/>
+          <path stroke="#db5e97" d="M18 4H18.5 M18 5H20.5 M18 6H20.5 M18 7H19.5 M18 8H19.5 M18 9H19.5 M18 10H18.5"/>
+          <path stroke="#d6faff" d="M9 8H10.5 M13 8H14.5 M9 9H10.5 M13 9H14.5 M8 11H15.5"/>
+          <path stroke="#65d097" d="M1 12H4.5 M7 12H16.5 M19 12H22.5 M1 13H6.5 M9 13H14.5 M17 13H22.5 M3 14H8.5 M11 14H12.5 M15 14H20.5 M6 15H17.5"/>
+        </g>
+        <g id="rose-f-nube" transform="translate(1458 904) scale(5.5) translate(.5 .5)">
+          <title>Gentle Shell · Fantasía · Hada del jardín · Nube</title>
+          <path stroke="#ffd278" d="M11 0H12.5 M6 1H7.5 M9 1H14.5 M16 1H17.5 M6 2H17.5 M6 3H8.5 M15 3H17.5"/>
+          <path stroke="#ff92bf" d="M4 1H5.5 M18 1H19.5 M4 2H5.5 M18 2H19.5 M3 3H5.5 M18 3H20.5"/>
+          <path stroke="#ff82b6" d="M4 4H5.5 M4 5H5.5 M4 6H5.5 M5 7H5.5"/>
+          <path stroke="#ff6aa8" d="M6 4H7.5 M16 4H17.5 M6 5H6.5 M17 5H17.5 M6 6H6.5 M17 6H17.5 M6 7H7.5 M16 7H17.5 M8 8H9.5 M14 8H15.5 M9 9H9.5 M14 9H14.5 M8 11H9.5 M14 11H14.5"/>
+          <path stroke="#db5e97" d="M18 4H19.5 M18 5H19.5 M18 6H19.5 M18 7H18.5"/>
+          <path stroke="#d6faff" d="M9 5H10.5 M13 5H14.5 M9 6H10.5 M13 6H14.5"/>
+          <path stroke="#71d2a1" d="M6 8H7.5 M16 8H17.5 M1 9H6.5 M17 9H22.5 M7 11H7.5 M17 11H19.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M10 9H13.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="1023">Hada del jardín</text>
+    </g>
+  </g>
+  <g id="row-deepseek">
+    <path class="line" d="M56 1044H1608"/>
+    <circle cx="66" cy="1120" r="5" fill="#8b9dff"/>
+    <text class="agent" x="85" y="1127">DeepSeek</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="1048" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="deepseek-o-local" transform="translate(282 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Original · Ballena · Local</title>
+          <path stroke="#8b9dff" d="M17 0H18.5 M22 0H23.5 M17 1H23.5 M18 2H22.5 M20 3H21.5 M3 4H12.5 M20 4H21.5 M2 5H15.5 M20 5H21.5 M1 6H18.5 M20 6H21.5 M1 7H22.5 M0 8H4.5 M7 8H22.5 M0 9H4.5 M7 9H22.5 M0 10H4.5 M7 10H21.5 M0 11H4.5 M7 11H21.5"/>
+          <path stroke="#cbd3ff" d="M3 1H4.5 M8 1H9.5 M4 2H5.5 M7 2H8.5 M6 3H6.5 M0 12H20.5 M1 13H19.5 M2 14H17.5 M5 15H14.5"/>
+        </g>
+        <g id="deepseek-o-nube" transform="translate(450 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Original · Ballena · Nube</title>
+          <path stroke="#cbd3ff" d="M4 0H5.5 M8 0H9.5 M5 1H8.5 M3 2H11.5 M2 3H11.5 M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+          <path stroke="#8b9dff" d="M17 0H18.5 M22 0H23.5 M18 1H23.5 M12 2H12.5 M20 2H21.5 M12 3H15.5 M20 3H21.5 M1 4H3.5 M6 4H21.5 M0 5H3.5 M6 5H20.5 M1 6H18.5 M3 7H8.5 M14 7H16.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="1179">Ballena</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="1048" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="deepseek-d-local" transform="translate(618 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Fauna · Orca · Local</title>
+          <path stroke="#68dbf9" d="M4 0H5.5 M2 1H3.5 M6 1H7.5 M7 2H8.5 M6 3H9.5"/>
+          <path stroke="#aab7ff" d="M18 2H19.5 M22 2H23.5 M10 3H10.5 M18 3H23.5"/>
+          <path stroke="#9eadff" d="M3 4H5.5 M2 5H5.5 M1 6H4.5 M0 7H4.5 M0 8H1.5 M0 9H1.5 M0 10H1.5"/>
+          <path stroke="#8b9dff" d="M6 4H9.5 M6 5H9.5 M7 6H9.5 M16 6H16.5 M7 7H9.5 M16 7H17.5 M12 8H13.5 M16 8H17.5 M12 9H13.5 M16 9H17.5 M12 10H13.5 M16 10H17.5 M12 11H13.5 M16 11H16.5"/>
+          <path stroke="#fff2d5" d="M10 4H13.5 M10 5H15.5 M10 6H15.5 M10 7H15.5 M2 8H4.5 M7 8H11.5 M14 8H15.5 M2 9H11.5 M14 9H15.5 M2 10H3.5 M9 10H11.5 M14 10H15.5 M3 11H11.5 M14 11H15.5"/>
+          <path stroke="#7989e1" d="M19 4H22.5 M20 5H21.5 M20 6H21.5 M19 7H21.5 M18 8H20.5 M18 9H19.5"/>
+          <path stroke="#cee5ff" d="M1 12H15.5 M3 13H14.5 M5 14H12.5"/>
+        </g>
+        <g id="deepseek-d-nube" transform="translate(786 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Fauna · Orca · Nube</title>
+          <path stroke="#68dbf9" d="M4 0H5.5 M7 1H8.5 M6 2H9.5 M4 3H9.5"/>
+          <path stroke="#aab7ff" d="M18 1H19.5 M22 1H23.5 M10 2H10.5 M18 2H23.5 M3 3H3.5 M10 3H13.5 M19 3H22.5"/>
+          <path stroke="#9eadff" d="M1 4H4.5 M0 5H4.5 M0 6H4.5 M0 7H5.5"/>
+          <path stroke="#8b9dff" d="M7 4H9.5 M16 4H16.5 M7 5H9.5 M16 5H17.5 M7 6H9.5 M16 6H17.5 M6 7H9.5 M16 7H17.5 M16 8H16.5"/>
+          <path stroke="#fff2d5" d="M10 4H15.5 M10 5H15.5 M10 6H15.5 M10 7H15.5 M3 8H9.5 M3 9H9.5 M9 10H9.5 M4 11H5.5 M8 11H9.5"/>
+          <path stroke="#7989e1" d="M20 4H21.5 M19 5H21.5 M18 6H20.5 M18 7H19.5"/>
+          <path stroke="#eaf6ff" d="M10 8H15.5 M10 9H14.5 M10 10H14.5 M10 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="1179">Orca</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="1048" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="deepseek-e-local" transform="translate(954 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Órbita · Cohete · Local</title>
+          <path stroke="#aab7ff" d="M3 0H7.5 M4 1H9.5 M5 2H11.5 M6 3H14.5"/>
+          <path stroke="#8b9dff" d="M6 4H7.5 M14 4H17.5 M6 5H7.5 M15 5H17.5 M6 6H7.5 M16 6H17.5 M6 7H7.5 M16 7H17.5 M6 8H7.5 M16 8H17.5 M6 9H7.5 M16 9H17.5 M6 10H7.5 M15 10H17.5 M6 11H7.5 M14 11H17.5"/>
+          <path stroke="#c5ceff" d="M8 4H9.5 M8 5H9.5 M8 10H9.5 M8 11H9.5"/>
+          <path stroke="#d6faff" d="M10 4H13.5 M10 6H13.5 M10 7H13.5 M10 8H13.5 M10 9H13.5 M10 11H13.5"/>
+          <path stroke="#9eadff" d="M3 5H5.5 M2 6H5.5 M2 7H5.5 M4 8H5.5 M4 9H5.5 M4 10H5.5"/>
+          <path stroke="#7989e1" d="M18 5H19.5 M18 6H21.5 M18 7H22.5 M18 8H22.5 M18 9H21.5 M18 10H19.5"/>
+          <path stroke="#ffd278" d="M0 7H0.5 M0 8H3.5 M2 9H3.5 M3 10H3.5"/>
+          <path stroke="#6f7ed0" d="M6 12H14.5 M5 13H11.5 M4 14H9.5 M3 15H7.5"/>
+        </g>
+        <g id="deepseek-e-nube" transform="translate(1122 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Órbita · Cohete · Nube</title>
+          <path stroke="#aab7ff" d="M4 0H7.5 M5 1H7.5 M10 1H11.5 M6 2H7.5 M10 2H17.5 M3 3H7.5 M15 3H19.5"/>
+          <path stroke="#c5ceff" d="M8 0H9.5 M8 1H9.5 M8 2H9.5 M8 3H9.5 M8 6H9.5 M8 7H9.5"/>
+          <path stroke="#ffd278" d="M0 4H0.5 M2 4H3.5 M0 5H3.5 M3 6H3.5"/>
+          <path stroke="#9eadff" d="M4 4H5.5 M4 5H5.5 M4 6H5.5 M5 8H5.5 M4 9H5.5 M4 11H5.5"/>
+          <path stroke="#8b9dff" d="M6 4H7.5 M16 4H17.5 M6 5H7.5 M16 5H17.5 M6 6H7.5 M15 6H17.5 M6 7H7.5 M14 7H17.5 M6 8H9.5 M6 9H9.5 M9 10H9.5 M6 11H6.5 M9 11H9.5"/>
+          <path stroke="#d6faff" d="M10 4H13.5 M10 5H13.5 M10 7H13.5"/>
+          <path stroke="#7989e1" d="M18 4H22.5 M18 5H22.5 M18 6H19.5"/>
+          <path stroke="#eaf6ff" d="M10 8H11.5 M10 10H14.5 M10 11H10.5 M14 11H16.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="1179">Cohete</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="1048" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="deepseek-f-local" transform="translate(1290 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Fantasía · Medusa · Local</title>
+          <path stroke="#c5ceff" d="M10 0H13.5 M8 1H13.5 M8 2H13.5 M8 3H13.5 M6 4H9.5 M6 5H9.5 M6 6H6.5 M9 6H9.5 M6 7H6.5 M9 7H9.5"/>
+          <path stroke="#aab7ff" d="M14 1H15.5 M6 2H7.5 M14 2H17.5 M5 3H7.5 M14 3H18.5"/>
+          <path stroke="#9eadff" d="M4 4H5.5 M3 5H5.5 M3 6H5.5 M2 7H5.5 M2 8H5.5 M3 9H5.5 M4 10H5.5 M5 11H5.5"/>
+          <path stroke="#8b9dff" d="M10 4H17.5 M10 5H17.5 M10 6H14.5 M17 6H17.5 M10 7H14.5 M17 7H17.5 M6 8H6.5 M9 8H14.5 M17 8H17.5 M6 9H17.5 M6 10H6.5 M8 10H13.5 M15 10H17.5 M6 11H6.5 M9 11H12.5 M15 11H16.5"/>
+          <path stroke="#7989e1" d="M18 4H19.5 M18 5H20.5 M18 6H20.5 M18 7H21.5 M18 8H21.5 M18 9H20.5 M18 10H19.5"/>
+          <path stroke="#6f7ed0" d="M4 12H5.5 M8 12H9.5 M12 12H13.5 M16 12H17.5 M3 13H4.5 M8 13H9.5 M12 13H13.5 M17 13H18.5 M4 14H5.5 M7 14H8.5 M13 14H14.5 M16 14H17.5 M5 15H6.5 M15 15H16.5"/>
+        </g>
+        <g id="deepseek-f-nube" transform="translate(1458 1060) scale(5.5) translate(.5 .5)">
+          <title>DeepSeek · Fantasía · Medusa · Nube</title>
+          <path stroke="#c5ceff" d="M10 0H13.5 M6 1H13.5 M6 2H13.5 M6 3H13.5"/>
+          <path stroke="#aab7ff" d="M14 1H17.5 M4 2H5.5 M14 2H19.5 M3 3H5.5 M14 3H20.5"/>
+          <path stroke="#9eadff" d="M3 4H5.5 M2 5H5.5 M3 6H5.5 M5 7H5.5 M4 8H5.5 M4 9H5.5"/>
+          <path stroke="#8b9dff" d="M6 4H6.5 M9 4H14.5 M17 4H17.5 M6 5H6.5 M9 5H14.5 M17 5H17.5 M6 6H17.5 M6 7H6.5 M9 7H12.5 M15 7H16.5 M8 8H9.5 M16 8H17.5 M7 9H8.5 M16 9H17.5 M7 11H9.5 M17 11H17.5"/>
+          <path stroke="#7989e1" d="M18 4H20.5 M18 5H21.5 M18 6H20.5"/>
+          <path stroke="#eaf6ff" d="M12 8H13.5 M13 9H14.5 M10 10H13.5 M10 11H14.5 M18 11H19.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="1179">Medusa</text>
+    </g>
+  </g>
+  <g id="row-other">
+    <path class="line" d="M56 1200H1608"/>
+    <circle cx="66" cy="1276" r="5" fill="#54dce4"/>
+    <text class="agent" x="85" y="1283">Genérico</text>
+    <g class="pair">
+      <rect class="tile" x="268" y="1204" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="other-o-local" transform="translate(282 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Original · Rombo · Local</title>
+          <path stroke="#00ffff" d="M10 0H13.5 M8 1H15.5 M6 2H17.5 M4 3H19.5 M3 4H6.5 M9 4H14.5 M17 4H20.5 M2 5H6.5 M9 5H14.5 M17 5H21.5 M1 6H6.5 M9 6H14.5 M17 6H22.5 M1 7H6.5 M9 7H14.5 M17 7H22.5 M1 8H22.5 M2 9H21.5 M3 10H20.5 M4 11H19.5 M6 12H17.5 M8 13H15.5 M10 14H13.5"/>
+        </g>
+        <g id="other-o-nube" transform="translate(450 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Original · Rombo · Nube</title>
+          <path stroke="#00ffff" d="M10 0H13.5 M8 1H15.5 M6 2H17.5 M4 3H7.5 M10 3H13.5 M16 3H19.5 M2 4H7.5 M10 4H13.5 M16 4H21.5 M4 5H19.5 M6 6H17.5 M8 7H15.5"/>
+          <path stroke="#8cffff" d="M9 8H13.5 M7 9H15.5 M6 10H8.5 M14 10H16.5 M19 10H21.5 M2 11H7.5 M15 11H22.5 M1 12H4.5 M16 12H17.5 M21 12H23.5 M0 13H2.5 M22 13H23.5 M1 14H22.5 M2 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="432" y="1335">Rombo</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="604" y="1204" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="other-d-local" transform="translate(618 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Fauna · Gato · Local</title>
+          <path stroke="#82e5eb" d="M4 0H5.5 M18 0H19.5 M4 1H5.5 M18 1H19.5 M4 2H5.5 M8 2H8.5 M15 2H15.5 M18 2H19.5 M4 3H5.5 M8 3H15.5 M18 3H19.5"/>
+          <path stroke="#ff90b0" d="M6 0H6.5 M17 0H17.5 M6 1H7.5 M16 1H17.5 M6 2H7.5 M16 2H17.5 M6 3H7.5 M16 3H17.5 M10 8H13.5 M10 9H13.5 M10 10H13.5"/>
+          <path stroke="#6fe2e8" d="M4 4H5.5 M3 5H5.5 M3 6H5.5 M3 7H5.5 M3 8H5.5 M1 9H2.5 M5 9H5.5 M2 10H5.5 M5 11H5.5"/>
+          <path stroke="#54dce4" d="M6 4H17.5 M6 5H17.5 M6 6H6.5 M9 6H14.5 M17 6H17.5 M6 7H6.5 M9 7H14.5 M17 7H17.5 M6 8H6.5 M9 8H9.5 M14 8H14.5 M17 8H17.5 M6 9H9.5 M14 9H17.5 M6 10H7.5 M16 10H17.5 M6 11H9.5 M14 11H17.5"/>
+          <path stroke="#4abfca" d="M18 4H19.5 M18 5H20.5 M18 6H20.5 M18 7H20.5 M18 8H20.5 M18 9H18.5 M21 9H22.5 M18 10H21.5 M18 11H18.5"/>
+          <path stroke="#44afbc" d="M1 12H3.5 M5 12H18.5 M20 12H22.5 M4 13H19.5 M5 14H10.5 M13 14H18.5 M7 15H9.5 M14 15H16.5"/>
+        </g>
+        <g id="other-d-nube" transform="translate(786 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Fauna · Gato · Nube</title>
+          <path stroke="#82e5eb" d="M4 0H5.5 M18 0H19.5 M4 1H5.5 M18 1H19.5 M4 2H5.5 M8 2H15.5 M18 2H19.5 M4 3H5.5 M8 3H15.5 M18 3H19.5"/>
+          <path stroke="#ff90b0" d="M6 0H6.5 M17 0H17.5 M6 1H7.5 M16 1H17.5 M6 2H7.5 M16 2H17.5 M6 3H7.5 M16 3H17.5 M10 4H13.5 M10 5H13.5 M10 6H13.5 M10 7H13.5"/>
+          <path stroke="#6fe2e8" d="M3 4H5.5 M3 5H5.5 M3 6H5.5 M1 7H2.5 M5 7H5.5 M2 8H5.5 M5 9H5.5 M4 11H5.5"/>
+          <path stroke="#54dce4" d="M6 4H6.5 M9 4H9.5 M14 4H14.5 M17 4H17.5 M6 5H6.5 M9 5H9.5 M14 5H14.5 M17 5H17.5 M6 6H6.5 M9 6H9.5 M14 6H14.5 M17 6H17.5 M6 7H9.5 M14 7H17.5 M6 8H7.5 M16 8H17.5 M6 9H7.5 M16 9H17.5"/>
+          <path stroke="#4abfca" d="M18 4H20.5 M18 5H20.5 M18 6H20.5 M18 7H18.5 M21 7H22.5 M18 8H21.5 M18 9H18.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M8 9H15.5 M9 10H14.5 M8 11H15.5"/>
+          <path stroke="#c9e2f6" d="M3 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#badaf3" d="M6 12H16.5 M6 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#9fccef" d="M18 12H20.5 M18 13H21.5 M18 14H22.5 M18 15H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="768" y="1335">Gato</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="940" y="1204" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="other-e-local" transform="translate(954 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Órbita · Luna · Local</title>
+          <path stroke="#82e5eb" d="M9 0H12.5 M6 1H14.5 M4 2H11.5 M3 3H8.5"/>
+          <path stroke="#ffd278" d="M20 1H20.5 M18 2H22.5 M20 3H20.5"/>
+          <path stroke="#6fe2e8" d="M2 4H5.5 M1 5H5.5 M1 6H3.5 M1 7H3.5 M1 8H5.5 M1 9H5.5 M2 10H5.5 M3 11H5.5"/>
+          <path stroke="#54dce4" d="M6 4H7.5 M6 5H6.5 M6 6H7.5 M17 6H17.5 M6 7H7.5 M6 8H7.5 M6 9H7.5 M6 10H8.5 M6 11H10.5"/>
+          <path stroke="#4abfca" d="M18 5H19.5 M18 6H20.5 M18 7H19.5 M21 9H22.5 M20 10H22.5 M18 11H21.5"/>
+          <path stroke="#44afbc" d="M4 12H20.5 M6 13H19.5 M8 14H17.5 M11 15H14.5"/>
+        </g>
+        <g id="other-e-nube" transform="translate(1122 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Órbita · Luna · Nube</title>
+          <path stroke="#82e5eb" d="M9 0H12.5 M4 1H11.5 M2 2H7.5 M1 3H6.5"/>
+          <path stroke="#ffd278" d="M18 1H22.5 M18 3H19.5"/>
+          <path stroke="#6fe2e8" d="M1 4H3.5 M1 5H3.5 M1 6H5.5 M3 7H5.5"/>
+          <path stroke="#54dce4" d="M6 4H7.5 M17 4H17.5 M6 5H7.5 M6 6H7.5 M6 7H10.5 M6 8H17.5 M8 9H17.5 M9 10H14.5 M6 11H6.5 M9 11H10.5 M14 11H16.5"/>
+          <path stroke="#4abfca" d="M18 4H20.5 M18 5H19.5 M21 6H22.5 M18 7H21.5 M18 8H19.5"/>
+          <path stroke="#eaf6ff" d="M4 11H5.5"/>
+          <path stroke="#b7e1f6" d="M2 12H4.5 M1 13H2.5 M2 14H5.5 M5 15H5.5"/>
+          <path stroke="#a2d8f3" d="M7 12H9.5 M16 12H17.5 M6 14H17.5 M6 15H7.5 M15 15H17.5"/>
+          <path stroke="#7ec9ef" d="M18 12H21.5 M20 13H22.5 M18 14H20.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1104" y="1335">Luna</text>
+    </g>
+    <g class="pair">
+      <rect class="tile" x="1276" y="1204" width="328" height="148" rx="10"/>
+      <g class="matrix">
+        <g id="other-f-local" transform="translate(1290 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Fantasía · Fantasma · Local</title>
+          <path stroke="#aaeef2" d="M13 0H16.5 M12 1H17.5 M12 2H17.5 M12 3H17.5"/>
+          <path stroke="#82e5eb" d="M9 1H11.5 M7 2H11.5 M18 2H18.5 M5 3H11.5 M18 3H18.5"/>
+          <path stroke="#6fe2e8" d="M4 4H5.5 M4 5H5.5 M4 6H5.5 M4 7H5.5 M2 8H5.5 M2 9H3.5 M5 9H5.5 M5 10H5.5 M5 11H5.5"/>
+          <path stroke="#54dce4" d="M6 4H17.5 M6 5H6.5 M9 5H14.5 M17 5H17.5 M6 6H6.5 M9 6H14.5 M17 6H17.5 M6 7H6.5 M9 7H14.5 M17 7H17.5 M6 8H6.5 M9 8H14.5 M17 8H17.5 M6 9H9.5 M14 9H17.5 M6 10H17.5 M6 11H17.5"/>
+          <path stroke="#4abfca" d="M18 4H19.5 M18 5H19.5 M18 6H19.5 M18 7H19.5 M18 8H21.5 M18 9H18.5 M20 9H21.5 M18 10H18.5"/>
+          <path stroke="#44afbc" d="M4 12H17.5 M3 13H7.5 M9 13H12.5 M14 13H16.5 M2 14H4.5 M9 14H10.5 M15 14H16.5 M1 15H2.5"/>
+        </g>
+        <g id="other-f-nube" transform="translate(1458 1216) scale(5.5) translate(.5 .5)">
+          <title>Genérico · Fantasía · Fantasma · Nube</title>
+          <path stroke="#aaeef2" d="M13 0H16.5 M12 1H17.5 M12 2H17.5 M12 3H14.5 M17 3H17.5"/>
+          <path stroke="#82e5eb" d="M7 1H11.5 M18 1H18.5 M4 2H11.5 M18 2H19.5 M4 3H6.5 M9 3H11.5 M18 3H19.5"/>
+          <path stroke="#6fe2e8" d="M4 4H5.5 M4 5H5.5 M2 6H5.5 M2 7H3.5 M5 7H5.5 M5 8H5.5 M3 9H5.5"/>
+          <path stroke="#54dce4" d="M6 4H6.5 M9 4H14.5 M17 4H17.5 M6 5H6.5 M9 5H14.5 M17 5H17.5 M6 6H6.5 M9 6H14.5 M17 6H17.5 M6 7H9.5 M14 7H17.5 M6 8H9.5 M14 8H17.5 M6 9H7.5 M9 9H9.5 M14 9H16.5 M7 11H9.5 M14 11H14.5 M17 11H17.5"/>
+          <path stroke="#4abfca" d="M18 4H19.5 M18 5H19.5 M18 6H21.5 M18 7H18.5 M20 7H21.5 M18 8H18.5 M18 11H19.5"/>
+          <path stroke="#eaf6ff" d="M10 8H13.5 M10 9H12.5 M10 10H13.5 M10 11H13.5"/>
+          <path stroke="#dacdf2" d="M2 12H5.5 M1 13H5.5 M0 14H5.5 M2 15H5.5"/>
+          <path stroke="#cfbfee" d="M7 12H17.5 M9 13H17.5 M6 14H17.5 M6 15H17.5"/>
+          <path stroke="#bda6e8" d="M18 12H20.5 M18 13H22.5 M18 14H23.5 M18 15H21.5"/>
+        </g>
+      </g>
+      <text class="caption" x="1440" y="1335">Fantasma</text>
+    </g>
+  </g>
+  <path class="line" d="M56 1356H1608"/>
+  <text class="note" x="56" y="1399">Las versiones de nube de DeepSeek y del genérico son referencias visuales, no nuevas opciones de ejecución.</text>
+  <text class="small" text-anchor="end" x="1608" y="1399">24 × 16 PUNTOS</text>
+</svg>
