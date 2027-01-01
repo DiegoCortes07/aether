@@ -1,6 +1,18 @@
 # La pantalla de inicio de un agente
 
-Cuando pides un agente en el chat, Aether abre una pantalla para elegir **agente, modelo, esfuerzo y modo** según el programa, y perfil en Gentle Shell. Al pulsar **Enter** en el último paso de un inicio local, Aether crea la rama si hace falta, abre el agente y le entrega su tarea. Si hace falta otra confirmación, el pie lo indica.
+Cuando [pides un agente en el chat](aether-dispatch.md), revisa primero **Dónde** y luego el **pie de la pantalla**. Elegir un lugar no lanza al agente. El pie indica cuándo vas a autorizar el trabajo.
+
+1. **Lugar y agente.** Si ves **Este PC** y **Máquina virtual**, cambia de lugar con **↑/↓** y de agente con **←/→**. La selección inicial es local. Si solo aparece el selector local, revisa el motivo antes de seguir: [cuándo se ofrece la VM](compute/launch-location.md#máquina-virtual).
+2. **Modelo y opciones.** El modelo pedido o recomendado aparece marcado. En la VM puedes elegir **Usar configuración de la VM**; no se copian los perfiles locales de Gentle Shell. Si eliges un modelo, las opciones siguientes dependen del programa.
+3. **Confirmación.** Revisa el resumen antes de pulsar **Enter**. Si no quieres iniciar el trabajo, cancela con **Esc** fuera de la búsqueda.
+
+| Si el pie dice… | Al pulsar Enter… |
+|---|---|
+| **Enter sigue** | Pasas al siguiente paso o a una [tarjeta de confirmación](#cuándo-sigue-preguntando-el-chat). |
+| **Enter lanza** | Aceptas el inicio que ves, incluido el envío si elegiste una VM. No esperes otro «sí». |
+| **Enter autoriza y lanza** | Autorizas también el riesgo que la pantalla describe. |
+
+## Teclas del selector
 
 | Tecla | Qué hace |
 |---|---|
@@ -9,14 +21,12 @@ Cuando pides un agente en el chat, Aether abre una pantalla para elegir **agente
 | Tab | Filtra por familia o proveedor |
 | / | Busca |
 | M | Activa o desactiva el modo disponible en el último paso |
-| Enter | Pasa al paso siguiente; en el último, lanza |
-| Esc | Cancela: no se inicia nada |
-
-El borde inferior dice siempre qué hará Enter: «Enter sigue», «Enter lanza» o «Enter autoriza y lanza».
+| Enter | Ejecuta la acción indicada en el pie |
+| Esc | Sale de la búsqueda; fuera de ella, cancela el inicio |
 
 ## Qué dice antes de lanzar
 
-Como no hay otra confirmación, la pantalla dice todo lo que decide ese Enter:
+Antes de autorizar el inicio, comprueba estos datos:
 
 - **Para qué**: la tarea del agente.
 - **Dónde**: su rama y carpeta propias, con el commit del que parte, o la carpeta en la que trabajará directamente.
@@ -26,9 +36,19 @@ Como no hay otra confirmación, la pantalla dice todo lo que decide ese Enter:
 
 Los textos largos se abrevian y terminan en «…»: la tarea, a diez líneas; la carpeta y cada agente que también se lanza, a dos; la nota sobre otros agentes, a 300 caracteres. Los riesgos y lo demás que va con el encargo salen siempre enteros.
 
-No cabe aquí el documento completo que recibe el agente. Una vez lanzado, léelo con **h** en el radar.
+Para leer el [encargo completo](aether-handoffs.md) después del lanzamiento, selecciona el agente en el radar y pulsa **h**. También funciona para [agentes en una VM](compute/launch-location.md): no hace falta reconectar.
 
-El modelo que pediste, o el recomendado, aparece marcado. Aether valida modelo, esfuerzo y perfil contra el catálogo antes de lanzar; si algo no existe, lo dice sobre la lista.
+## Qué puedes elegir en cada agente
+
+| Agente | Qué revisar |
+|---|---|
+| Codex | Modelo y esfuerzo, si el modelo lo permite. |
+| Claude Code | Modelo y esfuerzo. El modo opcional `/ultracode` requiere un modelo compatible con `xhigh`. |
+| Antigravity | La variante del modelo ya incluye el esfuerzo. Con una tarea inicial puedes marcar `/swarm`. |
+| OpenCode | El modelo debe existir en la configuración de OpenCode. No hay selector de esfuerzo. |
+| Gentle Shell | En este PC puedes elegir un [perfil local](aether-gentle-shell-profiles.md). |
+
+Si Aether rechaza una opción, lee el aviso sobre la lista y corrige la selección. Para enviar opciones explícitas o un modo a una VM, comprueba también [qué admite el nodo](compute/launch-location.md#máquina-virtual).
 
 ## Modos de despacho
 

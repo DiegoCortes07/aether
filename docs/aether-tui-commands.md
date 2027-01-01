@@ -108,7 +108,9 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 
 ## Compute: trabajo fuera del PC
 
-Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nube». Estas órdenes hacen cada paso por separado y no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
+**Para consultar sin enviar trabajo:** `/equipos` lee el registro local, `/nube` consulta las VM y **F8** muestra [el uso de los equipos junto al radar](compute/ask.md#verlo-en-pantalla). Que una máquina no responda no significa que esté apagada.
+
+Para usar tu máquina, [pídelo en el chat](compute/ask.md#pedir-una-tarea): «compila en la nube». Estas órdenes hacen cada paso por separado y no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
 
 | Orden | Ejemplo | Qué hace |
 |---|---|---|
@@ -135,11 +137,11 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | `/tail` | `/tail <agente> [n]` | Muestra las últimas líneas; predeterminado 20, máximo 60. |
 | `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente y pulsa Enter. Si esa terminal muestra una pregunta o un permiso suyo, no escribe nada y te lo dice: respóndelo primero con `/open`, `/approve` o `/deny`. |
 | `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. Como `/agents`, `/send` e `/interrupt`, funciona también mientras AETHER trabaja. |
-| `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
+| [`/new`](terminal-host.md) | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional, por ejemplo `/new codex`; pide confirmación. El programa debe estar disponible en el host. Usa `@ruta` antes de la tarea para indicar la carpeta. No implica una rama aislada. |
 | `/open` | `/open <agente>` | Abre la terminal de un agente. Solo, lista también los que ocultaste (por ejemplo, con `/clear`): elegir uno lo devuelve al radar y abre su terminal. **más ocultos** lleva a los que no tienen terminal. |
-| `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |
-| `/missions` | `/missions` | Lista las misiones de esta sesión. |
-| `/diff` | `/diff <misión>` | Muestra el diff disponible para la misión. |
+| [`/mission`](aether-dispatch.md#flujo-recomendado) | `/mission <repo> <tarea>` | Propone una misión aislada en un repositorio permitido. Revisa el destino y el pie de la [pantalla de inicio](launch-picker.md) antes de aceptar. |
+| `/missions` | `/missions` | Lista misiones, envíos y verificaciones. Busca aquí el identificador de la misión. |
+| `/diff` | `/diff <misión>` | Consulta los cambios, la verificación o el historial de la misión sin integrarla. |
 | `/merge` | `/merge <misión>` | Genera una revisión independiente y pide confirmación para integrar. No hace push. |
 | `/resolve` | `/resolve <misión>` | Pide resolver conflictos en segundo plano; requiere confirmación. Resolver no equivale a integrar. |
 | `/discard` | `/discard <misión>` | Borra el worktree y la rama de una misión; acción destructiva con confirmación. Verifica la misión seleccionada. |
@@ -213,6 +215,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 ## Sintaxis, alias y errores comunes
 
 - `/usage` es el mismo informe que `/cost`; el atajo `:` es un prefijo alternativo para entrar al modo comando, no un comando distinto.
+- Para consultar tus VM escribe **`/nube`**. Si escribes `/maquinas` o `/vms`, «¿Querías /nube?» es una sugerencia, no una consulta ejecutada.
 - `/cuotas` acepta los verbos equivalentes indicados en su fila; `/key kimi` también admite el nombre de motor `moonshot` según la ayuda del motor. Usa los valores que presenta el selector para evitar nombres no reconocidos.
 - La lista filtrada usa prefijos; una coincidencia parcial con varias opciones no ejecuta la primera por sorpresa: selecciona y confirma la fila que quieres.
 - Si recibes «Comando desconocido», revisa que la orden vaya al inicio de una línea y que escribiste el nombre completo. Para comandos de agente, incluye todos los argumentos obligatorios y un identificador de sesión o misión válido.

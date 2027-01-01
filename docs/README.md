@@ -11,10 +11,12 @@ Aether se usa desde una terminal. El **radar** observa sesiones, el **chat de AE
 | Ver qué hacen mis agentes | [Conectar las fuentes](aether-setup.md#integraciones-de-observación) → [leer el radar](aether-tui.md) → [interpretar el estado](fin-real-de-tarea.md) |
 | Consultar código sin modificarlo | [Elegir motor](aether-providers.md) → [seleccionar carpeta](aether-setup.md#autorizar-la-carpeta-adecuada) → [revisar permisos](aether-autonomy.md) |
 | Que Aether use mis programas | [Pedirle que use el computador](aether-desktop.md) → [hablarle](aether-voz.md) |
-| Encargar un cambio y revisarlo | [Crear una misión](aether-dispatch.md) → [revisar cambios](aether-changes.md) → [comparar e integrar ramas](aether-worktrees.md) |
+| Lanzar un agente en el PC o en una VM | [Proponer una misión](aether-dispatch.md) → [elegir destino](compute/launch-location.md) → [revisar modelo, opciones y confirmación](launch-picker.md) |
+| Consultar mis máquinas sin lanzar trabajo | [`/equipos`: datos guardados](compute/equipos.md) · [`/nube`: estado actual y trabajos](compute/ask.md#cómo-está-la-máquina) · [**F8**: uso de recursos](compute/ask.md#verlo-en-pantalla) |
+| Revisar un cambio antes de integrarlo | [Leer el encargo](aether-handoffs.md) → [revisar cambios](aether-changes.md) → [comparar e integrar ramas](aether-worktrees.md) |
 | Investigar un problema de instalación | [Identificar el ejecutable](installation.md#equivalencias-de-comandos) → [diagnosticar el entorno](aether-setup.md) → [localizar los datos](ARCHITECTURE.md#datos-locales) |
 
-Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal del sistema. Los que empiezan por `/` se escriben **en el chat**. Una línea que empieces tecleando `!` en el compositor ejecuta una orden local, no pregunta al modelo.
+Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal del sistema. Los [comandos de Aether](aether-tui-commands.md) que empiezan por `/` se escriben **en el chat**. En cambio, [`/swarm` y `/ultracode`](launch-picker.md#modos-de-despacho) son opciones del agente: márcalas en el selector con **M**. Una línea que empieces tecleando `!` en el compositor ejecuta una orden local, no pregunta al modelo.
 
 ## Instalar y operar la interfaz
 
@@ -28,6 +30,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 
 - [Cobertura por agente](adapters.md): fuentes, observador, actividad, subagentes, notificaciones y cuotas. [Cuota de AGY en Windows](agy-gui-probe-windows.md).
 - [Terminales alojadas](terminal-host.md): abrir, separar, volver a conectar o detener un proceso. Una sesión externa visible en el radar no da control de su teclado.
+- [Consultar una VM](compute/ask.md#elegir-cómo-consultar): distinguir una medición reciente de una guardada, [abrir la terminal de un agente remoto](compute/ask.md#entrar-en-la-terminal) o [recuperar el contacto](compute/lost-contact.md) sin repetir el encargo.
 - [Historial desde la línea de comandos](history-cli.md): consultar archivos locales y paginar resultados.
 - [Cuándo ha terminado una tarea](fin-real-de-tarea.md) y [cómo ocultar o quitar agentes del radar](aether-agent-visibility.md).
 
@@ -54,6 +57,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 
 - [Encargos que llegan solos hasta el final](aether-encargos.md): varios agentes, integración, pruebas y compilación, también con la ventana cerrada.
 - [Despachar y seguir misiones](aether-dispatch.md): tareas, preguntas de seguimiento, colas, secuencias de pasos y recuperación.
+- [Pantalla de inicio](launch-picker.md): opciones por agente, qué autoriza **Enter** y [por qué a veces solo aparece el selector local](compute/launch-location.md#si-no-aparece-máquina-virtual).
 - [Cómo se recomienda un agente](aether-agent-routing-decisions.md), [perfiles de Gentle Shell](aether-gentle-shell-profiles.md) y [contenido del encargo o handoff](aether-handoffs.md).
 - [Pedir a un agente que investigue en la web](aether-agent-web-search.md) o [comparar dos misiones](aether-comparison.md).
 - [Examinar diferencias y editar archivos](aether-changes.md), [observar pruebas en vivo](aether-live-test.md) y [consultar PR y CI de GitHub](aether-github-ci.md).

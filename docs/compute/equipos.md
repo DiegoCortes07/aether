@@ -1,10 +1,8 @@
 # /equipos
 
-`/equipos` is a local, opt-in registry for Linux machines that the user already
-owns or has manually created. It does not create cloud resources, inspect
-accounts, or contact a machine while listing, adding, viewing, pausing,
-resuming, changing a pin, or removing a registry entry. External billing is not
-queried; a Google VM remains in the user's Google account.
+**Escribe `/equipos` para consultar el registro local** de las máquinas Linux que ya tienes. Para ver una cuenta concreta, usa `/equipos ver <alias>`. Verás los últimos datos conocidos, no una comprobación en vivo. [Usa `/nube` para consultar las VM o **F8** para verlas junto al radar](ask.md#elegir-cómo-consultar).
+
+Listar, registrar manualmente, consultar, pausar, reanudar, cambiar la clave pública fijada o retirar un registro no contacta con la máquina. El registro no crea recursos ni consulta cuentas o facturación del proveedor. Retirar una VM de Google del registro no la elimina de tu cuenta.
 
 ## Guided setup
 
@@ -103,7 +101,7 @@ reported as unknown and is never automatically retried.
 
 ## Cuenta dedicada para agentes
 
-La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, el nodo y al menos un agente: Codex, Claude, Antigravity o Gentle Shell. De cada uno se guardan el nombre público asignado por el operador a la sesión, la versión y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
+La cuenta Linux de compilación no debe tener sesiones, credenciales de modelos ni red. Para un agente hace falta **otra cuenta del sistema** en un equipo de confianza. La sonda de esta última debe declarar `role: agent`, red del modelo habilitada, gasto de máquinas deshabilitado, Git, el nodo y al menos un agente: [Codex, Claude Code, Antigravity, OpenCode o Gentle Shell](agent.md#the-five-agents). De cada uno se guardan el nombre público asignado por el operador a la sesión, la versión y el modelo, nunca las credenciales. El alias es una etiqueta, no demuestra que haya saldo o una sesión válida.
 
 Comprueba esos tres datos en `/equipos ver <alias>` antes de conceder `agent` al proyecto. Si otra sonda describe otra sesión u otro modelo para un agente ya conocido, se retira ese permiso; debes volver a revisar la cuenta y concederlo. Añadir un agente o actualizar su versión no lo retira: cada encargo muestra ambos antes de confirmar. Una sonda no concede permisos ni inicia una conversación. El equipo compara los mismos tres datos al recibir el encargo.
 
