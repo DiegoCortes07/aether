@@ -75,13 +75,21 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<i32> {
 /// Makes sure that somebody carries the orders. For whoever saw that one goes on without the user; never on the thread that
 /// draws, because it may have to copy the program.
 pub(crate) fn ensure(root: &Path) -> Result<(), String> {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|at| at.elapsed() < LAUNCHING) { return Ok(()); }
-    let launched = app_exe().and_then(|app| ensure_with(root, &app, &start));
-    // Also after a failure: the next try fails the same way, and it is the one that draws the list who asks.
-    if !matches!(launched, Ok(false)) { *last = Some(Instant::now()); }
-    launched.map(drop).map_err(|why| format!("No pude arrancar el proceso que lleva los encargos: {why}"))
+    static LAST: Mutex<Option<Launch>> = Mutex::new(None);
+    once_in_a_while(&mut LAST.lock().unwrap_or_else(|e| e.into_inner()), || app_exe().and_then(|app| ensure_with(root, &app, &start)))
+}
+
+/// When somebody was started, and how it went.
+type Launch = (Instant, Result<(), String>);
+
+/// Whoever has the list of orders on screen asks about every second. A launch just made answers for a while, also the one that
+/// failed: trying at once again fails the same way, and the reason stays the same meanwhile.
+fn once_in_a_while(last: &mut Option<Launch>, launch: impl FnOnce() -> io::Result<bool>) -> Result<(), String> {
+    if let Some((_, went)) = last.as_ref().filter(|(at, _)| at.elapsed() < LAUNCHING) { return went.clone(); }
+    let launched = launch().map_err(|why| format!("No pude arrancar el proceso que lleva los encargos: {why}"));
+    let went = launched.as_ref().map(|_| ()).map_err(String::clone);
+    *last = (launched != Ok(false)).then(|| (Instant::now(), went.clone()));
+    went
 }
 
 /// Whether it had to start one.
@@ -171,22 +179,24 @@ pub(crate) fn carry(root: &Path, hands: impl FnOnce(&Arc<Memory>) -> Hands) -> i
     if memory.orders_durable().is_err() { return 1; }
     let app = app_exe().ok();
     if let Some(app) = &app { logon::put(app); }
-    let hands = hands(&memory);
-    let (engine, store) = (hands.aether.clone(), memory.clone());
+    let Hands { aether, ready, observe, held } = hands(&memory);
+    let (engine, store) = (aether.clone(), memory.clone());
     let carrier = Carrier {
         memory: memory.clone(), world: Box::new(move |order| Box::new(Real::new(engine.clone(), store.clone(), order))),
         now: Box::new(now_ms), wait: Box::new(std::thread::sleep),
     };
-    let sees = || watch::current(hands.aether.assistant.mirror_progress(), now_ms()) && hands.aether.assistant.mirror_progress().is_some();
+    let sees = || watch::current(aether.assistant.mirror_progress(), now_ms()) && aether.assistant.mirror_progress().is_some();
     let started = Instant::now();
-    while started.elapsed() < SETTLE && !(sees() && (hands.ready)()) { std::thread::sleep(Duration::from_millis(200)); }
+    while started.elapsed() < SETTLE && !(sees() && ready()) { std::thread::sleep(Duration::from_millis(200)); }
     let (mut observed, mut newer) = (Instant::now(), None);
     let fine = Arc::new(carrier).run(IDLE, || {
-        if !sees() && observed.elapsed() >= OBSERVE_AGAIN { (hands.observe)(); observed = Instant::now(); }
+        if !sees() && observed.elapsed() >= OBSERVE_AGAIN { observe(); observed = Instant::now(); }
         let mine = app.as_deref().and_then(made);
         newer = offered(root).filter(|(path, when)| Some(path) != app.as_ref() && mine.is_none_or(|mine| *when > mine)).map(|(path, _)| path);
         newer.is_none()
     });
+    // Nothing of this one goes on once another may begin.
+    drop(held);
     if let Some(newer) = newer {
         drop(lock);
         // It makes sure that somebody carries them, and now nobody does. If it cannot start, this one goes on.
@@ -241,6 +251,19 @@ mod tests {
         drop(lock);
         assert!(ensure_with(&folder.0, &app, &start).unwrap());
         assert!(ensure_with(&folder.0, &app, &|_, _| Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    }
+
+    #[test]
+    fn a_launch_answers_for_a_while_also_the_one_that_failed() {
+        let (mut last, tries) = (None, Cell::new(0));
+        let mut ask = |went: fn() -> io::Result<bool>| once_in_a_while(&mut last, || { tries.set(tries.get() + 1); went() });
+        // Somebody carries them: it is looked at again the next time.
+        assert_eq!((ask(|| Ok(false)), ask(|| Ok(false))), (Ok(()), Ok(())));
+        assert_eq!(tries.get(), 2);
+        let failed = ask(|| Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(failed.as_ref().is_err_and(|why| why.starts_with("No pude arrancar el proceso que lleva los encargos: ")), "{failed:?}");
+        assert_eq!(ask(|| Ok(true)), failed, "the same reason, so that it is told once");
+        assert_eq!(tries.get(), 3);
     }
 
     #[test]
