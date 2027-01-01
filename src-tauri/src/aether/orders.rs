@@ -15,6 +15,8 @@ mod driver;
 #[cfg(test)]
 mod driver_tests;
 mod model;
+#[cfg(test)]
+mod real_tests;
 mod says;
 mod stopped;
 #[cfg(test)]

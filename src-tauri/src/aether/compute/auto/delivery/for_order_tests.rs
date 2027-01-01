@@ -119,6 +119,8 @@ impl GcloudRunner for Google {
             else if said.starts_with("compute instances list") { json!([machine(if self.on.load(Ordering::SeqCst) { "RUNNING" } else { "TERMINATED" })]).to_string() }
             else if said.starts_with("compute instances start") { self.starts.fetch_add(1, Ordering::SeqCst); self.on.store(true, Ordering::SeqCst); String::new() }
             else if said.starts_with("compute instances describe") { machine("RUNNING").to_string() }
+            // Whether it takes commands yet.
+            else if said.starts_with("compute ssh ") && said.ends_with(" --command=true") { String::new() }
             else { panic!("nobody asked for this: {said}") };
         Ok((0, out, String::new()))
     }
