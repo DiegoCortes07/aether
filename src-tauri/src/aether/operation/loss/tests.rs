@@ -32,6 +32,13 @@ fn what_cannot_be_undone_is_known_and_named() {
         ("npx -y rimraf@5 src", vec!["Folder src"]), ("npx del-cli src", vec!["Folder src"]), ("npx shx rm -rf src", vec!["Folder src"]), ("node -e \"fs.promises.rm('src', { recursive: true })\"", vec!["Folder src"]),
         ("python -c \"import os; os.system('rm -rf src')\"", vec!["Folder src"]), ("node -e \"require('child_process').execSync('git reset --hard', { stdio: 'inherit' })\"", vec!["Changes"]),
         ("python -c \"import subprocess; subprocess.run(['git', 'branch', '-D', 'vieja'])\"", vec!["Branch vieja"]),
+        // The data of a project, and what a service keeps, by the other commands that empty them.
+        ("docker compose down -v", vec!["Data docker compose"]), ("docker-compose down --volumes", vec!["Data docker compose"]), ("psql -c \"DELETE FROM usuarios\"", vec!["Data usuarios"]), ("sqlite3 app.db 'delete from ventas;'", vec!["Data ventas"]),
+        ("mongosh app --eval 'db.usuarios.drop()'", vec!["Data usuarios"]), ("supabase db reset", vec!["Data supabase"]), ("npx prisma migrate reset --force", vec!["Data prisma"]), ("npx prisma db push --force-reset", vec!["Data prisma"]), ("php artisan migrate:fresh", vec!["Data artisan"]),
+        ("psql -c \"DELETE FROM a WHERE id = 3; DELETE FROM b\"", vec!["Data b"]), ("psql -c \"DROP   TABLE\n  clientes, pagos; TRUNCATE ventas\"", vec!["Data clientes", "Data pagos", "Data ventas"]), ("python manage.py flush --no-input", vec!["Data manage.py"]), ("npx sequelize-cli db:drop", vec!["Data sequelize-cli"]), ("gh codespace delete -c prueba", vec!["Elsewhere prueba"]),
+        ("gh api -XDELETE repos/diego/prueba", vec!["Elsewhere repos/diego/prueba"]), ("rails db:drop", vec!["Data rails"]), ("gh release delete v1 --yes", vec!["Elsewhere v1"]), ("gh api -X DELETE repos/diego/prueba", vec!["Elsewhere repos/diego/prueba"]), ("gh api --method=DELETE /repos/diego/prueba", vec!["Elsewhere /repos/diego/prueba"]),
+        ("gsutil -m rm -r gs://cubo/datos", vec!["Elsewhere gs://cubo/datos"]), ("gcloud storage rm --recursive gs://cubo", vec!["Elsewhere gs://cubo"]), ("Clear-RecycleBin -Force", vec!["Folder papelera"]), ("wsl --unregister Ubuntu", vec!["Disk Ubuntu"]),
+        ("git restore --source HEAD~1 a.txt", vec!["Changes a.txt"]), ("git restore -s main src", vec!["Changes src"]), ("Get-ChildItem docs | Remove-Item -Force", vec!["Folder docs"]), ("Get-ChildItem -Force | Remove-Item -Force", vec!["Folder ."]),
     ] { assert_eq!(lost(Shell::Power, command), expected, "{command}"); }
     for (command, expected) in [
         ("rm -rf src other", vec!["Folder src", "Folder other"]), ("sudo rm -r /srv/datos", vec!["Folder /srv/datos"]), ("find docs -name '*.md' -delete", vec!["Folder docs"]),
@@ -49,6 +56,8 @@ fn what_is_made_again_or_kept_somewhere_is_not_a_loss() {
         "git stash", "git stash pop", "git worktree remove ../copia", "git commit -m 'git reset --hard; rm -rf src'", "echo 'drop table x'", "Format-Table", "git rm --cached a.txt", "git log --grep 'push --force'",
         "Get-ChildItem -Recurse -Filter node_modules | Remove-Item -Recurse -Force", "docker rm web", "npm run format", "git switch main", "cargo clean",
         "Get-ChildItem -Recurse -Directory -Filter node_modules | % { Remove-Item $_.FullName -Recurse -Force }",
+        "docker compose down", "psql -c \"DELETE FROM usuarios WHERE id = 3\"", "psql -c \"DELETE FROM usuarios\n  WHERE id = 3\"", "psql -c \"DELETE FROM a WHERE id = 3; SELECT * FROM b\"", "python manage.py migrate", "gh api repos/x/y", "gh api -X PATCH repos/x/y -f name=delete", "gh run delete 3", "gh cache delete --all", "gh secret list", "npx prisma migrate dev", "supabase db push", "gsutil rm gs://cubo/a.txt", "wsl -l -v", "wsl -d Ubuntu ls",
+        "Get-ChildItem docs\\*.tmp | Remove-Item", "Get-ChildItem docs | Where-Object { $_.Length -eq 0 } | Remove-Item", "Get-ChildItem a.txt | Remove-Item", "Get-ChildItem -Filter *.log | Remove-Item", "Get-ChildItem dist | Remove-Item",
         "Get-ChildItem *.log | % { $_.Delete() }", "(Get-Item a.txt).Delete()", "foreach ($f in Get-ChildItem *.log) { Remove-Item $f }", "Remove-Item src -Recurse -WhatIf", "node -e \"fs.rmSync('a.txt')\"", "node -e \"console.log('rm -rf src')\"",
     ] { assert_eq!(lost(Shell::Power, command), Vec::<String>::new(), "{command}"); }
     assert_eq!(lost(Shell::Posix, "rm -rf /tmp/prueba node_modules"), Vec::<String>::new());
@@ -77,6 +86,8 @@ fn the_words_of_the_order_ask_for_a_loss_when_they_name_it() {
         ("corre `git reset --hard HEAD~1`", "git reset --hard HEAD~1"), ("quiero que borres la carpeta docs", "Remove-Item docs -Recurse"), ("vuelve a la version anterior", "git reset --hard HEAD~1"),
         ("bórrala", "git branch -D vieja"), ("borra todo eso", "Remove-Item salida -Recurse"), ("borra las 3 ramas de prueba", "git branch -D prueba-1"), ("limpia las ramas viejas", "git branch -D una"),
         ("borra el contenido de docs", "Remove-Item docs\\* -Recurse"), ("resetea la base de datos", "psql -c 'drop database app'"), ("restaura el archivo a.txt", "git checkout -- a.txt"),
+        ("borra los volumenes de docker", "docker compose down -v"), ("haz docker compose down -v", "docker compose down -v"), ("resetea la base de datos", "supabase db reset"), ("corre supabase db reset", "supabase db reset"), ("vacia la tabla usuarios", "psql -c 'delete from usuarios'"),
+        ("borra el release v1", "gh release delete v1"), ("vacia la papelera", "Clear-RecycleBin"), ("borra la distro ubuntu", "wsl --unregister Ubuntu"), ("borra lo que hay en el bucket cubo", "gsutil rm -r gs://cubo"),
         ("borra la rama de pagos", "git branch -D feature/pagos-v2"), ("pisa lo que haya en main", "git push --force origin main"),
     ] { assert!(all_asked(order, command), "«{order}» asks for {command}"); }
 }
@@ -247,7 +258,7 @@ fn the_question_names_what_goes_and_that_it_does_not_come_back() {
     let long = format!("C:\\{}\\docs", "carpeta\\".repeat(20));
     for command in [
         "git push --force origin main", "git push -f", "git push origin --delete vieja", "git reset --hard", "git checkout -- a.txt", "git clean -fdx", "git branch -D una otra", "git stash clear",
-        "git worktree remove --force ../copia", "Remove-Item docs, src\\viejo -Recurse", "psql -c 'drop table clientes'", "redis-cli flushall", "format D: /q", "gh repo delete diego/prueba", "terraform destroy",
+        "git worktree remove --force ../copia", "Remove-Item docs, src\\viejo -Recurse", "docker compose down -v", "Clear-RecycleBin", "wsl --unregister Ubuntu", "gh release delete v1", "psql -c 'drop table clientes'", "redis-cli flushall", "format D: /q", "gh repo delete diego/prueba", "terraform destroy",
         &format!("Remove-Item {long} -Recurse"),
     ] {
         let losses = of(command);

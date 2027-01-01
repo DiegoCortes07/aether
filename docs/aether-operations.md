@@ -41,7 +41,7 @@ Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se 
 
 - **Git:** `push --force`, borrar ramas del remoto, `reset --hard`, `clean -f`, `branch -D`, restaurar archivos, `stash drop` y quitar una copia de trabajo con cambios.
 - **Archivos:** borrar una carpeta entera. No pregunta por las que se vuelven a generar: `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `coverage` y la carpeta temporal del sistema.
-- **Lo demás:** vaciar una base de datos, formatear un disco y borrar repositorios, máquinas o volúmenes de un servicio.
+- **Lo demás:** vaciar una base de datos o sus tablas (también con `docker compose down -v`, `supabase db reset` o `prisma migrate reset`), vaciar la papelera, formatear un disco y borrar repositorios, versiones publicadas, máquinas, volúmenes o carpetas de un servicio.
 
 Lo decide el texto de tu encargo, nunca lo que diga el modelo. Preguntar cómo se borra algo, contar que se borró o pegar un mensaje de Git no lo pide, y con «pregúntame antes» pregunta aunque lo pidas. Un «sí» por voz no vale.
 

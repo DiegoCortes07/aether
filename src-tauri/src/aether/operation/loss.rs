@@ -118,7 +118,9 @@ fn of_git(sub: &str, args: &[Word], exists: &dyn Fn(&str) -> bool) -> Vec<Loss> 
     let options = &args[..after.unwrap_or(args.len())];
     let long = |names: &[&str]| options.iter().any(|w| names.iter().any(|n| w.text == *n || w.text.strip_prefix(n).is_some_and(|rest| rest.starts_with('='))));
     let short = |letter: char| options.iter().any(|w| w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(letter));
-    let names = || args.iter().filter(|w| !w.option() && w.text != "--").map(|w| w.text.as_str());
+    // `git restore --source HEAD~1 a.txt` takes a.txt from there.
+    let source = |at: usize| sub == "restore" && at > 0 && matches!(args[at - 1].text.as_str(), "-s" | "--source");
+    let names = || args.iter().enumerate().filter(|(at, w)| !w.option() && w.text != "--" && !source(*at)).map(|(_, w)| w.text.as_str());
     let all = |what: What, names: Vec<&str>| if names.is_empty() { vec![Loss::new(what, "")] } else { names.into_iter().map(|n| Loss::new(what, n)).collect() };
     match sub {
         "push" if long(&["--dry-run"]) || short('n') => Vec::new(),
@@ -154,6 +156,7 @@ fn of_git(sub: &str, args: &[Word], exists: &dyn Fn(&str) -> bool) -> Vec<Loss> 
 fn of_program(line: &Line, step: &Step) -> Vec<Loss> {
     let lower = |w: &Word| w.text.to_ascii_lowercase();
     let last = || step.args.iter().rev().find(|w| !w.option()).map_or("", |w| w.text.as_str());
+    let after = |word: &str| step.args.iter().skip_while(|w| !w.is(word)).skip(1).find(|w| !w.option()).map_or("", |w| w.text.as_str());
     let one = |what: What, target: &str| vec![Loss::new(what, target)];
     match step.name.as_str() {
         name if DELETERS.contains(&name) => deleted(line, step),
@@ -164,22 +167,29 @@ fn of_program(line: &Line, step: &Step) -> Vec<Loss> {
         "cipher" if step.args.iter().any(|w| lower(w).starts_with("/w")) => one(What::Disk, ""),
         "shred" | "wipefs" => one(What::Disk, last()),
         "diskpart" | "format-volume" | "clear-disk" | "initialize-disk" | "remove-partition" => one(What::Disk, ""),
+        "wsl" if step.has(&["--unregister"]) => one(What::Disk, last()),
+        "clear-recyclebin" => one(What::Folder, "papelera"),
         name if name.starts_with("mkfs") => one(What::Disk, last()),
         "dropdb" => one(What::Data, last()),
         name if DATABASES.contains(&name) => {
             let mut text = step.args.iter().map(|w| w.text.as_str()).collect::<Vec<_>>();
             for at in reaching(line, step) { text.extend(line.steps[at].args.iter().map(|w| w.text.as_str())); }
-            let text = fold(&text.join(" "));
-            EMPTIES.iter().find_map(|phrase| text.find(phrase).map(|at| &text[at + phrase.len()..])).map(|rest| {
-                let name = rest.split_whitespace().find(|w| !matches!(*w, "if" | "exists" | "table")).unwrap_or_default();
-                Loss::new(What::Data, name.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
-            }).into_iter().collect()
+            fold(&text.join(" ")).split(';').flat_map(|one| emptied(&one_line(one))).map(|name| Loss::new(What::Data, &name)).collect()
         }
-        "gh" if step.has(&["repo"]) && step.has(&["delete"]) => one(What::Elsewhere, last()),
-        "gcloud" | "az" | "kubectl" if step.has(&["delete"]) => {
-            let at = step.args.iter().position(|w| w.is("delete")).unwrap_or_default();
-            one(What::Elsewhere, step.args[at + 1..].iter().find(|w| !w.option()).map_or("", |w| w.text.as_str()))
+        // What empties the data of a project in one command.
+        "docker" | "podman" | "docker-compose" if step.has(&["down"]) && step.has(&["-v", "--volumes"]) => one(What::Data, "docker compose"),
+        "supabase" if step.has(&["db"]) && step.has(&["reset"]) => one(What::Data, "supabase"),
+        "prisma" if step.has(&["migrate"]) && step.has(&["reset"]) || step.has(&["--force-reset"]) => one(What::Data, "prisma"),
+        "php" | "rails" | "rake" | "sequelize" | "sequelize-cli" | "typeorm" if step.has(&["migrate:fresh", "migrate:refresh", "migrate:reset", "db:wipe", "db:drop", "db:reset", "schema:drop"]) => {
+            one(What::Data, if step.name == "php" { "artisan" } else { &step.name })
         }
+        "python" | "python3" | "py" if step.has(&["flush"]) && step.args[0].text.ends_with("manage.py") => one(What::Data, "manage.py"),
+        "gh" if step.has(&["delete"]) && step.has(&["repo", "release", "issue", "gist", "secret", "variable", "codespace"]) => one(What::Elsewhere, after("delete")),
+        "gh" if step.has(&["api"]) && (step.has(&["-XDELETE"]) || step.value(&["-X", "--method"]).is_some_and(|method| method.eq_ignore_ascii_case("delete"))) => {
+            one(What::Elsewhere, step.args.iter().find(|w| !w.option() && !w.is("api") && !w.is("delete")).map_or("", |w| w.text.as_str()))
+        }
+        "gcloud" | "gsutil" if step.has(&["rm"]) && (step.has(&["-r", "--recursive"]) || last().ends_with('*')) => one(What::Elsewhere, last()),
+        "gcloud" | "az" | "kubectl" if step.has(&["delete"]) => one(What::Elsewhere, after("delete")),
         "aws" if step.args.iter().any(|w| w.text.starts_with("delete-") || w.text.starts_with("terminate-") || w.text == "rb") || step.has(&["rm"]) && step.has(&["--recursive"]) => one(What::Elsewhere, last()),
         "terraform" | "tofu" if step.has(&["destroy"]) => one(What::Elsewhere, ""),
         "docker" | "podman" if step.has(&["volume"]) && (step.has(&["rm"]) || step.has(&["prune"])) || step.has(&["prune"]) && step.has(&["--volumes"]) => one(What::Elsewhere, last()),
@@ -191,6 +201,21 @@ fn of_program(line: &Line, step: &Step) -> Vec<Loss> {
             Loss::new(What::Folder, target)
         }).filter(|loss| !rebuilt(&loss.target)).into_iter().collect(),
     }
+}
+
+/// The tables that `one`, a statement for a database, leaves without data.
+fn emptied(one: &str) -> Vec<String> {
+    let inside = |c: char| c.is_alphanumeric() || c == '_';
+    let all = || one.split_once("delete from ").filter(|(_, rest)| !rest.split(|c: char| !inside(c)).any(|w| w == "where"));
+    if let Some((_, rest)) = EMPTIES.iter().find_map(|phrase| one.split_once(phrase)).or_else(all) {
+        let mut names = Vec::new();
+        for word in rest.split_whitespace().filter(|w| !matches!(*w, "if" | "exists" | "table")) {
+            names.push(word.trim_matches(|c: char| !inside(c)).to_owned());
+            if !word.ends_with(',') { break; }
+        }
+        return if names.is_empty() { vec![String::new()] } else { names };
+    }
+    [".drop()", ".deletemany({})"].iter().find_map(|call| one.split_once(call)).and_then(|(before, _)| before.rsplit(|c: char| !inside(c)).next()).map(str::to_owned).into_iter().collect()
 }
 
 /// Every step whose output reaches `step`, near or far.
@@ -233,11 +258,21 @@ fn deleted(line: &Line, step: &Step) -> Vec<Loss> {
         set.iter().any(|at| LISTS.contains(&line.steps[*at].name.as_str())).then_some((name, set))
     }).collect::<Vec<_>>();
     targets.retain(|t| !held.iter().any(|(name, _)| variable(t).as_ref() == Some(name)));
-    let lists = from.iter().chain(held.iter().flat_map(|(_, set)| set)).map(|at| &line.steps[*at]).filter(|from| LISTS.contains(&from.name.as_str())).collect::<Vec<_>>();
+    let sources = || from.iter().chain(held.iter().flat_map(|(_, set)| set)).map(|at| &line.steps[*at]);
+    let lists = sources().filter(|from| LISTS.contains(&from.name.as_str())).collect::<Vec<_>>();
     let listed = targets.is_empty();
     if listed { targets = lists.iter().flat_map(|list| names(list)).collect(); }
     let recursive = matches!(step.name.as_str(), "rimraf" | "del-cli") || deep(step) || lists.iter().any(|list| list.name == "find" || deep(list));
-    if !recursive { targets.retain(|t| matches!(t.rsplit(['/', '\\']).next(), Some("*" | "*.*"))); if targets.is_empty() { return Vec::new(); } }
+    if !recursive {
+        let leaf = |t: &str| t.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+        let every = |t: &str| matches!(leaf(t).as_str(), "*" | "*.*");
+        // `Get-ChildItem docs | Remove-Item` takes all that docs has, unless something picks among it.
+        let whole = listed && lists.iter().any(|list| !matches!(list.name.as_str(), "get-item" | "gi" | "find")) && !targets.iter().any(|t| !every(t) && t.contains(['*', '?']))
+            && !sources().any(|s| ["where-object", "where", "?", "select-object", "select"].contains(&s.name.as_str()));
+        if whole && targets.is_empty() { targets.push(".".into()); }
+        targets.retain(|t| every(t) || whole && (matches!(leaf(t).as_str(), "." | "..") || !leaf(t).contains('.')));
+        if targets.is_empty() { return Vec::new(); }
+    }
     if targets.is_empty() { return vec![Loss::new(What::Folder, "")]; }
     // A list narrowed to what is rebuilt (`-Filter node_modules`) deletes only that.
     if listed && targets.iter().any(|t| rebuilt(t)) { return Vec::new(); }
@@ -403,9 +438,9 @@ impl What {
             Self::Stash => (of(&[DELETE, CLEAN, DISCARD]), &["stash"]),
             Self::Worktree => (of(&[DELETE, CLEAN, DISCARD]), &["worktree", "copia", "trabajo", "carpeta", "arbol", "folder"]),
             Self::Folder => (of(&[DELETE, CLEAN]), &["carpeta", "folder", "director", "archivos", "ficheros", "files", "cache", "contenid", "content", "proyecto", "repo", "worktree", "copia", "backup", "respaldo", "basura", "descarga", "logs", "artefact", "captura"]),
-            Self::Data => (of(&[DELETE, CLEAN, DISCARD]), &["tabla", "table", "base", "database", "db", "bd", "dato", "data", "esquema", "schema", "coleccion", "redis", "cache"]),
-            Self::Disk => (of(&[&["formate", "format$"], DELETE, CLEAN]), &["disco", "disk", "particion", "partition", "unidad", "drive", "usb", "pendrive", "volumen"]),
-            Self::Elsewhere => (of(&[DELETE]), &["repo", "maquina", "vm", "instancia", "volumen", "servidor", "grupo", "recurso", "bucket", "cluster", "machine", "instance", "volume", "server"]),
+            Self::Data => (of(&[DELETE, CLEAN, DISCARD]), &["tabla", "table", "base", "database", "db", "bd", "dato", "data", "esquema", "schema", "coleccion", "redis", "cache", "volumen", "volume"]),
+            Self::Disk => (of(&[&["formate", "format$"], DELETE, CLEAN]), &["disco", "disk", "particion", "partition", "unidad", "drive", "usb", "pendrive", "volumen", "distro"]),
+            Self::Elsewhere => (of(&[DELETE]), &["repo", "maquina", "vm", "instancia", "volumen", "servidor", "grupo", "recurso", "bucket", "cluster", "machine", "instance", "volume", "server", "release", "issue", "gist", "secret", "variable"]),
         }
     }
 
@@ -420,9 +455,9 @@ impl What {
             Self::Stash => &["stash drop", "stash clear"],
             Self::Worktree => &["worktree remove"],
             Self::Folder => &["rm -rf", "rm -fr", "rm -r", "remove-item", "rmdir /s", "rd /s", "del /s", "rimraf"],
-            Self::Data => &["drop table", "drop database", "truncate table", "flushall"],
+            Self::Data => &["drop table", "drop database", "truncate table", "flushall", "docker compose down -v", "docker compose down --volumes", "supabase db reset", "prisma migrate reset", "php artisan migrate:fresh", "rails db:drop", "rails db:reset"],
             Self::Disk => &["mkfs", "diskpart"],
-            Self::Elsewhere => &["terraform destroy", "repo delete"],
+            Self::Elsewhere => &["terraform destroy", "repo delete", "gh release delete"],
         }
     }
 }
@@ -665,9 +700,9 @@ impl Loss {
         let vague = !matches!(self.what, What::Data | What::Disk | What::Elsewhere) && !begins(&verb.text, CLEAN);
         let whole = match self.what { What::Folder | What::Disk => begins(&verb.text, CLEAN), What::Data => begins(&verb.text, CLEAN) && !verb.text.starts_with("vaci"), _ => false };
         objects.iter().enumerate().any(|(i, object)| {
-            // What it is about: the first part that is no «todo lo de…». «Los duplicados de la tabla» are not the table.
+            // What it is about: the first part that is no «todo lo de…» nor «lo que hay en…». «Los duplicados de la tabla» are not the table.
             let parts = || object.split(|w| OF.contains(&w.text.as_str()));
-            let Some(head) = parts().find(|part| part.iter().any(|w| !POINTS.contains(&w.text.as_str()))).filter(|_| parts().any(|part| part.iter().any(|w| !plain(w)))) else {
+            let Some(head) = parts().find(|part| part.iter().any(|w| !(POINTS.contains(&w.text.as_str()) || matches!(w.text.as_str(), "que" | "hay" | "haya")))).filter(|_| parts().any(|part| part.iter().any(|w| !plain(w)))) else {
                 if i > 0 || !vague { return false; }
                 // «Quítale eso» takes something out of it.
                 if object.is_empty() && !points_back(&verb.text) || verb.text.ends_with("ale") { return false; }

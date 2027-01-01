@@ -644,7 +644,7 @@ impl Line {
                 Some(at) => arg(at + 1).map(|w| (w.text.clone(), Shell::Posix, step.away)),
                 None => given.clone().map(|text| (text, Shell::Posix, step.away)),
             },
-            "wsl" => {
+            "wsl" if !step.has(&["--unregister"]) => {
                 let mut at = 0;
                 while let Some(word) = arg(at).filter(|w| w.option()) { at += if matches!(word.text.as_str(), "-d" | "-u" | "--distribution" | "--user" | "--cd") { 2 } else { 1 }; }
                 (at < step.args.len()).then(|| (joined(at), Shell::Posix, step.away))
