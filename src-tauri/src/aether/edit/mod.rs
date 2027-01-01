@@ -11,6 +11,7 @@ mod handoff_tests;
 pub mod patch;
 pub mod paths;
 pub mod run;
+pub(crate) mod words;
 #[cfg(test)]
 mod checkpoint_tests;
 #[cfg(test)]
@@ -64,6 +65,10 @@ pub(crate) enum Reason {
     Secret,
     Binary,
     DirtyTree,
+    /// Only the user's own words open this file (`paths::guarded`).
+    Guarded,
+    /// Git did not say what is uncommitted: nobody knows whose changes are there.
+    GitFailed,
     NoMatch,
     AmbiguousMatch,
     NoChange,
@@ -72,6 +77,21 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
+    /// What kind of refusal it is, for the model.
+    pub(in crate::aether) fn kind(&self) -> crate::aether::refusal::Because {
+        use crate::aether::refusal::Because;
+        match self {
+            Reason::Budget | Reason::DiffTooLarge => Because::Limit,
+            Reason::Category | Reason::UserAsked | Reason::SwitchOff | Reason::DirtyTree | Reason::Guarded => Because::Permission,
+            Reason::ReadOnlyHost | Reason::ProjectNotAllowed => Because::Access,
+            Reason::LiveAgent | Reason::VerificationFailed | Reason::NotGit | Reason::NoConversation | Reason::GitFailed
+                | Reason::ChangedSinceProposal => Because::State,
+            Reason::Path | Reason::NoMatch | Reason::AmbiguousMatch | Reason::NoChange => Because::Arguments,
+            Reason::Binary => Because::NoTool,
+            Reason::Secret => Because::Safety,
+        }
+    }
+
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Reason::Budget => "budget",
@@ -88,6 +108,8 @@ impl Reason {
             Reason::Secret => "secret",
             Reason::Binary => "binary",
             Reason::DirtyTree => "dirty_tree",
+            Reason::Guarded => "needs_naming",
+            Reason::GitFailed => "git_failed",
             Reason::NoMatch => "no_match",
             Reason::AmbiguousMatch => "ambiguous_match",
             Reason::NoChange => "no_change",
@@ -112,6 +134,8 @@ impl Reason {
             Reason::Secret => "ruta protegida o con posibles secretos",
             Reason::Binary => "no se editan archivos binarios ni texto fuera de UTF-8",
             Reason::DirtyTree => "el archivo tiene cambios tuyos sin confirmar; confírmalos o delega",
+            Reason::Guarded => "el usuario tiene que nombrarlo",
+            Reason::GitFailed => "Git no pudo decir qué cambios hay sin confirmar; no escribí nada",
             Reason::NoMatch => "no se encontró el fragmento exacto a reemplazar",
             Reason::AmbiguousMatch => "el fragmento a reemplazar aparece más de una vez",
             Reason::NoChange => "el reemplazo no produce cambios",
@@ -196,6 +220,9 @@ pub(crate) struct GateContext {
     pub ceiling_reason: Option<Reason>,
     pub live_agents: Vec<String>,
     pub user_dirty: BTreeSet<PathBuf>,
+    /// The interactive chat: its limit is what `/undo` brings back (`checkpoint`), not a number of lines, and the user's
+    /// own words open what the supervised host leaves to another agent.
+    pub direct: bool,
 }
 
 impl GateContext {
@@ -206,7 +233,13 @@ impl GateContext {
             ceiling_reason: None,
             live_agents: Vec::new(),
             user_dirty: BTreeSet::new(),
+            direct: false,
         }
+    }
+
+    pub(crate) fn with_direct(mut self, direct: bool) -> Self {
+        self.direct = direct;
+        self
     }
 
     pub(crate) fn with_ceiling_reason(mut self, reason: Reason) -> Self {
@@ -301,6 +334,10 @@ pub(crate) struct Proposal {
     pub is_generated: bool,
     pub user_asked: bool,
     pub min_tier: Option<Tier>,
+    /// The words of the order name the file, or what it is.
+    pub named: bool,
+    /// They let it be changed over what the user has not committed.
+    pub over_yours: bool,
 }
 
 impl Proposal {
@@ -313,7 +350,15 @@ impl Proposal {
             is_generated: false,
             user_asked: false,
             min_tier: None,
+            named: false,
+            over_yours: false,
         }
+    }
+
+    pub(crate) fn with_words(mut self, named: bool, over_yours: bool) -> Self {
+        self.named = named;
+        self.over_yours = over_yours;
+        self
     }
 
     pub(crate) fn with_kind(mut self, kind: ProposalKind) -> Self {
@@ -362,7 +407,7 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
     }
 
     let rel_proposal = paths::relative_to_project(&ctx.project, &proposal.path);
-    if ctx
+    if !(ctx.direct && proposal.over_yours) && ctx
         .user_dirty
         .iter()
         .any(|d| paths::same_rel_path(paths::relative_to_project(&ctx.project, d), rel_proposal))
@@ -376,7 +421,9 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::UserAsked);
     }
 
-    if proposal.kind != ProposalKind::Edit
+    if ctx.direct {
+        if !proposal.named && paths::guarded(rel_proposal).is_some() { return Verdict::Refuse(Reason::Guarded); }
+    } else if proposal.kind != ProposalKind::Edit
         || proposal.is_generated
         || paths::is_escalated_category(rel_proposal)
     {
@@ -388,12 +435,13 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
     }
 
     if !ctx.live_agents.is_empty() {
+        if ctx.direct { return Verdict::Refuse(Reason::LiveAgent); }
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::LiveAgent);
     }
 
     let (projected_files, projected_lines) =
         ledger.project_for(&ctx.project, rel_proposal, proposal.changed_lines);
-    if projected_files > 1 || projected_lines > 20 {
+    if !ctx.direct && (projected_files > 1 || projected_lines > 20) {
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Budget);
     }
 
