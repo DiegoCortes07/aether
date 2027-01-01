@@ -28,6 +28,7 @@ mod grounded_followup;
 mod status_brief;
 mod web_research_tests;
 mod process_tests;
+mod project_rules_tests;
 mod wait_tests;
 mod operations;
 mod pc_tests;

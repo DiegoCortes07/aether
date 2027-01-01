@@ -39,7 +39,7 @@ fn operation(folder: &std::path::Path, command: &str) -> String {
     }}]}).to_string()
 }
 
-fn interactive(replies: &[&str]) -> Rig {
+pub(super) fn interactive(replies: &[&str]) -> Rig {
     let mut r = rig(replies, AutonomySettings { enabled: true, edits: true, auto_kill: true, ..none() });
     Arc::get_mut(&mut r.aether).unwrap().host_access = HostAccess::Interactive;
     r.aether.bind_conversation("interactive");

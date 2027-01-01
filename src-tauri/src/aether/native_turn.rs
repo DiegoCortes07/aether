@@ -763,6 +763,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         }
         let mut observation = None;
         let mut skipped = false;
+        let folder = args["folder"].as_str().unwrap_or_default().to_owned();
         let (mut text, failed) = self.dispatch(name, args, &mut observation, &mut skipped);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
@@ -807,6 +808,8 @@ impl mcp_rpc::ToolHost for TurnTools {
         if let Some(why) = self.console.as_ref().and_then(|access| access.take_refusal()) {
             text.push_str(&format!(" [AETHER: your last terminal command did not run. refused: {why}]"));
         }
+        super::project_rules::disarm(&mut text);
+        if let Some(rules) = self.aether.project_rules(name, &folder, &text) { text.push_str(&format!("\n\n{rules}")); }
         (text, failed)
     }
 }
@@ -2573,6 +2576,7 @@ impl Aether {
                     sources = carried;
                     retried = true;
                     carry_session = None;
+                    self.told_rules.clear();
                     match reason {
                         RetryReason::Reconnect => {}
                         RetryReason::SmallerWindow(history) => reduced_history = Some(history),
@@ -2585,6 +2589,8 @@ impl Aether {
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again, carry_session: next_session, why } => {
                     sent_on = again;
                     carry_session = next_session;
+                    // Another conversation of the provider never read them.
+                    if carry_session.is_none() { self.told_rules.clear(); }
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);

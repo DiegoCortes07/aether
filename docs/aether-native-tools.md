@@ -33,6 +33,19 @@ El filtro de nombres distingue módulos como `chat_history.rs`, `tokenizer.ts` o
 
 Para saber qué se verificó, consulta los recibos con `verification_status` y el `sessionId` exacto del agente. Para acotar por `project`, usa la ruta completa, no solo la última carpeta. Si envías ambos filtros deben coincidir los dos. Si no hay coincidencias y queda espacio, `filterHint` explica cómo ajustar los filtros sin repetir sus valores ni ampliar la consulta. «Sin recibos para esos filtros» no significa que el registro local esté vacío ni que las pruebas hayan fallado. Un resultado favorable solo acredita la comprobación descrita, no la integración.
 
+## Las instrucciones de cada proyecto
+
+Si un proyecto tiene `AGENTS.md` o `CLAUDE.md` en su raíz, AETHER los lee la primera vez que trabaja en él durante una petición: al editar, al lanzar un comando o al mirar archivos para un cambio. Una pregunta se responde sin ellos.
+
+| Duda | Respuesta |
+|---|---|
+| ¿Cuánto lee? | Hasta 6.000 bytes entre los dos; si sobra texto, el modelo lo sigue leyendo con `read_file`. |
+| ¿Autorizan algo? | No. Dicen cómo trabajar en ese proyecto; manda lo que tú pides y las protecciones siguen igual. |
+| ¿Y si trabaja en varios? | Cada proyecto trae los suyos, una vez por petición. |
+| ¿Y los de un agente lanzado? | Cada agente lee los de su carpeta, como siempre. |
+
+Las credenciales que hubiera en esos archivos se tapan, y un enlace que apunte fuera del proyecto no se sigue.
+
 ## Catálogo base
 
 En el chat nativo, Aether envía las reglas comunes en el mensaje de sistema y evita repetirlas palabra por palabra al final de la descripción MCP. Conserva los ejemplos y los esquemas de argumentos. El catálogo independiente mantiene las descripciones completas.

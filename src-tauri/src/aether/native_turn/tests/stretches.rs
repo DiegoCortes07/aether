@@ -84,6 +84,23 @@ fn a_stretch_that_ended_well_goes_on_in_the_same_session_of_the_provider() {
 }
 
 #[test]
+fn a_new_conversation_of_the_provider_reads_again_how_the_project_wants_its_work() {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    crate::aether::dispatch::worktree_tests::git(&r.folder, &["init", "-q"]);
+    std::fs::write(r.folder.join("AGENTS.md"), "Usa tabuladores.\n").unwrap();
+    let folder = r.folder();
+    let chat = run(&r, move |turn, mcp| {
+        let (text, failed) = mcp.call("read_file", part(&folder, turn));
+        assert!(!failed && text.contains(&format!("TEXTO_{turn}")) && text.contains("From its AGENTS.md") && text.contains("Usa tabuladores."), "{text}");
+        let (text, _) = mcp.call("read_file", part(&folder, 10 + turn));
+        assert!(text.contains("TEXTO_") && !text.contains("Usa tabuladores."), "once in each: {text}");
+        if turn == 2 { answer("El menú tiene dos partes.") } else { out_of_steps() }
+    });
+    r.aether.say(ORDER).unwrap();
+    assert_eq!(chat.turns().len(), 2);
+}
+
+#[test]
 fn without_anything_new_or_in_the_supervised_chat_the_first_limit_asks() {
     let r = rig_of(crate::aether::HostAccess::Interactive);
     let chat = run(&r, |_, _| out_of_steps());
