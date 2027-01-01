@@ -295,7 +295,7 @@ impl Access {
         let call = Call { tool: operation::TOOL.into(), args: serde_json::json!({
             "folder": cwd, "command": exact_command, "purpose": tool
         }) };
-        let op = operation::Plan::prepare(&chat, &call)?;
+        let op = operation::Plan::prepare_in(tool, &chat, &call)?;
         if op.project() != grant.folder { return Err(EXPIRED.into()); }
         // In the interactive Aether chat the user's current typed request is
         // the authorization for ordinary terminal work. Keep the existing

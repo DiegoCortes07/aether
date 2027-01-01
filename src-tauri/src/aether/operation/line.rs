@@ -15,6 +15,9 @@ pub(super) enum Shell { Power, Posix }
 impl Shell {
     pub(super) const HERE: Self = if cfg!(windows) { Self::Power } else { Self::Posix };
 
+    /// The one of a `terminal` that a provider has of its own, when it is known: Claude's Bash is one of Unix also on Windows.
+    pub(super) fn of(terminal: &str) -> Option<Self> { (terminal == "Bash").then_some(Self::Posix) }
+
     fn names_things(self, word: &str) -> bool { if self == Self::Power { NAMING } else { NAMING_POSIX }.contains(&word) }
 }
 
@@ -213,7 +216,11 @@ pub(super) struct Line {
     calls: bool,
     /// Part of it is written in code nobody can read (`powershell -EncodedCommand`).
     pub(super) encoded: bool,
+    /// The shell it was read for cannot read it: a quote never ends, or PowerShell has no such thing.
+    foreign: bool,
     deep: usize,
+    /// How many tables of PowerShell (`@{ … }`) what is being read stands in.
+    tables: usize,
 }
 
 /// Most texts inside one another that are read; deeper is nobody's command.
@@ -269,12 +276,12 @@ impl Open {
     }
 }
 
-/// To PowerShell a text, a number, a variable, a type or an entry of a table is a value, no program.
+/// To PowerShell a text, a number, a variable, a type, a list or a table is a value, no program.
 fn is_value(word: &Word) -> bool {
     let text = word.text.as_str();
     let number = text.starts_with(|c: char| c.is_ascii_digit()) && !text.trim_end_matches(['k', 'm', 'g', 'b', 'K', 'M', 'G', 'B']).contains(char::is_alphabetic);
     word.quoted || text.contains('=') || number
-        || text != "." && !text.contains(['/', '\\']) && text.starts_with(['$', '-', '[', '.', ',', '!', '+', '*'])
+        || text != "." && !text.contains(['/', '\\']) && text.starts_with(['$', '-', '[', '.', ',', '!', '+', '*', '@'])
 }
 
 /// Which argument of a program that fetches packages is the one it runs.
@@ -303,6 +310,8 @@ pub(super) fn program(text: &str) -> String {
     [".exe", ".cmd", ".bat", ".com"].iter().find_map(|end| name.strip_suffix(end)).filter(|name| *name != "where").map_or_else(|| name.clone(), str::to_owned)
 }
 
+fn is_a_shell(name: &str) -> bool { SHELLS.contains(&name) || matches!(name, "powershell" | "pwsh" | "cmd") }
+
 /// `<<EOF … EOF`, which PowerShell does not have: the text is for a shell of Unix, like the one some providers run.
 fn has_a_document(command: &str) -> bool {
     command.match_indices("<<").any(|(at, _)| {
@@ -312,7 +321,13 @@ fn has_a_document(command: &str) -> bool {
 }
 
 impl Line {
-    pub(super) fn read(command: &str) -> Self { Self::written_for(command, if has_a_document(command) { Shell::Posix } else { Shell::HERE }) }
+    /// `shell`: the one it is written for, when that is known.
+    pub(super) fn read(command: &str, shell: Option<Shell>) -> Self {
+        let line = Self::written_for(command, shell.unwrap_or(if has_a_document(command) { Shell::Posix } else { Shell::HERE }));
+        if shell.is_some() || !line.foreign { return line; }
+        // What PowerShell cannot read is for a shell of Unix, like the one some providers run.
+        Some(Self::written_for(command, Shell::Posix)).filter(|other| !other.foreign).unwrap_or(line)
+    }
 
     pub(super) fn written_for(command: &str, shell: Shell) -> Self {
         let mut line = Self::default();
@@ -399,10 +414,12 @@ impl Line {
                 '\'' => {
                     let word = open.word.get_or_insert_with(Word::default);
                     word.quoted = true;
-                    while let Some(&c) = text.get(at) {
+                    let mut ends = false;
+                    while let Some(&c) = text.get(at).filter(|_| !ends) {
                         at += 1;
-                        if c != '\'' { word.text.push(c); } else if power && text.get(at) == Some(&'\'') { word.text.push(c); at += 1; } else { break; }
+                        if c != '\'' { word.text.push(c); } else if power && text.get(at) == Some(&'\'') { word.text.push(c); at += 1; } else { ends = true; }
                     }
+                    self.foreign |= !ends;
                 }
                 '"' => at = self.quoted(text, at, true, shell, away, &mut open),
                 // The text of several lines of PowerShell.
@@ -457,9 +474,12 @@ impl Line {
                     // The block of a pipe works on what reaches it; that of an `if` stands by itself.
                     let each = BLOCKS.contains(&first.as_str()) && (piped || first != "foreach");
                     let apart = !each && (BEFORE.contains(&first.as_str()) || shell.names_things(&first));
+                    let table = usize::from(open.word.as_ref().is_some_and(|w| w.text.ends_with('@')));
                     open.end_word();
                     let fed = if each { stage.clone() } else { Vec::new() };
+                    self.tables += table;
                     let (to, inside) = self.text(text, at, Some('}'), shell, away, &fed);
+                    self.tables -= table;
                     all.extend(&inside);
                     if !apart { open.nested.extend(inside); }
                     at = to + 1;
@@ -539,7 +559,7 @@ impl Line {
             let next = text.get(at).copied();
             match c {
                 '"' if closes && power && next == Some('"') => { open.push('"'); at += 1; }
-                '"' if closes => break,
+                '"' if closes => return at,
                 '`' if power => if let Some(c) = next { open.push(match c { 'n' | 'r' => '\n', 't' => '\t', c => c }); at += 1; },
                 '\\' if !power && matches!(next, Some('"' | '\\' | '$' | '`')) => { open.push(next.unwrap_or('\\')); at += 1; }
                 '$' if next == Some('(') => { let mut inside = Vec::new(); at = self.expansion(text, at, shell, away, open, &mut inside); }
@@ -552,6 +572,7 @@ impl Line {
                 c => open.push(c),
             }
         }
+        self.foreign |= closes;
         at
     }
 
@@ -586,10 +607,20 @@ impl Line {
         from.extend(&open.nested);
         stage.extend(&open.nested);
         let mut words = open.words;
+        // `@{ Name = what gives it }`: that runs too.
+        if self.tables > 0 {
+            let given = words.first().and_then(|w| w.text.split_once('=')).map(|(_, given)| given.to_owned());
+            if words.get(1).is_some_and(|w| !w.quoted && w.text == "=") { words.drain(..2); }
+            else if let Some(given) = given { if given.is_empty() { words.remove(0); } else { words[0].text = given; } }
+        }
         // What the shell says for itself is no program: `if`, `then`, `NAME=value program`.
-        while let Some(first) = words.first().filter(|w| !w.quoted) {
+        while let Some(first) = words.first() {
+            let sets = |word: &Word| word.text.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+            let setting = shell == Shell::Posix && sets(first);
+            self.foreign |= shell == Shell::Power && self.tables == 0 && sets(first) && words.get(1).is_some_and(|w| sets(w) || !w.quoted && w.text.starts_with(|c: char| c.is_ascii_alphabetic() || "./~".contains(c)))
+                || shell == Shell::Power && first.quoted && !open.called && words.len() > 1 && is_a_shell(&program(&first.text));
+            if first.quoted && !setting { break; }
             let lower = first.text.to_lowercase();
-            let setting = shell == Shell::Posix && first.text.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
             if setting && !open.nested.is_empty() {
                 let name = Word::bare(&format!("${}", first.text.split('=').next().unwrap_or_default()));
                 self.steps.push(Step { name: "=".into(), args: vec![name], from: open.nested.clone(), away, ..Step::default() });

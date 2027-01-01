@@ -27,7 +27,7 @@ fn a_program_is_what_stands_where_a_program_stands() {
         ("cargo build `\n  --release", vec!["cargo"]),
     ] { assert_eq!(names(&power(command)), expected, "{command}"); }
     for (command, expected) in [
-        ("FOO=1 cargo test", vec!["cargo"]),
+        ("FOO=1 cargo test", vec!["cargo"]), ("A='x y' B=2 cargo test", vec!["cargo"]), ("A=\"$(date)\" cargo test", vec!["date", "cargo"]),
         ("sudo -u root env A=1 rm -rf /x", vec!["rm"]),
         ("for f in a b; do echo $f; done", vec!["echo"]),
         ("if [ -f x ]; then cat x; fi", vec!["[", "cat"]),
@@ -43,11 +43,32 @@ fn a_program_is_what_stands_where_a_program_stands() {
 
 #[test]
 fn a_text_with_its_lines_after_it_is_read_for_the_shell_that_has_them() {
-    let told = |command: &str| names(&Line::read(command)).join(" ");
+    let told = |command: &str| names(&Line::read(command, None)).join(" ");
     assert_eq!(told("python - <<'EOF'\nkill everything\nrm -rf /\nEOF\ngit status"), "python git");
     assert_eq!(told("cat <<-FIN > notas.md\nno es para borrar: rm -rf src\n\tFIN"), "cat");
     // The same signs inside a text of any shell are text.
     assert_eq!(told("echo 'cout << x;'\ngit status"), "echo git");
+}
+
+/// On Windows too Claude runs its commands in Bash, and Codex gives its PowerShell as the quoted words of a program.
+#[test]
+fn what_a_provider_runs_in_a_terminal_of_its_own_is_read_for_the_shell_of_that_terminal() {
+    let told = |terminal: &str, command: &str| names(&Line::read(command, Shell::of(terminal))).join(" ");
+    for command in ["git commit -m \"usa \\`a\\`\" && kill 42 && git commit -m \"usa \\`b\\`\"", "git commit -m 'it'\\''s' && kill 42 && git commit -m 'it'\\''s'"] {
+        assert_eq!(told("Bash", command), "git kill git", "{command}");
+    }
+    // Nobody says what runs the one of another provider: what PowerShell cannot read is for a shell of Unix.
+    let shell = r"'C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe'";
+    for (command, expected) in [
+        (format!("{shell} -NoProfile -Command 'Stop-Process -Id 42'"), "stop-process"), (format!("{} -Command \"git commit -m 'x'; kill 42\"", shell.replace('\'', "\"").replace('\\', r"\\")), "git kill"),
+        ("CI=1 kill 42".into(), "kill"), ("git add .; A=1 B='x y' kill 42".into(), "git kill"), ("run() { CI=1 kill 42; }; run".into(), "run kill run"),
+        ("echo \"son las `date`\"; kill 42".into(), "date echo kill"), ("echo \"a \\\" b\"; kill 42".into(), "echo kill"), (r"echo 'a'\''b'; kill 42".into(), "echo kill"),
+    ] { assert_eq!(told("run_command", &command), expected, "{command}"); }
+    if Shell::HERE == Shell::Posix { return; }
+    for (command, expected) in [
+        (r"Get-ChildItem | Select-Object Name, @{ N='MB'; E={ $_.Length / 1MB } }", "get-childitem select-object"), (r"$t = @{ Total=Get-Content a.txt; B='x' + 'y' }; Write-Output $t", "get-content write-output"),
+        (r"'a=b' -split '='; 'C:\a b' | Get-ChildItem; Get-ChildItem 'C:\a\'", "get-childitem get-childitem"), ("Write-Host \"hola", "write-host"),
+    ] { assert_eq!(told("run_command", command), expected, "{command}"); }
 }
 
 #[test]
@@ -73,7 +94,7 @@ fn what_ends_a_process_is_known_by_its_program_and_not_by_a_word_in_a_text() {
 
 #[test]
 fn one_git_command_is_recognized_with_its_exact_words() {
-    let alone = |command: &str| Line::read(command).git_alone().map(|(sub, args)| (sub, args.join("|")));
+    let alone = |command: &str| Line::read(command, None).git_alone().map(|(sub, args)| (sub, args.join("|")));
     assert_eq!(alone("git log --oneline -5"), Some(("log".into(), "--oneline|-5".into())));
     assert_eq!(alone("git log --grep \"two words\" 3f2a9c1d4e5b6a7f8091a2b3c4d5e6f708192a3b"), Some(("log".into(), "--grep|two words|3f2a9c1d4e5b6a7f8091a2b3c4d5e6f708192a3b".into())));
     assert_eq!(alone("git status"), Some(("status".into(), String::new())));
@@ -91,11 +112,12 @@ fn what_only_looks_is_known_wherever_it_looks() {
         "Get-Content README.md -TotalCount 20", "gh run list --limit 5", "gh pr view 12 --json state", "git diff | Select-String TODO", "Get-Service | Where-Object { $_.Status -eq 'Running' }",
         "$x = 3; Write-Output $x", "netstat -ano 2>$null", "Get-Date", "if (Test-Path dist) { 'existe' } else { 'no existe' }",
         "Get-ChildItem C:\\Users", "Get-Content ..\\otro\\notas.md", "ls ~", "Get-Content $env:USERPROFILE\\notas.txt", "type C:\\temp\\x.log",
+        "$r = @(Get-Process node); $r.Count", "$p = @{ Name='node' }; Get-Process @p", "[pscustomobject]@{\n  Libre = Get-PSDrive C\n  CPU = (Get-CimInstance Win32_Processor).LoadPercentage\n  Hoy=Get-Date\n}",
         "git --version", "git --no-pager log -3", "git -C C:\\otro status --short", "Get-ChildItem .ssh", "Get-ChildItem | % Name", "Get-ChildItem | ForEach-Object -MemberName FullName", "'a b' | % Split ' '", "ipconfig /all",
     ] { assert!(power(command).only_looks(), "{command}"); }
     for command in [
         "Get-Process > lista.txt", "Get-Content .env", "cat .ssh/id_rsa", "Remove-Item x", "git fetch", "npm test", "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
-        "Get-ChildItem | % { $_.Delete() }", "gh pr merge 12", "gh release create v1", "iex (Get-Content x.ps1)", "powershell -EncodedCommand aGk=", "curl https://example.com",
+        "@{ Hecho = Remove-Item x }", "$r = @{ Hecho=npm test }", "Get-ChildItem | % { $_.Delete() }", "gh pr merge 12", "gh release create v1", "iex (Get-Content x.ps1)", "powershell -EncodedCommand aGk=", "curl https://example.com",
         "git log --output=x", "git show HEAD:..\\x", "ssh host ls", "& $programa", "git log $opciones", "git -C C:\\otro commit -m x", "git -C",
         "$f = Get-Item a.txt; $f.IsReadOnly = $false", "Get-ChildItem .ssh | Get-Content", "$x = '.env'; Get-Content $x",
         "Get-ChildItem *.log | % Delete", "Get-ChildItem *.log | foreach Delete", "Get-Service x | % Stop", "Get-ChildItem | % CopyTo C:\\x", "ipconfig /flushdns", "sort.exe /o a.txt b.txt", "rg --pre=cat x", "nvidia-smi --gpu-reset",

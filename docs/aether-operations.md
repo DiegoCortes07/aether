@@ -55,7 +55,7 @@ Lo decide el texto de tu encargo, nunca lo que diga el modelo. Preguntar cómo s
 | Termina procesos o cierra terminales de agentes | Usar [`stop_process`](aether-process-control.md) o las acciones de agentes. |
 | Contiene caracteres ocultos | Escribirlo sin ellos. |
 
-Estas reglas valen también para la terminal propia de cada proveedor.
+Estas reglas valen también para la terminal propia de cada proveedor, leída como lo hace su shell: la de Claude es Bash también en Windows.
 
 ## Alcance y protecciones
 

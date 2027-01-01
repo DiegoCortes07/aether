@@ -131,6 +131,13 @@ fn interactive_native_console_skips_extra_permission_but_refuses_terminal_contro
                 assert!(access.approve("Bash", command, access.folder(), cancel).is_err(),
                     "terminal deletion must stay on the dedicated Aether tools: {command}");
             }
+            // Each one is read the way its own shell does: Claude's is Bash, and Codex gives its PowerShell as quoted words.
+            let shell = r"'C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -Command";
+            assert!(access.approve("Codex", &format!("{shell} 'git status'"), access.folder(), cancel).is_ok());
+            for (tool, command) in [
+                ("Bash", "CI=1 git push --force".to_owned()), ("Bash", r"git commit -m 'it'\''s' && git reset --hard && git commit -m 'it'\''s'".into()),
+                ("Codex", format!("{shell} 'Stop-Process -Id 5'")), ("Codex", format!("{shell} 'git push --force'")), ("shell", "CI=1 git reset --hard".into()),
+            ] { assert!(access.approve(tool, &command, access.folder(), cancel).is_err(), "{tool}: {command}"); }
             answer("ok")
         }
     }
