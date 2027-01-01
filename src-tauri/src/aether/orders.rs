@@ -9,6 +9,9 @@ mod driver;
 mod driver_tests;
 mod model;
 mod says;
+mod stopped;
+#[cfg(test)]
+mod stopped_tests;
 mod trees;
 #[cfg(test)]
 mod trees_tests;

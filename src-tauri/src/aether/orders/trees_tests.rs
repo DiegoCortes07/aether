@@ -1,7 +1,8 @@
 //! The Git of an order over real repositories.
 use super::driver::{Landed, Merged, Snag};
 use super::model::{Aim, Tip, Tree};
-use super::trees::{grow, head, land, merge, name, plant, strays};
+use super::stopped::Left;
+use super::trees::{carry, grow, head, land, left, merge, name, plant, strays};
 use crate::aether::workspace::{Runner, SystemRunner};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -192,4 +193,60 @@ fn what_the_user_has_in_that_folder_is_theirs() {
 fn git_runs_through_the_runner_of_the_crate() {
     let repo = Repo::new();
     assert_eq!(SystemRunner.run("git", &["rev-parse".into(), "--is-inside-work-tree".into()], &repo.repo).unwrap().0, 0);
+}
+
+fn read(dir: &Path, file: &str) -> Option<String> { std::fs::read_to_string(dir.join(file)).ok() }
+
+#[test]
+fn what_an_agent_left_is_read_from_its_folder() {
+    let repo = Repo::new();
+    let start = repo.tip("develop");
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = Tree { branch: "one".into(), path: repo.root.join("one").to_string_lossy().into_owned(), base: start.clone() };
+    let whole = Left { base: start.clone(), head: one.sha.clone(), loose: vec![], halfway: false };
+    assert_eq!(left(&SystemRunner, &tree, &start).unwrap(), whole);
+    let dir = Path::new(&tree.path);
+    write(dir, "a.txt", "changed\n");
+    write(dir, "con espacios.txt", "new\n");
+    let mut loose = left(&SystemRunner, &tree, &start).unwrap().loose;
+    loose.sort();
+    assert_eq!(loose, ["a.txt", "con espacios.txt"]);
+    git(dir, &["reset", "--hard"]);
+    git(dir, &["clean", "-fd"]);
+    // A merge that stopped at a clash.
+    commit(&repo.repo, "b.txt", "other\n");
+    assert!(!Command::new("git").args(["-c", "user.name=Ana", "-c", "user.email=ana@example.com", "merge", "main"]).current_dir(dir).output().unwrap().status.success());
+    let stuck = left(&SystemRunner, &tree, &start).unwrap();
+    assert!(stuck.halfway && stuck.loose == ["b.txt"], "{stuck:?}");
+}
+
+#[test]
+fn whoever_goes_on_gets_what_was_not_committed_and_the_other_folder_is_not_touched() {
+    let repo = Repo::new();
+    commit(&repo.repo, "gone.txt", "bye\n");
+    commit(&repo.repo, ".gitignore", "target/\n");
+    repo.agent("one", "main", "b.txt", "b\n");
+    let old = Tree { branch: "one".into(), path: repo.root.join("one").to_string_lossy().into_owned(), base: repo.tip("main") };
+    let plan = name(&SystemRunner, &repo.repo, Some("one"), "sigue", "ab12cd").unwrap();
+    crate::aether::dispatch::worktree::create(&SystemRunner, &plan).unwrap();
+    let new = super::trees::tree_of(&plan);
+    assert!(!carry(&SystemRunner, &old, &new).unwrap(), "there is nothing to bring");
+    let (from, to) = (Path::new(&old.path), Path::new(&new.path));
+    write(from, "a.txt", "half way\n");
+    write(from, "staged.txt", "staged\n");
+    git(from, &["add", "staged.txt"]);
+    std::fs::create_dir_all(from.join("src/deep")).unwrap();
+    write(from, "src/deep/new.rs", "fn new() {}\n");
+    std::fs::create_dir_all(from.join("target")).unwrap();
+    write(from, "target/big.bin", "ignored\n");
+    std::fs::remove_file(from.join("gone.txt")).unwrap();
+    let index = PathBuf::from(git(from, &["rev-parse", "--path-format=absolute", "--git-path", "index"]));
+    let before = (git(from, &["status", "--porcelain", "--untracked-files=all"]), std::fs::read(&index).unwrap());
+    assert!(carry(&SystemRunner, &old, &new).unwrap());
+    assert_eq!((read(to, "a.txt").as_deref(), read(to, "staged.txt").as_deref(), read(to, "src/deep/new.rs").as_deref()), (Some("half way\n"), Some("staged\n"), Some("fn new() {}\n")));
+    assert!(read(to, "gone.txt").is_none() && read(to, "target/big.bin").is_none());
+    // Loose there, as it was here, and nothing else changed.
+    assert_eq!(git(to, &["status", "--porcelain", "--untracked-files=all"]), " M a.txt\n D gone.txt\n?? src/deep/new.rs\n?? staged.txt".trim());
+    assert_eq!(head(&SystemRunner, &new).unwrap(), repo.tip("one"));
+    assert_eq!((git(from, &["status", "--porcelain", "--untracked-files=all"]), read(from, "a.txt").as_deref()), (before.0, Some("half way\n")));
 }

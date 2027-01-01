@@ -3,6 +3,7 @@
 //! died left half done is undone, and kept under a reference of the order in case it was worth something.
 use super::driver::{Landed, Merged, Snag};
 use super::model::{Aim, Problem, Tip, Tree};
+use super::stopped::Left;
 use crate::aether::compute::auto::delivery::{advance_branch, branch_tip, conflicted_files, git, git_with_identity, is_ancestor, Advance};
 use crate::aether::dispatch::worktree;
 use crate::aether::workspace::Runner;
@@ -16,7 +17,7 @@ fn local(said: impl Into<String>) -> Snag { Snag::new(Problem::Local, "", said) 
 
 fn folder(tree: &Tree) -> PathBuf { PathBuf::from(&tree.path) }
 
-fn planned(repo: &Path, tree: &Tree) -> worktree::Plan {
+pub(super) fn planned(repo: &Path, tree: &Tree) -> worktree::Plan {
     let path = folder(tree);
     let slug = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     worktree::Plan { repo: repo.to_owned(), path, branch: tree.branch.clone(), slug, commit_base: tree.base.clone(), source_branch: None, folder_reason: None }
@@ -36,6 +37,41 @@ pub(super) fn name(runner: &dyn Runner, repo: &Path, from: Option<&str>, title: 
     let slug = worktree::slugify(title);
     // The folder has the name without the id, so the same title twice would want the same one.
     plan(&slug).or_else(|why| if why.starts_with("ya existe la carpeta") { plan(&worktree::slugify(&format!("{id} {title}"))) } else { Err(why) })
+}
+
+/// What no commit of that folder holds. Git puts its own warnings among them.
+fn loose(runner: &dyn Runner, path: &Path) -> Result<Vec<String>, Snag> {
+    let list = git(runner, path, &["status", "--porcelain", "--untracked-files=all"]).map_err(local)?;
+    Ok(list.lines().filter_map(|line| {
+        let (state, file) = (line.get(..3)?, line.get(3..)?);
+        let listed = state.ends_with(' ') && state != "   " && state[..2].bytes().all(|c| b" MTADRCU?!".contains(&c));
+        (listed && !file.is_empty()).then(|| file.trim_matches('"').to_owned())
+    }).collect())
+}
+
+/// How whoever worked in a folder left it. `base`: the commit that work starts from.
+pub(super) fn left(runner: &dyn Runner, tree: &Tree, base: &str) -> Result<Left, Snag> {
+    let path = folder(tree);
+    let halfway = aether_worktrees::status::operation_in(&path).is_some();
+    Ok(Left { base: base.to_owned(), head: head(runner, tree)?, loose: loose(runner, &path)?, halfway })
+}
+
+/// Brings what an agent had not committed to the folder of the one that goes on with its work, which starts at the same
+/// commit. The first one may still be at it, so nothing of its folder is written, not even its index. `false`: there was
+/// nothing to bring.
+pub(super) fn carry(runner: &dyn Runner, from: &Tree, to: &Tree) -> Result<bool, Snag> {
+    if loose(runner, &folder(from))?.is_empty() { return Ok(false); }
+    let here = folder(to);
+    let run = |args: &[&str]| git(runner, &here, args).map_err(local);
+    // Git reads the files of the other folder with the index of this one.
+    run(&[&format!("--work-tree={}", from.path), "add", "--all"])?;
+    let written = run(&["write-tree"])?;
+    let content = written.lines().map(str::trim).rfind(|line| worktree::is_commit_id(line)).ok_or_else(|| local("no pude leer lo que el otro agente dejó sin commit"))?;
+    // Back to the commit, then on to what was read: that is what writes the files here, and removes the ones it removed.
+    run(&["reset", "--hard", "HEAD"])?;
+    run(&["read-tree", "-m", "-u", "HEAD", content])?;
+    // Loose again, as it was there.
+    run(&["reset", "--quiet"]).map(|_| true)
 }
 
 pub(super) fn plant(runner: &dyn Runner, repo: &Path, from: Option<&str>, title: &str, id: &str) -> Result<Tree, Snag> {
