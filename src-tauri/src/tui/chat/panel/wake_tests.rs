@@ -135,6 +135,24 @@ fn an_option_picked_while_it_works_is_the_one_they_were_reading() {
     assert_eq!(said.as_deref(), Some("Todos"), "nor does it look like the second of the new ones");
 }
 
+/// The options stay open while it works by itself, and their labels may read like an order to stop or like a «no».
+#[test]
+fn an_option_that_reads_like_a_stop_neither_cuts_it_nor_is_lost() {
+    for label in ["Cancelar", "Para, y usa la otra rama"] {
+        let (engine, tx, mut panel) = setup();
+        tx.send(AetherEvent::Options { options: vec!["Seguir".into(), label.into()] }).unwrap();
+        engine.news.store(1, Ordering::SeqCst);
+        engine.busy.store(true, Ordering::SeqCst);
+        panel.poll();
+        runs(&engine, 1);
+        assert_eq!(panel.submit(label), Submit::Queued);
+        assert!(panel.uncancelled(), "{label}");
+        engine.busy.store(false, Ordering::SeqCst);
+        rest(&mut panel);
+        assert_eq!(engine.turns(), [ALONE, label]);
+    }
+}
+
 #[test]
 fn a_card_and_a_form_hold_it_until_they_are_answered() {
     let (engine, _tx, mut panel) = setup();

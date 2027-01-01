@@ -548,6 +548,21 @@ fn slow_stop() -> (Arc<SlowStop>, Sender<()>, Panel) {
 }
 
 #[test]
+fn an_option_that_reads_like_para_todo_is_the_choice_and_stops_nothing() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Qué hago con los cambios?", &["Guardarlos", "Cancelar todo"]);
+    panel.poll();
+    assert_eq!(panel.submit("Cancelar todo"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((said(&fake), fake.stops.lock().unwrap().len()), (vec!["Cancelar todo".to_owned()], 0));
+    // Said when nothing offers it, it is the order.
+    panel.submit("Cancelar todo");
+    wait_until(&mut panel, || fake.stops.lock().unwrap().len() == 1);
+    assert_eq!(said(&fake).len(), 1);
+}
+
+#[test]
 fn nothing_typed_starts_while_para_todo_is_still_stopping_things() {
     // Beside the turn it cuts, and with none.
     for turn in [true, false] {

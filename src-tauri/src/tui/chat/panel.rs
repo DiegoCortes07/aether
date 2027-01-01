@@ -3089,7 +3089,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         use crate::voice::text::{leading_stop, typed_stop, Halt};
         let typed = !voice && images.is_empty();
-        let halt = if typed { typed_stop(text) } else { None };
+        // «Cancelar» may be one of the options on screen: picked, it is the choice and stops nothing.
+        let choice = self.picked_label(text);
+        let halt = if typed && choice.is_none() { typed_stop(text) } else { None };
         if halt == Some(Halt::Everything) {
             if let Some(origin) = prompt_save { let _ = origin.set(false); }
             self.stop_everything(Some(text));
@@ -3142,10 +3144,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.long_told = None;
         let view = if voice || self.asking { None } else { self.chat_view_with_situation(text, situation) };
         self.recent_surface = None;
-        let mut message = Queued { text: text.to_owned(), choice: self.picked_label(text), view, images, session: session.map(str::to_owned), prompt_save, voice, offered: None };
+        let mut message = Queued { text: text.to_owned(), choice, view, images, session: session.map(str::to_owned), prompt_save, voice, offered: None };
         if self.turn.is_some() || self.halting() {
             // «Para, usa la otra rama»: the turn stops now and the whole line goes next.
-            if typed && self.turn.is_some() && leading_stop(text) { self.escape(); }
+            if typed && self.turn.is_some() && message.choice.is_none() && leading_stop(text) { self.escape(); }
             message.offered = self.offer(&*engine, &message);
             self.queue.push_back(message);
             return Submit::Queued;
@@ -4091,11 +4093,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         self.withdraw_offers();
         // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
-        // being generated must neither answer the new card nor reach the model alone once the card is closed.
+        // being generated must neither answer the new card nor reach the model alone once the card is closed. An option
+        // picked from an answer is a message, whatever its label says.
         use crate::aether::protocol::{parse_answer, Answer};
         let log = &mut self.log;
         self.queue.retain(|queued| {
-            if !matches!(parse_answer(&queued.text), Answer::Yes | Answer::No) { return true; }
+            if queued.choice.is_some() || !matches!(parse_answer(&queued.text), Answer::Yes | Answer::No) { return true; }
             let answer = crate::assistant::clean(&queued.text, 60);
             log.push(Entry::Notice(format!("Descarté tu «{answer}» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.")));
             false
