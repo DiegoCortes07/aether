@@ -629,6 +629,7 @@ impl TurnTools {
                 if !tasks.is_empty() {
                     guards.plan.replace(&tasks);
                     guards.plan.written_in(self.idle.message.current());
+                    if self.written_before_their_words() { guards.plan.amend(); }
                 }
                 guards.plan.labels()
             };
@@ -804,6 +805,7 @@ impl TurnTools {
             || !matches!(self.gate, backlog::OwnedToolGate::Normal) { return None; }
         let note = super::steering::note(&self.aether.hear_typed()?);
         *self.heard_in.lock().unwrap_or_else(|e| e.into_inner()) = self.idle.message.current();
+        self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.amend();
         self.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes.push(format!("{note}\n"));
         Some(note)
     }
@@ -1684,6 +1686,7 @@ impl Aether {
                     },
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
+                let unsaid = backlog::says_nothing(&answer.text);
                 let mut said = if !answer.text.trim().is_empty() { answer.text }
                     else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
                 let promise = clean_completion.then(|| super::promises::promise(&said)).flatten();
@@ -1692,7 +1695,7 @@ impl Aether {
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
                 let brief = input.continuing && !asks_back && !backlog::is_substantive_pre_ask_answer(&said);
                 said = super::unrun_note(said, &launches);
-                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels() } else { remaining.owed_labels() }); }
+                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels(unsaid) } else { remaining.owed_labels(unsaid) }); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
@@ -2508,7 +2511,12 @@ impl Aether {
                     sources = carried;
                     results.extend(tool_results);
                     if why == Again::Steps {
-                        results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
+                        // What the user may have taken back is asked about (`steps_seed`), not pushed on.
+                        results.push(if backlog::amended(&remaining) {
+                            "[AETHER] You already ran the tool(s) above: do not repeat what already ran. What you wrote after them does not stay in the chat, so write your answer whole.\n"
+                        } else {
+                            "[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n"
+                        }.to_owned());
                     }
                     let read_or_reply_only = !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));

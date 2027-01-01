@@ -2,6 +2,7 @@
 //! one sentence, one was proposed, and AETHER stopped there until «¿y los otros agentes?»). Every case runs over both
 //! transports with one script of model replies: the envelope reads them as JSON and a native engine plays them on the bridge.
 use super::*;
+use crate::aether::native_turn::PROPOSE_TASKS;
 use crate::aether::tests::{build, Build2};
 use crate::persistence::AutonomySettings;
 use std::collections::VecDeque;
@@ -15,7 +16,13 @@ type Step = Vec<(&'static str, Value)>;
 
 /// The model of a case: each reply is its calls, or its words when it calls nothing.
 #[derive(Default)]
-struct Model { replies: Mutex<VecDeque<(Step, String)>>, prompts: Mutex<Vec<String>>, unexpected: AtomicUsize }
+struct Model {
+    replies: Mutex<VecDeque<(Step, String)>>,
+    prompts: Mutex<Vec<String>>,
+    unexpected: AtomicUsize,
+    /// It says which calls each message holds, as Claude Code does.
+    reports: AtomicBool,
+}
 impl Model {
     fn next(&self) -> (Step, String) {
         self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -31,8 +38,11 @@ impl Provider for Model {
     fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         self.prompts.lock().unwrap().push(prompt.to_owned());
         let (calls, say) = self.next();
+        // Its list of what is left is no call here: it goes in the reply.
+        let (lists, calls): (Step, Step) = calls.into_iter().partition(|(tool, _)| *tool == PROPOSE_TASKS);
+        let tasks = lists.into_iter().next().map_or(json!([]), |(_, args)| args["tasks"].clone());
         let calls: Vec<Value> = calls.into_iter().map(|(tool, args)| json!({"tool": tool, "args": args})).collect();
-        Ok(ProviderReply { response: json!({"say": say, "calls": calls}).to_string(), model: "script".into(), usage: None })
+        Ok(ProviderReply { response: json!({"say": say, "calls": calls, "tasks": tasks}).to_string(), model: "script".into(), usage: None })
     }
 }
 impl NativeRunner for Model {
@@ -41,6 +51,7 @@ impl NativeRunner for Model {
         let mut mcp = Mcp::open(&req.mcp_config);
         loop {
             let (calls, say) = self.next();
+            if self.reports.load(Ordering::SeqCst) && !calls.is_empty() { req.idle.message.complete(calls.len()); }
             for (tool, args) in &calls { mcp.call(tool, args.clone()); }
             if calls.is_empty() { return answer(&say); }
             if cancel.load(Ordering::SeqCst) { return Err(wait_for_cancel(cancel)); }
@@ -50,8 +61,14 @@ impl NativeRunner for Model {
 
 struct Case { rig: Build2, model: Arc<Model>, native: bool }
 impl Case {
-    fn new(native: bool, settings: AutonomySettings) -> Self {
-        let rig = build(vec![], settings);
+    fn new(native: bool, settings: AutonomySettings) -> Self { Self::with(native, build(vec![], settings)) }
+    /// The user's own chat, where what they ask for starts without a card. They type `said` while the first call runs.
+    fn typed(native: bool, said: &str) -> Self {
+        let c = Self::with(native, build(vec![], asks_first()).interactive());
+        c.rig.aether().steer(said).unwrap();
+        c
+    }
+    fn with(native: bool, rig: Build2) -> Self {
         let model = Arc::new(Model::default());
         let a = rig.aether();
         a.assistant.set_claude(model.clone());
@@ -87,6 +104,13 @@ impl Case {
     fn asks_about(&self, reply: &str) -> Option<String> {
         let (_, question) = reply.rsplit_once("voy a ")?;
         PROJECTS.iter().find(|name| question.contains(&self.rig.project(name))).map(|name| (*name).to_owned())
+    }
+    /// The model was asked once whether what was left still goes, after what the user typed, and never told to go on with it.
+    fn asked_not_pushed(&self) {
+        let prompts = self.model.prompts.lock().unwrap();
+        let with = |text: &str| prompts.iter().filter(|prompt| prompt.contains(text)).count();
+        assert_eq!(with("Después de pedirlo escribió algo más. Si con eso ya no lo quiere"), 1, "native={}", self.native);
+        for push in ["Quedan tareas pendientes", "Haz ahora todas las llamadas que faltan", "Continue now"] { assert_eq!(with(push), 0, "native={}: {push}", self.native); }
     }
     /// The whole script was used, nothing else was asked of the model, and nothing is left waiting.
     fn over(&self) {
@@ -352,6 +376,56 @@ fn agents_that_start_without_asking_are_all_started_too() {
         assert_eq!(c.cards(), 0);
         c.over();
     });
+}
+
+/// What the user types during the turn may take back what is left of the request. Only the model can tell, and what it
+/// answers is the last word: what was left is named only by an answer that says nothing of it.
+#[test]
+fn what_the_user_takes_back_during_the_turn_is_neither_pushed_on_nor_named_as_left() {
+    for (said, named) in [
+        ("Lancé solo el de app-web, como pediste.", false),
+        ("Listo. No lanzo los otros dos agentes, como pediste.", false),
+        ("Ya quedó.", true),
+    ] {
+        for native in [true, false] {
+            let c = Case::typed(native, "solo ese, los otros ya no");
+            c.calls(vec![c.launch("app-web")]).says(said).says(said);
+            let reply = c.say(THREE);
+            assert!(reply.starts_with(said), "native={native}: {reply}");
+            assert_eq!(reply.contains("Quedó pendiente: "), named, "native={native}: {reply}");
+            c.asked_not_pushed();
+            assert_eq!(c.started(), ["app-web"]);
+            c.over();
+        }
+    }
+}
+
+/// «Solo dos»: the count of the request no longer stands against the shorter list of the model.
+#[test]
+fn a_list_made_after_what_the_user_typed_replaces_the_count_of_the_request() {
+    let c = Case::typed(true, "mejor solo dos, el de datos no");
+    c.calls(vec![c.launch("app-web")]).calls(vec![(PROPOSE_TASKS, json!({"tasks": ["Lanzar el agente de app-movil"]}))]);
+    c.calls(vec![c.launch("app-movil")]).says("Lancé dos, como pediste.");
+    let reply = c.say(THREE);
+    assert!(reply.starts_with("Lancé dos, como pediste.") && !reply.contains("pendiente"), "{reply}");
+    assert_eq!((c.started(), c.model.prompts.lock().unwrap().len()), (PROJECTS[..2].iter().map(|name| (*name).to_owned()).collect(), 1));
+    c.over();
+}
+
+/// The list that came in the message of the call was written before the words that the call brought.
+#[test]
+fn a_list_written_before_what_the_user_typed_is_asked_about_as_well() {
+    for native in [true, false] {
+        let c = Case::typed(native, "solo ese, los otros ya no");
+        c.model.reports.store(true, Ordering::SeqCst);
+        let list = json!({"tasks": ["Lanzar el agente de app-movil", "Lanzar el agente de app-datos"]});
+        c.calls(vec![c.launch("app-web"), (PROPOSE_TASKS, list)]).says("Lancé solo el de app-web.").says("Lancé solo el de app-web.");
+        let reply = c.say(THREE);
+        assert!(reply.starts_with("Lancé solo el de app-web.") && !reply.contains("pendiente"), "native={native}: {reply}");
+        c.asked_not_pushed();
+        assert_eq!(c.started(), ["app-web"]);
+        c.over();
+    }
 }
 
 #[test]

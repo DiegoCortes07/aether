@@ -2162,7 +2162,8 @@ const WEB_NUDGE: &str = "\n[AETHER] The user explicitly asked to search the inte
 fn announces_work(said: &str) -> bool {
     let text = said.trim();
     if text.chars().count() > 700 { return false; }
-    let head: String = text.chars().take(160).collect::<String>().to_lowercase();
+    // «No voy a lanzar los otros» is an answer: it tells what will not be done.
+    let head: String = text.chars().take(160).collect::<String>().to_lowercase().replace("no voy a ", "");
     // The opening of a step, not of an answer: what the model will read next, or that it could answer now.
     const OPENINGS: [&str; 9] = ["reviso", "busco", "leo", "compruebo", "confirmo", "consultando", "verifico", "miro", "voy"];
     let first = head.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("");
@@ -2220,6 +2221,8 @@ fn announces_launch(text: &str) -> bool {
         let verb = words.iter().enumerate().any(|(i, w)| {
             if !VERBS.contains(w) { return false; }
             if NOUN_TOO.contains(w) && i > 0 && DETERMINERS.contains(&words[i - 1]) { return false; }
+            // «No lanzo los otros agentes, como pediste» is the contrary.
+            if words[i.saturating_sub(2)..i].iter().any(|prev| matches!(*prev, "no" | "not")) { return false; }
             // Third-person progressive («está lanzando», «sigue lanzando», «is launching») describes what an agent is
             // doing rather than announcing that AETHER itself is launching an agent.
             if GERUNDS.contains(w) && words[i.saturating_sub(2)..i].iter().any(|prev| THIRD_PERSON_AUX.contains(prev)) {
@@ -5085,13 +5088,15 @@ impl Aether {
                     last_say = said;
                     continue;
                 }
+                // Whether it tells what was left, before AETHER adds anything to it.
+                let unsaid = backlog::says_nothing(&said);
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 let promised = delegation_only.is_none() && promises::promise(&said) == Some(promises::Promise::Clear);
                 if delegation_only.is_none() { self.add_unlaunched(&mut unrun); }
                 let said = unrun_note(said, &unrun);
                 let asks_back = said.contains('?') || !reply.choices().is_empty();
                 if asks_back && delegation_only.is_none() && !self.web_tainted() { self.keep_for_the_answer(plan_tracker.clone().into_steps(), &said); }
-                let said = backlog::left_undone(&said, &if (chain_nudged || continuing) && !asks_back { plan_tracker.labels() } else { plan_tracker.owed_labels() });
+                let said = backlog::left_undone(&said, &if (chain_nudged || continuing) && !asks_back { plan_tracker.pending_labels(unsaid) } else { plan_tracker.owed_labels(unsaid) });
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.iter().any(|launch| tool.starts_with(launch)));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
@@ -5181,6 +5186,7 @@ impl Aether {
             // All calls in this batch were generated before the model could
             // see a warning. A new warning applies only to its next reply.
             let mut warning_due = false;
+            let mut heard = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
                 let action = turn_progress::action(&call.tool, &call.args);
@@ -5311,6 +5317,7 @@ impl Aether {
                             let rest = if left == 0 { String::new() } else { format!(" The last {left} calls of your reply did not run: make again the ones that still apply.") };
                             results.push(format!("[{step}] {}{rest}\n", steering::note(&said)));
                             amended = Some(questionnaire::and_said(brief, &said));
+                            heard = true;
                             break;
                         }
                     },
@@ -5356,6 +5363,8 @@ impl Aether {
                 if !declared.is_empty() { plan_tracker.replace(&declared); }
                 if delegation_only.is_none() { self.publish_tasks(plan_tracker.labels()); }
             }
+            // The list of this reply was written before those words too.
+            if heard { plan_tracker.amend(); }
             // Calls past the ones a step runs are never dropped in silence: the model is told which, so it can call them
             // on a step of their own, and an action among them is named in the answer unless it runs later.
             if let Some(left) = reply.calls.get(MAX_CALLS_PER_STEP..).filter(|left| !left.is_empty()) {

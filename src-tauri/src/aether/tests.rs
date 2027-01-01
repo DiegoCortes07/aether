@@ -2498,6 +2498,9 @@ fn an_answer_that_announces_no_launch_or_asks_the_user_ends_the_turn_as_before()
         "La sesión arrancó hace unos segundos con el encargo de leer el proveedor de Claude Code y lanzó un Read.",
         // Third-person progressive describes what an agent is running now, never AETHER announcing its own launch.
         "Ahora mismo está lanzando la misma batería de preguntas en claude, anthropic-api y deepseek para comparar motores.",
+        // What will not be done.
+        "No lanzo más agentes, como pediste.",
+        "No voy a lanzar los otros dos, como pediste.",
     ] {
         let r = rig(&[&serde_json::json!({"say": say}).to_string()], none());
         assert_eq!(r.aether.say("¿cómo va todo?").unwrap().reply, say);
@@ -2950,6 +2953,12 @@ impl Build2 {
     pub(super) fn host_log(&self) -> Vec<String> { self.host.log.lock().unwrap().clone() }
     /// An agent that was already at work in a project.
     pub(super) fn open_agent(&self, id: &str, name: &str) { self.host.spawned.lock().unwrap().push((id.to_owned(), self.project(name))); }
+    /// The same rig as the user's own chat. Before anything else holds the engine.
+    pub(super) fn interactive(mut self) -> Self {
+        Arc::get_mut(&mut self.aether).unwrap().host_access = HostAccess::Interactive;
+        self.aether.bind_conversation("interactive");
+        self
+    }
 }
 
 pub(super) fn build(replies: Vec<String>, settings: AutonomySettings) -> Build2 {

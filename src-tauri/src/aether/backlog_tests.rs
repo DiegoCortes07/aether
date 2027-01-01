@@ -710,6 +710,16 @@ fn genuine_chained_requests_with_colons_or_newlines_continue_splitting() {
 }
 
 #[test]
+fn only_a_nod_or_an_announcement_says_nothing_of_what_was_left() {
+    for (answer, nothing) in [
+        ("", true), ("Listo.", true), ("Ya quedó.", true), ("¡Hecho! Ya está todo.", true), ("Done.", true), ("Listo. Voy a lanzar los que faltan.", true), ("Lanzo los otros dos agentes.", true),
+        ("Listo. Lancé solo el de app-web, como pediste.", false), ("No lanzo los otros dos agentes.", false), ("No voy a lanzar los otros.", false), ("Ok, solo ese.", false),
+    ] {
+        assert_eq!(super::backlog::says_nothing(answer), nothing, "{answer}");
+    }
+}
+
+#[test]
 fn only_words_that_take_something_back_end_what_a_closed_question_left() {
     for (message, ends) in [
         ("solo el de app-web", true), ("olvida los otros", true), ("ya no los lances", true), ("nada más", true), ("no quiero los otros", true), ("only the first one", true),
