@@ -117,7 +117,7 @@ pub(crate) enum Halt {
 }
 
 /// Typed for one of `STOP`, but never heard as a whole phrase.
-const STOP_TYPED: [&str; 4] = ["deten", "parate", "paralo", "detenlo"];
+const STOP_TYPED: [&str; 7] = ["deten", "parate", "paralo", "detenlo", "parar", "detener", "cancelalo"];
 const STOP_EVERYTHING: [&str; 11] = [
     "para todo", "parar todo", "paralo todo", "deten todo", "detener todo", "detenlo todo", "cancela todo", "cancelar todo", "frena todo", "stop todo", "stop all",
 ];
@@ -126,8 +126,8 @@ const STOP_EVERYTHING: [&str; 11] = [
 /// `urgent`, no unknown word is let through: what is typed was not misheard.
 pub(crate) fn typed_stop(line: &str) -> Option<Halt> {
     let line = after_no(line.trim());
-    // A command has its own way, and a question orders nothing.
-    if line.starts_with(['/', '!', '@']) || line.contains('?') { return None; }
+    // A command has its own way, and neither a question nor a quoted word orders anything.
+    if line.starts_with(['/', '!', '@', '"', '\'', '«', '“', '‘', '`', '>']) || line.contains('?') { return None; }
     let said = normalize(line);
     let mut words: Vec<&str> = said.split(' ').filter(|w| !matches!(*w, "aether" | "eter" | "oye" | "bro" | "ya" | "porfa" | "porfavor")).collect();
     if let Some(at) = words.windows(2).position(|pair| pair == ["por", "favor"]) { words.drain(at..at + 2); }

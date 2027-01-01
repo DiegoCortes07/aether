@@ -1018,13 +1018,14 @@ fn one_unknown_word_may_come_before_a_stop_word() {
 #[test]
 fn a_typed_line_stops_only_when_it_says_nothing_else() {
     use text::{leading_stop, typed_stop, Halt};
-    for stop in ["para", "¡Para!", "para ya", "Detente", "detén", "párate", "alto", "cancela", "cancelar", "STOP", "basta", "para por favor", "por favor, para", "aether para", "para, para", "no, para", "¡No, para!"] {
+    for stop in ["para", "¡Para!", "para ya", "Detente", "detén", "párate", "alto", "cancela", "cancelar", "STOP", "basta", "para por favor", "por favor, para", "aether para", "para, para", "no, para", "¡No, para!", "parar", "Detener", "cancélalo"] {
         assert_eq!(typed_stop(stop), Some(Halt::Turn), "{stop}");
     }
     for all in ["para todo", "Parar todo", "detén todo", "detener todo", "¡para todo ya!", "cancela todo, por favor", "stop all"] {
         assert_eq!(typed_stop(all), Some(Halt::Everything), "{all}");
     }
-    for other in ["para el servidor", "para qué sirve", "¿para?", "no para", "cancela la misión", "para todo el proyecto", "stop the server", "izar para", "/stop", "!stop", "pulsa cancelar", "alto 30 px", "para p1", "no", ""] {
+    for other in ["para el servidor", "para qué sirve", "¿para?", "no para", "cancela la misión", "para todo el proyecto", "stop the server", "izar para", "/stop", "!stop", "pulsa cancelar", "alto 30 px", "para p1", "no", "",
+        "\"para\"", "«Cancelar»", "“stop”", "'alto'", "`stop`", "> para"] {
         assert_eq!(typed_stop(other), None, "{other}");
         assert!(!leading_stop(other), "{other}");
     }
