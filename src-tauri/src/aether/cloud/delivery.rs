@@ -39,7 +39,7 @@ impl Aether {
         chats.retain(|root, _| projects.iter().any(|p| p.root == *root && p.enabled && !p.waiting.is_empty()));
         for mut p in projects {
             if !p.enabled || p.pending.is_some() || p.waiting.is_empty() { continue; }
-            let chat = chats.entry(p.root.clone()).or_insert_with(|| self.origin()).clone();
+            let chat = chats.entry(p.root.clone()).or_insert_with(|| self.open_chat()).clone();
             if self.agent_repository(&p.root.to_string_lossy()).as_deref() != Ok(p.root.as_path()) { continue; }
             // Nobody reads a card here, so an agent that closed saying its branch is not ready keeps the wait open.
             let result = self.cloud_rows(&p, &p.waiting).and_then(|rows| match self.cloud_doubts(&p, &p.waiting)?.as_slice() {

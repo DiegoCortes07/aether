@@ -1,7 +1,7 @@
 use super::*;
 use dispatch::worktree_tests::temp_repo;
 
-mod merge;
+pub(super) mod merge;
 
 #[test]
 fn native_console_follows_the_users_folder_without_a_console_command_or_an_ambient_root() {
@@ -32,7 +32,7 @@ fn auto_is_the_only_aether_chat_mode_in_the_active_prompt() {
     }
 }
 
-fn operation(folder: &std::path::Path, command: &str) -> String {
+pub(super) fn operation(folder: &std::path::Path, command: &str) -> String {
     serde_json::json!({"calls":[{"tool":"run_operation","args":{
         "folder":folder, "command":command, "purpose":"Comprobar la configuración local"
     }}]}).to_string()
@@ -92,19 +92,23 @@ fn unrelated_arrivals_do_not_authorize_a_new_command() {
 }
 
 #[test]
-fn a_project_job_cannot_carry_an_order_past_a_newer_request() {
-    let repo = temp_repo();
-    let r = interactive(&[&operation(&repo.repo, "echo obsolete-order"), r#"{"say":"Recibido."}"#]);
-    save_root(&r, &repo.root);
-    let _console = r.aether.console_events();
-    let key = r.aether.conversation_key();
-    r.aether.waits.heard(key.as_ref(), Some("Ejecuta el trabajo y comprueba el resultado"), None);
-    let prior = r.aether.origin().project_job();
-    r.aether.waits.heard(key.as_ref(), Some("Solo dime el estado"), None);
-    Aether::follow(&Arc::downgrade(&r.aether), &prior, "Trabajo terminado", "Continúa");
-    assert!(r.aether.wake_due());
-    r.aether.wake().unwrap();
-    assert!(!r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"));
+fn a_project_job_carries_its_order_past_a_question_and_not_past_words_against_it() {
+    for (later, goes_on) in [("Solo dime el estado", true), ("¿Cómo va?", true), ("Cancela eso", false), ("ya no hace falta", false)] {
+        let repo = temp_repo();
+        let r = interactive(&[&operation(&repo.repo, "echo next-step"), r#"{"say":"Recibido."}"#]);
+        save_root(&r, &repo.root);
+        let _console = r.aether.console_events();
+        let key = r.aether.conversation_key();
+        r.aether.waits.heard(key.as_ref(), Some("Ejecuta el trabajo y comprueba el resultado"), None);
+        let prior = r.aether.origin().project_job();
+        r.aether.waits.heard(key.as_ref(), Some(later), None);
+        Aether::follow(&Arc::downgrade(&r.aether), &prior, "Trabajo terminado", "Continúa");
+        assert!(r.aether.wake_due());
+        r.aether.wake().unwrap();
+        let ran = r.memory.audit_list(20).iter().filter(|e| e.action_kind == "aether_operation" && e.execution_status == "auto_ok" && !e.approved_by_user).count();
+        assert_eq!(ran, usize::from(goes_on), "{later}");
+        assert!(r.aether.question_expires().is_none() && !r.aether.requested_action(), "{later}");
+    }
 }
 
 #[test]

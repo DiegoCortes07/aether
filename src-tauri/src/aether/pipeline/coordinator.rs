@@ -425,7 +425,7 @@ impl Aether {
     /// that AETHER found when it started speaks in the chat that is open.
     fn say_pipeline(&self, id: &str, text: String) {
         let known = self.pipelines.chats().get(id).cloned();
-        let chat = known.map_or_else(|| self.origin(), |(conversation, origin)| origin.unwrap_or_else(|| self.waits.origin_named(conversation.as_ref())));
+        let chat = known.map_or_else(|| self.open_chat(), |(conversation, origin)| origin.unwrap_or_else(|| self.waits.origin_named(conversation.as_ref())));
         Aether::tell(&self.me.get().cloned().unwrap_or_default(), Some(&self.sink), self.assistant.memory().as_deref(), &chat, text, None);
     }
 

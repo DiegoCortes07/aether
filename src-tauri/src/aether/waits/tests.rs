@@ -24,7 +24,7 @@ const ASK: &str = "exporta el historial y dime si falla";
 fn chat() -> Option<String> { Some("tui".to_owned()) }
 
 fn arrival(text: &str, output: &str, request: &str) -> Arrival {
-    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false, order: 0 }
+    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false, order: 0, closed: false }
 }
 
 #[test]
@@ -39,39 +39,243 @@ fn only_one_owners_project_results_can_keep_the_project_toolbox() {
     assert!(!turn(&[undone], true, 1024).project_followup);
 }
 
-#[test]
-fn a_new_order_invalidates_queued_project_job_authority_even_when_text_repeats() {
-    let state = State::default();
-    let here = chat();
-    state.heard(here.as_ref(), Some(ASK), None);
-    let old = state.origin(here.as_ref()).project_job();
-    assert!(state.push(&old, "terminó", ""));
-
-    // A queued completion is still news, but cannot borrow the next order's authority.
-    state.heard(here.as_ref(), Some("revisa el historial"), None);
-    state.heard(here.as_ref(), Some(ASK), None);
-    let (arrivals, _) = state.take(here.as_ref()).unwrap();
-    assert_eq!(arrivals[0].request, ASK);
-    assert!(!arrivals[0].project_followup);
-
-    assert!(state.push(&old, "llegó tarde", ""));
-    let (arrivals, _) = state.take(here.as_ref()).unwrap();
-    assert_eq!(arrivals[0].request, ASK, "old job summaries keep their original order");
-    assert!(!arrivals[0].project_followup, "late completion cannot regain the newer order's authority");
-
-    state.heard(here.as_ref(), Some(ASK), None);
-    let current = state.origin(here.as_ref()).project_job();
-    assert!(state.push(&current, "terminó otra vez", ""));
-    let (arrivals, _) = state.take(here.as_ref()).unwrap();
-    assert!(arrivals[0].project_followup, "same text on a later order is a distinct authority");
-}
-
 /// The user asked for something and it left a job running.
 fn working() -> (State, Origin) {
     let state = State::default();
     state.heard(chat().as_ref(), Some(ASK), None);
     let origin = state.origin(chat().as_ref());
     (state, origin)
+}
+
+/// The user asks for `text`, and a job starts for it.
+fn ordered(state: &State, text: &str) -> Origin {
+    assert_eq!(state.heard(chat().as_ref(), Some(text), None), None, "{text} is an order of its own");
+    state.origin(chat().as_ref()).project_job()
+}
+
+/// S15 and S16: an order lasts as long as what it started, whatever else they ask meanwhile.
+#[test]
+fn a_later_question_or_order_does_not_end_the_one_that_goes_on() {
+    for later in ["¿cómo va?", "como va", "revisa el historial", "abre otro proyecto", ASK] {
+        let state = State::default();
+        let here = chat();
+        let job = ordered(&state, ASK);
+        ordered(&state, later);
+        assert!(state.holds(&job), "{later}");
+        assert!(state.push(&job, "p1: terminó.", ""));
+        let (arrivals, _) = state.take(here.as_ref()).unwrap();
+        assert!(arrivals[0].project_followup && !arrivals[0].closed && arrivals[0].request == ASK, "{later}: {arrivals:?}");
+        assert_eq!(state.order(here.as_ref()).as_deref(), Some(ASK), "{later}: what that turn starts is of the same order");
+    }
+}
+
+#[test]
+fn words_against_it_end_an_order_before_and_after_its_news_arrive() {
+    for against in ["cancela", "para todo", "olvidalo", "ya no hace falta", "mejor no lo hagas", "no sigas", "espera", "deja eso", "detente", "stop", "cancela eso y abre otro proyecto"] {
+        for queued in [false, true] {
+            let state = State::default();
+            let here = chat();
+            let job = ordered(&state, ASK);
+            if queued { state.push(&job, "p1: terminó.", ""); }
+            state.heard(here.as_ref(), Some(against), None);
+            assert!(!state.holds(&job), "{against}");
+            if !queued { state.push(&job, "p1: terminó.", ""); }
+            let (arrivals, _) = state.take(here.as_ref()).unwrap();
+            assert!(!arrivals[0].project_followup && arrivals[0].closed && arrivals[0].request == ASK, "{against}: {arrivals:?}");
+            assert_eq!(state.order(here.as_ref()), None, "{against}");
+            let told = turn(&arrivals, false, 24_000);
+            assert!(told.brief.contains(CLOSED) && !told.project_followup && questionnaire::chosen(&told.request) == ASK, "{against}: {}", told.brief);
+            // The same words typed again are another order: what ran for the one before stays without it.
+            let again = ordered(&state, ASK);
+            assert!(state.holds(&again) && !state.holds(&job), "{against}");
+        }
+    }
+}
+
+#[test]
+fn the_news_of_two_orders_open_a_turn_for_each() {
+    let state = State::default();
+    let here = chat();
+    let (shop, site) = (ordered(&state, "arregla la tienda"), ordered(&state, "publica la web"));
+    for (job, text) in [(&shop, "p1"), (&site, "p2"), (&shop, "p3"), (&site, "p4")] { state.push(job, text, ""); }
+    for (order, news) in [("arregla la tienda", ["p1", "p3"]), ("publica la web", ["p2", "p4"])] {
+        let (arrivals, _) = state.take(here.as_ref()).unwrap();
+        assert_eq!(arrivals.iter().map(|arrival| arrival.text.as_str()).collect::<Vec<_>>(), news);
+        assert!(arrivals.iter().all(|arrival| arrival.project_followup && arrival.request == order));
+        assert_eq!(state.order(here.as_ref()).as_deref(), Some(order));
+    }
+    assert!(state.take(here.as_ref()).is_none());
+}
+
+#[test]
+fn an_order_that_used_its_turns_does_not_take_those_of_another() {
+    let state = State::default();
+    let here = chat();
+    let (shop, site) = (ordered(&state, "arregla la tienda"), ordered(&state, "publica la web"));
+    for n in 1..=MAX_ALONE {
+        state.push(&shop, "p1: terminó.", "");
+        assert_eq!(state.take(here.as_ref()).unwrap().1, n == MAX_ALONE, "{n}");
+    }
+    state.push(&shop, "p1: terminó.", "");
+    assert!(!state.due(here.as_ref()) && state.following(here.as_ref()), "the other one may still come back");
+    state.push(&site, "p2: terminó.", "");
+    let (arrivals, last) = state.take(here.as_ref()).unwrap();
+    assert!(arrivals.len() == 1 && arrivals[0].text == "p2: terminó." && !last, "{arrivals:?}");
+    // They write about anything, and each has its turns again.
+    state.heard(here.as_ref(), Some("¿cómo va?"), None);
+    assert_eq!(state.take(here.as_ref()).unwrap().0[0].request, "arregla la tienda");
+}
+
+/// «Sí», «en develop» or a button say little by themselves: what the turn acts for is the whole order with them.
+#[test]
+fn an_answer_goes_on_with_the_order_it_is_about() {
+    let here = chat();
+    let long = format!("{ASK} {}", "con todos sus detalles ".repeat(300));
+    for order in [ASK, long.as_str()] {
+        let state = State::default();
+        let job = ordered(&state, order);
+        assert_eq!(state.order(here.as_ref()).as_deref(), Some(order), "it is kept whole");
+        assert_eq!(state.heard(here.as_ref(), Some("dale"), None).as_deref(), Some(order), "a bare yes says nothing else");
+        let whole = state.heard(here.as_ref(), Some("sí, en develop"), None).unwrap();
+        assert!(whole.starts_with(order) && questionnaire::chosen(&whole) == format!("{order}\nsí, en develop"), "{whole}");
+        // Something only asked in between does not take its place, and neither does a «no».
+        ordered(&state, "¿cuánto falta?");
+        assert_eq!(state.heard(here.as_ref(), Some("no"), None), None);
+        let chosen = state.heard(here.as_ref(), Some("2"), Some("En la nube")).unwrap();
+        assert!(chosen.starts_with(&whole) && chosen.ends_with("En la nube"), "{chosen}");
+        let form = state.heard(here.as_ref(), Some(&format!("{SILENCE}{DECIDED}{ASKED}{BETWEEN}{ASK}{DECIDED}- Nivel{BETWEEN}Alto")), None).unwrap();
+        assert!(form.starts_with(&chosen) && form.ends_with("Alto") && !form.contains(SILENCE), "{form}");
+        assert!(state.holds(&job));
+        state.push(&job, "p1: terminó.", "");
+        let told = &state.take(here.as_ref()).unwrap().0[0].request;
+        assert!(told.ends_with("sí, en develop En la nube Alto"), "its news bring all they decided: {told}");
+    }
+}
+
+#[test]
+fn a_few_words_are_an_answer_only_after_a_question() {
+    let here = chat();
+    for asked in [false, true] {
+        let state = State::default();
+        ordered(&state, "integra la rama que elija");
+        state.asks(here.as_ref(), asked);
+        assert_eq!(state.heard(here.as_ref(), Some("alfa"), None).is_some(), asked);
+        // It was asked once.
+        assert_eq!(state.heard(here.as_ref(), Some("beta"), None), None);
+    }
+}
+
+#[test]
+fn a_stopped_order_is_taken_up_again_only_when_they_say_so() {
+    let here = chat();
+    for resumes in ["sigue", "continua con eso", "ok, continúa"] {
+        let state = State::default();
+        let job = ordered(&state, ASK);
+        state.heard(here.as_ref(), Some("cancela"), None);
+        assert_eq!((state.heard(here.as_ref(), Some("sí"), None), state.order(here.as_ref())), (None, None), "a yes only answers");
+        let whole = state.heard(here.as_ref(), Some(resumes), None).unwrap();
+        assert!(whole.starts_with(ASK) && state.order(here.as_ref()).as_deref() == Some(whole.as_str()), "{resumes}: {whole}");
+        assert!(!state.holds(&job), "{resumes}: what it had left running stays without it");
+    }
+    // Held only to change it.
+    let state = State::default();
+    let job = ordered(&state, "integra alfa en main");
+    let whole = state.heard(here.as_ref(), Some("espera, mejor en develop"), None).unwrap();
+    assert!(whole.starts_with("integra alfa en main") && whole.ends_with("mejor en develop") && !state.holds(&job), "{whole}");
+    // What `/undo` took out of the conversation is not there to go on with.
+    let (state, _) = working();
+    state.undo(here.as_ref());
+    assert_eq!((state.heard(here.as_ref(), Some("sigue"), None), state.order(here.as_ref())), (None, None));
+}
+
+/// Ctrl+X stops the turn that runs and what it was about. The rest goes on.
+#[test]
+fn a_turn_that_is_cut_closes_its_own_order_only() {
+    let state = State::default();
+    let here = chat();
+    let (shop, site) = (ordered(&state, "arregla la tienda"), ordered(&state, "publica la web"));
+    state.cut(here.as_ref());
+    assert!(state.holds(&shop) && !state.holds(&site));
+    let whole = state.heard(here.as_ref(), Some("sigue"), None).unwrap();
+    assert!(whole.starts_with("publica la web") && state.holds(&shop) && !state.holds(&site), "{whole}");
+}
+
+#[test]
+fn words_said_aloud_close_an_order_and_open_or_complete_none() {
+    let state = State::default();
+    let here = chat();
+    let job = ordered(&state, ASK);
+    for said in ["sí, en develop", "borra la rama alfa"] {
+        state.overheard(here.as_ref(), Some(said), None);
+        assert!(state.holds(&job) && state.order(here.as_ref()).is_none(), "{said}");
+        assert!(!state.holds(&state.origin(here.as_ref()).project_job()), "{said}: nothing goes on with it");
+    }
+    state.overheard(here.as_ref(), Some("para todo"), None);
+    assert!(!state.holds(&job));
+}
+
+/// What a schedule kept on disk opens its order again. Nobody has just said it.
+#[test]
+fn an_order_of_an_earlier_run_opens_without_changing_the_talk() {
+    let (state, origin) = working();
+    let here = chat();
+    let kept = state.adopt(here.as_ref(), "integra alfa en main");
+    assert!(state.holds(&kept) && state.order(here.as_ref()).as_deref() == Some(ASK));
+    assert_eq!((state.origin(here.as_ref()).request, state.origin(here.as_ref()).order), (origin.request.clone(), origin.order));
+    state.push(&kept, "Terminó la integración.", "");
+    let (arrivals, _) = state.take(here.as_ref()).unwrap();
+    assert!(arrivals[0].project_followup && arrivals[0].request == "integra alfa en main", "{arrivals:?}");
+    state.heard(here.as_ref(), Some("cancela"), None);
+    assert!(!state.holds(&kept));
+}
+
+#[test]
+fn an_order_knows_the_branches_of_the_agents_it_launched_and_of_no_others() {
+    let state = State::default();
+    let here = chat();
+    let job = ordered(&state, "lanza dos agentes e integra sus ramas en main");
+    let unmarked = Origin { project_followup: false, ..job.clone() };
+    for (origin, branch) in [(&job, "aether/uno-a1b2c3"), (&job, "aether/uno-a1b2c3"), (&unmarked, "aether/ajena-d4e5f6")] { state.launched(origin, branch); }
+    assert_eq!(state.launched_here(here.as_ref()), ["aether/uno-a1b2c3"]);
+    ordered(&state, "publica la web");
+    assert!(state.launched_here(here.as_ref()).is_empty(), "this one launched none");
+    state.push(&job, "p1: terminó.", "");
+    state.take(here.as_ref()).unwrap();
+    assert_eq!(state.launched_here(here.as_ref()), ["aether/uno-a1b2c3"], "the turn of its news has them");
+    state.heard(here.as_ref(), Some("cancela"), None);
+    assert!(state.launched_here(here.as_ref()).is_empty());
+}
+
+#[test]
+fn a_question_about_an_order_gives_nothing_until_they_answer() {
+    let state = State::default();
+    let here = chat();
+    let job = ordered(&state, ASK);
+    state.push(&job.asking(), "Integración diferida int-1 lista.", "");
+    assert!(state.queued("Integración diferida int-1") && !state.queued("Integración diferida int-2"));
+    let (arrivals, _) = state.take(here.as_ref()).unwrap();
+    assert!(!arrivals[0].project_followup && !arrivals[0].closed, "{arrivals:?}");
+    assert_eq!(state.heard(here.as_ref(), Some("sí"), None).as_deref(), Some(ASK), "their yes is for that order");
+    // One that is over before a turn asked it is asked by none.
+    state.push(&job.asking(), "Integración diferida int-1 lista.", "");
+    state.settled("Integración diferida int-1");
+    assert!(!state.queued("Integración diferida int-1") && !state.due(here.as_ref()));
+}
+
+#[test]
+fn the_orders_with_something_on_its_way_are_remembered_longest() {
+    let state = State::default();
+    let here = chat();
+    let running = ordered(&state, "crea el archivo uno");
+    let told = ordered(&state, "crea el archivo dos");
+    state.push(&told, "p2: terminó.", "");
+    drop(told);
+    drop(ordered(&state, "crea el archivo tres"));
+    for n in 0..ORDERS + 4 { drop(ordered(&state, &format!("crea el archivo número {n}"))); }
+    let kept: Vec<String> = state.book().chat(here.as_ref()).orders.iter().map(|order| order.text.clone()).collect();
+    assert_eq!(kept.len(), ORDERS);
+    assert_eq!(kept[..2], ["crea el archivo uno", "crea el archivo dos"]);
+    assert!(state.holds(&running) && !kept.iter().any(|text| text == "crea el archivo tres"), "{kept:?}");
 }
 
 #[test]
@@ -297,6 +501,7 @@ fn a_compacted_conversation_keeps_what_it_left_running() {
     state.moved("tui", "tui-2");
     let new = Some("tui-2".to_owned());
     assert_eq!(state.home(&origin), new);
+    assert!(state.holds(&origin.clone().project_job()) && state.order(new.as_ref()).as_deref() == Some(ASK));
     assert!(state.push(&origin, "p1: terminó.", ""));
     assert!(state.due(new.as_ref()) && !state.due(chat().as_ref()));
     assert_eq!(state.take(new.as_ref()).unwrap().0[0].request, ASK);
