@@ -3,10 +3,17 @@
 use crate::verify::allowlist::{self, Checked, Program};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-static RUN_LOCK: Mutex<()> = Mutex::new(());
+static PROJECT_LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<AtomicBool>>>> = OnceLock::new();
+
+/// Own the slot until the entire check (including all declared steps) ends.
+pub(crate) struct ProjectGuard(Arc<AtomicBool>);
+
+impl Drop for ProjectGuard {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunOutcome {
@@ -50,26 +57,30 @@ impl CommandRun {
     }
 }
 
-/// One check at a time in the whole process.
-fn lock() -> Result<MutexGuard<'static, ()>, String> {
-    match RUN_LOCK.try_lock() {
-        Ok(guard) => Ok(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => Err("ya hay una comprobación en curso; espera a que termine".to_owned()),
+fn project_lock(project: &Path) -> Result<Arc<AtomicBool>, String> {
+    let canonical = std::fs::canonicalize(project)
+        .map_err(|_| "no se pudo resolver la carpeta del proyecto para comprobar".to_owned())?;
+    let locks = PROJECT_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&canonical).and_then(Weak::upgrade) {
+        return Ok(lock);
     }
+    let lock = Arc::new(AtomicBool::new(false));
+    locks.insert(canonical, Arc::downgrade(&lock));
+    Ok(lock)
 }
 
-/// The turn of a check. One that runs as a job (`exec::follower`) waits for it, and `None` is that it was stopped meanwhile;
-/// anybody else is told that there is one already.
-pub(crate) fn turn(stop: &AtomicBool) -> Result<Option<MutexGuard<'static, ()>>, String> {
+/// The turn of a check for one canonical project. Jobs wait for their own project; ordinary callers get a busy result.
+/// `None` means it was stopped while waiting.
+pub(crate) fn turn(project: &Path, stop: &AtomicBool) -> Result<Option<ProjectGuard>, String> {
     use crate::verify::exec::{follower, tell_follower};
+    let lock = project_lock(project)?;
     let mut told = false;
     loop {
-        match lock() {
-            Err(_) if follower().is_some() => {}
-            taken => return taken.map(Some),
-        }
         if stop.load(Ordering::SeqCst) { return Ok(None); }
+        if !lock.swap(true, Ordering::Acquire) { return Ok(Some(ProjectGuard(lock))); }
+        if follower().is_none() { return Err("ya hay una comprobación en curso; espera a que termine".to_owned()); }
         if !std::mem::replace(&mut told, true) { tell_follower("Espera su turno: hay otra comprobación en marcha."); }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -189,7 +200,7 @@ pub(crate) fn run_allowed_with_scratch(
         return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped));
     }
 
-    let Some(_guard) = turn(stop)? else { return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped)) };
+    let Some(_guard) = turn(project, stop)? else { return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped)) };
 
     {
         use crate::verify::exec::{

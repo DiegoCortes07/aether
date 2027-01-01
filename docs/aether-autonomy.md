@@ -91,10 +91,10 @@ Si la prueba se decide después, Aether puede usar `run_command`. Las restriccio
 | Orden | Qué ejecuta | Límite de tiempo |
 |---|---|---|
 | `verify.quick`, `verify.full` | Los pasos que el proyecto declara en [`.aether/project.json`](aether-worktrees.md), en orden y hasta el primer fallo. | `timeoutSecs` del archivo, por paso (30 minutos si no lo indica). |
-| Un ejecutor de pruebas de la lista | Esa orden. | 10 minutos. |
+| Un ejecutor de pruebas de la lista | Esa orden. | 10 minutos. Si necesita más, pide la misma orden con `run_operation` (hasta 30 minutos) o declara `timeoutSecs` en los pasos `verify.quick` / `verify.full` del proyecto. |
 | `build` (solo para una petición local explícita en `git-only`) | Los pasos de `build.steps` del proyecto, sin ejecutar la configuración de la nube. | `build.timeoutSecs` por paso, o el límite predeterminado. |
 
-En el chat interactivo, una comprobación de más de 20 segundos [sigue en marcha como `p1`](aether-chat-processes.md#comandos-y-comprobaciones) y el modelo vuelve solo con el resultado. Si ya hay otra, la nueva espera su turno.
+En el chat interactivo, una comprobación de más de 20 segundos [sigue en marcha como `p1`](aether-chat-processes.md#comandos-y-comprobaciones) y el modelo vuelve solo con el resultado. Las comprobaciones del mismo proyecto esperan entre sí; las de proyectos distintos pueden ejecutarse a la vez.
 
 **Una comprobación que falla no detiene nada en el chat interactivo**: Aether lee el error, lo arregla y vuelve a comprobar. Desde la tercera que falla en la misma petición se le recuerda que cambie de enfoque o que se detenga y te cuente qué probó y qué necesita de ti. En el host supervisado, tres seguidas sin una edición entre medias detienen las ediciones de ese proyecto hasta que una pase. Una comprobación que llega a su límite de tiempo o que detienes no cuenta como fallida: el resultado queda «sin verificar».
 

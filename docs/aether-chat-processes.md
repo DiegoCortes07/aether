@@ -50,8 +50,8 @@ Solo hay una compilación u operación de Git de fondo por repositorio a la vez.
 Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comprobar-la-edición) que termina en menos de **20 segundos** le da al modelo su resultado en el mismo turno. Si tarda más, queda en la lista como `operación` o `comprobación`, puedes seguir conversando y [el modelo vuelve solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando acaba. Nunca recibe el resultado dos veces, ni lo pierde si su turno terminó antes que la llamada.
 
 - **Ctrl+X** mientras el modelo espera detiene el comando. Después solo corta el turno: para detenerlo, `/kill p1`.
-- **Tiempo máximo:** 30 minutos para un comando, 10 para una comprobación y lo que declare el proyecto en sus propios pasos.
-- **Varios a la vez:** los comandos corren juntos. Una segunda comprobación espera su turno.
+- **Tiempo máximo:** 30 minutos para `run_operation`, 10 para una comprobación de la lista; `verify.quick` y `verify.full` usan el `timeoutSecs` declarado por el proyecto por paso. Si una comprobación de la lista necesita más tiempo, pide ejecutarla con `run_operation`.
+- **Varios a la vez:** los comandos corren juntos. Las comprobaciones del mismo proyecto esperan su turno; las de proyectos distintos pueden correr a la vez.
 - **Detener no deshace.** Los cambios que el comando ya hizo se quedan.
 
 ## Cuando algo termina, el modelo sigue solo
@@ -151,3 +151,5 @@ La operación manual (`git merge <rama-local>`) permite un avance rápido o un c
 Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando el destino, los commits salientes y las rutas sensibles. Una vez iniciada, el chat te da el identificador de la operación. Puedes detenerla durante los pasos de Git; no se muestran las salidas de autenticación.
 
 **Cancelar no equivale a deshacer.** Si Git ya envió cambios o creó una PR, detener el proceso no los retira. Comprueba el estado del remoto antes de repetir la operación.
+
+Si el servidor se inició con `run_operation`, «apaga el servidor» vuelve al chat para identificar el proceso en lugar de suponer que no existe o cerrar cualquier operación. «El puerto 3000 está tomado, libéralo» pide liberar ese puerto. Preguntar qué lo ocupa no es una orden de cierre.

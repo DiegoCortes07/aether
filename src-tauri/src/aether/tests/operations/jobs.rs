@@ -486,7 +486,7 @@ fn a_second_check_waits_for_its_turn_and_both_bring_the_model_back() {
     until("the first one never started", || shows("p1", "$ node check.mjs"));
     let told = gives(&r, CHECK, call);
     assert!(told.starts_with("running: p2 · verify.quick. "), "{told}");
-    until("the second one does not wait", || shows("p2", "Espera su turno: hay otra comprobación en marcha."));
+    until("the second one waits for this project's check", || shows("p2", "Espera su turno: hay otra comprobación en marcha."));
     std::fs::write(repo.repo.join("ya.txt"), "").unwrap();
     let mut news: Vec<String> = Vec::new();
     until("they never ended", || { news.extend(lines(&console)); news.len() == 2 });
@@ -575,4 +575,37 @@ fn a_check_that_may_not_run_says_its_kind_and_the_way_on() {
     let told = check("cargo check");
     assert!(told.starts_with("refused: [permission] ") && told.contains(cloud_policy::CLOUD_ALTERNATIVE), "{told}");
     assert!(rows(&r, "aether_run").is_empty());
+}
+
+
+/// «Un bloqueo en un proyecto no debe paralizar los demás»: the check of one project does not wait for the one of another.
+#[test]
+fn a_check_of_one_project_does_not_hold_the_check_of_another() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (api, r, _console) = chat();
+    let tienda = temp_repo();
+    save_root(&r, &tienda.root);
+    r.aether.processes.wait_at_most(Duration::ZERO);
+    let told = gives(&r, CHECK, declares(&api, "import fs from 'node:fs';\nwhile (!fs.existsSync('ya.txt')) await new Promise(next => setTimeout(next, 30));"));
+    assert!(told.starts_with("running: p1 · "), "{told}");
+    until("the first one never started", || r.aether.background_status(&json!({ "id": "p1" })).unwrap().contains("$ node check.mjs"));
+    r.aether.processes.wait_at_most(Duration::from_secs(20));
+    let told = gives(&r, CHECK, declares(&tienda, "console.log('todo bien');"));
+    // Let both end before anything fails: the lock is of the whole process.
+    std::fs::write(api.repo.join("ya.txt"), "").unwrap();
+    until("they never ended", || r.aether.process_indicator().is_none());
+    assert!(told.contains("\nverificado: verify.quick (node check.mjs)\n"), "{told}");
+}
+
+
+/// A check cut by its own limit says which tool gives the same tests more time.
+#[test]
+fn a_check_cut_by_its_limit_says_the_way_to_more_time() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (repo, r, _console) = chat();
+    std::fs::write(repo.repo.join("lenta.test.mjs"), "import test from 'node:test';\ntest('lenta', () => new Promise(done => setTimeout(done, 60000)));\n").unwrap();
+    r.aether.set_run_timeout_for_test(Some(Duration::from_millis(300)));
+    let told = gives(&r, CHECK, json!({ "folder": repo.repo, "command": "node --test lenta.test.mjs" }));
+    r.aether.set_run_timeout_for_test(None);
+    assert!(told.contains("Comprobación cortada sin terminar") && told.contains("run_operation"), "{told}");
 }

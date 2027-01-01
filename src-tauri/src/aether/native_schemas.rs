@@ -454,7 +454,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("name", text("Program name that pc_status gives for that pid")),
         ]),
         "pc_status" => ("This PC now: processor, memory, disks, heaviest programs.", &[], vec![]),
-        "run_operation" => ("Run a local command for the current request; one longer than 20 s goes on and brings you back. Never to end processes or agent terminals.", &["command"], vec![
+        "run_operation" => ("Run a local command for the current request (up to 30 min); one longer than 20 s goes on and brings you back. Use this for a check that needs more than run_command's 10 min default. Never to end processes or agent terminals.", &["command"], vec![
             ("command", text(if cfg!(windows) {
                 "PowerShell, non-interactive; several lines are fine"
             } else {
@@ -464,7 +464,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("purpose", text("Short intended effect")),
             ("background", flag("Do not wait for its end")),
         ]),
-        "run_command" => ("Run a requested project check; one longer than 20 s goes on and brings you back.", &["folder", "command"], vec![
+        "run_command" => ("Run a requested project check; one longer than 20 s goes on and brings you back. Default limit: 10 min. For longer checks, use run_operation (30 min), or verify.quick/verify.full with the project's timeoutSecs per step.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full, allowed check, or build (git-only local once)")),
         ]),

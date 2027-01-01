@@ -148,7 +148,7 @@ fn inside(path: &Path, project: &Path) -> bool {
 pub(crate) fn run(project: &Path, declared: &Declared, timeout: Option<Duration>, scratch: PathBuf, stop: &AtomicBool) -> Result<CommandRun, String> {
     let plan = &declared.plan;
     let shown_command = format!("{} ({})", declared.name(), crate::assistant::clean(&declared.line(), 200));
-    let Some(_guard) = run::turn(stop)? else { return Ok(CommandRun::empty(shown_command, project, RunOutcome::Stopped)) };
+    let Some(_guard) = run::turn(project, stop)? else { return Ok(CommandRun::empty(shown_command, project, RunOutcome::Stopped)) };
     let mut done = CommandRun::empty(shown_command, project, RunOutcome::Passed);
     let mut summaries: Vec<String> = Vec::new();
     for step in &plan.steps {

@@ -274,12 +274,13 @@ fn a_check_that_runs_as_a_job_waits_for_its_turn_and_stops_waiting_when_it_is_to
     use crate::verify::exec::{followed, Live};
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let (go, stop, live) = (AtomicBool::new(false), AtomicBool::new(false), Live::default());
-    let first = turn(&go).unwrap().expect("nobody has it");
-    assert!(turn(&go).is_err_and(|why| why.contains("ya hay una comprobación en curso")), "nobody follows this one");
+    let project = Path::new(".");
+    let first = turn(project, &go).unwrap().expect("nobody has it");
+    assert!(turn(project, &go).is_err_and(|why| why.contains("ya hay una comprobación en curso")), "nobody follows this one");
     std::thread::scope(|scope| {
-        let stopped = scope.spawn(|| followed(&live, || turn(&stop).unwrap().is_none()));
+        let stopped = scope.spawn(|| followed(&live, || turn(project, &stop).unwrap().is_none()));
         while live.text().is_empty() { std::thread::sleep(Duration::from_millis(10)); }
-        let second = scope.spawn(|| followed(&Live::default(), || turn(&go).unwrap().is_some()));
+        let second = scope.spawn(|| followed(&Live::default(), || turn(project, &go).unwrap().is_some()));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!stopped.is_finished() && !second.is_finished());
         stop.store(true, Ordering::SeqCst);

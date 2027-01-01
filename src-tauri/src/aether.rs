@@ -8162,7 +8162,13 @@ impl Aether {
                 }
                 (false, header, footer)
             }
-            RunOutcome::TimedOut => (false, header, format!("Comprobación cortada sin terminar: llegó a su límite de tiempo.\n\n{UNVERIFIED}")),
+            RunOutcome::TimedOut => {
+                let limit = match &op.declared {
+                    Some(plan) => format!("{}; revisa timeoutSecs de la comprobación declarada", plan.limit()),
+                    None => format!("{} min; si está permitido, usa run_operation para el mismo comando (hasta 30 min)", crate::verify::exec::DEFAULT_TIMEOUT.as_secs() / 60),
+                };
+                (false, header, format!("Comprobación cortada sin terminar: llegó a su límite de tiempo ({limit}).\n\n{UNVERIFIED}"))
+            }
             RunOutcome::Stopped => (false, header, format!("Comprobación detenida por el usuario.\n\n{UNVERIFIED}")),
             RunOutcome::NotRun(why) => (false, format!("No se pudo ejecutar: {why}"), UNVERIFIED.to_owned()),
         }
