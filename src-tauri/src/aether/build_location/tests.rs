@@ -166,3 +166,11 @@ fn hedging_destination_fallbacks_and_standalone_repair_prompts_still_block_build
         assert!(blocks_tool(classify(prompt), "cloud_machine"), "{prompt}");
     }
 }
+
+#[test]
+fn repair_checks_never_override_a_build_restriction_or_destination() {
+    for text in ["arreglalo sin compilar", "no compiles, arregla el error", "arregla el error y compila",
+        "arregla el build de la nube", "fix it on the VM", "arregla el error y no hagas build", "no arregles el error"] {
+        assert!(!checks_repair(text), "{text}");
+    }
+}

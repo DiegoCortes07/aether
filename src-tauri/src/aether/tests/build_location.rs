@@ -119,3 +119,20 @@ fn cloud_delivery_gate_allows_cloud_requests_and_blocks_local_or_question_turns(
         AetherEvent::Tool { tool, ok: false, summary }
             if tool == "cloud_machine" && summary.contains("elegir el destino del build"))), "{:?}", cloud.events());
 }
+
+
+/// To repair what does not compile, the turn has to see the error and check the result: that build is part of the repair
+/// and asks for no place.
+#[test]
+fn a_repair_runs_the_build_it_needs_to_see_without_asking_where() {
+    for order in ["la tienda no compila, arreglalo", "arregla el error de tipos de la tienda y comprueba que quede bien"] {
+        let repo = dispatch::worktree_tests::temp_repo();
+        let build = super::operations::operation(&repo.repo, "go build ./...");
+        let r = super::operations::interactive(&[&build, r#"{"say":"Listo."}"#]);
+        save_root(&r, &repo.root);
+        r.aether.say(order).unwrap();
+        let prompts = r.prompts();
+        assert!(prompts.len() > 1, "{order}: the model never read how its build went");
+        assert!(!prompts.iter().any(|prompt| prompt.contains("destino del build")), "{order}: {:?}", r.events());
+    }
+}

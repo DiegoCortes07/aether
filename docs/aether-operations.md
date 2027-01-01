@@ -76,3 +76,7 @@ Un host supervisado que use el motor por separado conserva su flujo: un comando 
 ## Cómo se combina con el resto del chat
 
 Las [herramientas de proyecto](aether-native-tools.md) aportan contexto y controles como los de [procesos](aether-chat-processes.md), [edición](aether-autonomy.md) y [resolución de conflictos](aether-merge-recovery.md). La terminal nativa y la operación general las complementan. `run_operation` no convierte una tarea amplia en una tarea local: las misiones grandes siguen su flujo de delegación. Tampoco demuestra que el objetivo final se haya alcanzado; Aether debe interpretar el resultado y verificarlo por separado cuando corresponda.
+
+### Diagnóstico de una compilación
+
+«La tienda no compila, arréglalo» permite reproducir el fallo y comprobar la reparación en el proyecto permitido. No es un encargo de entrega. Si pides una compilación aparte, indicas un destino o prohíbes compilar, sigue vigente esa instrucción. El diagnóstico no da permiso para encender una máquina ni publicar.

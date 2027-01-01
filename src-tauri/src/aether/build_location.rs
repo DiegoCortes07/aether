@@ -44,6 +44,27 @@ fn without_build(text: &str) -> bool {
     })
 }
 
+/// A diagnostic build during a repair is not a separate delivery request.
+/// Keep explicit build requests, restrictions and cloud work on the usual route.
+fn checks_repair(original: &str) -> bool {
+    let order = super::questionnaire::chosen(original);
+    if order.contains(['?', '¿', '«', '»', '"', '`']) || super::compute::auto::guide::named(&order) || needs_choice(&order) { return false; }
+    let folded = super::investigation_intent::fold(&order);
+    let mut repair = false;
+    for clause in folded.split([',', ';', '.', ':', '\n']) {
+        let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        for part in words.split(|w| matches!(*w, "y" | "e" | "pero" | "and" | "but")) {
+            if part.is_empty() { continue; }
+            // «La tienda no compila» describes the fault; «no compiles» forbids a build.
+            if part.ends_with(&["no", "compila"]) && part.len() > 2 && !part[..part.len() - 2].iter().any(|w| build_word(w)) { continue; }
+            if part.iter().any(|w| build_word(w) || matches!(*w, "cancelar" | "cancela" | "cancel" | "sin" | "nunca" | "no" | "never" | "dont" | "without")) { return false; }
+            let action = part.strip_prefix(&["por", "favor"]).unwrap_or(part);
+            repair |= matches!(action.first().copied(), Some("arregla" | "arreglalo" | "arreglala" | "corrige" | "corrigelo" | "repara" | "reparalo" | "fix" | "repair"));
+        }
+    }
+    repair
+}
+
 /// A preference is not an order: never turn an explanation, a question,
 /// conflicting locations or an unrelated Git operation into a cloud build.
 pub(super) fn route(original: &str, has_builder: impl FnOnce() -> bool) -> Destination {
@@ -101,6 +122,11 @@ impl super::Aether {
     pub(super) fn build_refusal(&self, original: &str, tool: &str) -> Option<String> {
         let destination = self.build_route(original);
         if !blocks_tool(destination, tool) { return None; }
+        if self.direct_chat() && matches!(tool, "run_operation" | "run_command" | "project_process")
+            && matches!(destination, Destination::NotBuild | Destination::Ask) && checks_repair(original)
+        {
+            return None;
+        }
         let (kind, why) = match destination {
             Destination::Cloud => (Because::Arguments, "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC."),
             Destination::Local => (Because::Arguments, "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube."),
