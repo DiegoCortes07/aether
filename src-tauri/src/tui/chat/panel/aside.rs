@@ -5,6 +5,7 @@ use super::{Card, Engine, Entry, Finished, Panel, NOT_STARTED};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub(super) struct Job {
     /// It is the stop of everything.
@@ -28,6 +29,15 @@ impl Panel {
 
     /// A «para todo» is still stopping things: what would start now waits for it.
     pub(super) fn halting(&self) -> bool { self.asides.iter().any(|job| job.halts) }
+
+    /// The chat closes: what was told to stop may live in another process, so a «para todo» has `wait` to get there.
+    pub(super) fn finish_halting(&mut self, wait: Duration) {
+        let until = Instant::now() + wait;
+        self.asides.retain(|job| {
+            if job.halts { let _ = job.done.recv_timeout(until.saturating_duration_since(Instant::now())); }
+            !job.halts
+        });
+    }
 
     /// Shows what the ones that ended left. True when one did.
     pub(super) fn poll_asides(&mut self) -> bool {

@@ -523,6 +523,70 @@ fn para_todo_cuts_the_turn_empties_the_queue_and_shows_what_it_stopped() {
     assert_eq!(said(&fake).len(), 2, "never a message for the model");
 }
 
+/// An engine whose «para todo» lasts until the test lets it end, and with it the turn it cuts.
+struct SlowStop { gate: Mutex<Receiver<()>>, ended: AtomicBool }
+
+impl Engine for SlowStop {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        let start = Instant::now();
+        while !self.ended.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
+        Ok(())
+    }
+    fn cancel(&self) {}
+    fn stop_everything(&self, _: bool) -> Option<String> {
+        let _ = self.gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        self.ended.store(true, Ordering::SeqCst);
+        Some("Detenido: p1 · npm run dev.".into())
+    }
+}
+
+fn slow_stop() -> (Arc<SlowStop>, Sender<()>, Panel) {
+    let (let_go, gate) = channel();
+    let engine = Arc::new(SlowStop { gate: Mutex::new(gate), ended: AtomicBool::new(false) });
+    let (_events, rx) = channel();
+    (engine.clone(), let_go, Panel::new(engine, rx))
+}
+
+#[test]
+fn nothing_typed_starts_while_para_todo_is_still_stopping_things() {
+    // Beside the turn it cuts, and with none.
+    for turn in [true, false] {
+        let (_, let_go, mut panel) = slow_stop();
+        if turn { assert_eq!(panel.submit("hola"), Submit::Sent); }
+        assert_eq!(panel.submit("para todo"), Submit::Sent);
+        panel.run_command("stop build");
+        assert_eq!((panel.note(), panel.busy()), (Some(STOPPING_NOTE), turn));
+        let_go.send(()).unwrap();
+        let start = Instant::now();
+        while panel.busy() || panel.halting() {
+            panel.poll();
+            assert!(start.elapsed() < Duration::from_secs(5), "it never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panel.run_command("stop build");
+        assert!(panel.busy(), "repeated, it runs like any other");
+    }
+}
+
+#[test]
+fn quitting_right_after_para_todo_lets_it_end_within_the_bound() {
+    let (engine, let_go, mut panel) = slow_stop();
+    panel.submit("para todo");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let_go.send(()).unwrap();
+    });
+    assert!(panel.shutdown(Duration::from_secs(5)));
+    assert!(engine.ended.load(Ordering::SeqCst), "it reached what lives outside this process");
+    release.join().unwrap();
+
+    let (_, _let_go, mut panel) = slow_stop();
+    panel.submit("para todo");
+    let start = Instant::now();
+    panel.shutdown(Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
 #[test]
 fn a_line_the_turn_reads_leaves_the_queue_for_the_conversation_and_the_others_go_afterwards() {
     let (fake, _, mut panel) = fixture(vec![], false);

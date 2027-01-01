@@ -154,6 +154,8 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
+/// Something that would start while a «para todo» is still stopping things.
+const STOPPING_NOTE: &str = "Sigo deteniendo lo que había: repítelo en un momento.";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
 const FORM_DROPPED_NOTE: &str = "preguntas descartadas";
 /// Esc on the launch screen, also while its choice was being prepared.
@@ -1890,6 +1892,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return;
         }
         if beside {
+            if command.is_write() && self.halting() {
+                self.note = Some(STOPPING_NOTE.to_owned());
+                return;
+            }
             self.note = None;
             self.run_aside(engine, false, move |engine| direct::run_beside(engine, command));
             return;
@@ -1945,9 +1951,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         !said.is_empty()
     }
 
-    /// Starts what the user asked for on the one background thread. False when it could not be started (said in the log).
-    /// The caller has already refused a second one.
+    /// Starts what the user asked for on the one background thread. False when it could not be started (said in the log) or
+    /// a «para todo» has not ended: it would stop this too, or this would undo it. The caller has already refused a second
+    /// one.
     fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
+        if self.halting() {
+            self.note = Some(STOPPING_NOTE.to_owned());
+            return false;
+        }
         if !self.run_turn(engine, state, work) { return false; }
         self.note = None;
         // The options the last answer left no longer wait (chat-decision-selector S2d). A message that chose one lights its
@@ -3445,7 +3456,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let approval = self.engine.as_ref().and_then(|e| e.launch_approval());
         if let Some(approval) = approval {
             // Nothing starts and no card is published until the choice worker has joined and the picker can close.
-            if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
+            if self.busy() || self.halting() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
             let settled = self.picked.take().and_then(|picked| Some((picked.id, picked.accepted?)));
             if let Some((id, accepted)) = settled.filter(|(id, accepted)| approval.settled_by(id, accepted)) {
                 let Some(engine) = self.engine.clone() else { return false };
@@ -4096,9 +4107,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Cancels a running turn and waits at most `wait` for it to end. False when it did not end in time (the thread is
     /// left to the process exit); true when there was none or it ended. Safe to call again. A running `!` line (S14) is
-    /// stopped first, its whole process tree with it, and waited for the same bounded time.
+    /// stopped first, its whole process tree with it, and waited for the same bounded time, as a «para todo» is.
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
         self.stop_shell(wait);
+        self.finish_halting(wait);
         // MCP servers are children of this process: they end here, whatever else still holds the engine (C6 S7).
         if let Some(engine) = &self.engine {
             engine.mcp_shutdown();
