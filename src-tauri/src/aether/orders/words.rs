@@ -325,7 +325,8 @@ fn option(asked: &Question, at: usize) -> Option<Reply> {
         (Asks::Place, _) => Reply::Place(Place::Here),
         (Asks::Unchecked, 0) => Reply::Unchecked,
         (Asks::Strays, 0) => Reply::Along,
-        (Asks::Unchecked | Asks::Strays, _) => Reply::Apart,
+        (Asks::GoAhead, 0) => Reply::GoAhead,
+        (Asks::Unchecked | Asks::Strays | Asks::GoAhead, _) => Reply::Apart,
         (Asks::Agent, _) => return None,
         (Asks::Trouble, 0) => Reply::Again(String::new()),
         (Asks::Trouble, 1) => Reply::Without,
@@ -355,6 +356,12 @@ fn reply(asked: &Question, words: &[Word], branches: &[String], used: &mut [bool
         }
         // What an agent asked can be answered with anything: the model sees whether the message is about that.
         Asks::Agent => None,
+        Asks::GoAhead => {
+            let no = words.iter().any(|word| has(NOT, &word.text));
+            let yes = words.iter().any(|word| has("si dale hazlo adelante ya ok", &word.text));
+            for (i, word) in words.iter().enumerate() { if has("no si dale hazlo adelante ya ok su rama dejalo ahi", &word.text) { used[i] = true; } }
+            match (yes, no) { (true, false) => Some(Reply::GoAhead), (false, true) => Some(Reply::Apart), _ => None }
+        }
         Asks::Strays => {
             if let Some(at) = words.iter().position(|word| branch(word.raw, branches).is_some()) { used[at] = true; return branch(words[at].raw, branches).map(Reply::Branch); }
             let no = words.iter().any(|word| has(NOT, &word.text));

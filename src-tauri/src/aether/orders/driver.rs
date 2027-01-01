@@ -4,7 +4,7 @@
 //!
 //! Pure over `World`, so that a test can stop it at any point.
 use super::model::{
-    Aim, Asks, Errand, File, Job, Land, Merging, News, Order, Phase, Place, Problem, Report, Review, Run, State, Status, Telling, Tip, Tree, Work, TRIES,
+    cut, Aim, Asks, Errand, File, Job, Land, Merging, News, Order, Phase, Place, Problem, Report, Review, Run, State, Status, Telling, Tip, Tree, Work, TRIES,
 };
 use super::says;
 
@@ -96,6 +96,12 @@ pub enum Checking {
     Lost { fault: bool },
     /// The project says nothing of how it is checked.
     Nothing,
+    /// It cannot be checked in that place, and why. `other`: it may be in the other one. The user says.
+    Elsewhere { why: String, other: bool },
+    /// Something else had to be done for it, like turning a machine on: it is remembered, and told at the end.
+    Did(String),
+    /// The user cancelled it somewhere else.
+    Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +166,7 @@ pub trait World {
     fn turn_to_land(&mut self, order: &Order) -> Result<(), Snag>;
 }
 
+pub(super) const NOTE_CHARS: usize = 70;
 /// Between looks at an agent, and at a check.
 const AGENT_MS: u64 = 5_000;
 const CHECK_MS: u64 = 2_000;
@@ -470,7 +477,18 @@ fn with_strays(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Op
     Ok(Some(Next::Never))
 }
 
+/// Asks for the yes that the user wanted to give first. Once they gave it, it is not asked again.
+fn with_their_yes(order: &mut Order, at: usize, world: &dyn World) -> Option<Next> {
+    order.steps[at].holds().filter(|hold| order.grant.holds.contains(hold))?;
+    let (text, options) = says::their_yes(&order.steps[at]);
+    order.steps[at].note = "espera tu sí".to_owned();
+    order.steps[at].ask(Asks::GoAhead, text.clone(), options, world.now());
+    order.tell_question(at, text);
+    Some(Next::Never)
+}
+
 fn check(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Halt> {
+    if let Some(next) = with_their_yes(order, at, world) { return Ok(next); }
     if let Crew::Busy(next) = crew(order, at, world)? { return Ok(next); }
     let commit = match world.head(order) { Ok(sha) => sha, Err(snag) => return trouble(order, at, world, snag) };
     let (place, build) = (order.grant.place.unwrap_or(Place::Here), order.grant.build);
@@ -484,9 +502,26 @@ fn check(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Ha
     let mut job = job.clone();
     let seen = world.check(order, &mut job);
     let step = &mut order.steps[at];
-    let Work::Check { job: kept, report, .. } = &mut step.work else { return Ok(Next::Never) };
+    let Work::Check { job: kept, report, did, .. } = &mut step.work else { return Ok(Next::Never) };
     *kept = Some(job);
     match seen {
+        Ok(Checking::Did(what)) => { did.push(what.clone()); order.record(world.now(), what); Ok(Next::Now) }
+        Ok(Checking::Elsewhere { why, other }) => {
+            *kept = None;
+            let (text, options) = says::check_it_elsewhere(place, &why, other);
+            order.steps[at].note = "necesito que elijas".to_owned();
+            order.steps[at].ask(Asks::Place, text.clone(), options, world.now());
+            order.tell_question(at, text);
+            Ok(Next::Never)
+        }
+        Ok(Checking::Stopped) => {
+            *kept = None;
+            let (text, options) = says::check_stopped(step);
+            step.note = "la cancelaste".to_owned();
+            step.ask(Asks::Trouble, text.clone(), options, world.now());
+            order.tell_question(at, text);
+            Ok(Next::Never)
+        }
         Ok(Checking::Going(note)) => { step.note = note; Ok(Next::In(CHECK_MS)) }
         Ok(Checking::Lost { fault: false }) => { *kept = None; Ok(Next::Now) }
         Ok(Checking::Lost { fault: true }) => { *kept = None; trouble(order, at, world, Snag::new(Problem::Local, "", "se cortó la comprobación")) }
@@ -535,6 +570,7 @@ fn fetch(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Ha
 
 fn land(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Halt> {
     let Land::Into(branch) = order.grant.land.clone() else { order.steps[at].drop_it("se queda en su rama"); return Ok(Next::Now) };
+    if let Some(next) = with_their_yes(order, at, world) { return Ok(next); }
     let Work::Land { aim } = &order.steps[at].work else { return Ok(Next::Never) };
     let aim = match aim.clone() {
         Some(aim) => aim,
@@ -587,12 +623,12 @@ fn trouble(order: &mut Order, at: usize, world: &mut dyn World, snag: Snag) -> R
     let (problem, about, said) = match snag {
         Snag::Busy(why) => {
             step.not_before_ms = world.now() + BUSY_MS;
-            step.note = why;
+            step.note = cut(&why, NOTE_CHARS);
             return Ok(Next::In(BUSY_MS));
         }
         Snag::Yours(what) => {
             step.not_before_ms = world.now() + BUSY_MS;
-            step.note = what.clone();
+            step.note = cut(&what, NOTE_CHARS);
             (step.waits, step.held) = (Some(what), true);
             return Ok(Next::In(BUSY_MS));
         }

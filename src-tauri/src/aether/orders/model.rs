@@ -98,7 +98,15 @@ pub struct Grant {
     /// They were told that the target lacks commits this work starts from, and want those there too.
     #[serde(default)]
     pub strays: bool,
+    /// What waits for their yes, because they said so: «compila cuando yo te diga».
+    #[serde(default)]
+    pub holds: Vec<Hold>,
 }
+
+/// What the user may want to say yes to once it is its turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold { Check, Land }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Said { pub ms: u64, pub words: String }
@@ -174,7 +182,8 @@ pub enum Work {
     /// The branches of the agents, one by one, into the order's own.
     Join(Merging),
     /// The project's checks over the joined work, and its build when it was asked for. `count`: how many were started.
-    Check { #[serde(default)] job: Option<Job>, #[serde(default)] report: Option<Report>, #[serde(default)] count: u32 },
+    /// `did`: what else had to be done for them.
+    Check { #[serde(default)] job: Option<Job>, #[serde(default)] report: Option<Report>, #[serde(default)] count: u32, #[serde(default)] did: Vec<String> },
     /// What the cloud built, brought here.
     Fetch { #[serde(default)] files: Vec<File> },
     /// The target branch moved to the commit that passed.
@@ -373,6 +382,8 @@ pub enum Asks {
     Unchecked,
     /// Whether commits that nobody made for this order go into the target with it.
     Strays,
+    /// Whether it does now what they wanted to be asked about first.
+    GoAhead,
     /// What an agent asked when it stopped. The answer is for it.
     Agent,
     /// What to do with a problem that was tried enough.
@@ -413,6 +424,8 @@ pub enum Change {
     Place(Place),
     /// Whether it is built, and not only checked.
     Build(bool),
+    /// Whether that waits for their yes.
+    Hold(Hold, bool),
     Add(Hire),
     /// Something else for the agent of a step to know.
     Tell { step: String, text: String },
@@ -430,6 +443,8 @@ pub enum Reply {
     Unchecked,
     /// Those commits go too.
     Along,
+    /// It is the time for what waited for their yes.
+    GoAhead,
     /// Try again, with what they add for whoever does it.
     Again(String),
     /// Go on without it.
@@ -470,6 +485,11 @@ impl Step {
             (_, Some(what)) if !self.state.is_over() => Some(format!("{}!{what}", self.id)),
             _ => None,
         }
+    }
+
+    /// Which yes it may have to wait for.
+    pub fn holds(&self) -> Option<Hold> {
+        match self.work { Work::Check { .. } => Some(Hold::Check), Work::Land { .. } => Some(Hold::Land), _ => None }
     }
 
     /// The agent that works for it now.
@@ -515,6 +535,14 @@ impl Step {
 
     pub fn drop_it(&mut self, note: &str) { self.settle(State::Dropped, note); }
 
+    /// Something before it changed. A branch that already moved stays moved, and what the user still has to say about where it
+    /// ends or is checked is asked all the same. `place`: where they want it checked, once they said so.
+    fn over_again(&mut self, place: Option<Place>) {
+        let asks = self.question.as_ref().map(|asked| asked.asks).filter(|_| self.state == State::Asking);
+        if matches!((&self.work, self.state), (Work::Land { .. }, State::Done)) || asks == Some(Asks::Target) || (asks == Some(Asks::Place) && place.is_none()) { return; }
+        self.reopen();
+    }
+
     /// It has to be done again from its beginning, with the tries it already spent.
     pub fn reopen(&mut self) {
         self.settle(State::Pending, "");
@@ -558,6 +586,14 @@ impl Order {
     /// Whether anything goes on without the user. An order that only waits for them keeps no process alive.
     pub fn runs(&self) -> bool {
         !self.drops.is_empty() || (self.status == Status::Working && (self.settled() || (0..self.steps.len()).any(|at| self.ready(at))))
+    }
+
+    /// Whether it is bringing what its agents did to where it ends. One that waits for the user, or for an agent that puts
+    /// something right, holds nobody else.
+    pub fn is_landing(&self) -> bool {
+        self.status == Status::Working && self.steps.iter().any(|step| {
+            !matches!(step.work, Work::Agent { .. }) && step.state == State::Working && step.run().is_none() && step.not_before_ms == 0
+        })
     }
 
     /// What waits for the user now, one name for each thing.
@@ -707,6 +743,13 @@ impl Order {
                 self.grant.build = *build;
                 self.check_again(*build);
             }
+            Change::Hold(hold, wait) => {
+                if self.grant.holds.contains(hold) == *wait { return false; }
+                self.grant.holds.retain(|other| other != hold);
+                if *wait { self.grant.holds.push(*hold); }
+                let asked = (0..self.steps.len()).find(|&at| self.asks(at) == Some(Asks::GoAhead) && self.steps[at].holds() == Some(*hold));
+                if let Some(at) = asked { self.try_again(at, "", now); }
+            }
             Change::Add(hire) => {
                 let agents = self.steps.iter().filter(|step| matches!(step.work, Work::Agent { .. })).count();
                 let join = self.steps.iter().position(|step| matches!(step.work, Work::Join(_)));
@@ -733,9 +776,8 @@ impl Order {
     /// What was joined has to take something more in, so what was checked was something else.
     fn join_again(&mut self) {
         self.forget_checks();
-        for step in &mut self.steps {
-            if !matches!(step.work, Work::Agent { .. }) && !matches!((&step.work, step.state), (_, State::Pending) | (Work::Land { .. }, State::Done)) { step.reopen(); }
-        }
+        let place = self.grant.place;
+        for step in self.steps.iter_mut().filter(|step| !matches!(step.work, Work::Agent { .. }) && step.state != State::Pending) { step.over_again(place); }
     }
 
     /// The checks are another ones from now on. Nothing of what was joined changes.
@@ -744,7 +786,7 @@ impl Order {
         let place = self.grant.place;
         let Some(at) = self.steps.iter().position(|step| matches!(step.work, Work::Check { .. })) else { return };
         self.steps[at].title = checking(place, build);
-        for step in &mut self.steps[at..] { if !matches!((&step.work, step.state), (Work::Land { .. }, State::Done)) { step.reopen(); } }
+        for step in &mut self.steps[at..] { step.over_again(place); }
         match (self.steps.iter().position(|step| matches!(step.work, Work::Fetch { .. })), place == Some(Place::Cloud) && build) {
             (None, true) => self.fetch_after(at),
             (Some(fetch), false) => self.steps[fetch].drop_it("no hace falta"),
@@ -784,14 +826,9 @@ impl Order {
                 self.try_again(at, "", now);
             }
             (Asks::Target, Reply::Apart | Reply::Without) => { self.grant.land = Land::Apart; self.steps[at].drop_it(APART); }
-            (Asks::Place, Reply::Place(place)) => {
-                self.grant.place = Some(*place);
-                let build = self.grant.build;
-                self.steps[at].title = checking(Some(*place), build);
-                self.try_again(at, "", now);
-                // What is built somewhere else has to be brought here.
-                if *place == Place::Cloud && build && !self.steps.iter().any(|step| matches!(step.work, Work::Fetch { .. })) { self.fetch_after(at); }
-            }
+            // The same place again is one more try there.
+            (Asks::Place, Reply::Place(place)) => { self.change(&Change::Place(*place), now); self.try_again(at, "", now); }
+            (Asks::Place, Reply::Apart | Reply::Without) => self.stay_apart(),
             (Asks::Unchecked, Reply::Unchecked) => { self.grant.unchecked = true; self.steps[at].drop_it("sin comprobaciones"); }
             (Asks::Unchecked, Reply::Apart | Reply::Without) => self.stay_apart(),
             (Asks::Strays, Reply::Along) => { self.grant.strays = true; self.try_again(at, "", now); }
@@ -803,6 +840,11 @@ impl Order {
                 self.change(&Change::Land(Land::Apart), now);
                 if !self.steps[at].state.is_over() { self.try_again(at, "", now); }
             }
+            (Asks::GoAhead, Reply::GoAhead) => {
+                let Some(hold) = self.steps[at].holds() else { return false };
+                return self.change(&Change::Hold(hold, false), now);
+            }
+            (Asks::GoAhead, Reply::Apart | Reply::Without) => self.stay_apart(),
             (Asks::Agent, Reply::Tell(text)) => {
                 let step = &mut self.steps[at];
                 (step.question, step.advice, step.state) = (None, Some(Said { ms: now, words: text.trim().to_owned() }), State::Working);
@@ -905,7 +947,7 @@ pub fn steps(agents: Vec<Hire>, grant: &Grant) -> Vec<Step> {
         Step::new(&id(at), &hire.title, after, Work::Agent { name: hire.name, task: hire.task, wish: hire.wish, tip: None })
     }).collect();
     steps.push(Step::new(JOIN, &joining(many), (0..many).map(id).collect(), Work::Join(Merging::default())));
-    steps.push(Step::new(CHECK, &checking(grant.place, grant.build), vec![JOIN.to_owned()], Work::Check { job: None, report: None, count: 0 }));
+    steps.push(Step::new(CHECK, &checking(grant.place, grant.build), vec![JOIN.to_owned()], Work::Check { job: None, report: None, count: 0, did: Vec::new() }));
     let mut last = CHECK;
     if grant.build && grant.place == Some(Place::Cloud) {
         steps.push(Step::new(FETCH, FETCHING, vec![last.to_owned()], Work::Fetch { files: Vec::new() }));

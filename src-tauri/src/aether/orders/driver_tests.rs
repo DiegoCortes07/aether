@@ -239,6 +239,9 @@ impl World for Fake {
                     Some("off") => Checking::Lost { fault: false },
                     Some("broken") => Checking::Lost { fault: true },
                     Some("cloud") => return Err(Snag::new(Problem::Cloud, "", "la máquina no respondió")),
+                    Some("did") => return Ok(Checking::Did("Prendí la VM «taller»".into())),
+                    Some("elsewhere") => Checking::Elsewhere { why: "la nube solo sabe compilar proyectos que traen scripts/verify.mjs".into(), other: true },
+                    Some("stopped") => Checking::Stopped,
                     Some(name) => Checking::Failed { check: name.into(), output: format!("{name}: se esperaba 1 y dio 2") },
                 };
                 real.did.push(format!("check {}", job.commit));
@@ -274,7 +277,7 @@ impl World for Fake {
 }
 
 fn grant(land: Land, place: Option<Place>, build: bool) -> Grant {
-    Grant { words: "Lanza tres agentes que hagan esto, integra y compila".into(), later: vec![], land, build, place, unchecked: false, strays: false }
+    Grant { words: "Lanza tres agentes que hagan esto, integra y compila".into(), later: vec![], land, build, place, unchecked: false, strays: false, holds: vec![] }
 }
 
 fn hire(name: &str) -> Hire { Hire { name: name.into(), title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() } }
@@ -889,6 +892,94 @@ fn what_the_words_leave_out_is_asked_while_the_agents_work() {
     ]);
     assert_eq!((order.status, order.tally()), (Status::Done, (6, 6)));
     assert!(real.borrow().news.last().unwrap().text.contains("Programa: `C:/dl/aether.exe` (SHA-256 `ab12`)."));
+}
+
+#[test]
+fn what_is_still_asked_survives_a_change() {
+    let asking = |order: &Order| order.questions().map(|(_, asked)| asked.asks).collect::<Vec<_>>();
+    let with = |change: Change| {
+        let mut order = order(&["login", "ajustes"], grant(Land::Unsaid, None, false));
+        order.ask_missing(&["develop".into()], 5);
+        assert!(order.obey(&Command::Change { change, words: "cambia eso".into() }, 9));
+        asking(&order)
+    };
+    assert_eq!(with(Change::Place(Place::Here)), [Asks::Target], "where it is checked was just said");
+    assert_eq!(with(Change::Build(true)), [Asks::Place, Asks::Target]);
+    assert_eq!(with(Change::Add(hire("temas"))), [Asks::Place, Asks::Target]);
+    assert_eq!(with(Change::Land(Land::Into("develop".into()))), [Asks::Place]);
+}
+
+/// «Compila cuando te diga, y pregúntame antes de integrar».
+#[test]
+fn what_they_want_to_be_asked_about_first_waits_for_their_yes() {
+    let held = |holds: &[Hold]| real(order(&["login"], Grant { holds: holds.to_vec(), ..grant(Land::Into("develop".into()), Some(Place::Here), true) }), |_| {});
+    let did = |real: &Real| (real.borrow().count("check"), real.borrow().count("land"));
+    let real = held(&[Hold::Check, Hold::Land]);
+    assert!(!drive(&real, None));
+    assert_eq!(did(&real), (0, 0));
+    assert_eq!(real.borrow().news[0].text, "**«Compilar y probar en este PC» espera tu sí.** Me pediste que te avisara antes. ¿Lo hago?");
+    say(&real, Reply::GoAhead, "dale");
+    drive(&real, None);
+    assert_eq!((did(&real), notes(&end(&real))[3].clone()), ((1, 0), (State::Asking, "espera tu sí".into())));
+    say(&real, Reply::GoAhead, "sí");
+    drive(&real, None);
+    assert_eq!((end(&real).status, did(&real)), (Status::Done, (1, 1)));
+    // «No»: it ends where it is.
+    let real = held(&[Hold::Land]);
+    drive(&real, None);
+    say(&real, Reply::Apart, "no, déjalo ahí");
+    drive(&real, None);
+    assert_eq!((end(&real).status, did(&real), end(&real).grant.land.clone()), (Status::Done, (1, 0), Land::Apart));
+    // Taken back before or while it is asked, nobody is asked.
+    for waited in [false, true] {
+        let real = held(&[Hold::Land]);
+        if waited { drive(&real, None); }
+        real.borrow_mut().commands.push(Command::Change { change: Change::Hold(Hold::Land, false), words: "ya no me preguntes".into() });
+        drive(&real, None);
+        assert_eq!((end(&real).status, did(&real)), (Status::Done, (1, 1)));
+    }
+}
+
+#[test]
+fn what_cannot_be_checked_there_asks_where() {
+    let start = || real(order(&["login"], grant(Land::Into("develop".into()), Some(Place::Cloud), true)), |real| real.verdicts = ["elsewhere", "yes"].into());
+    let here = start();
+    drive(&here, None);
+    let order = end(&here);
+    let (step, asked) = order.questions().next().expect("it asks");
+    assert_eq!((step.id.as_str(), asked.asks, asked.options.join("|")), ("check", Asks::Place, "En este PC|Déjalo en su rama".to_owned()));
+    assert!(asked.text.contains("scripts/verify.mjs") && here.borrow().news.last().unwrap().text == asked.text, "{}", asked.text);
+    say(&here, Reply::Place(Place::Here), "en este pc");
+    drive(&here, None);
+    let order = end(&here);
+    assert_eq!((order.status, here.borrow().count("land"), here.borrow().count("check")), (Status::Done, 1, 2));
+    assert_eq!((order.step("check").unwrap().title.as_str(), order.step("fetch").unwrap().state), ("Compilar y probar en este PC", State::Dropped), "nothing to bring from here");
+    let apart = start();
+    drive(&apart, None);
+    say(&apart, Reply::Apart, "no, déjalo en su rama");
+    drive(&apart, None);
+    assert_eq!((end(&apart).status, end(&apart).grant.land.clone(), apart.borrow().count("land")), (Status::Done, Land::Apart, 0));
+}
+
+#[test]
+fn what_a_check_did_on_the_way_is_remembered_and_told() {
+    let real = real(order(&["login"], grant(Land::Into("develop".into()), Some(Place::Cloud), false)), |real| real.verdicts = ["did", "yes"].into());
+    drive(&real, None);
+    let order = end(&real);
+    assert_eq!((order.status, real.borrow().count("check")), (Status::Done, 1));
+    assert_eq!(order.log.iter().filter(|said| said.words == "Prendí la VM «taller»").count(), 1, "{:#?}", order.log);
+    assert!(real.borrow().news.last().unwrap().text.contains("Prendí la VM «taller»."), "{}", real.borrow().news.last().unwrap().text);
+}
+
+#[test]
+fn a_check_that_the_user_cancelled_is_not_started_again_by_itself() {
+    let real = real(order(&["login"], grant(Land::Into("develop".into()), Some(Place::Cloud), false)), |real| real.verdicts = ["stopped", "yes"].into());
+    drive(&real, None);
+    let order = end(&real);
+    assert_eq!((order.questions().next().map(|(step, asked)| (step.id.clone(), asked.asks)), real.borrow().count("check")), (Some(("check".into(), Asks::Trouble)), 1));
+    say(&real, Reply::Again(String::new()), "otra vez");
+    drive(&real, None);
+    assert_eq!((end(&real).status, real.borrow().count("check"), real.borrow().count("land")), (Status::Done, 2, 1));
 }
 
 #[test]

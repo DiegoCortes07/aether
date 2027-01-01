@@ -2,7 +2,7 @@
 use super::model::{cut, Checked, Errand, Land, Order, Place, Problem, Report, Run, Said, State, Status, Step, Work, TRIES};
 
 /// Characters of the user's words, and of what a check said, inside the task of an agent.
-const WORDS_CHARS: usize = 4_000;
+pub const WORDS_CHARS: usize = 4_000;
 const OUTPUT_CHARS: usize = 6_000;
 
 /// To an agent whose terminal was closed under it.
@@ -74,6 +74,16 @@ pub fn task(order: &Order, at: usize, run: &Run, before: Option<&Run>) -> String
 /// A message to an agent that is already at work, with what the user said since it was last told something.
 pub fn message(step: &Step, run: &Run, text: &str) -> String {
     match &step.advice { Some(advice) if advice.ms > run.since_ms => format!("{text}\n\n{}", advised(advice)).trim().to_owned(), _ => text.to_owned() }
+}
+
+/// What was asked of the agent at `at`, for whoever compares it with what it did.
+pub fn asked_of(order: &Order, at: usize) -> String {
+    let step = &order.steps[at];
+    let task = match &step.work { Work::Agent { task, .. } => task, _ => &step.title };
+    let mut parts = vec![format!("Lo que se le pidió a este agente:\n{task}"),
+        format!("El encargo entero, como lo escribió el usuario. El resto lo hacen otros agentes y AETHER: que falte aquí no es un problema.\n{}", cut(&order.grant.words, WORDS_CHARS))];
+    if let Some(advice) = &step.advice { parts.push(advised(advice)); }
+    parts.join("\n\n")
 }
 
 /// What another model missed in the work of an agent. It may be wrong, and the agent knows its work better.
@@ -168,6 +178,25 @@ pub fn which_place() -> (String, Vec<String>) {
     ("**¿Dónde lo compilo?** Los agentes ya están trabajando.".to_owned(), vec!["En la nube".to_owned(), "En este PC".to_owned()])
 }
 
+pub fn their_yes(step: &Step) -> (String, Vec<String>) {
+    (format!("**«{}» espera tu sí.** Me pediste que te avisara antes. ¿Lo hago?", step.title), vec!["Sí, hazlo".to_owned(), "No, déjalo en su rama".to_owned()])
+}
+
+/// It cannot be checked where it was going to be. `other`: it may be in the other place.
+pub fn check_it_elsewhere(place: Place, why: &str, other: bool) -> (String, Vec<String>) {
+    let (there, asks) = match (place, other) {
+        (_, false) => (place, format!("Cuando se pueda, dime «{}».", place.said())),
+        (Place::Cloud, true) => (Place::Here, "¿Lo hago en este PC?".to_owned()),
+        (Place::Here, true) => (Place::Cloud, "¿Lo hago en la nube?".to_owned()),
+    };
+    (format!("**No lo puedo comprobar {}:** {}. {asks}", place.said(), cut(why, 300).trim_end_matches('.')), vec![capital(there.said()), "Déjalo en su rama".to_owned()])
+}
+
+pub fn check_stopped(step: &Step) -> (String, Vec<String>) {
+    (format!("**Cancelaste «{}».** No la lanzo otra vez sin que me digas.", step.title),
+        vec![AGAIN.to_owned(), "Déjalo en su rama".to_owned(), "Cancela el encargo".to_owned()])
+}
+
 /// How it goes, in one or two lines.
 pub fn summary(order: &Order) -> String {
     let (done, all) = order.tally();
@@ -210,6 +239,7 @@ pub fn report(order: &Order) -> String {
         _ if !branches.is_empty() => lines.push("Sin comprobar.".to_owned()),
         _ => {}
     }
+    for what in order.steps.iter().filter_map(|step| match &step.work { Work::Check { did, .. } => Some(did), _ => None }).flatten() { lines.push(format!("{what}.")); }
     let fetched = order.steps.iter().find_map(|step| match &step.work { Work::Fetch { files } if step.state == State::Done => Some(files), _ => None });
     for file in fetched.or(passed.map(|report| &report.files)).into_iter().flatten() {
         lines.push(format!("Programa: `{}` (SHA-256 `{}`).", file.path, file.sha256));

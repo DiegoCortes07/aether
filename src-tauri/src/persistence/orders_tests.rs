@@ -5,7 +5,7 @@ use crate::aether::orders::{Command, Grant, Hire, Land, Order, Place, Status, Te
 const NOW: u64 = 1_794_744_000_000;
 
 fn sample(id: &str, chat: Option<&str>, now: u64) -> Order {
-    let grant = Grant { words: "Lanza dos agentes, integra en develop y compila".into(), later: vec![], land: Land::Into("develop".into()), build: true, place: Some(Place::Here), unchecked: false, strays: false };
+    let grant = Grant { words: "Lanza dos agentes, integra en develop y compila".into(), later: vec![], land: Land::Into("develop".into()), build: true, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![] };
     let hire = |name: &str| Hire { name: name.into(), title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() };
     Order::new(id, chat, "Dos mejoras", "C:/repos/app", vec![hire("login"), hire("ajustes")], grant, now)
 }
