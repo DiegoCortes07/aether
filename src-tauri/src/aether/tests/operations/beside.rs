@@ -57,6 +57,62 @@ fn a_message_typed_beside_a_turn_takes_none_of_its_images() {
     assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r"]);
 }
 
+/// Time enough for another thread of the test to reach an agent's input, with nothing in its way.
+const GETS_THERE: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn message(agent: &str, text: &str) -> Call { call("message_agent", json!({"target": agent, "text": text})) }
+
+/// Two messages for one agent never meet in its input, where they would go as one.
+#[test]
+fn a_message_typed_beside_the_turn_waits_for_the_one_it_is_writing_to_that_agent() {
+    for target in ["t-gs1", "all"] {
+        let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": target, "text": "corre los tests"}})]);
+        let typed = Arc::new(Mutex::new(None));
+        let other = typed.clone();
+        meanwhile(&r, move |chat, did| if did == "gs1:corre los tests" {
+            let chat = chat.clone();
+            *other.lock().unwrap() = Some(std::thread::spawn(move || chat.run_beside(&message("t-gs1", "y luego el lint")).unwrap()));
+            std::thread::sleep(GETS_THERE);
+        });
+        r.aether.say("pídele los tests al agente t-gs1").unwrap();
+        let sent = typed.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(matches!(sent, Direct::Answer(_)), "{sent:?}");
+        assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r", "gs1:y luego el lint", "gs1:\r"], "{target}");
+    }
+}
+
+#[test]
+fn a_message_of_the_turn_that_waited_for_another_one_is_not_sent_after_a_stop() {
+    let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": "t-gs1", "text": "y luego el lint"}})]);
+    let (turn, seq) = (Arc::new(Mutex::new(None)), r.seq.clone());
+    let started = turn.clone();
+    meanwhile(&r, move |chat, did| if did == "gs1:corre los tests" {
+        let asked = chat.clone();
+        *started.lock().unwrap() = Some(std::thread::spawn(move || asked.say("pídele el lint al agente t-gs1").unwrap().reply));
+        for _ in 0..1_000 {
+            if !seq.prompts.lock().unwrap().is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(GETS_THERE);
+        chat.cancel_turn();
+    });
+    r.aether.run_beside(&message("t-gs1", "corre los tests")).unwrap();
+    let reply = turn.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(reply.starts_with("Me detuve."), "{reply}");
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r"]);
+}
+
+#[test]
+fn a_message_that_cannot_wait_any_longer_says_so_and_holds_back_no_other_agent() {
+    let r = typing(|_, _| (), |r| { another_agent(r); vec![] });
+    let _typing = r.aether.assistant.typing("t-gs1").unwrap();
+    let sent = r.aether.run_beside(&message("t-gs1", "corre los tests")).unwrap();
+    assert!(matches!(&sent, Direct::Refused(why) if why.starts_with("todavía estoy escribiendo otro mensaje en t-gs1")), "{sent:?}");
+    let sent = r.aether.run_beside(&message("t-gs2", "corre los tests")).unwrap();
+    assert!(matches!(sent, Direct::Answer(_)), "{sent:?}");
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs2:corre los tests", "gs2:\r"]);
+}
+
 #[test]
 fn what_is_typed_and_asks_nothing_leaves_the_card_of_another_command_open() {
     let r = interactive(&[]);
@@ -178,25 +234,38 @@ fn a_question_that_is_ready_after_the_stop_goes_with_the_turn() {
     assert!(r.aether.question_expires().is_none(), "no card waits for a «sí» to what was stopped");
 }
 
-/// The test host, where the user types the `/stop` of another agent while `t-gs1` is closing.
-struct Closing { host: Arc<Host>, chat: Weak<Aether> }
-impl Terminals for Closing {
+/// The test host, where something else happens while it works: `hook` gets what it just wrote or is about to close, as its
+/// log says it.
+struct Meanwhile<F> { host: Arc<Host>, hook: F }
+impl<F: Fn(&str) + Send + Sync> Terminals for Meanwhile<F> {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.host.list() }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.host.programs() }
-    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.host.write_guarded(id, bytes, owner) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.host.write_guarded(id, bytes, owner)?;
+        (self.hook)(&format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        Ok(())
+    }
     fn kill(&self, id: &str) -> Result<(), TermError> {
-        if let Some(chat) = self.chat.upgrade().filter(|_| id == "gs1") {
-            std::thread::scope(|s| { s.spawn(|| asks_to_close(&chat, "t-gs2")); });
-        }
+        (self.hook)(&format!("kill {id}"));
         self.host.kill(id)
     }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.host.tail(id, lines) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.host.spawn(program, cwd, title) }
 }
 
+fn meanwhile(r: &Rig, hook: impl Fn(&Arc<Aether>, &str) + Send + Sync + 'static) {
+    let chat = Arc::downgrade(&r.aether);
+    r.aether.assistant.set_terminals(Arc::new(Meanwhile { host: r.host.clone(), hook: move |did: &str| {
+        if let Some(chat) = chat.upgrade() { hook(&chat, did); }
+    }}));
+}
+
+/// The user types the `/stop` of another agent while `t-gs1` is closing.
 fn types_while_it_closes(r: &Rig) {
     another_agent(r);
-    r.aether.assistant.set_terminals(Arc::new(Closing { host: r.host.clone(), chat: Arc::downgrade(&r.aether) }));
+    meanwhile(r, |chat, did| if did == "kill gs1" {
+        std::thread::scope(|s| { s.spawn(|| asks_to_close(chat, "t-gs2")); });
+    });
 }
 
 #[test]

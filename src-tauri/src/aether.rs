@@ -4127,11 +4127,14 @@ impl Aether {
             Pending::Action { proposal, .. } if self.direct_chat() && proposal.action == crate::assistant::actions::ACTION_WRITE => Some(&proposal.target_session),
             _ => None,
         };
-        if let Some(why) = writes_to.and_then(|target| self.prompt_in_the_way(target)) {
-            self.discard_prepared(&pending);
-            self.emit(AetherEvent::Tool { tool: crate::assistant::actions::ACTION_WRITE.into(), ok: false, summary: clean(refusal::bare(&why), 160) });
-            return if matches!(decision, Decision::Requested) { why } else { format!("No pude hacerlo: {}", refusal::bare(&why)) };
-        }
+        let _typing = match writes_to.map(|target| self.may_type(target)).transpose() {
+            Ok(typing) => typing,
+            Err(why) => {
+                self.discard_prepared(&pending);
+                self.emit(AetherEvent::Tool { tool: crate::assistant::actions::ACTION_WRITE.into(), ok: false, summary: clean(refusal::bare(&why), 160) });
+                return if matches!(decision, Decision::Requested) { why } else { format!("No pude hacerlo: {}", refusal::bare(&why)) };
+            }
+        };
         self.state("actuando");
         let _acting = self.acting(&pending);
         match pending {

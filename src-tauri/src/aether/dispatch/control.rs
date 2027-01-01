@@ -189,6 +189,7 @@ impl Aether {
         let term = self.assistant.terminals()?;
         let list = term.list().ok()?;
         let target = targets(&list).into_iter().find(|t| t.reference == call.text("target"))?;
+        let _typing = match self.typing_to(&target.reference) { Ok(typing) => typing, Err(why) => return Some(self.refuse("message_agent", &why)) };
         let owner = target.owner.as_ref()?;
         // A native launch without feed ownership cannot report permission prompts reliably.
         if owner.session_id.starts_with("host:") || crate::assistant::waiting_sessions(&self.assistant.events_arc()).contains(&owner.session_id) {

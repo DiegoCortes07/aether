@@ -3370,6 +3370,30 @@ fn mission_status_followup_refuses_enter_if_a_dialog_appears_after_typing() {
 }
 
 #[test]
+fn mission_status_followup_waits_for_the_message_that_is_going_to_its_agent() {
+    use crate::aether::direct::Direct;
+    let r = rig();
+    assert!(dispatch(&r, "dialogo").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
+    *r.host.tail.lock().unwrap() = vec!["❯".into()];
+    let ask = Call { tool: "ask_mission_agent".into(), args: serde_json::json!({"mission":"dialogo","question":"¿Por qué cambiaste la prueba?"}) };
+    let proposal = r.aether.run_direct(&ask).unwrap();
+    assert!(matches!(proposal, Direct::Asked(_)), "{proposal:?}");
+    let start = r.host.log.lock().unwrap().len();
+    let typing = r.aether.assistant.typing("t-n1").unwrap();
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| r.aether.say("sí").unwrap().reply);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.host.log.lock().unwrap().len(), start, "another message is going in");
+        drop(typing);
+        let reply = asked.join().unwrap();
+        assert!(reply.starts_with("Hecho."), "{reply}");
+    });
+    assert!(r.host.log.lock().unwrap()[start..].iter().any(|line| line.starts_with("n1:[Aether:")));
+}
+
+#[test]
 fn mission_status_history_dates_only_the_persisted_confirmed_exchange() {
     use crate::aether::direct::Direct;
     use serde_json::json;
