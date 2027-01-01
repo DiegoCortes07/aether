@@ -23,7 +23,7 @@ Consultar una VM no la enciende. **Sin respuesta** no significa **apagada**: rev
 | Preparar una VM de Google o de otro proveedor | `/equipos instalador`: [un archivo y una línea](vm-installer.md) | No al crear el archivo. Pegar la línea consulta la máquina por SSH |
 | Preparar a mano una VM Linux ya creada | `/equipos proyecto`, [preparación manual](manual-setup.md) | Registrar y preparar es local. La sonda confirmada usa SSH |
 | Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
-| Encargar una tarea a Codex, Claude, Antigravity o Gentle Shell | [`/llevar`](continuity.md) | `comprobar` consulta el nodo sin el resumen; `confirmar` envía el encargo a la cuenta elegida |
+| Encargar una tarea a Codex, Claude, Antigravity, OpenCode o Gentle Shell | [`/llevar`](continuity.md) | `comprobar` consulta el nodo sin el resumen; `confirmar` envía el encargo a la cuenta elegida |
 | Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
 | Un equipo no responde | [Recuperar el contacto](lost-contact.md) sin duplicar el trabajo | Actualizar el intento consulta la máquina. Declarar la pérdida es local y no detiene el trabajo ni libera la reserva. |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
@@ -55,7 +55,13 @@ Puedes [ensayar cuánto margen queda](google.md#ensayo-local-de-dos-cortes) con 
 
 ## 3. Llevar una tarea, no una sesión
 
-En una cuenta de agente de confianza con su propia sesión ya iniciada, prepara `/llevar <alias> <codex|claude|agy|gentle-shell> <SHA> -- <resumen>`. Es un turno nuevo: no se copian credenciales ni la sesión del PC. Revisa quién recibe el resumen, el acceso del modelo al código y los límites antes de confirmar. La línea opcional `/llevar comprobar …` pide al nodo su estado de preparación sin enviar el resumen ni iniciar el agente. [Tarea y cuota](continuity.md).
+Usa `/llevar <alias> <agente> [SHA completo] -- <resumen>` para proponer una tarea a una cuenta de confianza que ya tenga su propia sesión. Por ejemplo:
+
+```text
+/llevar taller opencode -- Revisa el parser de fechas y señala qué casos no tienen pruebas.
+```
+
+Sustituye `taller` por el alias de la cuenta. Sin SHA, el repositorio debe estar limpio. No se copian credenciales ni la sesión del PC. Revisa quién recibe el resumen, el acceso del modelo al código y los límites antes de confirmar. La línea opcional `/llevar comprobar …` consulta el nodo sin enviar el resumen ni iniciar el agente. [Agentes compatibles y pasos de confirmación](continuity.md#preparar-y-confirmar).
 
 - **Al regresar:** `/ausencia informe` no contacta al equipo. Usa `/llevar actualizar <id>` para el estado y `/llevar actividad <id> actualizar` para [sucesos](agent-events.md). Una desconexión no prueba que el trabajo haya terminado.
 - **Con cuota agotada:** se avisa localmente y se espera. No se cambia de cuenta ni de máquina. Solo con una suspensión confirmada puedes pedir `/llevar parcial <id>`; no equivale a terminar bien.
