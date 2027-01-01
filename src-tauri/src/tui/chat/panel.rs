@@ -37,7 +37,8 @@
 //! Agent commands (aether-tui-terminal-manager S11). `/agents`, `/tail`, `/send`, `/stop`, `/new`, `/open`, `/mission`,
 //! `/missions`, `/diff` and `/recommend` run on that same turn thread (they ask the terminal host, which may block) through
 //! `Engine::direct`: AETHER's own tools with no model call, behind the confirmation and audit of the model's calls. They
-//! are refused while a turn runs, like a message. What they print lands in the log as an `Entry::Output`; a question
+//! are refused while a turn runs, but for `/agents`, `/send`, `/interrupt` and `/stop`, which run beside it (`aside.rs`).
+//! A typed line waits in the queue, where the running turn may read it (`steering.rs`). What they print lands in the log as an `Entry::Output`; a question
 //! arrives as the usual card and is answered by the user's next message. What only the loop can do (open a terminal view)
 //! is left in `take_requests`. `/help` and `/status` answer at once, on the UI thread, from what is already known.
 //!

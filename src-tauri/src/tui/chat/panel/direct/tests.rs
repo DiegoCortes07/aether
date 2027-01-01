@@ -398,7 +398,8 @@ fn seeing_writing_to_interrupting_and_stopping_an_agent_do_not_wait_for_the_turn
     assert!(r.panel.busy() && !r.panel.cancelling, "the turn goes on untouched");
     // Closing a terminal still asks, and its card is answered while the turn runs.
     r.panel.run_command("stop review");
-    until(&mut r, "the card", |r| r.panel.asking());
+    // The card is announced just before the question is stored.
+    until(&mut r, "the card", |r| r.panel.asking() && r.panel.engine.as_ref().unwrap().asks_beside());
     assert!(!r.writes().iter().any(|w| w.starts_with("kill")), "nothing before the yes: {:?}", r.writes());
     assert_eq!(r.panel.submit("sí"), Submit::Sent);
     until(&mut r, "the stop", |r| r.writes().iter().any(|w| w == "kill a2"));
