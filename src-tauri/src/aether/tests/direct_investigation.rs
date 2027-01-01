@@ -325,3 +325,31 @@ fn a_manner_or_a_place_after_the_file_is_not_another_project() {
         assert!(r.prompts()[1].contains("FOUND_ME"), "{request}: {reply}");
     }
 }
+
+
+/// The file says what to do or where: what is asked is the work, and the turn needs every tool for it.
+#[test]
+fn a_file_to_read_and_then_act_on_is_an_ordinary_turn() {
+    for request in [
+        "lee notes.md y hazlo", "lee notes.md e instala lo que falta", "lee notes.md y termina lo que falta",
+        "explica notes.md y corrigelo", "busca notes.md y borralo", "busca notes.md y cambiale el titulo",
+    ] {
+        let r = super::operations::interactive(&[r#"{"say":"Hecho."}"#]);
+        write_source(&r, "notes.md", "# Pendiente\nCambiar el puerto a 4000 en servidor.js.\n");
+        let reply = r.aether.say(request).unwrap().reply;
+        let prompts = r.prompts();
+        let first = prompts.first().unwrap_or_else(|| panic!("{request}: the turn ended without the model: {reply}"));
+        assert!(!first.contains("Use only the requested sources below"), "{request}: the turn can only read that file");
+    }
+}
+
+/// The name of a file is enough to look for it: where it is, the model finds out with its tools.
+#[test]
+fn a_file_that_is_not_in_the_root_still_reaches_the_model() {
+    for request in ["donde esta viejo.txt?", "busca viejo.txt y borralo"] {
+        let r = super::operations::interactive(&[r#"{"say":"Está en docs."}"#]);
+        write_source(&r, "docs/viejo.txt", "nota vieja\n");
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(!r.prompts().is_empty(), "{request}: the turn ended without the model: {reply}");
+    }
+}

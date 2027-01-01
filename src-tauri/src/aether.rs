@@ -4660,6 +4660,8 @@ impl Aether {
                 self.clear_offered_options();
                 match self.direct_sources(request, user, &turn_target, &mut sources) {
                     Ok(prepared) => Some(prepared),
+                    // A failed shortcut isn't a final answer. Keep the caller's scope and tool gates.
+                    Err(_) if self.direct_chat() => None,
                     Err(reason) => return Ok(finish(&reason)),
                 }
             }

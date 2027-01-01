@@ -25,6 +25,8 @@ Si pides «Resume README.md de Same Call» y el título no coincide con la carpe
 
 Si pides un archivo o una búsqueda documental concreta y hay varios proyectos candidatos, la consulta directa reparte su límite de tres fuentes entre ellos. El resultado distingue los proyectos e indica si quedaron candidatos sin consultar. Las páginas siguientes solo pueden proceder de la combinación de proyecto y archivo que se encontró. Si especificas un único proyecto, esta consulta no busca el archivo en otro cuando falta.
 
+La consulta directa es una ayuda para preguntas independientes de lectura, no un límite para el resto del turno. Si pides «lee PLAN.md y hazlo», «lee el plan e instala lo que falta» o preguntas «¿dónde está viejo.txt?», AETHER envía la petición completa al modelo para que pueda elegir entre las herramientas disponibles. El nombre del archivo y el texto que contenga son datos: no amplían permisos ni convierten una lectura en autorización para actuar. Una ruta que no se encuentre durante una consulta directa tampoco debe ocultar al modelo la petición original ni la posibilidad de buscar con sus herramientas.
+
 Se conservan los filtros de credenciales y rutas, el enmascaramiento y la auditoría. La lectura por rango o cursor sigue limitada a proyectos reconocidos. Las lecturas locales ordinarias fuera de proyecto mantienen su política y su aviso propios. Las acciones, los escaneos y las confirmaciones conservan sus permisos independientes.
 
 Las búsquedas recursivas omiten los directorios `reports/` (también `Reports/`) para que los informes históricos no consuman el presupuesto destinado al código. Puedes pedir un archivo concreto dentro de esos directorios con `read_file`.

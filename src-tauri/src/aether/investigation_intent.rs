@@ -54,7 +54,8 @@ pub(super) fn file_project(user: &str, path: &str) -> Option<String> {
 const ACTIONS: &[&str] = &[
     "edita", "editar", "modifica", "modificar", "cambia", "cambiar", "actualiza", "actualizar", "corrige",
     "corregir", "arregla", "arreglar", "implementa", "implementar", "agrega", "anade", "borra", "elimina",
-    "crea", "crear", "haz", "hagas", "ejecuta", "ejecutar", "lanza", "lanzar", "delega", "delegar", "despacha", "envia", "sube",
+    "crea", "crear", "haz", "hagas", "ejecuta", "ejecutar", "instala", "instalar", "termina", "terminar", "completa", "completar",
+    "lanza", "lanzar", "delega", "delegar", "despacha", "envia", "sube",
     "edit", "modify", "change", "update", "fix", "implement", "add", "delete", "remove", "create", "run",
     "launch", "delegate", "dispatch", "send", "upload", "commit", "push", "merge",
 ];
@@ -78,12 +79,16 @@ fn compound(text: &str) -> bool {
     if phrases.iter().any(|phrase| text.contains(phrase)) { return true; }
     let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric() && !"._-/\\".contains(c))
         .filter(|word| !word.is_empty()).collect();
+    let action = |verb: &str| {
+        ACTIONS.contains(&verb) || ["los", "las", "les", "lo", "la", "le", "me", "te", "se"].iter()
+            .any(|suffix| verb.strip_suffix(suffix).is_some_and(|stem| ACTIONS.contains(&stem)))
+    };
     words.windows(2).any(|pair| {
         let verb = pair[1].trim_end_matches('.');
-        matches!(pair[0], "y" | "and" | "luego" | "despues" | "then" | "finally" | "finalmente")
-            && (ACTIONS.contains(&verb) || ["resume", "summarize", "summarise", "explica", "explain", "busca", "search", "find"].contains(&verb))
+        matches!(pair[0], "y" | "e" | "and" | "luego" | "despues" | "then" | "finally" | "finalmente")
+            && (action(verb) || ["resume", "summarize", "summarise", "explica", "explain", "busca", "search", "find"].contains(&verb))
     }) || text.split([',', '.', '!', '?']).skip(1).any(|clause| {
-        clause.trim().split_whitespace().next().is_some_and(|word| ACTIONS.contains(&word))
+        clause.split_whitespace().next().is_some_and(action)
     })
 }
 
@@ -120,6 +125,11 @@ pub(super) fn request(user: &str) -> Option<Request> {
         || ["why did we choose ", "why was it decided ", "por que se eligio ", "por que elegimos "].iter().any(|head| text.starts_with(head));
     let find = ["busca ", "buscame ", "buscar ", "encuentra ", "investiga ", "donde ", "search ", "look ", "find ", "where ", "research "]
         .iter().any(|prefix| text.starts_with(prefix));
+    // Locating a file is a question for the model's available tools, not a request
+    // to pre-read a guessed source and stop before it can inspect the workspace.
+    if ["donde esta ", "donde se encuentra ", "where is ", "where's "].iter().any(|prefix| text.starts_with(prefix)) {
+        return None;
+    }
     let summarize = ["resume ", "resumeme ", "resumir ", "summarize ", "summarise ", "give me a summary "]
         .iter().any(|prefix| text.starts_with(prefix));
     let mut paths = Vec::new();
@@ -219,5 +229,22 @@ mod tests {
         let text = "Research Nimbus in the local documentation";
         assert!(matches!(request(text), Some(Request::Search { .. })));
         assert!(crate::aether::research::topic(text).is_none());
+    }
+
+    #[test]
+    fn a_file_reference_does_not_turn_a_compound_order_into_read_only_investigation() {
+        for text in [
+            "lee PLAN.md y hazlo", "lee docs/spec.md e implementalo", "lee error.log, arreglalo", "lee PLAN.md e instala lo que falta", "lee PLAN.md y termina lo que falta",
+            "explica PLAN.md y corrigelo", "busca PLAN.md y borralo", "busca PLAN.md y cambiale el titulo",
+        ] {
+            assert!(request(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn locating_a_named_file_is_not_a_scoped_read_request() {
+        for text in ["donde esta viejo.txt?", "donde se encuentra viejo.txt", "where is old.txt?"] {
+            assert!(request(text).is_none(), "{text}");
+        }
     }
 }
