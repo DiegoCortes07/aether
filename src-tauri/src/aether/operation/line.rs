@@ -103,7 +103,7 @@ impl Step {
     fn sets_a_property(&self) -> bool { self.name == "=" && self.args.first().is_some_and(|w| w.text.contains('.')) }
 
     /// Where a program that copies leaves the copy.
-    fn copied_to(&self) -> Option<&str> {
+    pub(super) fn copied_to(&self) -> Option<&str> {
         let slashed = matches!(self.name.as_str(), "robocopy" | "xcopy");
         let pattern = |at: usize| at.checked_sub(1).is_some_and(|before| ["-filter", "-include", "-exclude"].iter().any(|o| self.args[before].is(o)));
         let mut words = self.args.iter().enumerate().filter(|(at, w)| !w.option() && !(slashed && w.text.starts_with('/')) && !pattern(*at)).map(|(_, w)| w.text.as_str());
@@ -143,6 +143,9 @@ const PLAIN_METHODS: &[&str] = &[
     "tostring", "trim", "trimstart", "trimend", "split", "replace", "substring", "contains", "startswith", "endswith", "tolower", "toupper", "padleft",
     "padright", "indexof", "adddays", "addhours", "addminutes", "gettype", "equals", "join", "format", "isnullorempty", "round", "floor", "ceiling", "max", "min", "abs",
 ];
+
+/// Methods of the programs of .NET that fetch from an address or send to it.
+const OF_THE_WEB: &[&str] = &["downloadstring", "downloaddata", "downloadfile", "uploadstring", "uploaddata", "uploadfile", "uploadvalues", "getstringasync", "getbytearrayasync", "postasync", "putasync"];
 
 /// Members that do something to each thing of a pipe (`… | % Stop`). Any other that is given nothing is a property.
 const DOES: &[&str] = &[
@@ -405,16 +408,18 @@ impl Line {
                     at = end + 1;
                 }
                 '(' => {
-                    if let Some(word) = open.word.as_ref().filter(|w| power && !w.quoted).map(|w| w.text.to_lowercase()) {
-                        if let Some((of, method)) = word.rsplit_once(['.', ':']) {
-                            let given = text[at..].iter().take_while(|c| !matches!(c, ')' | '\n')).collect::<String>();
-                            self.method(of, method, &given, away, [stage.as_slice(), &open.nested].concat(), &mut all);
-                        }
-                    }
+                    let called = open.word.as_ref().filter(|w| power && !w.quoted).and_then(|w| w.text.rsplit_once(['.', ':'])).map(|(of, method)| {
+                        (of.to_lowercase(), method.to_lowercase(), text[at..].iter().take_while(|c| !matches!(c, ')' | '\n')).collect::<String>())
+                    });
                     let condition = open.first().is_some_and(|first| BEFORE.contains(&first.as_str()) || shell.names_things(&first) && !piped);
                     open.end_word();
                     let (to, inside) = self.text(text, at, Some(')'), shell, away, &[]);
                     all.extend(&inside);
+                    if let Some((of, method, given)) = called {
+                        let made = self.method(&of, &method, &given, away, [stage.as_slice(), &open.nested, &inside].concat());
+                        all.extend(&made);
+                        open.nested.extend(made);
+                    }
                     if !condition { open.nested.extend(inside); }
                     at = to + 1;
                 }
@@ -521,21 +526,26 @@ impl Line {
         at
     }
 
-    /// `.Kill()` ends a process and `.Delete($true)` a folder; of any other only the plain ones are known. `of`: what it is
-    /// called on, which `from` gives when it is no name. `given`: its arguments as they stand.
-    fn method(&mut self, of: &str, method: &str, given: &str, away: bool, from: Vec<usize>, all: &mut Vec<usize>) {
+    /// `.Kill()` ends a process, `.Delete($true)` a folder and `.DownloadString()` fetches; of any other only the plain ones are
+    /// known. `of`: what it is called on, which `from` gives when it is no name. `given`: its arguments as they stand.
+    fn method(&mut self, of: &str, method: &str, given: &str, away: bool, mut from: Vec<usize>) -> Vec<usize> {
         let (name, args) = match method {
             "kill" | "terminate" | "terminateprocess" | "closemainwindow" => ("stop-process", Vec::new()),
             "delete" => {
                 let whole = of.contains("directory") || given.trim_start().to_lowercase().starts_with("$true") || given.trim() == "1";
                 ("remove-item", whole.then_some("-recurse").into_iter().chain(Some(of).filter(|of| of.starts_with('$'))).map(Word::bare).collect())
             }
-            method if PLAIN_METHODS.contains(&method) => return,
-            _ => { self.calls = true; return; }
+            method if OF_THE_WEB.contains(&method) => {
+                let mut args = given.split(',').map(|text| Word::bare(text.trim().trim_matches(['\'', '"']))).collect::<Vec<_>>();
+                // The file where it leaves what it fetched is not sent.
+                if method == "downloadfile" && args.len() > 1 { args.insert(1, Word::bare("-OutFile")); from.clear(); }
+                ("invoke-webrequest", args)
+            }
+            method if PLAIN_METHODS.contains(&method) => return Vec::new(),
+            _ => { self.calls = true; return Vec::new(); }
         };
         self.calls = true;
-        self.steps.push(Step { name: name.into(), args, from, away, ..Step::default() });
-        all.push(self.steps.len() - 1);
+        self.add(Step { name: name.into(), args, from, away, ..Step::default() })
     }
 
     /// The command read so far, as the steps it takes, added to its pipe and to its text.
@@ -667,7 +677,7 @@ impl Line {
             }
             "foreach-object" | "%" | "foreach" => {
                 let Some((member, given)) = member(&step) else { return self.add(step) };
-                if matches!(member.as_str(), "kill" | "terminate" | "closemainwindow" | "delete") { self.method("", &member, &given.join(" "), step.away, step.from.clone(), &mut Vec::new()); }
+                if matches!(member.as_str(), "kill" | "terminate" | "closemainwindow" | "delete") { self.method("", &member, &given.join(" "), step.away, step.from.clone()); }
                 else if DOES.contains(&member.as_str()) || !given.is_empty() && !PLAIN_METHODS.contains(&member.as_str()) { self.calls = true; }
                 None
             }
@@ -852,13 +862,13 @@ fn document(text: &[char], from: usize, end: &str) -> (usize, String) {
     (at, body)
 }
 
-/// Names a file that holds credentials. The examples a project publishes and public keys do not.
+/// Names a file that holds credentials. The examples a project publishes, public keys and the tokens of a style sheet do not.
 pub(super) fn credential_file(text: &str) -> bool {
     if text.contains("://") { return false; }
-    let text = text.trim_matches(|c: char| matches!(c, '"' | '\'' | '@' | '<' | '(' | ')' | ',')).trim_end_matches(['/', '\\']);
+    let text = text.trim_matches(|c: char| matches!(c, '"' | '\'' | '@' | '<' | '(' | ')' | ',')).trim_end_matches(['/', '\\', '*']);
     let parts = || text.split(['/', '\\']).map(str::to_lowercase);
     let Some(name) = parts().next_back().filter(|name| !name.is_empty()) else { return false };
-    if [".example", ".sample", ".template", ".dist", ".pub"].iter().any(|end| name.ends_with(end)) || name == "known_hosts" || name.contains(char::is_whitespace) { return false; }
+    if [".example", ".sample", ".template", ".dist", ".pub", ".css", ".scss", ".less"].iter().any(|end| name.ends_with(end)) || name == "known_hosts" || name.contains(char::is_whitespace) { return false; }
     let keys = |part: &str| matches!(part, ".ssh" | ".aws" | ".gnupg" | ".azure" | ".kube" | ".docker" | ".password-store");
     secretish(&name) && (name.contains('.') || name.starts_with("id_") || name.contains("kubeconfig")) || keys(&name) || name != "config" && parts().any(|part| keys(&part))
 }
