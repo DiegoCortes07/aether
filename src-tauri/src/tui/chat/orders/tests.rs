@@ -568,6 +568,20 @@ fn every_mark_is_one_cell_and_strange_words_do_not_break_a_row() {
     }
 }
 
+/// «⚠️» is wider than its two characters one by one, and «👨‍👩‍👧» is narrower.
+#[test]
+fn an_emoji_does_not_push_the_end_of_a_row_out_of_the_box() {
+    for title in ["⚠️ Arreglar las cuotas, los avisos y los ajustes del panel", "1️⃣ Uno 2️⃣ Dos 3️⃣ Tres 4️⃣ Cuatro 5️⃣ Cinco 6️⃣ Seis 7️⃣ Siete 8️⃣ Ocho", "👨‍👩‍👧 Arreglar la familia de avisos del panel de la derecha"] {
+        for width in 0..60 { assert!(cells(&tool_cell_clip(title, width)) <= width, "{title}: {width}"); }
+        let orders = [order("a", title, "working", &[(title, "working", title)]), order("b", title, "working", &[(title, "pending", "")])];
+        for width in 50..=110 {
+            let (closed, open) = (shown(&List::of(&orders[..1]), body(width, 40)), shown(&open(&orders), body(width, 40)));
+            assert!(closed[1].ends_with(" ▾ │") && open[1].ends_with("0 de 2 ▴ │"), "{width}: {closed:#?} {open:#?}");
+            assert_eq!(open.iter().filter(|row| row.ends_with(" 0 de 1 │")).count(), 2, "{width}: {open:#?}");
+        }
+    }
+}
+
 /// Waits for the thread, which looks every few milliseconds in a test.
 fn soon(what: &str, mut done: impl FnMut() -> bool) {
     let since = Instant::now();

@@ -378,7 +378,9 @@ fn tool_cell_clip(text: &str, width: usize) -> String {
     if width == 0 { return String::new(); }
     if cells(text) <= width { return text.to_owned(); }
     let mut used = 1;
-    let head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    let mut head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    // An emoji may be wider than its characters one by one: «⚠️» is two cells, of one and none.
+    while cells(&head) >= width { head.pop(); }
     format!("{}…", head.trim_end())
 }
 
