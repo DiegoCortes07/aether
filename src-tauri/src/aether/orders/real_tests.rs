@@ -272,18 +272,21 @@ fn several_agents_end_joined_checked_and_in_the_branch_that_was_asked_for() {
 }
 
 #[test]
+/// Two that write the same file, and the third one that puts their work together.
+fn clash_and_are_joined(told: &Told) -> Does {
+    if told.has("Crea uno.txt") { told.write("igual.txt", "de uno\n"); return makes_its_file(told); }
+    if told.has("Crea dos.txt") { told.write("igual.txt", "de dos\n"); return makes_its_file(told); }
+    assert!(told.has("igual.txt"), "it is told which file clashes: {}", told.text);
+    // The order left its folder without the clash: whoever puts it right joins the branch there.
+    let branch = told.text.split(['`', ' ', '\n', '«', '»', ',', '.']).find(|word| word.starts_with("aether/") && !word.contains("arregla") && !git(&told.folder, &["branch", "--show-current"]).contains(word)).unwrap().to_owned();
+    let merge = std::process::Command::new("git").args(["merge", "--no-edit", &branch]).current_dir(&told.folder).output().unwrap();
+    assert!(!merge.status.success(), "they do clash");
+    told.write("igual.txt", "de uno\nde dos\n");
+    told.commit("merge: both")
+}
+
 fn two_that_clash_are_put_together_by_another_one() {
-    let stage = stage(|told| {
-        if told.has("Crea uno.txt") { told.write("igual.txt", "de uno\n"); return makes_its_file(told); }
-        if told.has("Crea dos.txt") { told.write("igual.txt", "de dos\n"); return makes_its_file(told); }
-        assert!(told.has("igual.txt"), "it is told which file clashes: {}", told.text);
-        // The order left its folder without the clash: whoever puts it right joins the branch there.
-        let branch = told.text.split(['`', ' ', '\n', '«', '»', ',', '.']).find(|word| word.starts_with("aether/") && !word.contains("arregla") && !git(&told.folder, &["branch", "--show-current"]).contains(word)).unwrap().to_owned();
-        let merge = std::process::Command::new("git").args(["merge", "--no-edit", &branch]).current_dir(&told.folder).output().unwrap();
-        assert!(!merge.status.success(), "they do clash");
-        told.write("igual.txt", "de uno\nde dos\n");
-        told.commit("merge: both")
-    });
+    let stage = stage(clash_and_are_joined);
     stage.checks(&["uno.txt", "dos.txt", "igual.txt"]);
     let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[]), hire("dos", &[])], main_branch());
     stage.run();
@@ -425,6 +428,24 @@ fn a_project_that_only_uses_git_here_is_never_run_here() {
 }
 
 #[test]
+/// The policy of such a project forbids its agents to integrate branches, and one of them has to join one to its own.
+#[test]
+fn whoever_joins_a_branch_there_is_told_that_it_may() {
+    let told_so = Arc::new(Mutex::new(Vec::new()));
+    let seen = told_so.clone();
+    let stage = stage(move |told| {
+        seen.lock().unwrap().push((told.has("Do not integrate branches"), told.has(super::says::MAY_JOIN)));
+        clash_and_are_joined(told)
+    });
+    stage.memory.cloud_enable_for_test(&stage.temp.repo);
+    let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[]), hire("dos", &[])], Land::Apart);
+    let started = Instant::now();
+    stage.carry(|| { assert!(started.elapsed() < Duration::from_secs(60), "{}", stage.story(&id)); stage.host.count("spawn") < 3 || told_so.lock().unwrap().len() < 3 });
+    let mut told_so = told_so.lock().unwrap().clone();
+    told_so.sort();
+    assert_eq!(told_so, [(true, false), (true, false), (true, true)]);
+}
+
 fn what_checks_an_order_is_what_its_target_says_and_not_its_agents() {
     let stage = stage(|told| {
         told.write(".aether/project.json", r#"{"verify":{"full":[{"run":"git --version"}]}}"#);

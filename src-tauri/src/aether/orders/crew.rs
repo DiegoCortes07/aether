@@ -273,12 +273,13 @@ impl Crew {
 
     /// Writes what an agent has to do where it can read it whole, and gives the line that is typed in its terminal.
     fn written(&self, order: &Order, run: &Run, task: &str, id: &str, web: Policy) -> Result<String, Snag> {
-        let words = &order.grant.words;
+        let (words, git_only) = (&order.grant.words, self.engine.cloud_git_only(&self.repo));
+        let task = if git_only && task.contains(says::JOINS) { format!("{task}\n\n{}", says::MAY_JOIN) } else { task.to_owned() };
         let context = if words.chars().count() <= says::WORDS_CHARS { String::new() } else {
             format!("El usuario escribió el encargo completo así. Tu parte es solo la de `objective`.\n\n{words}")
         };
         let brief = HandoffBrief {
-            objective: task.to_owned(), context,
+            objective: task, context,
             project: Some(ProjectFacts::Worktree {
                 name: self.repo.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), repo: self.repo.to_string_lossy().into_owned(),
                 branch: run.tree.branch.clone(), source_branch: None, base: says::short(&run.tree.base).to_owned(), worktree: run.tree.path.clone(),
@@ -286,7 +287,7 @@ impl Crew {
             ..HandoffBrief::default()
         };
         let handoff = Handoff::build_unrecorded(brief, &self.repo, None).map_err(launching)?.within_order();
-        let handoff = if self.engine.cloud_git_only(&self.repo) { handoff.with_git_only() } else { handoff };
+        let handoff = if git_only { handoff.with_git_only() } else { handoff };
         let handoff = handoff.with_web_notice(web.notice(&run.program)).map_err(launching)?;
         if let Danger::Deny(why) = launch_danger(handoff.markdown()) {
             return Err(Snag::Yours(format!("no puedo pasarle ese texto a un agente: {why}")));

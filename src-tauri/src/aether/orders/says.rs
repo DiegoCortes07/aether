@@ -39,6 +39,11 @@ pub fn task(order: &Order, at: usize, run: &Run, before: Option<&Run>) -> String
     let mut parts = vec![match (&run.errand, &step.work) {
         (Errand::Task, Work::Agent { task, .. }) => task.clone(),
         (Errand::Task, _) => step.title.clone(),
+/// How an agent is told to join a branch to its own.
+pub const JOINS: &str = "`git merge ";
+/// The policy of a project that only works with Git here forbids to integrate branches, and this is not that.
+pub const MAY_JOIN: &str = "La política del proyecto prohíbe integrar ramas y también compilar o probar en este PC. Unir a la rama de esta carpeta la que se nombra arriba es parte de tu trabajo y está permitido. No toques ninguna otra rama, no compiles ni pruebes en este PC y di al cerrar qué quedó sin comprobar.";
+
         (Errand::Merge { branch, sha, files }, _) => format!(
             "Une la rama «{branch}» (commit {}) a la rama de esta carpeta con `git merge {branch}`. Chocan: {}. Conserva lo que buscaba cada parte; no descartes el trabajo de ninguna para que el choque desaparezca. Comprueba lo que toques y termina el merge con su commit.",
             short(sha), files.join(", ")),
