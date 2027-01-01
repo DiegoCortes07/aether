@@ -189,6 +189,35 @@ fn a_stop_drops_the_calls_that_wait_for_their_message_and_not_the_card_typed_aft
     assert!(text.starts_with("Me detuve.") && r.aether.asks_beside(), "{text}");
 }
 
+/// «Ese déjalo», read with the result of the first call, may be about the second one of the same message.
+#[test]
+fn what_was_written_before_the_users_words_is_not_done_until_the_engine_reads_them() {
+    for reports in [true, false] {
+        let mut r = rig(false);
+        Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+        r.aether.attach();
+        std::fs::write(r.folder.join("more.md"), "FOUND_MORE\n").unwrap();
+        let (folder, chat, memory) = (r.folder(), r.aether.clone(), r.memory.clone());
+        let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, _: &AtomicBool| {
+            let (page, agent) = (|path: &str| json!({"folder": folder, "path": path}), json!({"session": "radar-1"}));
+            if reports { message.complete(4); }
+            chat.steer("a ese déjalo").unwrap();
+            assert!(mcp.call("read_file", page("notes.md")).0.contains("a ese déjalo"));
+            let (text, failed) = mcp.call("hide_agent", agent.clone());
+            assert!(!failed && text.starts_with("not run: ") == reports, "{text}");
+            assert_eq!(memory.is_agent_hidden("radar-1"), !reports, "an engine that does not say where its messages end is not held");
+            if reports { assert!(mcp.call("purpose_record", json!({"op": "upsert_goal", "title": "Ocultarlo"})).0.starts_with("not run: ")); }
+            assert!(mcp.call("read_file", page("more.md")).0.contains("FOUND_MORE"), "what only looks goes on");
+            if reports { message.complete(1); }
+            mcp.call("hide_agent", agent);
+            assert!(memory.is_agent_hidden("radar-1"), "asked for again, after reading them");
+            answer("Oculto.")
+        });
+        let _turn = r.aether.enter_request(Some("lee las notas y oculta ese agente"));
+        r.aether.native_turn(&input("lee las notas y oculta ese agente", ""), &runner).unwrap();
+    }
+}
+
 #[test]
 fn a_message_that_goes_quiet_or_a_call_that_never_arrives_does_not_hold_the_question() {
     for ended in [false, true] {

@@ -126,6 +126,9 @@ const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respues
 const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 /// The envelope loop reports repeated reads once per step; native tools need one result per call.
 const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or identical file read). Use the previous result, request a specific missing range, or answer.";
+/// What the model reads for a call it wrote before the user's words came back with another one of the same message: they
+/// may be about this very call. The envelope loop leaves the rest of its reply out too.
+const WRITTEN_BEFORE_RESULT: &str = "not run: you wrote this call before reading what the user typed, which came with another result of this message. Make it again if it still applies.";
 /// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
 const ANSWER_NOW_AFTER: usize = 3;
 const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
@@ -443,6 +446,8 @@ struct TurnTools {
     guards: Mutex<Guardrails>,
     /// Independent of the provider's own turn accounting; reserve a closing step.
     progress: Mutex<turn_progress::Progress>,
+    /// The message whose calls were written without the words of the user that one of them brought back.
+    heard_in: Mutex<Option<usize>>,
     tool_steps: usize,
     /// Display only: the tighter of the local checkpoint and the CLI's
     /// call budget for this invocation, including short continuations.
@@ -798,8 +803,16 @@ impl TurnTools {
         if asked || closing || self.cancel.load(Ordering::SeqCst) || self.delegation_only.is_some()
             || !matches!(self.gate, backlog::OwnedToolGate::Normal) { return None; }
         let note = super::steering::note(&self.aether.hear_typed()?);
+        *self.heard_in.lock().unwrap_or_else(|e| e.into_inner()) = self.idle.message.current();
         self.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes.push(format!("{note}\n"));
         Some(note)
+    }
+
+    /// Whether the message of the call that runs now was written before the words of the user that one of its results
+    /// brought. Never for an engine that does not say where its messages end.
+    fn written_before_their_words(&self) -> bool {
+        let heard_in = *self.heard_in.lock().unwrap_or_else(|e| e.into_inner());
+        heard_in.is_some() && heard_in == self.idle.message.current()
     }
 
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
@@ -888,6 +901,12 @@ impl TurnTools {
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
             if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+        }
+        if !read_only && self.written_before_their_words() {
+            *skipped = true;
+            return (WRITTEN_BEFORE_RESULT.to_owned(), false);
+        }
+        if !non_mutating {
             let at = Instant::now();
             if self.delegation_only.is_none() && matches!(self.gate, backlog::OwnedToolGate::Normal)
                 && self.idle.message.more_to_come(at) && super::batch::automatic(name) && super::batch::joint(&self.user) {
@@ -1107,6 +1126,7 @@ impl Aether {
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),
+            heard_in: Mutex::default(),
             tool_steps,
             call_limit,
             pre_tool_text: Mutex::new(String::new()),
