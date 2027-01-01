@@ -43,7 +43,7 @@ El modelo elige según lo que pides. Si falta una decisión que cambia el result
 
 No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutables. Los scripts del proyecto **sí ejecutan código con tus permisos** y deciden qué puertos abrir. Usa solo proyectos de confianza. El servidor estático comparte el contenido de la carpeta: elige una carpeta pública sin secretos.
 
-Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida.
+Solo hay una compilación u operación de Git de fondo por repositorio a la vez. Un servidor no ocupa ese lugar: mientras corre puedes compilar o lanzar un agente. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat.
 
 ## Cuando algo termina, el modelo sigue solo
 
@@ -74,7 +74,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 - **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
 - **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés; lo que sigue vuelve a la conversación que la pidió.
 
-El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
+Con la noticia, el modelo recibe el final de la salida, con las claves reconocibles tapadas: como mucho 40 líneas de un servidor o una compilación. También puede leerla cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha, o volver a cualquier parte de ella: AETHER guarda la salida de los últimos 20 trabajos del chat, también después de que terminen, hasta que lo cierras. La salida de Git nunca se le envía.
 
 ## Elegir archivos y crear un commit
 

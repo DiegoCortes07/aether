@@ -442,12 +442,13 @@ impl Aether {
         })
     }
 
-    /// The tool `background_status`: what the chat left running and, for one of them, the last lines it wrote.
+    /// The tool `background_status`: what the chat left running, and any part of what one of its jobs wrote, also once it
+    /// ended.
     pub(in crate::aether) fn background_status(&self, args: &Value) -> Result<String, String> {
-        let id = text(args, "id");
-        if !id.is_empty() { return self.processes.report(Some(&id)); }
+        let (id, page, chat) = (text(args, "id"), processes::Page::of(args)?, self.waits.chat_id(self.conversation_key().as_ref()));
+        if !id.is_empty() { return self.processes.report(Some(&id), page, chat); }
         let now = now_ms();
-        Ok(format!("{}\n{}{}", self.processes.report(None)?, self.background_text(now),
+        Ok(format!("{}\n{}{}", self.processes.report(None, page, chat)?, self.background_text(now),
             self.waits.world_text(self.conversation_key().as_ref(), now)))
     }
 

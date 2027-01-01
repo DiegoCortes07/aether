@@ -2931,6 +2931,7 @@ impl Aether {
         self.drop_offered_options();
         drop(self.take_form());
         self.waits.forget(self.conversation_key().as_ref());
+        self.processes.forget(self.waits.chat_id(self.conversation_key().as_ref()));
         self.clear_web();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());

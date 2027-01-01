@@ -21,6 +21,8 @@ pub(super) struct Job {
     pub(super) started_ms: u64,
     /// The chat that started it (`waits::Origin::chat_id`), where its end is told.
     pub(super) chat: u64,
+    /// It shares its target with any other: a command, a check, a server.
+    pub(super) free: bool,
     /// Where it is now, in the user's language; empty until it says.
     pub(super) step: String,
 }
@@ -38,10 +40,19 @@ impl Jobs {
     pub(super) fn start(&self, kind: &'static str, target: &str, summary: &str, now: u64, chat: u64) -> Result<Ticket, String> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         available(&inner.1, target, now)?;
+        Ok(self.add(&mut inner, Job { id: 0, kind, target: target.to_owned(), summary: summary.to_owned(), started_ms: now, chat, free: false, step: String::new() }))
+    }
+
+    /// Lists a job that takes no turn: it runs beside whatever its target has, and holds back nothing.
+    pub(super) fn list(&self, kind: &'static str, target: &str, summary: &str, now: u64, chat: u64) -> Ticket {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.add(&mut inner, Job { id: 0, kind, target: target.to_owned(), summary: summary.to_owned(), started_ms: now, chat, free: true, step: String::new() })
+    }
+
+    fn add(&self, inner: &mut (u64, Vec<Job>), job: Job) -> Ticket {
         inner.0 += 1;
-        let id = inner.0;
-        inner.1.push(Job { id, kind, target: target.to_owned(), summary: summary.to_owned(), started_ms: now, chat, step: String::new() });
-        Ok(Ticket { jobs: self.clone(), id })
+        inner.1.push(Job { id: inner.0, ..job });
+        Ticket { jobs: self.clone(), id: inner.0 }
     }
 
     pub(super) fn available(&self, target: &str, now: u64) -> Result<(), String> {
@@ -75,12 +86,13 @@ impl Jobs {
             "Their outcome is said in the chat when each ends, and you read it with the user's next message: never promise to come back on your own"
         };
         let mut text = format!(
-            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. {ends}; until then, say it is still running and where it is. Users can see chat processes and publications with /processes and stop a listed ID with /kill p1. Cancellation does not undo completed changes. Worktree integration cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
+            "\n## Background operations (running now)\nThe user asked for these and they run on their own thread: the chat stays free. {ends}; until then, say it is still running and where it is. Users can see chat processes and publications with /processes and stop a listed ID with /kill p1. Cancellation does not undo completed changes. Worktree integration cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The target of one marked «takes its turn» cannot get another of those until it ends; the rest hold back nothing.\n",
         );
         for job in jobs {
             let step = if job.step.is_empty() { String::new() } else { format!(" · now: {}", job.step) };
+            let turn = if job.free { "" } else { " · takes its turn" };
             let elsewhere = if job.chat == here { "" } else { " · started in another chat: its end is told there and opens no turn here" };
-            text.push_str(&format!("- {} on {} («{}»), running for {}{step}{elsewhere}\n", job.kind, clean(&job.target, 200), clean(&job.summary, 200), elapsed(now.saturating_sub(job.started_ms))));
+            text.push_str(&format!("- {} on {} («{}»), running for {}{step}{turn}{elsewhere}\n", job.kind, clean(&job.target, 200), clean(&job.summary, 200), elapsed(now.saturating_sub(job.started_ms))));
         }
         text
     }
@@ -106,7 +118,7 @@ impl Drop for Ticket {
 }
 
 fn available(jobs: &[Job], target: &str, now: u64) -> Result<(), String> {
-    let Some(busy) = jobs.iter().find(|job| same_folder(&job.target, target)) else { return Ok(()) };
+    let Some(busy) = jobs.iter().find(|job| !job.free && same_folder(&job.target, target)) else { return Ok(()) };
     Err(format!(
         "ya hay una operación en segundo plano sobre {} («{}», desde hace {}); espera a que termine",
         clean(target, 160), clean(&busy.summary, 160), elapsed(now.saturating_sub(busy.started_ms)),
@@ -154,13 +166,31 @@ mod tests {
         assert!(world.contains("you get a turn of your own") && !world.contains("never promise"), "{world}");
         let window = jobs.world_text(61_000, false, 1);
         assert!(window.contains("never promise to come back on your own") && !window.contains("a turn of your own"), "{window}");
-        assert!(world.contains("- aether_worktrees_integrate on C:/repo («integrar [a, b]»), running for 1 min 0 s · now: verificando a\n"), "{world}");
+        assert!(world.contains("- aether_worktrees_integrate on C:/repo («integrar [a, b]»), running for 1 min 0 s · now: verificando a · takes its turn\n"), "{world}");
         // Nor does it come back to a chat that did not start it.
-        assert!(world.contains("- aether_git_publish on C:/otro («publicar»), running for 59 s · started in another chat: its end is told there and opens no turn here\n"), "{world}");
+        assert!(world.contains("- aether_git_publish on C:/otro («publicar»), running for 59 s · takes its turn · started in another chat: its end is told there and opens no turn here\n"), "{world}");
         drop(ticket);
         assert_eq!(jobs.running().iter().map(|job| job.target.as_str()).collect::<Vec<_>>(), ["C:/otro"]);
         assert!(jobs.start("aether_worktrees_integrate", "C:/repo", "ahora sí", 70_000, 1).is_ok(), "the target is free again");
         drop(other);
+    }
+
+    #[test]
+    fn a_command_is_listed_beside_whatever_its_folder_has_and_holds_back_nothing() {
+        let jobs = Jobs::default();
+        let first = jobs.list("aether_operation", "C:/repo", "npm run dev · repo", 1_000, 1);
+        let _second = jobs.list("aether_operation", "C:/repo", "npm test · repo", 1_000, 1);
+        assert!(jobs.available("C:/repo", 2_000).is_ok());
+        let ticket = jobs.start("aether_worktrees_integrate", "C:/repo", "integrar", 2_000, 1).unwrap();
+        let _third = jobs.list("aether_operation", "C:/repo", "git fetch · repo", 3_000, 1);
+        assert!(jobs.start("aether_git_publish", "C:/repo", "publicar", 3_000, 1).err().unwrap().contains("«integrar»"), "the one that takes its turn holds it");
+        let world = jobs.world_text(61_000, true, 1);
+        assert!(world.contains("- aether_operation on C:/repo («npm test · repo»), running for 1 min 0 s\n"), "{world}");
+        drop(ticket);
+        assert!(jobs.available("C:/repo", 4_000).is_ok());
+        first.step("p1");
+        drop(first);
+        assert_eq!(jobs.running().iter().map(|job| job.summary.as_str()).collect::<Vec<_>>(), ["npm test · repo", "git fetch · repo"]);
     }
 
     #[test]
