@@ -25,6 +25,13 @@ fn what_cannot_be_undone_is_known_and_named() {
         ("format D: /q", vec!["Disk D:"]), ("gh repo delete diego/prueba --yes", vec!["Elsewhere diego/prueba"]), ("gcloud compute instances delete maquina", vec!["Elsewhere maquina"]),
         ("terraform destroy -auto-approve", vec!["Elsewhere"]), ("docker volume rm datos", vec!["Elsewhere datos"]), ("cmd /c \"rd /s /q src\"", vec!["Folder src"]),
         ("git add .; git reset --hard; git clean -fd", vec!["Changes", "Untracked"]), ("ssh vm 'rm -rf /srv/app'", vec!["Folder /srv/app"]),
+        // By a method, by a variable, by a program that runs another one or with its version.
+        ("(Get-Item src).Delete($true)", vec!["Folder src"]), ("Get-ChildItem src -Directory | % { $_.Delete($true) }", vec!["Folder src"]), ("Get-ChildItem src -Directory | % Delete $true", vec!["Folder src"]),
+        ("Get-ChildItem src -Directory | foreach -MemberName Delete -ArgumentList $true", vec!["Folder src"]), ("foreach ($f in Get-ChildItem src -Recurse) { Remove-Item $f.FullName }", vec!["Folder src"]),
+        ("$todo = Get-ChildItem src -Recurse; $todo | Remove-Item", vec!["Folder src"]), ("Get-ChildItem src -Recurse\n| Remove-Item", vec!["Folder src"]), ("Remove-Item src -Recurse:$true", vec!["Folder src"]),
+        ("npx -y rimraf@5 src", vec!["Folder src"]), ("npx del-cli src", vec!["Folder src"]), ("npx shx rm -rf src", vec!["Folder src"]), ("node -e \"fs.promises.rm('src', { recursive: true })\"", vec!["Folder src"]),
+        ("python -c \"import os; os.system('rm -rf src')\"", vec!["Folder src"]), ("node -e \"require('child_process').execSync('git reset --hard', { stdio: 'inherit' })\"", vec!["Changes"]),
+        ("python -c \"import subprocess; subprocess.run(['git', 'branch', '-D', 'vieja'])\"", vec!["Branch vieja"]),
     ] { assert_eq!(lost(Shell::Power, command), expected, "{command}"); }
     for (command, expected) in [
         ("rm -rf src other", vec!["Folder src", "Folder other"]), ("sudo rm -r /srv/datos", vec!["Folder /srv/datos"]), ("find docs -name '*.md' -delete", vec!["Folder docs"]),
@@ -42,6 +49,7 @@ fn what_is_made_again_or_kept_somewhere_is_not_a_loss() {
         "git stash", "git stash pop", "git worktree remove ../copia", "git commit -m 'git reset --hard; rm -rf src'", "echo 'drop table x'", "Format-Table", "git rm --cached a.txt", "git log --grep 'push --force'",
         "Get-ChildItem -Recurse -Filter node_modules | Remove-Item -Recurse -Force", "docker rm web", "npm run format", "git switch main", "cargo clean",
         "Get-ChildItem -Recurse -Directory -Filter node_modules | % { Remove-Item $_.FullName -Recurse -Force }",
+        "Get-ChildItem *.log | % { $_.Delete() }", "(Get-Item a.txt).Delete()", "foreach ($f in Get-ChildItem *.log) { Remove-Item $f }", "Remove-Item src -Recurse -WhatIf", "node -e \"fs.rmSync('a.txt')\"", "node -e \"console.log('rm -rf src')\"",
     ] { assert_eq!(lost(Shell::Power, command), Vec::<String>::new(), "{command}"); }
     assert_eq!(lost(Shell::Posix, "rm -rf /tmp/prueba node_modules"), Vec::<String>::new());
     assert_eq!(lost(Shell::Posix, "rm -rf /tmp/../etc"), ["Folder /tmp/../etc"]);

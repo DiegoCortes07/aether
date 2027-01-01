@@ -2,7 +2,7 @@
 //! counts; a word inside quotes, a message or a pattern is text. It reads what a model writes in good faith and is no
 //! sandbox: what runs is contained by `verify::exec`.
 use crate::aether::git_tools::read_only_args;
-use crate::assistant::lookups::secretish;
+use crate::assistant::{lookups::secretish, policy};
 
 #[cfg(test)]
 mod tests;
@@ -113,7 +113,7 @@ impl Step {
 
 /// Programs that end a process, and the tools and verbs of Aether that close a terminal.
 const ENDERS: &[&str] = &[
-    "kill", "killall", "pkill", "taskkill", "tskill", "stop-process", "spps", "kill-port", "fkill", "pskill", "pskill64", "xkill", "terminateprocess",
+    "kill", "killall", "pkill", "taskkill", "tskill", "stop-process", "spps", "kill-port", "fkill", "fkill-cli", "pskill", "pskill64", "xkill", "terminateprocess",
     "stop_agent", "delete_agent", "restart_agent", "forget_terminal", "term_kill", "term_forget", "term_restart",
 ];
 const CLOSES: &[&str] = &["stop", "delete", "forget", "close", "restart"];
@@ -122,7 +122,7 @@ const CLOSES: &[&str] = &["stop", "delete", "forget", "close", "restart"];
 const LAUNCHERS: &[(&str, &[&str])] = &[
     ("sudo", &["-u", "-g", "-p", "-h", "-C"]), ("doas", &["-u", "-C"]), ("env", &["-u", "-C"]), ("nohup", &[]), ("time", &["-f", "-o"]),
     ("exec", &["-a"]), ("command", &[]), ("builtin", &[]), ("setsid", &[]), ("nice", &["-n"]), ("stdbuf", &["-i", "-o", "-e"]), ("winpty", &[]),
-    ("xargs", &["-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"]), ("call", &[]), (".", &[]), ("timeout", &["-k", "-s"]),
+    ("xargs", &["-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"]), ("call", &[]), (".", &[]), ("timeout", &["-k", "-s"]), ("shx", &[]),
 ];
 /// Programs that fetch a package and run it, and the word before its name when there is one.
 const PACKAGES: &[(&str, &[&str])] = &[
@@ -142,6 +142,18 @@ const BLOCKS: &[&str] = &["foreach-object", "%", "foreach", "where-object", "whe
 const PLAIN_METHODS: &[&str] = &[
     "tostring", "trim", "trimstart", "trimend", "split", "replace", "substring", "contains", "startswith", "endswith", "tolower", "toupper", "padleft",
     "padright", "indexof", "adddays", "addhours", "addminutes", "gettype", "equals", "join", "format", "isnullorempty", "round", "floor", "ceiling", "max", "min", "abs",
+];
+
+/// Members that do something to each thing of a pipe (`… | % Stop`). Any other that is given nothing is a property.
+const DOES: &[&str] = &[
+    "stop", "start", "restart", "pause", "continue", "close", "dispose", "create", "createtext", "openwrite", "encrypt", "decrypt", "enable", "disable", "remove", "save", "clear", "reset",
+    "install", "uninstall", "reboot", "shutdown",
+];
+/// Options with which a program that looks writes a file, changes the PC or runs another program.
+const ACTS_WITH: &[(&str, &[&str])] = &[
+    ("ipconfig", &["/release", "/release6", "/renew", "/renew6", "/flushdns", "/registerdns", "/setclassid"]), ("sort", &["-o", "--output", "/o", "/output"]), ("tree", &["-o"]), ("rg", &["--pre"]),
+    ("find", &["-fprint", "-fprint0", "-fprintf", "-fls"]), ("date", &["-s", "--set"]), ("ss", &["-K", "--kill"]),
+    ("nvidia-smi", &["-r", "--gpu-reset", "-pm", "-pl", "--power-limit", "-c", "--compute-mode", "-e", "-p", "-ac", "-lgc", "-mig"]),
 ];
 
 /// What looks at the PC or at names, and what picks or orders what another wrote.
@@ -247,6 +259,24 @@ fn is_value(word: &Word) -> bool {
         || text != "." && !text.contains(['/', '\\']) && text.starts_with(['$', '-', '[', '.', ',', '!', '+', '*'])
 }
 
+/// Which argument of a program that fetches packages is the one it runs.
+fn package(step: &Step) -> Option<usize> {
+    let (_, verbs) = PACKAGES.iter().find(|(manager, _)| *manager == step.name)?;
+    let mut at = usize::from(!verbs[0].is_empty());
+    if at == 1 && !verbs.contains(&step.args.first()?.text.as_str()) { return None; }
+    while let Some(word) = step.args.get(at).filter(|w| w.option()) { at += if matches!(word.text.as_str(), "-p" | "--package" | "--from") { 2 } else { 1 }; }
+    (at < step.args.len()).then_some(at)
+}
+
+/// The member that `… | ForEach-Object Delete` calls or shows, and what it is given.
+fn member(step: &Step) -> Option<(String, Vec<&str>)> {
+    if !matches!(step.name.as_str(), "foreach-object" | "%" | "foreach") { return None; }
+    let named = |word: &Word| { let name = word.text.to_lowercase(); name.len() > 3 && "-membername".starts_with(&name) };
+    let mut words = step.args.iter().filter(|w| !named(w) && !w.is("-argumentlist") && !w.is("-args"));
+    let name = words.next().filter(|w| !w.option())?.text.to_lowercase();
+    Some((name, words.map(|w| w.text.as_str()).collect()))
+}
+
 /// A program by its name alone: `C:\tools\Kill.exe` is `kill`.
 pub(super) fn program(text: &str) -> String {
     // What another command answers.
@@ -312,8 +342,8 @@ impl Line {
                         at = after;
                         open.given.get_or_insert_with(String::new).push_str(&body);
                     }
-                    // After a pipe the sentence goes on in the next line.
-                    if !(piped && open.blank()) { end_sentence!(); }
+                    // After a pipe the sentence goes on in the next line, and one that begins with a pipe goes on with the one before.
+                    if power && goes_on(&text[at..]) { open.end_word(); } else if !(piped && open.blank()) { end_sentence!(); }
                 }
                 c if c.is_whitespace() => open.end_word(),
                 '#' if open.word.is_none() => while text.get(at).is_some_and(|c| *c != '\n') { at += 1; },
@@ -376,7 +406,10 @@ impl Line {
                 }
                 '(' => {
                     if let Some(word) = open.word.as_ref().filter(|w| power && !w.quoted).map(|w| w.text.to_lowercase()) {
-                        if let Some((_, method)) = word.rsplit_once(['.', ':']) { self.method(&word, method, away, &mut all); }
+                        if let Some((of, method)) = word.rsplit_once(['.', ':']) {
+                            let given = text[at..].iter().take_while(|c| !matches!(c, ')' | '\n')).collect::<String>();
+                            self.method(of, method, &given, away, [stage.as_slice(), &open.nested].concat(), &mut all);
+                        }
                     }
                     let condition = open.first().is_some_and(|first| BEFORE.contains(&first.as_str()) || shell.names_things(&first) && !piped);
                     open.end_word();
@@ -488,16 +521,20 @@ impl Line {
         at
     }
 
-    /// `.Kill()` ends a process and `[IO.Directory]::Delete()` a folder; of any other only the plain ones are known.
-    fn method(&mut self, word: &str, method: &str, away: bool, all: &mut Vec<usize>) {
+    /// `.Kill()` ends a process and `.Delete($true)` a folder; of any other only the plain ones are known. `of`: what it is
+    /// called on, which `from` gives when it is no name. `given`: its arguments as they stand.
+    fn method(&mut self, of: &str, method: &str, given: &str, away: bool, from: Vec<usize>, all: &mut Vec<usize>) {
         let (name, args) = match method {
-            "kill" | "terminate" | "terminateprocess" => ("stop-process", Vec::new()),
-            "delete" if word.contains("directory") => ("remove-item", vec![Word::bare("-recurse")]),
+            "kill" | "terminate" | "terminateprocess" | "closemainwindow" => ("stop-process", Vec::new()),
+            "delete" => {
+                let whole = of.contains("directory") || given.trim_start().to_lowercase().starts_with("$true") || given.trim() == "1";
+                ("remove-item", whole.then_some("-recurse").into_iter().chain(Some(of).filter(|of| of.starts_with('$'))).map(Word::bare).collect())
+            }
             method if PLAIN_METHODS.contains(&method) => return,
             _ => { self.calls = true; return; }
         };
         self.calls = true;
-        self.steps.push(Step { name: name.into(), args, away, ..Step::default() });
+        self.steps.push(Step { name: name.into(), args, from, away, ..Step::default() });
         all.push(self.steps.len() - 1);
     }
 
@@ -523,7 +560,7 @@ impl Line {
             else { break; }
         }
         // `foreach ($one in Get-ChildItem)`: what gives the values runs too.
-        if shell == Shell::Power && words.len() > 2 && words[0].text.starts_with('$') && !words[1].quoted && words[1].is("in") { words.drain(..2); }
+        let each = (shell == Shell::Power && words.len() > 2 && words[0].text.starts_with('$') && !words[1].quoted && words[1].is("in")).then(|| words.drain(..2).next()).flatten();
         let redirects = !(open.reads.is_empty() && open.writes.is_empty());
         if words.is_empty() && !redirects { return; }
         let first = if words.is_empty() { Word::default() } else { words.remove(0) };
@@ -531,14 +568,24 @@ impl Line {
         let name = if value { String::new() } else { program(&first.text) };
         if value { words.insert(0, first); }
         let made = self.start(Step { name, args: words, reads: open.reads, writes: open.writes, from, away }, shell, open.given);
+        if let Some(one) = each {
+            self.steps.push(Step { name: "=".into(), args: vec![Word::bare(&one.text.to_lowercase())], from: made.clone(), away, ..Step::default() });
+            all.push(self.steps.len() - 1);
+        }
         stage.extend(&made);
         all.extend(made);
     }
 
     /// Adds `step`, or what it starts when starting another program is all it does.
-    fn start(&mut self, step: Step, shell: Shell, given: Option<String>) -> Vec<usize> {
+    fn start(&mut self, mut step: Step, shell: Shell, given: Option<String>) -> Vec<usize> {
         if self.deep >= DEEPEST { return Vec::new(); }
         let name = step.name.clone();
+        if let Some(at) = package(&step) {
+            // `rimraf@5`, `@scope/tool@latest`.
+            let word = &mut step.args[at].text;
+            if let Some(version) = word.char_indices().skip(1).find(|(_, c)| *c == '@').map(|(at, _)| at) { word.truncate(version); }
+            return self.again(step, at, shell, given);
+        }
         let arg = |at: usize| step.args.get(at);
         if let Some((_, valued)) = LAUNCHERS.iter().find(|(launcher, _)| *launcher == name) {
             let mut at = 0;
@@ -546,11 +593,6 @@ impl Line {
             // `timeout 20 npm test`; the one of Windows (`timeout /t 5`) only waits.
             if name == "timeout" { at = if arg(at).is_some_and(|w| w.text.starts_with(|c: char| c.is_ascii_digit())) { at + 1 } else { step.args.len() }; }
             return self.again(step, at, shell, given);
-        }
-        if let Some((_, verbs)) = PACKAGES.iter().find(|(manager, _)| *manager == name) {
-            let mut at = if verbs[0].is_empty() { Some(0) } else { arg(0).filter(|w| verbs.contains(&w.text.as_str())).map(|_| 1) };
-            if let Some(at) = &mut at { while let Some(word) = arg(*at).filter(|w| w.option()) { *at += if matches!(word.text.as_str(), "-p" | "--package" | "--from") { 2 } else { 1 }; } }
-            if let Some(at) = at.filter(|at| *at < step.args.len()) { return self.again(step, at, shell, given); }
         }
         let joined = |from: usize| step.args[from.min(step.args.len())..].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         // A text that is code: read for the shell it goes to, and on which machine.
@@ -623,11 +665,18 @@ impl Line {
                 made.extend(self.add(Step { args: Vec::new(), ..step }));
                 return made;
             }
-            "foreach-object" | "%" if arg(0).is_some_and(|w| !w.quoted && (w.is("kill") || w.is("-membername") && arg(1).is_some_and(|w| w.is("kill")))) => {
-                self.add(Step { name: "stop-process".into(), away: step.away, ..Step::default() });
+            "foreach-object" | "%" | "foreach" => {
+                let Some((member, given)) = member(&step) else { return self.add(step) };
+                if matches!(member.as_str(), "kill" | "terminate" | "closemainwindow" | "delete") { self.method("", &member, &given.join(" "), step.away, step.from.clone(), &mut Vec::new()); }
+                else if DOES.contains(&member.as_str()) || !given.is_empty() && !PLAIN_METHODS.contains(&member.as_str()) { self.calls = true; }
                 None
             }
-            _ => None,
+            _ => {
+                let Some(code) = step.code().map(started_by).filter(|commands| !commands.is_empty()) else { return self.add(step) };
+                let mut made = code.iter().flat_map(|command| self.nested(command, Shell::Posix, step.away, &[])).collect::<Vec<_>>();
+                made.extend(self.add(step));
+                return made;
+            }
         };
         let Some((text, shell, away)) = code else { return self.add(step) };
         let mut made = self.nested(&text, shell, away, &step.from);
@@ -701,7 +750,7 @@ impl Line {
                 // A variable may hold an option that writes.
                 "git" => step.git_words(true).is_some_and(|words| !words.iter().any(|w| w.contains('$')) && (words == ["--version"] || read_only_args(&words[0], &words[1..]).is_ok())),
                 "gh" => github_reads(step),
-                _ => is(step, SHOWS) || is(step, LOOKS) || is(step, PICKS),
+                _ => (is(step, SHOWS) || is(step, LOOKS) || is(step, PICKS)) && !acts(step),
             }
         })
     }
@@ -712,7 +761,7 @@ impl Line {
         !self.calls && !self.encoded && !self.steps.is_empty() && self.steps.iter().all(|step| {
             if step.away { return true; }
             if step.writes_a_file() || step.sets_a_property() { return false; }
-            if step.name.is_empty() || step.name == "=" || [PICKS, LOOKS, OPENS].iter().any(|list| list.contains(&step.name.as_str())) { return true; }
+            if step.name.is_empty() || step.name == "=" || [PICKS, LOOKS, OPENS].iter().any(|list| list.contains(&step.name.as_str())) && !acts(step) { return true; }
             // What carries a command to another machine.
             if matches!(step.name.as_str(), "ssh" | "plink") || step.name == "gcloud" && step.has(&["ssh"]) { return true; }
             if step.name == "gh" { return !github_touches_files(step); }
@@ -746,6 +795,12 @@ impl Line {
     }
 }
 
+/// It looks as a rule, but not the way it is called here.
+fn acts(step: &Step) -> bool {
+    let with = |option: &str| step.args.iter().any(|w| w.is(option) || w.text.split_once('=').is_some_and(|(name, _)| name.eq_ignore_ascii_case(option)));
+    ACTS_WITH.iter().any(|(name, options)| step.name == *name && options.iter().any(|option| with(option))) || step.name == "uniq" && step.args.iter().filter(|w| !w.option()).count() > 1
+}
+
 /// An absolute path as it stands on this PC, with the user's own folder in the place of its names.
 fn absolute(text: &str) -> Option<String> {
     for name in ["~", "$HOME", "${HOME}", "$env:USERPROFILE", "${env:USERPROFILE}", "%USERPROFILE%"] {
@@ -755,6 +810,33 @@ fn absolute(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let drive = b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && matches!(b[2], b'/' | b'\\');
     (drive || cfg!(unix) && text.starts_with('/') && text.len() > 1).then(|| text.to_owned())
+}
+
+/// The next line that says something begins with a pipe.
+fn goes_on(mut text: &[char]) -> bool {
+    loop {
+        text = &text[text.iter().take_while(|c| c.is_whitespace()).count()..];
+        if text.first() != Some(&'#') { return text.first() == Some(&'|') && text.get(1) != Some(&'|'); }
+        text = &text[text.iter().take_while(|c| **c != '\n').count()..];
+    }
+}
+
+/// The commands that the code of an interpreter starts, as texts in quotes: `'git status'`, `['git', 'status']`.
+fn started_by(code: &str) -> Vec<String> {
+    if !(policy::runs_text(code) || code.contains("subprocess") || code.contains("child_process")) { return Vec::new(); }
+    let (mut found, mut rest, mut first) = (Vec::<String>::new(), code, true);
+    while let Some(from) = rest.find(['\'', '"', '`']) {
+        let inside = &rest[from + 1..];
+        let Some(to) = inside.find(&rest[from..=from]) else { break };
+        let (between, text) = (&rest[..from], &inside[..to]);
+        match found.last_mut().filter(|_| !first && between.contains(',') && between.chars().all(|c| matches!(c, ',' | '[' | ' '))) {
+            Some(command) => { command.push(' '); command.push_str(text); }
+            None => found.push(text.to_owned()),
+        }
+        (rest, first) = (&inside[to + 1..], false);
+    }
+    found.retain(|command| command.trim().contains(' '));
+    found
 }
 
 /// The lines of a `<<` text, up to the one that is `end` alone, and where they stop.

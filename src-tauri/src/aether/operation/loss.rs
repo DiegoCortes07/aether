@@ -60,7 +60,7 @@ impl Asked {
 
 /// Folders that a build or an install makes again.
 const REBUILT: &[&str] = &["node_modules", "target", "dist", "build", ".next", "__pycache__", "coverage"];
-const DELETERS: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "ri", "remove-item", "rimraf"];
+const DELETERS: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "ri", "remove-item", "rimraf", "del-cli"];
 const LISTS: &[&str] = &["get-childitem", "gci", "ls", "dir", "get-item", "gi", "find"];
 const DATABASES: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "mongosh", "mongo", "redis-cli", "clickhouse-client"];
 const EMPTIES: &[&str] = &["drop table", "drop database", "drop schema", "truncate table", "truncate ", "dropdatabase(", "flushall", "flushdb"];
@@ -183,7 +183,10 @@ fn of_program(line: &Line, step: &Step) -> Vec<Loss> {
         "aws" if step.args.iter().any(|w| w.text.starts_with("delete-") || w.text.starts_with("terminate-") || w.text == "rb") || step.has(&["rm"]) && step.has(&["--recursive"]) => one(What::Elsewhere, last()),
         "terraform" | "tofu" if step.has(&["destroy"]) => one(What::Elsewhere, ""),
         "docker" | "podman" if step.has(&["volume"]) && (step.has(&["rm"]) || step.has(&["prune"])) || step.has(&["prune"]) && step.has(&["--volumes"]) => one(What::Elsewhere, last()),
-        _ => step.code().and_then(|code| ["rmSync(", "rmdirSync(", "rmtree(", "fs.rm(", "rm_rf("].iter().find_map(|call| code.split_once(call))).map(|(_, rest)| {
+        _ => step.code().and_then(|code| {
+            let whole: &[&str] = if code.contains("recursive") { &["rmtree(", "rm_rf(", "rmSync(", "rmdirSync(", ".rm(", ".rmdir("] } else { &["rmtree(", "rm_rf("] };
+            whole.iter().find_map(|call| code.split_once(call))
+        }).map(|(_, rest)| {
             let target = rest.trim_start().strip_prefix(['\'', '"', '`']).and_then(|rest| rest.split(['\'', '"', '`']).next()).unwrap_or_default();
             Loss::new(What::Folder, target)
         }).filter(|loss| !rebuilt(&loss.target)).into_iter().collect(),
@@ -201,9 +204,11 @@ pub(super) fn reaching(line: &Line, step: &Step) -> Vec<usize> {
 
 /// What a deleter names: its paths, or those of the list that reaches it. Only a whole folder is a loss here.
 fn deleted(line: &Line, step: &Step) -> Vec<Loss> {
+    if step.args.iter().any(|w| matches!(w.text.to_ascii_lowercase().as_str(), "-whatif" | "-whatif:$true")) { return Vec::new(); }
     let deep = |step: &Step| step.args.iter().any(|w| {
         let lower = w.text.to_ascii_lowercase();
-        lower == "--recursive" || lower == "/s" || lower.len() > 1 && "-recurse".starts_with(lower.as_str())
+        let lower = lower.strip_suffix(":$true").unwrap_or(&lower);
+        lower == "--recursive" || lower == "/s" || lower.len() > 1 && "-recurse".starts_with(lower)
             || lower.len() <= 5 && lower.starts_with('-') && lower.contains('r') && lower[1..].bytes().all(|b| b"rfvid".contains(&b))
     });
     let names = |step: &Step| {
@@ -216,13 +221,22 @@ fn deleted(line: &Line, step: &Step) -> Vec<Loss> {
         }
         found
     };
-    let lists = reaching(line, step).into_iter().map(|at| &line.steps[at]).filter(|from| LISTS.contains(&from.name.as_str())).collect::<Vec<_>>();
+    let from = reaching(line, step);
     let mut targets = names(step);
     // `$_` is what the list gives.
     targets.retain(|t| !t.starts_with("$_") && !t.to_ascii_lowercase().starts_with("$psitem"));
+    // So is the variable that holds it: `foreach ($f in …)`, `$todo | Remove-Item`.
+    let variable = |text: &str| text.starts_with('$').then(|| text.split(['.', '[']).next().unwrap_or(text).to_lowercase());
+    let given = if targets.is_empty() { from.iter().filter(|at| line.steps[**at].name.is_empty()).flat_map(|at| names(&line.steps[*at])).collect() } else { targets.clone() };
+    let held = given.iter().filter_map(|t| variable(t)).filter_map(|name| {
+        let set = line.steps.iter().filter(|s| s.name == "=" && s.args.first().is_some_and(|w| w.text == name)).flat_map(|s| reaching(line, s)).collect::<Vec<_>>();
+        set.iter().any(|at| LISTS.contains(&line.steps[*at].name.as_str())).then_some((name, set))
+    }).collect::<Vec<_>>();
+    targets.retain(|t| !held.iter().any(|(name, _)| variable(t).as_ref() == Some(name)));
+    let lists = from.iter().chain(held.iter().flat_map(|(_, set)| set)).map(|at| &line.steps[*at]).filter(|from| LISTS.contains(&from.name.as_str())).collect::<Vec<_>>();
     let listed = targets.is_empty();
     if listed { targets = lists.iter().flat_map(|list| names(list)).collect(); }
-    let recursive = step.name == "rimraf" || deep(step) || lists.iter().any(|list| list.name == "find" || deep(list));
+    let recursive = matches!(step.name.as_str(), "rimraf" | "del-cli") || deep(step) || lists.iter().any(|list| list.name == "find" || deep(list));
     if !recursive { targets.retain(|t| matches!(t.rsplit(['/', '\\']).next(), Some("*" | "*.*"))); if targets.is_empty() { return Vec::new(); } }
     if targets.is_empty() { return vec![Loss::new(What::Folder, "")]; }
     // A list narrowed to what is rebuilt (`-Filter node_modules`) deletes only that.

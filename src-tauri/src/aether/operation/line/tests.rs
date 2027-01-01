@@ -23,7 +23,7 @@ fn a_program_is_what_stands_where_a_program_stands() {
         ("npx playwright install", vec!["playwright"]),
         ("Start-Process notepad -ArgumentList a.txt", vec!["notepad"]), ("Start-Process https://example.com/a", vec!["open"]), ("start informe.pdf", vec!["open"]),
         ("git commit -m \"quita el kill; rm -rf viejo\"", vec!["git"]),
-        ("Get-ChildItem |\n  Measure-Object", vec!["get-childitem", "measure-object"]),
+        ("Get-ChildItem |\n  Measure-Object", vec!["get-childitem", "measure-object"]), ("Get-ChildItem\n  # los grandes\n  | Measure-Object", vec!["get-childitem", "measure-object"]),
         ("cargo build `\n  --release", vec!["cargo"]),
     ] { assert_eq!(names(&power(command)), expected, "{command}"); }
     for (command, expected) in [
@@ -34,7 +34,7 @@ fn a_program_is_what_stands_where_a_program_stands() {
         ("bash -c 'ls && pwd'", vec!["ls", "pwd"]),
         ("cat > notes.md <<'EOF'\nkill -9 1\nEOF\ngit status", vec!["cat", "git"]),
         ("ls `git rev-parse --show-toplevel`", vec!["git", "ls"]),
-        ("find . -name '*.log' -exec grep error {} \\;", vec!["grep", "find"]),
+        ("find . -name '*.log' -exec grep error {} \\;", vec!["grep", "find"]), ("npx -y @scope/prettier@3 .", vec!["prettier"]), ("npx shx rm -rf dist", vec!["rm"]),
         ("echo $((1+2))", vec!["echo"]),
         ("{ echo a; echo b; } > out.txt", vec!["echo", "echo"]),
         ("timeout 20 npm test", vec!["npm"]),
@@ -58,7 +58,8 @@ fn what_ends_a_process_is_known_by_its_program_and_not_by_a_word_in_a_text() {
         "& 'C:\\Windows\\System32\\taskkill.exe' /PID 42", "git status; kill 42", "$p = Get-Process node; $p | Stop-Process -Force", "npx kill-port 3000",
         "wmic process where name='node.exe' delete", "wsl kill -9 42", "aether stop demo", "stop_agent demo", "powershell -Command \"Stop-Process -Id 42\"",
         "Start-Process taskkill -ArgumentList '/PID','42'", "node -e \"process.kill(42)\"", "Invoke-CimMethod -Query \"select * from Win32_Process\" -MethodName Terminate",
-        "if ($true) { kill 42 }", "iex 'kill 42'",
+        "if ($true) { kill 42 }", "iex 'kill 42'", "Get-Process node | foreach Kill", "Get-Process node | % -MemberName Kill", "Get-Process node | % CloseMainWindow", "(Get-Process node).CloseMainWindow()",
+        "Get-CimInstance Win32_Process | % Terminate", "npx kill-port@latest 3000", "npx fkill-cli node", "python -c \"import os; os.system('kill 42')\"",
     ] { assert!(power(command).ends_processes(), "{command}"); }
     for command in ["kill -9 42", "sudo pkill node", "fuser -k 3000/tcp", "lsof -ti:3000 | xargs kill -9", "kill $(lsof -ti:3000)", "sh -c 'killall node'", "nohup kill 42 &"] {
         assert!(posix(command).ends_processes(), "{command}");
@@ -90,17 +91,18 @@ fn what_only_looks_is_known_wherever_it_looks() {
         "Get-Content README.md -TotalCount 20", "gh run list --limit 5", "gh pr view 12 --json state", "git diff | Select-String TODO", "Get-Service | Where-Object { $_.Status -eq 'Running' }",
         "$x = 3; Write-Output $x", "netstat -ano 2>$null", "Get-Date", "if (Test-Path dist) { 'existe' } else { 'no existe' }",
         "Get-ChildItem C:\\Users", "Get-Content ..\\otro\\notas.md", "ls ~", "Get-Content $env:USERPROFILE\\notas.txt", "type C:\\temp\\x.log",
-        "git --version", "git --no-pager log -3", "git -C C:\\otro status --short", "Get-ChildItem .ssh",
+        "git --version", "git --no-pager log -3", "git -C C:\\otro status --short", "Get-ChildItem .ssh", "Get-ChildItem | % Name", "Get-ChildItem | ForEach-Object -MemberName FullName", "'a b' | % Split ' '", "ipconfig /all",
     ] { assert!(power(command).only_looks(), "{command}"); }
     for command in [
         "Get-Process > lista.txt", "Get-Content .env", "cat .ssh/id_rsa", "Remove-Item x", "git fetch", "npm test", "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
         "Get-ChildItem | % { $_.Delete() }", "gh pr merge 12", "gh release create v1", "iex (Get-Content x.ps1)", "powershell -EncodedCommand aGk=", "curl https://example.com",
         "git log --output=x", "git show HEAD:..\\x", "ssh host ls", "& $programa", "git log $opciones", "git -C C:\\otro commit -m x", "git -C",
         "$f = Get-Item a.txt; $f.IsReadOnly = $false", "Get-ChildItem .ssh | Get-Content", "$x = '.env'; Get-Content $x",
+        "Get-ChildItem *.log | % Delete", "Get-ChildItem *.log | foreach Delete", "Get-Service x | % Stop", "Get-ChildItem | % CopyTo C:\\x", "ipconfig /flushdns", "sort.exe /o a.txt b.txt", "rg --pre=cat x", "nvidia-smi --gpu-reset",
         r"Get-ChildItem \\servidor\carpeta", "Get-Process -ComputerName otro", "tasklist /s otro",
     ] { assert!(!power(command).only_looks(), "{command}"); }
     for command in ["ps aux | grep node | head -5", "cat /etc/hosts"] { assert!(posix(command).only_looks(), "{command}"); }
-    assert!(!posix("find . -name '*.log' -delete").only_looks());
+    for command in ["find . -name '*.log' -delete", "find . -fprint a.txt", "sort -o a.txt b.txt", "uniq a.txt b.txt", "date -s 2020-01-01"] { assert!(!posix(command).only_looks(), "{command}"); }
 }
 
 #[test]
@@ -111,7 +113,7 @@ fn beside_an_agent_at_work_only_what_touches_neither_its_files_nor_its_index_pas
     ] { assert!(power(command).spares_the_folder(), "{command}"); }
     for command in [
         "git checkout main", "git pull", "git merge x", "git add .", "git commit -m x", "git reset", "git stash", "npm install", "git fetch > x.txt", "git worktree remove ../x",
-        "gh pr checkout 12", "gh repo sync", "git fetch; npm test", "gh pr merge 12 --delete-branch", "Set-Content a.txt b", "cargo build", "$f = Get-Item a.txt; $f.Attributes = 'Hidden'",
+        "gh pr checkout 12", "gh repo sync", "git log --oneline | sort -o a.txt", "git fetch; npm test", "gh pr merge 12 --delete-branch", "Set-Content a.txt b", "cargo build", "$f = Get-Item a.txt; $f.Attributes = 'Hidden'",
     ] { assert!(!power(command).spares_the_folder(), "{command}"); }
 }
 
