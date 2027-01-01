@@ -1030,7 +1030,8 @@ fn turn_catalog_removes_only_policy_lines_already_in_every_engine_system() {
         let full = native_tools::tools_for(plan, extra);
         let turn = super::TurnTools::catalog(plan, extra, None, vec![]);
         let full_bytes = serde_json::to_vec(&full).unwrap().len();
-        let turn_bytes = serde_json::to_vec(&turn).unwrap().len();
+        // The way to the tools a turn does not list is only in the turns.
+        let turn_bytes = serde_json::to_vec(&turn.iter().filter(|t| t["name"] != super::more_tools::NAME).collect::<Vec<_>>()).unwrap().len();
         let mut desc_saved: isize = 0;
         for original in &full {
             let name = original["name"].as_str().unwrap();

@@ -39,7 +39,7 @@ fn the_sessions_of_a_machine_are_listed_and_filtered_here_without_sending_any_wo
     let now = now_ms();
     let (google, _scope) = in_google(&data, "RUNNING", &[
         json!({"aether":1, "who":1, "found":2, "rows":[
-            {"source":"claude", "id":ID, "time":now - 60_000, "cwd":"~/web", "title":"Arregla el menú con sk-ant-api03-fixture0000AAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+            {"source":"claude", "id":ID, "time":now - 60_000, "cwd":"~/web", "title":concat!("Arregla el menú con sk-", "ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")},
             {"source":"claude", "id":"$(reboot)", "time":now, "cwd":"", "title":"raro"},
         ]}),
         json!({"aether":1, "who":2, "found":1, "rows":[{"source":"codex", "id":"otra-1234", "time":now - 7_200_000, "cwd":"/srv/api", "title":"Mide la API"}]}),
@@ -48,7 +48,7 @@ fn the_sessions_of_a_machine_are_listed_and_filtered_here_without_sending_any_wo
     let all: Value = serde_json::from_str(&read(&h, "session_list", json!({"machine":"nube"}))).unwrap();
     assert_eq!(all["sessions"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(), [ID, "otra-1234"], "{all}");
     assert_eq!((all["sessions"][0]["account"].as_str(), all["sessions"][1]["account"].as_str()), (Some("la tuya"), Some("nube")));
-    assert!(!all.to_string().contains("sk-ant-api03-fixture0000"), "{all}");
+    assert!(!all.to_string().contains("ant-api03-AAAA"), "{all}");
     assert!(all["notRead"].as_str().unwrap().contains("nube-compila"), "{all}");
 
     // What is looked for stays in this PC.

@@ -102,7 +102,8 @@ fn each_use_keeps_its_own_copy_and_sweeps_only_that_one() {
     let old = fake_exe(&dir, b"old build");
     let (observer, orders) = (ensure_copy(&old, &root).unwrap(), ensure_orders_copy(&old, &root).unwrap());
     assert_ne!(observer, orders);
-    assert!(exe_name(&orders).starts_with("agent-radar-orders-") && !is_copy_name(&exe_name(&orders)));
+    let name = orders.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("agent-radar-orders-") && !is_copy_name(&name), "{name}");
     let new = fake_exe(&dir, b"a newer build");
     let newer = ensure_orders_copy(&new, &root).unwrap();
     assert!(newer.is_file() && !orders.exists() && observer.is_file());

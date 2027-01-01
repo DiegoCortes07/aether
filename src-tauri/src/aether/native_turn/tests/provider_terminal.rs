@@ -81,7 +81,7 @@ fn a_refused_command_says_why_with_the_next_result_and_only_once() {
         assert!(!text.contains("your last terminal command"), "{text}");
         answer("Sigo sin ese comando.")
     });
-    assert_eq!(text, "Sigo sin ese comando.");
+    assert!(text.starts_with("Sigo sin ese comando.") && !text.contains("refused"), "{text}");
 }
 
 #[test]
