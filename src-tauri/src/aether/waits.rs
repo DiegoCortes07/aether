@@ -189,6 +189,8 @@ pub(super) struct State {
     unread_from: AtomicI64,
     /// What the model waits for by itself (`wait_for`).
     waits: Mutex<Vec<Weak<wait_for::Wait>>>,
+    /// This engine carries orders in a process of its own: it has no chat where anything could be told.
+    apart: AtomicBool,
 }
 
 thread_local! {
@@ -495,6 +497,15 @@ impl Aether {
     /// the line, and the model reads it with the user's next message.
     pub(super) fn goes_on_alone(&self) -> bool { self.console_events.lock().unwrap().is_some() }
 
+    /// Carries orders from here on, in a process with no window: its own threads may reach it, and nothing of what it does is
+    /// told in a chat nor takes the place of what the window looks after. Instead of `attach`.
+    pub(crate) fn work_apart(self: &std::sync::Arc<Self>) {
+        let _ = self.me.set(std::sync::Arc::downgrade(self));
+        self.waits.apart.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn works_apart(&self) -> bool { self.waits.apart.load(Ordering::SeqCst) }
+
     /// Whether something will bring this conversation back without the user: what the model says about coming back is true
     /// then. What the user asked to be told of counts too (`attention::goals`), and so does an integration taken over from a
     /// window that closed: the open chat is where its news go.
@@ -546,6 +557,7 @@ impl Aether {
     /// something else in the chat already shows how it ended.
     pub(super) fn tell(engine: &Weak<Aether>, sink: Option<&EventSink>, memory: Option<&Memory>, origin: &Origin, text: String, output: Option<&str>) {
         let aether = engine.upgrade();
+        if aether.as_ref().is_some_and(|aether| aether.works_apart()) { return; }
         let home = aether.as_ref().map_or_else(|| origin.conversation.clone(), |aether| aether.waits.home(origin));
         if let Some(memory) = memory { let _ = record_turn(memory, home.as_ref(), "aether", &text, crate::collector::now_ms()); }
         if let Some(sink) = sink { Aether::emit_background_notice(engine, sink, home.as_deref(), text.clone()); }

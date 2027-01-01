@@ -42,16 +42,16 @@ const JOBS_LEFT: &str = "Se cerró Aether con trabajo en marcha y dejé de esper
 
 /// Whom a wait looks at. A terminal may change of session, and a session may have no terminal here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Agent {
-    hosted: Option<String>,
-    session: Option<String>,
+pub(in crate::aether) struct Agent {
+    pub(in crate::aether) hosted: Option<String>,
+    pub(in crate::aether) session: Option<String>,
     /// How the chat names it: «Claude Code en proyecto».
     label: String,
 }
 
 /// What ends a wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum News {
+pub(in crate::aether) enum News {
     /// Its turn closed: whether on a question, and what it left running.
     Rested { asks: bool, left: left_running::Waits },
     /// It called a tool that asks the user, and waits in its terminal.
@@ -81,7 +81,7 @@ pub(super) struct Wait {
 }
 
 /// What a wait has seen of the agent it looks at.
-struct Look {
+pub(in crate::aether) struct Look {
     agent: Agent,
     began: u64,
     settle: Settle,
@@ -93,7 +93,7 @@ struct Look {
 
 impl Agent {
     /// The agent of the terminal `hosted`.
-    fn in_terminal(list: &[SessionInfo], hosted: &str) -> Option<Self> {
+    pub(in crate::aether) fn in_terminal(list: &[SessionInfo], hosted: &str) -> Option<Self> {
         let target = targets(list).into_iter().find(|target| target.hosted_id == hosted)?;
         let session = list.iter().find(|terminal| terminal.id == hosted).and_then(session_in);
         Some(Self { hosted: Some(target.hosted_id), session, label: label(&target.agent, &target.cwd) })
@@ -124,7 +124,7 @@ impl Agent {
 }
 
 /// The session a terminal runs now: a console may have had several.
-fn session_in(terminal: &SessionInfo) -> Option<String> {
+pub(in crate::aether) fn session_in(terminal: &SessionInfo) -> Option<String> {
     let session = if terminal.program == PROGRAM_SHELL {
         terminal.agents.iter().rev().find(|run| run.running())?.session_id.clone()
     } else {
@@ -186,13 +186,13 @@ impl News {
 }
 
 impl Look {
-    fn new(agent: Agent, settle: Settle, began: u64) -> Self {
+    pub(in crate::aether) fn new(agent: Agent, settle: Settle, began: u64) -> Self {
         Self { agent, began, settle, terminal: Watch::new(began, Settle { max_ms: u64::MAX, ..settle }), closed: None }
     }
 
     /// What `events` and the terminals (`None` when they cannot be read now) say of the agent since `since`. A session is
     /// heard once it is quiet: its last words may still be on their way.
-    fn news(&mut self, since: u64, terminals: Option<&[SessionInfo]>, events: &[AgentEvent], now: u64) -> Option<News> {
+    pub(in crate::aether) fn news(&mut self, since: u64, terminals: Option<&[SessionInfo]>, events: &[AgentEvent], now: u64) -> Option<News> {
         let Settle { active_ms, idle_ms, .. } = self.settle;
         let place = self.agent.hosted.as_deref().zip(terminals);
         let terminal = place.and_then(|(id, list)| list.iter().find(|terminal| terminal.id == id));
@@ -259,7 +259,7 @@ fn worked(events: &[AgentEvent], session: &str) -> u64 {
 }
 
 /// The agent's last words since `since`, masked. A turn may carry its answer in its own end.
-fn said(events: &[AgentEvent], session: &str, since: u64) -> Option<String> {
+pub(in crate::aether) fn said(events: &[AgentEvent], session: &str, since: u64) -> Option<String> {
     let (_, last) = events.iter()
         .filter(|e| e.session_id == session && e.actor_id.is_none() && e.ts >= since && matches!(e.kind, Kind::Message | Kind::TurnEnd))
         .filter_map(|e| Some((e.ts, e.text.as_deref().map(str::trim).filter(|text| !text.is_empty())?)))
@@ -276,13 +276,13 @@ fn both_ends(text: &str, max: usize) -> String {
 }
 
 /// The terminals, when the host answers: one that misses its probe looks like one without any.
-fn terminals(aether: &Aether) -> Option<Vec<SessionInfo>> {
+pub(in crate::aether) fn terminals(aether: &Aether) -> Option<Vec<SessionInfo>> {
     let (list, connected) = aether.assistant.terminals()?.list_observed().ok()?;
     (connected != Some(false)).then_some(list)
 }
 
 /// What the terminal of an agent shows, masked, for one whose words nobody records.
-fn screen(aether: &Aether, hosted: &str) -> Option<String> {
+pub(in crate::aether) fn screen(aether: &Aether, hosted: &str) -> Option<String> {
     let host = aether.assistant.terminals()?;
     let rows = host.screen(hosted).or_else(|_| host.tail(hosted, SCREEN_ROWS)).ok()?;
     let mut rows: Vec<String> = redact(&rows.join("\n")).lines().filter(|row| !row.trim().is_empty())

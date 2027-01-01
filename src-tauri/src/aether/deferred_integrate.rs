@@ -1195,6 +1195,8 @@ impl Aether {
 
     /// Advances everything that waits for a mission to settle. Must never be called while holding `self.turn`.
     pub(in crate::aether) fn scheduled_tick(&self) {
+        // What waits in the window is looked after there.
+        if self.works_apart() { return; }
         // C4: the pipelines advance on the same settle signal, whether or not an integration waits.
         self.pipeline_tick();
         self.workbench_tick();
