@@ -29,6 +29,7 @@ Con una máquina [preparada](vm-installer.md), describe el resultado que quieres
 | Ver lo enviado desde todos los proyectos, con sus fechas | «¿qué he mandado a la nube esta semana?» ([qué cuenta](../aether-equipo.md#todo-lo-enviado-a-la-nube)) |
 | Leer las sesiones de tus agentes en la VM | «¿qué sesiones hay en mi VM?» ([cómo funciona](../aether-equipo.md#las-sesiones-de-tus-máquinas)) |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
+| Traer ahora los cambios de un agente que sigue en uso, también los no confirmados | «trae ahora los cambios del agente de la nube 1234abcd» (sin cerrar la terminal) |
 | Ver qué quedó en este PC sin reconectar | «¿Qué trabajos de la VM tengo en este PC?» y luego «¿Dónde están los archivos de la VM 1234abcd?» |
 | Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |
 | Abrir de nuevo una terminal | «abre la terminal del agente de la nube», o menciona el id del encargo |
@@ -135,9 +136,19 @@ Mientras trabaja, la terminal muestra su actividad. Ctrl+C cierra esa vista, no 
 
 Si se pierde la conexión, verás «Sin contacto» y la hora. Las teclas no se guardan para enviarlas después. Cuando vuelva la red, se recupera la terminal con su salida reciente. Usa **Ctrl+]** para volver al radar sin cerrar la sesión. Para cambiar entre pestañas locales y remotas, pulsa **Ctrl+B** y después **n** (siguiente) o **p** (anterior). Si cerraste Aether, vuelve a **n → Nube** o pide al chat que abra la terminal. El límite de tiempo original sigue vigente, incluso si el agente ya había terminado.
 
-Sal del agente para traer los cambios. Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
+Sal del agente para traer los cambios automáticamente, o pídelos tú cuando quieras sin salir (véase [Traer cambios sin cerrar al agente](#traer-cambios-sin-cerrar-al-agente)). Si ya hubo una entrega y su rama sigue en el mismo commit con la carpeta limpia, se añade otro commit allí. Si alguien la movió o hay archivos locales, se usa otra rama. Si Aether estaba cerrado, pide el resultado de la nube al volver.
 
 Una versión anterior del nodo permite seguir trabajando sin esta vista. Para activarla, actualiza la VM con el [instalador](vm-installer.md) antes del siguiente encargo. No hace falta cerrar las terminales abiertas de una versión anterior de Aether. Si la terminal no puede abrirse, el chat te dice el motivo.
+
+## Traer cambios sin cerrar al agente
+
+Cuando lo decidas, pide en el chat los cambios de un agente que sigue trabajando o cuya terminal está abierta (por ejemplo «trae ahora los cambios del agente de la nube 1234abcd»). Es la misma orden `result` de la herramienta `cloud_machine`: no hay otra acción ni tecla. Aether pide al nodo una copia del momento, incluidos los cambios sin commit. Si hay cambios con respecto a la base, los deja en una rama y una carpeta nuevas, sin unir a nada. Para revisarlos, usa la orden `/diff` que aparece en la respuesta.
+
+- No cierra la terminal ni interrumpe al agente, y no cuenta como final del encargo ni como visita: no escribe los recibos de visita ni del resultado final, de modo que la entrega automática al salir sigue ocurriendo después.
+- Cada petición toma una copia nueva. Si el agente modifica archivos durante la captura, el nodo puede rechazarla. Vuelve a pedirla cuando los archivos estén estables.
+- Solo se atiende a un agente aprobado por chat para ese proyecto y con terminal autorizada en una máquina activa: no se amplían permisos, y un encargo parado, cerrado o manual no se trae así. Se aplican las mismas comprobaciones del resultado: identidad, huella de cada bloque, cuarentena y listas de secretos.
+- Solo se pide cuando tú lo pides. El estado, el aviso de una terminal que se cierra y los seguimientos automáticos nunca solicitan esta copia.
+- Necesita un nodo que ofrezca [`agent_snapshot`](agent-result.md#instantánea-de-un-agente-en-uso). Si el nodo es anterior, actualiza la VM con el [instalador](vm-installer.md) y repite la orden. Si el permiso caducó, la captura no está disponible.
 
 ## Al terminar
 

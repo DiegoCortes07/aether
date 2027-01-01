@@ -111,6 +111,20 @@ pub(super) fn result_target(r: &Record) -> Result<Target, String> {
     Ok(target)
 }
 
+/// The approved destination of an agent whose workspace is still in use: it is running, or it ended well and was
+/// reopened in a terminal. Cancelled, stopped or closed jobs have nothing to pick up; the node still decides its own state.
+pub(super) fn live_target(r: &Record) -> Result<Target, String> {
+    let open = match r.phase {
+        Phase::Active => true,
+        Phase::Ended => r.outcome == Some(Outcome::Passed),
+        _ => false,
+    };
+    if r.agent().is_none() || !open || r.stop_requested || super::loss::closed_by_user(r) {
+        return Err("solo se traen cambios en uso de un agente activo o de una terminal abierta".into());
+    }
+    if r.phase == Phase::Ended { result_target(r) } else { bound_target(r) }
+}
+
 /// Atomic no-second-successor guard called by the claim transaction after the
 /// current destination has been re-bound and reserved.
 pub(super) fn reserve_successor(db: &rusqlite::Connection, r: &Record) -> Result<(), String> {
@@ -481,6 +495,7 @@ pub(super) enum Query<'a> {
     Visit,
     /// The last words of an agent that stopped, however it ended.
     Answer,
+    /// `Kind::Snapshot` needs its nonce (and the open visit, if any) added by whoever sends it: see `auto::deliver`.
     Offer(results::Kind),
     Chunk { kind: results::Kind, digest: &'a str, offset: u64 },
 }
@@ -492,7 +507,16 @@ pub(super) fn query(
     static RID: AtomicU64 = AtomicU64::new(1);
     db.writable()?;
     let current = db.lookup(&r.plan.run.project, r.id())?;
-    if current.revision != r.revision || current.digest != r.digest { return Err(INVALID.into()); }
+    // Following a live agent updates its local revision even while a pack is in flight.
+    // Only that read may span progress updates: keep the approved plan and phase pinned,
+    // and re-check the latest stop flag, authority and machine for every chunk below.
+    let following = matches!(&action, Query::Offer(results::Kind::Snapshot)
+        | Query::Chunk { kind: results::Kind::Snapshot, .. })
+        && r.phase == Phase::Active && current.phase == Phase::Active
+        && current.revision > r.revision && current.handle == r.handle;
+    if current.digest != r.digest || (current.revision != r.revision && !following) {
+        return Err(INVALID.into());
+    }
     if super::loss::closed_by_user(&current) {
         return Err("El seguimiento se cerró localmente. No se contactó al equipo.".into());
     }
@@ -517,11 +541,13 @@ pub(super) fn query(
         Query::Offer(kind) => body["op"] = json!(match kind {
             results::Kind::Completed => "agent_result",
             results::Kind::Checkpoint => "agent_checkpoint",
+            results::Kind::Snapshot => "agent_snapshot",
         }),
         Query::Chunk { kind, digest, offset } => {
             body["op"] = json!(match kind {
                 results::Kind::Completed => "agent_recv",
                 results::Kind::Checkpoint => "agent_checkpoint_recv",
+                results::Kind::Snapshot => "agent_snapshot_recv",
             });
             body["sha256"] = json!(digest);
             body["offset"] = json!(offset);

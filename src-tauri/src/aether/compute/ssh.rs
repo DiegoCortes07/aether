@@ -275,7 +275,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     // Explicit sealing can include a cold checkout and a bounded Git pack.
     // Normal status and individual chunks retain their short deadline.
     let deadline = Instant::now() + match op {
-        "agent_result" | "agent_suspend" => Duration::from_secs(540),
+        "agent_result" | "agent_snapshot" | "agent_suspend" => Duration::from_secs(540),
         "preflight" | "agent_preflight" => Duration::from_secs(90),
         _ => TIMEOUT,
     };
@@ -310,6 +310,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
     if body.get("v").and_then(Value::as_u64)!=Some(1) || !matches!(op,
         "hello" | "probe" | "preflight" | "start" | "status" | "cancel" | "recv" | "storage" | "log" | "put"
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
+        | "agent_snapshot" | "agent_snapshot_recv"
         | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "sources" | "usage"
     ) {
         return Err("request must be an aether-node v1 operation".into());
@@ -463,6 +464,19 @@ mod tests {
         }
         for op in ["agent_storage", "cleanup", "storage_delete", "preflight_agent"] {
             assert!(validate_request(&json!({"v":1,"op":op,"rid":2})).is_err());
+        }
+    }
+
+    #[test]
+    fn live_pickup_requires_a_paired_active_machine_and_valid_wire_operations() {
+        for op in ["agent_snapshot", "agent_snapshot_recv"] {
+            assert!(validate_request(&json!({"v":1,"op":op,"rid":7})).is_ok());
+            let mut machine = pinned_machine("builder", IDENTITY);
+            assert!(safe_machine(&machine, op).is_ok());
+            for state in ["pairing", "paused", "blocked"] {
+                machine.state = state.into();
+                assert!(safe_machine(&machine, op).is_err());
+            }
         }
     }
 

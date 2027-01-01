@@ -3,7 +3,7 @@
 //! checkout built from the separately approved local source repository.
 
 #[cfg(test)]
-mod tests;
+pub(in crate::agent) mod tests;
 
 use super::{AgentNode, StatusRecord};
 use aether_run::{agent::AgentSpec, bundle::{self, Bundle, CHUNK_BYTES, MAX_BYTES}, sha256};
@@ -48,7 +48,9 @@ pub(super) fn offer_visit(node: &AgentNode, run: &str, attempt: u32, epoch: u64,
     freeze(node, &spec, spec_sha, Seal::Completed(status.visit))
 }
 
-pub(super) enum Seal { Completed(u64), Quota }
+/// `Snapshot` is a copy taken while the agent may still be working; it lives under its
+/// own client nonce and never occupies the folder of a final result or visit receipt.
+pub(super) enum Seal { Completed(u64), Quota, Snapshot(String) }
 
 impl Seal {
     fn folder(&self) -> String {
@@ -56,14 +58,23 @@ impl Seal {
             Self::Completed(0) => "result".into(),
             Self::Completed(n) => format!("result-{n}"),
             Self::Quota => "checkpoint".into(),
+            Self::Snapshot(nonce) => format!("snapshots/{nonce}"),
         }
     }
 }
 
 /// Caller checked the corresponding status and holds the agent seal lock, not
-/// the service lock. Only successful results may reuse a previously published
-/// directory here. A checkpoint is readable only after a durable suspension.
+/// the service lock. Only successful results and snapshots (by nonce) may reuse a previously
+/// published directory here. A checkpoint is readable only after a durable suspension.
 pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: Seal) -> Result<Bundle, String> {
+    freeze_with(node, spec, spec_sha, seal, || Ok(()))
+}
+
+/// `before_publish` runs after the pack is built and before the folder becomes visible,
+/// so a caller can discard a copy whose agent state changed while it was being sealed.
+pub(super) fn freeze_with(
+    node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: Seal, before_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<Bundle, String> {
     let policy = node.policy.projects.get(&spec.run.project).ok_or(FAILURE)?;
     let source = super::super::incoming::source_for(&node.root, &policy.source_bare, &spec.run.project,
         &spec.run.source_sha, &node.policy.machine, "agent", policy.allow_import)?;
@@ -73,7 +84,7 @@ pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: S
     let name = seal.folder();
     let result_dir = run_dir.join(&name);
     match fs::symlink_metadata(&result_dir) {
-        Ok(meta) if matches!(seal, Seal::Completed(_)) && meta.is_dir() && !meta.file_type().is_symlink() => {
+        Ok(meta) if !matches!(seal, Seal::Quota) && meta.is_dir() && !meta.file_type().is_symlink() => {
             return load_frozen(&result_dir, spec, spec_sha).map(|(bundle, _)| bundle);
         }
         Ok(_) => return Err(FAILURE.into()),
@@ -89,11 +100,13 @@ pub(super) fn freeze(node: &AgentNode, spec: &AgentSpec, spec_sha: &str, seal: S
     write_new(&stage.join("pack.bin"), &output.pack)?;
     write_bundle(&stage.join("bundle.json"), &output.bundle)?;
     sync_dir(&stage)?;
+    before_publish()?;
     if !matches!(fs::symlink_metadata(&result_dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Err(FAILURE.into());
     }
     fs::rename(&stage, &result_dir).map_err(|_| FAILURE)?;
-    sync_dir(&run_dir)?;
+    // The rename happened in the folder that holds the result: `snapshots` for a snapshot.
+    sync_dir(result_dir.parent().ok_or(FAILURE)?)?;
     Ok(output.bundle)
 }
 

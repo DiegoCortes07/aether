@@ -267,11 +267,11 @@ fn corrupted_published_pack_fails_closed_on_offer_and_chunk_replay() {
     assert!(chunk(&node, &run, 1, 1, &digest, &bundle.sha256, 0).is_err());
 }
 
-struct Fixture { root: PathBuf, bare: PathBuf }
+pub(in crate::agent) struct Fixture { root: PathBuf, bare: PathBuf }
 static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::agent) fn new() -> Self {
         Self::new_with_extra_tracked(&[])
     }
 
@@ -337,10 +337,45 @@ impl Fixture {
         self.exited(changed, None)
     }
 
+    /// A run still in use: `running` (visit 0), or a terminal visit of a run that had already passed.
+    /// Unlike `exited`, it carries the permit clock the terminal authorization needs.
+    pub(in crate::agent) fn live(&self, attended: bool) -> (AgentNode, String, String) {
+        let (node, run, digest) = self.preparing(true);
+        let dir = node.run_dir(&run, 1);
+        write_as_worker(&dir.join("agent.log"), b"");
+        if attended {
+            let (mut status, _) = node.checked(&run, Some(&digest), false).unwrap();
+            status.state = "attended".into();
+            status.visit = 1;
+            write_status(&dir, &status).unwrap();
+        }
+        (node, run, digest)
+    }
+
+    pub(in crate::agent) fn preparing(&self, terminal: bool) -> (AgentNode, String, String) {
+        let (node, run, digest) = self.exited_with_policy(true, None, terminal);
+        let dir = node.run_dir(&run, 1);
+        let (mut status, spec) = node.checked(&run, Some(&digest), false).unwrap();
+        let now = now_ms();
+        let origin = serde_json::from_value(json!({"wall_ms": now - 2000, "boot_ms": crate::budget::boot_ms().unwrap()})).unwrap();
+        let boot = (node.read_boot)().unwrap();
+        crate::budget::Budget::issue(Some(origin), &spec.run, 1, &digest, &boot).unwrap().publish(&dir).unwrap();
+        status.state = "running".into();
+        status.reason = None;
+        status.exit_code = None;
+        write_status(&dir, &status).unwrap();
+        (node, run, digest)
+    }
+
     fn exited(&self, changed: bool, quota: Option<i32>) -> (AgentNode, String, String) {
+        self.exited_with_policy(changed, quota, false)
+    }
+
+    fn exited_with_policy(&self, changed: bool, quota: Option<i32>, terminal: bool) -> (AgentNode, String, String) {
         let project = "a".repeat(64);
         let commit = String::from_utf8(git_out(&self.bare, &["rev-parse", "HEAD"])).unwrap().trim().to_owned();
         let mut policy = policy();
+        policy.terminal = terminal;
         policy.projects.get_mut(&project).unwrap().source_bare = self.bare.clone();
         policy.projects.get_mut(&project).unwrap().allow_import = false;
         let node = AgentNode::fixture(policy, self.root.join("state"));

@@ -2499,7 +2499,6 @@ fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct
     assert_ne!(missions[0].request.plan.path, missions[1].request.plan.path);
 }
 
-
 /// The process of the orders, or another window, follows it already: whoever asks how the cloud goes hears of no failure.
 #[test]
 fn asking_for_the_state_tells_no_failure_of_a_delivery_that_somebody_else_follows() {
@@ -2568,4 +2567,229 @@ fn stopping_one_of_two_open_deliveries_needs_its_id() {
     assert!(why.contains("¿Cuál") && ids.iter().all(|id| why.contains(&id[..8])), "{why}");
     let ask = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &ids[0][..8]}));
     assert!(ask.contains(&ids[0][..8]) && !ask.contains(&ids[1][..8]), "{ask}");
+}
+
+/// An agent of the chat that is still working in the machine; `terminal` says whether its node offered a terminal.
+fn working(terminal: bool) -> (Harness, Arc<Cloud>, PathBuf, Record) {
+    let (cloud, mut db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    cloud.now.set(now_ms());
+    if terminal { cloud.caps.borrow_mut().extend(["attach", "agent_visit"]); }
+    cloud.leaves(&[("notas.md", "hecho\n")]);
+    let repo = Checkout::new(&crate::aether::workspace::SystemRunner, &cloud.pc);
+    let work = Work::agent(Some("claude"), "Escribe las notas").unwrap();
+    let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, io)).unwrap();
+    let r = cloud.with(|io| launch(&mut db, &repo, &plan, io)).unwrap();
+    assert_eq!(r.phase, Phase::Active);
+    drop(db);
+    (open_aether(&cloud, &data), cloud, data, r)
+}
+
+fn snapshot_ops(cloud: &Cloud) -> usize { cloud.seen.borrow().iter().filter(|op| op.starts_with("agent_snapshot")).count() }
+
+/// The state of the run, the receipts of its visits, its result and the scratch of a pickup are all as they were.
+fn untouched(data: &Path, r: &Record) {
+    let db = Store::open(data).unwrap();
+    let now = db.lookup(&r.plan.run.project, r.id()).unwrap();
+    assert_eq!(now.phase, r.phase);
+    assert_eq!(now.outcome, r.outcome);
+    assert_eq!(deliver::visited(&db, &now), 0);
+    assert!(!db.dir.join(format!("visits-{}", r.id())).exists() && !db.dir.join("results").exists());
+    assert!(fs::read_dir(&db.dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("live-")));
+}
+
+#[test]
+fn a_running_agent_is_picked_up_when_asked_and_each_request_is_a_newer_copy_in_its_own_branch() {
+    let (h, cloud, data, r) = working(true);
+    cloud.seen.take();
+    // Its follower is still there when someone asks by name: that is no reason to wait for its end.
+    let said = answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    assert!(said.contains("copia de los cambios actuales") && said.contains("sin interrumpirlo") && !said.contains("Todavía no"), "{said}");
+    let text = notice(&h, "cambios actuales de");
+    assert!(text.contains("Copia de los cambios actuales") && text.contains("sin unir a nada") && text.contains("/diff ") && text.contains("Sigue en uso"), "{text}");
+    answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    until("the second copy", || (h.aether.missions.lock().unwrap().len() == 2).then_some(()));
+    let plans: Vec<_> = h.aether.missions.lock().unwrap().iter().map(|m| m.request.plan.clone()).collect();
+    assert_ne!(plans[0].branch, plans[1].branch);
+    for plan in &plans { assert_eq!(fs::read_to_string(plan.path.join("notas.md")).unwrap().replace("\r\n", "\n"), "hecho\n"); }
+
+    // Exactly the wire of a live pickup: a fresh nonce, no visit for an agent at work, the same nonce on every chunk.
+    let wire = cloud.wire.borrow().clone();
+    let nonces: Vec<_> = wire.iter().filter(|b| b["op"] == "agent_snapshot").map(|b| b["snapshot"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(nonces.len(), 2);
+    assert_ne!(nonces[0], nonces[1]);
+    assert!(nonces.iter().all(|n| n.len() == 32 && n.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))), "{nonces:?}");
+    assert!(wire.iter().all(|b| b.get("visit").is_none()), "{wire:?}");
+    let chunks: Vec<_> = wire.iter().filter(|b| b["op"] == "agent_snapshot_recv").map(|b| b["snapshot"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(chunks, nonces);
+    let seen = cloud.seen.borrow().clone();
+    assert!(!seen.iter().any(|op| op.starts_with("agent_result") || op.starts_with("agent_recv")), "{seen:?}");
+    untouched(&data, &r);
+}
+
+#[test]
+fn an_unasked_turn_cannot_start_a_live_pickup() {
+    let (h, cloud, _, r) = working(true);
+    cloud.seen.take();
+    let args = json!({"action":"result","id":&r.id()[..8]});
+    match h.aether.as_nobodys(|| direct(&h, &cloud, args)) {
+        Direct::Refused(why) => assert!(why.contains(UNASKED_REFUSAL), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!h.aether.background.running().iter().any(|job| job.target.ends_with(":copia")));
+    assert_eq!(snapshot_ops(&cloud), 0);
+}
+
+#[test]
+fn a_live_pickup_does_not_block_the_closing_visit_delivery() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
+    let (cloud, mut db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.leaves(&[("notas.md", "hecho\n")]);
+    let r = cloud.run(&mut db, &Work::agent(Some("claude"), "Escribe las notas").unwrap());
+    drop(db);
+    let h = open_aether(&cloud, &data);
+    let (started, downloading) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let closed = Arc::new(AtomicBool::new(false));
+    let (far, done) = (cloud.clone(), closed.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            let state = if done.load(Ordering::SeqCst) { "completed" } else { "running" };
+            return Ok(json!({"rid":body["rid"],"ok":true,"result":{"visit":3,"state":state}}));
+        }
+        if body["op"] == "agent_snapshot_recv" {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(65)).unwrap();
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    let args = json!({"action":"result","id":&r.id()[..8]});
+    answered(&h, &cloud, args.clone());
+    downloading.recv_timeout(Duration::from_secs(30)).unwrap();
+    closed.store(true, Ordering::SeqCst);
+    answered(&h, &cloud, args);
+    until("delivery during pickup", || h.events.lock().unwrap().iter().find_map(|event| match event {
+        AetherEvent::Say { text, .. } if text.contains("No pude seguir con") => panic!("{text}"),
+        AetherEvent::Say { text, .. } if text.contains("Visita 3 a la terminal de Claude") => Some(()),
+        _ => None,
+    }));
+    release.send(()).unwrap();
+    notice(&h, "Copia de los cambios actuales");
+    let missions = h.aether.missions.lock().unwrap();
+    assert_eq!(missions.len(), 2);
+    assert_ne!(missions[0].request.plan.branch, missions[1].request.plan.branch);
+    assert_eq!(deliver::visited(&Store::open(&data).unwrap(), &r), 3);
+}
+
+#[test]
+fn an_open_terminal_visit_is_picked_up_with_its_number_and_leaves_its_receipts_alone() {
+    let (cloud, mut db) = lab(VM);
+    let (cloud, data) = (Arc::new(cloud), home(&db));
+    cloud.now.set(now_ms());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    cloud.leaves(&[("notas.md", "hecho\n")]);
+    let r = cloud.run(&mut db, &Work::agent(Some("claude"), "Escribe las notas").unwrap());
+    drop(db);
+    let h = open_aether(&cloud, &data);
+    let (far, state) = (cloud.clone(), Arc::new(Mutex::new("running")));
+    let shown = state.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            return Ok(json!({"rid":body["rid"], "ok":true, "result":{"visit":3, "state":*shown.lock().unwrap()}}));
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    cloud.seen.take();
+    // A status never asks for the copy.
+    answered(&h, &cloud, json!({"action":"status"}));
+    assert_eq!(snapshot_ops(&cloud), 0);
+
+    let said = answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    assert!(said.contains("sin interrumpirlo ni cerrar su terminal"), "{said}");
+    let text = notice(&h, "Copia de los cambios actuales");
+    assert!(!text.contains("La terminal sigue abierta"), "{text}");
+    let wire = cloud.wire.borrow().clone();
+    assert_eq!(wire.iter().filter(|b| b["op"] == "agent_snapshot").map(|b| b["visit"].clone()).collect::<Vec<_>>(), vec![json!(3)]);
+    assert!(wire.iter().filter(|b| b["op"] == "agent_snapshot_recv").all(|b| b.get("visit").is_none()));
+    assert!(h.aether.missions.lock().unwrap()[0].request.plan.path.join("notas.md").is_file());
+    untouched(&data, &r);
+
+    // Once the visit is closed, the ordinary delivery of the visit is what answers.
+    *state.lock().unwrap() = "completed";
+    let before = snapshot_ops(&cloud);
+    answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    notice(&h, "Visita 3 a la terminal de Claude");
+    assert_eq!(snapshot_ops(&cloud), before);
+}
+
+#[test]
+fn a_run_without_terminal_authority_a_stopped_one_and_a_status_never_ask_for_a_copy() {
+    let (h, cloud, _, r) = working(false);
+    cloud.seen.take();
+    let said = answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    assert!(!said.contains("copia"), "{said}");
+    assert_eq!(snapshot_ops(&cloud), 0);
+
+    let (h, cloud, data, r) = working(true);
+    cloud.seen.take();
+    answered(&h, &cloud, json!({"action":"status"}));
+    assert_eq!(snapshot_ops(&cloud), 0);
+    let mut db = Store::open(&data).unwrap();
+    let current = db.lookup(&r.plan.run.project, r.id()).unwrap();
+    db.request_stop(&current, now_ms()).unwrap();
+    drop(db);
+    answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    assert_eq!(snapshot_ops(&cloud), 0);
+    assert!(h.aether.missions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_old_node_or_a_copy_that_is_not_the_one_asked_for_leaves_nothing_and_can_be_asked_again() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let (h, cloud, data, r) = working(true);
+    let mode = Arc::new(AtomicU8::new(1));
+    let (far, how) = (cloud.clone(), mode.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let op = body["op"].as_str().unwrap_or_default();
+        match (op, how.load(Ordering::SeqCst)) {
+            // A node that does not know the operation refuses it.
+            ("agent_snapshot", 1) => {
+                far.seen.borrow_mut().push(format!("{op} {}", machine.id));
+                Ok(json!({"rid":body["rid"], "ok":false, "error":{"code":"denied", "reason":"agent_snapshot_unavailable"}}))
+            }
+            ("agent_snapshot_recv", 2) => {
+                let mut reply = far.reply(machine, body)?;
+                reply["result"]["snapshot"] = json!("0".repeat(32));
+                Ok(reply)
+            }
+            _ => far.reply(machine, body),
+        }
+    }));
+    let branches = git(&cloud.pc, &["branch", "--list"]);
+    let failures = |n: usize| until("the failure", || (h.events.lock().unwrap().iter().filter(|event| matches!(event,
+        AetherEvent::Say { text, .. } if text.contains("No pude seguir con la copia"))).count() == n).then_some(()));
+    for (mode_now, n) in [(1, 1), (2, 2)] {
+        mode.store(mode_now, Ordering::SeqCst);
+        answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+        failures(n);
+        until("the pickup ends", || (!h.aether.background.running().iter().any(|job| job.target.ends_with(":copia"))).then_some(()));
+        assert!(h.aether.missions.lock().unwrap().is_empty());
+        assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
+        untouched(&data, &r);
+    }
+    let said = notice(&h, "actualízalo con el instalador");
+    assert!(said.contains("No se tocó al agente ni su terminal"), "{said}");
+    // The same request goes through once the node answers as it should.
+    mode.store(0, Ordering::SeqCst);
+    answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
+    until("the copy", || (h.aether.missions.lock().unwrap().len() == 1).then_some(()));
 }

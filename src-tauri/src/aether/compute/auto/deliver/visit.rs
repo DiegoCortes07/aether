@@ -100,7 +100,7 @@ pub(in crate::aether::compute) fn visit(
     let base = &r.plan.run.source_sha;
     let mut staging = None;
     let (tip, tree) = if let Some(b) = brought {
-        let plan = fresh(repo, r, branch, generation)?;
+        let plan = fresh(repo, r, branch, &format!("visita-{generation}"))?;
         let path = plan.path.to_str().ok_or(UNSAFE)?;
         git(repo.runner, &plan.repo, &["worktree", "add", "--detach", path, base])?;
         let tip = commit(repo.runner, &plan, r, &task, &b.patch)?;
@@ -125,7 +125,7 @@ pub(in crate::aether::compute) fn visit(
         git(repo.runner, &plan.path, &["switch", "-c", &plan.branch, &tip])?;
         Some(Mark::new(&plan, tip))
     } else if previous.is_some() {
-        let plan = fresh(repo, r, branch, generation)?;
+        let plan = fresh(repo, r, branch, &format!("visita-{generation}"))?;
         worktree::create(repo.runner, &plan)?;
         Some(Mark::new(&plan, tip))
     } else { None };
@@ -135,16 +135,16 @@ pub(in crate::aether::compute) fn visit(
     receipt.report(repo, r)
 }
 
-fn fresh(repo: &Checkout<'_>, r: &Record, branch: Option<&str>, generation: u64) -> Result<worktree::Plan, String> {
+pub(super) fn fresh(repo: &Checkout<'_>, r: &Record, branch: Option<&str>, what: &str) -> Result<worktree::Plan, String> {
     let short = &r.id()[..6];
-    let slug = format!("nube-{short}-visita-{generation}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let slug = format!("nube-{short}-{what}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
     let mut plan = worktree::plan(repo.runner, repo.root, &slug, short)?;
     plan.commit_base.clone_from(&r.plan.run.source_sha);
     if let Some(branch) = branch { plan.source_branch = Some(branch.into()); }
     Ok(plan)
 }
 
-fn clean_at(runner: &dyn Runner, path: &Path, tip: &str) -> Result<(), String> {
+pub(super) fn clean_at(runner: &dyn Runner, path: &Path, tip: &str) -> Result<(), String> {
     let status = git(runner, path, &["status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])?;
     if !status.is_empty() || git(runner, path, &["rev-parse", "--verify", "HEAD"])?.trim() != tip {
         return Err("la carpeta de entrega cambió".into());

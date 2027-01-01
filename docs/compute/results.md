@@ -24,6 +24,10 @@ Revisa la base y el tamaño. Para recibir el paquete, usa la orden `/llevar reco
 
 Esta ruta necesita un nodo con `agent_result` y `agent_recv`. No se admiten paquetes de una sesión local, un agente diferente ni un encargo cancelado. El piloto de ida y vuelta en una VM Linux sigue pendiente.
 
+## Cambios de un agente que sigue en uso
+
+Desde el chat, `result` también trae una copia de los cambios actuales de un agente que sigue trabajando o cuya terminal está abierta, incluidos los no confirmados. Se pide con una instantánea nueva (`agent_snapshot` y `agent_snapshot_recv`, con un identificador de 32 hexadecimales en minúscula por petición; la visita abierta solo viaja en la oferta) y reutiliza la recogida, la cuarentena y la entrega a una rama aparte de arriba, en una carpeta temporal propia que se borra al terminar. No toca `results/<id>`, `delivered.json` ni los recibos de visita, así que no sustituye ni adelanta la entrega final. Cada petición es independiente y puede repetirse; el nodo conserva pocas copias. Ver [Traer cambios sin cerrar al agente](ask.md#traer-cambios-sin-cerrar-al-agente) y el [contrato del nodo](agent-result.md#instantánea-de-un-agente-en-uso).
+
 ## Sacar un parche sin tocar tu rama
 
 Después de la recogida, `/llevar parche <id> <huella del paquete>` vuelve a comprobar la copia y genera [un parche privado](quarantine.md#exportar-un-resultado-como-parche-privado) para revisión. Es una operación local sin SSH. El parche representa los cambios del agente **desde la base aprobada**, no las modificaciones que hayas hecho mientras tanto. No se aplica ni se añade al índice.

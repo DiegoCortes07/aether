@@ -26,8 +26,9 @@ const MIB: u64 = 1024 * 1024;
 
 /// The caller may request an offer of a particular kind, but only an exact,
 /// authorized terminal receipt selects the transport, cache and approval domain.
+/// `Snapshot` is never chosen from a receipt: only an explicit request for a run that is still in use asks for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind { Completed, Checkpoint }
+pub(super) enum Kind { Completed, Checkpoint, Snapshot }
 
 impl Kind {
     fn for_record(r: &Record) -> Self {
@@ -38,22 +39,23 @@ impl Kind {
         match self {
             Self::Completed => continuity::result_target(r),
             Self::Checkpoint => continuity::suspension::target(db, r),
+            Self::Snapshot => continuity::live_target(r),
         }
     }
 
     fn folder(self) -> &'static str {
-        match self { Self::Completed => "results", Self::Checkpoint => "checkpoints" }
+        match self { Self::Completed => "results", Self::Checkpoint => "checkpoints", Self::Snapshot => "snapshots" }
     }
 
     fn label(self, text: String) -> String {
         match self {
-            Self::Completed => text,
+            Self::Completed | Self::Snapshot => text,
             Self::Checkpoint => format!("Suspensión por cuota · trabajo parcial sin validar. No reanuda al agente.\n{text}"),
         }
     }
 
     fn key(self, b: &Bundle) -> Result<String,String> {
-        if self == Self::Completed { return challenge(b); }
+        if self != Self::Checkpoint { return challenge(b); }
         let mut binding = b"quota-checkpoint-v1:".to_vec();
         binding.extend(encode(b)?);
         Ok(format!("parcial-{}", &sha256(&binding)[..16]))
@@ -63,7 +65,9 @@ impl Kind {
 /// Re-derive the namespace and terminal authorization from the durable record
 /// at quarantine entry, independently of what the caller requested.
 pub(super) fn retained_target(db: &Store, r: &Record, path: &Path) -> Result<Target, String> {
-    let kind = Kind::for_record(r);
+    // A pickup of a run in use lives in a scratch store of its own, under the folder of its kind.
+    let live = db.dir.join(Kind::Snapshot.folder()).join(r.id()).join("result.pack");
+    let kind = if path == live.as_path() { Kind::Snapshot } else { Kind::for_record(r) };
     let expected = db.dir.join(kind.folder()).join(r.id()).join("result.pack");
     if path != expected.as_path() { return Err(INVALID.into()); }
     kind.target(db, r)
@@ -138,12 +142,19 @@ pub(super) fn command(
     db: &Store, repo: &Checkout<'_>, r: &Record, action: Action<'_>,
     now: &dyn Fn() -> u64, request: &Transport<'_>,
 ) -> Result<String, String> {
-    db.writable()?;
     let kind = match action {
         Action::Preview => Kind::Completed,
         Action::Partial => Kind::Checkpoint,
         Action::Collect(_) | Action::Patch(_) => Kind::for_record(r),
     };
+    command_as(kind, db, repo, r, action, now, request)
+}
+
+fn command_as(
+    kind: Kind, db: &Store, repo: &Checkout<'_>, r: &Record, action: Action<'_>,
+    now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<String, String> {
+    db.writable()?;
     let target = kind.target(db, r)?;
     quarantine::ensure_project(db, repo, &r.plan.run.project, &r.plan.run.source_sha)?;
     let mut dir = db.dir.clone();
@@ -191,16 +202,29 @@ pub(super) struct Brought { pub bundle: Bundle, pub pack: PathBuf, pub patch: Pa
 pub(super) fn bring(
     db: &Store, repo: &Checkout<'_>, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>,
 ) -> Result<Option<Brought>, String> {
-    let kind = Kind::for_record(r);
+    bring_as(Kind::for_record(r), db, repo, r, now, request)
+}
+
+/// The same steps for the current workspace of a run that is still in use. `db` must be the scratch store of one
+/// pickup: its offer is read from there, so an earlier copy is never taken for this one.
+pub(super) fn bring_live(
+    db: &Store, repo: &Checkout<'_>, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Option<Brought>, String> {
+    bring_as(Kind::Snapshot, db, repo, r, now, request)
+}
+
+fn bring_as(
+    kind: Kind, db: &Store, repo: &Checkout<'_>, r: &Record, now: &dyn Fn() -> u64, request: &Transport<'_>,
+) -> Result<Option<Brought>, String> {
     let target = kind.target(db, r)?;
-    let first = match kind { Kind::Completed => Action::Preview, Kind::Checkpoint => Action::Partial };
-    command(db, repo, r, first, now, request)?;
+    let first = if kind == Kind::Checkpoint { Action::Partial } else { Action::Preview };
+    command_as(kind, db, repo, r, first, now, request)?;
     let dir = inventory::result_dir(db, r.id(), kind)?.ok_or(INVALID)?;
     let bundle = offer(&dir.join("offer.json"), r, &target.wire_sha, false, || Err(NEED_OFFER.into()))?;
     if bundle.files == 0 { return Ok(None); }
     let key = kind.key(&bundle)?;
-    command(db, repo, r, Action::Collect(&key), now, request)?;
-    command(db, repo, r, Action::Patch(&key), now, request)?;
+    command_as(kind, db, repo, r, Action::Collect(&key), now, request)?;
+    command_as(kind, db, repo, r, Action::Patch(&key), now, request)?;
     Ok(Some(Brought { pack: dir.join("result.pack"), patch: quarantine::patch_path(db, &bundle.run), dir, bundle }))
 }
 

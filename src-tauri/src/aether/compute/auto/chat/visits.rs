@@ -6,7 +6,7 @@ use crate::terminal::protocol::{SessionInfo, PROGRAM_CLOUD};
 use crate::assistant::actions::Terminals;
 
 /// No outcome yet: the listener of the terminal (`after_view`) brings the work once the person leaves it.
-pub(super) const OPEN: &str = "La terminal sigue abierta. Cuando salgas del agente traeré el resultado.";
+pub(super) const OPEN: &str = "La terminal sigue abierta. Cuando salgas del agente traeré el resultado; si lo quieres ahora, pídeme los cambios actuales: no hace falta cerrarla.";
 const UNKNOWN: &str = "sin contacto: no se sabe si terminó la visita a la terminal";
 const NO_HOST: &str = "no pude abrir la terminal. Vuelve a pedirla; el encargo sigue registrado";
 /// How long an opening waits for the agent to show before saying that it still connects, and how often it looks.
@@ -70,6 +70,21 @@ pub(super) fn delivery(db: &Store, r: &Record, io: &Io<'_>) -> Result<Option<u64
 
 pub(super) fn pending(db: &Store, r: &Record, io: &Io<'_>) -> bool {
     delivery(db, r, io).ok().flatten().is_some_and(|n| n > deliver::visited(db, r))
+}
+
+/// What an explicit request for the changes of `r` may bring right now, without waiting for the agent to leave:
+/// `Some(None)` an agent still at work, `Some(Some(n))` the terminal visit `n` that is still open. Only a chat approval
+/// with a terminal covers it. Never called by a listener or a status: someone has to ask.
+pub(super) fn live(db: &Store, r: &Record, io: &Io<'_>) -> Option<Option<u64>> {
+    if !enabled(db, r) { return None; }
+    match r.phase {
+        Phase::Active => continuity::live_target(r).ok().map(|_| None),
+        Phase::Ended if r.outcome == Some(Outcome::Passed) => {
+            let visit = query(db, r, io.now, io.request).ok()?;
+            (visit.state == State::Running && visit.visit > 0).then_some(Some(visit.visit))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn can_open(r: &Record) -> bool {
