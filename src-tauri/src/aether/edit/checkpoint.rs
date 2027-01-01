@@ -80,6 +80,7 @@ pub(crate) struct Noted {
     dir: PathBuf,
     previous: Option<Manifest>,
     copies: Vec<PathBuf>,
+    superseded: Vec<PathBuf>,
 }
 
 /// A file AETHER changed, still exactly as it left it and in no commit.
@@ -430,7 +431,7 @@ impl Record {
 }
 
 /// The limit of a request, over all its projects, and that nobody touched a file between two changes of it.
-fn admit(records: &[Record], project: &Path, changes: &[Change<'_>]) -> Result<(), (Because, String)> {
+fn admit(records: &[Record], project: &Path, changes: &[Change<'_>], command: Option<(&dyn Runner, &[(PathBuf, String)])>) -> Result<(), (Because, String)> {
     let mut files: usize = records.iter().map(|r| r.manifest.files.len()).sum();
     let mut bytes: u64 = records.iter().flat_map(|r| r.manifest.files.iter().map(|f| r.dir.join(&f.backup)))
         .map(|copy| std::fs::metadata(copy).map_or(0, |m| m.len())).sum();
@@ -439,6 +440,13 @@ fn admit(records: &[Record], project: &Path, changes: &[Change<'_>]) -> Result<(
         let before = change.before.as_ref().map(|(_, hash)| hash.as_str());
         match records.iter().filter(|r| r.is_of(project)).flat_map(|r| &r.manifest.files).find(|e| paths::same_rel_path(Path::new(&e.path), rel)) {
             Some(entry) if entry.after() == before => {}
+            Some(entry) if command.is_some_and(|(runner, paths)| paths.iter().any(|(path, hash)| paths::same_rel_path(path, rel)
+                && before == Some(hash.as_str()) && hash_file(runner, project, rel).is_ok_and(|current| current == *hash))) => {
+                let old_bytes = records.iter().find(|record| record.is_of(project))
+                    .map(|record| std::fs::metadata(record.dir.join(&entry.backup)).map_or(0, |metadata| metadata.len())).unwrap_or(0);
+                let new_bytes = change.before.as_ref().map_or(0, |(content, _)| content.len() as u64);
+                bytes = bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+            }
             Some(_) => return Err((Because::State, format!("{} cambió después de lo que le hice en esta misma petición y /undo no podría devolver las dos versiones: que el usuario pida este cambio en un mensaje nuevo", shown_path(rel)))),
             None => {
                 files += 1;
@@ -452,6 +460,21 @@ fn admit(records: &[Record], project: &Path, changes: &[Change<'_>]) -> Result<(
         return Err((Because::Limit, format!("el checkpoint excede el límite de {} MiB por petición: {way_on}", MAX_BYTES_PER_TURN / (1024 * 1024))));
     }
     Ok(())
+}
+
+fn next_backup_name(dir: &Path, file_index: usize) -> Result<String, String> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink()) {
+        return Err("checkpoint no disponible".into());
+    }
+    for boundary in 0..MAX_FILES_PER_TURN {
+        let name = format!("file_{file_index}_boundary_{boundary}.bak");
+        match std::fs::symlink_metadata(dir.join(&name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(name),
+            Ok(_) => continue,
+            Err(_) => return Err("checkpoint no disponible".into()),
+        }
+    }
+    Err("demasiados límites de undo para este archivo".into())
 }
 
 /// The records of a request: its first project in the folder of the turn, as always, and the others in `p1`, `p2`…
@@ -522,17 +545,33 @@ impl CheckpointStore {
     }
 
     /// Whether `/undo` could bring all of `changes` back with the rest of the request.
-    pub(in crate::aether) fn fits(&self, project: &Path, conversation: &str, turn_id: i64, changes: &[Change<'_>]) -> Result<(), (Because, String)> {
+    pub(in crate::aether) fn fits(&self, project: &Path, conversation: &str, turn_id: i64, changes: &[Change<'_>],
+        command: Option<(&dyn Runner, &[(PathBuf, String)])>) -> Result<(), (Because, String)> {
         let records = self.turn_dir(conversation, turn_id).and_then(|dir| records_of(turn_id, &dir)).map_err(|why| (Because::State, why))?;
-        admit(&records, project, changes)
+        admit(&records, project, changes, command)
     }
 
     /// Notes what is about to change in `project` and keeps the copies, before anything is written. All of `changes` or none.
     /// `dirs`: the folders that will be created for them.
     pub(crate) fn record(&self, project: &Path, conversation: &str, turn_id: i64, changes: &[Change<'_>], dirs: &[PathBuf]) -> Result<Noted, String> {
+        self.record_inner(project, conversation, turn_id, changes, dirs, None)
+    }
+
+    /// Starts a new edit undo boundary only for paths whose current bytes still match the command fingerprint.
+    pub(crate) fn record_after_command(
+        &self, runner: &dyn Runner, project: &Path, conversation: &str, turn_id: i64, changes: &[Change<'_>], dirs: &[PathBuf],
+        command_paths: &[(PathBuf, String)],
+    ) -> Result<Noted, String> {
+        self.record_inner(project, conversation, turn_id, changes, dirs, Some((runner, command_paths)))
+    }
+
+    fn record_inner(
+        &self, project: &Path, conversation: &str, turn_id: i64, changes: &[Change<'_>], dirs: &[PathBuf],
+        command: Option<(&dyn Runner, &[(PathBuf, String)])>,
+    ) -> Result<Noted, String> {
         let turn_dir = self.turn_dir(conversation, turn_id)?;
         let records = records_of(turn_id, &turn_dir)?;
-        admit(&records, project, changes).map_err(|(_, why)| why)?;
+        admit(&records, project, changes, command).map_err(|(_, why)| why)?;
         let (dir, previous) = match records.iter().find(|r| r.is_of(project)) {
             Some(record) => (record.dir.clone(), Some(record.manifest.clone())),
             None if records.is_empty() => (turn_dir, None),
@@ -540,11 +579,35 @@ impl CheckpointStore {
         };
         let mut manifest = previous.clone().unwrap_or_else(|| Manifest { turn_id, project: project.to_string_lossy().into_owned(), ..Default::default() });
         std::fs::create_dir_all(&dir).map_err(|e| format!("no se pudo crear directorio de checkpoint: {e}"))?;
-        let mut noted = Noted { dir, previous, copies: Vec::new() };
+        let mut noted = Noted { dir, previous, copies: Vec::new(), superseded: Vec::new() };
         let result = (|| {
+            let boundary_file_index = manifest.files.len();
             for change in changes {
                 let key = norm_rel_key(paths::relative_to_project(project, change.path));
                 if let Some(entry) = manifest.files.iter_mut().find(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key))) {
+                    if entry.after() != change.before.as_ref().map(|(_, hash)| hash.as_str()) {
+                        let Some((runner, command_paths)) = command else {
+                            return Err("checkpoint cambió fuera de una operación propia".into());
+                        };
+                        let Some((_, trusted_hash)) = command_paths.iter().find(|(path, _)| paths::same_rel_path(path, Path::new(&key))) else {
+                            return Err("checkpoint cambió fuera de una operación propia".into());
+                        };
+                        let Some((original, before_hash)) = change.before.as_ref() else {
+                            return Err("no se puede abrir un límite de undo para un archivo ausente".into());
+                        };
+                        if trusted_hash != before_hash || hash_file(runner, project, Path::new(&key))? != *trusted_hash {
+                            return Err("el archivo cambió después del comando; no se escribió nada".into());
+                        }
+                        let backup = next_backup_name(&noted.dir, boundary_file_index)?;
+                        let copy = noted.dir.join(&backup);
+                        patch::write_atomic(&copy, original)?;
+                        noted.copies.push(copy);
+                        noted.superseded.push(noted.dir.join(&entry.backup));
+                        entry.backup = backup;
+                        entry.hash_before = before_hash.clone();
+                        entry.created = false;
+                        entry.mode = change.mode;
+                    }
                     entry.deleted = change.after.is_none();
                     entry.hash_after = change.after.clone().unwrap_or_default();
                     entry.yours |= change.yours;
@@ -567,6 +630,11 @@ impl CheckpointStore {
         if let Err(why) = result { self.forget(noted); return Err(why); }
         if let Ok(conv) = sanitize_segment(conversation) { self.prune_old_turns(conv); }
         Ok(noted)
+    }
+
+    /// Drops backups replaced by a trusted command boundary after the edit itself succeeded.
+    pub(crate) fn commit(&self, noted: Noted) {
+        for copy in noted.superseded { let _ = std::fs::remove_file(copy); }
     }
 
     /// Takes back what `record` noted: the change was not made.

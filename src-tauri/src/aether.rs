@@ -412,6 +412,8 @@ struct EditOp {
     /// Frozen with the diff. A bare edit never authorizes a later check.
     check: Option<Box<RunOp>>,
     hash_before: String,
+    /// Exact current fingerprint written by a command in this same request, if any.
+    command_boundary: Option<String>,
     diff: String,
     diff_hash: String,
     changed_lines: usize,
@@ -3273,10 +3275,14 @@ impl Aether {
     }
 
     fn is_own_command_path(&self, project: &Path, conversation: &str, order: u64, path: &Path) -> bool {
-        let saved = self.own_command_changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter().find(|entry| entry.project == project && entry.conversation == conversation
-                && entry.order == order && edit::paths::same_rel_path(&entry.path, path)).map(|entry| entry.hash.clone());
+        let saved = self.own_command_hash(project, conversation, order, path);
         saved.is_some_and(|hash| edit::checkpoint::hash_file(&*self.runner, project, path).is_ok_and(|current| current == hash))
+    }
+
+    fn own_command_hash(&self, project: &Path, conversation: &str, order: u64, path: &Path) -> Option<String> {
+        self.own_command_changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().find(|entry| entry.project == project && entry.conversation == conversation
+                && entry.order == order && edit::paths::same_rel_path(&entry.path, path)).map(|entry| entry.hash.clone())
     }
 
     fn blocking_agents(&self, project: &Path, terminals: &[crate::terminal::protocol::SessionInfo]) -> Vec<String> {
@@ -8013,9 +8019,11 @@ impl Aether {
         let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(e.turn_id);
         // Noted first, so there is never a change that /undo does not know; taken back when it could not be made.
         let make = |changes: &[Change<'_>], dirs: &[PathBuf], act: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
-            let noted = store.record(project, &e.conversation, turn_id, changes, dirs)?;
+            let command_paths = e.command_boundary.as_ref().map(|hash| vec![(rel.to_owned(), hash.clone())]).unwrap_or_default();
+            let noted = if command_paths.is_empty() { store.record(project, &e.conversation, turn_id, changes, dirs)? }
+                else { store.record_after_command(runner, project, &e.conversation, turn_id, changes, dirs, &command_paths)? };
             let made = checkpoint::create_dirs(project, dirs).and_then(|made| act().map_err(|why| { checkpoint::drop_empty(project, &made); why }));
-            if made.is_err() { store.forget(noted); }
+            if made.is_err() { store.forget(noted); } else if !command_paths.is_empty() { store.commit(noted); }
             made
         };
         let mut text = match &e.change {
@@ -8950,12 +8958,16 @@ impl Aether {
                         Ok(h) => h,
                         Err(err) => return self.refuse(tool, &refusal::Because::State.says(&err)),
                     } };
+                let command_boundary = order.and_then(|id| self.own_command_hash(&project, &conversation, id, &canon_rel))
+                    .filter(|hash| hash == &hash_before);
+                let command_paths = command_boundary.as_ref().map(|hash| vec![(canon_rel.clone(), hash.clone())]).unwrap_or_default();
                 // A change that /undo could not bring back is not started.
                 if let Some(store) = store.as_ref().filter(|_| direct) {
                     use edit::checkpoint::Change;
                     let first = Change { path: &canon_rel, before: (!creating).then(|| (bytes.as_slice(), hash_before.clone())), after: None, yours, mode: None };
                     let changes: Vec<Change<'_>> = std::iter::once(first).chain(to.map(|to| Change { path: to, before: None, after: None, yours, mode: None })).collect();
-                    if let Err((kind, why)) = store.fits(&project, &conversation, turn_id, &changes) { return self.refuse(tool, &kind.says(&why)); }
+                    let command = (!command_paths.is_empty()).then_some((&*self.runner, command_paths.as_slice()));
+                    if let Err((kind, why)) = store.fits(&project, &conversation, turn_id, &changes, command) { return self.refuse(tool, &kind.says(&why)); }
                 }
                 let diff_hash = match edit::checkpoint::hash_bytes(
                     &*self.runner,
@@ -8981,7 +8993,7 @@ impl Aether {
                 let yours = yours || own(&canon_rel).is_some_and(|file| file.yours);
                 let mut edit = EditOp {
                     project, rel_path: canon_rel, canon_path, change, yours, notes, check: None,
-                    hash_before, diff: planned.diff, diff_hash, changed_lines: planned.changed_lines, conversation, turn_id,
+                    hash_before, command_boundary, diff: planned.diff, diff_hash, changed_lines: planned.changed_lines, conversation, turn_id,
                 };
                 let Some(value) = call.args.get("check") else {
                     return self.ask_op(Op::Edit(Box::new(edit)), vec![]);

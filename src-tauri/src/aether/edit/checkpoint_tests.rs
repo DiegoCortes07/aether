@@ -1,5 +1,5 @@
 use super::checkpoint::{
-    hash_file, CheckpointStore, RestoreError, RestoreOutcome, MAX_BYTES_PER_TURN,
+    hash_file, Change, CheckpointStore, RestoreError, RestoreOutcome, MAX_BYTES_PER_TURN,
     MAX_FILES_PER_TURN, MAX_TURNS_KEPT,
 };
 use crate::aether::workspace::SystemRunner;
@@ -162,6 +162,48 @@ fn checkpoint_backup_restore_and_refuse_on_external_modification() {
         store.restore_turn(&runner, "conv1", 1).unwrap(),
         RestoreOutcome::NoCheckpoint
     );
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&ckpt_root);
+}
+
+#[test]
+fn exact_command_delta_opens_a_fresh_edit_undo_boundary_but_later_user_changes_still_refuse() {
+    let repo = init_repo("command_boundary", "false");
+    let ckpt_root = temp_dir("command_boundary_store");
+    let store = CheckpointStore::new(ckpt_root.clone());
+    let runner = SystemRunner;
+    let path = Path::new("src/lib.rs");
+    let original = std::fs::read(repo.join(path)).unwrap();
+    let before_hash = hash_file(&runner, &repo, path).unwrap();
+    let aether = b"Aether's first edit\n";
+    let aether_hash = crate::aether::edit::checkpoint::hash_bytes(&runner, &repo, aether).unwrap();
+    std::fs::write(repo.join(path), aether).unwrap();
+    store.record_before_and_after(&repo, "conv_boundary", 1, path, &original, before_hash, aether_hash).unwrap();
+
+    // The command overwrites the earlier Aether version; it is not itself an undo entry.
+    let command = b"command output\n";
+    std::fs::write(repo.join(path), command).unwrap();
+    let command_hash = hash_file(&runner, &repo, path).unwrap();
+    let edited = b"command output plus edit\n";
+    let edited_hash = crate::aether::edit::checkpoint::hash_bytes(&runner, &repo, edited).unwrap();
+    let change = Change { path, before: Some((command, command_hash.clone())), after: Some(edited_hash), yours: false, mode: None };
+    assert!(store.record(&repo, "conv_boundary", 1, &[change], &[]).is_err(), "ordinary edits still fail closed");
+
+    let noted = store.record_after_command(&runner, &repo, "conv_boundary", 1, &[change], &[], &[(path.to_owned(), command_hash.clone())]).unwrap();
+    std::fs::write(repo.join(path), edited).unwrap();
+    store.commit(noted);
+
+    std::fs::write(repo.join(path), b"later user change\n").unwrap();
+    let user = b"later user change\n";
+    let user_hash = hash_file(&runner, &repo, path).unwrap();
+    let user_edit = Change { path, before: Some((user, user_hash)), after: Some("next".into()), yours: false, mode: None };
+    assert!(store.record_after_command(&runner, &repo, "conv_boundary", 1, &[user_edit], &[], &[(path.to_owned(), command_hash.clone())]).is_err(),
+        "a later independent user change must not inherit command attribution");
+
+    std::fs::write(repo.join(path), edited).unwrap();
+    assert_eq!(store.restore_turn(&runner, "conv_boundary", 1).unwrap(), RestoreOutcome::Restored(vec![path.to_owned()]));
+    assert_eq!(std::fs::read(repo.join(path)).unwrap(), command, "undo returns to command output, not before it");
 
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&ckpt_root);

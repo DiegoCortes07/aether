@@ -116,3 +116,5 @@ Para [guardar en Engram](verifiable-memory.md), pide el guardado explícitamente
 Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).
 
 Una terminal abierta no basta para bloquear la carpeta si los eventos de su sesión confirman que el agente terminó su turno y está en reposo. Si no se puede determinar qué hace, Aether conserva el bloqueo. Cuando una operación identifica un único agente ocupado y ofrece `wait_for`, la espera solo sirve para ese agente y esa petición.
+
+Los comandos no tienen `/undo`. Si Aether edita un archivo, ejecuta un comando que cambia ese archivo y vuelve a editarlo en la misma petición, la última edición se puede deshacer hasta el contenido dejado por el comando. El permiso no se extiende a modificaciones previas del usuario ni a cambios posteriores que no coincidan con el resultado registrado.
