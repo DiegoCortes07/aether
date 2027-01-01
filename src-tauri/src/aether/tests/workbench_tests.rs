@@ -645,7 +645,8 @@ fn the_read_only_tools_are_in_the_read_only_host_list_and_the_others_are_not() {
 fn the_guide_reaches_the_prompt_only_when_the_turn_speaks_of_leaving_agents_working_or_an_encargo_is_open() {
     let w = world();
     assert_eq!(w.r.aether.workbench_prompt("¿qué hora es?"), "");
-    for words in ["deja agentes trabajando toda la noche", "quiero un encargo", "modo YOLO", "no gastes el 20% de las cuotas"] {
+    assert_eq!(w.r.aether.workbench_prompt("¿cómo va el encargo?"), "", "that is an order with its agents");
+    for words in ["deja agentes trabajando toda la noche", "modo YOLO", "no gastes el 20% de las cuotas"] {
         assert!(w.r.aether.workbench_prompt(words).contains("workbench_start"), "{words}");
     }
     asked(tool(&w, "workbench_start", start_args(&w, "")));
