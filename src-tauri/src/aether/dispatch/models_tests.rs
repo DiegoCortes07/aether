@@ -69,6 +69,27 @@ fn a_new_model_is_recommended_as_soon_as_it_is_listed_and_says_its_results_are_e
 }
 
 #[test]
+fn equally_estimated_successors_follow_numeric_version_not_discovery_order() {
+    use crate::assistant::discovery::{inject, Source};
+    let _claude = inject(Source::Claude, vec![discovered("claude-opus-5-5"), discovered("claude-opus-5-9"), discovered("claude-opus-5-10")]);
+    let a = advise("claude", Role::Design, &[]);
+    assert_eq!((a.model.as_deref(), a.why.as_str()), (Some("claude-opus-5-10"), "aún sin resultados públicos: se estima por Claude Opus 5.5"));
+}
+
+#[test]
+fn a_close_result_favors_the_successor_but_a_clear_lead_still_matters() {
+    use crate::assistant::benchmarks::{inject, Board};
+    let pick = |order: &[&str]| {
+        let _boards = inject(&[(Board::Web, order), (Board::Agent, order)]);
+        advise("claude", Role::Code(Kind::Frontend), &[])
+    };
+    let close = pick(&["Claude Opus 5.5", "Claude Opus 5.6"]);
+    assert_eq!((close.model.as_deref(), close.why.as_str()), (Some("claude-opus-5-6"), "2.º en Arena WebDev y 2.º en Arena Agent"));
+    let clear = pick(&["Claude Opus 5.5", "Other One 1", "Other Two 1", "Other Three 1", "Claude Opus 5.6"]);
+    assert_eq!(clear.model.as_deref(), Some("claude-opus-5-5"));
+}
+
+#[test]
 fn opencode_has_no_catalog_so_nothing_is_invented() {
     let a = advise("opencode", Role::Design, &[profile("opus-sonnet-deepseek")]);
     assert_eq!((a.model, a.profile), (None, None));

@@ -5,7 +5,7 @@
 //! 1. The public results of the model for that kind of work (`models::weights`), from 0 to 100.
 //! 2. The quota its subscription has left: a low one takes `LOW` points away; with none left it goes last.
 //! 3. The user's order of agents (`router::order`), worth `PREFERENCE` points at most: it settles what is nearly a tie,
-//!    such as which of two agents runs the same model, and never hides a clearly better one.
+//!    such as which of two agents runs the same model. Within one model line a near tie goes to the newest version.
 use super::models::{self, Judged, Role};
 use super::router::{self, Kind};
 use crate::aether::quota::QuotaRemaining;
@@ -14,6 +14,7 @@ use crate::assistant::{benchmarks, model_name, models as catalogue};
 use crate::model::Agent;
 use crate::terminal::gentle_profiles::{canonical_model, ProfileInfo};
 use crate::terminal::protocol::{ProgramInfo, PROGRAM_GENTLE_SHELL};
+use std::collections::HashMap;
 
 /// How many answers are recommended.
 pub const TOP: usize = 3;
@@ -21,8 +22,40 @@ pub const TOP: usize = 3;
 const PER_MAKER: usize = 2;
 /// The points of the first, second… agent of the user's order for the kind of work.
 const PREFERENCE: [f64; 4] = [3.0, 2.0, 1.0, 0.5];
+const NEAR_TIE: f64 = PREFERENCE[0];
 const LOW: f64 = 35.0;
 const SPENT: f64 = 200.0;
+
+/// Rank by score, then let the newest version within the tie-break margin of its line's leader represent that line.
+/// Delay the older offers rather than promoting the new one past unrelated, better models. Comparing versions inside
+/// the score comparator would not give a transitive order across different lines.
+pub(super) fn best_first<T>(mut offers: Vec<T>, value: impl Fn(&T) -> f64, model: impl Fn(&T) -> Option<model_name::Name>) -> Vec<T> {
+    offers.sort_by(|a, b| value(b).total_cmp(&value(a)));
+    let mut lines = HashMap::new();
+    for (i, offer) in offers.iter().enumerate() {
+        let Some(name) = model(offer) else { continue };
+        lines.entry(name.line).or_insert_with(Vec::new).push((i, name.version));
+    }
+
+    let mut order: Vec<_> = (0..offers.len()).map(|i| (i, false)).collect();
+    for line in lines.values() {
+        let (mut winner, mut newest) = line[0];
+        let best = value(&offers[winner]);
+        for &(i, version) in &line[1..] {
+            if best - value(&offers[i]) > NEAR_TIE { break; }
+            if version > newest { (winner, newest) = (i, version); }
+        }
+        // Keep all agents selectable. Older offers follow the winner, in their original order.
+        for &(i, _) in line {
+            if i == winner { break; }
+            order[i] = (winner, true);
+        }
+    }
+    if order.iter().all(|(_, delayed)| !delayed) { return offers; }
+    let mut ranked: Vec<_> = order.into_iter().zip(offers).collect();
+    ranked.sort_by_key(|(key, _)| *key);
+    ranked.into_iter().map(|(_, offer)| offer).collect()
+}
 
 /// What there is to do a task with.
 #[derive(Debug, Clone, Default)]
@@ -130,14 +163,13 @@ pub(super) fn rank<'a>(kind: Kind, role: Role, programs: impl Iterator<Item = &'
     let place = |program: &ProgramInfo| order.iter().position(|id| *id == program.id).unwrap_or(order.len());
     let mut programs: Vec<&ProgramInfo> = programs.collect();
     programs.sort_by_key(|program| place(program));
-    let mut out: Vec<Pick> = programs.into_iter().flat_map(|program| {
+    let out: Vec<Pick> = programs.into_iter().flat_map(|program| {
         let offers = offers(program, role, PREFERENCE.get(place(program)).copied().unwrap_or_default(), means);
         // Among agents Gentle Shell stands for the profile it would start with; the others are its own alternatives.
         let kept = if program.id == PROGRAM_GENTLE_SHELL { 1 } else { offers.len() };
         offers.into_iter().take(kept)
     }).collect();
-    out.sort_by(|a, b| b.value.total_cmp(&a.value));
-    out
+    best_first(out, |pick| pick.value, Pick::line)
 }
 
 /// The answers to recommend, out of `ranked` (best first): no two of the same line of models (nor an older version of one

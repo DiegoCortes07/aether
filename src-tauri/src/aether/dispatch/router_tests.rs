@@ -5,7 +5,7 @@ use crate::terminal::protocol::ProgramInfo;
 
 /// What a machine with these programs has: every quota unread and the profile whose orchestrator is Opus.
 fn means(programs: &[ProgramInfo]) -> Means {
-    let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: false };
+    let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: Some("claude-bridge/claude-opus-5-6".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: false };
     Means { programs: programs.to_vec(), profiles: ["opus-sonnet-deepseek", "opus-deepseek-fleet", "gemini-anthropic-mix"].map(profile).to_vec(), ..Means::default() }
 }
 

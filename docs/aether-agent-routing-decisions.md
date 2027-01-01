@@ -11,7 +11,9 @@ Las ves en `/recommend <tarea>`, en el chat y en el selector de lanzamiento: la 
 3. **La cuota que queda.** Con un 15 % o menos, la opción pierde 35 puntos; sin cuota, sale de las tres salvo que no haya otra. Una lectura ausente ni suma ni resta.
 4. **El orden de desempate** de la tabla siguiente, que vale 3 puntos como mucho: decide casi empates, como qué agente ejecuta el mismo modelo.
 
-De las tres opciones, ninguna repite una línea de modelos (no verás Opus 5.5 y Opus 5) y como mucho dos son del mismo fabricante mientras haya otros.
+Si varias versiones de **la misma línea** quedan a 3 puntos o menos de la mejor puntuación de esa línea, AETHER recomienda la más reciente entre ellas. Por ejemplo, si Claude Code ofrece Opus 5.6 y un perfil de Gentle Shell usa Opus 5.5, la preferencia por Gentle Shell no basta para que gane 5.5. Una ventaja mayor por resultados o cuota sí puede justificar la versión anterior. La versión se compara por número, no por el orden del catálogo; no se comparan números de líneas distintas.
+
+De las tres opciones, ninguna repite una línea de modelos y como mucho dos son del mismo fabricante mientras haya otros. La recomendación no cambia tus perfiles guardados ni sustituye un modelo que elegiste explícitamente.
 
 ### Qué pide y qué cita
 
