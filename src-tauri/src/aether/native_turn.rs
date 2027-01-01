@@ -1234,6 +1234,7 @@ impl Aether {
                 None => runner.run_native(&request, &cancel, &streamed),
             }
         });
+        host.idle.end();
         let binding = binding.as_deref();
         // Whatever happened, the label is released before the turn answers.
         let current_lease = binding.is_none_or(|chat| chat.lease.ticket.active());

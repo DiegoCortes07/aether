@@ -148,6 +148,24 @@ fn a_call_that_lets_its_job_go_gives_the_last_lines_it_wrote() {
 }
 
 #[test]
+fn a_call_whose_turn_is_over_lets_its_job_bring_the_model_back() {
+    let (repo, r, console) = chat();
+    let call = Call { tool: RUN.into(), args: json!({ "folder": repo.repo, "command": "git --version" }) };
+    let op = Op::Operation(Box::new(operation::Plan::read(&r.aether, &call).unwrap()));
+    let start = job::Start { kind: processes::Kind::Operation, title: "prueba".into(), folder: "PC".into(), approved: false, patience: None };
+    let (go, turn) = (Arc::new(AtomicBool::new(false)), crate::aether::turn_progress::IdleClock::from(LONG));
+    let _tool = turn.begin_tool();
+    let over = { let turn = turn.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); turn.end(); }) };
+    let began = Instant::now();
+    let Ok(Told::Running { .. }) = r.aether.run_job(&op, start, || Ok(Talks(go.clone()))) else { panic!("it ended by itself") };
+    assert!(began.elapsed() < LONG / 2, "it waited for a turn that is over");
+    over.join().unwrap();
+    go.store(true, Ordering::SeqCst);
+    until("its end was lost", || r.aether.wake_due());
+    assert_eq!(lines(&console), ["p1 · prueba · terminó"]);
+}
+
+#[test]
 fn stop_ends_the_command_its_turn_waits_for_and_not_the_ones_that_go_on_alone() {
     let (repo, r, console) = chat();
     *r.seq.replies.lock().unwrap() = VecDeque::from([
