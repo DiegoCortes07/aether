@@ -458,6 +458,16 @@ impl State {
 
     pub fn has_selection(&self) -> bool { self.0.lock().unwrap().selection.is_some() }
 
+    /// True when the turn carries an explicit historical recall (or a failed selection),
+    /// rather than an automatic `ApprovedExchange` follow-up over the same recent chat turns.
+    pub fn has_explicit_selection(&self) -> bool {
+        match &self.0.lock().unwrap().selection {
+            Some(Ok(selection)) => !selection.is_followup(),
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
+
     /// Mirror the precedence in page() without reading any message text.
     pub fn has_recall_page(&self) -> bool {
         let journal = self.0.lock().unwrap();

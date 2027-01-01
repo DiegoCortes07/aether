@@ -813,3 +813,16 @@ fn what_an_edit_writes_is_stopped_only_when_it_looks_like_a_real_credential() {
         assert!(!stops("conf.py", "", &text), "{text}");
     }
 }
+
+#[test]
+fn repeated_character_placeholder_tokens_pass_only_in_test_code() {
+    let dummy = format!("sk-ant-api03-{}", "A".repeat(32));
+    let line = format!("let title = \"{dummy}\";\n");
+    assert_eq!(stopped("src-tauri/src/aether/compute/auto/chat/tests/away.rs", &line), None);
+    assert_eq!(stopped("src/prod.rs", &line), Some((Some(1), "api-key-sk")));
+    let short_repeat = format!("sk-ant-api03-{}K9xR4mQ2vL8pN7wT3yB6zF", "A".repeat(4));
+    assert_eq!(
+        stopped("src-tauri/src/aether/compute/auto/chat/tests/away.rs", &format!("let k = \"{short_repeat}\";\n")),
+        Some((Some(1), "api-key-sk"))
+    );
+}

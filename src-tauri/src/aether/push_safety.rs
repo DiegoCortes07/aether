@@ -1067,6 +1067,25 @@ fn has_sequence(lower: &str) -> bool {
     SEQUENCES.iter().any(|sequence| lower.contains(sequence))
 }
 
+/// Whether `lower` holds at least `min_run` identical consecutive bytes (such as `aaaaaaaa` or `xxxxxxxx`).
+/// Only consulted for visibly synthetic test fixtures and localhost URL passwords.
+fn has_repeated_run(lower: &str, min_run: usize) -> bool {
+    let mut prev = None;
+    let mut run = 0usize;
+    for b in lower.bytes() {
+        if prev == Some(b) {
+            run += 1;
+        } else {
+            prev = Some(b);
+            run = 1;
+        }
+        if run >= min_run {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lower-case words joined by `_` or `-`: how names are written, and tokens never are.
 fn is_name(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-'))
@@ -1155,7 +1174,7 @@ fn is_synthetic_test_fixture(token: &str) -> bool {
         return true;
     }
     let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    has_sequence(&compact)
+    has_sequence(&compact) || has_repeated_run(&compact, 8)
 }
 
 fn is_test_path(path: &str) -> bool {

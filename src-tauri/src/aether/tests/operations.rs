@@ -679,3 +679,57 @@ fn killing_an_operation_suppresses_the_retry_and_releases_the_process_slot() {
     assert!(!r.aether.wake_due() && r.prompts().len() == 1);
     assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_operation" && a.execution_status == "failed"));
 }
+
+#[test]
+fn frozen_selection_does_not_deadlock_run_operation() {
+    use crate::aether::recall::{Range, Selection};
+    use std::sync::atomic::Ordering;
+    let repo = temp_repo();
+    let r = interactive(&[]);
+    save_root(&r, &repo.root);
+    r.aether.turn_edits.store(true, Ordering::SeqCst);
+    let history = vec![
+        (1u64, "user".to_owned(), "Revisa el estado del repo.".to_owned()),
+        (2u64, "aether".to_owned(), "Propuesta: reviso el repo.".to_owned()),
+    ];
+
+    // Automatic ApprovedExchange follow-up is allowed in direct chat without a bogus selection refusal.
+    let followup = Selection::select(Range::ApprovedExchange(1), None, None, &history, &[]);
+    r.aether.thread.portable.offer_selection(followup);
+    assert!(r.aether.thread.portable.has_selection());
+    assert!(!r.aether.thread.portable.has_explicit_selection());
+    let read_call = Call {
+        tool: "run_operation".into(),
+        args: serde_json::json!({"folder": repo.repo, "command": "echo followup-ok", "purpose": "Comprobar"}),
+    };
+    let followup_out = r.aether.dispatch_call_with_origin(
+        &read_call, "Sí, adelante", None, None, 4000, None, Some("Sí, adelante"),
+    );
+    let (followup_kind, followup_text) = match &followup_out {
+        ToolOutcome::Result(text) => ("result", text.as_str()),
+        ToolOutcome::Ask(text) => ("ask", text.as_str()),
+    };
+    assert!(
+        !followup_text.contains("fuera de una selección") && !followup_text.contains("fuera de un lote"),
+        "{followup_kind}: {followup_text}"
+    );
+
+    // Explicit historical recall still protects direct chat by asking for confirmation instead of hard-refusing.
+    let explicit = Selection::select(Range::Previous, None, None, &history, &[]);
+    r.aether.thread.portable.offer_selection(explicit);
+    assert!(r.aether.thread.portable.has_explicit_selection());
+    let write_call = Call {
+        tool: "run_operation".into(),
+        args: serde_json::json!({"folder": repo.repo, "command": "echo ok > guard.txt", "purpose": "Guardar prueba"}),
+    };
+    let explicit_out = r.aether.dispatch_call_with_origin(
+        &write_call, "con lo anterior, guarda ok", None, None, 4000, None, Some("con lo anterior, guarda ok"),
+    );
+    let (explicit_kind, explicit_text) = match &explicit_out {
+        ToolOutcome::Result(text) => ("result", text.as_str()),
+        ToolOutcome::Ask(text) => ("ask", text.as_str()),
+    };
+    assert!(explicit_kind == "ask" && !explicit_text.is_empty(), "{explicit_kind}: {explicit_text}");
+    assert!(r.aether.question_expires().is_some());
+    assert!(!repo.repo.join("guard.txt").exists());
+}

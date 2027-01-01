@@ -6683,8 +6683,8 @@ impl Aether {
             "edit_file" | "write_file" => self.edit_file_tool(call),
             "run_command" => self.run_command_tool(call, original),
             processes::TOOL => self.project_process_tool(call),
-            operation::TOOL => self.operation_tool(call, selected || original.and_then(recall::Range::parse).is_some()),
-            processes::STOP_TOOL => self.stop_process_tool(call, selected || original.and_then(recall::Range::parse).is_some(), whole),
+            operation::TOOL => self.operation_tool(call, self.thread.portable.has_explicit_selection() || original.and_then(recall::Range::parse).is_some()),
+            processes::STOP_TOOL => self.stop_process_tool(call, self.thread.portable.has_explicit_selection() || original.and_then(recall::Range::parse).is_some(), whole),
             pc::TOOL => self.pc_status_tool(),
             other => ToolOutcome::Result(self.unknown_tool_refusal(other)),
         };
@@ -7463,14 +7463,22 @@ impl Aether {
     }
 
     /// `ask_op`, with `note` (a budget reason or warning) on the card and in the question.
-    pub(in crate::aether) fn ask_op_noted(&self, mut op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
+    pub(in crate::aether) fn ask_op_card(&self, op: Op, danger: Vec<String>) -> ToolOutcome {
+        self.ask_op_with_mode(op, danger, None, true)
+    }
+
+    pub(in crate::aether) fn ask_op_noted(&self, op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
+        self.ask_op_with_mode(op, danger, note, false)
+    }
+
+    fn ask_op_with_mode(&self, mut op: Op, danger: Vec<String>, note: Option<String>, require_card: bool) -> ToolOutcome {
         // No pending operation while a reviewer reads the patch.
         let review = self.integration_review(&mut op);
         if review.is_some() && self.stop.load(Ordering::SeqCst) {
             return self.refuse(op.kind(), "revisión cancelada; no se pidió integrar nada");
         }
         self.drop_own_question();
-        if self.direct_chat() && !batch::collecting() && !op.removes_terminal() {
+        if !require_card && self.direct_chat() && !batch::collecting() && !op.removes_terminal() {
             return self.run_requested(Pending::Op {
                 op, danger, expires_at: crate::assistant::actions::NO_DEADLINE,
                 transport: crate::persistence::current_transport(),

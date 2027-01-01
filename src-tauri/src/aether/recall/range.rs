@@ -303,10 +303,12 @@ pub(in crate::aether) struct Selection {
     chat: Option<String>,
     rows: Vec<Row>,
     pub(in crate::aether) missing: Option<String>,
+    followup: bool,
 }
 
 impl Selection {
     pub(in crate::aether) fn is_empty(&self) -> bool { self.rows.is_empty() }
+    pub(in crate::aether) fn is_followup(&self) -> bool { self.followup }
 
     pub(in crate::aether) fn select(
         range: Range,
@@ -406,6 +408,7 @@ impl Selection {
             chat: chat.cloned(),
             rows,
             missing,
+            followup: matches!(range, Range::ApprovedExchange(_)),
         })
     }
 

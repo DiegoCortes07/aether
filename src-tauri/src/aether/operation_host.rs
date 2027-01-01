@@ -9,11 +9,15 @@ use std::time::Duration;
 
 impl Aether {
     pub(super) fn stop_process_tool(&self, call: &Call, selected: bool, order: Option<&str>) -> ToolOutcome {
-        if self.read_only_host() || self.stop.load(Ordering::SeqCst) || selected || batch::collecting() {
-            return self.refuse(processes::STOP_TOOL, "Detener un proceso requiere una propuesta individual.");
+        if self.read_only_host() || self.stop.load(Ordering::SeqCst) {
+            return self.refuse(processes::STOP_TOOL, "No puedo detener un proceso en un servicio de solo lectura ni después de cancelar.");
+        }
+        if batch::collecting() {
+            return self.refuse(processes::STOP_TOOL, "Detener un proceso requiere una propuesta individual, fuera de un lote.");
         }
         match processes::Stop::prepare(self, call, order) {
-            Ok(plan) if plan.is_program() && self.direct_chat() => self.close_program(plan),
+            Ok(plan) if plan.is_program() && self.direct_chat() && !selected => self.close_program(plan),
+            Ok(plan) if selected => self.ask_op_card(Op::StopProcess(Box::new(plan)), Vec::new()),
             Ok(plan) => self.ask_op(Op::StopProcess(Box::new(plan)), Vec::new()),
             Err(why) => self.refuse(processes::STOP_TOOL, &why),
         }
@@ -23,17 +27,18 @@ impl Aether {
         if self.read_only_host() || self.stop.load(Ordering::SeqCst) {
             return self.refuse(TOOL, &Because::State.says("No puedo ejecutar comandos en un servicio de solo lectura ni después de cancelar."));
         }
-        if selected || batch::collecting() {
-            return self.refuse(TOOL, &Because::Arguments.says("Propón un comando por separado, fuera de una selección o un lote, y espera su resultado."));
+        if batch::collecting() {
+            return self.refuse(TOOL, &Because::Arguments.says("Propón un comando por separado, fuera de un lote, y espera su resultado."));
         }
-        if self.direct_chat() { return self.command_job(call); }
+        if self.direct_chat() && !selected { return self.command_job(call); }
         if !self.turn_edits_frozen() {
             return self.ask_edits_on(TOOL);
         }
         let plan = match Plan::prepare(self, call) { Ok(plan) => plan, Err(why) => return self.refuse(TOOL, &why) };
         let op = Op::Operation(Box::new(plan.clone()));
         let Some(diagnostic) = plan.diagnostic(false) else {
-            return self.ask_op(op, vec!["comando con los permisos de tu usuario, sin aislamiento".into()]);
+            let danger = vec!["comando con los permisos de tu usuario, sin aislamiento".into()];
+            return if selected { self.ask_op_card(op, danger) } else { self.ask_op(op, danger) };
         };
         let result = self.run_audited(&op, false, |_| operation::outcome_text(&plan.look(diagnostic, &*self.runner, plan.activity(self))));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: result.is_ok(), summary: status(&result) });
