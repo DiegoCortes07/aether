@@ -114,3 +114,43 @@ fn without_anything_new_or_in_the_supervised_chat_the_first_limit_asks() {
     assert_eq!(chat.turns().len(), 1);
     assert!(reply.contains("¿Quieres que continúe?"), "{reply}");
 }
+
+
+const FIXES_AND_CHECKS: &str = "arregla el login y comprueba que los tests pasen";
+
+/// A rig like the others of this file, whose user lets Aether change things here.
+fn fixes(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> (Rig, Arc<Chat>) {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, edits: true, ..Default::default() }, 3).unwrap();
+    let chat = run(&r, script);
+    (r, chat)
+}
+
+/// The host sends the model on with what is left of the request, which is to check: a check runs something.
+#[test]
+fn the_check_left_after_a_change_can_still_run() {
+    let (r, chat) = fixes(|turn, mcp| {
+        let (text, failed) = mcp.call("run_operation", json!({"command": format!("echo listo-{turn}")}));
+        assert!(!failed && text.contains(&format!("listo-{turn}")), "run {turn} of the model: {text}");
+        answer(if turn == 1 { "Cambié el login." } else { "Los tests pasan." })
+    });
+    let reply = r.aether.say(FIXES_AND_CHECKS).unwrap().reply;
+    assert_eq!(chat.turns().len(), 2, "the check was still to do: {reply}");
+    assert!(reply.contains("Los tests pasan."), "{reply}");
+}
+
+/// «Comprueba que…» is done once a command of the turn did it, whatever tool ran it, and the answer that tells it stays.
+#[test]
+fn a_check_that_a_command_already_did_is_not_left() {
+    let (r, chat) = fixes(|turn, mcp| {
+        if turn > 1 { return answer("En este turno no puedo correr los tests."); }
+        for command in ["echo cambio", "echo pasan"] {
+            let (text, failed) = mcp.call("run_operation", json!({"command": command}));
+            assert!(!failed, "{text}");
+        }
+        answer("Cambié el login y los tests pasan.")
+    });
+    let reply = r.aether.say(FIXES_AND_CHECKS).unwrap().reply;
+    assert_eq!(chat.turns().len(), 1, "it was all done: {reply}");
+    assert!(reply.contains("Cambié el login y los tests pasan."), "{reply}");
+}

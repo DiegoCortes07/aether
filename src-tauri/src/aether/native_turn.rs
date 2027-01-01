@@ -393,7 +393,14 @@ impl Guardrails {
             if !text.starts_with("failed: ") { self.made.push(call.clone()); }
             self.failed_git.acted_by(call);
         }
-        let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
+        let attended = if refused {
+            self.plan.refuse(call);
+            None
+        } else if super::completed_check(call, text) {
+            self.plan.attend_checked_call(call)
+        } else {
+            self.plan.attend_call(call)
+        };
         self.reads.record(call, text);
         self.reads.record_plain(call, stamp, text);
         self.failed_git.record(call, text);
@@ -2658,7 +2665,14 @@ impl Aether {
                     mending = if let Again::Promise(sure) = why { Some(sure) } else { None };
                     // To keep a promise it only looks, or leaves a wait: what it did is done.
                     if read_or_reply_only || mending.is_some() {
-                        gate = backlog::OwnedToolGate::ReadOnly;
+                        // A pending check (possibly after an approval card) must still be runnable. Keep the existing
+                        // no-more-launches gate for it: the recorded progress guards prevent replay of the resolved action,
+                        // while the gate keeps this continuation from gaining agent-launch authority.
+                        gate = if mending.is_none() && backlog::PlanTracker::has_check(&remaining) {
+                            backlog::OwnedToolGate::PairNoMoreLaunches
+                        } else {
+                            backlog::OwnedToolGate::ReadOnly
+                        };
                     }
                     remaining_steps = remaining;
                     continuing = true;

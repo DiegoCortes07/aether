@@ -92,6 +92,47 @@ fn a_list_of_what_is_left_holds_none_of_the_calls_made() {
     assert_eq!(plan.labels(), ["Actualizar el CHANGELOG"]);
 }
 
+#[test]
+fn only_a_verified_operation_attends_a_remaining_check() {
+    use super::backlog::PlanTracker;
+    let mut plan = PlanTracker::from_strings(["Comprueba que los tests pasen".to_owned()]);
+    let before = plan.labels();
+    assert_eq!(before.len(), 1);
+    assert!(PlanTracker::has_check(plan.steps()));
+
+    // A read or an ordinary command is not proof that this check ran.
+    assert_eq!(plan.attend_call(&Call { tool: "read_file".into(), args: json!({"path": "README.md"}) }), None);
+    assert_eq!(plan.attend_call(&Call { tool: "run_operation".into(), args: json!({"command": "echo cambio"}) }), None);
+    assert_eq!(plan.labels(), before);
+
+    // The dispatcher tells the tracker only after the check was actually performed.
+    let checked = Call { tool: "run_operation".into(), args: json!({"command": "npm test"}) };
+    assert_eq!(plan.attend_checked_call(&checked).as_deref(), before.first().map(String::as_str));
+    assert!(plan.labels().is_empty());
+}
+
+#[test]
+fn an_operation_that_does_the_change_does_not_also_complete_the_later_check() {
+    use super::backlog::PlanTracker;
+    let mut plan = PlanTracker::from_strings(["Cambia el login".to_owned(), "Comprueba que los tests pasen".to_owned()]);
+    let call = Call { tool: "run_operation".into(), args: json!({"command": "echo cambio y tests pasan"}) };
+    assert!(plan.attend_checked_call(&call).is_some());
+    assert_eq!(plan.labels(), ["Comprueba que los tests pasen"]);
+
+    let check = Call { tool: "run_operation".into(), args: json!({"command": "npm test"}) };
+    assert_eq!(plan.attend_checked_call(&check).as_deref(), Some("Comprueba que los tests pasen"));
+    assert!(plan.labels().is_empty());
+}
+
+#[test]
+fn one_observed_check_does_not_mark_a_second_check_done() {
+    use super::backlog::PlanTracker;
+    let mut plan = PlanTracker::from_strings(["Comprueba que los tests pasen".to_owned(), "Ejecuta el lint".to_owned()]);
+    assert!(PlanTracker::has_check(plan.steps()));
+    plan.attend_checked_call(&Call { tool: "project_process".into(), args: json!({"action": "check"}) });
+    assert_eq!(plan.labels(), ["Ejecuta el lint"]);
+}
+
 /// The model writes its list next to a call that the list leaves out, and that call used to take the first step of it.
 #[test]
 fn a_call_made_beside_the_list_takes_no_step_of_it() {

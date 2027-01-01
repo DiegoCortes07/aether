@@ -153,3 +153,5 @@ Pide «sube la rama mejoras a origin, sin PR». La publicación sigue revisando 
 **Cancelar no equivale a deshacer.** Si Git ya envió cambios o creó una PR, detener el proceso no los retira. Comprueba el estado del remoto antes de repetir la operación.
 
 Si el servidor se inició con `run_operation`, «apaga el servidor» vuelve al chat para identificar el proceso en lugar de suponer que no existe o cerrar cualquier operación. «El puerto 3000 está tomado, libéralo» pide liberar ese puerto. Preguntar qué lo ocupa no es una orden de cierre.
+
+Si pediste cambiar y comprobar, la comprobación puede ir dentro de la edición o en una operación aparte. El chat conserva las herramientas para una comprobación pendiente después de resolver una tarjeta. Una comprobación iniciada no equivale a un resultado favorable: si continúa como proceso, espera su resultado sin repetirla.

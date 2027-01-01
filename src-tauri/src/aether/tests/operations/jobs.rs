@@ -609,3 +609,21 @@ fn a_check_cut_by_its_limit_says_the_way_to_more_time() {
     r.aether.set_run_timeout_for_test(None);
     assert!(told.contains("Comprobación cortada sin terminar") && told.contains("run_operation"), "{told}");
 }
+
+/// «Cierra el agente y luego comprueba que…»: after its card the rest is still their order, and to check something or to tell
+/// why it fails something has to run.
+#[test]
+fn what_is_left_of_a_request_after_its_card_may_run_what_it_needs() {
+    let (repo, r, _console) = chat();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([one_call("stop_agent", json!({ "target": "t-gs1" }))]);
+    r.aether.say("cierra el agente t-gs1 y luego comprueba que los tests pasen").unwrap();
+    assert!(r.aether.question_expires().is_some(), "closing a terminal asks");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        one_call(RUN, json!({ "folder": repo.repo, "command": "echo bien" })), json!({ "say": "Pasan." }).to_string(),
+    ]);
+    let before = r.prompts().len();
+    r.aether.say("sí").unwrap();
+    let seen = r.prompts().split_off(before).join("\n");
+    assert!(seen.contains("comprueba que los tests pasen"), "the rest of the request was lost: {seen}");
+    assert!(seen.contains("] run_operation -> Operación local: código 0;"), "{seen}");
+}

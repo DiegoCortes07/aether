@@ -1088,6 +1088,10 @@ pub(super) struct PlanTracker {
     message: Option<usize>,
 }
 
+fn check_step(step: &PlanStep) -> bool {
+    step.kind == StepKind::Read && step.shown() && plan_steps::runs_something(&step.text)
+}
+
 impl PlanTracker {
     pub(super) fn from_request(request: &str) -> Self {
         let steps = decompose_request(request);
@@ -1169,6 +1173,9 @@ impl PlanTracker {
 
     pub(super) fn labels(&self) -> Vec<String> { self.shown().map(PlanStep::label).collect() }
 
+    /// Whether the remaining user request includes a check that a continuation must be allowed to run.
+    pub(super) fn has_check(steps: &[PlanStep]) -> bool { steps.iter().any(check_step) }
+
     /// What the answer that ends the turn has to name as left. Of what the user may have taken back, only when the answer
     /// itself tells nothing (`unsaid`, see `says_nothing`).
     pub(super) fn pending_labels(&self, unsaid: bool) -> Vec<String> { self.left_by(unsaid).map(PlanStep::label).collect() }
@@ -1217,15 +1224,31 @@ impl PlanTracker {
         attended
     }
 
+    /// Attends the call normally, then also attends a remaining check when the host observed that this exact call ran it.
+    /// The caller supplies that fact from the operation result; text in an unrelated read or command is not evidence.
+    pub(super) fn attend_checked_call(&mut self, call: &Call) -> Option<String> {
+        let acted = self.attend_call(call);
+        // Only an edit with a check receipt can discharge two tasks. A command
+        // that performed the requested change is not the subsequent test.
+        if acted.is_some() && !matches!(call.tool.as_str(), "edit_file" | "write_file") { return acted; }
+        let checked = self.steps.iter().position(check_step).map(|i| self.steps.remove(i).label());
+        match (acted, checked) {
+            (Some(a), Some(c)) if a != c => Some(format!("{a}; {c}")),
+            (Some(a), _) => Some(a),
+            (_, Some(c)) => Some(c),
+            _ => None,
+        }
+    }
+
     /// The matching step for `call`: read-only calls attend a leading Read step;
-    /// verification commands (`run_command`) may also attend a leading or remaining Read step («verifica»);
+    /// verification commands may also attend a leading or remaining Read step («verifica»);
     /// action calls attend the first Action step that they can be (never silently deleting an unanswered Reply step). What
     /// the model calls beside its own list is not in it (`Listed`).
     fn attend_step(&mut self, call: &Call) -> Option<String> {
         if super::is_local_memory_write(&call.tool) { return None; }
         let first = self.steps.first().filter(|s| s.listed != Some(Listed::Now));
         if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
-            if first.is_some_and(|s| s.kind == StepKind::Read) {
+            if first.is_some_and(|s| s.kind == StepKind::Read && !check_step(s)) {
                 return Some(self.steps.remove(0).label());
             }
             return None;
@@ -2419,7 +2442,15 @@ impl Aether {
         let read_or_reply_only = !(ran && backlog.means) && !backlog.steps.is_empty()
             && backlog.steps.iter().all(|s| matches!(s.kind, StepKind::Reply | StepKind::Read))
             && backlog.overflow.is_empty() && (!ran || backlog.refused.is_empty()) && missing.is_none();
-        let gate = if read_or_reply_only {
+        let check_remains = PlanTracker::has_check(&remaining_steps);
+        let gate = if read_or_reply_only && check_remains {
+            let texts: Vec<&str> = remaining_steps.iter().map(|s| s.text.as_str()).collect();
+            seeds.push(format!(
+                "[AETHER] The preceding action is resolved. Continue only the remaining part(s) of the user's request: {}. You may run their requested checks and repair the requested work if a check finds a problem, but do not repeat the resolved action or launch/propose an agent.\n",
+                texts.join("; "),
+            ));
+            ToolGate::Pair(PairContinuation::NoMoreLaunches)
+        } else if read_or_reply_only {
             let texts: Vec<&str> = remaining_steps.iter().map(|s| s.text.as_str()).collect();
             seeds.push(format!(
                 "[AETHER] The preceding action is already resolved. Complete ONLY the remaining independent part(s) of the user's request: {}. You may use read-only tools if you need to inspect code, docs, or state to answer accurately, but DO NOT repeat the previous action or start/propose any mutating action or agent launch.\n",

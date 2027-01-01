@@ -5489,7 +5489,12 @@ impl Aether {
                             if !read_only {
                                 // One that did not work is still to be done.
                                 if !text.starts_with("failed: ") { made.push(call.clone()); }
-                                if let Some(attended) = plan_tracker.attend_call(call) {
+                                let attended = if completed_check(call, &text) {
+                                    plan_tracker.attend_checked_call(call)
+                                } else {
+                                    plan_tracker.attend_call(call)
+                                };
+                                if let Some(attended) = attended {
                                     self.emit_console_block(|| ConsoleMessage::StepAttended(attended));
                                 }
                             } else if !read_consumed {
@@ -9458,6 +9463,19 @@ impl ToolOutcome {
             && !matches!(value.get("state").and_then(serde_json::Value::as_str), Some("refused" | "unavailable" | "offline" | "error" | "failed"))
             && value.get("exitCode").and_then(serde_json::Value::as_i64).is_none_or(|code| code == 0)
             && value.get("ok").and_then(serde_json::Value::as_bool) != Some(false)
+    }
+}
+
+/// Did the host run (or take responsibility for) a check? This tracks work, never
+/// a passing verdict. Inspect the host receipt, not a marker in the child's output.
+fn completed_check(call: &Call, text: &str) -> bool {
+    match call.tool.as_str() {
+        "run_operation" => text.starts_with("Operación local: código 0;"),
+        processes::TOOL => text.starts_with("Inicié compilación · PID "),
+        "edit_file" | "write_file" => call.args.get("check").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+            && text.strip_prefix("Hecho. ").and_then(|s| s.split_once("\n\n"))
+                .is_some_and(|(_, report)| report.starts_with("Comando: ") || report.starts_with("running: ")),
+        _ => false,
     }
 }
 
