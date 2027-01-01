@@ -2982,15 +2982,15 @@ where
                 }
                 let mut selection = selection;
                 if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
-                    let area = panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p)));
+                    let area = panel.transcript_area(chat_inside(&p));
                     if let (Some(area), Some(selection)) = (area, selection.as_deref_mut().filter(|selection| selection.logical_bound())) {
                         selection.refresh(panel.rendered_rows());
                         selection.viewport(area, panel.transcript_top(), None);
+                        selection.covered(panel.orders_area(chat_inside(&p)));
                     }
                     // What can be done with the passage selected, or with the message chosen.
                     if area.is_some() && answer_actions::free(state) && !board.inbox.is_open() && !board.window_open() {
-                        let bar = area.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
-                        answer_actions::render(frame, bar, &answer_actions::offered(selection.as_deref_mut(), panel));
+                        answer_actions::render(frame, actions_row(&p, panel, area), &answer_actions::offered(selection.as_deref_mut(), panel));
                     }
                 }
                 if let Some(selection) = selection {
@@ -3866,11 +3866,16 @@ where
                 let size = terminal.size().map_err(io::Error::other)?;
                 // The screen the last frame was drawn with: an attached terminal moves the chat (S9).
                 let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
-                let transcript = if state.modal.is_none() {
+                // The list of orders takes the pointer, but not the wheel: that one moves the conversation there too.
+                let on_orders = matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(_)) && match (screen, panel.as_ref()) {
+                    (Screen::Panels(p), Some(panel)) => on_orders(&p, &state, board.content(), panel, Position::new(event.column, event.row)),
+                    _ => false,
+                };
+                let transcript = if state.modal.is_none() && !on_orders {
                     match (screen, panel.as_ref()) {
                         // Under the list of agents that floats over it the conversation takes nothing.
                         (Screen::Panels(p), Some(_)) if layout::floats(&p) && p.radar.contains(Position::new(event.column, event.row)) => None,
-                        (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
+                        (Screen::Panels(p), Some(panel)) => panel.transcript_area(chat_inside(&p)),
                         _ => None,
                     }
                 } else { None };
@@ -3878,7 +3883,7 @@ where
                 let mut dropped = false;
                 if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
                     let at = Position::new(event.column, event.row);
-                    let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                    let bar = actions_row(&p, panel, transcript);
                     let over_bar = bar.contains(at) && at.y + 1 == bar.bottom();
                     if event.kind == MouseEventKind::Moved && !over_bar {
                         let row = transcript.filter(|area| area.contains(at) && !panel.has_picked() && answer_actions::free(&state)
@@ -3893,6 +3898,14 @@ where
                 if event.kind == MouseEventKind::Moved {
                     break 'mouse if dropped { Action::Redraw } else { Action::None };
                 }
+                // A press on that list is its own: nothing under it hears it and the keys stay where they were.
+                if on_orders && event.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
+                        panel.orders_click(chat_inside(&p), Position::new(event.column, event.row));
+                    }
+                    selection = None;
+                    break 'mouse Action::Redraw;
+                }
                 let mut reply_action = false;
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
@@ -3902,7 +3915,7 @@ where
                         panel.form_released();
                         state.form = panel.form_keys();
                         let passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
-                        let bar = transcript.and_then(|area| panel.hover_bar(area)).unwrap_or_else(|| answer_actions::row(&p));
+                        let bar = actions_row(&p, panel, transcript);
                         reply_action = transcript.is_some() && !board.inbox.is_open()
                             && answer_actions::click(bar, at, passage, panel, &mut state);
                         dropped |= !reply_action && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
@@ -4354,6 +4367,7 @@ where
         if let Some(panel) = panel.as_mut() {
             match action {
                 Action::ToggleMergeActivity => panel.merges.toggle(),
+                Action::ToggleOrders => panel.orders.toggle(),
                 Action::NextDetail => panel.detail_key(true),
                 Action::ToggleDetail => panel.detail_key(false),
                 Action::DraftMergeAction if state.text().is_empty() => {
@@ -4944,6 +4958,28 @@ fn chat_pane(p: &layout::Panels) -> Rect {
         return area;
     }
     Rect::new(area.x, area.y + 6, area.width, area.height - 6)
+}
+
+/// The inside of that pane, which `chat::render` draws and a click is tested against.
+fn chat_inside(p: &layout::Panels) -> Rect { theme::block(AETHER_TITLE).inner(chat_pane(p)) }
+
+/// Whether the cell at `at` is of the list of orders: it floats over the conversation, and every window floats over it.
+fn on_orders(p: &layout::Panels, state: &State, content: Option<&Content>, panel: &Panel, at: Position) -> bool {
+    let on = |area: Rect| area.contains(at);
+    panel.orders_area(chat_inside(p)).is_some_and(on)
+        && state.modal.is_none()
+        // With no room beside the chat the inspector covers it, but while a window of the detail is open it is not drawn.
+        && (state.inspector == inspector::View::General || corner_covered(p, state) || content.is_some_and(Content::window_open))
+        && !(layout::is_rail(p) && content.is_some_and(Content::sheet_open) && on(p.detail))
+        && !state.preview().and_then(|preview| layout::preview_area_with_width(p, preview.rows(), preview.popup_width())).is_some_and(on)
+}
+
+/// The row of the actions: the one of the answer under the pointer or, without it, the one over the composer. The list of
+/// orders covers its end.
+fn actions_row(p: &layout::Panels, panel: &Panel, transcript: Option<Rect>) -> Rect {
+    // The one over the composer is the last of the chat's pane, which the list never reaches.
+    let Some(bar) = transcript.and_then(|area| panel.hover_bar(area)) else { return answer_actions::row(p) };
+    chat::orders::beside(bar, panel.orders_area(chat_inside(p)))
 }
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the

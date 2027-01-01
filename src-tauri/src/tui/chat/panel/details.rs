@@ -63,20 +63,20 @@ impl Panel {
     /// Runs `change` (when `toggle`), which opens or closes what the row `up` rows above the newest one heads, and keeps
     /// that row where it was read; `height` is how many rows it is.
     pub(super) fn keep_row(&mut self, up: usize, height: usize, toggle: bool, change: impl FnOnce(&mut Self)) {
-        let title_height = height;
-        let row = self.rendered_rows().len() - 1 - up;
-        let top = self.transcript_top();
-        let height = self.view.get().1.max(1);
+        let (total, view, clear) = (self.rendered_rows().len(), self.view.get().1.max(1), self.clear_rows());
+        let row = total - 1 - up;
+        // The row after the last one in view: with the oldest one below the list of orders, the view starts before any row.
+        let end = total.saturating_sub(self.scroll.get()).max(clear);
         if toggle {
             change(self);
             self.rendered.take();
         }
         // Everything above the title is unchanged. Keep it in place, unless it
         // would be off screen or there would be no room for its first detail.
-        let wanted = if row < top || row >= top + height { row }
-            else if toggle { top.max((row + title_height + 1).saturating_sub(height).min(row)) }
-            else { top };
-        let next = self.rendered_rows().len().saturating_sub(wanted + height);
+        let end = if row >= end || row + view < end { row + clear }
+            else if toggle { end.max((row + height + 1).min(row + clear)) }
+            else { end };
+        let next = self.rendered_rows().len().saturating_sub(end);
         self.scroll_by(next as isize - self.scroll.get() as isize);
     }
 }

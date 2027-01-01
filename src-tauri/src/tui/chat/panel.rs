@@ -854,6 +854,7 @@ impl RenderedCache {
 pub(in crate::tui) struct Panel {
     origins: answers::Origins,
     pub(in crate::tui) merges: super::merge::Strip,
+    pub(in crate::tui) orders: super::orders::List,
     log: Log,
     /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
     arrivals: Vec<(super::Arrival, Instant, usize)>,
@@ -1203,7 +1204,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1470,7 +1471,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let mut next = if now > 0 { (now + after).saturating_sub(before) } else { 0 };
         let up = self.rendered.borrow().get(self.render_key()).and_then(|entry| entry.2.activity.iter().find(|a| a.first == shown.first).map(|a| a.up));
         let height = self.view.get().1;
-        if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - height; }
+        if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - self.clear_rows(); }
         self.scroll_by(next as isize - now as isize);
     }
 
@@ -2366,7 +2367,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         panel._backend = Some(backend);
         panel.refresh_engine_view();
         panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
+        // A test starts it by itself, over the orders it made.
+        if !cfg!(test) { panel.watch_orders(); }
         panel
+    }
+
+    /// From now on the list of orders shows the ones of this chat's database. Its thread ends with the panel.
+    pub(in crate::tui) fn watch_orders(&mut self) {
+        if let Some(memory) = self.engine.as_ref().and_then(|engine| engine.live_memory()) {
+            self.orders = super::orders::List::watch(&memory, super::orders::carry);
+        }
+    }
+
+    /// These orders in the list, for the tests and the preview that need some.
+    #[cfg(test)]
+    pub(in crate::tui) fn with_orders(mut self, orders: &[crate::aether::orders::Order]) -> Self {
+        self.orders = super::orders::List::of(orders);
+        self
     }
 
     pub(in crate::tui) fn launch_selection(&self) -> Option<aether::LaunchSelection> {
@@ -2556,7 +2573,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2814,11 +2831,25 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if self.scroll.get() == 0 { 0 } else { self.log.pushed().saturating_sub(self.mark) }
     }
 
+    /// The body of the conversation in `inner`, with the rows under the transcript; nothing while another view covers it.
+    fn body_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        (!self.integrations_cover()).then(|| super::pinned_layout(self.over_form(self.live_test.areas(inner).0), self).parts.body)
+    }
+
+    /// The cells that the list of orders covers of the conversation: what is under them takes no click and is not marked.
+    pub(in crate::tui) fn orders_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        self.orders.area(self.body_area(inner)?)
+    }
+
+    /// A press at `at`; false when it is not on the list of orders.
+    pub(in crate::tui) fn orders_click(&mut self, inner: ratatui::layout::Rect, at: ratatui::layout::Position) -> bool {
+        self.body_area(inner).is_some_and(|body| self.orders.click(body, at))
+    }
+
     /// Visible log rows in the last frame, not the sky, header, live status, footer or scroll thumb.
     /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
     pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
-        if self.integrations_cover() { return None; }
-        let body = super::pinned_layout(self.over_form(self.live_test.areas(inner).0), self).parts.body;
+        let body = self.body_area(inner)?;
         let (width, talk) = self.view.get();
         let rows = if self.scroll.get() == 0 {
             self.cached_rendered_len()
@@ -2917,11 +2948,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.view.set((width, height));
         if self.scroll.get() > 0 {
             if let Some(total) = self.cached_rendered_len() {
-                self.scroll.set(self.scroll.get().min(total.saturating_sub(height)));
+                self.scroll.set(self.scroll.get().min(total.saturating_sub(self.clear_rows())));
             } else {
                 let extent = self.scroll.get().saturating_add(height);
                 let laid = super::visible_rows_count(&self.log, width, extent);
-                if laid < extent { self.scroll.set(self.scroll.get().min(laid.saturating_sub(height))); }
+                if laid < extent { self.scroll.set(self.scroll.get().min(laid.saturating_sub(self.clear_rows()))); }
             }
         }
     }
@@ -2931,16 +2962,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if self.scroll.get() > 0 {
             return true;
         }
-        let (width, height) = self.view.get();
+        let (width, height) = (self.view.get().0, self.clear_rows());
         if let Some(len) = self.cached_rendered_len() {
             return len > height;
         }
         super::exceeds_height(&self.log, width, height)
     }
 
-    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
+    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits), with the ones that the
+    /// list of orders covers: the oldest can be brought below it too.
     pub(in crate::tui) fn max_scroll(&self) -> usize {
-        self.rendered_rows().len().saturating_sub(self.view.get().1)
+        self.rendered_rows().len().saturating_sub(self.clear_rows())
+    }
+
+    /// The rows of the view below the list of orders, which covers the first ones. A jump leaves what it looks for on the first
+    /// of these, and a page turns so many: nothing goes by without having been in sight.
+    pub(super) fn clear_rows(&self) -> usize {
+        self.view.get().1.saturating_sub(self.orders.covered()).max(1)
     }
 
     /// Moves the view `lines` rows: positive towards older messages, negative towards the newest (the mouse wheel of T18b
@@ -2955,7 +2993,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 let height = self.view.get().1;
                 let extent = requested.saturating_add(height);
                 let laid = super::visible_rows_count(&self.log, self.view.get().0, extent);
-                if laid < extent { requested.min(laid.saturating_sub(height)) } else { requested }
+                if laid < extent { requested.min(laid.saturating_sub(self.clear_rows())) } else { requested }
             } else {
                 requested.min(self.max_scroll())
             }
@@ -2968,7 +3006,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// A chat scroll key (`keys` rule 6).
     pub(in crate::tui) fn scroll(&mut self, key: Scroll) {
-        let page = self.view.get().1.saturating_sub(1).max(1) as isize;
+        let page = self.clear_rows().saturating_sub(1).max(1) as isize;
         match key {
             Scroll::PageUp => self.scroll_by(page),
             Scroll::PageDown => self.scroll_by(-page),
@@ -2977,7 +3015,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Scroll::PreviousQuestion | Scroll::NextQuestion => {
                 self.rendered_rows();
                 let now = self.scroll.get();
-                let top = now + self.view.get().1.saturating_sub(1);
+                let top = now + self.clear_rows() - 1;
                 let target = self.rendered.borrow().get(self.render_key()).and_then(|entry| {
                     let mut starts = entry.2.questions.iter().copied();
                     if key == Scroll::PreviousQuestion {
@@ -3433,6 +3471,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if choices.is_empty() { return Vec::new(); }
         let Some(area) = self.transcript_area(inner) else { return Vec::new() };
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
+        let orders = self.orders_area(inner);
         let cache = self.rendered.borrow();
         let spots = cache.get(self.render_key()).map_or(&[][..], |entry| entry.2.spots.as_slice());
         // A card's buttons, an answer's options and its suggestions are never mixed up.
@@ -3440,7 +3479,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
             let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
-            Some((spot.button, ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1)))
+            let cells = ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1);
+            Some((spot.button, super::orders::beside(cells, orders))).filter(|(_, cells)| !cells.is_empty())
         }).collect()
     }
 
@@ -3550,9 +3590,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         form.split(area).0
     }
 
-    /// This frame does not show the form: it takes no key and no click until one does.
+    /// This frame does not show the form: it takes no key and no click until one does. Neither does the list of orders, which a
+    /// frame with the conversation places after this (`render_beside`).
     pub(in crate::tui) fn form_unseen(&self) {
         if let Some(form) = &self.form { form.unseen(); }
+        self.orders.unseen();
     }
 
     /// The mouse was pressed: a form that had the keys of a message being written gives them back, unless it is on the form.
@@ -3741,6 +3783,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= std::mem::replace(&mut self.waiting, waiting) != waiting;
         let computer = self.computer_indicator();
         changed |= self.computer_tick.replace(computer) != computer;
+        // It floats over the conversation, so its rows stay too.
+        changed |= self.orders.poll(crate::collector::now_ms());
         if let Some(message) = self.live_test.poll_journal() {
             if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;

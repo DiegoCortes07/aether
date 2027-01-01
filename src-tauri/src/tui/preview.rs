@@ -428,9 +428,10 @@ pub(super) fn html(buf: &Buffer) -> String {
             }
             let weight = if cell.modifier.contains(Modifier::BOLD) { ";font-weight:700" } else { "" };
             let dim = if cell.modifier.contains(Modifier::DIM) { ";opacity:.6" } else { "" };
+            let struck = if cell.modifier.contains(Modifier::CROSSED_OUT) { ";text-decoration:line-through" } else { "" };
             let width = if wide { ";width:2ch" } else { "" };
             let symbol = cell.symbol().replace('&', "&amp;").replace('<', "&lt;");
-            let _ = write!(out, "<span style=\"color:{fg};background:{bg}{weight}{dim}{width}\">{symbol}</span>");
+            let _ = write!(out, "<span style=\"color:{fg};background:{bg}{weight}{dim}{struck}{width}\">{symbol}</span>");
         }
         out.push('\n');
     }
@@ -476,7 +477,7 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: &Panel, prepa
     html(terminal.backend().buffer())
 }
 
-/// The cells of `buf` as the bytes a terminal draws them with (24-bit colours, bold, dim, reversed), one row a line:
+/// The cells of `buf` as the bytes a terminal draws them with (24-bit colours, bold, dim, reversed, struck), one row a line:
 /// what `write_the_frames` saves, to look at a scene in a real terminal, with that terminal's own font and glyphs.
 fn ansi(buf: &Buffer) -> String {
     let paint = |color: Color, ground: u8| match color {
@@ -493,7 +494,7 @@ fn ansi(buf: &Buffer) -> String {
             let cell = &buf[(x, y)];
             skip = ratatui::text::Span::raw(cell.symbol()).width() > 1;
             let mut codes = vec!["0".to_owned(), paint(cell.fg, 38), paint(cell.bg, 48)];
-            for (modifier, code) in [(Modifier::BOLD, "1"), (Modifier::DIM, "2"), (Modifier::ITALIC, "3"), (Modifier::UNDERLINED, "4"), (Modifier::REVERSED, "7")] {
+            for (modifier, code) in [(Modifier::BOLD, "1"), (Modifier::DIM, "2"), (Modifier::ITALIC, "3"), (Modifier::UNDERLINED, "4"), (Modifier::REVERSED, "7"), (Modifier::CROSSED_OUT, "9")] {
                 if cell.modifier.contains(modifier) {
                     codes.push(code.to_owned());
                 }
@@ -546,6 +547,13 @@ fn conversation() -> Panel {
     panel.poll();
     std::mem::forget(tx);
     panel.answered_by("deepseek-v4-flash", Some("high"), &[2_300, 1_250, 8_400]).with_memory_state("available")
+}
+
+/// That conversation with the list of `orders` in its corner, closed or `open`.
+fn with_orders(orders: &[crate::aether::orders::Order], open: bool) -> Panel {
+    let mut panel = conversation().with_orders(orders);
+    if open { panel.orders.toggle(); }
+    panel
 }
 
 /// An agent being launched: the card of the mission with its brief and, once `launched`, what AETHER says it did.
@@ -903,6 +911,7 @@ fn page(scenes: &[(String, String)]) -> String {
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
+    use super::chat::orders::tests::{asking, begun, two};
     use super::interface::Interface::{Colony, Horizon, Orbit};
     let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
     let state = |focus: Focus, input: &str, command: bool, modal: bool| {
@@ -1010,6 +1019,21 @@ fn write_the_preview_page() {
         ("160×50 · Órbita · alba, el tema claro", design(Orbit, "alba", || scene(160, 50, &typing, true))),
         ("160×50 · Horizonte · aurora", design(Horizon, "aurora", || scene(160, 50, &typing, true))),
         ("160×50 · Colonia · selene", design(Colony, "selene", || scene(160, 50, &typing, true))),
+        // The list of orders over the corner of the chat: closed, open, with an agent on each step, with one that waits for the
+        // user, beside the list of agents, by day, and where there is less and less room.
+        ("160×50 · Órbita · lista de encargos", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&two(), false)))),
+        ("160×50 · Órbita · lista de encargos desplegada (Ctrl+T)", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&two(), true)))),
+        ("160×50 · Órbita · un encargo que empieza, con sus agentes", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&[begun()], true)))),
+        ("160×50 · Horizonte · un solo encargo", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, with_orders(&two()[..1], false)))),
+        ("160×50 · Horizonte · un solo encargo, desplegado", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, with_orders(&two()[..1], true)))),
+        ("160×50 · Horizonte · con la lista de agentes al lado (Esc)", design(Horizon, "medianoche", || scene_with(160, 50, &State::default(), true, with_orders(&two(), true)))),
+        ("160×50 · Colonia · un encargo te necesita", design(Colony, "marte", || scene_with(160, 50, &typing, true, with_orders(&asking(), false)))),
+        ("160×50 · Colonia · un encargo te necesita, desplegado", design(Colony, "marte", || scene_with(160, 50, &typing, true, with_orders(&asking(), true)))),
+        ("160×50 · Órbita · alba · un encargo te necesita", design(Orbit, "alba", || scene_with(160, 50, &typing, true, with_orders(&asking(), true)))),
+        ("140×44 · Riel · lista de encargos desplegada", rail(|| scene_with(140, 44, &typing, true, with_orders(&two(), true)))),
+        ("100×32 · chat estrecho · lista de encargos desplegada", scene_with(100, 32, &typing, true, with_orders(&two(), true))),
+        ("100×26 · chat bajo · la lista de encargos cuenta los pasos hechos en una fila", scene_with(100, 26, &typing, true, with_orders(&two(), true))),
+        ("84×30 · sitio solo para la lista de encargos plegada", scene_with(84, 30, &typing, true, with_orders(&two(), true))),
     ];
     std::fs::write(path, page(&scenes.map(|(title, body)| (title.to_owned(), body)))).unwrap();
 }

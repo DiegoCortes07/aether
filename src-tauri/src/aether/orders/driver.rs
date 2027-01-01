@@ -541,6 +541,7 @@ fn check(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Ha
         Ok(Checking::Nothing) if order.grant.unchecked => { step.drop_it("sin comprobaciones"); Ok(Next::Now) }
         Ok(Checking::Nothing) => {
             let (text, options) = says::nothing_checks_it(order);
+            order.steps[at].note = "necesito que elijas".to_owned();
             order.steps[at].ask(Asks::Unchecked, text.clone(), options, world.now());
             order.tell_question(at, text);
             Ok(Next::Never)

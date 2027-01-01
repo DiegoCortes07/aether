@@ -170,6 +170,24 @@ fn a_click_on_the_form_is_its_own_and_one_over_it_is_the_conversations() {
     assert!(draw(&panel).contains("escribe tu respuesta"));
 }
 
+/// The list of orders hangs over the conversation that the form leaves, never over the form.
+#[test]
+fn the_list_of_orders_leaves_the_form_alone() {
+    let (_, _tx, panel) = setup(&["Alcance"]);
+    let inner = Rect::new(0, 0, SIZE.0, SIZE.1);
+    let bare = draw(&panel);
+    let mut panel = panel.with_orders(&crate::tui::chat::orders::tests::two());
+    panel.orders.toggle();
+    let all = draw(&panel);
+    let over = panel.orders_area(inner).unwrap();
+    let (rows, form) = (all.lines().collect::<Vec<_>>(), bare.lines().position(|row| row.contains("Aether te pregunta")).unwrap());
+    assert!(usize::from(over.bottom()) <= form && rows[usize::from(over.bottom()) - 1].contains('╰'), "{all}");
+    assert!(rows[form..].iter().copied().eq(bare.lines().skip(form)), "the form is as it was: {all}");
+    assert!(!panel.orders_click(inner, Position::new(over.x + 5, form as u16)), "nor does it take a press on it");
+    assert!(panel.orders_click(inner, Position::new(over.x + 5, over.y + 1)));
+    assert!(panel.orders_area(inner).unwrap().height < over.height, "a press on its header closes it");
+}
+
 /// The options and the suggestions of an answer give way to its questions: one thing to answer at a time.
 #[test]
 fn the_questions_close_the_selector_that_was_open() {

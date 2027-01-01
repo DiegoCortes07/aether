@@ -32,7 +32,7 @@ fn the_keys_that_already_existed_are_in_the_table_too() {
     for keys in ["q", "o", "i", "/", ":", "!", "?", "m", "0", "1 – 4", "Espacio / Tab", "j / k", "Enter"] {
         assert!(listed(keys, RADAR), "{keys} is missing from «{RADAR}»");
     }
-    for keys in ["PageUp / PageDown", "Ctrl+↑ / Ctrl+↓", "Ctrl+Home / Ctrl+End", "Ctrl+X"] {
+    for keys in ["PageUp / PageDown", "Ctrl+↑ / Ctrl+↓", "Ctrl+Home / Ctrl+End", "Ctrl+X", "Ctrl+T"] {
         assert!(listed(keys, RADAR_Y_ENTRADA), "{keys} is missing from «{RADAR_Y_ENTRADA}»");
     }
     assert!(listed("Esc", VENTANA) && listed("Esc / q", SELECTOR) && listed("Ctrl+]", TERMINAL));

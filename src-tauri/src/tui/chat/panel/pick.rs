@@ -191,7 +191,7 @@ impl Panel {
     pub(in crate::tui) fn pick_previous(&mut self) -> bool {
         self.log.details.hovered = None;
         let messages = self.messages();
-        let (below, height) = (self.scroll.get(), self.view.get().1.max(1));
+        let (below, height) = (self.scroll.get(), self.clear_rows());
         let next = match self.picked_block() {
             Some(now) => messages.iter().find(|block| block.up > now.up),
             // Its last row is over the bottom of the view, and its first one under the top.

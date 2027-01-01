@@ -104,10 +104,10 @@ impl Panel {
     }
 
     /// Scrolls the least that brings drawn row `row` into the view: to its top edge when it is above, to its bottom edge
-    /// when it is below; a row already in view moves nothing.
+    /// when it is below; a row already in view moves nothing. What the list of orders covers is not in view.
     fn reveal_row(&mut self, row: usize) {
         let total = self.rendered_rows().len();
-        let talk = self.view.get().1.max(1);
+        let talk = self.clear_rows();
         let scroll = self.scroll.get();
         let bottom = total.saturating_sub(scroll);
         let top = bottom.saturating_sub(talk);

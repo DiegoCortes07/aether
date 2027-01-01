@@ -125,6 +125,7 @@ mod brief;
 pub(super) mod code_view;
 mod speakers;
 mod merge;
+pub(super) mod orders;
 mod context_window;
 mod mission_card;
 mod process;
@@ -377,7 +378,9 @@ fn tool_cell_clip(text: &str, width: usize) -> String {
     if width == 0 { return String::new(); }
     if cells(text) <= width { return text.to_owned(); }
     let mut used = 1;
-    let head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    let mut head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    // An emoji may be wider than its characters one by one: «⚠️» is two cells, of one and none.
+    while cells(&head) >= width { head.pop(); }
     format!("{}…", head.trim_end())
 }
 
@@ -3942,7 +3945,7 @@ fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     })
 }
 
-/// Which turn the top row is in and how many there are, oldest first. `None` with fewer than two.
+/// Which turn the top one of `height` rows is in and how many there are, oldest first. `None` with fewer than two.
 fn turn_now(questions: &[usize], older: usize, height: usize, scroll: usize) -> Option<(usize, usize)> {
     let of = older + questions.len();
     let top = scroll.saturating_add(height);
@@ -4026,7 +4029,10 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// (what the conversation itself has to say: content below the view, or that the view is scrolled). The keys are the
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
-pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) { render_beside(frame, inner, panel, 0) }
+
+/// `render` where the list of agents will be drawn over the last `taken` columns: the list of orders hangs beside it.
+pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken: u16) {
     panel.log().last_view.set(None);
     if panel.render_integrations(frame, inner) { panel.form_unseen(); return; }
     let (inner, spectator) = panel.live_test.areas(inner);
@@ -4040,6 +4046,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     universe::paint(frame.buffer_mut(), inner);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
+    // Before the view, which goes up a little further with the list over its first rows (`Panel::clear_rows`).
+    let orders = panel.orders.place(parts.body, taken);
     let mut progress = None;
     if pinned.progress.height > 0 {
         let lines = panel.progress_lines(usize::from(pinned.progress.width), usize::from(pinned.progress.height));
@@ -4307,6 +4315,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         visible.total_rows.saturating_add(visible.remaining_entries.saturating_mul(4)).saturating_sub(talk).max(1)
     };
     scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, hidden, below);
+    // Over the conversation, which was laid out without it. Its last row, which is the footer's, is never under it.
+    if let Some(orders) = orders { orders.render(frame.buffer_mut()); }
 
     if let Some(footer) = footer {
         clear(frame.buffer_mut(), footer);
@@ -4318,7 +4328,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             // user entries without wrapping every message just to paint the footer.
             let older = panel.log().entries.iter().take(visible.remaining_entries)
                 .filter(|entry| matches!(entry, Entry::User(_))).count();
-            let turn = turn_now(&visible_noted.questions, older, talk, below);
+            let turn = turn_now(&visible_noted.questions, older, panel.clear_rows(), below);
             scrolled_footer(turn, usize::from(footer.width).saturating_sub(MARGIN + 1))
         } else {
             Vec::new()

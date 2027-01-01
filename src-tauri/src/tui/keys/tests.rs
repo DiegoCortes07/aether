@@ -30,6 +30,47 @@ fn s4_ctrl_o_is_chat_only_and_does_not_open_a_terminal() {
     s.modal = Some(Modal::Legend);
     assert_ne!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");
 }
+
+#[test]
+fn ctrl_t_opens_the_list_of_orders_from_both_focuses_and_moves_nothing() {
+    let ctrl_t = kev(K::Char('t'), M::CONTROL);
+    let mut s = State::default();
+    assert_eq!((s.handle(ctrl_t), s.focus), (Action::ToggleOrders, Focus::Navigation));
+    // Neither does a window of the detail take it.
+    s.window = true;
+    assert_eq!(s.handle(ctrl_t), Action::ToggleOrders);
+    let mut s = typing();
+    type_str(&mut s, "borrador");
+    assert_eq!(s.handle(ctrl_t), Action::ToggleOrders);
+    assert_eq!((s.focus, s.input.as_str(), s.cursor), (Focus::Input, "borrador", 8));
+    assert_eq!(s.handle(ev(K::Char('t'), M::CONTROL, Kind::Repeat)), Action::None, "held, it does not blink");
+    // The form of AETHER's questions and the history search leave it alone, and it them.
+    s.input.clear();
+    s.cursor = 0;
+    s.form = FormKeys::Taken;
+    assert_eq!(s.handle(ctrl_t), Action::ToggleOrders);
+    s.form = FormKeys::default();
+    s.handle(kev(K::Char('r'), M::CONTROL));
+    assert!(s.search.is_some());
+    assert_eq!((s.handle(ctrl_t), s.search.is_some()), (Action::ToggleOrders, true));
+    // AltGr types, and so does the letter alone.
+    let mut s = typing();
+    assert_eq!(s.handle(kev(K::Char('t'), M::CONTROL | M::ALT)), Action::Redraw);
+    assert_eq!((s.handle(ch('t')), s.input.as_str()), (Action::Redraw, "tt"));
+    // Under a modal, the chat search and the secret entry nothing else happens.
+    assert_eq!(with_modal().handle(ctrl_t), Action::None);
+    let mut s = State { modal: Some(Modal::Legend), ..State::default() };
+    assert_eq!(s.handle(ctrl_t), Action::None);
+    let mut s = typing();
+    s.handle(kev(K::Char('f'), M::CONTROL));
+    assert!(s.find.is_some());
+    assert_ne!(s.handle(ctrl_t), Action::ToggleOrders);
+    let mut s = typing();
+    type_str(&mut s, "/key deepseek");
+    s.handle(key(K::Enter));
+    assert!(s.secret.is_some());
+    assert_eq!(s.handle(ctrl_t), Action::None);
+}
 use crossterm::event::{KeyCode as K, KeyEventKind as Kind, KeyModifiers as M};
 
 fn ev(code: K, mods: M, kind: Kind) -> KeyEvent {

@@ -93,13 +93,14 @@ fn load_in(conn: &Connection, id: &str) -> Result<Option<Order>, String> {
     conn.query_row("SELECT format, revision, body FROM aether_orders WHERE id = ?1", [id], order_from).optional().map_err(unavailable)?.transpose()
 }
 
-/// The ones that can be read. One that cannot never hides the others.
+/// The ones that can be read. One that cannot never hides the others, and a read that fails is not an empty list.
 fn list_in(conn: &Connection, over_since: i64) -> Result<Vec<Order>, String> {
     let mut stmt = conn.prepare(
         "SELECT format, revision, body FROM aether_orders WHERE status IN ('working','paused') OR updated_ms >= ?1 ORDER BY created_ms, id",
     ).map_err(unavailable)?;
-    let rows = stmt.query_map([over_since], order_from).map_err(unavailable)?;
-    Ok(rows.filter_map(|row| row.ok()?.ok()).collect())
+    let (mut rows, mut found) = (stmt.query([over_since]).map_err(unavailable)?, Vec::new());
+    while let Some(row) = rows.next().map_err(unavailable)? { found.extend(order_from(row).ok().and_then(Result::ok)); }
+    Ok(found)
 }
 
 fn put_news(tx: &Transaction, order: &Order, now: u64) -> Result<(), String> {

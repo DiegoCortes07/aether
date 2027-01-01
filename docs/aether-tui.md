@@ -39,6 +39,7 @@ Los proyectos y sus agentes conservan el orden cuando cambia su estado. Si un ag
 | **m** | Abrir el selector de proveedor |
 | **o** | Abrir la ficha del elemento seleccionado en Riel; en la interfaz clásica abre su terminal |
 | **c**, **!**, **?** | Abrir Cambios, Bandeja o ayuda |
+| **Ctrl+T** | Desplegar o plegar la [lista de encargos](#lista-de-encargos) |
 | **n**, **x**, **r**, **R**, **d**, **D**, **h** | Crear, cerrar, renombrar, reiniciar, quitar del radar, limpiar el radar o entregar la sesión a AETHER |
 | **Ctrl+1…Ctrl+9** | Saltar a la terminal alojada correspondiente |
 | `<` y `>` | Cambiar a la terminal alojada anterior/siguiente |
@@ -68,6 +69,7 @@ Esto cambia qué detalles se incluyen de entrada, no lo que se guarda ni lo que 
 | **Ctrl+U / Ctrl+K** | Borra hasta el inicio o final de la línea. |
 | **Ctrl+Z** | Deshace una edición del borrador. No deshace acciones de un agente. |
 | **Ctrl+R** | Busca un mensaje tuyo anterior. Repite para ir más atrás. **Enter** o **→** lo trae sin enviarlo; **Esc** conserva el borrador. |
+| **Ctrl+T** | Despliega o pliega la [lista de encargos](#lista-de-encargos). El borrador no cambia. |
 | **Ctrl+L** | Equivale a `/clear`. Limpiar la pantalla no elimina el historial guardado. |
 
 Un pegado de tres líneas o más, o de más de 200 caracteres, aparece como una ficha. El cursor la salta como una unidad y **Retroceso** o **Supr** la elimina entera. Al enviar se expande el texto, no solo el rótulo. Para capturas consulta [imágenes y lectores](aether-images.md).
@@ -125,6 +127,19 @@ Si lo que pides admite varias lecturas con resultados distintos y nada de lo que
 
 Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md), [lector de código](aether-code-reader.md) y [adjuntar imágenes](aether-images.md).
 
+### Lista de encargos
+
+Un encargo es un trabajo que AETHER lleva hasta el final en segundo plano, paso a paso. Mientras haya alguno sin terminar, arriba a la derecha del chat hay un recuadro con cuántos pasos van hechos y qué hace ahora.
+
+- **Ctrl+T**, o un clic en su primera línea, lo despliega y lo pliega. Queda como lo dejes, también la próxima vez que abras AETHER.
+- Desplegado, cada paso se tacha al terminar y, mientras un agente trabaja en él, dice cuál es. Con varios encargos ves los pasos del que te necesita o, si ninguno, los del más antiguo sin terminar; un clic en otro muestra los suyos.
+- **Te necesita**, en ámbar, avisa de que un encargo espera algo de ti. Lo que te pregunta está en el chat.
+- El recuadro solo tapa la esquina: el chat conserva su ancho y sus líneas. Para leer lo que queda debajo, desplaza la conversación; también el primer mensaje puede bajar hasta que se vea.
+- Si no cabe entero, cuenta los pasos hechos en una sola línea («✓ 4 hechas»), luego también los que faltan y, al final, deja solo los que están en curso o te necesitan. «…» marca por dónde se corta la lista; el encargo que estabas viendo es lo último que se recorta. En un chat de menos de 44 columnas o 10 filas solo se ve plegado y **Ctrl+T** no lo despliega; si es aún más pequeño, no se ve.
+- Se va unos 15 segundos después de que termine el último encargo. El resultado queda contado en el chat.
+
+Las marcas de un paso: `✓` hecho, `◐` en curso, `‖` en pausa, `○` por hacer, `⊘` te necesita y `✕` no se hará.
+
 ## Vistas y ajustes de pantalla
 
 - En **Riel · Órbita**, **F4** cambia el panel inspector; **F7** o **Alt+2** concentra la pantalla en el chat y, al repetirlo, restaura las columnas anteriores. Las demás disposiciones y sus divisores están en [aether-columns.md](aether-columns.md); las vistas del inspector, en [aether-orbit.md](aether-orbit.md).
@@ -162,7 +177,7 @@ Desactivada por defecto (`ui_visual_inspect = false`). Si la activas con `/visio
 ## Referencias de implementación
 
 - [Teclas de la TUI](../src-tauri/src/tui/keys.rs), [registro de comandos](../src-tauri/src/tui/commands.rs) y [renderizado del chat](../src-tauri/src/tui/chat.rs).
-- [Menciones](../src-tauri/src/tui/mention.rs), [bandeja](../src-tauri/src/tui/inbox.rs) y [cola y tarjetas](../src-tauri/src/tui/chat/panel.rs).
+- [Menciones](../src-tauri/src/tui/mention.rs), [bandeja](../src-tauri/src/tui/inbox.rs), [cola y tarjetas](../src-tauri/src/tui/chat/panel.rs) y [lista de encargos](../src-tauri/src/tui/chat/orders.rs).
 - [Diseño de la aplicación](ARCHITECTURE.md) y [configuración inicial](aether-setup.md).
 
 [Índice de documentación](README.md)

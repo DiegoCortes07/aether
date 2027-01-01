@@ -321,6 +321,49 @@ fn the_list_over_the_chat_takes_the_click_and_the_wheel_before_what_is_under_it(
     }
 }
 
+/// In each design and every theme the list of orders is in the corner of the chat or, while the list of agents is over that
+/// one, beside it; and nothing else of the screen changes.
+#[test]
+fn the_list_of_orders_hangs_in_the_corner_of_every_design() {
+    let area = Rect::new(0, 0, 160, 50);
+    let (quota, said) = (quotas(), (0..60).map(|n| format!("línea {n}")).collect::<Vec<_>>().join("\n"));
+    for design in DESIGNS {
+        interface::set(design);
+        let content = content();
+        for (n, name) in theme::theme_names().into_iter().enumerate() {
+            assert!(theme::wear(name));
+            // With the keys in the composer and in the list of agents, closed and open.
+            let state = if n % 2 == 0 { writing() } else { State::default() };
+            let mut panel = Panel::unavailable(&said).with_orders(&chat::orders::tests::asking());
+            if n % 4 > 1 { panel.orders.toggle(); }
+            let p = panels(area, chatting(&state), 1).unwrap();
+            let screen = |panel: &Panel| {
+                let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+                terminal.draw(|frame| {
+                    paint_canvas(frame, area);
+                    render(frame, &View { area, p: &p, state: &state, content: &content, panel: Some(panel), quota: &quota, bar: shortcuts::BAR_ENTRADA });
+                }).unwrap();
+                terminal.backend().buffer().clone()
+            };
+            let (bare, buf) = (screen(&Panel::unavailable(&said)), screen(&panel));
+            let case = format!("{design:?} {name}, {:?}", state.focus);
+            let covers = panel.orders_area(chat_inside(&p)).unwrap();
+            assert_eq!(covers.right(), if layout::floats(&p) { p.radar.x } else { chat_inside(&p).right() }, "{case}");
+            assert!(!covers.intersects(p.radar), "{case}: {covers:?} over the agents");
+            let (left, top, right, bottom) = (covers.x + 1, covers.y, covers.right() - 1, covers.bottom() - 1);
+            for (x, y, corner) in [(left, top, "╭"), (right, top, "╮"), (left, bottom, "╰"), (right, bottom, "╯")] {
+                let cell = &buf[(x, y)];
+                assert_eq!((cell.symbol(), cell.fg, cell.bg), (corner, theme::AMBER, theme::SURFACE), "{case}: one of them waits for the user");
+            }
+            // The stars of Horizonte (dots of braille) keep away from whatever is written.
+            let drawn = |buf: &ratatui::buffer::Buffer, at: (u16, u16)| buf[at].symbol().replace(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c), " ");
+            for at in (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y))).filter(|at| !covers.contains((*at).into())) {
+                assert_eq!(drawn(&buf, at), drawn(&bare, at), "{case}: the cell {at:?}");
+            }
+        }
+    }
+}
+
 /// The lights of Horizonte go over the edge of its world, which a long draft covers.
 #[test]
 fn the_agents_at_work_are_never_drawn_over_the_chat_nor_over_what_the_user_writes() {

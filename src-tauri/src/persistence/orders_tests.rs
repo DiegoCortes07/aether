@@ -164,6 +164,17 @@ fn what_cannot_be_read_hides_nothing_else() {
     assert_eq!(m.order_with_commands("o2").unwrap().unwrap().1.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>(), [Command::Pause]);
 }
 
+/// Whoever shows them keeps what they had, and nobody takes it for a project without orders.
+#[test]
+fn a_read_that_fails_is_not_an_empty_list() {
+    let m = Memory::open_in_memory().unwrap();
+    stored(&m, "o1", None, NOW);
+    assert_eq!(m.orders_seen(0).unwrap().len(), 1);
+    // That `abs` is an error while the rows are read, as one of the disk or a lock would be.
+    m.conn.lock().unwrap().execute_batch("ALTER TABLE aether_orders RENAME TO kept; CREATE VIEW aether_orders AS SELECT id, status, abs(-9223372036854775807 - 1) AS format, revision, created_ms, updated_ms, body FROM kept;").unwrap();
+    assert!(m.orders_seen(0).is_err());
+}
+
 /// Somebody who writes without end is told, and what was already written stays.
 #[test]
 fn what_nobody_reads_has_an_end() {
