@@ -1,10 +1,11 @@
 //! What an order gets from the cloud, over real repositories and a machine that is made up.
 use super::*;
 use crate::aether::compute::auto::{delivery::tests::DeliveryCloud, explain, nobody, tests::git, Work};
+use crate::aether::compute::machines::Machine;
 use crate::aether::compute::vm::gcloud::{GcloudRunner, TestGcloudScope};
 use crate::aether::workspace::SystemRunner;
-use serde_json::json;
-use std::cell::RefCell;
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const RED: &str = "test login::entra ... FAILED\n\nfailures:\n    login::entra\n\ntest result: FAILED. 12 passed; 1 failed; 0 ignored\n";
@@ -106,6 +107,16 @@ fn what_the_user_cancels_is_not_a_machine_that_failed() {
 /// Google Cloud with one machine, which is off until somebody turns it on.
 struct Google { on: Arc<AtomicBool>, starts: AtomicUsize }
 
+/// What the machine answers. It goes off by itself, and every time it is asked it says when.
+fn answer(cloud: &DeliveryCloud, on: &AtomicBool, stops_ms: u64, machine: &Machine, body: &Value) -> Result<Value, String> {
+    if !on.load(Ordering::SeqCst) { return Err("remote outcome unknown".into()); }
+    let mut reply = cloud.reply(machine, body)?;
+    if matches!(body["op"].as_str(), Some("hello" | "probe")) { reply["result"]["stops_ms"] = json!(stops_ms); }
+    Ok(reply)
+}
+
+const HOURS: u64 = 60 * 60_000;
+
 impl GcloudRunner for Google {
     fn run(&self, args: &[String], _: Option<&[u8]>, _: Duration) -> Result<(i32, String, String), String> {
         let said = args.join(" ");
@@ -137,8 +148,8 @@ fn a_machine_that_is_off_is_turned_on_and_nothing_else_is_changed_in_it() {
     let did = RefCell::new(Vec::new());
     let look = |db: &mut Store| {
         let io = Io {
-            events: None, now: &|| cloud.now.get(), say: &|_| {},
-            request: &|_, machine, body| if on.load(Ordering::SeqCst) { cloud.reply(machine, body) } else { Err("remote outcome unknown".into()) },
+            events: None, now: &|| cloud.now.get(), say: &|what| cloud.said.borrow_mut().push(what.into()),
+            request: &|_, machine, body| answer(&cloud, &on, cloud.now.get() + 8 * HOURS, machine, body),
             wait: &|time| { cloud.now.set(cloud.now.get() + time.as_millis() as u64); true },
         };
         run_with(&cloud, db, &ask, &did, &|| true, &io)
@@ -147,23 +158,56 @@ fn a_machine_that_is_off_is_turned_on_and_nothing_else_is_changed_in_it() {
     cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
     let off = on.clone();
     *cloud.on_build_start.borrow_mut() = Some(Arc::new(move |_| off.store(false, Ordering::SeqCst)));
-    assert!(matches!(look(&mut db), Ended::Busy(_)));
+    let ended = look(&mut db);
+    assert!(matches!(ended, Ended::Busy(_)), "{ended:?}\n{:?}\n{:#?}", did.borrow(), cloud.said.borrow());
     assert_eq!((google.starts.load(Ordering::SeqCst), did.borrow().as_slice()), (2, &["Prendí la VM «aether-lab» de Google Cloud".to_owned(), "Prendí la VM «aether-lab» de Google Cloud".to_owned()][..]));
     for (_, run) in cloud.build_outcomes.borrow_mut().iter_mut() { run.0 = "ok"; }
-    assert!(matches!(look(&mut db), Ended::Passed { .. }));
+    let ended = look(&mut db);
+    assert!(matches!(ended, Ended::Passed { .. }), "{ended:?}\n{:#?}", cloud.said.borrow());
     assert_eq!((cloud.build_calls.get(), google.starts.load(Ordering::SeqCst)), (1, 2));
+}
+
+#[test]
+fn a_machine_about_to_go_off_is_left_to_go_off_and_turned_on_again() {
+    let (cloud, mut db) = DeliveryCloud::new();
+    db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255'", []).unwrap();
+    let on = Arc::new(AtomicBool::new(true));
+    let google = Arc::new(Google { on: on.clone(), starts: AtomicUsize::new(0) });
+    let _scope = TestGcloudScope::install(&cloud.data_dir, google.clone());
+    let ask = ask(&cloud, false);
+    let (did, left) = (RefCell::new(Vec::new()), Cell::new(23 * 60_000));
+    let look = |db: &mut Store| {
+        let io = Io {
+            events: None, now: &|| cloud.now.get(), say: &|what| cloud.said.borrow_mut().push(what.into()),
+            request: &|_, machine, body| answer(&cloud, &on, cloud.now.get() + left.get(), machine, body),
+            wait: &|time| { cloud.now.set(cloud.now.get() + time.as_millis() as u64); true },
+        };
+        run_with(&cloud, db, &ask, &did, &|| true, &io)
+    };
+    let ended = look(&mut db);
+    assert!(matches!(&ended, Ended::Busy(why) if why.contains("antes de apagarse sola") && why.ends_with("espero a que se apague y la prendo de nuevo")), "{ended:?}");
+    assert_eq!((google.starts.load(Ordering::SeqCst), cloud.build_calls.get()), (0, 0), "others may be using it");
+    on.store(false, Ordering::SeqCst);
+    left.set(8 * HOURS);
+    cloud.now.set(cloud.now.get() + HOURS);
+    let ended = look(&mut db);
+    assert!(matches!(ended, Ended::Passed { .. }), "{ended:?}\n{:#?}", cloud.said.borrow());
+    assert_eq!((google.starts.load(Ordering::SeqCst), did.borrow().as_slice()), (1, &["Prendí la VM «aether-lab» de Google Cloud".to_owned()][..]));
 }
 
 #[test]
 fn a_reason_goes_to_whoever_can_do_something_about_it() {
     let (cloud, db) = DeliveryCloud::new();
     let build = Work::Build { level: "full" };
-    let kind = |why: &str| match refused(why.into()) { Ended::Nowhere(_) => "nowhere", Ended::Yours(_) => "yours", Ended::Silent(_) => "silent", Ended::Busy(_) => "busy", _ => "broken" };
+    let kind = |why: &str| match refused(&db, why.into()) { Ended::Nowhere(_) => "nowhere", Ended::Yours(_) => "yours", Ended::Silent(_) => "silent", Ended::Busy(_) => "busy", _ => "broken" };
     let with = |sql: &str| { db.conn.execute(sql, []).unwrap(); nobody(&db, &cloud.project, &build, None).unwrap() };
     assert_eq!(kind(&with("UPDATE compute_machines SET state='paused'")), "yours");
     assert_eq!(kind(&with("UPDATE compute_machines SET state='blocked'")), "yours");
     assert_eq!(kind(&with("UPDATE compute_machines SET state='removed'")), "nowhere", "there is none");
     assert_eq!(kind(&explain("taller", "remote outcome unknown".into())), "silent");
     assert_eq!(kind(&explain("taller", "SSH key refused".into())), "yours");
+    assert_eq!(kind("vincula una VM de Google revisada que cubra todo el plazo; usa /gasto manual ayuda"), "yours");
     assert_eq!(kind("se cortó la subida"), "broken");
+    // One of the user's own that goes off: nobody here can turn it on.
+    assert_eq!(kind("a «taller» le quedan 23 minutos útiles antes de apagarse sola y hacen falta 45. Detenla e iníciala para que el plazo vuelva a empezar"), "yours");
 }

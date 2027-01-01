@@ -5,7 +5,7 @@ use super::loop_runner::{cancel_delivery, discover_matching_gce, prepare_deliver
 use super::store::{self as registry, DeliveryRecord};
 use super::{BinaryCopy, DeliveryPhase, DeliveryPlatform, DeliveryRequest, RECIPE};
 use crate::aether::compute::auto::{chat::Link, Io, AGAIN, PREPARE, SCRIPT};
-use crate::aether::compute::{machines, source::Checkout, store::Store, vm::gcloud::{self, VmPreflight}};
+use crate::aether::compute::{machines::{self, MachineTrust}, source::Checkout, store::Store, vm::gcloud::{self, VmPreflight}};
 use crate::aether::{workspace::Runner, Aether};
 use crate::collector::now_ms;
 use aether_run::windows_release;
@@ -79,7 +79,7 @@ impl Cloud {
     /// Checks a commit, from wherever its delivery is. It can take more than an hour. `None`: it stopped following it.
     pub(in crate::aether) fn check(&self, ask: &Ask, hooks: &Hooks<'_>) -> Option<Ended> {
         let ended = self.with(hooks, |db, repo, project, io| Ok(follow(db, repo, project, ask, hooks, io)));
-        (hooks.go_on)().then(|| ended.unwrap_or_else(refused))
+        (hooks.go_on)().then(|| ended.unwrap_or_else(Ended::Broken))
     }
 
     /// Stops it wherever it is. `false`: not yet.
@@ -110,7 +110,7 @@ fn files(rec: &DeliveryRecord) -> Built {
 
 fn follow(db: &mut Store, repo: &Checkout<'_>, project: &str, ask: &Ask, hooks: &Hooks<'_>, io: &Io<'_>) -> Ended {
     let told = match registry::initialize(&db.conn).and_then(|_| registry::find_optional(db, project, &ask.id)) {
-        Ok(Some(_)) => resume_delivery(db, repo, project, Some(&ask.id), io).map(|_| ()).map_err(refused),
+        Ok(Some(_)) => resume_delivery(db, repo, project, Some(&ask.id), io).map(|_| ()).map_err(|why| refused(db, why)),
         Ok(None) => start(db, repo, project, ask, hooks, io),
         Err(why) => Err(Ended::Broken(why)),
     };
@@ -128,12 +128,12 @@ fn start(db: &mut Store, repo: &Checkout<'_>, project: &str, ask: &Ask, hooks: &
         platforms: if ask.build { Vec::new() } else { vec![DeliveryPlatform::Linux] }, ..DeliveryRequest::new(repo.root.to_owned())
     };
     for _ in 0..PREPARATIONS {
-        let mut plan = prepare_delivery(db, repo, project, &request, io).map_err(refused)?;
+        let mut plan = prepare_delivery(db, repo, project, &request, io).map_err(|why| refused(db, why))?;
         if plan.target_base_sha != ask.commit { return Err(Ended::Moved); }
         // Only its checks: nobody asked for the program.
         if !ask.build { plan.platforms.clear(); }
         let Some(first) = plan.vm_preflight.take() else {
-            return start_delivery(db, repo, &plan, &ask.id, io, hooks.go_on).map(|_| ()).map_err(refused);
+            return start_delivery(db, repo, &plan, &ask.id, io, hooks.go_on).map(|_| ()).map_err(|why| refused(db, why));
         };
         if !(hooks.go_on)() { return Err(Ended::Moved); }
         ready(db, project, first, hooks, io)?;
@@ -216,12 +216,17 @@ fn checks(rec: &DeliveryRecord) -> Vec<&'static str> {
 }
 
 /// Why it did not start, by who can do something about it.
-fn refused(why: String) -> Ended {
+fn refused(db: &Store, why: String) -> Ended {
     let says = |marks: &[&str]| marks.iter().any(|mark| why.contains(mark));
+    // Restarting it would cut what others do in it. Once it goes off by itself, turning it on is enough.
+    if let Some((left, _)) = why.split_once(". Detenla e iníciala") {
+        let google = machines::list(&db.conn).unwrap_or_default().iter().any(|machine| machine.trust == MachineTrust::Google && left.contains(&format!("«{}»", machine.id)));
+        return if google { Ended::Busy(format!("{left}: espero a que se apague y la prendo de nuevo")) } else { Ended::Yours(why) };
+    }
     if says(&[SCRIPT, "no hay ninguna máquina", "ninguna máquina tiene lista", "no conocen este proyecto"]) { return Ended::Nowhere(why); }
     if says(&["ya hay una entrega en la nube en curso", "está ocupada con", "ya está siguiendo esta entrega"]) { return Ended::Busy(why); }
     if says(&["no responde", "remote outcome unknown"]) { return Ended::Silent(why); }
-    if says(&[PREPARE, AGAIN, "está en pausa", "gcloud auth login"]) { return Ended::Yours(why); }
+    if says(&[PREPARE, AGAIN, "está en pausa", "gcloud auth login", "/gasto manual"]) { return Ended::Yours(why); }
     Ended::Broken(why)
 }
 
