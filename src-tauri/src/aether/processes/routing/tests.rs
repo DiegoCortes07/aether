@@ -1,4 +1,4 @@
-use super::{direct_tool, requires_agent, routine_hint};
+use super::{direct_tool, only_for_agents, requires_agent, routine_hint};
 
 #[test]
 fn common_operational_repairs_stay_on_the_operation_route() {
@@ -30,7 +30,7 @@ fn explicit_agent_and_mission_requests_are_not_routine_operations() {
 }
 
 #[test]
-fn mission_routing_needs_a_positive_directive_or_clear_large_scope() {
+fn mission_routing_needs_a_positive_directive_and_never_guesses_by_size() {
     for mention in [
         "¿Qué hace un agente para revisar esto?",
         "No crees un agente para revisar esto",
@@ -38,11 +38,37 @@ fn mission_routing_needs_a_positive_directive_or_clear_large_scope() {
     ] {
         assert!(!requires_agent(mention), "unexpected mission route for: {mention}");
     }
-    assert!(requires_agent("Implementa un sistema completo desde cero"));
+    for large in ["Implementa un sistema completo desde cero", "Refactoriza todo el proyecto", "Develop a complete application from scratch"] {
+        assert!(!requires_agent(large), "how much it is does not say who does it: {large}");
+    }
     assert!(requires_agent("Please start a mission to develop the complete application from scratch"));
     assert!(!requires_agent("Implementa una función pequeña"));
     assert!(!requires_agent("Build the entire project on this PC"));
     assert!(!requires_agent("Implementa una función pequeña desde cero"));
+}
+
+#[test]
+fn several_agents_are_asked_for_like_one() {
+    for order in ["Lanza tres agentes para revisar esto", "lanza 3 agentes", "Crea varios agentes nuevos", "Usa un par de agentes para esto",
+        "Quiero que lances dos agentes", "Launch two agents to check this", "start a couple of agents"] {
+        assert!(requires_agent(order), "{order}");
+    }
+    for other in ["Lanza tres veces las pruebas", "Crea 3 archivos", "¿Cuántos agentes hay?", "No lances tres agentes"] {
+        assert!(!requires_agent(other), "{other}");
+    }
+}
+
+#[test]
+fn only_the_work_of_the_agent_waits_for_it() {
+    for agents in ["Crea un agente para comprobar la versión", "Lanza tres agentes para revisar el menú", "Pídele a Codex que levante el servidor",
+        "Crea un agente que arregle el parser, luego corra las pruebas y luego haga commit",
+        "Lanza dos agentes:\n1. Corrige el parser\n2. Corrige el menú"] {
+        assert!(only_for_agents(agents), "{agents}");
+    }
+    for mixed in ["Lanza tres agentes para revisar el menú y luego compila aquí", "Crea un agente para el parser, después sube la rama",
+        "Lanza dos agentes para el menú, integra sus cambios en develop y compila", "Compila el proyecto"] {
+        assert!(!only_for_agents(mixed), "{mixed}");
+    }
 }
 
 #[test]

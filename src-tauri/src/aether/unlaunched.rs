@@ -6,7 +6,8 @@
 //! one is kept by what it was for until it starts, the batch ends and the user reads it, or another message closes it.
 //!
 //! It authorizes nothing and calls nothing again: what is listed is only named, for the user and for the model.
-use super::{backlog, clean, several, Aether, Call, ToolOutcome, LAUNCH_TOOLS};
+use super::{backlog, batch, clean, processes, several, Aether, Call, ToolOutcome, LAUNCH_TOOLS};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const WHY_CHARS: usize = 160;
@@ -47,7 +48,10 @@ impl Unlaunched {
 }
 
 #[derive(Default)]
-pub(super) struct State(Mutex<Vec<Unlaunched>>);
+pub(super) struct State(Mutex<Vec<Unlaunched>>, AtomicBool);
+
+/// What hands work to an agent, new or already there.
+const HANDS_OVER: [&str; 7] = ["start_agent", "dispatch_mission", "dispatch_pipeline", "workbench_start", "resume_agent", "message_agent", "ask_mission_agent"];
 
 impl State {
     fn list(&self) -> MutexGuard<'_, Vec<Unlaunched>> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -86,8 +90,23 @@ pub(super) fn of_mission(call: &Call) -> String {
 }
 
 impl Aether {
+    /// Whether `request` is only for agents and none of them has its work yet.
+    pub(super) fn awaits_agent(&self, request: &str) -> bool {
+        !self.unlaunched.1.load(Ordering::SeqCst) && processes::only_for_agents(request)
+    }
+
+    /// An agent got what the last message of the user asked for.
+    pub(super) fn handed_over(&self, call: &Call) {
+        let hands = |call: &Call| HANDS_OVER.contains(&call.tool.as_str());
+        if hands(call) || (call.tool == batch::TOOL && batch::calls(call).is_ok_and(|calls| calls.iter().any(hands))) { self.unlaunched.1.store(true, Ordering::SeqCst); }
+    }
+
+    /// The user wrote: an agent of an earlier request is not the one of this one.
+    pub(super) fn nothing_handed_over(&self) { self.unlaunched.1.store(false, Ordering::SeqCst); }
+
     /// What came of a launch call: refused, it is kept; asked or done, what was kept of it is behind it.
     pub(super) fn track_launch(&self, call: &Call, outcome: &ToolOutcome, origin: Origin) {
+        if matches!(outcome, ToolOutcome::Result(text) if !text.starts_with("refused:") && !text.starts_with("failed:")) { self.handed_over(call); }
         if !LAUNCH_TOOLS.contains(&call.tool.as_str()) { return; }
         let refused = match outcome { ToolOutcome::Result(text) => super::refusal::why(text), ToolOutcome::Ask(_) => None };
         match refused {

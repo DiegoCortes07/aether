@@ -69,6 +69,7 @@ impl Aether {
     }
 
     pub(super) fn enter_request(&self, text: Option<&str>) -> Turn<'_> {
+        if text.is_some() { self.nothing_handed_over(); }
         self.bind_request(text, false)
     }
 

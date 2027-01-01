@@ -1842,6 +1842,11 @@ impl Backlog {
         if let Some(call) = &self.asking { aether.launch_failed(call, reply); }
     }
 
+    /// It was confirmed and ran.
+    pub(super) fn asking_ran(&self, aether: &Aether) {
+        if let Some(call) = &self.asking { aether.handed_over(call); }
+    }
+
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
     /// Whether a continuation is needed for a refused action, an overflow call, or a remaining step.
@@ -2224,6 +2229,7 @@ impl Aether {
                         backlog.asked(&call.tool);
                         results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&done, 400)));
                         if started {
+                            self.handed_over(&call);
                             // The card already said where each one works.
                             said.push(done.lines().filter(|l| !l.trim().is_empty() && !["- **Carpeta:**", "- **Rama:**", "- **Por comprobar:**", "- Web:"].iter().any(|b| l.starts_with(b))).collect::<Vec<_>>().join("\n"));
                         } else {

@@ -2318,7 +2318,7 @@ impl Aether {
             } else {
                 let wants_console = save_transcript && !read_only && !continuing
                     && matches!(gate, backlog::OwnedToolGate::Normal)
-                    && !super::processes::requires_agent(t.original.unwrap_or(t.user));
+                    && !self.awaits_agent(t.original.unwrap_or(t.user));
                 let console_folder = wants_console
                     .then(|| self.console_access_folder(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id))
                     .flatten();

@@ -4070,6 +4070,7 @@ impl Aether {
         };
         if let (Some((ran, expired, confirmed)), Some(backlog)) = (resolved, backlog) {
             if confirmed_now && !ran && !expired { backlog.asking_failed(self, &reply); }
+            if ran { backlog.asking_ran(self); }
             let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, yes: confirmed_now && !expired && !voice, evidence, confirmed, user_limit, history, session_id, engine, save_transcript };
             return Some(close(self.resume_backlog(backlog, resume)));
         }
@@ -5483,9 +5484,9 @@ impl Aether {
         // that permits only delegation after a failed verification.
         if delegation_only.is_none() {
             if matches!(call.tool.as_str(), operation::TOOL | processes::TOOL | "edit_file" | "write_file" | "run_command")
-                && processes::requires_agent(confirmation_input) {
+                && self.awaits_agent(confirmation_input) {
                 return self.refuse_before_dispatch(&call.tool,
-                    "Este encargo pide un agente o una misión amplia. Usa dispatch_mission o start_agent con la tarea original y sus permisos, no un comando local.");
+                    &refusal::Because::State.says("El usuario pidió un agente para esto y todavía no hay ninguno. Lánzalo con dispatch_mission o start_agent, con la tarea original y sus permisos; no lo hagas tú en su lugar."));
             }
             let launch = matches!(call.tool.as_str(),
                 "recommend_agent" | "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start");
