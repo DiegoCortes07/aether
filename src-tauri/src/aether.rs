@@ -3328,7 +3328,7 @@ impl Aether {
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         // Written instead of answering the questions that waited: they close, and the model reads that they did. Behind an
         // open card they are out of sight, and the words are for the card.
-        if self.question_expires().is_none() { self.close_form(questionnaire::WROTE_INSTEAD); }
+        if self.question_expires().is_none() && self.close_form(questionnaire::WROTE_INSTEAD) { self.waits.asks(self.conversation_key().as_ref(), false, true); }
         let _latency = self.latency.start();
         let result = self.say_locked_with_context(text, paths, voice, session_id, prompt_save, None, view, None);
         self.benchmark_turn(&result);
@@ -3547,9 +3547,11 @@ impl Aether {
         // it: the turn acts for all of it then. Words said aloud, or cut, act for none.
         let choice = saved_options.as_deref().and_then(|opts| protocol::resolve_option_choice(text, opts).map(|i| opts[i].as_str()));
         let joined = if woken { None } else {
+            // A notice may have come after the question.
             let asks = saved_options.as_ref().is_some_and(|options| !options.is_empty())
-                || history.iter().rev().find(|(role, _)| role == "aether").is_some_and(|(_, said)| waits::leaves_a_question(said));
-            self.waits.asks(key.as_ref(), asks);
+                || history.iter().rev().skip_while(|(role, _)| role != "aether").take_while(|(role, _)| role == "aether").any(|(_, said)| waits::leaves_a_question(said));
+            let shows = profile_offer.is_some() || self.pending.lock().unwrap().is_some() || self.scheduled.asks_in(self.open_chat().chat_id()).is_some();
+            self.waits.asks(key.as_ref(), asks, shows);
             self.rebind_deferred(|| if picked.is_some() || _request.is_some() {
                 self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice)
             } else {

@@ -182,6 +182,23 @@ fn words_against_an_order_leave_the_end_of_its_jobs_only_to_tell() {
     assert!(chat.r.aether.process_indicator().is_none());
 }
 
+/// To a question it is about that one, also with the news of a job in between.
+#[test]
+fn a_bare_no_closes_the_order_only_when_nothing_was_asked() {
+    let chat = Chat::new();
+    for (last, closes) in [("Listo. ¿Ejecuto también las pruebas largas?", false), ("De acuerdo.", true)] {
+        chat.answers(&[&serde_json::json!({"say": last}).to_string()]);
+        chat.r.aether.say(MERGE).unwrap();
+        let job = chat.job();
+        chat.ends(&job);
+        chat.wakes(&[]);
+        chat.says("no");
+        let (read, ran) = chat.goes_on(&job);
+        assert_eq!((ran, read.contains(CLOSED)), (!closes, closes), "{last}: {read}");
+    }
+    assert_eq!(chat.cards(), 0);
+}
+
 #[test]
 fn a_short_answer_goes_on_with_the_order_that_asked() {
     let chat = Chat::new();
@@ -280,4 +297,5 @@ fn closing_an_agent_still_asks_in_a_turn_that_goes_on_with_an_order() {
     assert!(chat.r.aether.question_expires().is_some() && chat.cards() == 1);
     chat.says("no");
     assert!(chat.r.aether.question_expires().is_none() && chat.r.host.log.lock().unwrap().is_empty());
+    assert!(chat.goes_on(&job).1, "the «no» was for that terminal");
 }

@@ -1598,6 +1598,25 @@ fn a_delivery_takes_the_branches_of_the_agents_its_order_launched() {
     delivered_only_alpha(&h, &cloud);
 }
 
+/// The news of an order they closed ask, and their «sí» is for that step.
+#[test]
+fn a_yes_to_the_news_of_a_closed_order_delivers_what_it_had_asked_for() {
+    let cloud = two_branches();
+    let h = delivery_chat(&cloud, true, Some(&[
+        r#"{"say":"De acuerdo."}"#, r#"{"say":"Lo dejo aquí."}"#, &delivers(&cloud, "feat-alpha"), r#"{"say":"El agente de «alpha» terminó. ¿Integro su rama?"}"#,
+        &delivers(&cloud, "feat-other"), &delivers(&cloud, "feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Cuando terminen los agentes integra sus ramas en main y compila en la nube").unwrap();
+    let order = h.aether.waits.origin(h.aether.conversation_key().as_ref()).project_job();
+    h.aether.waits.launched(&order, "feat-alpha");
+    h.aether.say("cancela").unwrap();
+    Aether::follow(&Arc::downgrade(&h.aether), &order, "El agente de «alpha» terminó.", "");
+    h.aether.wake().unwrap();
+    assert!(delivery_audited(&h).is_empty(), "it was closed");
+    h.aether.say("sí").unwrap();
+    delivered_only_alpha(&h, &cloud);
+}
+
 #[test]
 fn cloud_delivery_supports_single_branch_and_custom_non_main_target() {
     let (h, cloud) = delivery_rig();

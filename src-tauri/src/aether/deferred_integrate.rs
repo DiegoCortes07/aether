@@ -522,7 +522,7 @@ impl Schedules {
     }
 
     /// The schedule whose question waits for an answer in `chat`.
-    fn asks_in(&self, chat: u64) -> Option<DeferredIntegration> {
+    pub(super) fn asks_in(&self, chat: u64) -> Option<DeferredIntegration> {
         let there = |x: &DeferredIntegration| x.asked_at.as_ref().is_some_and(|at| at.chat_id() == chat);
         self.items.lock().unwrap().iter().find(|x| x.status.is_waiting() && x.asked == Asked::Open && there(x)).cloned()
     }

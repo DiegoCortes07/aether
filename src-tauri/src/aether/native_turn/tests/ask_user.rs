@@ -199,9 +199,8 @@ fn a_turn_refused_before_it_starts_gives_the_form_back() {
     assert_eq!(chat.turns().len(), 1);
 }
 
-/// In the chat of the product they complete the order that asked, and so do the news of what it starts from then on.
-#[test]
-fn the_answers_complete_the_order_that_asked() {
+/// A chat of the product that asks in the first turn.
+fn product() -> (Rig, Arc<Chat>) {
     let provider = Envelope::new(&[]);
     let mut r = rig_with(false, provider.clone());
     Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
@@ -216,6 +215,13 @@ fn the_answers_complete_the_order_that_asked() {
     });
     let runner: Arc<dyn NativeRunner> = chat.clone();
     r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    (r, chat)
+}
+
+/// They complete the order that asked, and so do the news of what it starts from then on.
+#[test]
+fn the_answers_complete_the_order_that_asked() {
+    let (r, chat) = product();
     r.aether.say("exporta el historial").unwrap();
     let form = r.aether.waiting_form().unwrap();
     r.aether.answer_form(form.id, &[Reply::Picked(vec![1])], None, None).unwrap();
@@ -224,6 +230,25 @@ fn the_answers_complete_the_order_that_asked() {
     r.aether.wake().unwrap();
     let turns = chat.turns();
     assert!(turns.len() == 3 && turns[2].1.contains(&format!("- Lo que había pedido{BETWEEN}exporta el historial Todos\n")), "{turns:?}");
+}
+
+/// A «no» is about what the form asked, there or written instead of it.
+#[test]
+fn a_form_ends_the_order_that_asked_only_with_an_answer_that_cancels_it() {
+    for (reply, closes) in [(Some("Cancelar la exportación"), true), (Some("No"), false), (None, false)] {
+        let (r, chat) = product();
+        r.aether.say("exporta el historial").unwrap();
+        let job = r.aether.origin().project_job();
+        let form = r.aether.waiting_form().unwrap();
+        match reply {
+            Some(own) => r.aether.answer_form(form.id, &[Reply::Own(own.into())], None, None).unwrap(),
+            None => r.aether.say("no").unwrap(),
+        };
+        crate::aether::Aether::follow(&Arc::downgrade(&r.aether), &job, "La exportación terminó.", "12 chats");
+        r.aether.wake().unwrap();
+        let turns = chat.turns();
+        assert!(turns.len() == 3 && turns[2].1.contains("Ese encargo ya se cerró") == closes, "{reply:?}: {turns:?}");
+    }
 }
 
 /// What the request had already got done before the question is not asked of the model again after it.

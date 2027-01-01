@@ -51,7 +51,12 @@ const ORDERS: &str = "abre actualiza agrega anade analiza aplica arma arranca ar
     plan publish pull push read rebuild refactor remove rename replace restart revert review run save search send show start summarize sync tell test \
     translate update upload verify write";
 /// Said of a stopped order, they take it up again.
-const RESUMES: &str = "sigue sigan continua continue continuar prosigue reanuda reanudalo retoma retomalo";
+const RESUMES: &str = "sigue sigan seguir continua continue continuar prosigue reanuda reanudalo retoma retomalo";
+/// What goes with a «no» and names nothing: «claro que no», «por ahora no», «esa no». «Beta no» does.
+const ONLY_NO: &str = "no que pues eso esto asi esa ese esas esos por ahora ya todavia aun hoy de momento mejor creo supuesto prefiero yo te lo dije digo la verdad \
+    en realidad al final nada bro absolutamente definitivamente";
+/// The same behind it: «no, todavía», «no, gracias bro».
+const AFTER_NO: &str = "no todavia aun hoy ahora por de momento nada mas gracias bro thanks";
 /// «Sus cambios», «esas ramas»: what the order before brought.
 const ITS: &str = "su sus ese esa esos esas estos estas ambas ambos dichas dichos their those these both";
 const BROUGHT: &str = "rama ramas cambio cambios trabajo trabajos commits resultado resultados agente agentes branch branches changes work results agents";
@@ -220,8 +225,28 @@ enum Stop {
 /// opposite mistake a step they had stopped. «Para» is also a preposition and «espera» may ask to wait for somebody.
 pub(super) fn against(text: &str) -> bool { stops(text).iter().any(|stop| *stop != Stop::No) }
 
-/// The same for what they picked or wrote to answer a question: «no compiles» settles that one there, and ends nothing else.
-pub(super) fn refuses(answer: &str) -> bool { stops(answer).contains(&Stop::Work) }
+/// What they picked or wrote to answer something, one in each line, is for the order that asked. None when one of them ends
+/// it: «cancelar», «no integrar». «No hace falta», «dejarlo así» or «esperar» are a «no» to that alone, «no compilar» says
+/// how, «alto» how much, and «para esta tarea» for what.
+pub(super) fn answered(text: &str) -> Option<Reading> {
+    let mut whole = if text.trim().is_empty() { Reading::GoOn } else { Reading::No };
+    for one in text.lines().filter(|one| !one.trim().is_empty()) {
+        let plain = plain(one);
+        let all = words(&plain);
+        let names = |list: &str| all.iter().any(|word| has(list, word));
+        let stops = stops(one);
+        let works = !stops.is_empty() && stops.iter().all(|stop| *stop == Stop::Work);
+        let holds = matches!(head(&all), ["no", "hacer", "nada"]) || matches!(head(&all), ["para", rest @ ..] if HOLD.contains(&rest.join(" ").as_str()));
+        if stops.contains(&Stop::Work) && (holds || names(HALT) || all.contains(&"no") && names(ACTS)) { return None; }
+        match reading(one, true) {
+            Reading::No => {}
+            _ if works && !matches!(head(&all), ["alto"] | ["para", ..]) => {}
+            Reading::GoOn => if whole == Reading::No { whole = Reading::GoOn },
+            Reading::Adds | Reading::Own => whole = Reading::Adds,
+        }
+    }
+    Some(whole)
+}
 
 /// The same, when it says nothing more: no order of its own comes of it.
 pub(super) fn only_against(text: &str) -> bool {
@@ -439,7 +464,14 @@ pub(super) fn reading(text: &str, asked: bool) -> Reading {
     let all = words(&folded);
     let words = head(&all);
     let question = text.contains(['¿', '?']);
-    if !question && (words.last() == Some(&"no") || matches!(words, ["nada"] | ["no", "gracias" | "bro" | "thanks"])) { return Reading::No; }
+    let denies = !question && words.last() == Some(&"no");
+    let only_no = match words {
+        // «¿Por qué no?», without its marks.
+        _ if matches!(all[..], ["por", "que", ..]) => false,
+        ["no" | "nop" | "nope" | "nah" | "nel" | "nada" | "negativo" | "ninguno" | "ninguna" | "nunca", rest @ ..] if rest.iter().all(|word| has(AFTER_NO, word)) => !question,
+        _ => denies && words.iter().all(|word| has(ONLY_NO, word) || has(FINE, word)),
+    };
+    if only_no { return Reading::No; }
     if !question && words.iter().any(|word| has(GO, word) || has(FINE, word))
         && words.iter().all(|word| has(GO, word) || has(FINE, word) || has(PADDING, word)) { return Reading::GoOn; }
     // «No, mejor en develop» corrects it: what counts is what comes after.
@@ -458,7 +490,8 @@ pub(super) fn reading(text: &str, asked: bool) -> Reading {
         let last = self::words(clause);
         last.iter().any(|word| has(RESUMES, word)) && last.iter().all(|word| has(GO, word) || has(PADDING, word))
     });
-    let adds = its || goes || short && (has(FINE, first) && !orders || points_back(first)
+    // «Alfa sí, beta no», «en main no»: a part of it that they take back.
+    let adds = its || goes || short && (denies && !has(ORDERS, first) || has(FINE, first) && !orders || points_back(first)
             // «Si está lista, intégrala»; «el botón falla, arréglalo» is about something else.
             || (asked && !has(ORDERS, first) || matches!(*first, "si" | "cuando" | "if" | "when")) && words.iter().any(|word| points_back(word)))
         || has(ALSO, first) && words.len() <= 2 * SHORT
@@ -473,7 +506,24 @@ pub(super) fn resumes(text: &str) -> bool {
     head(&words(&folded)).iter().take(3).any(|word| has(RESUMES, word))
 }
 
-/// «Espera, mejor en develop»: what goes on stops, and the same order goes on changed.
+/// «No» and nothing else. Said when AETHER had asked nothing it may be against what goes on; «no, gracias» is not.
+pub(super) fn denies(text: &str) -> bool {
+    let folded = fold(text);
+    let words = words(&folded);
+    reading(text, false) == Reading::No && !matches!(words[..], ["nada", "mas"]) && !words.iter().any(|word| matches!(*word, "gracias" | "thanks"))
+}
+
+/// Whether their answer lets the step go that the news of a closed order asked about: a yes, or what they choose of it. «No
+/// sé», «todavía no» or «qué cambió» do not.
+pub(super) fn agrees(text: &str) -> bool {
+    let folded = fold(text);
+    let all = words(&folded);
+    let Some(first) = head(&all).first() else { return false };
+    yes_or_no(text) == Some(true) || reading(text, true) == Reading::Adds && !against(text) && (has(GO, first) || has(FINE, first)
+        || !all.contains(&"no") && !matches!(*first, "que" | "como" | "cual" | "cuales" | "cuanto" | "cuantos" | "cuantas" | "donde" | "quien" | "por"))
+}
+
+/// «Espera, mejor en develop»: they hold it only to change it.
 pub(super) fn corrects(text: &str) -> bool {
     let plain = plain(text);
     plain.split_once(',').is_some_and(|(first, rest)| matches!(head(&words(first)), [one] if has(PAUSES, one)) && reading(rest, false) == Reading::Adds)
@@ -487,7 +537,7 @@ pub(in crate::aether) fn yes_or_no(text: &str) -> Option<bool> {
     let words = head(&all);
     if text.contains(['¿', '?']) || words.iter().any(|word| has(PAUSES, word)) { return None; }
     // «No compiles» is no answer to that.
-    if reading(text, true) == Reading::No || only_against(text) && refuses(text) { return Some(false); }
+    if reading(text, true) == Reading::No || only_against(text) && stops(text).contains(&Stop::Work) { return Some(false); }
     let agrees = |word: &&str| has(GO, word) || has(AGREES, word);
     (words.iter().any(agrees) && words.iter().all(|word| agrees(word) || has(FINE, word) || has(PADDING, word))).then_some(true)
 }
@@ -625,8 +675,29 @@ mod tests {
         ] {
             assert!(!against(text), "{text}");
         }
-        for text in ["Cancelar (no compilar)", "Cancelar", "No integres todavía", "cancela la integración y no compiles", "no lo publiques"] { assert!(refuses(text), "{text}"); }
-        for text in ["No compiles", "no hagas push", "todavía no publiques", "No compilar", "En la nube", "sí"] { assert!(!refuses(text), "{text}"); }
+    }
+
+    /// What the news of a closed order asked goes ahead only with one that lets it.
+    #[test]
+    fn a_step_is_agreed_to_with_a_yes_or_with_what_they_choose() {
+        for text in ["sí", "dale bro", "ok", "intégrala", "en develop", "solo alfa", "sí, pero en main no", "las dos primeras", "sí, integrala en main"] { assert!(agrees(text), "{text}"); }
+        for text in ["no", "no todavía", "no lo sé", "no gracias bro", "en main no", "gracias", "entendido", "que cambio", "¿cuál?", "nop", "ninguna", "espera", ""] { assert!(!agrees(text), "{text}"); }
+    }
+
+    /// The buttons of a question and the answers of a form, one in each line.
+    #[test]
+    fn an_answer_ends_the_order_that_asked_only_when_it_says_so() {
+        for text in ["Cancelar (no compilar)", "Cancelar", "Cancelar todo", "Detener", "Parar", "para", "No integres todavía", "No integrar", "No seguir", "no lo hagas", "No hacer nada",
+            "ok, cancela todo", "ya no quiero esto", "cancela la integración y no compiles", "no lo publiques", "Todos\nCancelar", "olvídalo"] {
+            assert_eq!(answered(text), None, "{text}");
+        }
+        for text in ["No", "no", "Ahora no", "Todavía no", "No, gracias", "Mejor no", "No hace falta", "Dejarlo así", "Esperar", "No\nNo hace falta"] {
+            assert_eq!(answered(text), Some(Reading::No), "{text}");
+        }
+        for text in ["Sí", "Sí\nNo", "Adelante", ""] { assert_eq!(answered(text), Some(Reading::GoOn), "{text}"); }
+        for text in ["Alto", "Para esta tarea", "Para todos", "No compilar", "no hagas push", "En la nube", "En main\nNo", "Sí, integrar beta", "Integrar las ramas y compilar", "Todos"] {
+            assert_eq!(answered(text), Some(Reading::Adds), "{text}");
+        }
     }
 
     #[test]
@@ -635,7 +706,7 @@ mod tests {
         for text in ["cancela eso y crea otro agente", "no sigas, mejor hazlo con opus", "encontré un error, detente", "¿cómo va?", "sí", ""] {
             assert!(!only_against(text), "{text}");
         }
-        for text in ["sigue", "continúa con eso", "sí, sigue", "ok continua", "retoma lo de alfa"] { assert!(resumes(text), "{text}"); }
+        for text in ["sigue", "continúa con eso", "sí, sigue", "ok continua", "retoma lo de alfa", "Seguir con todo"] { assert!(resumes(text), "{text}"); }
         for text in ["sí", "dale", "hazlo", "resume el informe", "crea un agente y sigue el plan"] { assert!(!resumes(text), "{text}"); }
         for text in ["espera, mejor en develop", "espera, intégralas en develop", "wait, with opus", "aguanta, solo la primera"] {
             assert!(against(text) && corrects(text), "{text}");
@@ -661,7 +732,16 @@ mod tests {
             "ok", "vale, sigue", "perfecto, hazlo", "sí, por favor", "go ahead", "adelante", "confirmo", "gracias", "hola", "listo, dale"] {
             for asked in [false, true] { assert_eq!(reading(text, asked), Reading::GoOn, "{text}"); }
         }
-        for text in ["no", "No.", "nada", "no gracias", "todavía no", "claro que no", "por ahora no"] { assert_eq!(reading(text, true), Reading::No, "{text}"); }
+        for text in ["no", "No.", "nada", "no gracias", "todavía no", "no, todavía", "claro que no", "por ahora no", "pues no", "esa no", "yo creo que no", "ok, mejor no", "nop", "ninguna"] {
+            for asked in [false, true] { assert_eq!(reading(text, asked), Reading::No, "{text}"); }
+            assert_eq!(denies(text), text != "no gracias", "{text}");
+        }
+        for text in ["por que no", "¿por qué no?", "¿no?", "no, esa", "no lo sé", "nada más"] { assert!(!denies(text), "{text}"); }
+        // What they take back is a part of it, and the rest stays.
+        for text in ["beta no", "alfa sí, beta no", "la segunda no", "en main no", "sí, pero en main no", "no, en main no"] {
+            for asked in [false, true] { assert_eq!((reading(text, asked), denies(text)), (Reading::Adds, false), "{text}"); }
+        }
+        for text in ["integra alfa en main, beta no", "compila en la nube, aquí no"] { assert_eq!(reading(text, false), Reading::Own, "{text}"); }
         for text in ["sí, en main", "si, pero en develop", "sí, y compila en la nube", "si pero en develop", "sí, ¿cuánto tarda?", "dale, integra también beta", "sigue con la rama beta",
             "vale, en develop", "y compila en la nube", "pero en develop", "también la rama beta", "además avísame cuando termine", "mejor en develop",
             "intégrala", "integrala en main", "súbelos", "compílalo en la nube", "ahora intégralas en main", "integra sus cambios en main y compila en la nube", "mergea esas ramas",
@@ -694,7 +774,7 @@ mod tests {
         for text in ["no", "No.", "nada", "todavía no", "mejor no", "cancela", "cancélala", "no la integres", "no lo hagas", "déjalo",
             "ok, mejor no", "la rama alfa esta mal no la integres", "prefiero que no", "nooo"] { assert_eq!(yes_or_no(text), Some(false), "{text}"); }
         for text in ["", "¿por qué?", "sí, pero en develop", "sí, en main", "intégrala en develop", "no, en develop", "sí, ¿y la otra?", "gracias", "hola", "entendido",
-            "espera", "espera un momento", "crea otro agente", "cancela eso y crea otro agente", "si falla, avísame",
+            "espera", "espera un momento", "crea otro agente", "cancela eso y crea otro agente", "si falla, avísame", "alfa sí, beta no",
             "sí, pero no hagas push", "sí, no hagas push", "ok, pero no compiles", "no compiles", "detecté un error en la rama alfa"] {
             assert_eq!(yes_or_no(text), None, "{text}");
         }

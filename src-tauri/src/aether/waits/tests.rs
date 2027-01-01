@@ -138,8 +138,9 @@ fn an_answer_goes_on_with_the_order_it_is_about() {
         assert_eq!(state.heard(here.as_ref(), Some("dale"), None).as_deref(), Some(order), "a bare yes says nothing else");
         let whole = state.heard(here.as_ref(), Some("sí, en develop"), None).unwrap();
         assert!(whole.starts_with(order) && questionnaire::chosen(&whole) == format!("{order}\nsí, en develop"), "{whole}");
-        // Something only asked in between does not take its place, and neither does a «no».
+        // Something only asked in between does not take its place, and neither does a «no» to what AETHER asked.
         ordered(&state, "¿cuánto falta?");
+        state.asks(here.as_ref(), true, false);
         assert_eq!(state.heard(here.as_ref(), Some("no"), None), None);
         let chosen = state.heard(here.as_ref(), Some("2"), Some("En la nube")).unwrap();
         assert!(chosen.starts_with(&whole) && chosen.ends_with("En la nube"), "{chosen}");
@@ -158,10 +159,115 @@ fn a_few_words_are_an_answer_only_after_a_question() {
     for asked in [false, true] {
         let state = State::default();
         ordered(&state, "integra la rama que elija");
-        state.asks(here.as_ref(), asked);
+        state.asks(here.as_ref(), asked, false);
         assert_eq!(state.heard(here.as_ref(), Some("alfa"), None).is_some(), asked);
         // It was asked once.
         assert_eq!(state.heard(here.as_ref(), Some("beta"), None), None);
+    }
+}
+
+/// Out of the blue it may be against what goes on. To a question, a card or a form it is only about that.
+#[test]
+fn a_bare_no_ends_what_goes_on_only_when_nothing_was_asked() {
+    let here = chat();
+    for (asks, shows) in [(false, false), (true, false), (false, true)] {
+        for no in ["no", "No.", "por ahora no", "claro que no"] {
+            for aloud in [false, true] {
+                let state = State::default();
+                let job = ordered(&state, ASK);
+                state.asks(here.as_ref(), asks, shows);
+                if aloud { state.overheard(here.as_ref(), Some(no), None) } else { assert_eq!(state.heard(here.as_ref(), Some(no), None), None, "{no}") }
+                assert_eq!(state.holds(&job), asks || shows, "{no}: {asks} {shows} {aloud}");
+                // What was asked is over.
+                state.heard(here.as_ref(), Some(no), None);
+                assert!(!state.holds(&job), "{no}");
+            }
+        }
+    }
+    let state = State::default();
+    let job = ordered(&state, "integra alfa y beta en main");
+    assert_eq!(state.heard(here.as_ref(), Some("no, gracias"), None), None);
+    assert!(state.holds(&job), "it only declines");
+    let whole = state.heard(here.as_ref(), Some("beta no"), None).unwrap();
+    assert!(state.holds(&job) && questionnaire::chosen(&whole) == "integra alfa y beta en main\nbeta no", "{whole}");
+}
+
+#[test]
+fn a_button_and_a_form_end_an_order_only_when_they_cancel_it() {
+    let here = chat();
+    for button in [true, false] {
+        let answers = |state: &State, answer: &str| if button { state.heard(here.as_ref(), Some("2"), Some(answer)) }
+            else { state.heard(here.as_ref(), Some(&format!("{ASK}{DECIDED}- Alcance{BETWEEN}{answer}")), None) };
+        for (answer, goes_on, adds) in [("Cancelar (no compilar)", false, false), ("No integrar", false, false), ("No", true, false), ("No hace falta", true, false),
+            ("Dejarlo así", true, false), ("Alto", true, true), ("No compilar", true, true), ("Para esta tarea", true, true)] {
+            let state = State::default();
+            let job = ordered(&state, ASK);
+            let other = state.adopt(here.as_ref(), "integra alfa en main");
+            let whole = answers(&state, answer).map(|text| questionnaire::chosen(&text).trim().to_owned());
+            assert_eq!((state.holds(&job), state.holds(&other)), (goes_on, true), "{answer}: {button}");
+            // The turn of a form acts for the rest of the request, unless they ended it there.
+            let expected = if adds { Some(format!("{ASK}\n{answer}")) } else if button { None } else { Some(if goes_on { ASK } else { answer }.to_owned()) };
+            assert_eq!(whole, expected, "{answer}: {button}");
+        }
+        let state = State::default();
+        ordered(&state, ASK);
+        state.heard(here.as_ref(), Some("cancela"), None);
+        answers(&state, "No");
+        assert_eq!(state.order(here.as_ref()), None, "a «no» opens no order again: {button}");
+    }
+}
+
+/// The news of a closed order ask before anything else: what they agree to is that step, and not all it had asked for.
+#[test]
+fn a_yes_to_the_news_of_a_closed_order_is_for_that_step() {
+    let here = chat();
+    let order = "lanza dos agentes e integra sus ramas en main";
+    let told = |asks, shows| {
+        let state = State::default();
+        let job = ordered(&state, order);
+        state.launched(&job, "aether/uno-a1b2c3");
+        state.heard(here.as_ref(), Some("cancela"), None);
+        state.push(&job, "El agente de «uno» terminó.", "");
+        assert!(state.take(here.as_ref()).unwrap().0[0].closed && state.launched_here(here.as_ref()).is_empty());
+        state.asks(here.as_ref(), asks, shows);
+        (state, job)
+    };
+    for (said, choice, adds) in [("sí", None, false), ("dale, hazlo", None, false), ("1", Some("Sí"), false), ("sí, y compila en la nube", None, true), ("2", Some("Integrarlas y compilar"), true)] {
+        let (state, job) = told(true, false);
+        let whole = state.heard(here.as_ref(), Some(said), choice).unwrap();
+        assert!(whole.starts_with(order) && whole.ends_with(choice.unwrap_or(said)), "{said}: {whole}");
+        assert_eq!(state.launched_here(here.as_ref()), ["aether/uno-a1b2c3"], "{said}: «sus ramas» are theirs");
+        // Only what they add to the yes is there for the next step.
+        let next = state.origin(here.as_ref()).project_job();
+        assert_eq!((state.holds(&next), state.holds(&job)), (adds, false), "{said}");
+        state.push(&next, "Terminó la integración.", "");
+        let arrivals = state.take(here.as_ref()).unwrap().0;
+        assert!(arrivals[0].closed != adds && !(adds && arrivals[0].request.contains("integra sus ramas")), "{said}: {arrivals:?}");
+        assert_eq!(state.launched_here(here.as_ref()).is_empty(), !adds, "{said}: the yes was for one turn");
+    }
+    // A form of that turn quotes the order, which opens it again for nobody.
+    for (said, agrees) in [("Sí", true), ("No", false), ("Cancelar", false), ("Sí (lo decide Aether)", false)] {
+        let (state, job) = told(false, false);
+        let form = format!("{SILENCE}{DECIDED}{ASKED}{BETWEEN}{order}\n{CLOSED}{DECIDED}- ¿Las integro?{BETWEEN}{said}");
+        let whole = state.heard(here.as_ref(), Some(&form), None).unwrap();
+        assert_eq!((whole.contains(order), state.launched_here(here.as_ref()).len()), (agrees, usize::from(agrees)), "{said}: {whole}");
+        assert!(!state.holds(&job) && state.book().chat(here.as_ref()).orders.iter().filter(|order| order.open).all(|order| !order.text.contains("integra sus ramas")), "{said}");
+    }
+    // Nothing was asked, a card was, or that is no yes.
+    for (said, asks, shows) in [("sí", false, false), ("sí", true, true), ("gracias", true, false)] {
+        let (state, _) = told(asks, shows);
+        assert_eq!((state.heard(here.as_ref(), Some(said), None), state.launched_here(here.as_ref()).len()), (None, 0), "{said}");
+    }
+    // Nor after they cut that turn.
+    let (state, _) = told(true, false);
+    state.cut(here.as_ref());
+    assert_eq!(state.heard(here.as_ref(), Some("sí"), None), None);
+    for (said, choice) in [("sigue", None), ("1", Some("Seguir con todo"))] {
+        let (state, job) = told(true, false);
+        assert!(state.heard(here.as_ref(), Some(said), choice).unwrap().starts_with(order));
+        let next = state.origin(here.as_ref()).project_job();
+        assert!(state.holds(&next) && !state.holds(&job) && state.order(here.as_ref()).unwrap().starts_with(order), "{said}: all of it goes on");
+        assert_eq!(state.launched_here(here.as_ref()), ["aether/uno-a1b2c3"], "{said}");
     }
 }
 
@@ -177,11 +283,15 @@ fn a_stopped_order_is_taken_up_again_only_when_they_say_so() {
         assert!(whole.starts_with(ASK) && state.order(here.as_ref()).as_deref() == Some(whole.as_str()), "{resumes}: {whole}");
         assert!(!state.holds(&job), "{resumes}: what it had left running stays without it");
     }
-    // Held only to change it.
+    // Held only to change it: the agents that work for it bring their end to the same order, changed.
     let state = State::default();
-    let job = ordered(&state, "integra alfa en main");
+    let (other, job) = (ordered(&state, ASK), ordered(&state, "lanza dos agentes e integra sus ramas en main"));
     let whole = state.heard(here.as_ref(), Some("espera, mejor en develop"), None).unwrap();
-    assert!(whole.starts_with("integra alfa en main") && whole.ends_with("mejor en develop") && !state.holds(&job), "{whole}");
+    assert!(whole.starts_with("lanza dos agentes e integra sus ramas en main") && whole.ends_with("mejor en develop"), "{whole}");
+    assert!(state.holds(&job) && !state.holds(&other));
+    state.push(&job, "El agente terminó.", "");
+    let arrivals = state.take(here.as_ref()).unwrap().0;
+    assert!(arrivals[0].project_followup && arrivals[0].request.ends_with("mejor en develop"), "{arrivals:?}");
     // What `/undo` took out of the conversation is not there to go on with.
     let (state, _) = working();
     state.undo(here.as_ref());

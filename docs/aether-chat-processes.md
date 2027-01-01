@@ -83,12 +83,14 @@ El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves
 |---|---|
 | Una pregunta («¿cómo va?») o un encargo sobre otra cosa | sigue en pie. |
 | Una respuesta corta: «sí», «dale», «sigue», «en main», «la 2» o las de un cuestionario | sigue, completado con ella. |
+| «No» a una pregunta, a una confirmación o en un cuestionario | sigue: solo descartas eso. |
 | Un cambio: «espera, mejor en develop» | sigue, con el cambio. |
-| Algo en contra: «cancela», «para», «detente», «olvídalo», «déjalo», «ya no», «mejor no», «no sigas» o «espera» | se cierra, igual que los demás de esa conversación. |
+| Algo en contra: «cancela», «para», «detente», «olvídalo», «déjalo», «ya no», «mejor no», «no sigas», «espera», o un «no» cuando nadie te preguntó nada | se cierra, igual que los demás de esa conversación. |
+| «Cancelar» en un botón o en un cuestionario | se cierra solo el que te preguntaba. |
 | `/undo`, `/reset` o «parar todo» | se cierra. |
 
 - **Ctrl+X** cierra solo el encargo del turno que cortas. «Sigue» lo retoma.
-- **Cerrar un encargo no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más. Para detenerlo, usa `/kill`.
+- **Cerrar un encargo no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más: tu «sí» vale para ese paso, y «sigue» retoma el encargo entero. Para detenerlo, usa `/kill`.
 - **Ante la duda, se cierra.** Te cuesta una respuesta; lo contrario sería dar un paso que ya no querías.
 - **Por voz** puedes cerrar un encargo, no completarlo.
 - Aether recuerda los últimos 16 encargos de cada conversación mientras está abierto. Al cerrarlo solo conserva los de las integraciones programadas.

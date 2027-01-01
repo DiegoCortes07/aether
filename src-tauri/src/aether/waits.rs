@@ -44,8 +44,8 @@ pub(super) const SILENCE: &str = "[AETHER]";
 const ASKED: &str = "- Lo que había pedido";
 /// Without the mark of an answer (`BETWEEN`), so nobody reads it as the user's words.
 const NOT_KNOWN: &str = "- No consta una petición suya: mira la conversación.";
-/// Without that mark either.
-const CLOSED: &str = "- Ese encargo ya se cerró: cuenta cómo terminó y pregunta antes de hacer nada más.";
+/// Without that mark either. What they answer is for `Chat::reopen`.
+const CLOSED: &str = "- Ese encargo ya se cerró: cuenta cómo terminó y pregunta antes de hacer nada más. Con su «sí» haces ese paso; con «sigue» lo retomas entero.";
 const ARRIVED: &str = "Lo que acaba de llegar de lo que quedó en marcha:";
 const LAST_LINES: &str = "  Sus últimas líneas:";
 const LAST_TURN: &str = "[AETHER: es el último turno seguido que abro por este encargo sin que el usuario escriba. Si queda algo en marcha, dile que el resultado aparecerá en el chat y que lo sigues cuando te escriba.]";
@@ -142,6 +142,17 @@ impl Order {
     fn asked(&self) -> String { line(&questionnaire::chosen(&self.text), usize::MAX) }
 }
 
+/// What may still be done for an order that is closed: the one step its news asked about, once they agree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Step {
+    #[default]
+    None,
+    /// A turn told its news, and had to ask before anything else (`CLOSED`).
+    Asked,
+    /// The turn that runs may act for all that order said, and no later one.
+    Agreed,
+}
+
 /// What the user said about an order, as one more answer of it.
 fn answer(what: &str, said: &str) -> String { format!("{DECIDED}- {what}{BETWEEN}{}", line(said, usize::MAX)) }
 
@@ -174,6 +185,10 @@ struct Chat {
     follow_up: FollowUp,
     /// What AETHER said last waits for an answer (`State::asks`).
     asks: bool,
+    /// Something besides its words does: a card, a launch screen, a form, an integration that is due.
+    shown: bool,
+    /// For the order of the last turn, when that one is closed.
+    step: Step,
     arrived: Vec<Arrival>,
     /// Turns opened here for each order since the user last wrote.
     alone: HashMap<u64, u32>,
@@ -227,16 +242,31 @@ impl Chat {
         self.go_on(id)
     }
 
+    /// Their `answer` once the order of the last turn is closed. «Sigue» takes it up again, without what it had left running.
+    /// Any other one is for what its news asked: this turn may act for all it said, and it stays closed. What they add to a
+    /// yes is an order of its own.
+    fn reopen(&mut self, id: u64, answer: &str, reading: Reading, resumes: bool) -> Option<String> {
+        let last = self.order(self.asked_order)?;
+        let (whole, branches) = (format!("{}{answer}", last.text), last.branches.clone());
+        if !resumes && reading == Reading::GoOn { self.step = Step::Agreed; return Some(whole); }
+        self.open(id, if resumes { whole.clone() } else { answer.to_owned() });
+        // «Sus ramas» are still those of the agents that one launched.
+        self.orders.last_mut()?.branches = branches;
+        Some(whole)
+    }
+
     /// Their words against what goes on here: no order does any more.
-    fn close(&mut self) {
-        for order in &mut self.orders { order.open = false; }
-        self.follow_up = FollowUp::default();
+    fn close(&mut self) { self.close_but(None); }
+
+    fn close_but(&mut self, kept: Option<u64>) {
+        for order in &mut self.orders { order.open &= Some(order.id) == kept; }
+        (self.follow_up, self.step) = Default::default();
     }
 
     fn close_last(&mut self) {
         let last = self.asked_order;
         for order in self.orders.iter_mut().filter(|order| order.id == last) { order.open = false; }
-        self.follow_up = FollowUp::default();
+        (self.follow_up, self.step) = Default::default();
     }
 
     /// Whether the news of this order may still open a turn by themselves.
@@ -339,9 +369,13 @@ impl Drop for Unasked<'_> {
 impl State {
     fn book(&self) -> MutexGuard<'_, Book> { self.book.lock().unwrap_or_else(PoisonError::into_inner) }
 
-    /// Whether what AETHER said last in `conversation` waits for an answer, known right before `heard`: a few words that are
-    /// no order by themselves are one then.
-    pub(super) fn asks(&self, conversation: Option<&String>, asks: bool) { self.book().chat(conversation).asks = asks; }
+    /// What waits for an answer in `conversation`, known right before `heard`: what AETHER said last (`asks`), so a few words
+    /// that are no order by themselves are one, or something it `shows` besides. A «no» is only about that then.
+    pub(super) fn asks(&self, conversation: Option<&String>, asks: bool, shows: bool) {
+        let mut book = self.book();
+        let chat = book.chat(conversation);
+        (chat.asks, chat.shown) = (asks, chat.shown || shows);
+    }
 
     /// The user is here, and typed what they `said`: an order of its own, more about the one of the last turn, or something
     /// against what goes on. What they pick on a screen says nothing (None), and a `choice` among options is an answer. A
@@ -352,38 +386,51 @@ impl State {
         book.orders += 1;
         let id = book.orders;
         let chat = book.chat(conversation);
-        let asks = std::mem::take(&mut chat.asks);
+        let (asks, shown, step) = (std::mem::take(&mut chat.asks), std::mem::take(&mut chat.shown), std::mem::take(&mut chat.step) == Step::Asked);
         chat.alone.clear();
         let kept = chat.kept();
-        if let Some(label) = choice {
-            if request::against(label) { chat.close_last(); return None; }
-            let chose = answer("Elección", label);
-            return match kept { Some(kept) => chat.complete(kept, &chose), None => chat.open(id, format!("{}{chose}", said.unwrap_or_default())) };
+        // «Sigue» needs something to go on with.
+        let last = kept.is_none() && chat.order(chat.asked_order).is_some();
+        // The option they picked, and the answers of a form behind the request they complete.
+        let form = || said.and_then(|said| said.rsplit_once(DECIDED)).map(|(own, answers)| (own, format!("{DECIDED}{answers}")));
+        if let Some((own, answer)) = choice.map(|label| (said.unwrap_or_default(), answer("Elección", label))).or_else(form) {
+            let chosen = questionnaire::chosen(&answer);
+            let (reading, resumes) = (request::answered(&chosen), request::resumes(&chosen));
+            let agrees = step && chosen.lines().any(request::agrees);
+            if reading.is_none() { chat.close_last(); }
+            return match (reading, kept) {
+                // The rest of a request goes on after the «no» of a form. When its answers end it, or complete one that is
+                // closed, they are all this turn may act for.
+                (Some(Reading::No), Some(kept)) if choice.is_none() => chat.go_on(kept),
+                (None | Some(Reading::No), _) => choice.is_none().then_some(answer),
+                (_, Some(kept)) => chat.complete(kept, &answer),
+                (Some(reading), _) if last && (agrees || resumes) => chat.reopen(id, &answer, reading, resumes),
+                // What a turn nobody wrote quotes of a closed one is no order of theirs.
+                _ => chat.open(id, format!("{}{answer}", if last && questionnaire::asked_for(own) == SILENCE { "" } else { own })),
+            };
         }
         // Nor does the phrase that a card asks for.
         let Some(said) = said.filter(|said| !matches!(protocol::parse_answer(said), protocol::Answer::Phrase)) else { return kept.and_then(|kept| chat.go_on(kept)) };
-        // The answers of a form, behind the request they complete.
-        if let Some((_, answers)) = said.rsplit_once(DECIDED) {
-            return match kept { Some(kept) => chat.complete(kept, &format!("{DECIDED}{answers}")), None => chat.open(id, said.to_owned()) };
-        }
-        // The text of the last one, for their words to take it up again. What it had left running stays without it.
-        let last = chat.order(kept.unwrap_or(chat.asked_order)).map(|order| order.text.clone());
-        let again = |last: String| format!("{last}{}", answer("Respuesta", said));
+        let answer = answer("Respuesta", said);
         if request::against(said) {
-            chat.close();
-            return match last {
-                Some(last) if kept.is_some() && request::corrects(said) => chat.open(id, again(last)),
-                _ if request::only_against(said) => None,
-                _ => { chat.open(id, said.to_owned()); None }
-            };
+            // «Espera, mejor en develop» changes the order, and the news of its jobs go on with the change.
+            let changed = kept.filter(|_| request::corrects(said));
+            chat.close_but(changed);
+            if let Some(kept) = changed { return chat.complete(kept, &answer); }
+            if !request::only_against(said) { chat.open(id, said.to_owned()); }
+            return None;
         }
-        match (request::reading(said, asks), kept, last) {
-            (Reading::No, ..) => None,
-            (Reading::GoOn, Some(kept), _) => chat.go_on(kept),
-            (Reading::Adds, Some(kept), _) => chat.complete(kept, &answer("Respuesta", said)),
-            (Reading::GoOn | Reading::Adds, None, Some(last)) if request::resumes(said) => chat.open(id, again(last)),
-            (Reading::GoOn, None, _) => None,
-            (Reading::Own | Reading::Adds, ..) => { chat.open(id, said.to_owned()); None }
+        let (reading, resumes) = (request::reading(said, asks), request::resumes(said));
+        // A yes to a card is not one to what the news of a closed order asked.
+        let step = step && asks && !shown && request::agrees(said);
+        match (reading, kept) {
+            // Out of the blue it may be against what goes on.
+            (Reading::No, _) => { if !asks && !shown && request::denies(said) { chat.close(); } None }
+            (Reading::GoOn, Some(kept)) => chat.go_on(kept),
+            (Reading::Adds, Some(kept)) => chat.complete(kept, &answer),
+            (Reading::GoOn | Reading::Adds, None) if last && (step || resumes) => chat.reopen(id, &answer, reading, resumes),
+            (Reading::GoOn, None) => None,
+            (Reading::Own | Reading::Adds, _) => { chat.open(id, said.to_owned()); None }
         }
     }
 
@@ -394,9 +441,10 @@ impl State {
         book.orders += 1;
         let id = book.orders;
         let chat = book.chat(conversation);
-        chat.asks = false;
+        let asked = std::mem::take(&mut chat.asks) | std::mem::take(&mut chat.shown);
+        chat.step = Step::None;
         chat.alone.clear();
-        if [said, choice].into_iter().flatten().any(request::against) { chat.close(); }
+        if [said, choice].into_iter().flatten().any(request::against) || !asked && said.is_some_and(request::denies) { chat.close(); }
         chat.asked = match (choice, said) {
             (Some(label), _) => line(&format!("{} {label}", chat.asked), usize::MAX),
             (None, Some(said)) if matches!(protocol::parse_answer(said), protocol::Answer::Other) => {
@@ -424,7 +472,7 @@ impl State {
     fn here<T>(&self, conversation: Option<&String>, what: impl FnOnce(&Order) -> T) -> Option<T> {
         let book = self.book();
         let chat = book.chats.get(&conversation.cloned())?;
-        chat.order(chat.asked_order).filter(|order| order.open).map(what)
+        chat.order(chat.asked_order).filter(|order| order.open || chat.step == Step::Agreed).map(what)
     }
 
     /// An agent of the order of `origin` works in `branch`: the host saw it launched, nobody told it.
@@ -578,6 +626,7 @@ impl State {
         // the ones before it; the timer that opened it is not set again.
         chat.follow_up = FollowUp::default();
         chat.asked_order = id;
+        chat.step = if arrivals[0].closed { Step::Asked } else { Step::None };
         if let Some(order) = chat.orders.iter().find(|order| order.id == id && order.open) {
             if right { chat.follow_up = FollowUp { timer: false, ..order.follow_up }; }
             // With what they answered since the job started.
