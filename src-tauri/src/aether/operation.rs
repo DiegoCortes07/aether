@@ -275,8 +275,19 @@ impl Plan {
             let sessions = chat.assistant.terminals().and_then(|terminals| terminals.list_observed().ok())
                 .filter(|(_, connected)| *connected != Some(false)).map(|(sessions, _)| sessions)
                 .ok_or_else(|| Because::Access.says(&format!("El host de terminales no responde y no se sabe si hay un agente trabajando ahí. {pass}")))?;
-            if changed.iter().any(|folder| !edit::live_agents_in_project(folder, &sessions).is_empty()) {
-                return Err(Because::State.says(&format!("Hay un agente activo en esa carpeta: espéralo con wait_for, o trabaja en otra. {pass}")));
+            let events = chat.assistant.events_arc();
+            let agents = changed.iter().flat_map(|folder| edit::agents_in_project(folder, &sessions, &events)).collect::<Vec<_>>();
+            let blockers = agents.into_iter().filter(|(_, activity, _)| *activity != edit::AgentActivity::Idle).collect::<Vec<_>>();
+            if blockers.len() == 1 && blockers[0].1 == edit::AgentActivity::Busy {
+                let (terminal, _, session) = &blockers[0];
+                if let Some(session) = session {
+                    chat.waits.allow_refusal_wait(&chat.origin(), terminal, session);
+                    let target = format!("t-{terminal}");
+                    return Err(Because::State.says(&format!("Hay un agente trabajando en esa carpeta («{target}»). Puedes esperarlo con wait_for usando exactamente «{target}», o trabajar en otra. {pass}")));
+                }
+            }
+            if !blockers.is_empty() {
+                return Err(Because::State.says(&format!("Hay un agente o una sesión sin estado verificable en esa carpeta. No puedo autorizar una espera automática; consulta terminal_agents y espera o trabaja en otra. {pass}")));
             }
         }
         self.agreed_to_lose(chat, &line)
@@ -434,8 +445,9 @@ pub(super) fn workspace_permission(chat: &Aether, folder: &Path) -> Result<(), S
     let terminals = chat.assistant.terminals().ok_or("No se puede comprobar si hay agentes activos en esta carpeta.")?;
     let (sessions, connected) = terminals.list_observed().map_err(|_| "No se pudo comprobar el host de terminales; no se ejecutó nada".to_owned())?;
     if connected == Some(false) { return Err("El host de terminales no está conectado; no se puede comprobar si hay agentes activos.".into()); }
-    if !edit::live_agents_in_project(folder, &sessions).is_empty() {
-        return Err("Hay un agente activo en esta carpeta; detén o espera ese agente antes de ejecutar una operación local.".into());
+    let events = chat.assistant.events_arc();
+    if edit::agents_in_project(folder, &sessions, &events).iter().any(|(_, activity, _)| *activity != edit::AgentActivity::Idle) {
+        return Err("Hay un agente activo o una sesión sin estado verificable en esta carpeta; no se ejecutó nada.".into());
     }
     Ok(())
 }

@@ -515,3 +515,49 @@ pub(crate) fn live_agents_in_project(project: &Path, terminals: &[SessionInfo]) 
         .map(|s| s.id.clone())
         .collect()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentActivity { Busy, Idle, Unknown }
+
+/// Hosted agents classified only from a unique program-session link and its event state.
+/// Missing, stale, ambiguous, or unlinked session state is deliberately Unknown (blocking).
+pub(crate) fn agents_in_project(
+    project: &Path,
+    terminals: &[SessionInfo],
+    events: &[crate::model::AgentEvent],
+) -> Vec<(String, AgentActivity, Option<String>)> {
+    let live: BTreeSet<String> = live_agents_in_project(project, terminals).into_iter().collect();
+    if live.is_empty() { return Vec::new(); }
+    let rows = crate::assistant::session_rows(events);
+    terminals.iter()
+        .filter(|terminal| live.contains(&terminal.id))
+        .filter_map(|terminal| {
+            let session = terminal.linked_session_id.as_deref();
+            let activity = if terminal.program == PROGRAM_SHELL {
+                AgentActivity::Unknown
+            } else {
+                session.and_then(|session| {
+                    let mut matches = rows.iter().filter(|row| row.id == session);
+                    let row = matches.next()?;
+                    let same_project = |path: &str| {
+                        std::fs::canonicalize(path).ok().zip(std::fs::canonicalize(project).ok())
+                            .is_some_and(|(path, project)| path == project || path.starts_with(project.as_path()))
+                    };
+                    if matches.next().is_some() || !row.project.as_deref().is_some_and(same_project) { return None; }
+                    let rested = (row.ended || matches!(row.state, "idle" | "interrupted" | "waiting-answer"))
+                        && row.open_tools.is_empty()
+                        && !crate::assistant::waits::unfinished(events, session, row.last_ts, crate::collector::now_ms()).any();
+                    Some(if rested {
+                        AgentActivity::Idle
+                    } else if matches!(row.state, "working" | "running-tool") {
+                        AgentActivity::Busy
+                    } else {
+                        // A permission prompt is blocking, but it is not an agent that Aether may wait past.
+                        AgentActivity::Unknown
+                    })
+                }).unwrap_or(AgentActivity::Unknown)
+            };
+            Some((terminal.id.clone(), activity, session.map(str::to_owned)))
+        })
+        .collect()
+}

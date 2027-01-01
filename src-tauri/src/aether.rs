@@ -3279,6 +3279,11 @@ impl Aether {
         saved.is_some_and(|hash| edit::checkpoint::hash_file(&*self.runner, project, path).is_ok_and(|current| current == hash))
     }
 
+    fn blocking_agents(&self, project: &Path, terminals: &[crate::terminal::protocol::SessionInfo]) -> Vec<String> {
+        edit::agents_in_project(project, terminals, &self.assistant.events_arc()).into_iter()
+            .filter_map(|(id, state, _)| (state != edit::AgentActivity::Idle).then_some(id)).collect()
+    }
+
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
     pub(crate) fn autonomy_status_line(
         &self,
@@ -3296,7 +3301,7 @@ impl Aether {
                 let allowed = self.git_folder_allowed(raw).is_ok();
                 let git_root = Self::normalize_git_root(Path::new(raw));
                 let is_git = git_root.join(".git").exists();
-                let live = edit::live_agents_in_project(&git_root, terminals);
+                let live = self.blocking_agents(&git_root, terminals);
                 let mut checkpoint = "ninguno".to_owned();
                 let pending = if allowed && is_git {
                     match (self.conversation_key(), self.checkpoint_store()) {
@@ -8274,7 +8279,7 @@ impl Aether {
                 if ceiling == edit::Tier::ReadOnly {
                     read_only(ceiling_reason, &scope)
                 } else {
-                    let live = edit::live_agents_in_project(&project, terminals);
+                    let live = self.blocking_agents(&project, terminals);
                     let pending = match (self.conversation_key(), self.checkpoint_store()) {
                         (Some(conv), Some(store)) => {
                             let ledger = self.pending_edits(&store, &project, &conv);
@@ -8849,7 +8854,7 @@ impl Aether {
             .filter(|p| own(p).is_none() && !order.is_some_and(|id| self.is_own_command_path(&project, &conversation, id, p))).collect();
 
         let terminals = self.snapshot.get().terminals;
-        let live_agents = edit::live_agents_in_project(&project, &terminals);
+        let live_agents = self.blocking_agents(&project, &terminals);
 
         // Against the copy: two edits of the same lines are one change.
         let effective_changed_lines = own(&canon_rel).filter(|_| !direct).and_then(|file| file.copy_text().ok())

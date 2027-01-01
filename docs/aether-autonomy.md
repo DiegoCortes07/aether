@@ -114,3 +114,5 @@ La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita pr
 Para [guardar en Engram](verifiable-memory.md), pide el guardado explícitamente. El chat aplica los controles de contenido y destino. La [búsqueda web](aether-web-research.md) y los permisos de cada proveedor conservan sus propios límites.
 
 Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).
+
+Una terminal abierta no basta para bloquear la carpeta si los eventos de su sesión confirman que el agente terminó su turno y está en reposo. Si no se puede determinar qué hace, Aether conserva el bloqueo. Cuando una operación identifica un único agente ocupado y ofrece `wait_for`, la espera solo sirve para ese agente y esa petición.

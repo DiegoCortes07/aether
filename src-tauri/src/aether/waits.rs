@@ -383,8 +383,20 @@ pub(super) struct State {
     unread_from: AtomicI64,
     /// What the model waits for by itself (`wait_for`).
     waits: Mutex<Vec<Weak<wait_for::Wait>>>,
+    /// A one-call exception offered by a refusal for one known busy agent. It cannot outlive the request or name another agent.
+    refusal_waits: Mutex<Vec<RefusalWait>>,
     /// This engine carries orders in a process of its own: it has no chat where anything could be told.
     apart: AtomicBool,
+}
+
+#[derive(Clone)]
+struct RefusalWait {
+    conversation: Option<String>,
+    chat: u64,
+    order: Option<u64>,
+    request: String,
+    terminal: String,
+    session: String,
 }
 
 thread_local! {
@@ -414,6 +426,32 @@ impl Drop for Unasked<'_> {
 impl State {
     fn book(&self) -> MutexGuard<'_, Book> { self.book.lock().unwrap_or_else(PoisonError::into_inner) }
 
+    /// Bind the refusal's only follow-up to the exact request/order and observed program identity.
+    pub(super) fn allow_refusal_wait(&self, origin: &Origin, terminal: &str, session: &str) {
+        let Some(conversation) = origin.conversation.clone() else { return };
+        if origin.request.trim().is_empty() || terminal.trim().is_empty() || session.trim().is_empty() { return; }
+        let grant = RefusalWait {
+            conversation: Some(conversation.clone()), chat: origin.chat_id(), order: origin.order_id(),
+            request: origin.request.clone(), terminal: terminal.to_owned(), session: session.to_owned(),
+        };
+        let mut grants = self.refusal_waits.lock().unwrap_or_else(PoisonError::into_inner);
+        grants.retain(|old| old.conversation.as_deref() != Some(&conversation));
+        grants.push(grant);
+    }
+
+    /// Consume only the exact terminal/session the current request's refusal named.
+    pub(super) fn take_refusal_wait(&self, origin: &Origin, agent: &wait_for::Agent) -> bool {
+        let (Some(terminal), Some(session)) = (agent.hosted.as_deref(), agent.session.as_deref()) else { return false };
+        let mut grants = self.refusal_waits.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = grants.iter().position(|grant| {
+            grant.conversation == origin.conversation && grant.chat == origin.chat_id()
+                && grant.order == origin.order_id() && grant.request == origin.request
+                && grant.terminal == terminal && grant.session == session
+        }) else { return false };
+        grants.remove(at);
+        true
+    }
+
     /// What waits for an answer in `conversation`, known right before `heard`: what AETHER said last (`asks`), so a few words
     /// that are no order by themselves are one, or something it `shows` besides. A «no» is only about that then.
     pub(super) fn asks(&self, conversation: Option<&String>, asks: bool, shows: bool) {
@@ -439,6 +477,8 @@ impl State {
     /// question, or an order about something else, leaves the others open. Gives back the whole order when these words go on
     /// with one, which is what the turn may act for (`request_policy.rs`).
     pub(super) fn heard(&self, conversation: Option<&String>, said: Option<&str>, choice: Option<&str>) -> Option<String> {
+        self.refusal_waits.lock().unwrap_or_else(PoisonError::into_inner)
+            .retain(|grant| grant.conversation.as_ref() != conversation);
         let whole = self.hear(conversation, said, choice);
         self.book().chat(conversation).wrote();
         whole

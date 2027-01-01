@@ -610,6 +610,55 @@ fn a_check_cut_by_its_limit_says_the_way_to_more_time() {
     assert!(told.contains("Comprobación cortada sin terminar") && told.contains("run_operation"), "{told}");
 }
 
+
+/// An agent of somebody else in the folder of `repo`. Without a known session nobody can say whether it works.
+fn agent_beside(repo: &TempRepo, session: Option<&str>) -> SessionInfo {
+    SessionInfo {
+        id: "otro".into(), program: "claude".into(), title: "Claude".into(), cwd: repo.repo.to_string_lossy().into_owned(),
+        linked_session_id: session.map(str::to_owned), started_ms: 1, alive: true, exit_code: None, idle_ms: session.map(|_| 600_000), agents: vec![],
+    }
+}
+
+/// An agent that ended its turn ten minutes ago and rests at its prompt holds nothing.
+#[test]
+fn an_agent_that_rests_in_the_folder_does_not_close_it() {
+    let (repo, r, _console) = chat();
+    r.host.extra.lock().unwrap().push(agent_beside(&repo, Some("otra-sesion")));
+    let then = crate::collector::now_ms() - 600_000;
+    let project = repo.repo.to_string_lossy().into_owned();
+    r.store.push(ev(Agent::Claude, "otra-sesion", Kind::Prompt, then, Some(&project), None));
+    r.store.push(ev(Agent::Claude, "otra-sesion", Kind::TurnEnd, then + 1_000, Some(&project), None));
+    let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
+    assert!(told.starts_with("Operación local: código 0;"), "{told}");
+}
+
+/// A refusal says how to go on: that way has to be open to the request that was refused.
+#[test]
+fn the_way_on_that_a_refusal_beside_an_agent_gives_can_be_taken() {
+    let (repo, r, _console) = chat();
+    r.host.extra.lock().unwrap().push(agent_beside(&repo, None));
+    let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
+    assert!(told.starts_with("refused: [state] "), "{told}");
+    assert!(!told.contains("wait_for"), "unknown session state must not authorize a wait: {told}");
+}
+
+#[test]
+fn a_refusal_allows_one_wait_only_for_the_known_busy_agent_it_names() {
+    let (repo, r, _console) = chat();
+    let mut terminal = agent_beside(&repo, Some("otra-sesion"));
+    terminal.idle_ms = Some(0);
+    r.host.extra.lock().unwrap().push(terminal);
+    let project = repo.repo.to_string_lossy().into_owned();
+    r.store.push(ev(Agent::Claude, "otra-sesion", Kind::Prompt, crate::collector::now_ms(), Some(&project), Some("Estoy trabajando")));
+    let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
+    assert!(told.contains("wait_for") && told.contains("t-otro"), "the refusal names the exact busy terminal: {told}");
+    let waits = r.aether.wait_for(&json!({ "agent": "t-otro" }));
+    assert!(waits.is_ok(), "the refusal's exact one-use way on must work: {waits:?}");
+    let again = r.aether.wait_for(&json!({ "agent": "t-otro" }));
+    assert!(again.is_err(), "the scoped wait authorization is consumed: {again:?}");
+}
+
+
 /// «Cierra el agente y luego comprueba que…»: after its card the rest is still their order, and to check something or to tell
 /// why it fails something has to run.
 #[test]
