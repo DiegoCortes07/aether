@@ -140,8 +140,10 @@ pub(crate) fn typed_stop(line: &str) -> Option<Halt> {
 /// Whether a typed line stops first and then says something else: «para, usa la otra rama», «no, para. Está mal».
 pub(crate) fn leading_stop(line: &str) -> bool {
     let line = after_no(line.trim()).trim_start_matches('¡');
-    let Some((first, rest)) = line.split_once([',', '.', ';', '!', '\n']) else { return false };
-    let rest = normalize(rest);
+    // The dot of «stop.sh» or «para.txt» belongs to a name and ends nothing.
+    let ends = |&(at, c): &(usize, char)| matches!(c, ',' | ';' | '!' | '\n') || (c == '.' && !line[at + 1..].starts_with(char::is_alphanumeric));
+    let Some((at, _)) = line.char_indices().find(ends) else { return false };
+    let (first, rest) = (&line[..at], normalize(&line[at + 1..]));
     // «para, por favor, el servidor», «para, por ejemplo, las fotos»; «alto, 30 px».
     !rest.is_empty() && !rest.starts_with("por ") && normalize(first) != "alto" && typed_stop(first) == Some(Halt::Turn)
 }

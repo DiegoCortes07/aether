@@ -1032,7 +1032,8 @@ fn a_typed_line_stops_only_when_it_says_nothing_else() {
         assert!(leading_stop(first), "{first}");
         assert_eq!(typed_stop(first), None, "{first}");
     }
-    for not in ["para", "para todo", "para, por ejemplo, las fotos", "para, por favor, el servidor", "alto, 30 px", "para mañana, termina el informe", "para todo, usa tabs"] {
+    for not in ["para", "para todo", "para, por ejemplo, las fotos", "para, por favor, el servidor", "alto, 30 px", "para mañana, termina el informe", "para todo, usa tabs",
+        "stop.sh", "stop.sh no funciona", "cancela.py falla, míralo", "para.txt tiene un error."] {
         assert!(!leading_stop(not), "{not}");
     }
 }
