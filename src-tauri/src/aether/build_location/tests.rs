@@ -42,6 +42,23 @@ fn a_place_alone_answers_an_order_that_asked_for_a_build() {
     assert_eq!(with("Integra alfa en main sin compilar", "en la nube"), Destination::Ask);
 }
 
+/// A «no» is about the build only in its own part of the sentence, however many words come between.
+#[test]
+fn an_answer_takes_the_build_back_only_when_it_says_so() {
+    use crate::aether::questionnaire::{BETWEEN, DECIDED};
+    let with = |answer: &str| classify_request(&format!("Integra alfa en main y compila en la nube{DECIDED}- Respuesta{BETWEEN}{answer}"));
+    for answer in ["sí, pero no hace falta que compiles", "si pero no es necesario que la compiles", "sí, pero no quiero que lo compiles", "sí, pero no hagas push ni compiles", "sí, pero nada de compilar",
+        "sí, sin hacer la compilación", "sí, pero olvida la compilación", "sí, pero la compilación no", "la compilacion no hace falta", "yes, but skip the build", "yes, but don't push or build"]
+    {
+        assert_eq!(with(answer), Destination::NotBuild, "{answer}");
+    }
+    for answer in ["sí, y no olvides compilar", "dale y no te olvides de compilar", "no importa, compila", "no sé, compila donde quieras", "no hagas push y compila", "sí, pero no hagas push", "sin prisa, compila",
+        "compila, no preguntes más", "sí, pero no lo subas sin compilar", "sí, pero no borres nada hasta compilar"]
+    {
+        assert_eq!(with(answer), Destination::Cloud, "{answer}");
+    }
+}
+
 #[test]
 fn the_quotes_around_a_branch_do_not_make_a_quotation_of_the_order() {
     for order in ["Integra «aether/uno-a1b2c3» en main y compila en la nube", "Integra `feature/ui` y \"aether/dos-a1b2c3\" en main y compila en la nube"] {
