@@ -27,7 +27,7 @@ impl Aether {
         let mut lines: Vec<String> = Vec::new();
         // What the turn that runs closed for itself.
         if self.waits.unasked() && !self.requested_action() { lines.push("Este turno se abrió solo: puedo consultar; para actuar pregunto antes.".into()); }
-        if self.web_tainted() { lines.push("Este turno leyó la web: hasta que termine no uso herramientas de este PC.".into()); }
+        if self.web_tainted() { lines.push("Este turno leyó la web: hasta que termine no uso herramientas de este PC. Si lo que pediste las necesita, sigo solo en el turno siguiente.".into()); }
         // A turn goes by what was on when it began: a spoken message opens nothing by itself.
         let unwritten = (turn && !self.turn_edits_frozen()).then(|| "este mensaje no lo escribió el usuario; que lo pida escrito".to_owned());
         lines.push(match self.no_edits(folder).or(unwritten) {

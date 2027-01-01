@@ -38,6 +38,7 @@ mod web_research_intent_tests;
 mod web_research_answer_tests;
 mod web_research_chat_tests;
 mod web_session_tests;
+mod two_sides;
 mod topic_change_tests;
 mod envelope_salvage_tests;
 mod worktree_read_tests;

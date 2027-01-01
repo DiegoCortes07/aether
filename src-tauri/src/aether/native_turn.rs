@@ -1785,7 +1785,7 @@ impl Aether {
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
                 let brief = input.continuing && !asks_back && !backlog::is_substantive_pre_ask_answer(&said);
                 said = super::unrun_note(said, &launches);
-                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels(unsaid) } else { remaining.owed_labels(unsaid) }); }
+                if closing.is_none() && questions.is_empty() && !self.crosses() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels(unsaid) } else { remaining.owed_labels(unsaid) }); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }

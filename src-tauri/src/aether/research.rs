@@ -7,7 +7,7 @@ use crate::web_research::{self, prose, Citation, NativeAnswer, NativeSearch};
 use super::investigation_intent::fold as fold_ascii;
 
 mod session;
-pub(super) use session::{State, action};
+pub(super) use session::{State, Side, action};
 pub(crate) use session::web_evidence;
 use web_research::settings::{self, Mode, Provider as Choice};
 
@@ -129,6 +129,28 @@ fn outside(text: &str) -> bool {
     [" en internet ", " por internet ", " a internet ", " en la web ", " a la web ", " en google ",
         " on the web ", " on the internet ", " search the web ", " ojo afuera "]
         .iter().any(|cue| padded.contains(*cue))
+}
+
+/// Whether `words` order something besides looking it up and telling it. Each part of the message says by how it opens whether
+/// it is that, or work to be done here.
+pub(super) fn orders_work(words: &str) -> bool {
+    const JOINS: &[&str] = &["y", "e", "o", "luego", "despues", "tambien", "ademas", "entonces", "pero", "ahora", "ya", "por", "favor", "si", "con", "eso", "and", "then", "also", "but", "please", "now"];
+    /// To look for it, to ask and to tell.
+    const ASKS: &[&str] = &["busc", "investig", "averigu", "consult", "googl", "revis", "mira", "ve", "lee", "compar", "analiz", "explic", "dime", "di", "dame", "cuent", "muestr", "resum", "recomiend",
+        "sugier", "propon", "que", "cual", "como", "cuand", "donde", "quien", "cuant", "hay", "es", "son", "existe", "sabes", "search", "research", "look", "find", "check", "read", "tell", "show", "explain",
+        "summar", "recommend", "what", "which", "how", "when", "where", "who", "why", "is"];
+    const WORK: &[&str] = &["arregl", "corrig", "corrij", "repar", "solucion", "resuelv", "resolv", "aplic", "apliq", "implement", "instal", "desinstal", "configur", "actualic", "actualiz", "cambi", "modific",
+        "modifiq", "edit", "agreg", "anad", "crea", "haz", "hacerl", "hacel", "hagas", "pon", "quit", "borr", "elimin", "mueve", "muevel", "renombr", "reemplac", "reemplaz", "sustitu", "refactor", "migr", "mejora",
+        "optimi", "adapt", "usal", "usa", "prueb", "proba", "compil", "ejecut", "corre", "lanz", "arranc", "inici", "levant", "desplieg", "despleg", "sube", "subel", "baja", "descarg", "guard", "commit", "mergea", "integr",
+        "escrib", "program", "desarroll", "construy", "gener", "limpi", "document", "fix", "repair", "solve", "apply", "configure", "update", "upgrade", "change", "modify", "add", "create", "remove",
+        "delete", "replace", "migrate", "improve", "build"];
+    backlog::pieces(words).into_iter().any(|piece| {
+        let said = backlog::said_in(piece);
+        let said: Vec<&str> = said.iter().map(String::as_str).skip_while(|word| JOINS.contains(word)).take(5).collect();
+        let asks = said.first().is_none_or(|first| ASKS.iter().any(|stem| first == stem || stem.len() > 3 && first.starts_with(stem)))
+            || said.iter().take(3).any(|word| matches!(*word, "saber" | "entender" | "conocer" | "aprender" | "know" | "understand" | "learn"));
+        !asks && said.iter().any(|word| WORK.iter().any(|stem| word.starts_with(stem)))
+    })
 }
 
 /// Whether `user` explicitly directs the question to the public web (e.g. «busca en internet sobre Claude»)

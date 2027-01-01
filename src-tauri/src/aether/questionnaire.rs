@@ -281,6 +281,8 @@ pub(super) struct Answered {
     /// Only a continuation of the user's approved local job can re-offer
     /// the interactive project tools. This grants no execution permission.
     pub(super) project_followup: bool,
+    /// It goes on with what the turn before had closed: the web, or this PC (`research::Side`).
+    pub(super) side: Option<super::research::Side>,
 }
 
 impl Open {
@@ -294,7 +296,7 @@ impl Open {
         // A long request gives way before the answers do.
         let room = limit.saturating_sub(decided.chars().count() + BRIEF.chars().count() + DECIDED.chars().count() + 2);
         let head: String = self.request.trim_end().chars().take(room).collect();
-        Some(Answered { shown, request, own, brief: format!("{head}{DECIDED}{decided}\n\n{BRIEF}"), woken: false, project_followup: false })
+        Some(Answered { shown, request, own, brief: format!("{head}{DECIDED}{decided}\n\n{BRIEF}"), woken: false, project_followup: false, side: None })
     }
 
     /// Its questions in a line, for the note of a form that closed without an answer.

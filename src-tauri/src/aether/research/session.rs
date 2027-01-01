@@ -4,6 +4,9 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 use serde_json::{json, Value};
 
+mod sides;
+pub(in crate::aether) use sides::Side;
+
 pub(super) const TRANSIENT: &str = "temporary web transport failure";
 const NO_QUERY: &str = "No hay una consulta pública disponible aquí. Escribe un tema público en un mensaje separado.";
 const LOCAL: &str = "Solo local: no se envió ninguna consulta. Puedes cambiarlo en /web.";
@@ -11,6 +14,8 @@ const ASK: &str = "Esperando tu autorización para consultar internet.";
 const MAX_WEB_SEARCHES_PER_TURN: u8 = 3;
 const MAX_WEB_FETCHES_PER_TURN: u8 = 2;
 const MAX_MERGED_SOURCES: usize = 12;
+/// Beside what was found, when the request also orders something here.
+const WORK_WAITS: &str = "The request also orders work on this PC. Once you have what you need from the web, call the tool that comes next: it is refused in this turn and opens the next one for it. Then end with what you found.";
 
 #[derive(Clone)]
 struct WebRecord {
@@ -90,6 +95,8 @@ pub(in crate::aether) struct State {
     ask_prompt: Option<String>,
     last_error: Option<String>,
     finalized: bool,
+    /// The side that this turn closed and the model called (`sides`).
+    wanted: Option<Side>,
 }
 
 pub(in crate::aether) struct Scope<'a>(&'a Mutex<State>);
@@ -110,6 +117,7 @@ impl Drop for Scope<'_> {
         state.ask_prompt = None;
         state.last_error = None;
         state.finalized = false;
+        state.wanted = None;
     }
 }
 
@@ -305,6 +313,7 @@ impl Aether {
         state.ask_prompt = None;
         state.last_error = None;
         state.finalized = false;
+        state.wanted = None;
         Scope(&self.web)
     }
 
@@ -551,6 +560,7 @@ impl Aether {
         let label = target.label;
         let reply = result.and_then(|mut evidence| {
             self.web.lock().unwrap().tainted_by_web = true;
+            self.waits.reads_web(self.conversation_key().as_ref());
             evidence = self.enrich_thin_answer(evidence);
             if matches!(label, "Exa" | "Tavily") {
                 if let Some(related) = github_supplementary_query(&request.query) {
@@ -680,7 +690,7 @@ impl Aether {
             let mut state = self.web.lock().unwrap();
             if state.local_read_tainted {
                 drop(state);
-                return refuse("no se puede consultar internet tras leer datos locales en este mismo turno");
+                return refuse(self.closed_side(Side::Web));
             }
             if state.ask_prompt.is_some() {
                 drop(state);
@@ -775,7 +785,9 @@ impl Aether {
                         notice: notice.clone(),
                     });
                 }
+                self.waits.reads_web(self.conversation_key().as_ref());
                 let mut evidence = web_evidence(value, label, &answer);
+                if self.work_waits_here() { evidence["aether_next"] = json!(WORK_WAITS); }
                 if !notice.is_empty() {
                     evidence["notice"] = json!(notice.trim());
                     if !matches!(label, "Exa" | "Tavily") {

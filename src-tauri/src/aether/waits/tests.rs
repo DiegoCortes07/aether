@@ -24,7 +24,7 @@ const ASK: &str = "exporta el historial y dime si falla";
 fn chat() -> Option<String> { Some("tui".to_owned()) }
 
 fn arrival(text: &str, output: &str, request: &str) -> Arrival {
-    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false, order: 0, closed: false }
+    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false, order: 0, closed: false, side: None }
 }
 
 #[test]

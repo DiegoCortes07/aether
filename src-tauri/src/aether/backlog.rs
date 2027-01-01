@@ -1015,7 +1015,7 @@ pub(super) fn is_only_an_order(request: &str) -> bool {
 }
 
 /// The words of a part of a message, folded, without what only opens it.
-fn said_in(piece: &str) -> Vec<String> {
+pub(super) fn said_in(piece: &str) -> Vec<String> {
     super::investigation_intent::fold(strip_discourse_openers(piece)).split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect()
 }
 
@@ -1027,7 +1027,7 @@ fn hires(words: &[String]) -> bool {
 }
 
 /// What a message may ask in each of its parts: it is cut at every mark and before every «y», «luego» or «mientras».
-fn pieces(request: &str) -> Vec<&str> {
+pub(super) fn pieces(request: &str) -> Vec<&str> {
     const JOINS: [&str; 17] = ["y", "e", "luego", "despues", "tambien", "ademas", "mientras", "entonces", "pero", "aparte", "and", "then", "also", "but", "while", "meanwhile", "plus"];
     let (mut found, mut from, mut end) = (Vec::new(), 0, 0);
     for (at, word, outside) in request_words(request) {

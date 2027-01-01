@@ -1098,7 +1098,7 @@ mod rule_tests {
     fn one_web_policy_covers_the_envelope_and_every_native_chat() {
         for rules in [RULES, turn_rules_str("claude"), turn_rules_str("openai"), turn_rules_str("agy"), turn_rules_str("opencode")] {
             for marker in ["Never simulate a web search", "400 bytes", "static RFCs", "Buscar en internet", "HTTP 3",
-                "3 searches and 2 web_fetch", "call no local or mutating tools afterward"] {
+                "3 searches and 2 web_fetch", "The web and this PC never share a turn"] {
                 assert_eq!(rules.matches(marker).count(), 1, "{marker}");
             }
         }
