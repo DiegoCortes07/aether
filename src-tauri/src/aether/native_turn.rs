@@ -923,7 +923,7 @@ impl TurnTools {
                     let tool = super::clean(&call.tool, 40);
                     let mut unrun = self.unrun.lock().unwrap_or_else(|e| e.into_inner());
                     unrun.retain(|(t, _)| *t != tool);
-                    if let Some(why) = text.strip_prefix("refused: ").map(|w| super::clean(w, 160)) {
+                    if let Some(why) = super::refusal::why(&text).map(|w| super::clean(w, 160)) {
                         if !why.starts_with("Bloqueado por seguridad") {
                             unrun.push((tool, why));
                         }

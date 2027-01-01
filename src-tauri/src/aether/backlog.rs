@@ -1887,7 +1887,7 @@ impl Backlog {
     /// Keeps the refused list as the turn loop keeps `unrun`: a tool that ran is no longer refused, one refused now is.
     pub(super) fn record(&mut self, tool: &str, result: &str) {
         self.asked(tool);
-        if let Some(why) = result.strip_prefix("refused: ") {
+        if let Some(why) = super::refusal::why(result) {
             if !why.starts_with("Bloqueado por seguridad") { self.refused.push((clean(tool, 40), clean(why, 160))); }
         }
     }
@@ -1945,7 +1945,7 @@ fn not_run_seed(what: &str, call: &Call) -> String {
 /// What the user is told about a queued call that ran without asking, in one line.
 fn queued_line(call: &Call, result: &str) -> String {
     let tool = clean(&call.tool, 40);
-    if let Some(why) = result.strip_prefix("refused: ") {
+    if let Some(why) = super::refusal::why(result) {
         return format!("No se ejecutó: {} — {}.", super::unlaunched::label(call), clean(why, 160).trim().trim_end_matches('.'));
     }
     match result.strip_prefix("done: ") {

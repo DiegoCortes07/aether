@@ -866,7 +866,7 @@ impl Aether {
         };
         match outcome {
             ToolOutcome::Ask(question) => Ok(question),
-            ToolOutcome::Result(reply) => match reply.strip_prefix("refused: ") {
+            ToolOutcome::Result(reply) => match super::refusal::why(&reply) {
                 Some(why) => Err(why.to_owned()),
                 None => Ok(reply),
             },

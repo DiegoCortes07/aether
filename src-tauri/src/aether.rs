@@ -656,6 +656,7 @@ mod processes;
 mod operation;
 mod operation_host;
 mod request_policy;
+mod refusal;
 pub(crate) mod orders;
 mod promises;
 mod waits;
@@ -5263,7 +5264,7 @@ impl Aether {
                         if !read_only && !order_refused && !gate.requires_read_only() {
                             let tool = clean(&call.tool, 40);
                             unrun.retain(|(t, _)| *t != tool);
-                            if let Some(why) = text.strip_prefix("refused: ").map(|why| clean(why, 160)) {
+                            if let Some(why) = refusal::why(&text).map(|why| clean(why, 160)) {
                                 unrun.push((tool.clone(), why.clone()));
                                 if LAUNCH_TOOLS.contains(&tool.as_str()) {
                                     // The same words again after the model read them (an earlier step, never a second
@@ -6375,7 +6376,7 @@ impl Aether {
             if let Some(name) = name {
                 let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
                 let refusal = match &outcome {
-                    ToolOutcome::Result(text) => text.strip_prefix("refused: "),
+                    ToolOutcome::Result(text) => refusal::why(text),
                     ToolOutcome::Ask(_) => None,
                 };
                 self.record_autonomy_tool(ok, autonomy_tools::catalog_metadata(name, refusal));
@@ -7184,7 +7185,7 @@ impl Aether {
     }
 
     fn refuse(&self, tool: &str, why: &str) -> ToolOutcome {
-        self.emit(AetherEvent::Tool { tool: tool.into(), ok: false, summary: clean(why, 160) });
+        self.emit(AetherEvent::Tool { tool: tool.into(), ok: false, summary: clean(refusal::bare(why), 160) });
         ToolOutcome::Result(format!("refused: {why}"))
     }
 

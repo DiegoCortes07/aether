@@ -143,7 +143,7 @@ impl Aether {
     fn mission_outcome(&self, outcome: ToolOutcome) -> Option<String> {
         match outcome {
             ToolOutcome::Ask(question) => Some(question),
-            ToolOutcome::Result(result) => Some(result.strip_prefix("refused: ").unwrap_or(&result).to_owned()),
+            ToolOutcome::Result(result) => Some(crate::aether::refusal::why(&result).unwrap_or(&result).to_owned()),
         }
     }
 }

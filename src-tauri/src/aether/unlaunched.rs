@@ -89,7 +89,7 @@ impl Aether {
     /// What came of a launch call: refused, it is kept; asked or done, what was kept of it is behind it.
     pub(super) fn track_launch(&self, call: &Call, outcome: &ToolOutcome, origin: Origin) {
         if !LAUNCH_TOOLS.contains(&call.tool.as_str()) { return; }
-        let refused = match outcome { ToolOutcome::Result(text) => text.strip_prefix("refused: "), ToolOutcome::Ask(_) => None };
+        let refused = match outcome { ToolOutcome::Result(text) => super::refusal::why(text), ToolOutcome::Ask(_) => None };
         match refused {
             // The queue says each refusal as it happens.
             Some(why) => self.unlaunched.keep(call, why, if origin == Origin::Queue { Told::Now } else { Told::No }, origin),

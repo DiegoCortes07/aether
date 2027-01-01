@@ -247,7 +247,7 @@ impl Aether {
         let call = Call { tool: resume::TOOL.into(), args: serde_json::json!({"session": id}) };
         Some(match self.run_tool_recorded(&call, 12_000, None) {
             ToolOutcome::Ask(question) => question,
-            ToolOutcome::Result(reply) => reply.strip_prefix("refused: ").unwrap_or(&reply).to_owned(),
+            ToolOutcome::Result(reply) => super::refusal::why(&reply).unwrap_or(&reply).to_owned(),
         })
     }
 
@@ -287,7 +287,7 @@ impl Aether {
         let call = Call { tool: "message_agent".into(), args: serde_json::json!({"target": format!("t-{}", terminal.id), "text": reply}) };
         match self.message_agent_with(&call, true) {
             ToolOutcome::Ask(question) => question,
-            ToolOutcome::Result(reply) => reply.strip_prefix("refused: ").unwrap_or(&reply).to_owned(),
+            ToolOutcome::Result(reply) => super::refusal::why(&reply).unwrap_or(&reply).to_owned(),
         }
     }
 }

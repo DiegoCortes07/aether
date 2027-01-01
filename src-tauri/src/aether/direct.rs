@@ -141,7 +141,7 @@ impl Aether {
         let direct = match outcome {
             // What a turn does with a question: say it (it is stored with the conversation, so the «sí» reads in context).
             ToolOutcome::Ask(question) => Direct::Asked(self.finish(&question)),
-            ToolOutcome::Result(text) => match text.strip_prefix("refused: ") {
+            ToolOutcome::Result(text) => match super::refusal::why(&text) {
                 Some(why) => Direct::Refused(why.to_owned()),
                 None => Direct::Answer(text),
             },
