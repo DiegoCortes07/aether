@@ -147,7 +147,7 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | `/approve` | `/approve <agente>` | Responde sí al permiso que solicita un agente (la tarjeta también acepta **Enter**); pide confirmación. |
 | `/deny` | `/deny <agente>` | Rechaza el permiso pendiente (la tarjeta también acepta **Esc**); pide confirmación. |
 | `/deliver` | `/deliver <misión>` | Reintenta escribir la tarea aprobada si no llegó a escribirse; pide confirmación. No aprueba una tarea nueva. |
-| `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente; pide confirmación. |
+| `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente (pulsa Esc en su terminal). Funciona también mientras AETHER trabaja. |
 | `/restart` | `/restart <agente>` | Reinicia el agente en su carpeta y reanuda su sesión enlazada cuando el host lo permite; pide confirmación. Para recuperar una misión interrumpida debe seguir siendo la misma sesión. |
 | `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
 | `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
