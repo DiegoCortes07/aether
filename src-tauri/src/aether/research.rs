@@ -50,6 +50,7 @@ pub(super) fn is_sensitive_local_tool(name: &str) -> bool {
             | "mission_status" | "mission_handoff" | "hidden_agents"
             | "worktrees_status" | "worktrees_integrate_plan" | "verification_status"
             | "pipeline_status" | "workbench_status" | "workbench_report" | "orders_status"
+            | "run_operation" | "run_command" | "background_status"
     )
 }
 const SYNTHESIS_INSTRUCTIONS: &str = concat!(

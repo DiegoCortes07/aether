@@ -3,9 +3,9 @@
 use super::operations::interactive;
 use super::web_research_tests::{fake, sample};
 use super::*;
-use std::sync::mpsc::Receiver;
+use serde_json::json;
 
-struct Both { r: Rig, repo: dispatch::worktree_tests::TempRepo, sent: Arc<Mutex<Vec<String>>>, _console: Receiver<ConsoleMessage> }
+struct Both { r: Rig, repo: dispatch::worktree_tests::TempRepo, sent: Arc<Mutex<Vec<String>>>, _console: console_queue::Receiver }
 
 impl Both {
     fn new() -> Self {
@@ -30,7 +30,11 @@ impl Both {
         self.r.prompts().split_off(before).join("\n")
     }
 
-    fn writes(&self, text: &str) -> String { one_call("run_operation", json!({ "folder": self.repo.repo, "command": format!("echo {text} > nota.txt"), "purpose": "Aplicarlo" })) }
+    fn writes(&self, text: &str) -> String {
+        // Windows PowerShell redirects with UTF-16; the fixture reads UTF-8.
+        let command = if cfg!(windows) { format!("Set-Content nota.txt {text} -Encoding Ascii") } else { format!("echo {text} > nota.txt") };
+        one_call("run_operation", json!({ "folder": self.repo.repo, "command": command, "purpose": "Aplicarlo" }))
+    }
     fn note(&self) -> Option<String> { std::fs::read_to_string(self.repo.repo.join("nota.txt")).ok().map(|text| text.trim().to_owned()) }
     fn looked(&self) -> usize { self.sent.lock().unwrap().len() }
 }
@@ -48,7 +52,7 @@ fn what_it_found_on_the_web_is_applied_here_without_another_message() {
     assert_eq!((both.looked(), both.note()), (1, None), "a page moves nothing here in its own turn");
     let read = both.goes_on(&[both.writes("3000"), ends("Listo.")]);
     assert!(read.contains("ponlo en la nota") && read.contains("| El puerto es 3000"), "{read}");
-    assert_eq!(both.note().as_deref(), Some("3000"));
+    assert_eq!(both.note().as_deref(), Some("3000"), "{read}");
     assert!(!both.r.aether.wake_due(), "it goes on only once");
 }
 
@@ -70,7 +74,7 @@ fn what_it_read_here_is_looked_up_when_they_asked_for_the_web_and_goes_out_only_
     both.goes_on(&[looks("error E0432"), both.writes("arreglado"), ends("Se arregla importando el módulo.")]);
     assert_eq!((both.looked(), both.note()), (1, None));
     let read = both.goes_on(&[both.writes("arreglado"), looks("lo que diga la pagina"), ends("Arreglado.")]);
-    assert_eq!(both.note().as_deref(), Some("arreglado"));
+    assert_eq!(both.note().as_deref(), Some("arreglado"), "{read}");
     assert!(read.contains("web_search -> refused"), "{read}");
     assert_eq!(both.looked(), 1, "once a page was read, nothing goes out until they write");
     assert!(!both.r.aether.wake_due());
@@ -122,4 +126,13 @@ fn a_request_orders_work_when_a_part_of_it_says_what_to_do() {
         "busca en internet que es un eclipse", "busca en internet como instalar docker", "investiga en la web los precios de X, Y y Z", "busca en internet cual es el mejor framework y por que",
         "quiero saber como crear una api, busca en internet", "busca en internet la ultima version de tokio y dime si la uso", "que es mejor para crear una api?", "explicame en internet como se usa y resumelo",
     ] { assert!(!orders_work(text), "{text}"); }
+}
+
+#[test]
+fn command_output_is_local_evidence_too() {
+    let both = Both::new();
+    let local = one_call("run_operation", json!({ "folder": both.repo.repo, "command": "git status", "purpose": "Ver cambios" }));
+    both.says("mira los cambios y busca en internet el error", &[local, looks("error de git"), ends("Voy a buscarlo.")]);
+    assert_eq!(both.looked(), 0);
+    assert!(both.r.aether.wake_due());
 }

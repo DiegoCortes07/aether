@@ -3884,6 +3884,8 @@ impl Aether {
                 }
             }
         };
+        // Source notes can bury the last line of the answer, including a question for the user.
+        let answer_end = reply.len();
         if !self.stop.load(Ordering::SeqCst) && !self.turn_asks() {
             if let Some(note) = self.take_web_note() {
                 self.publish_turn_say(note.clone(), true, save_transcript);
@@ -3900,7 +3902,9 @@ impl Aether {
                 reply.push_str(&offer);
             }
         }
-        if !self.stop.load(Ordering::SeqCst) && !self.turn_asks() { self.cross_over(&reply); }
+        if !self.stop.load(Ordering::SeqCst) && !self.turn_asks() && !waits::leaves_a_question(&reply[..answer_end]) {
+            self.cross_over(&reply);
+        }
         let turn_id = *self.current_turn_id.lock().unwrap();
         if !self.stop.load(Ordering::SeqCst) {
             portable.flush_purpose_origins(memory.as_deref(), turn_id);

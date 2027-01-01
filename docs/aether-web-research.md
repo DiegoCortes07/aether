@@ -59,6 +59,10 @@ El archivo de configuración del CLI no se modifica. Aether conserva el estado d
 
 ## Fuentes y otras acciones
 
+Si escribes «busca en internet cómo corregir este error y arréglalo en el proyecto», el chat interactivo puede continuar **en otro turno**, sin que escribas «sigue». Separa la consulta pública del trabajo en tu PC. Si empezó leyendo el proyecto, solo puede pasar a internet si lo pediste explícitamente. Una vez leída una página, no vuelve a salir a internet por su cuenta.
+
+La página no da permisos: «busca cómo se hace» no autoriza editar archivos ni ejecutar comandos. Si queda una pregunta o una confirmación pendiente, Aether espera tu respuesta.
+
 Los enlaces proceden de los resultados estructurados de la herramienta, no del texto generado. Si el proveedor confirma la búsqueda pero no devuelve enlaces verificables, la respuesta lo indica. Contrasta los datos importantes con las fuentes originales.
 
 «Envíale el mensaje a Codex, luego investiga sobre https://fly.io/hackmas/» conserva **la confirmación del mensaje**. Solo después de enviarlo se consulta la parte pública, sin reenviar el mensaje al buscador. Si cancelas o dejas el envío pendiente no hay búsqueda. Cambiar el modelo no redirige el encargo: se conserva el proveedor elegido al prepararlo.
