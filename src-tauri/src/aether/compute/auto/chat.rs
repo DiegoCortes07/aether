@@ -694,6 +694,22 @@ impl Line {
 }
 
 impl Aether {
+    /// A local hint for destination wording. It never initializes the Compute store or probes a VM; the actual
+    /// project grant, capability, reachability and capacity are rechecked when a build is prepared.
+    pub(in crate::aether) fn has_cloud_builder(&self) -> bool {
+        let Some(data) = self.assistant.memory().and_then(|memory| memory.live_data_dir()) else { return false };
+        let dir = data.join("compute");
+        let path = dir.join("runs.db");
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { return false };
+        if !metadata.file_type().is_file() { return false; }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else { return false };
+        let db = Store { conn, dir, read_only: true };
+        super::has_build_builder(&db, None).unwrap_or(false)
+    }
+
     /// The instructions of the tool, when the user speaks of a machine of theirs, the last answer did or a job is running.
     pub(in crate::aether) fn cloud_machine_prompt(&self, user: &str) -> &'static str {
         let answered = || self.history().iter().rev().find(|turn| turn.role == "aether").is_some_and(|turn| guide::named(&turn.text));
@@ -1385,7 +1401,11 @@ impl Aether {
                 let trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
-                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
+                let mut origin = self.origin();
+                if matches!(&plan.job, Job::Build { .. }) && self.requested_action() {
+                    origin = origin.project_job();
+                }
+                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, origin,
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
                     move |line, ticket| line.run(ticket, move |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
@@ -1433,12 +1453,13 @@ impl Aether {
         let summary = plan.summary();
         let target_lock = plan.target_lock();
         let root = plan.repo_root.clone();
+        let origin = if self.requested_action() { self.origin().project_job() } else { self.origin() };
         let started = self.cloud_thread_with_kind(
             delivery::AUDIT,
             &target_lock,
             &root,
             &summary,
-            self.origin(),
+            origin,
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;

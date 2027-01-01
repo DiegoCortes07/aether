@@ -37,7 +37,7 @@ fn triage_command_is_discoverable_and_preserves_existing_t_and_tr_completions() 
 fn mission_review_and_continuous_memory_are_discoverable_without_new_commands() {
     let merge = find("merge").unwrap();
     assert_eq!((merge.usage, merge.takes_args), ("/merge <misión>", true));
-    for notice in ["revisión", "confirmación", "sin push"] {
+    for notice in ["revisión", "sin push"] {
         assert!(merge.about.contains(notice), "{}", merge.about);
     }
     let compact = find("compact").unwrap();
@@ -67,7 +67,7 @@ fn supervised_process_controls_are_discoverable_and_have_argument_completion() {
 fn deliver_help_keeps_the_existing_deny_completion() {
     let help = find("deliver").unwrap();
     assert_eq!((help.usage, help.takes_args), ("/deliver <misión>", true));
-    assert!(help.about.contains("pide confirmación"));
+    assert!(help.about.contains("reintenta") && !help.about.contains("confirmación"));
     let parsed = direct::Direct::parse("deliver", "prueba").unwrap().unwrap();
     assert!(parsed.is_write());
     let call = parsed.call(None).unwrap();
@@ -202,8 +202,9 @@ fn the_agent_commands_say_their_arguments_and_which_ones_ask_for_confirmation() 
     assert_eq!(usage("recommend"), Some(("/recommend <tarea>", true)));
     assert_eq!(usage("help"), Some(("/help", false)));
     assert_eq!(usage("status"), Some(("/status", false)));
-    for write in ["send", "stop", "new", "mission"] {
-        assert!(find(write).unwrap().about.contains("pide confirmación"), "{write}");
+    for write in ["send", "stop", "new", "mission", "approve", "deny", "interrupt", "forget", "restart"] {
+        let protected = matches!(write, "stop" | "forget" | "restart");
+        assert_eq!(find(write).unwrap().about.contains("pide confirmación"), protected, "{write}");
     }
     assert_eq!(COMMANDS.last().map(|c| c.name), Some("clear"), "the key machine's tests expect `clear` last");
 }

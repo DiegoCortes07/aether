@@ -51,6 +51,41 @@ fn process_merge_call(repo: &TempRepo) -> String {
 }
 
 #[test]
+fn interactive_merge_and_its_requested_check_need_no_approval_or_repeated_order() {
+    let f = temp_repo();
+    fixture_git(&f.repo, &["switch", "-c", "topic"]);
+    fixture_git(&f.repo, &["commit", "--allow-empty", "-m", "to integrate"]);
+    let incoming = fixture_git(&f.repo, &["rev-parse", "topic"]);
+    fixture_git(&f.repo, &["switch", "main"]);
+    let mut r = chat_with_project_merge(&f);
+    Arc::get_mut(&mut r.aether).unwrap().host_access = HostAccess::Interactive;
+    r.aether.attach();
+    let console = r.aether.console_events();
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"La fusión está en curso."}"#.to_owned());
+    r.aether.say("Fusiona topic en main y cuando termine ejecuta la comprobación").unwrap();
+    assert!(r.aether.question_expires().is_none());
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !r.aether.wake_due() {
+        assert!(std::time::Instant::now() < until, "no merge result: {:?}", r.memory.audit_list(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fixture_git(&f.repo, &["rev-parse", "main"]), incoming);
+    // The first response may have been rendered directly from the job receipt.
+    r.seq.replies.lock().unwrap().clear();
+    r.seq.replies.lock().unwrap().extend([
+        operation(&f.repo, "echo merge-check"),
+        r#"{"say":"Se comprobó la integración."}"#.to_owned(),
+    ]);
+    let report = r.aether.wake().unwrap();
+    assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"
+        && e.execution_status == "auto_ok" && !e.approved_by_user), "{}", report.reply);
+    assert!(r.aether.question_expires().is_none());
+    assert!(!console.try_iter().any(|msg| matches!(msg, ConsoleMessage::Event(event)
+        if matches!(event.event, AetherEvent::Confirm { .. }))));
+    assert!(!r.aether.requested_action());
+}
+
+#[test]
 fn a_single_merge_approval_automatically_delegates_text_conflicts_and_keeps_both_tips() {
     for (reply, success) in [
         (r#"{"replacement":"local=1\nremote=1\n"}"#, true),

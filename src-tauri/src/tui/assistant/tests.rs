@@ -633,9 +633,11 @@ fn start_agent_is_now_offered_from_the_tui_chat_instead_of_refused_for_hosting_n
     let call = format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":{},"task":"hola"}}}}]}}"#, serde_json::json!(work.to_string_lossy()));
     let chat = assemble_with(&f.db(), parts(), || f.providers(&[&call, r#"{"say":"No pude."}"#]), Arc::new(terminals)).ok().unwrap();
     chat.backend.aether.say("inicia claude en esa carpeta").unwrap();
-    let tools: Vec<(bool, String)> = chat.events.try_iter().filter_map(|e| match e { AetherEvent::Tool { ok, summary, .. } => Some((ok, summary)), _ => None }).collect();
+    let events: Vec<_> = chat.events.try_iter().collect();
+    let tools: Vec<(bool, String)> = events.iter().filter_map(|e| match e { AetherEvent::Tool { ok, summary, .. } => Some((*ok, summary.clone())), _ => None }).collect();
     assert!(!tools.iter().any(|(_, why)| why.contains("no aloja agentes")), "{tools:?}");
-    assert!(tools.iter().any(|(ok, what)| *ok && what.starts_with("Claude Code")), "the start is proposed, since the host can run it: {tools:?}");
+    assert!(tools.iter().any(|(ok, what)| *ok && what == "Iniciar un agente"), "the requested start runs without an extra approval: {tools:?}");
+    assert!(!events.iter().any(|event| matches!(event, AetherEvent::Confirm { .. })), "a permitted start does not ask for another yes: {events:?}");
 }
 
 /// T10 (S10, S11): `/provider <name>` saves the choice through the assistant, audited in the same step, says so in the panel's

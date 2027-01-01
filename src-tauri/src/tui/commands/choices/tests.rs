@@ -145,7 +145,7 @@ fn what_enter_does_with_every_row_is_a_note_and_each_row_says_only_what_tells_it
     assert!(stop.iter().all(|c| c.note == "Lo detiene (pide confirmación)"));
     assert_eq!(stop.iter().map(Choice::said).collect::<Vec<_>>(), ["Codex · radar · trabajando · t-1", "Claude Code · voybus · trabajando · t-2"]);
     let roots = choices("roots remove", &data).unwrap();
-    assert!(roots[0].path && roots[0].about.is_empty() && roots[0].note == "La quita (pide confirmación)");
+    assert!(roots[0].path && roots[0].about.is_empty() && roots[0].note == "La quita de las raíces de trabajo");
 }
 
 #[test]

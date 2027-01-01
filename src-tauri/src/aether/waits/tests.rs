@@ -24,7 +24,7 @@ const ASK: &str = "exporta el historial y dime si falla";
 fn chat() -> Option<String> { Some("tui".to_owned()) }
 
 fn arrival(text: &str, output: &str, request: &str) -> Arrival {
-    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false }
+    Arrival { text: quotable(text), output: quotable(output), request: request.into(), launch: None, project_followup: false, order: 0 }
 }
 
 #[test]
@@ -37,6 +37,33 @@ fn only_one_owners_project_results_can_keep_the_project_toolbox() {
     let mut undone = arrival("ok", "check", "");
     undone.project_followup = true;
     assert!(!turn(&[undone], true, 1024).project_followup);
+}
+
+#[test]
+fn a_new_order_invalidates_queued_project_job_authority_even_when_text_repeats() {
+    let state = State::default();
+    let here = chat();
+    state.heard(here.as_ref(), Some(ASK), None);
+    let old = state.origin(here.as_ref()).project_job();
+    assert!(state.push(&old, "terminó", ""));
+
+    // A queued completion is still news, but cannot borrow the next order's authority.
+    state.heard(here.as_ref(), Some("revisa el historial"), None);
+    state.heard(here.as_ref(), Some(ASK), None);
+    let (arrivals, _) = state.take(here.as_ref()).unwrap();
+    assert_eq!(arrivals[0].request, ASK);
+    assert!(!arrivals[0].project_followup);
+
+    assert!(state.push(&old, "llegó tarde", ""));
+    let (arrivals, _) = state.take(here.as_ref()).unwrap();
+    assert_eq!(arrivals[0].request, ASK, "old job summaries keep their original order");
+    assert!(!arrivals[0].project_followup, "late completion cannot regain the newer order's authority");
+
+    state.heard(here.as_ref(), Some(ASK), None);
+    let current = state.origin(here.as_ref()).project_job();
+    assert!(state.push(&current, "terminó otra vez", ""));
+    let (arrivals, _) = state.take(here.as_ref()).unwrap();
+    assert!(arrivals[0].project_followup, "same text on a later order is a distinct authority");
 }
 
 /// The user asked for something and it left a job running.

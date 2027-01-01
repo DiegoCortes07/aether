@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn only_the_exact_host_build_picker_turns_a_number_into_a_destination() {
+    let options = crate::aether::build_location::CHOICE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>();
+    assert_eq!(crate::aether::build_location::selected_choice("2", &options), Some(crate::aether::build_location::Destination::Cloud));
+    assert_eq!(crate::aether::build_location::selected_choice("Compila en la nube (VM)", &options), Some(crate::aether::build_location::Destination::Cloud));
+    assert_eq!(crate::aether::build_location::selected_choice("2", &vec!["Review".into(), "Merge".into()]), None,
+        "an option number from a model-defined menu must not invent a build destination");
+    assert_eq!(crate::aether::build_location::selected_choice("2", &options[..2].to_vec()), None,
+        "the exact host choice set is part of the binding");
+}
+
+#[test]
+fn model_offered_options_cannot_claim_the_host_build_destination() {
+    let deliver = r#"{"calls":[{"tool":"cloud_machine","args":{"action":"deliver","folder":"C:\\repo","target":"main"}}]}"#;
+    let r = rig(&[deliver, r#"{"say":"No compilé."}"#], none());
+    let options = crate::aether::build_location::CHOICE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>();
+    r.aether.remember_options(&options, Some("Compila el proyecto".into()));
+    r.aether.record_offered_options(&options);
+    r.aether.say("2").unwrap();
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
+        if tool == "cloud_machine" && summary.contains("elegir el destino del build"))));
+}
+
+#[test]
 fn ambiguous_build_turn_is_saved_before_the_picker_and_a_choice_does_not_reopen_it() {
     let r = rig(&[r#"{"say":"No se ejecutó ningún build."}"#], none());
     let outcome = r.aether.say("Compila el proyecto").unwrap();
@@ -12,6 +35,22 @@ fn ambiguous_build_turn_is_saved_before_the_picker_and_a_choice_does_not_reopen_
 
     r.aether.say("Compila en mi PC").unwrap();
     assert_eq!(offered(&r).len(), 1, "the selected destination is not mistaken for a new ambiguous request");
+}
+
+#[test]
+fn a_numbered_build_destination_is_applied_to_the_request_once() {
+    let deliver = r#"{"calls":[{"tool":"cloud_machine","args":{"action":"deliver","folder":"C:\\repo","target":"main"}}]}"#;
+    let r = rig(&[deliver, r#"{"say":"No hay máquina."}"#, deliver, r#"{"say":"No compilé."}"#], none());
+    r.aether.say("Compila el proyecto").unwrap();
+    assert_eq!(offered(&r).len(), 1);
+    r.aether.say("2").unwrap();
+    let blocked = || r.events().iter().filter(|event| matches!(event,
+        AetherEvent::Tool { tool, ok: false, summary }
+            if tool == "cloud_machine" && summary.contains("elegir el destino del build"))).count();
+    assert_eq!(blocked(), 0, "the user's choice already names the VM");
+    assert_eq!(offered(&r).len(), 1);
+    r.aether.say("Mira las ramas").unwrap();
+    assert_eq!(blocked(), 1, "another request does not inherit that destination");
 }
 
 #[test]

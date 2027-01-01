@@ -1,9 +1,13 @@
-# ¿Llevo la compilación a la nube?
+# Dónde compila Aether
 
-Escribe **«compila el proyecto»** en el chat para decidir dónde compilar. No hace falta que coincida con [el lugar donde trabaja el agente](launch-location.md).
+Si escribes **«compila el proyecto»**, Aether prefiere la VM configurada para compilar. Si no está disponible, intenta usar otra compatible y libre que tenga permiso para ese proyecto. La elección no tiene que coincidir con [el lugar donde trabaja el agente](launch-location.md).
 
-- **Compila en mi PC** pide una compilación local solo para ese turno, sujeta a la política y confirmación del proyecto.
-- **Compila en la nube (VM)** prepara una solicitud para la máquina configurada. Revisa la carpeta, el commit y la plataforma en la tarjeta antes de confirmar. [Cómo recibir los .exe](windows-release.md).
+Si ya indicaste el destino, se respeta. Por ejemplo, «integra las ramas interfaz e informes en main y compila en la nube» no requiere escribir el encargo otra vez. Si no hay una VM adecuada o la elección es ambigua, Aether pregunta en vez de pasar la compilación a este PC sin avisar. Puedes responder con el número o la etiqueta:
+
+- **Compila en mi PC** pide una compilación local solo para ese encargo, sujeta a la política del proyecto.
+- **Compila en la nube (VM)** usa la máquina de compilación del proyecto. [Cómo recibir los .exe](windows-release.md).
 - **Cancelar (no compilar)** cierra la pregunta sin ejecutar nada.
+
+La elección también vale para los comandos de compilación que Aether reconoce en la consola nativa y para la recompilación al integrar ramas. Una integración sin recompilación no necesita elegir máquina. Elegir una VM no elige las ramas: si no está claro cuáles integrar, Aether pregunta por las ramas, no por el destino de compilación otra vez.
 
 Esta elección es para un agente que trabaja en este PC y necesita enviar una compilación a otro destino. Un agente despachado a una VM ya está en la nube: debe compilar y ejecutar allí las pruebas pertinentes para cumplir su encargo, sin preguntarte dónde hacerlo ni esperar otra elección. Debe informar los comandos ejecutados y resultados reales, o el bloqueo; las restricciones explícitas y la política del proyecto siguen vigentes y nunca se eluden. Una sesión externa no se reanuda automáticamente ni se interpreta una pregunta como permiso.

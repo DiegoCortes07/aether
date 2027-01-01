@@ -4,7 +4,7 @@
 pub(super) enum Destination { Local, Cloud, Ask, NotBuild }
 pub(super) const QUESTION: &str = "¿Llevo la compilación a la nube? También puedes compilar en este PC solo esta vez o cancelar.";
 pub(super) const CHOICE_OPTIONS: [&str; 3] = ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"];
-pub(super) const HANDOFF: &str = "If a build is needed and the user has not chosen where, ask: «¿Llevo la compilación a la nube?» Offer this PC once, the VM or cancel. If you cannot ask here, ask the user to return to Aether. Until they choose, do not build. Always respect project policy and confirmation requirements.";
+pub(super) const HANDOFF: &str = "Honor the user's explicit build location. Otherwise prefer Aether's configured cloud builder, or another compatible free build VM already authorized for this project. Use Aether's build workflow, not a new remote connection. If no suitable VM is available or the target is unclear, ask the user before using this PC. If you cannot ask here, ask the user to return to Aether and do not build locally until they choose this PC. Always respect project policy and confirmation requirements.";
 
 /// Where the user wants the build of a request that a form may have completed (`questionnaire`): the last answer that
 /// names a place by itself, then their own request. The questions, which the model wrote, never decide.
@@ -12,7 +12,22 @@ pub(super) fn classify_request(original: &str) -> Destination {
     let named = |text: &str| Some(classify(text)).filter(|place| matches!(place, Destination::Local | Destination::Cloud));
     let own = super::questionnaire::asked_for(original);
     let all = super::questionnaire::chosen(original);
-    all[own.len()..].lines().rev().find_map(named).or_else(|| named(own)).unwrap_or_else(|| classify(&all))
+    // A job completion omits its host-only SILENCE marker from chosen().
+    all.strip_prefix(own).unwrap_or(&all).lines().rev().find_map(named)
+        .or_else(|| named(own)).unwrap_or_else(|| classify(&all))
+}
+
+/// A preference is not an order: never turn an explanation, a question,
+/// conflicting locations or an unrelated Git operation into a cloud build.
+pub(super) fn route(original: &str, has_builder: impl FnOnce() -> bool) -> Destination {
+    let explicit = classify_request(original);
+    if explicit != Destination::Ask { return explicit; }
+    let order = super::questionnaire::chosen(original);
+    if needs_choice(&order) && !super::compute::auto::guide::named(&order) && has_builder() {
+        Destination::Cloud
+    } else {
+        Destination::Ask
+    }
 }
 
 pub(super) fn classify(text: &str) -> Destination {
@@ -47,9 +62,24 @@ pub(super) fn classify(text: &str) -> Destination {
 
 pub(super) fn blocks_tool(destination: Destination, tool: &str) -> bool {
     match tool {
-        "project_process" | "run_command" | "run_operation" => destination != Destination::Local,
+        "project_process" | "run_command" | "run_operation" |
+        "worktrees_integrate_apply" | "schedule_worktree_integration" => destination != Destination::Local,
         "cloud_machine" => destination != Destination::Cloud,
         _ => false,
+    }
+}
+
+impl super::Aether {
+    /// Only for a recognized build, never for an integration without a rebuild.
+    pub(super) fn build_refusal(&self, original: &str, tool: &str) -> Option<&'static str> {
+        let destination = route(original, || self.direct_chat() && self.has_cloud_builder());
+        if !blocks_tool(destination, tool) { return None; }
+        Some(match destination {
+            Destination::Cloud => "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC.",
+            Destination::Local => "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube.",
+            Destination::Ask => "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo.",
+            Destination::NotBuild => "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git.",
+        })
     }
 }
 
@@ -57,6 +87,27 @@ pub(super) fn is_cancel_choice(text: &str, options: &[String]) -> bool {
     options.len() == CHOICE_OPTIONS.len()
         && options.iter().map(String::as_str).eq(CHOICE_OPTIONS)
         && super::protocol::resolve_option_choice(text, options) == Some(2)
+}
+
+/// A destination selection is trusted only when the host offered this exact
+/// build picker and the current user reply selected one of its destination rows.
+pub(super) fn selected_choice(text: &str, options: &[String]) -> Option<Destination> {
+    if options.len() != CHOICE_OPTIONS.len() || !options.iter().map(String::as_str).eq(CHOICE_OPTIONS) { return None; }
+    match super::protocol::resolve_option_choice(text, options)? {
+        0 => Some(Destination::Local),
+        1 => Some(Destination::Cloud),
+        _ => None,
+    }
+}
+
+pub(super) fn complete_choice(request: &str, text: &str, options: &[String]) -> Option<String> {
+    use super::questionnaire::{BETWEEN, DECIDED};
+    let label = match selected_choice(text, options)? {
+        Destination::Local => CHOICE_OPTIONS[0],
+        Destination::Cloud => CHOICE_OPTIONS[1],
+        _ => return None,
+    };
+    Some(format!("{request}{DECIDED}Destino{BETWEEN}{label}"))
 }
 
 /// An actionable build request without a destination needs an explicit choice.
@@ -76,6 +127,9 @@ pub(super) fn needs_choice(text: &str) -> bool {
         };
     }
     request.first().copied().is_some_and(build_word)
+        || (request.first().copied().is_some_and(cloud_delivery_verb)
+            && request.windows(2).any(|pair| matches!(pair[0], "y" | "and" | "despues" | "luego" | "then")
+                && build_verb(pair[1])))
 }
 
 fn non_action(text: &str, words: &[&str], cloud: bool) -> bool {

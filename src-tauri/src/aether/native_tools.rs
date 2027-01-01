@@ -683,7 +683,7 @@ const ENGRAM_RULE_PREFIXES: &[&str] = &[
     "- memory_search y memory_context ",
     "- Para consultar recuerdos de proyecto en Engram:",
     "- Si solo conoces una carpeta, resuelve antes su clave:",
-    "- memory_save solo propone ",
+    "- memory_save ",
     "- Si memory_search devuelve un fragmento,",
 ];
 
@@ -707,7 +707,7 @@ const CLOUD_RULE_PREFIXES: &[&str] = &[
 
 const WORKTREE_RULE_PREFIXES: &[&str] = &[
     "- Merge all agent work into main: ONE integrate_agent_projects.",
-    "- Selected worktrees into each main: worktrees_status, then one confirmed batch",
+    "- Selected worktrees into each main: worktrees_status, then one batch",
     "- Managed worktree integration, not a manual git merge:",
     "- Manual base conflicts: offer resolve_worktree_conflicts.",
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
@@ -740,7 +740,7 @@ const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- batch_actions: ONE proposal ",
     "- «oculta el agente», «ya no quiero ver»:",
     "- Merge all agent work into main: ONE integrate_agent_projects.",
-    "- Selected worktrees into each main: worktrees_status, then one confirmed batch",
+    "- Selected worktrees into each main: worktrees_status, then one batch",
     "- Managed worktree integration, not a manual git merge:",
     "- Manual base conflicts: offer resolve_worktree_conflicts.",
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
@@ -756,7 +756,7 @@ const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Requested local Git changes (git-only included):",
     "- Manual merge of named local branches (git-only included):",
     "- In saved chats with memory access, use purpose_record ",
-    "- memory_save solo propone ",
+    "- memory_save ",
 ];
 
 fn omit_rule_line(trimmed: &str, caps: RuleCapabilities) -> bool {
@@ -1352,7 +1352,7 @@ mod rule_tests {
         assert_eq!(minimal_caps.slot_tag(), "r1e0w0p0u0c0k0m0h0");
 
         // Disabled subsystem checks.
-        assert!(!no_engram.contains("Architectural memory:") && !no_engram.contains("memory_save solo propone"));
+        assert!(!no_engram.contains("Architectural memory:") && !no_engram.contains("memory_save guarda solo"));
         assert!(no_engram.contains("Never simulate a web search") && no_engram.contains("purpose_read") && no_engram.contains("ui_read"));
 
         assert!(!no_web.contains("Never simulate a web search") && !no_web.contains("static RFCs"));
@@ -1378,7 +1378,7 @@ mod rule_tests {
             "For one small project change use the active file tools",
             "Cloud jobs: use cloud_machine cancel",
             "In saved chats with memory access, use purpose_record",
-            "memory_save solo propone",
+            "memory_save guarda solo",
         ] {
             assert!(!plan_only.contains(omitted), "read-only access must omit mutating rule: {omitted}");
         }

@@ -40,6 +40,26 @@ fn rig() -> (Harness, Arc<Cloud>, PathBuf) {
     (open_aether(&cloud, &data), cloud, data)
 }
 
+#[test]
+fn configured_builder_prevents_a_silent_local_rebuild_in_the_interactive_chat() {
+    let (cloud, db) = lab(VM);
+    let memory = Arc::new(Memory::open(&home(&db).join("memory.db")).unwrap());
+    memory.aether_add_root(&cloud.pc.to_string_lossy(), 1).unwrap();
+    for tool in ["worktrees_integrate_apply", "schedule_worktree_integration"] {
+        let call = json!({"calls":[{"tool":tool,"args":{"folder":cloud.pc,"rebuild":true}}]}).to_string();
+        let mut h = harness_over(&[&call, r#"{"say":"Usaré la VM."}"#], memory.clone());
+        Arc::get_mut(&mut h.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+        assert!(h.aether.has_cloud_builder());
+        let reply = h.aether.say("Integra ambas ramas en main y compila").unwrap().reply;
+        assert_ne!(reply, crate::aether::build_location::QUESTION);
+        let events = h.events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            AetherEvent::Tool { tool: name, ok: false, summary }
+                if name == tool && summary.contains("es la nube"))), "{events:?}");
+        assert!(!events.iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
+    }
+}
+
 fn direct(h: &Harness, cloud: &Cloud, mut args: Value) -> Direct {
     args["folder"] = json!(cloud.pc);
     h.aether.run_direct(&Call { tool: TOOL.into(), args }).unwrap()
@@ -1297,12 +1317,20 @@ fn delivery_temp_base() -> PathBuf {
 }
 
 fn open_aether_delivery(cloud: &Arc<delivery::tests::DeliveryCloud>, add_root: bool) -> Harness {
+    delivery_chat(cloud, add_root, None)
+}
+
+fn delivery_chat(cloud: &Arc<delivery::tests::DeliveryCloud>, add_root: bool, interactive: Option<&[&str]>) -> Harness {
     let memory = Arc::new(Memory::open(&cloud.data_dir.join("memory.db")).unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
     if add_root {
         memory.aether_add_root(&cloud.pc.to_string_lossy(), 2).unwrap();
     }
-    let h = harness_over(&[r#"{"say":"ok"}"#], memory);
+    let mut h = harness_over(interactive.unwrap_or(&[r#"{"say":"ok"}"#]), memory);
+    if interactive.is_some() {
+        Arc::get_mut(&mut h.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+        h.aether.bind_conversation("interactive");
+    }
     let _ = h.aether.me.set(Arc::downgrade(&h.aether));
     let far = cloud.clone();
     *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
@@ -1480,6 +1508,33 @@ fn cloud_delivery_end_to_end_multi_branch_with_repair_delivers_binaries_and_adva
     assert!(status.contains("Entregas en la nube de este proyecto"), "{status}");
     assert!(status.contains(&deliv_id[..8]) && status.contains("completada"), "{status}");
     assert!(!status.contains("Trabajos de este proyecto"), "internal child runs must not appear as standalone jobs: {status}");
+}
+
+#[test]
+fn interactive_delivery_builds_only_the_ordered_branch_without_a_second_question() {
+    let (cloud, db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    drop(db);
+    let cloud = Arc::new(cloud);
+    cloud.add_worktree_branch("feat-alpha", "src/alpha.rs", "pub fn alpha() {}\n", "Add alpha");
+    cloud.add_worktree_branch("feat-other", "src/other.rs", "pub fn other() {}\n", "Add other");
+    let delivery = |source: &str| json!({"calls":[{"tool":"cloud_machine","args":{
+        "action":"deliver", "folder":cloud.pc, "branches":[source], "target":"main",
+        "platforms":["linux"], "repair_agent":"none", "max_repairs":0
+    }}]}).to_string();
+    let h = delivery_chat(&cloud, true, Some(&[
+        &delivery("feat-other"), &delivery("feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Integra feat-alpha en main y compila").unwrap();
+    let events = h.events.lock().unwrap().clone();
+    assert!(!events.iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::Options { .. })), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
+        if tool == TOOL && summary.contains("vincular las ramas"))), "{events:?}");
+    idle(&h);
+    let rows = delivery_audited(&h);
+    assert_eq!(rows.len(), 1, "only the requested delivery was admitted: {rows:?}");
+    assert!(!rows[0].1, "an order is not an approval click");
+    assert_eq!(git(&cloud.pc, &["show", "main:src/alpha.rs"]), "pub fn alpha() {}");
+    assert!(git(&cloud.pc, &["ls-tree", "main", "src/other.rs"]).is_empty());
 }
 
 #[test]

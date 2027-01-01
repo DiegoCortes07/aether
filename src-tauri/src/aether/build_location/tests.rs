@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn default_cloud_is_only_for_an_order_with_an_unspecified_destination() {
+    for order in ["Compila el proyecto", "Integra ambas ramas en main y compila", "pnpm build"] {
+        assert_eq!(route(order, || true), Destination::Cloud, "{order}");
+        assert_eq!(route(order, || false), Destination::Ask, "{order}");
+    }
+    for text in ["¿compilo?", "compila en el PC o en la VM", "no compiles", "git switch build", "Mira las ramas"] {
+        assert_eq!(route(text, || panic!("not an order: {text}")), classify(text));
+    }
+    for (choice, destination) in [("1", Destination::Local), ("2", Destination::Cloud)] {
+        let options = CHOICE_OPTIONS.map(str::to_owned);
+        let order = "Integra ramas alfa y beta en main y compila";
+        let request = complete_choice(order, choice, &options).unwrap();
+        assert_eq!(super::super::questionnaire::asked_for(&request), order);
+        assert_eq!(route(&request, || panic!("user already chose")), destination);
+    }
+}
+
+#[test]
 fn only_an_unquoted_unhedged_explicit_destination_selects_a_machine() {
     assert_eq!(classify("compila localmente en mi PC"), Destination::Local);
     assert_eq!(classify("lleva a compilar a la máquina virtual en la nube"), Destination::Cloud);

@@ -32,13 +32,14 @@ fn every_cloud_example_gets_the_dynamic_chat_adapter_and_unrelated_chat_does_not
 }
 
 #[test]
-fn cloud_guide_uses_only_the_confirmed_cloud_adapter_and_forbids_legacy_main_fallback() {
+fn cloud_guide_uses_the_cloud_adapter_without_repeated_permission_or_legacy_main_fallback() {
     let guide = cloud_guide::GUIDE;
     assert!(guide.contains("cloud_integration"));
     assert!(guide.contains("worktrees_integrate_apply"));
     assert!(guide.contains("DEVELOP"));
     assert!(guide.contains("never"));
-    assert!(guide.contains("confirmation"));
+    assert!(guide.contains("no per-command confirmation") && guide.contains("Respect project and provider restrictions"));
+    assert!(!guide.contains("dispatch needs its own approval"));
 }
 
 #[test]

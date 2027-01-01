@@ -904,8 +904,6 @@ pub(in crate::tui) struct Panel {
     /// What the running turn is at: its calls until their results arrive (S14) and the parts of a long action.
     running: running::Running,
     edits: bool,
-    /// A `/autonomy preset` that waits for the user's «sí» (`autonomy`).
-    autonomy_pending: Option<autonomy::Pending>,
     /// The Radar row the user has selected and the `AUTO: <perfil>` badge of its project (`autonomy`).
     selected: Option<String>,
     selected_folder: Option<String>,
@@ -1170,7 +1168,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, origins: Default::default(), edits, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1238,8 +1236,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             if !self.control_process(&format!("/{text}")) { self.tell(NO_SESSION.into()); }
             return;
         }
-        // Another command withdraws a preset that waits for its «sí»; `/autonomy` itself decides what to do with it.
-        if word != "autonomy" { self.autonomy_pending = None; }
         match word {
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
@@ -1924,7 +1920,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// question, no form and no change of autonomy. It is nobody's message, so none is shown, the options of the last answer
     /// stay open and a view that is scrolled up stays where it was.
     fn wake(&mut self) -> bool {
-        let asks = self.question_waits() || self.form.is_some() || self.autonomy_pending.is_some();
+        let asks = self.question_waits() || self.form.is_some();
         if self.turn.is_some() || !self.queue.is_empty() || asks { return false; }
         // A thread that could not start is tried again when something else happened, not on every tick.
         if matches!(self.log.entries.back(), Some(Entry::Error(why)) if why == NOT_STARTED) { return false; }
@@ -2507,7 +2503,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, origins: Default::default(), edits: false, autonomy_pending: None, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
+        Self { recent_surface: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2555,7 +2551,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// An explicit web control must not queue behind an active turn or an unanswered local question.
     pub(in crate::tui) fn web_action_ready(&self) -> bool {
-        !self.busy() && !self.question_waits() && self.autonomy_pending.is_none()
+        !self.busy() && !self.question_waits()
     }
 
     /// Pinned rows for the active integration or an ordinary live multi-step plan.
@@ -2994,7 +2990,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     pub(in crate::tui) fn submit_quoted_with_situation(&mut self, text: &str, images: Vec<String>, session: Option<&str>, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
-        if self.question_waits() || self.autonomy_pending.is_some() {
+        if self.question_waits() {
             self.note = Some("Hay una confirmación pendiente. Alt+C quita la cita antes de responder.".to_owned());
             return Submit::Unavailable;
         }
@@ -3042,16 +3038,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // but never reinterpret an attachment or spoken message as a command.
         if !voice && images.is_empty() && self.control_process(text) {
             if let Some(origin) = prompt_save { let _ = origin.set(false); }
-            return Submit::Sent;
-        }
-        // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
-        if self.autonomy_pending.is_some() {
-            // A spoken line never answers it: the preset changes what AETHER may do alone, so it is the keyboard's.
-            if voice {
-                self.note = Some("Una confirmación de autonomía se responde con el teclado, no por voz.".to_owned());
-                return Submit::Empty;
-            }
-            self.answer_autonomy(text);
             return Submit::Sent;
         }
         if !voice && images.is_empty() && text.eq_ignore_ascii_case("cambiar modelo") {

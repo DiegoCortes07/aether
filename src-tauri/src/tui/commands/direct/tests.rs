@@ -100,7 +100,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 }
 
 #[test]
-fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
+fn commands_that_wait_for_a_pending_answer_are_not_all_confirmation_commands() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
@@ -110,7 +110,15 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     for line in samples {
         let direct = ok(line);
         let command = find(direct.name()).unwrap();
-        assert_eq!(direct.is_write(), command.about.contains("pide confirmación"), "{line}");
+        let write = matches!(command.name, "send" | "stop" | "new" | "mission" | "merge" | "resolve" | "discard"
+            | "approve" | "deny" | "deliver" | "interrupt" | "restart" | "forget" | "compare" | "stop-integrator"
+            | "compilar" | "equipos" | "gasto" | "ausencia" | "llevar");
+        assert_eq!(direct.is_write(), write, "{line}");
+        // Manual Compute protocols have their own machine-specific instructions.
+        if !matches!(direct, Direct::Compute { .. }) {
+            let terminal = matches!(command.name, "stop" | "restart" | "forget" | "stop-integrator");
+            assert_eq!(command.about.contains("confirmación"), terminal, "{line}");
+        }
         named.push(command.name);
     }
     let agent_commands: Vec<&str> = COMMANDS.iter().filter(|c| Direct::parse(c.name, "").is_some()).map(|c| c.name).collect();
@@ -160,7 +168,7 @@ fn merge_and_discard_name_one_mission_and_call_their_typed_only_tools() {
     assert!(!ok("merge m1").takes_profile() && !ok("discard m1").takes_profile());
     assert_eq!((ok("merge m1").name(), ok("discard m1").name()), ("merge", "discard"));
     for name in ["merge", "discard"] {
-        assert!(find(name).is_some_and(|c| c.takes_args && c.about.contains("pide confirmación")), "{name} is in the table and says it asks");
+        assert!(find(name).is_some_and(|c| c.takes_args && !c.about.contains("confirmación")), "{name} runs from the typed order");
     }
 }
 
@@ -895,5 +903,5 @@ fn night_diff_renders_orthogonal_supervision_summary_without_changing_legacy_row
     // `/discard enc1:F1,F2` parses cleanly and its help text advertises multi-track discard while keeping write confirmation wording.
     assert_eq!(ok("discard enc1:F1,F2"), Direct::Discard { mission: "enc1:F1,F2".into() });
     let discard_cmd = find("discard").unwrap();
-    assert!(discard_cmd.about.contains("pide confirmación") && discard_cmd.about.contains("encargo:F1,F2"), "{}", discard_cmd.about);
+    assert!(discard_cmd.about.contains("borra") && discard_cmd.about.contains("encargo:F1,F2"), "{}", discard_cmd.about);
 }

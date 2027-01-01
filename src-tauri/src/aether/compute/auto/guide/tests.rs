@@ -37,7 +37,9 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     assert_eq!(props["action"]["enum"],
         serde_json::json!(["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"]));
     assert!(GUIDE.contains("`restart`") && GUIDE.contains("`run_operation`") && GUIDE.contains("gcloud"));
-    assert!(GUIDE.contains("`deliver`") && GUIDE.contains("ONE confirmation card"));
+    assert!(GUIDE.contains("`deliver`") && GUIDE.contains("requested branches only"));
+    assert!(GUIDE.contains("Honor the user's chosen location") && GUIDE.contains("prefer the configured cloud builder"));
+    assert!(GUIDE.contains("ask before using this PC") && !GUIDE.contains("ONE confirmation card"));
     assert!(GUIDE.contains("`files`") && GUIDE.contains("offline"));
     assert!(GUIDE.contains("release-windows") && GUIDE.contains("Windows"));
     assert!(props["agent"]["enum"].as_array().unwrap().iter().any(|id| id == "opencode"));

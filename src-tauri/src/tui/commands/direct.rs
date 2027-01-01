@@ -78,8 +78,8 @@ pub(crate) enum Direct {
     /// no longer asks. `/folders forget <carpeta>` revokes one at once: it only narrows what starts without a yes.
     Folders,
     ForgetFolder { folder: String },
-    /// `/roots`: the working roots in use (aether-install-setup S3); `/roots add <ruta>` and `/roots remove <ruta>` ask, then
-    /// save or forget one with an audit row. Typed-only and with no model, so they work with no provider configured.
+    /// `/roots`: the working roots in use (aether-install-setup S3); `/roots add <ruta>` and `/roots remove <ruta>` save or
+    /// forget one with an audit row. Typed-only and with no model, so they work with no provider configured.
     Roots,
     AddRoot { path: String },
     RemoveRoot { path: String },
@@ -308,8 +308,8 @@ impl Direct {
         }
     }
 
-    /// Whether this command is a write: it asks the user's yes before anything runs (the table says «pide
-    /// confirmación»). One question waits at a time, so a write is refused while another one waits for its answer.
+    /// Whether this command can interrupt an already pending question. Stop, restart and other guarded operations must not
+    /// replace a question whose answer is still needed; ordinary direct commands do not create an extra approval question.
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
@@ -441,8 +441,8 @@ impl Direct {
         Some(Call { tool: tool.into(), args })
     }
 
-    /// A read tool's JSON answer as a title and readable lines. A write's answer (rare: a write always asks first) is
-    /// shown as it came. `Err` is a refusal sentence with the usage.
+    /// A read tool's JSON answer as a title and readable lines. A write's answer is shown as it came. `Err` is a refusal
+    /// sentence with the usage.
     pub(crate) fn present(&self, answer: &str) -> Result<(String, String), String> {
         self.present_with(answer, &Aliases::new())
     }
@@ -590,7 +590,7 @@ fn roots_text(value: &Value) -> (String, String) {
     if value["default"].as_bool() == Some(true) {
         lines.push("No hay raíces guardadas: se usa el valor por defecto (la carpeta GitHub de tus Documentos, aunque OneDrive los haya movido).".into());
     }
-    lines.push("/roots add <ruta> añade una raíz y /roots remove <ruta> quita una guardada; las dos piden confirmación.".into());
+    lines.push("/roots add <ruta> añade una raíz y /roots remove <ruta> quita una guardada; ambas se ejecutan directamente.".into());
     (format!("Raíces de trabajo ({})", rows.len()), lines.join("\n"))
 }
 

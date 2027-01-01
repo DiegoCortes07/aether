@@ -1,4 +1,4 @@
-//! `/autonomy` (C1 T3): the table, the confirmed preset, single switches, the emergency stop and the status badge, all
+//! `/autonomy` (C1 T3): the table, explicit presets, single switches, the emergency stop and the status badge, all
 //! against a real in-memory `Memory` so what is stored and audited is read back, never assumed.
 use super::*;
 use crate::persistence::autonomy::{Preset, Scope, FLAGS, UNKNOWN_FLAG};
@@ -83,49 +83,37 @@ fn bare_autonomy_says_inherit_when_the_project_has_no_override() {
 }
 
 #[test]
-fn preset_waits_for_a_yes_then_applies_and_audits_before_and_after() {
+fn a_typed_preset_applies_and_audits_before_and_after_without_a_second_yes() {
     let (engine, memory, mut panel) = setup();
     panel.run_command("autonomy preset dev");
-    let ask = last_output(&panel);
-    assert!(ask.contains("strict") && ask.contains("dev") && ask.contains("→"), "{ask}");
-    assert!(panel.note().unwrap().contains("sí"), "{:?}", panel.note());
-    assert_eq!(memory.settings(), AutonomySettings::default(), "nothing before the yes");
-    assert_eq!(audits(&memory), 0);
-
-    assert_eq!(panel.submit("sí"), Submit::Sent);
+    let change = last_output(&panel);
+    assert!(change.contains("strict") && change.contains("dev") && change.contains("→"), "{change}");
     assert_eq!(memory.settings(), dev());
     assert_eq!(audits(&memory), 1);
     let row = memory.audit_list(5).into_iter().find(|e| e.action_kind == "autonomy_settings").unwrap();
     assert!(row.payload.contains("/autonomy preset dev") && row.payload.contains("before") && row.payload.contains("after"), "{}", row.payload);
     assert!(panel.note().unwrap().contains("dev"), "{:?}", panel.note());
-    assert!(engine.said.lock().unwrap().is_empty(), "the answer never reached the model");
-
-    // The answer was used up: another «sí» is an ordinary message.
-    assert_eq!(panel.submit("si"), Submit::Sent);
-    assert_eq!(audits(&memory), 1);
+    assert!(engine.said.lock().unwrap().is_empty(), "the command never reached the model");
 }
 
 #[test]
-fn preset_cancelled_by_anything_else_changes_nothing() {
+fn the_next_chat_message_cannot_cancel_or_repeat_a_typed_preset() {
     for answer in ["no", "quizás", "yes please"] {
-        let (engine, memory, mut panel) = setup();
+        let (_, memory, mut panel) = setup();
         panel.run_command("autonomy preset dev");
         assert_eq!(panel.submit(answer), Submit::Sent);
-        assert_eq!(memory.settings(), AutonomySettings::default(), "{answer}");
+        assert_eq!(memory.settings(), dev(), "{answer}");
         assert!(memory.autonomy_overrides().unwrap().is_empty());
-        assert_eq!(audits(&memory), 0, "{answer}");
-        assert!(panel.note().unwrap().contains("cancel"), "{answer}: {:?}", panel.note());
-        assert!(engine.said.lock().unwrap().is_empty(), "{answer}: a cancelling line is not sent to the model");
+        assert_eq!(audits(&memory), 1, "{answer}");
+        assert!(panel.busy(), "the following message belongs to the chat");
     }
 }
 
 #[test]
-fn preset_for_a_project_stores_an_override_and_yes_in_english_applies() {
+fn project_preset_stores_only_the_requested_override_immediately() {
     let (_, memory, mut panel) = setup();
     panel.run_command("autonomy preset dev --project C:\\work\\proj");
     assert!(last_output(&panel).contains("C:/work/proj"));
-    assert!(memory.autonomy_overrides().unwrap().is_empty());
-    panel.submit("yes");
     assert_eq!(memory.settings(), AutonomySettings::default(), "global untouched");
     let stored = memory.autonomy_override("C:/work/proj").unwrap().unwrap();
     assert_eq!(stored.flags, dev());
@@ -224,14 +212,13 @@ fn stop_closes_the_master_switch_and_clears_overrides_without_asking() {
 }
 
 #[test]
-fn stop_cancels_a_pending_preset_confirmation() {
+fn stop_disables_a_just_applied_preset_without_waiting() {
     let (_, memory, mut panel) = setup();
     panel.run_command("autonomy preset dev");
     panel.run_command("autonomy stop");
-    assert!(panel.note().unwrap().contains("cancelada"), "{:?}", panel.note());
-    panel.submit("sí");
+    assert!(panel.note().unwrap().contains("Freno de emergencia"), "{:?}", panel.note());
     assert!(!memory.settings().enabled);
-    assert_eq!(audits(&memory), 1, "only the stop is audited");
+    assert_eq!(audits(&memory), 2, "the preset and stop are audited");
 }
 
 #[test]

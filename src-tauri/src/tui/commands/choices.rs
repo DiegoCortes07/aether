@@ -424,7 +424,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             }
             list
         }
-        ("roots", ["remove"]) => data.roots.iter().map(|root| Choice::folder(format!("roots remove {root}"), root, "La quita (pide confirmación)")).collect(),
+        ("roots", ["remove"]) => data.roots.iter().map(|root| Choice::folder(format!("roots remove {root}"), root, "La quita de las raíces de trabajo")).collect(),
         ("mcp", []) => {
             let mut list = vec![Choice::run("mcp", "estado", "servidores MCP y sus herramientas")];
             if !data.mcp.is_empty() {
@@ -471,10 +471,10 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             }
             list
         }
-        ("approve", []) => agents("approve", Then::Run, "Aprueba su permiso (pide confirmación)"),
-        ("deny", []) => agents("deny", Then::Run, "Rechaza su permiso (pide confirmación)"),
-        ("interrupt", []) => agents("interrupt", Then::Run, "Lo interrumpe (pide confirmación)"),
-        ("restart", []) => agents("restart", Then::Run, "Lo reinicia (pide confirmación)"),
+        ("approve", []) => agents("approve", Then::Run, "Aprueba su permiso"),
+        ("deny", []) => agents("deny", Then::Run, "Rechaza su permiso"),
+        ("interrupt", []) => agents("interrupt", Then::Run, "Lo interrumpe"),
+        ("restart", []) => agents("restart", Then::Run, "Lo reinicia (pide confirmación si está activo)"),
         ("forget", []) => agents("forget", Then::Run, "Lo olvida (pide confirmación)"),
         ("hide", []) => agents("hide", Then::Run, "Lo quita del radar"),
         ("alias", []) => agents("alias", Then::Type, "Escribe su nombre (vacío lo quita)"),
@@ -540,7 +540,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("login", []) => vec![Choice::run("login openai", "OpenAI", "inicia sesión con tu cuenta (Codex)").brand("openai")],
         ("mission", []) => {
             let mut list: Vec<Choice> = data.projects.iter()
-                .map(|p| Choice { then: Then::Type, ..Choice::folder(format!("mission {}", mention::quote(p)), p, "Escribe la tarea (pide confirmación)") }).collect();
+                .map(|p| Choice { then: Then::Type, ..Choice::folder(format!("mission {}", mention::quote(p)), p, "Escribe la tarea") }).collect();
             list.push(Choice::new("mission", "otra carpeta", "escribe su ruta y la tarea", Then::Type));
             list
         }

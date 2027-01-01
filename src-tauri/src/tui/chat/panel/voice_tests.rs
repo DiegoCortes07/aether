@@ -195,14 +195,12 @@ fn the_indicator_is_drawn_in_the_chat_and_redraws_when_it_changes() {
 }
 
 #[test]
-fn a_spoken_line_never_answers_an_autonomy_confirmation() {
+fn a_spoken_preset_is_a_voice_message_not_a_typed_settings_command() {
     let mut rig = rig(Mode::Economico);
-    rig.panel.autonomy_pending = Some(autonomy::Pending::for_test());
-    rig.updates.send(Update::Heard("sí".into())).unwrap();
-    rig.panel.poll();
-    assert!(rig.panel.autonomy_pending.is_some(), "still waiting for the keyboard");
-    assert!(said(&rig.fake).is_empty());
-    assert!(rig.panel.note().is_some_and(|n| n.contains("teclado")), "{:?}", rig.panel.note());
+    hear(&mut rig, "/autonomy preset dev");
+    assert_eq!(said_voice(&rig.fake), ["/autonomy preset dev"]);
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
 }
 
 #[test]

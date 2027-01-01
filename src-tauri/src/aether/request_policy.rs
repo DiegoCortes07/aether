@@ -1,5 +1,5 @@
 //! A typed chat request lasts only while the host holds its turn lock.
-//! The model cannot set the policy, supply a decision, or carry it into a wake.
+//! Only the host can bind a completion to an unchanged project request.
 use super::{dispatch::global::GlobalKind, Aether, HostAccess, Op, Pending, ToolOutcome};
 use std::cell::Cell;
 use std::sync::{atomic::Ordering, Mutex};
@@ -9,6 +9,7 @@ pub(super) struct Scope(Mutex<Option<Input>>);
 
 struct Input {
     conversation: Option<String>,
+    continuing_job: bool,
     // None means a structured command or explicit selection, not model arguments.
     text: Option<String>,
 }
@@ -16,7 +17,9 @@ struct Input {
 pub(super) struct Turn<'a>(&'a Scope);
 
 impl Drop for Turn<'_> {
-    fn drop(&mut self) { self.0.0.lock().unwrap().take(); }
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().take();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -29,11 +32,15 @@ pub(super) enum Decision<'a> {
 // jobs write their admission row synchronously, before handing off execution.
 thread_local! { static REQUESTED: Cell<bool> = const { Cell::new(false) }; }
 
-pub(super) fn executing_request() -> bool { REQUESTED.get() }
+pub(super) fn executing_request() -> bool {
+    REQUESTED.get()
+}
 
 struct AuditScope(bool);
 impl Drop for AuditScope {
-    fn drop(&mut self) { REQUESTED.set(self.0); }
+    fn drop(&mut self) {
+        REQUESTED.set(self.0);
+    }
 }
 
 impl Op {
@@ -57,28 +64,69 @@ impl Pending {
 }
 
 impl Aether {
-    pub(super) fn direct_chat(&self) -> bool { self.host_access == HostAccess::Interactive }
+    pub(super) fn direct_chat(&self) -> bool {
+        self.host_access == HostAccess::Interactive
+    }
 
     pub(super) fn enter_request(&self, text: Option<&str>) -> Turn<'_> {
+        self.bind_request(text, false)
+    }
+
+    /// The host marked every arrival as a project job with the same origin.
+    /// Never derive authority from output, a truncated summary or an old order
+    /// overtaken by a newer message. Stop/undo invalidate the origin in waits.
+    pub(super) fn continue_project_request(&self, request: &str) -> Option<Turn<'_>> {
+        if !self.direct_chat() || !self.waits.waking() {
+            return None;
+        }
+        let original = super::questionnaire::chosen(request);
+        if original.is_empty()
+            || original.contains('…')
+            || self.waits.origin(self.conversation_key().as_ref()).request() != original
+        {
+            return None;
+        }
+        Some(self.bind_request(Some(&original), true))
+    }
+
+    fn bind_request(&self, text: Option<&str>, continuing_job: bool) -> Turn<'_> {
         let conversation = self.conversation_key();
-        *self.request_scope.0.lock().unwrap() = Some(Input { conversation, text: text.map(str::to_owned) });
+        *self.request_scope.0.lock().unwrap() =
+            Some(Input { conversation, continuing_job, text: text.map(str::to_owned) });
         Turn(&self.request_scope)
     }
 
     pub(super) fn requested_action(&self) -> bool {
-        if !self.direct_chat() || self.read_only_host() || self.waits.unasked()
-            || self.stop.load(Ordering::SeqCst) || self.web_tainted() {
+        if !self.direct_chat() || self.read_only_host() || self.stop.load(Ordering::SeqCst) || self.web_tainted() {
             return false;
         }
         let chat = self.conversation_key();
-        self.request_scope.0.lock().unwrap().as_ref().is_some_and(|input| input.conversation == chat)
+        self.request_scope.0.lock().unwrap().as_ref().is_some_and(|input| {
+            input.conversation == chat && (!self.waits.unasked() || (input.continuing_job && self.waits.waking()))
+        })
+    }
+
+    /// Provider callbacks have no user text of their own. Check the same host
+    /// order as the tool path, not the provider's command or description.
+    pub(super) fn check_native_build(&self, command: &str) -> Result<(), String> {
+        if super::processes::is_build_command(command) {
+            let order = self.request_scope.0.lock().unwrap().as_ref().and_then(|i| i.text.clone()).unwrap_or_default();
+            if let Some(reason) = self.build_refusal(&order, super::operation::TOOL) {
+                return Err(reason.to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// A build location is not a choice of source branches. An inferred
     /// delivery must not silently take an unrelated worktree along with it.
     pub(super) fn requested_delivery<'a>(&self, target: &str, sources: impl Iterator<Item = &'a str>) -> bool {
-        if !self.direct_chat() { return true; }
-        if !self.requested_action() { return false; }
+        if !self.direct_chat() {
+            return true;
+        }
+        if !self.requested_action() {
+            return false;
+        }
         let scope = self.request_scope.0.lock().unwrap();
         let Some(input) = scope.as_ref() else { return false };
         let Some(text) = &input.text else { return true };
@@ -95,7 +143,8 @@ impl Aether {
         let mut ran = false;
         let mut receipt = None;
         let _audit = AuditScope(REQUESTED.replace(true));
-        let result = self.execute_prepared(pending, Decision::Requested, crate::collector::now_ms(), &mut ran, &mut receipt);
+        let result =
+            self.execute_prepared(pending, Decision::Requested, crate::collector::now_ms(), &mut ran, &mut receipt);
         let text = match receipt {
             Some(observation) => format!("{result}\n{observation}"),
             None => result,
@@ -105,18 +154,25 @@ impl Aether {
 }
 
 fn delivery_matches<'a>(text: &str, target: &str, mut sources: impl Iterator<Item = &'a str>) -> bool {
-    let names = text.split(|c: char| c.is_whitespace() || "«»\"'`,;:()[]".contains(c))
-        .map(|word| word.trim_end_matches(['.', '?', '!'])).collect::<Vec<_>>();
-    names.contains(&target) && sources.all(|source| {
-        if names.contains(&source) { return true; }
-        // Aether labels its worktrees with the mission slug and short id, not
-        // necessarily the fully qualified Git ref. Match whole labels only.
-        let Some(topic) = source.strip_prefix("aether/") else { return false };
-        let Some((slug, id)) = topic.rsplit_once('-') else { return false };
-        id.len() == 6 && id.bytes().all(|c| c.is_ascii_hexdigit()) &&
-            names.iter().any(|name| !name.is_empty() &&
-                (*name == topic || *name == slug || name.strip_prefix('#') == Some(id)))
-    })
+    let names = text
+        .split(|c: char| c.is_whitespace() || "«»\"'`,;:()[]".contains(c))
+        .map(|word| word.trim_end_matches(['.', '?', '!']))
+        .collect::<Vec<_>>();
+    names.contains(&target)
+        && sources.all(|source| {
+            if names.contains(&source) {
+                return true;
+            }
+            // Aether labels its worktrees with the mission slug and short id, not
+            // necessarily the fully qualified Git ref. Match whole labels only.
+            let Some(topic) = source.strip_prefix("aether/") else { return false };
+            let Some((slug, id)) = topic.rsplit_once('-') else { return false };
+            id.len() == 6
+                && id.bytes().all(|c| c.is_ascii_hexdigit())
+                && names.iter().any(|name| {
+                    !name.is_empty() && (*name == topic || *name == slug || name.strip_prefix('#') == Some(id))
+                })
+        })
 }
 
 #[cfg(test)]
@@ -126,12 +182,17 @@ mod tests {
     #[test]
     fn choosing_a_build_machine_does_not_select_an_unrelated_branch() {
         let topic = "aether/another-task-bb7ecb";
-        for request in ["Compila en la nube (VM)", "Integra aether/other en main", "Integra aether/another-task-bb7ecb en develop"] {
+        for request in
+            ["Compila en la nube (VM)", "Integra aether/other en main", "Integra aether/another-task-bb7ecb en develop"]
+        {
             assert!(!delivery_matches(request, "main", [topic].into_iter()));
         }
         assert!(delivery_matches("Integra «aether/another-task-bb7ecb» en main.", "main", [topic].into_iter()));
-        assert!(delivery_matches("Integra #bb7ecb y sin-confirmacion-extra-vm en main", "main",
-            [topic, "aether/sin-confirmacion-extra-vm-965ada"].into_iter()));
+        assert!(delivery_matches(
+            "Integra #bb7ecb y sin-confirmacion-extra-vm en main",
+            "main",
+            [topic, "aether/sin-confirmacion-extra-vm-965ada"].into_iter()
+        ));
         assert!(!delivery_matches("Integra #965ada en main", "main", [topic].into_iter()));
     }
 }

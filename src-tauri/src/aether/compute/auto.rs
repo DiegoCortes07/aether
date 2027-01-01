@@ -518,14 +518,12 @@ fn choices(db: &Store, project: &str, work: &Work, wanted: Option<&str>) -> Resu
         }
     }
     let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    if work.role() == Role::Agent {
-        Store::visit_occupied(&db.conn, |r| {
-            if r.plan.run.recipe.name != "source-pack" {
-                *load.entry(r.plan.run.destination.clone()).or_default() += 1;
-            }
-            Ok(())
-        })?;
-    }
+    Store::visit_occupied(&db.conn, |r| {
+        if work.role() == Role::Build || r.plan.run.recipe.name != "source-pack" {
+            *load.entry(r.plan.run.destination.clone()).or_default() += 1;
+        }
+        Ok(())
+    })?;
     found.sort_by_key(|(rank, machine, _)| (*rank, load.get(&machine.id).copied().unwrap_or(0), Reverse(machine.seen_ms)));
     Ok(found.into_iter().map(|(_, machine, job)| (machine, job)).collect())
 }
@@ -539,6 +537,21 @@ fn allowed(db: &Store, project: &str, role: Role, wanted: Option<&str>) -> Resul
         if granted && machines::role(&db.conn, &machine.id)? == Some(role) { found.push(machine); }
     }
     Ok(found)
+}
+
+/// Whether local metadata contains an active, authenticated build account for this project (or any project).
+/// This is only chat-intent discovery; `prepare_for_chat` still performs every fresh project, capacity and capability check.
+fn has_build_builder(db: &Store, project: Option<&str>) -> Result<bool, String> {
+    for machine in registered(db, None)? {
+        if machine.state != "active" || machines::role(&db.conn, &machine.id)? != Some(Role::Build) { continue; }
+        let granted = if let Some(project) = project {
+            machines::get_grant(&db.conn, &machine.id, project)?.build
+        } else {
+            machines::grants(&db.conn, &machine.id)?.iter().any(|(_, grant)| grant.build)
+        };
+        if granted { return Ok(true); }
+    }
+    Ok(false)
 }
 
 /// Every account of a VM starts with the name of the VM.

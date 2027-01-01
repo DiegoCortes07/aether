@@ -429,7 +429,7 @@ fn rules_list_deferred_integration_tools_and_preserve_worktree_phrases() {
         "worktrees_status",
         "worktrees_integrate_plan",
         "worktrees_integrate_apply",
-        "one confirmed batch",
+        "one batch via integrate_agent_projects",
         "A recommendation is not a selected resolver",
         "resolve_worktree_conflicts",
         "Never push and never discard uncommitted user work.",
