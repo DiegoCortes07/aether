@@ -6934,9 +6934,10 @@ fn a_mission_of_an_encargo_is_only_a_line_while_the_encargo_goes_on_from_it() {
             serde_json::json!({"next": {"action": "finish", "summary": "La caché quedó medida"}}),
         ]));
         r.aether.workbenches.set_decide(Arc::new(move |_| Ok(decisions.lock().unwrap().pop_front().expect("nothing else to decide").to_string())));
-        let question = ask(&r, "workbench_start", serde_json::json!({
+        r.model(&[call("workbench_start", serde_json::json!({
             "repo": r.repo(), "base_branch": "main", "objective": "Mejora la caché", "kind": "mejora", "plan": ["medir la caché"],
-        }));
+        }))]);
+        let question = r.aether.say(FOLLOW_MISSION).unwrap().reply;
         assert!(question.contains("Para esto necesito tu OK"), "{question}");
         r.aether.say("sí").unwrap();
         assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());

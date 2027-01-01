@@ -174,12 +174,12 @@ fn stop_ends_the_command_its_turn_waits_for_and_not_the_ones_that_go_on_alone() 
     let (repo, r, console) = chat();
     *r.seq.replies.lock().unwrap() = VecDeque::from([
         one_call(RUN, json!({ "folder": repo.repo, "command": held("uno.txt", "echo uno"), "background": true })),
-        one_call(RUN, json!({ "folder": repo.repo, "command": held("dos.txt", "echo dos") })),
+        one_call(RUN, json!({ "folder": repo.repo, "command": format!("echo va; {}", held("dos.txt", "echo dos")) })),
         DONE.to_owned(),
     ]);
     let has = |start: &str, what: &str| r.aether.background_status(&json!({})).unwrap().lines().any(|line| line.starts_with(start) && line.contains(what));
     let turn = { let engine = r.aether.clone(); std::thread::spawn(move || { let _ = engine.say(ORDER); }) };
-    until("the second one never started", || has("p2 · operación · ", "/kill p2"));
+    until("the second one never started", || has("p2 · operación · ", "/kill p2") && r.aether.background_status(&json!({ "id": "p2" })).unwrap().contains("\n  | va"));
     let began = Instant::now();
     r.aether.cancel_turn();
     turn.join().unwrap();

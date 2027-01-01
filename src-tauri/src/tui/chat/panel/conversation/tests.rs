@@ -533,6 +533,10 @@ fn context_says_what_the_model_sees_now() {
         "Todos los motores, incluido el local, guardan el historial del chat en este equipo. Si cambias de proveedor, puede recibir contexto de los mensajes anteriores.",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
+        "Lo que me pides lo hago sin volver a preguntar: leer, editar, ejecutar comandos, lanzar agentes y escribirles.",
+        "Al lanzar un solo agente, tú eliges el modelo en su pantalla.",
+        "Siempre pregunto antes de cerrar, borrar o reiniciar un agente. Publicar o usar una máquina de pago, solo si lo dices.",
+        "auto_spawn, auto_create, auto_kill y auto_verify no cambian nada en este chat.",
         "Autonomía (edits): T0 · solo lectura · proyecto: ninguno · agentes vivos: 0 · motivo: project_not_allowed (la sesión seleccionada no tiene una carpeta conocida: selecciona otra del proyecto) · último checkpoint: ninguno",
         "Última respuesta según el adaptador: agy · modelo script · transporte CLI con protocolo de Aether · uso no disponible · continuidad: contexto local",
     ]);

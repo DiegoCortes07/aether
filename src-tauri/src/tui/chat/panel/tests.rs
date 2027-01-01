@@ -638,6 +638,7 @@ fn a_line_the_turn_reads_leaves_the_queue_for_the_conversation_and_the_others_go
     assert_eq!(panel.queued(), ["sí", "y ahora esto"]);
     let shown: Vec<String> = panel.log().entries().filter_map(|e| match e { Entry::User(sent) => Some(sent.text.clone()), Entry::Notice(text) => Some(text.clone()), _ => None }).collect();
     assert_eq!(shown, ["uno", "usa la otra rama", "Leído en este turno."]);
+    wait_until(&mut panel, || !said(&fake).is_empty());
     assert_eq!(said(&fake), ["uno"], "it was no turn of its own");
     fake.release.send(Ok(())).unwrap();
     wait_until(&mut panel, || said(&fake).len() == 2);

@@ -66,29 +66,29 @@ fn message(agent: &str, text: &str) -> Call { call("message_agent", json!({"targ
 #[test]
 fn a_message_typed_beside_the_turn_waits_for_the_one_it_is_writing_to_that_agent() {
     for target in ["t-gs1", "all"] {
-        let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": target, "text": "corre los tests"}})]);
+        let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": target, "text": "continúa"}})]);
         let typed = Arc::new(Mutex::new(None));
         let other = typed.clone();
-        meanwhile(&r, move |chat, did| if did == "gs1:corre los tests" {
+        meanwhile(&r, move |chat, did| if did == "gs1:continúa" {
             let chat = chat.clone();
             *other.lock().unwrap() = Some(std::thread::spawn(move || chat.run_beside(&message("t-gs1", "y luego el lint")).unwrap()));
             std::thread::sleep(GETS_THERE);
         });
-        r.aether.say("pídele los tests al agente t-gs1").unwrap();
+        r.aether.say("dile al agente t-gs1 que continúe").unwrap();
         let sent = typed.lock().unwrap().take().unwrap().join().unwrap();
         assert!(matches!(sent, Direct::Answer(_)), "{sent:?}");
-        assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r", "gs1:y luego el lint", "gs1:\r"], "{target}");
+        assert_eq!(*r.host.log.lock().unwrap(), ["gs1:continúa", "gs1:\r", "gs1:y luego el lint", "gs1:\r"], "{target}");
     }
 }
 
 #[test]
 fn a_message_of_the_turn_that_waited_for_another_one_is_not_sent_after_a_stop() {
-    let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": "t-gs1", "text": "y luego el lint"}})]);
+    let r = typing(|_, _| (), |_| vec![json!({"tool": "message_agent", "args": {"target": "t-gs1", "text": "continúa"}})]);
     let (turn, seq) = (Arc::new(Mutex::new(None)), r.seq.clone());
     let started = turn.clone();
     meanwhile(&r, move |chat, did| if did == "gs1:corre los tests" {
         let asked = chat.clone();
-        *started.lock().unwrap() = Some(std::thread::spawn(move || asked.say("pídele el lint al agente t-gs1").unwrap().reply));
+        *started.lock().unwrap() = Some(std::thread::spawn(move || asked.say("dile al agente t-gs1 que continúe").unwrap().reply));
         for _ in 0..1_000 {
             if !seq.prompts.lock().unwrap().is_empty() { break; }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -117,7 +117,7 @@ fn a_message_that_cannot_wait_any_longer_says_so_and_holds_back_no_other_agent()
 #[test]
 fn a_stop_leaves_alone_the_agents_that_the_turn_had_not_reached() {
     for (asked, cut_at, done) in [
-        (json!({"tool": "message_agent", "args": {"target": "all", "text": "corre los tests"}}), "gs1:\r", &["gs1:corre los tests", "gs1:\r"][..]),
+        (json!({"tool": "message_agent", "args": {"target": "all", "text": "continúa"}}), "gs1:\r", &["gs1:continúa", "gs1:\r"][..]),
         (json!({"tool": "stop_agent", "args": {"target": "all"}}), "kill gs1", &["kill gs1"][..]),
     ] {
         let r = typing(|_, _| (), |r| { another_agent(r); vec![asked.clone()] });

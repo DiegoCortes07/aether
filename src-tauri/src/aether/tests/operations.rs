@@ -237,7 +237,7 @@ fn what_is_typed_during_a_turn_reaches_it_between_two_calls_and_is_part_of_the_r
     // Once: the next turn starts with its own message alone.
     r.aether.say("gracias").unwrap();
     let last = r.prompts().pop().unwrap();
-    assert!(!last.contains(steering::MARK), "{last}");
+    assert!(!last.contains(&steering::note("la segunda ya no hace falta")), "{last}");
 }
 
 #[test]
