@@ -1618,7 +1618,7 @@ fn msg_call(text: &str) -> String {
 
 #[test]
 fn world_labels_observation_gaps_instead_of_claiming_zero_or_full_history() {
-    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],quota:"",now:1};
+    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),freedom:None,roots:&[],audit:&[],memory:&[],quota:"",now:1};
     let text=world::world_text(&input);
     assert!(text.contains("sin datos"));assert!(text.contains("source_coverage"));
     assert!(text.contains("observation window")&&text.contains("not lifetime"));
