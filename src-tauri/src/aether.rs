@@ -6667,7 +6667,8 @@ impl Aether {
     /// in follow-up turns, the active chat's latest images when explicitly requested or referenced by the message/call.
     pub(in crate::aether) fn images_for_agent(&self, call: &Call, reference_text: &str) -> Vec<(usize, images::ImageInput)> {
         let current = self.turn_images.lock().unwrap().clone();
-        if !current.is_empty() { return current; }
+        // They came with the request of the turn, not with a command typed beside it.
+        if !current.is_empty() && !request_policy::beside() { return current; }
         if !call.flag("include_images") && !shared_images::text_references_images(reference_text) {
             return Vec::new();
         }
