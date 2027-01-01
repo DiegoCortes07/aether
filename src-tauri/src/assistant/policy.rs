@@ -76,7 +76,7 @@ const LAUNCHERS: &[&str] = &["sudo", "doas", "env", "exec", "nohup", "time", "co
 
 /// Lowercase, accents and combining marks removed, look-alike letters (Cyrillic/Greek) turned into the
 /// Latin ones, and every run of whitespace reduced to one space: the text as a keyword list sees it.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for c in text.chars().flat_map(char::to_lowercase) {
@@ -124,8 +124,11 @@ fn any_phrase(folded: &str, list: &[&str]) -> bool { list.iter().any(|p| folded.
 
 fn downloads(part: &str) -> bool { any_word(&words(part), DOWNLOADERS) || any_phrase(part, DOWNLOAD_PHRASES) }
 
+/// A program of a command line already read (`aether::operation`) that fetches something from the network.
+pub(crate) fn fetches(program: &str) -> bool { DOWNLOADERS.contains(&program) || DOWNLOAD_PHRASES.contains(&program) }
+
 /// A base64 decode (`base64 -d`, `--decode`, `FromBase64String`, `certutil -decode`).
-fn decodes(part: &str) -> bool {
+pub(crate) fn decodes(part: &str) -> bool {
     let ws = words(part);
     let has_flag = |flags: &[&str]| part.split_whitespace().any(|t| flags.contains(&t));
     (ws.iter().any(|w| w == "base64") && has_flag(&["-d", "-di", "-decode", "--decode"]))
@@ -139,7 +142,7 @@ fn bare(token: &str) -> &str {
     let t = t.rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or(t);
     t.strip_suffix(".exe").unwrap_or(t)
 }
-fn is_interpreter(token: &str) -> bool { INTERPRETERS.contains(&bare(token)) }
+pub(crate) fn is_interpreter(token: &str) -> bool { INTERPRETERS.contains(&bare(token)) }
 
 /// The command starts an interpreter, directly or after a launcher (`sudo bash`, `sudo -E bash`).
 fn starts_interpreter(command: &str) -> bool {
@@ -191,11 +194,17 @@ const DECODER_WORDS: &[&str] = &["atob", "frombase64string"];
 fn decodes_and_executes_inline(ws: &[String]) -> bool {
     ws.iter().any(|w| INTERPRETERS.contains(&w.as_str()))
         && ws.iter().any(|w| DECODER_WORDS.contains(&w.as_str()) || DECODER_PARTS.iter().any(|p| w.contains(p)))
-        && EXECUTORS.iter().any(|e| {
-            let parts = words(e);
-            ws.windows(parts.len()).any(|window| *window == parts[..])
-        })
+        && executes(ws)
 }
+fn executes(ws: &[String]) -> bool {
+    EXECUTORS.iter().any(|e| {
+        let parts = words(e);
+        ws.windows(parts.len()).any(|window| *window == parts[..])
+    })
+}
+
+/// Inline code of an interpreter that runs text as code.
+pub(crate) fn runs_text(code: &str) -> bool { executes(&words(&fold(code))) }
 
 /// `git push origin --delete x` (the remote name sits between the words, so it is not a plain phrase).
 fn deletes_remote_branch(folded: &str) -> bool {
@@ -1031,6 +1040,9 @@ fn network_named(text: &str, except: &[&str]) -> bool {
         || PUBLISH_COMMANDS.iter().any(|command| said.contains(&format!(" {command} ")))
 }
 
+/// Radar skips any session whose text starts with its own marker: text that carries it would hide an agent.
+pub(crate) fn poses_as_radar(text: &str) -> bool { fold(text).contains(&fold(crate::assistant::INFERENCE_MARKER)) }
+
 /// The one classifier behind `danger` (`typed`) and `content_danger` (not `typed`).
 fn classify(text: &str, typed: bool) -> Danger {
     let lower = fold(text);
@@ -1039,8 +1051,7 @@ fn classify(text: &str, typed: bool) -> Danger {
     if redact(text) != text || redact(&lower) != lower {
         return Danger::Deny("el mensaje contiene algo que parece una credencial o clave".into());
     }
-    // Radar skips any session whose text starts with its own marker: text that carries it would hide an agent.
-    if lower.contains(&fold(crate::assistant::INFERENCE_MARKER)) {
+    if poses_as_radar(text) {
         return Danger::Deny("el texto intenta hacerse pasar por una sesión interna de Radar".into());
     }
     if typed && runs_unseen_code(&lower) {
