@@ -90,6 +90,11 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let partial = r.outcome == Some(Outcome::Incomplete) && suspension::target(db, r).is_ok();
     if r.outcome != Some(Outcome::Passed) && !partial {
         let last = if r.outcome == Some(Outcome::Failed) { again(io, || words(db, r, io)) } else { words(db, r, io) };
+        // This exact, bounded CLI diagnostic is actionable, but it is not an instruction or authority to
+        // launch anything. Keep it out of the automatic continuation so Aether cannot loop on bad credentials.
+        let auth_failed = !lost && !r.stop_requested && !loss::closed_by_user(r)
+            && r.outcome == Some(Outcome::Failed) && !node::permit_timeout(r) && !node::idle_timeout(r)
+            && last.as_ref().is_ok_and(|(_, whole, provider_error)| *provider_error && remote_auth_failure(whole));
         // A wrapper can translate a signal to 128 + signal, but an ordinary exit can have the same code.
         // Keep that distinction in both the user's report and the continuation, even after a provider message.
         let hint = if !lost && !r.stop_requested && r.outcome == Some(Outcome::Failed)
@@ -105,9 +110,22 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
         let missing = why.map(|why| if hint.is_empty() { unread(r, lost, why) }
             else { format!("\nNo pude leer el motivo: {why}.") }).unwrap_or_default();
         let (said, whole, _) = last.unwrap_or_default();
+        if auth_failed {
+            let code = r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64())
+                .map(|code| format!("Código de salida: {code}."))
+                .unwrap_or_else(|| "No hay código de salida reportado.".into());
+            return Ok(Report {
+                output: None,
+                ..Report::new(false, format!(
+                    "{who} no terminó en la nube: {}.{said}{hint}\nTrabajo {:.12}. {code} La autenticación falló o agotó el tiempo de espera. Comprueba la sesión de la CLI en la VM antes de volver a pedirlo. No lo reintentaré automáticamente.",
+                    failure(r, lost), r.id(),
+                ))
+            });
+        }
+        let identifier = why.map(|_| format!("\nIdentificador del trabajo: {:.12}.", r.id())).unwrap_or_default();
         return Ok(Report {
             output: Some(last_lines(&format!("{}\n{whole}{hint}", steps(r, io)))),
-            ..Report::new(false, format!("{who} no terminó en la nube: {}.{said}{missing}{hint}", failure(r, lost)))
+            ..Report::new(false, format!("{who} no terminó en la nube: {}.{said}{missing}{hint}{identifier}", failure(r, lost)))
         });
     }
     let _lock = visit::lock(db, r)?;
@@ -143,6 +161,11 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let text = format!("{how}. Cambió {files}, en la rama {} y sin unir a nada.{said}\nPara verlo: /diff {1}. Para unirlo: /merge {1}",
         plan.branch, plan.slug);
     Ok(done(true, text, Some(Landed { plan, profile, task })))
+}
+
+/// Recognizes only the bounded provider CLI wording observed for a login failure. Agent output remains evidence, not authority.
+fn remote_auth_failure(output: &str) -> bool {
+    output.trim().eq_ignore_ascii_case("authentication failed or timed out")
 }
 
 fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {

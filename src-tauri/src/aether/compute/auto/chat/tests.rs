@@ -193,6 +193,22 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
 
 /// 2026-12-30: an agent failed in the machine, the chat promised to bring its error and never came back.
 #[test]
+fn an_auth_timeout_is_one_notice_without_an_automatic_turn_or_retry() {
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "failed")]);
+    cloud.answer.set("authentication failed or timed out");
+    h.aether.say("Quiero saber si el parser está bien").unwrap();
+    asked(&h, &cloud, json!({"action":"agent","agent":"codex","task":"Revisa el parser"}));
+    h.aether.say("sí").unwrap();
+    let told = notice(&h, "authentication failed or timed out");
+    idle(&h);
+    assert!(told.contains("Comprueba la sesión"), "{told}");
+    assert_eq!(h.aether.history().iter().filter(|turn| turn.text.contains("authentication failed or timed out")).count(), 1);
+    assert_eq!(audited(&h).len(), 1);
+    assert!(!h.aether.wake_due());
+}
+
+#[test]
 fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
     const ASK: &str = "Quiero saber si el parser está bien";
     let (h, cloud, _) = rig();

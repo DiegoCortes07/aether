@@ -1003,7 +1003,7 @@ impl Aether {
 
     /// News of something the chat left running. `text` stays in the conversation it belongs to, and shows if that one is
     /// open. `output`, the end of what it wrote (it may be empty), is for the model, which goes on from there in a turn of
-    /// its own. With `None` there is nothing to go on with, because the user stopped it: the line is all.
+    /// its own. With `None` the notice is final, e.g. a user stop or a CLI login failure.
     pub(super) fn arrive(engine: &Weak<Aether>, sink: &EventSink, memory: &Memory, origin: &Origin, text: String, output: Option<&str>) {
         Aether::tell(engine, Some(sink), Some(memory), origin, text, output);
     }
