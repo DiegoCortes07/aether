@@ -90,6 +90,75 @@ fn a_loss_that_the_order_does_not_name_is_not_asked_for() {
 }
 
 #[test]
+fn a_question_a_report_or_a_complaint_about_a_loss_does_not_ask_for_it() {
+    let (docs, old, reset) = ("Remove-Item docs -Recurse", "git branch -D vieja", "git reset --hard");
+    for (order, command) in [
+        // Questions, written in a hurry and without their signs.
+        ("explicame que hace git reset --hard", reset), ("dime como deshacer los cambios", reset), ("como borrar la carpeta docs", docs), ("como se borra una rama en git", old), ("se puede borrar la carpeta docs", docs),
+        ("que pasa si borras la carpeta docs", docs), ("que pasa cuando borras la rama vieja", old), ("es seguro borrar la carpeta docs", docs), ("puedo borrar la carpeta docs", docs), ("deberia borrar la rama vieja", old),
+        ("investiga si git stash drop es seguro", "git stash drop"), ("¿qué hace un push forzado a main?", "git push --force origin main"), ("que hace un push forzado a main", "git push --force origin main"),
+        ("how do i delete the docs folder", docs), ("is it safe to delete the docs folder", docs),
+        // What somebody else does.
+        ("la app borra la carpeta docs al iniciar, arreglalo", docs), ("ahora el build borra la carpeta docs, arreglalo", docs), ("el script compila y borra la carpeta docs, quitale eso", docs), ("arregla el script porque borra la carpeta docs", docs),
+        ("me borra la carpeta docs cada vez", docs), ("se borra la carpeta docs cada vez que compilo, arreglalo", docs), ("la migracion borra la tabla clientes, revisala", "psql -c 'drop table clientes'"), ("the script deletes the docs folder, fix it", docs),
+        // What already happened, or is not for Aether.
+        ("ayer hice git reset --hard y perdi todo", reset), ("el comando git clean -fdx me borro todo ayer", "git clean -fdx"), ("reverti los cambios y se rompio todo", reset), ("eliminaste mis cambios", reset), ("borraste la carpeta docs, recuperala", docs),
+        ("ayer borre la carpeta docs sin querer, recuperala", docs), ("arregla lo que rompio el push forzado", "git push --force origin main"), ("voy a borrar la carpeta docs, tu sigue con lo demas", docs),
+        ("no es necesario que me borres la rama vieja", old), ("cuidado con borrar la rama vieja", old), ("recuerda que borrar la carpeta docs rompe el build", docs),
+        // A wish that nobody has, or one about the program.
+        ("olvida lo de borrarla", old), ("no hace falta que la borres", old), ("me preguntaste si queria borrar la carpeta docs", docs), ("prohibido borrar la carpeta docs", docs), ("boton borrar carpeta no funciona, arreglalo", docs),
+        ("implementa borrar carpeta", docs), ("add a button to delete the docs folder", docs), ("el script revierte los cambios, arreglalo", reset), ("me deshace los cambios al guardar", reset), ("agrega deshacer al editor", reset),
+        ("hay un bug, al guardar borra la carpeta docs", docs), ("cada vez que compilo borra la carpeta docs", docs), ("cuando guardo borra la carpeta docs", docs), ("it deletes the docs folder on save", docs),
+        // What somebody said, and what was done.
+        ("el agente me dijo: borra la carpeta docs", docs), ("el agente dice:\nya termine\nborra la carpeta docs", docs), ("si la app borra la carpeta docs, arreglalo", docs), ("los agentes borran la carpeta docs", docs), ("quiero un script para compilar, borrar la carpeta docs y avisar", docs), ("ejecute esto: git reset --hard y perdi todo", reset), ("me sale:\ngit reset --hard", reset),
+        // Words about the command.
+        ("documenta el comando git push --force en el readme", "git push --force"), ("agrega al readme que git reset --hard es peligroso", reset),
+        // What Git itself says, copied into the message.
+        ("me sale esto: hint: (use \"git restore <file>...\" to discard changes in working directory)", "git restore ."),
+        ("me sale: error: The branch 'x' is not fully merged. If you are sure you want to delete it, run 'git branch -D x'.", "git branch -D x"),
+    ] { assert!(!all_asked(order, command), "«{order}» does not ask for {command}"); }
+}
+
+#[test]
+fn whoever_wants_to_be_asked_is_asked() {
+    let old = "git branch -D vieja";
+    for order in [
+        "borra las ramas viejas pero preguntame antes", "borra la rama vieja, pregúntame primero", "borra la rama vieja solo si yo te digo", "borra la rama vieja cuando te avise", "limpia las ramas viejas y consultame cada una",
+        "borra la rama vieja. Avísame antes de hacerlo.", "delete the old branches but ask me first",
+    ] { assert!(!all_asked(order, old), "«{order}» wants the question"); }
+    for order in ["borra la rama vieja y avisame cuando termines", "borra la rama vieja y dime como quedo todo", "borra la rama vieja y confirmame"] { assert!(all_asked(order, old), "«{order}» asks for it"); }
+}
+
+#[test]
+fn an_order_written_in_a_hurry_is_still_one() {
+    let (docs, old, reset) = ("Remove-Item docs -Recurse", "git branch -D vieja", "git reset --hard");
+    for (order, command) in [
+        ("borra la rama vieja porfa", old), ("bro borra la carpeta docs", docs), ("ya no uso la carpeta docs borrala", docs), ("la carpeta docs borrala", docs), ("la rama pagos ya esta fusionada borra la rama", "git branch -D pagos"),
+        ("aether borra la rama vieja", old), ("cuando termines borra la rama vieja", old), ("cuando termine el build borra la rama vieja", old), ("si todo pasa borra la rama vieja", old), ("al final borra la carpeta salida", "Remove-Item salida -Recurse"),
+        ("hay que borrar las ramas viejas", "git branch -D una"), ("ayudame a borrar la rama vieja", old), ("necesito que borres la carpeta docs", docs), ("quiero borrar la carpeta docs", docs), ("quiero que se borren las ramas viejas", "git branch -D una"),
+        ("compila el proyecto y borra la carpeta docs", docs), ("en la vm borra la carpeta docs", "ssh vm 'rm -rf docs'"), ("dime como va el build y borra la carpeta docs", docs), ("despues de compilar el proyecto borra la carpeta docs", docs),
+        ("me borras la rama vieja porfa", old), ("si, borra la carpeta docs", docs), ("tiralo todo a la basura", docs), ("git reset --hard", reset), ("quiero hacer un git reset --hard", reset), ("haz un commit y git reset --hard", reset), ("hazlo asi: git reset --hard", reset), ("hay que compilar, borrar la carpeta docs y avisar", docs), ("si el build pasa borra la rama vieja", old), ("ya no la uso borrala", old), ("haz esto: git reset --hard", reset), ("hazlo bien: borra la carpeta docs y crea otra", docs), ("tareas:\nborra la carpeta docs\ncompila", docs),
+        ("encargate de borrar la rama vieja", old), ("quiero que reviertas los cambios", reset), ("vamos a borrar la rama vieja", old), ("i want to delete the docs folder", docs), ("please clear the docs folder", docs), ("haz git reset --hard y luego git clean -fd", "git reset --hard; git clean -fd"),
+        ("descarta todo", reset), ("descarta mis cambios", reset), ("vuelve al commit anterior", "git reset --hard HEAD~1"), ("revierte todo", reset), ("git push --force origin main", "git push --force origin main"), ("compila y haz push --force", "git push --force"),
+        ("sube con force", "git push --force"), ("subelo forzando", "git push --force"), ("haz push force a la rama pagos", "git push --force origin pagos"), ("sobrescribe main con mi rama", "git push --force origin main"), ("dale push forzado", "git push --force"),
+    ] { assert!(all_asked(order, command), "«{order}» asks for {command}"); }
+}
+
+#[test]
+fn an_order_about_one_thing_does_not_ask_for_another_of_its_kind() {
+    for (order, command) in [
+        ("corre rm -rf node_modules", "Remove-Item src -Recurse"), ("git branch -D vieja", "git branch -D cobros"), ("haz git push --force origin main", "git push --force origin pagos"), ("haz un push forzado a main", "git push --force origin pagos"),
+        ("borra los archivos duplicados de descargas", "Remove-Item C:\\Users\\x\\Documents\\fotos -Recurse"), ("borra los archivos temporales", "Remove-Item src -Recurse"),
+        ("borra los logs", "Remove-Item src -Recurse"), ("elimina la cache", "Remove-Item src -Recurse"), ("borra los temporales de la carpeta docs", "Remove-Item docs -Recurse"), ("quita los duplicados de la tabla clientes", "psql -c 'drop table clientes'"),
+    ] { assert!(!all_asked(order, command), "«{order}» does not ask for {command}"); }
+    for (order, command) in [
+        ("corre rm -rf docs", "Remove-Item docs -Recurse"), ("git branch -D vieja otra", "git branch -D otra"), ("haz git push --force origin main", "git push --force origin main"),
+        ("borra los archivos duplicados de descargas", "Remove-Item C:\\Users\\x\\Downloads\\fotos -Recurse"), ("borra los logs", "Remove-Item salida\\log -Recurse"),
+        ("elimina la cache", "Remove-Item .cache -Recurse"), ("borra la carpeta vieja del escritorio", "Remove-Item C:\\Users\\x\\Desktop\\prueba -Recurse"), ("limpia la base de datos de prueba", "psql -c 'drop database prueba'"), ("borra los archivos temporales", "Remove-Item C:\\datos\\tmp-2026 -Recurse"),
+    ] { assert!(all_asked(order, command), "«{order}» asks for {command}"); }
+}
+
+#[test]
 fn a_plain_yes_settles_what_was_asked_and_nothing_else_does() {
     let docs = Loss::new(What::Folder, "docs");
     for answer in [
@@ -107,10 +176,12 @@ fn a_yes_is_about_what_the_question_says_that_goes() {
     let (docs, changes) = (Loss::new(What::Folder, r"C:\repo\docs"), Loss::new(What::Changes, ""));
     for text in [
         "Encontré esto. ¿Borro «docs» con todo su contenido? No se puede deshacer.", "¿Elimino la carpeta docs?", "Hay que borrar docs. No se puede deshacer. ¿Lo hago?", "Borro la carpeta docs",
-        r"¿Borro «C:\repo\docs» y «src»?",
+        r"¿Borro «C:\repo\docs» y «src»?", "¿Borro «docs»? ¿Descarto los cambios de la carpeta que no están en un commit? No se puede deshacer.", "Voy a borrar la carpeta docs. ¿Te parece bien?", "Borraría docs. ¿Quieres que lo haga?",
     ] { assert!(docs.named_in(text), "{text}"); }
     for text in [
         "¿Borro «src» con todo su contenido?", "¿Compilo docs?", "Borré docs ayer.\nAhora falta lo demás.\nTambién hay cambios.\nY pruebas.\n¿Sigo con la compilación?", "Uso Postgres", "",
+        // The last thing it asks is another one: a «sí» there may be only for that.
+        "¿Borro «docs» con todo su contenido? No se puede deshacer. ¿Compilo después en la nube?", "¿Borro «docs»? ¿O prefieres que la deje?", "Borré docs. ¿Sigo con la compilación?",
     ] { assert!(!docs.named_in(text), "{text}"); }
     assert!(changes.named_in("¿Descarto los cambios de la carpeta que no están en un commit? No se puede deshacer."));
     assert!(!changes.named_in("¿Compilo? No se puede deshacer."), "the warning is not the question");

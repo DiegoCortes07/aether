@@ -43,7 +43,7 @@ Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se 
 - **Archivos:** borrar una carpeta entera. No pregunta por las que se vuelven a generar: `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `coverage` y la carpeta temporal del sistema.
 - **Lo demás:** vaciar una base de datos, formatear un disco y borrar repositorios, máquinas o volúmenes de un servicio.
 
-Lo decide el texto de tu encargo, nunca lo que diga el modelo. Un «sí» por voz no vale.
+Lo decide el texto de tu encargo, nunca lo que diga el modelo. Preguntar cómo se borra algo, contar que se borró o pegar un mensaje de Git no lo pide, y con «pregúntame antes» pregunta aunque lo pidas. Un «sí» por voz no vale.
 
 ## Lo que no se ejecuta
 

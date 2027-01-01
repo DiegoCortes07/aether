@@ -242,7 +242,7 @@ fn rebuilt(target: &str) -> bool {
 }
 
 /// A word of the order, folded, with what follows it. What stands in quotes is one.
-struct Said { text: String, quoted: bool, comma: bool, ends: bool, sentence: usize }
+struct Said { text: String, quoted: bool, comma: bool, colon: bool, ends: bool, sentence: usize }
 
 /// The order as words, and which of its sentences are questions.
 fn said(order: &str) -> (Vec<Said>, Vec<bool>) {
@@ -259,10 +259,10 @@ fn said(order: &str) -> (Vec<Said>, Vec<bool>) {
             let text = fold(raw.trim_matches(|c: char| matches!(c, '«' | '»' | '"' | '`' | '“' | '”' | '\'' | '(' | ')' | '¿' | '?' | '¡' | '!' | ',' | ';' | ':')));
             let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']).to_owned();
             let ends = !inside && end.ends_with(['.', ';', '!', '?']) || raw.ends_with(['?', '!', ';']);
-            let comma = raw.ends_with([',', ':']);
+            let (comma, colon) = (raw.ends_with([',', ':']), raw.ends_with(':'));
             match words.last_mut().filter(|w| inside && !opens && w.quoted && !w.ends) {
-                Some(name) if !text.is_empty() => { name.text.push(' '); name.text.push_str(&text); (name.comma, name.ends) = (comma, ends); }
-                None if !text.is_empty() => words.push(Said { text, quoted: inside, comma, ends, sentence }),
+                Some(name) if !text.is_empty() => { name.text.push(' '); name.text.push_str(&text); (name.comma, name.colon, name.ends) = (comma, colon, ends); }
+                None if !text.is_empty() => words.push(Said { text, quoted: inside, comma, colon, ends, sentence }),
                 _ => {}
             }
             if ends { asks.push(false); }
@@ -277,6 +277,58 @@ const NOT: &[&str] = &["no", "sin", "nunca", "jamas", "ni", "not", "never", "don
 /// What follows is not to be touched.
 const KEPT: &[&str] = &["menos", "salvo", "excepto", "except", "conserva", "conservando", "dejando", "deja", "manten", "manteniendo", "keep", "sin", "without", "no", "not"];
 const TURNS: &[&str] = &["pero", "but", "luego", "despues", "then", "aunque"];
+/// Before a verb they ask or explain instead of ordering it: «dime cómo borrar», «es seguro borrar».
+const ASKING: &[&str] = &[
+    "como", "cual", "cuales", "cuanto", "cuantos", "cuantas", "donde", "quien", "quienes", "explica", "explicame", "entender", "entiendo", "sabes", "saber", "seguro", "segura", "puedo", "puede",
+    "pueden", "podemos", "debo", "deberia", "deberias", "deberiamos", "conviene", "cuidado", "how", "why", "what", "which", "where", "who", "whether", "should", "safe", "explain",
+];
+/// The word before «borra» that makes it what somebody or something does.
+const SOMEBODY: &[&str] = &["that", "which", "when", "if", "it", "this", "el", "the", "eso", "esto", "algo", "alguien", "nadie"];
+/// What begins the name of who does it: «el script borra».
+const ARTICLES: &[&str] = &["el", "la", "los", "las", "un", "una", "mi", "mis", "tu", "tus", "su", "sus", "este", "esta", "estos", "estas", "ese", "esa", "esos", "esas", "the", "my", "your", "this", "that", "these", "those"];
+/// With one of these a name already has its verb, and what follows is an order: «la rama ya está fusionada, borra…».
+const STANDS: &[&str] = &["ya", "es", "son", "no", "esta", "estan", "quedo", "hay", "tiene", "puedes", "podrias", "quiero", "necesito", "toca", "falta", "asi", "is", "are", "can", "could"];
+/// «Cuando acabe el build borra…»: the name belongs to the condition.
+const WHEN: &[&str] = &["cuando", "si", "al", "apenas", "de", "when", "once", "after", "if"];
+const PRONOUNS: &[&str] = &["se", "me", "te", "nos", "le", "les", "lo", "la", "los", "las"];
+/// What an infinitive hangs from when it asks for something, alone or with a word between: «quiero borrar», «hay que borrar».
+const WISHES: &[&str] = &["quiero", "queremos", "quisiera", "necesito", "necesitamos", "mejor", "puedes", "podrias", "podes", "toca", "falta", "intenta", "ya"];
+const WISHED_BY: &[(&str, &[&str])] = &[
+    ("que", &["hay", "tienes", "tenemos"]), ("a", &["ayudame", "ayudas", "vamos", "procede", "pasa", "vuelve"]), ("de", &["encargate", "ocupate", "termina", "acaba", "trata", "favor"]),
+    ("to", &["want", "need", "have", "like", "you", "me"]),
+];
+/// How a verb ends when it tells: «borrado», «borraste», «deleting».
+const TOLD: &[&str] = &[
+    "ado", "ada", "ados", "adas", "ido", "ida", "idos", "idas", "ando", "iendo", "cion", "ciones", "tion", "ed", "itten", "ing", "dor", "dores", "aste", "iste", "aron", "ieron", "amos", "imos",
+    "aba", "aban", "aria", "arian", "ara", "aran", "i",
+];
+/// Verbs whose present ends in «e», «deshace», and their wish in «a», «que deshagas». With the others it is the other way round.
+const IN_E: &[&str] = &["desha", "revert", "reviert", "vuelv", "volv", "destru", "suprim", "restabl"];
+/// «Borré» without its accent, which only after a «que» is a wish, and «it deletes».
+const PAST: &[&str] = &["borre", "elimine", "quite", "limpie", "vacie", "descarte", "deseche", "restaure", "purgue", "depure", "resetee", "formatee"];
+const DOES: &[&str] = &["deletes", "removes", "erases", "wipes", "purges", "drops", "destroys", "cleans", "clears", "discards", "restores", "resets", "reverts", "undoes", "overwrites", "forces"];
+/// Before a colon they tell what somebody said, what was done or what came out.
+const SAYS: &[&str] = &[
+    "dice", "dicen", "dijo", "dijeron", "dijiste", "sale", "salio", "aparece", "aparecio", "respondio", "contesto", "propone", "sugiere", "recomienda", "muestra", "hice", "hizo", "ejecute", "ejecuto", "corri",
+    "corrio", "error", "hint", "says", "said", "got", "ran", "did",
+];
+/// Verbs that order to run what is written after them, and those that order to push.
+const RUN: &[&str] = &[
+    "haz$", "hazme$", "hazle$", "hazlo$", "hagas$", "haga$", "hacer$", "corre$", "corras$", "corra$", "correr$", "ejecuta$", "ejecutes$", "ejecutar$", "lanza$", "lances$", "lanzar$", "usa$", "uses$", "usar$",
+    "aplica$", "apliques$", "aplicar$", "tira$", "mete$", "dale$", "run$", "do$", "execute$",
+];
+const PUSHES: &[&str] = &[
+    "push$", "pushea", "sube$", "subelo$", "subela$", "subelos$", "subir$", "suba$", "subas$", "empuja", "publica$", "publicalo$", "publiques$", "manda$", "mandalo$", "mandes$", "upload$", "publish$",
+];
+/// How a push is, and not an order by itself: «un push forzado», «con --force».
+const FORCED: &[&str] = &["--force", "force", "forced", "forzado", "forzada", "forzando"];
+/// What may stand before a command that is written as the order itself.
+const LEADS: &[&str] = &["git", "sudo", "npx", "y", "e", "and", "ahora", "now", "primero", "bro", "por", "favor", "porfa", "please", "ok", "dale", "si", "solo", "just", "tambien", "also"];
+/// A question that asks about what was said just before it: «¿Lo hago?», «¿Te parece bien?».
+const SHALL_I: &[&str] = &[
+    "hago", "haga", "hagamos", "sigo", "siga", "seguimos", "procedo", "proceda", "procedemos", "continuo", "continue", "confirmas", "parece", "bien", "acuerdo", "quieres", "prefieres", "que", "te", "asi", "con",
+    "entonces", "doy", "shall", "should", "i", "go", "ahead", "proceed", "do", "ok", "dale", "adelante", "si",
+];
 const AND: &[&str] = &["y", "e", "o", "and", "or", "ni"];
 const OF: &[&str] = &["de", "del", "en", "dentro", "desde", "sobre", "in", "of", "from", "on", "inside"];
 const POINTS: &[&str] = &[
@@ -303,7 +355,7 @@ const WITH_YES: &[&str] = &[
 const MORE: &[&str] = &["y", "e", "and"];
 const UNLESS: &[&str] = &["si", "if", "cuando", "when", "antes", "before", "primero", "first", "solo", "only", "mejor", "instead", "pero", "but", "otro", "otra"];
 
-const DELETE: &[&str] = &["borr", "elimin", "suprim", "remov", "remuev", "delet", "eras", "wipe", "purg", "quit", "drop$", "destru", "destroy", "tira", "bota"];
+const DELETE: &[&str] = &["borr", "elimin", "suprim", "remov", "remuev", "delet", "eras", "wipe", "purg", "quit", "drop$", "destru", "destroy", "tira", "bota", "deshazte$", "deshagas$"];
 const CLEAN: &[&str] = &["limpi", "vaci", "clean", "clear", "depur"];
 const DISCARD: &[&str] = &["descart", "desech", "deshac", "deshaz", "deshag", "revert", "reviert", "restaur", "restabl", "reset", "discard", "undo", "restor", "vuelv", "volv", "regres"];
 const FORCE: &[&str] = &["forz", "fuerz", "forc", "--force", "sobrescrib", "sobreescrib", "reescrib", "overwrit", "pisa", "machac"];
@@ -353,7 +405,7 @@ impl What {
             Self::Branch => &["git branch -d", "branch -d"],
             Self::Stash => &["stash drop", "stash clear"],
             Self::Worktree => &["worktree remove"],
-            Self::Folder => &["rm -rf", "rm -fr", "rm -r", "remove-item", "rmdir /s", "rd /s", "del /s"],
+            Self::Folder => &["rm -rf", "rm -fr", "rm -r", "remove-item", "rmdir /s", "rd /s", "del /s", "rimraf"],
             Self::Data => &["drop table", "drop database", "truncate table", "flushall"],
             Self::Disk => &["mkfs", "diskpart"],
             Self::Elsewhere => &["terraform destroy", "repo delete"],
@@ -361,32 +413,139 @@ impl What {
     }
 }
 
+/// Things that may have any name. Of the others the target tells which they are: «los logs», «la caché».
+const ANY_NAME: &[&str] = &["carpeta", "folder", "director", "archivos", "ficheros", "files", "contenid", "content", "proyecto", "repo", "worktree", "copia"];
+/// What the disk calls in English and people in Spanish.
+const ON_DISK: &[(&str, &str)] = &[("descarga", "download"), ("escritorio", "desktop"), ("documento", "document"), ("imagen", "picture"), ("respaldo", "backup"), ("captura", "screenshot"), ("artefact", "artifact")];
+
 /// A stem that ends in `$` is the whole word.
 fn begins(word: &str, list: &[&str]) -> bool { list.iter().any(|stem| stem.strip_suffix('$').map_or_else(|| word.starts_with(stem), |whole| word == whole)) }
 
 /// «bórrala», «eliminarlos»: the thing went before, in this order or in what was said.
-fn points_back(verb: &str) -> bool { verb.len() > 6 && ["lo", "la", "los", "las"].iter().any(|end| verb.ends_with(end)) }
+fn points_back(verb: &str) -> bool { bare(verb).len() < verb.len() }
+
+/// The verb without the thing: «borra», «eliminar».
+fn bare(verb: &str) -> &str { ["los", "las", "lo", "la"].iter().find_map(|end| verb.strip_suffix(end)).filter(|bare| bare.len() > 2).unwrap_or(verb) }
 
 /// A name and not a word: it has a sign or a number inside, or stands in quotes.
 fn is_name(word: &Said) -> bool {
     word.quoted || word.text.contains(['-', '_', '.', '/', '\\']) || word.text.contains(|c: char| c.is_ascii_digit()) && word.text.contains(char::is_alphabetic)
 }
 
-/// A «no» stands right before the word at `at`.
-fn negated(words: &[Said], at: usize) -> bool {
-    words[..at].iter().rev().take(4).take_while(|w| w.sentence == words[at].sentence && !w.comma && !TURNS.contains(&w.text.as_str())).any(|w| NOT.contains(&w.text.as_str()))
+/// What stands before the word at `at` in its part of the sentence, which a comma or a «pero» closes.
+fn before(words: &[Said], at: usize) -> &[Said] {
+    let same = words[..at].iter().rev().take_while(|w| w.sentence == words[at].sentence && !w.comma && !TURNS.contains(&w.text.as_str())).count();
+    &words[at - same..at]
 }
 
-/// The verb at `at` asks for something. «No borres», «el botón que borra», «si borro», «la función de borrar» and «borrado» do not.
+fn any_of(words: &[Said], list: &[&str]) -> bool { words.iter().any(|w| list.contains(&w.text.as_str())) }
+
+/// A «no» stands right before the word at `at`, or anywhere before the «que» it hangs from: «no es necesario que la borres».
+fn negated(words: &[Said], at: usize) -> bool {
+    let before = before(words, at);
+    let hangs = any_of(&before[before.len().saturating_sub(2)..], &["que"]);
+    any_of(&before[if hangs { 0 } else { before.len().saturating_sub(4) }..], NOT)
+}
+
+/// An infinitive asks for something when it begins the order or hangs from a wish: «quiero borrar», «hay que compilar, probar y
+/// borrar». `before`: what stands before it in its sentence.
+fn wished(before: &[Said]) -> bool {
+    let back = |n: usize| before.len().checked_sub(n).map_or("", |i| before[i].text.as_str());
+    let Some(last) = before.last().filter(|w| !(w.colon || TURNS.contains(&w.text.as_str()))) else { return true };
+    if last.comma || AND.contains(&back(1)) {
+        return before.iter().rposition(|w| ["ar", "er", "ir"].iter().any(|end| bare(&w.text).ends_with(end))).is_none_or(|first| wished(&before[..first]));
+    }
+    LEADS.contains(&back(1)) && back(1) != "por" || WISHES.contains(&back(1)) || WISHED_BY.iter().any(|(link, heads)| back(1) == *link && heads.contains(&back(2)))
+}
+
+/// It always goes like that: «cuando guardo borra», «cada vez que compilo», «al abrir».
+fn is_habit(before: &[Said]) -> bool {
+    any_of(before, &["siempre", "cada", "always", "every"]) || before.windows(2).any(|pair| match (pair[0].text.as_str(), pair[1].text.as_str()) {
+        ("cuando" | "si" | "que", word) => word.len() > 2 && word.ends_with('o') && !["todo", "eso", "esto", "algo", "listo"].contains(&word),
+        ("al", word) => word.ends_with('r') && !["terminar", "acabar", "finalizar"].contains(&word),
+        _ => false,
+    })
+}
+
+/// Somebody else does it: «la app borra», «si el build borra». «En la vm borra» and «si el build pasa borra» are orders.
+fn has_subject(before: &[Said]) -> bool {
+    let word = |at: usize| before[at].text.as_str();
+    (0..before.len().saturating_sub(1)).filter(|at| ARTICLES.contains(&word(*at))).any(|at| {
+        let name = &before[at + 1..];
+        // «Ya esta fusionada»: there it is a verb.
+        let begins = at == 0 || at == 1 && name.len() == 1 && ["si", "cuando", "when", "if"].contains(&word(0)) || !(word(at) == "esta" || WHEN.contains(&word(0)) || any_of(name, AND) || OF.contains(&word(at - 1)) || ["a", "con", "por", "para", "with", "to", "for"].contains(&word(at - 1)));
+        begins && !any_of(name, STANDS)
+    })
+}
+
+/// The verb at `at` asks for something. «No borres», «el botón que borra», «si borro», «la función de borrar», «borrado»,
+/// «borraste», «dime cómo borrar» and «la app borra» do not. Most of the time nobody writes the accents nor the question marks.
 fn is_order(words: &[Said], asks: &[bool], at: usize) -> bool {
-    let verb = words[at].text.as_str();
-    let previous = at.checked_sub(1).map(|i| &words[i]).filter(|w| w.sentence == words[at].sentence).map_or("", |w| w.text.as_str());
-    let told = ["ado", "ada", "ados", "adas", "ido", "ida", "idos", "idas", "ando", "iendo", "cion", "ciones", "tion", "ed", "ing", "dor", "dores"].iter().any(|end| verb.ends_with(end));
-    let described = verb.ends_with('o') && verb != "undo" && !points_back(verb) || matches!(previous, "that" | "which" | "when" | "if")
-        || matches!(previous, "que" | "quien" | "cuando" | "si") && verb.ends_with(['a', 'o', 'n']) || matches!(previous, "de" | "para" | "al" | "por") && verb.ends_with('r');
+    let (verb, before) = (bare(&words[at].text), before(words, at));
+    let back = |n: usize| before.len().checked_sub(n).map_or("", |i| before[i].text.as_str());
+    let from = words[..at].iter().rposition(|w| w.sentence != words[at].sentence).map_or(0, |last| last + 1);
+    let sentence = || words[from..].iter().take_while(|w| w.sentence == words[at].sentence);
+    let wished = || wished(&words[from..at]);
+    let polite = sentence().any(|w| matches!(w.text.as_str(), "puedes" | "podrias" | "podes" | "me" | "can" | "could" | "please" | "porfa" | "favor"));
+    let later = verb.ends_with('r') && verb != "clear";
+    // «Dime cómo va y borra…» asks for it; «dime cómo compilar y borrar…» does not.
+    let near = before.iter().rposition(|w| !later && AND.contains(&w.text.as_str())).map_or(before, |and| &before[and + 1..]);
+    let asking = any_of(near, ASKING) || any_of(before, &["porque", "because"]) || sentence().next().is_some_and(|w| w.text == "if")
+        || before.first().is_some_and(|w| matches!(w.text.as_str(), "que" | "what")) && !before[1..].iter().all(|w| PRONOUNS.contains(&w.text.as_str()));
+    // «Que me borre», «si la borras»: what it hangs from stands before the pronouns.
+    let link = before.iter().rev().map(|w| w.text.as_str()).find(|w| !PRONOUNS.contains(w)).unwrap_or_default();
+    let told = TOLD.iter().any(|end| verb.ends_with(end)) || DOES.contains(&verb) || PAST.contains(&verb) && link != "que";
+    let [one, you, many] = if begins(verb, IN_E) { ["e", "es", "en"] } else { ["a", "as", "an"] };
+    let does = || verb.ends_with('o') && !matches!(verb, "undo" | "do") || verb.ends_with(you) && !polite || verb.ends_with(many) && verb != "clean" || SOMEBODY.contains(&back(1)) || is_habit(before) || has_subject(before)
+        || matches!(link, "que" | "quien" | "cuando" | "si") && [one, you].iter().any(|end| verb.ends_with(end))
+        || PRONOUNS.contains(&back(1)) && verb.ends_with(one)
+        || matches!(back(1), "i" | "we" | "they" | "you") && !matches!(back(2), "can" | "could" | "would" | "will") || back(1) == "to" && !wished();
+    // «Bórrala» is always an order, for nobody says «no bórrala»; «borrarla» is when somebody wishes it.
+    let asked = if later { wished() && !negated(words, at) } else { points_back(&words[at].text) || !(does() || negated(words, at)) };
     // A question is no order, unless it is the polite form of one.
-    let polite = || words.iter().any(|w| w.sentence == words[at].sentence && matches!(w.text.as_str(), "puedes" | "podrias" | "podes" | "me" | "can" | "could" | "please" | "favor"));
-    !(words[at].quoted || negated(words, at) || told || described) && (!asks[words[at].sentence] || polite())
+    asked && !(words[at].quoted || told || asking || is_told(words, at)) && (polite || !asks[words[at].sentence])
+}
+
+/// «Pregúntame antes», «cuando yo te diga»: whoever wrote it wants the question.
+fn wants_the_question(words: &[Said]) -> bool {
+    words.iter().enumerate().any(|(at, w)| {
+        let near = |list: &[&str]| any_of(&words[at.saturating_sub(3)..(at + 3).min(words.len())], list);
+        match w.text.as_str() {
+            "preguntame" | "preguntes" | "preguntarme" | "consultame" | "consultes" | "consultarme" => true,
+            "pregunta" | "consulta" | "confirma" | "confirmame" | "confirmes" | "avisa" | "avisame" | "avises" | "dime" | "ask" | "check" | "confirm" | "tell" => near(&["antes", "primero", "conmigo", "first", "before"]) || w.text == "ask" && near(&["me"]),
+            "diga" | "digo" | "avise" | "aviso" | "confirme" | "confirmo" | "apruebe" | "say" => near(&["si", "cuando", "hasta", "until", "when", "if"]) && near(&["te", "yo", "lo", "i"]),
+            _ => false,
+        }
+    })
+}
+
+/// What stands before a colon says that somebody else said or did it: «me dijo: borra…», «ayer ejecuté esto: git reset…».
+/// When it closes a line, it tells of all that comes after.
+fn is_told(words: &[Said], at: usize) -> bool {
+    let first = at - before(words, at).len();
+    (0..first).filter(|i| words[*i].colon && (words[*i].ends || i + 1 == first)).any(|i| words[..=i].iter().rev().take_while(|w| w.sentence == words[i].sentence).any(|w| SAYS.contains(&w.text.as_str())))
+}
+
+/// Words that may stand between an order to run and what it runs: «corre el comando git…».
+fn is_light(word: &Said) -> bool { [LEADS, POINTS, &["comando", "command"]].iter().any(|list| list.contains(&word.text.as_str())) }
+
+/// The command written at `at` is there to be run: by itself, or as what «haz» or «corre» are about. In a question, in what
+/// Git said or in something to write down it is not.
+fn is_run(words: &[Said], asks: &[bool], at: usize) -> bool {
+    let runs = |i: usize| {
+        let between = &words[i + 1..at];
+        // «Haz un commit y git push…».
+        let from = between.iter().rposition(|w| AND.contains(&w.text.as_str())).map_or(0, |and| and + 1);
+        words[i].sentence == words[at].sentence && begins(&words[i].text, RUN) && between[from..].iter().all(is_light) && is_order(words, asks, i)
+    };
+    !(negated(words, at) || asks[words[at].sentence] || is_told(words, at)) && (before(words, at).iter().all(|w| LEADS.contains(&w.text.as_str())) || (0..at).any(runs))
+}
+
+/// The push that the word at `at` forces is an order: «sube la rama con --force», «haz un push forzado».
+fn is_pushed(words: &[Said], asks: &[bool], at: usize) -> bool {
+    let pushes = |i: usize| begins(&words[i].text, PUSHES)
+        || begins(&words[i].text, RUN) && words[i + 1..=at].iter().find(|w| !is_light(w)).is_some_and(|w| begins(&w.text, &["push", "forz", "forc", "--forc"]));
+    !negated(words, at) && (before(words, at).is_empty() && is_order(words, asks, at) || (0..at).any(|i| words[i].sentence == words[at].sentence && pushes(i) && is_order(words, asks, i)))
 }
 
 impl Loss {
@@ -418,9 +577,13 @@ impl Loss {
     }
 
     /// `text` asks about this one. Near its question it says that something goes and names it, or says what goes when the
-    /// command gave no name.
+    /// command gave no name. When the last thing it asks is another one, a «sí» may be only for that.
     pub(super) fn named_in(&self, text: &str) -> bool {
         let (words, asks) = said(text);
+        let last = asks.iter().rposition(|asks| *asks).map(|last| words.iter().filter(|w| w.sentence == last).collect::<Vec<_>>());
+        let about = |question: &[&Said]| question.iter().any(|w| begins(&w.text, &[DELETE, CLEAN, DISCARD, FORCE].concat()))
+            || question.iter().all(|w| [SHALL_I, POINTS].iter().any(|list| list.contains(&w.text.as_str())));
+        if last.is_some_and(|last| !about(&last)) { return false; }
         let near = |at: &usize| !asks.contains(&true) || asks[words[*at].sentence..].iter().take(3).any(|asks| *asks);
         let near = (0..words.len()).filter(near).collect::<Vec<_>>();
         let goes = |verbs: &[&str]| near.iter().any(|at| begins(&words[*at].text, verbs) && !negated(&words, *at));
@@ -431,14 +594,27 @@ impl Loss {
     /// The words of `order` ask for this loss.
     pub(super) fn asked(&self, order: &str) -> bool {
         let (words, asks) = said(order);
+        if wants_the_question(&words) { return false; }
+        // What stands after the command, when it is the one written at `at`.
         let typed = |at: usize, command: &str| {
-            let whole = if words[at].quoted { words[at].text.clone() } else { words[at..].iter().take(command.split(' ').count()).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ") };
-            if words[at].quoted { format!(" {whole}").contains(&format!(" {command}")) } else { whole.starts_with(command) }
+            let whole = if words[at].quoted { words[at].text.clone() } else {
+                words[at..].iter().take_while(|w| w.sentence == words[at].sentence).take_while(|w| !TURNS.contains(&w.text.as_str())).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+            };
+            let from = if words[at].quoted { format!(" {whole}").find(&format!(" {command}"))? } else { whole.starts_with(command).then_some(0)? };
+            Some(whole[from + command.len()..].to_owned())
         };
-        if (0..words.len()).any(|at| !negated(&words, at) && !asks[words[at].sentence] && self.what.typed().iter().any(|command| typed(at, command))) { return true; }
+        // «Corre rm -rf node_modules» asks for no other folder.
+        let same = |rest: String| {
+            let mut names = rest.split(' ').filter(|w| !(w.is_empty() || w.starts_with('-') || [POINTS, OF, AND, LEADS].iter().any(|list| list.contains(w)))).peekable();
+            self.target.is_empty() || names.peek().is_none() || names.any(|name| self.named_by(name))
+        };
+        if (0..words.len()).any(|at| self.what.typed().iter().any(|command| typed(at, command).is_some_and(same)) && is_run(&words, &asks, at)) { return true; }
         let (verbs, things) = self.what.words();
         (0..words.len()).filter(|at| begins(&words[*at].text, &verbs)).any(|at| match self.what {
-            What::Push => !negated(&words, at) && self.pushed(words.iter().filter(|w| w.sentence == words[at].sentence), things),
+            What::Push => {
+                let asked = if FORCED.contains(&words[at].text.as_str()) { is_pushed(&words, &asks, at) } else { is_order(&words, &asks, at) };
+                asked && self.pushed(words.iter().filter(|w| w.sentence == words[at].sentence), things)
+            }
             _ => is_order(&words, &asks, at) && self.done_to(&words, at, things),
         })
     }
@@ -447,7 +623,11 @@ impl Loss {
     fn pushed<'a>(&self, sentence: impl Iterator<Item = &'a Said>, things: &[&str]) -> bool {
         let sentence = sentence.collect::<Vec<_>>();
         let named = sentence.iter().any(|w| self.named_by(&w.text));
-        let other = sentence.windows(2).any(|pair| matches!(pair[0].text.as_str(), "rama" | "branch") && !begins(&pair[1].text, TELLS) && !POINTS.contains(&pair[1].text.as_str()) && !AND.contains(&pair[1].text.as_str()));
+        let other = sentence.windows(2).any(|pair| {
+            let next = pair[1].text.as_str();
+            matches!(pair[0].text.as_str(), "rama" | "branch" | "origin" | "a" | "to" | "hacia") && !(next.starts_with('-') || begins(next, TELLS) || begins(next, things) || begins(next, FORCE)
+                || POINTS.contains(&next) || AND.contains(&next))
+        });
         named || !(other && !self.target.is_empty()) && sentence.iter().any(|w| begins(&w.text, things))
     }
 
@@ -469,12 +649,14 @@ impl Loss {
         }
         // Cleaning is not deleting, unless it says what: «limpia el proyecto» asks for no folder.
         let vague = !matches!(self.what, What::Data | What::Disk | What::Elsewhere) && !begins(&verb.text, CLEAN);
-        let whole = matches!(self.what, What::Folder | What::Data | What::Disk) && begins(&verb.text, CLEAN);
+        let whole = match self.what { What::Folder | What::Disk => begins(&verb.text, CLEAN), What::Data => begins(&verb.text, CLEAN) && !verb.text.starts_with("vaci"), _ => false };
         objects.iter().enumerate().any(|(i, object)| {
-            // What it is about: the first part that is no «todo lo de…».
-            let Some(head) = object.split(|w| OF.contains(&w.text.as_str())).find(|part| part.iter().any(|w| !plain(w))) else {
+            // What it is about: the first part that is no «todo lo de…». «Los duplicados de la tabla» are not the table.
+            let parts = || object.split(|w| OF.contains(&w.text.as_str()));
+            let Some(head) = parts().find(|part| part.iter().any(|w| !POINTS.contains(&w.text.as_str()))).filter(|_| parts().any(|part| part.iter().any(|w| !plain(w)))) else {
                 if i > 0 || !vague { return false; }
-                if object.is_empty() && !points_back(&verb.text) { return false; }
+                // «Quítale eso» takes something out of it.
+                if object.is_empty() && !points_back(&verb.text) || verb.text.ends_with("ale") { return false; }
                 // «bórrala»: what was named before is the thing.
                 let names = |i: &usize| is_name(&words[*i]) || self.named_by(&words[*i].text) || *i > 0 && thing(&words[*i - 1]) && !plain(&words[*i]);
                 let mut earlier = (0..at).filter(names).peekable();
@@ -482,10 +664,22 @@ impl Loss {
             };
             if head.iter().any(|w| self.named_by(&w.text)) { return true; }
             if !head.iter().any(|w| thing(w)) { return false; }
+            if object.iter().any(|w| self.named_by(&w.text)) { return true; }
             let target = fold(&self.target);
+            let held = |w: &&&Said| {
+                let word = w.text.trim_end_matches('s');
+                word.len() >= 3 && target.contains(word) || ON_DISK.iter().any(|(said, name)| word.starts_with(said) && target.contains(name))
+            };
+            if self.what == What::Folder {
+                // «Los duplicados de descargas», «la caché», «los temporales»: the path says whether it is one. «A la basura» is where it goes.
+                let goes_to = |i: usize| object[i.saturating_sub(2)..i].iter().any(|w| matches!(w.text.as_str(), "a" | "al" | "to"));
+                let mut kinds = object.iter().enumerate().filter(|(i, w)| thing(w) && !begins(&w.text, ANY_NAME) && !goes_to(*i)).map(|(_, w)| w).peekable();
+                if kinds.peek().is_some() && !kinds.any(|w| held(&w)) { return false; }
+                if object.iter().any(|w| w.text.starts_with("temp")) && !["temp", "tmp"].iter().any(|word| target.contains(word)) { return false; }
+            }
             let mut names = object.iter().filter(|w| !plain(w) && !thing(w)).peekable();
-            if names.peek().is_none() { return !whole || object.iter().any(|w| thing(w) && target.contains(&w.text)); }
-            names.any(|w| self.named_by(&w.text) || w.text.len() >= 4 && target.contains(&w.text))
+            if names.peek().is_none() { return !whole || object.iter().any(|w| thing(w) && held(&w)); }
+            names.any(|w| held(&w))
         })
     }
 }

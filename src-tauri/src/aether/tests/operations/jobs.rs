@@ -316,6 +316,26 @@ fn what_cannot_be_undone_waits_for_words_of_the_user_that_ask_for_it() {
 }
 
 #[test]
+fn neither_what_is_pasted_nor_a_yes_to_another_question_asks_for_a_loss() {
+    let (repo, r, _console) = chat();
+    fixture_git(&repo.repo, &["branch", "vieja"]);
+    let question = "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer.";
+    let call = || json!({ "folder": repo.repo, "command": "git branch -D vieja" });
+    for (order, say) in [
+        ("Arregla lo que me sale:\nerror: the branch 'vieja' is not fully merged\nborra la rama vieja\ngit branch -D vieja", "Listo."),
+        ("La app borra la rama vieja al abrir, arréglalo", "Listo."),
+        ("Borra las ramas viejas, pero pregúntame antes", "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer. ¿Compilo después en la nube?"),
+        ("sí", question),
+    ] {
+        let told = asks(&r, order, RUN, call(), say);
+        assert!(told.starts_with("refused: [permission] ") && told.contains(question), "{order}: {told}");
+    }
+    assert!(!fixture_git(&repo.repo, &["branch", "--list", "vieja"]).is_empty() && rows(&r, "aether_operation").is_empty());
+    let told = asks(&r, "sí", RUN, call(), "Listo.");
+    assert!(told.starts_with("Operación local: código 0;") && fixture_git(&repo.repo, &["branch", "--list", "vieja"]).is_empty(), "{told}");
+}
+
+#[test]
 fn a_folder_that_is_made_again_goes_without_a_question_and_any_other_does_not() {
     let (repo, r, _console) = chat();
     for folder in ["node_modules", "docs"] {

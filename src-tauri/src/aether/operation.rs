@@ -274,7 +274,7 @@ impl Plan {
         if losses.is_empty() { return Ok(()); }
         let order = chat.requested_words().unwrap_or_default();
         let (own, decided) = (questionnaire::asked_for(&order), questionnaire::decided(&order));
-        let left = losses.into_iter().filter(|loss| !loss.asked(own)
+        let left = losses.into_iter().filter(|loss| !loss.asked(unpasted(own))
             && !decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))).collect::<Vec<_>>();
         if let Some(loss) = left.iter().find(|loss| loss.hidden()) {
             let shown = if loss.target.is_empty() { String::new() } else { format!(" («{}»)", clean(&loss.target, 80)) };
@@ -376,11 +376,14 @@ impl Aether {
         let asked = since().find(|text| text.contains('?')).or_else(|| since().next()).unwrap_or_default();
         let plain = matches!(protocol::parse_answer(said), protocol::Answer::Yes);
         let decided = questionnaire::decided(request);
-        self.processes.asked(|losses| losses.answered(questionnaire::asked_for(request), |loss| loss.asked(said)
+        self.processes.asked(|losses| losses.answered(questionnaire::asked_for(request), |loss| loss.asked(unpasted(said))
             || loss.named_in(asked) && (plain || loss.agreed(said))
             || decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))));
     }
 }
+
+/// What the user says in `text`, without what they pasted with it: an error of Git names the command that loses the work.
+fn unpasted(text: &str) -> &str { super::backlog::instruction(text).unwrap_or_default() }
 
 /// The checkout that holds `place`; without one, `place` itself when it is a folder.
 fn project_of(place: &Path) -> Option<PathBuf> {
