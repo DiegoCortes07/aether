@@ -1926,8 +1926,8 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
         "",
         "       ⣀⣤⠶⠶⠶⣤⣀",
         "     ⢀⣾⠋     ⠹⣧       Máquina virtual",
-        " ❯  ⣠⠾⠃ ⢰⡶⣶⢶⡆ ⠻⠶⢶⣄",
-        "   ⣼⠏   ⢻⢷⠿⡾⡟    ⠙⣧   Trabaja en la nube, desde tu último commit.",
+        " ❯  ⣠⠾⠃ ⢦⢆⣀⡰⡴ ⠻⠶⢶⣄",
+        "   ⣼⠏   ⢚⠯⣶⠽⡓    ⠙⣧   Trabaja en la nube, desde tu último commit.",
         "   ⢿⡄            ⢠⡿   Ahora eliges el modelo.",
         "   ⠈⠛⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠶⠛⠁",
     ]);
@@ -1936,7 +1936,9 @@ fn each_place_has_its_picture_and_the_agent_is_in_the_one_under_the_cursor() {
 #[test]
 fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agent() {
     let mut p = on_the_vm();
-    for (agent, head) in [("claude", "⢰⡶⣶⢶⡆"), ("gentle-shell", "⢰⣞⠭⢷⡆"), ("codex", "⢐⣤⣤⣤⡂")] {
+    for agent in ["claude", "gentle-shell", "codex"] {
+        let mini = crate::tui::sprite::portrait(agent, None, None).miniature();
+        let head: String = mini[0].iter().map(|dots| dots.content.as_ref()).collect();
         assert_eq!(p.launch_program(), Some(agent));
         assert_eq!(accents(&p), [own(agent); 3], "{agent}");
         let cell = |row: &str, needle: &str| cell_of(&p, 156, 41, row, needle);
@@ -1944,9 +1946,9 @@ fn the_place_under_the_cursor_is_lit_and_the_window_wears_the_colour_of_its_agen
         assert!(chosen.fg == theme::TEXT && chosen.modifier.contains(Modifier::BOLD) && chosen.bg == theme::SELECTED_BG, "{chosen:?}");
         assert!(other.fg == theme::NEUTRAL && !other.modifier.contains(Modifier::BOLD) && other.bg == theme::SURFACE, "{other:?}");
         assert_eq!([cell("Trabaja en la nube", "Trabaja").fg, cell("Trabaja aquí", "Trabaja").fg], [theme::NEUTRAL, theme::MUTED]);
-        // The miniature changes with the agent, inside the same lit outline.
-        assert_eq!(cell(&format!("⣠⠾⠃ {head} ⠻⠶⢶⣄"), head).fg, own(agent));
-        assert_eq!([cell("Trabaja en la nube", "⣧").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
+        // The miniature changes with the agent and keeps its own inks, inside the same lit outline.
+        assert_eq!(Some(cell(&format!("⣠⠾⠃ {head} ⠻⠶⢶⣄"), &head).fg), mini[0][0].style.fg);
+        assert_eq!([cell("Trabaja en la nube", "⣧   Trabaja").fg, cell("Trabaja aquí", "⣿").fg], [theme::NEUTRAL, theme::FAINT]);
         assert!(p.switch_tab(true));
     }
     // The selection goes from border to border on every line of the place.

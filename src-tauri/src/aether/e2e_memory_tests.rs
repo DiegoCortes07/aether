@@ -73,7 +73,7 @@ fn a_memory_that_contradicts_the_card_reaches_the_model_with_the_rule_to_report_
     let second = &r.prompts()[1];
     assert!(second.contains("la rama activa es vieja-x") && second.contains("branch actual-y"), "both sources are in the prompt: {second}");
     // The model's own behaviour is not deterministic: what is testable is that the contract text asking for the report is there.
-    for phrase in ["Si hay contradicción, dila al usuario con ambas fuentes", "no elijas un ganador por antigüedad", "una contradicción se informa al usuario"] {
+    for phrase in ["Si hay contradicción, dila con ambas fuentes", "no elijas un ganador por antigüedad", "Expón contradicciones con fuente e incertidumbre"] {
         assert!(second.contains(phrase), "missing in the prompt: {phrase}");
     }
 }
@@ -177,7 +177,7 @@ fn u4_a_dated_stale_memory_and_the_current_code_reach_the_model_together_under_t
     assert!(results.contains("el almacén es JSON plano") && results.contains(r#""created_at":"2026-11-01T10:00:00Z""#), "the memory keeps its date: {results}");
     assert!(results.contains("FOUND_ME in the notes"), "the current code reached the model: {results}");
     let second = &r.prompts()[1];
-    for phrase in ["cita el created_at de cada recuerdo", "un recuerdo anterior nunca anula el código actual", "no elijas un ganador por antigüedad"] {
+    for phrase in ["Si contradice código leído, cita created_at", "un recuerdo nunca anula el código actual", "no elijas un ganador por antigüedad"] {
         assert!(second.contains(phrase), "missing in the prompt: {phrase}");
     }
     assert!(reply.contains("Memoria Engram · búsqueda en proyecto `proj-a` (disponible): recuerdos, no hechos actuales"), "{reply}");

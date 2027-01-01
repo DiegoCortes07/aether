@@ -188,19 +188,26 @@ fn each_part_of_a_long_action_is_said_while_it_goes_on_and_once_it_is_over() {
 }
 
 #[test]
-fn the_parts_that_are_over_say_how_long_they_took_and_the_action_leaves_its_row_to_them() {
+fn the_parts_hang_from_their_action_and_those_that_are_over_say_how_long_they_took() {
     let began = Instant::now() - std::time::Duration::from_millis(4_300);
     let at = |stage, ms| (stage, began + std::time::Duration::from_millis(ms));
     let action = || at(Stage::Action { tool: "aether_dispatch_mission".into(), acts_on: String::new() }, 0);
-    let rows = |stages: &[(Stage, Instant)]| parts(stages, 0, 90).into_iter().map(text).collect::<Vec<_>>();
-    assert_eq!(rows(&[action()]), [" ◓ Lanzando el agente  4 s"]);
+    let rows = |stages: &[(Stage, Instant)], width| parts(stages, 0, width).into_iter().map(text).collect::<Vec<_>>();
+    assert_eq!(rows(&[action()], 90), [" ◓ Lanzando el agente  4 s"]);
     // One that was over at once says no time, as a call.
     let stages = [action(), at(Stage::Brief, 20), at(Stage::Worktree("par\u{1b}[31mser".into()), 60), at(Stage::Terminal("Codex".into()), 1_260)];
-    assert_eq!(rows(&stages), [
-        " ✓ Escribí el encargo del agente",
-        " ✓ Creé el worktree «parser»  1,2 s",
-        " ◓ Abriendo Codex en su terminal  3 s",
+    let whole = rows(&stages, 90);
+    // Its clock is the one of the whole action, and the end of its row says which tool it is.
+    assert!(whole[0].starts_with(" ◓ Lanzando el agente  4 s ") && whole[0].trim_end().ends_with(" aether_dispatch_mission"), "{whole:?}");
+    assert_eq!(whole[1..], [
+        " ├─ ✓ Escribí el encargo del agente",
+        " ├─ ✓ Creé el worktree «parser»  1,2 s",
+        " ╰─ ◓ Abriendo Codex en su terminal  3 s",
     ]);
+    // Without room for the tree the action leaves its row to them.
+    let narrow = rows(&stages, 23);
+    assert_eq!(narrow.len(), 3, "{narrow:?}");
+    assert!(narrow[0].starts_with(" ✓ Escribí el") && narrow[2].starts_with(" ◓ Abriendo"), "{narrow:?}");
 }
 
 #[test]

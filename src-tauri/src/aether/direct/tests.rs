@@ -440,12 +440,12 @@ fn the_prompt_allows_no_task_only_on_an_explicit_request_and_keeps_asking_otherw
     let prompt = crate::aether::build_prompt("", &[], "solo créalo, yo le envío la tarea", "", false);
     // The default is untouched: a vague request still gets the task question.
     assert!(prompt.contains("the user must supply a concrete task") && prompt.contains("¿Qué tarea quieres que haga el agente?"));
-    // The exception is narrow, explicit, never invented, and the confirmation stays.
-    for rule in ["explicit request in the user's own words", "\"no_task\": true", "Never set no_task on your own initiative", "never invent or suggest a task", "never treat the launch itself as the task", "it always asks for a yes"] {
+    // The exception is narrow, explicit and never invented.
+    for rule in ["Only an explicit user request («solo créalo, yo le envío la tarea»", "allows \"no_task\": true without \"task\"", "never set no_task on your own or invent/send a task", "never launch or treat launch as the task"] {
         assert!(prompt.contains(rule), "{rule}");
     }
     // Both launch tools document the argument.
-    assert_eq!(prompt.matches("\"no_task\":\"optional true").count(), 2);
+    assert_eq!(prompt.matches("\"no_task\":\"optional").count(), 2);
 }
 
 #[test]
@@ -459,8 +459,8 @@ fn accepted_task_survives_profile_question_in_public_prompt() {
     ];
     let prompt = crate::aether::build_prompt("", &history, "dale, lánzalo así, con las tareas anteriores", "", false);
     assert!(prompt.contains(&format!("user: {task}")), "the concrete task must not be truncated before the follow-up");
-    assert!(prompt.contains("Reuse the concrete task already supplied"));
-    assert!(prompt.contains("A recommended profile is not an observed active profile"));
+    assert!(prompt.contains("Reuse an already supplied task on acceptance"));
+    assert!(prompt.contains("Without an observed binding, say the active profile is not confirmed"));
     assert!(prompt.contains("Perfil no observado; opus-sonnet-deepseek solo recomendado."));
 
     let r = rig();

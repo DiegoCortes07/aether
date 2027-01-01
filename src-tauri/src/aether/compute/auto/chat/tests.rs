@@ -2084,7 +2084,7 @@ fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_up
     ));
 
     let upgraded = Arc::new(AtomicBool::new(false));
-    let upgraded_gc = upgraded.clone();
+    let (upgraded_gc, uploaded) = (upgraded.clone(), AtomicBool::new(false));
     let gc = MockChatGcloud::new(move |args, stdin| {
         let joined = args.join(" ");
         if joined.starts_with("auth list") {
@@ -2094,12 +2094,18 @@ fn cloud_prepare_auto_via_gcloud_shows_aether_cloud_vm_card_and_runs_surgical_up
         } else if joined.starts_with("compute instances list") {
             Ok((0, gce_list_json("RUNNING", "35.188.64.255"), String::new()))
         } else if joined.starts_with("compute scp") {
+            // The script goes up as a file: gcloud on Windows writes an answer of its own into the input of an ssh.
+            let (local, remote) = (&args[args.len() - 2], &args[args.len() - 1]);
+            if remote.ends_with(".sh") {
+                let body = std::fs::read_to_string(local).unwrap();
+                assert!(body.contains("AETHER_NODE_SOURCE="));
+                assert!(body.contains("gcc-mingw-w64-x86-64"));
+                assert!(!body.contains("authorized_keys"));
+                uploaded.store(true, Ordering::SeqCst);
+            }
             Ok((0, String::new(), String::new()))
         } else if joined.starts_with("compute ssh") {
-            let body = std::str::from_utf8(stdin.unwrap()).unwrap();
-            assert!(body.contains("AETHER_NODE_SOURCE="));
-            assert!(body.contains("gcc-mingw-w64-x86-64"));
-            assert!(!body.contains("authorized_keys"));
+            assert!(stdin.is_none() && uploaded.load(Ordering::SeqCst), "{args:?}");
             upgraded_gc.store(true, Ordering::SeqCst);
             Ok((0, "AETHER_SURGICAL_OK\n".into(), String::new()))
         } else {
