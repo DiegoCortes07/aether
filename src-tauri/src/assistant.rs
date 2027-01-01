@@ -2132,6 +2132,9 @@ impl Assistant {
         self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 
+    /// Held by whoever types a message, from the look at the agent's screen to its Enter (`Registry::typing`).
+    pub(crate) fn typing(&self, reference: &str) -> Option<actions::Typing<'_>> { self.actions.typing(reference) }
+
     /// Executes one exact, single-use chat proposal after Aether's interactive policy has permitted this route.
     /// This is not a user click: destructive actions stay on the explicit confirmation API, and the audit records false.
     pub(crate) fn execute_chat_request(&self, token: &str, proposal: &actions::Proposal) -> Result<actions::ActionOutcome, AssistantError> {

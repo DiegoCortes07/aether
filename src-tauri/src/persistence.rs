@@ -1820,6 +1820,14 @@ impl Memory {
         Self::insert_named_turn(&self.conn.lock().unwrap(), conversation, role, text, ts)
     }
 
+    /// Adds to a stored message of the user what they typed while its turn ran.
+    pub(crate) fn extend_user_turn(&self, id: i64, said: &str) -> Result<(), String> {
+        let changed = self.conn.lock().unwrap()
+            .execute("UPDATE aether_conversation_turns SET text = text || ?2 WHERE id = ?1 AND role = 'user'",
+                params![id, format!("\n\n{}", crate::assistant::redact(said))]).map_err(|e| e.to_string())?;
+        if changed == 1 { Ok(()) } else { Err("no such message".into()) }
+    }
+
     fn insert_named_turn(conn: &Connection, conversation: &str, role: &str, text: &str, ts: u64) -> Result<i64, String> {
         let text = crate::assistant::redact(text);
         conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)",

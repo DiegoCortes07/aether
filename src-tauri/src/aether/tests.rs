@@ -1620,7 +1620,7 @@ fn msg_call(text: &str) -> String {
 
 #[test]
 fn world_labels_observation_gaps_instead_of_claiming_zero_or_full_history() {
-    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],quota:"",now:1};
+    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),freedom:None,roots:&[],audit:&[],memory:&[],quota:"",now:1};
     let text=world::world_text(&input);
     assert!(text.contains("sin datos"));assert!(text.contains("source_coverage"));
     assert!(text.contains("observation window")&&text.contains("not lifetime"));
@@ -2500,6 +2500,9 @@ fn an_answer_that_announces_no_launch_or_asks_the_user_ends_the_turn_as_before()
         "La sesión arrancó hace unos segundos con el encargo de leer el proveedor de Claude Code y lanzó un Read.",
         // Third-person progressive describes what an agent is running now, never AETHER announcing its own launch.
         "Ahora mismo está lanzando la misma batería de preguntas en claude, anthropic-api y deepseek para comparar motores.",
+        // What will not be done.
+        "No lanzo más agentes, como pediste.",
+        "No voy a lanzar los otros dos, como pediste.",
     ] {
         let r = rig(&[&serde_json::json!({"say": say}).to_string()], none());
         assert_eq!(r.aether.say("¿cómo va todo?").unwrap().reply, say);
@@ -2728,12 +2731,14 @@ fn verification_status_is_a_known_tool_not_refused_as_unknown() {
 }
 
 #[test]
-fn stop_all_cuts_the_turn_switches_autonomy_off_and_the_next_turn_starts_clean() {
+fn stop_all_cuts_the_turn_keeps_the_saved_switches_and_the_next_turn_starts_clean() {
     let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     let r = rig(&[r#"{"say":"Hola."}"#], on);
-    r.aether.stop_all();
-    assert!(!r.memory.settings().enabled, "the master switch is off");
-    assert!(r.memory.audit_list(5).iter().any(|a| a.action_kind == "autonomy_settings"), "and the change is audited");
+    let before = r.memory.settings();
+    let audit = r.memory.audit_list(50).len();
+    assert_eq!(r.aether.stop_everything(false), "No había nada en marcha.");
+    assert_eq!(r.memory.settings(), before, "stopping changes no saved setting");
+    assert_eq!(r.memory.audit_list(50).len(), audit, "so there is no change to audit");
     assert_eq!(r.states().last(), Some(&"parado"));
     assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "a new turn is not poisoned by the old stop");
 }
@@ -2802,18 +2807,21 @@ fn cancelling_a_turn_in_progress_stops_it_without_touching_autonomy_or_history()
 }
 
 #[test]
-fn a_per_turn_cancel_leaves_autonomy_on_while_parar_todo_still_switches_it_off_and_audits_it() {
+fn neither_a_per_turn_cancel_nor_parar_todo_switches_autonomy_off() {
     let on = AutonomySettings { enabled: true, ..Default::default() };
-    let r = rig(&[&msg_call("hola")], on);
+    let r = rig(&[&msg_call("hola"), &msg_call("hola")], on);
     let autonomy_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "autonomy_settings").count();
     r.aether.say("escríbele").unwrap();
     let before = autonomy_rows(&r.memory);
     assert_eq!(r.aether.cancel_turn(), "pending");
     assert!(r.memory.settings().enabled, "a cancelled question never turns autonomy off");
     assert_eq!(autonomy_rows(&r.memory), before, "and it writes no autonomy row");
-    r.aether.stop_all();
-    assert!(!r.memory.settings().enabled, "parar todo still switches it off");
-    assert_eq!(autonomy_rows(&r.memory), before + 1, "and it is still audited");
+    r.aether.say("escríbele").unwrap();
+    let said = r.aether.stop_everything(false);
+    assert!(said.contains("la pregunta abierta"), "it says what it closed: {said}");
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.memory.settings().enabled, "parar todo does not either: /autonomy stop is the one that saves it");
+    assert_eq!(autonomy_rows(&r.memory), before);
 }
 
 #[test]
@@ -2947,6 +2955,12 @@ impl Build2 {
     pub(super) fn host_log(&self) -> Vec<String> { self.host.log.lock().unwrap().clone() }
     /// An agent that was already at work in a project.
     pub(super) fn open_agent(&self, id: &str, name: &str) { self.host.spawned.lock().unwrap().push((id.to_owned(), self.project(name))); }
+    /// The same rig as the user's own chat. Before anything else holds the engine.
+    pub(super) fn interactive(mut self) -> Self {
+        Arc::get_mut(&mut self.aether).unwrap().host_access = HostAccess::Interactive;
+        self.aether.bind_conversation("interactive");
+        self
+    }
 }
 
 pub(super) fn build(replies: Vec<String>, settings: AutonomySettings) -> Build2 {
@@ -6426,7 +6440,7 @@ fn prompt_is_byte_identical_when_edits_is_off_and_contains_no_autonomy_contract(
 }
 
 #[test]
-fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
+fn edits_switch_audits_respects_the_emergency_stop_and_freezes_per_turn() {
     let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok2"}"#], none());
     assert!(!r.aether.edits_enabled());
     // L2-2A: /edits on enables edits and enabled without touching other switches.
@@ -6447,10 +6461,11 @@ fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
     assert!(!r.aether.edits_enabled());
     assert!(r.aether.turn_edits_frozen());
 
-    // Re-enable then stop_all() cuts effective().edits.
+    // «Para todo» keeps what is saved; only /autonomy stop switches it off.
     r.aether.set_edits_enabled(true).unwrap();
-    assert!(r.aether.edits_enabled());
     r.aether.stop_all();
+    assert!(r.aether.edits_enabled());
+    r.memory.autonomy_emergency_stop(crate::collector::now_ms()).unwrap();
     assert!(!r.aether.edits_enabled());
 
     // Next turn sees the updated off state.

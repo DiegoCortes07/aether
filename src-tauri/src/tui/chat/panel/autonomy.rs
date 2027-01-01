@@ -4,9 +4,9 @@
 //! - `/autonomy` shows the switches globally and for the selected session's project, the profile of each, and the rate limits.
 //! - `/autonomy preset <strict|dev> [--project <ruta>]` applies that exact preset and shows before → after.
 //! - `/autonomy set <bandera> <on|off> [--project <ruta>]` moves one switch at once.
-//! - `/autonomy stop` is the emergency brake and takes effect immediately.
-use super::{commands, Panel};
-use crate::aether::{CREATE_WINDOW_MS, MAX_CREATES_PER_WINDOW};
+//! - `/autonomy stop` is the emergency brake: it takes effect immediately and stops what runs too, as «para todo» does.
+use super::{assistant, commands, Panel};
+use crate::aether::{freedom::NO_EFFECT, CREATE_WINDOW_MS, MAX_CREATES_PER_WINDOW};
 use crate::assistant::actions::{AUTO_WINDOW_MS, MAX_AUTO_KILLS_PER_WINDOW, MAX_AUTO_PER_WINDOW};
 use crate::persistence::autonomy::{set_flag, Preset, Scope, FLAGS};
 use crate::persistence::{AutonomySettings, Memory};
@@ -85,6 +85,7 @@ impl Panel {
         };
         let Some(memory) = self.autonomy_memory() else {
             self.note = Some(NO_MEMORY.to_owned());
+            if matches!(parsed, Parsed::Stop) { self.stop_everything(None); }
             return;
         };
         match parsed {
@@ -102,19 +103,21 @@ impl Panel {
                     ),
                     Err(why) => why,
                 });
+                self.stop_everything(None);
             }
             Parsed::Preset(preset, scope) => self.autonomy_preset(&memory, preset, scope),
             Parsed::Set(name, on, scope) => self.autonomy_set(&memory, &name, on, scope),
         }
     }
 
-    /// The switches a change to `scope` starts from, and whether the scope already has its own.
+    /// The switches a change to `scope` starts from, and whether the scope already has its own. The first one ever saved
+    /// starts from what the chat allows without any: turning one on takes nothing away.
     fn autonomy_base(memory: &Memory, scope: &Scope) -> Result<(AutonomySettings, bool), String> {
         match scope {
-            Scope::Global => Ok((memory.settings(), true)),
+            Scope::Global => Ok((memory.chat_settings(), true)),
             Scope::Project(p) => Ok(match memory.autonomy_override(p)? {
                 Some(own) => (own.flags, true),
-                None => (memory.settings(), false),
+                None => (memory.chat_settings(), false),
             }),
         }
     }
@@ -134,7 +137,7 @@ impl Panel {
         }
         let mut lines = vec![format!("Preset {} para {}: {} → {}", preset.name(), label(&scope), Preset::of(before).name(), preset.name())];
         lines.extend(FLAGS.iter().filter(|f| flag(&before, f) != flag(&after, f)).map(|f| format!("  {f}: {} → {}", yes_no(flag(&before, f)), yes_no(flag(&after, f)))));
-        if matches!(scope, Scope::Project(_)) && !memory.settings().enabled {
+        if matches!(scope, Scope::Project(_)) && !memory.chat_settings().enabled {
             lines.push("Aviso: el interruptor maestro global está apagado; esta anulación no tendrá efecto hasta que lo enciendas.".to_owned());
         }
         let origin = match &scope {
@@ -175,8 +178,9 @@ impl Panel {
         self.note = Some(match memory.set_autonomy(&scope, after, &origin, crate::collector::now_ms()) {
             Ok(()) => {
                 let mut said = format!("Autonomía de {}: {name} → {}.", label(&scope), yes_no(on));
-                if name == "auto_verify" { said.push(' '); said.push_str(AUTO_VERIFY_NOTE); }
-                if matches!(scope, Scope::Project(_)) && !memory.settings().enabled {
+                if NO_EFFECT.contains(&name.as_str()) && self.freedom_text(None).is_some() { said.push_str(" En este chat no cambia nada."); }
+                else if name == "auto_verify" { said.push(' '); said.push_str(AUTO_VERIFY_NOTE); }
+                if matches!(scope, Scope::Project(_)) && !memory.chat_settings().enabled {
                     said.push_str(" El interruptor maestro global está apagado: no tendrá efecto hasta que lo enciendas.");
                 }
                 said
@@ -185,24 +189,33 @@ impl Panel {
         });
     }
 
-    /// The text of bare `/autonomy`: a table of the six switches, the profiles, the limits and the hard ceiling.
+    fn freedom_text(&self, session: Option<&str>) -> Option<String> {
+        let terminals = self.host.as_ref().map(assistant::HostObservation::latest_sessions).unwrap_or_default();
+        self.engine.as_ref()?.freedom(session, &terminals)
+    }
+
+    /// The text of bare `/autonomy`: how free the chat is now, then a table of the six switches, the profiles and the limits.
     fn autonomy_table(&self, memory: &Memory, session: Option<&str>) -> String {
-        let global = memory.settings();
+        let global = memory.chat_settings();
         let folder = if session.is_some() && self.selected.as_deref() == session && self.selected_folder_known {
             self.selected_folder.clone().or_else(|| session.and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row))))
         } else {
             session.and_then(|row| self.engine.as_ref().and_then(|e| e.session_folder(row)))
         };
         let own = folder.as_deref().and_then(|f| memory.autonomy_override_for(f).ok().flatten());
-        let effective = memory.effective_autonomy_for(folder.as_deref());
-        let mut lines = vec![match (session, folder.as_deref()) {
+        let effective = memory.chat_autonomy(folder.as_deref());
+        let freedom = self.freedom_text(session);
+        let ceiling = freedom.is_none().then(|| CEILING.to_owned());
+        let mut lines: Vec<String> = freedom.into_iter().flat_map(|text| [text, String::new()]).collect();
+        if global != memory.settings() { lines.push("Todavía no guardaste ningún ajuste: la tabla muestra con qué empieza este chat.".to_owned()); }
+        lines.push(match (session, folder.as_deref()) {
             (None, _) => "Proyecto: sin proyecto seleccionado (se muestra el estado global)".to_owned(),
             (Some(_), None) => "Proyecto: la sesión seleccionada no tiene carpeta conocida (se muestra el estado global)".to_owned(),
             (Some(_), Some(f)) => match &own {
                 Some(o) => format!("Proyecto: {f} (anulación de {})", o.project),
                 None => format!("Proyecto: {f} (sin anulación propia)"),
             },
-        }];
+        });
         lines.push(format!("{:<12} {:<7} {:<9} {}", "interruptor", "global", "proyecto", "efectivo"));
         for name in FLAGS {
             let project = match (&own, folder.is_some()) {
@@ -222,7 +235,7 @@ impl Panel {
         lines.push("Límites de tasa:".to_owned());
         lines.push(format!("  create_project: máx. {MAX_CREATES_PER_WINDOW} cada {} min", CREATE_WINDOW_MS / 60_000));
         lines.push(format!("  acciones automáticas: máx. {MAX_AUTO_PER_WINDOW} cada {} min (paradas: máx. {MAX_AUTO_KILLS_PER_WINDOW})", AUTO_WINDOW_MS / 60_000));
-        lines.push(CEILING.to_owned());
+        lines.extend(ceiling);
         lines.join("\n")
     }
 

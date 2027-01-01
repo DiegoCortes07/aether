@@ -1,17 +1,20 @@
 //! A typed chat request lasts only while the host holds its turn lock.
 //! Only the host can bind a completion to an unchanged project request.
-use super::{dispatch::global::GlobalKind, Aether, HostAccess, Op, Pending, ToolOutcome};
+use super::{dispatch::global::GlobalKind, refusal::Because, Aether, HostAccess, Op, Pending, ToolOutcome};
 use std::cell::Cell;
-use std::sync::{atomic::Ordering, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard, PoisonError};
 
+/// The request of the turn, whether the open question is of a command that ran beside it, and who is asking one now.
 #[derive(Default)]
-pub(super) struct Scope(Mutex<Option<Input>>);
+pub(super) struct Scope(Mutex<Option<Input>>, AtomicBool, Mutex<()>);
 
 struct Input {
     conversation: Option<String>,
     continuing_job: bool,
     // None means a structured command or explicit selection, not model arguments.
     text: Option<String>,
+    // What the user typed since, which the running turn read (`steering.rs`).
+    since: Option<String>,
 }
 
 pub(super) struct Turn<'a>(&'a Scope);
@@ -34,6 +37,27 @@ thread_local! { static REQUESTED: Cell<bool> = const { Cell::new(false) }; }
 
 pub(super) fn executing_request() -> bool {
     REQUESTED.get()
+}
+
+// A command the user typed while a turn runs (`Aether::run_beside`), on a thread of its own. It is their order whatever
+// the turn read or whoever opened it, and the turn's rows, its state and its question are not the command's.
+thread_local! { static BESIDE: Cell<bool> = const { Cell::new(false) }; }
+
+pub(super) fn beside() -> bool {
+    BESIDE.get()
+}
+
+pub(super) struct Beside(());
+
+pub(super) fn run_beside() -> Beside {
+    BESIDE.set(true);
+    Beside(())
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        BESIDE.set(false);
+    }
 }
 
 struct AuditScope(bool);
@@ -93,11 +117,82 @@ impl Aether {
     fn bind_request(&self, text: Option<&str>, continuing_job: bool) -> Turn<'_> {
         let conversation = self.conversation_key();
         *self.request_scope.0.lock().unwrap() =
-            Some(Input { conversation, continuing_job, text: text.map(str::to_owned) });
+            Some(Input { conversation, continuing_job, text: text.map(str::to_owned), since: None });
         Turn(&self.request_scope)
     }
 
+    /// Words the user typed while the turn runs: as much their request as the line that started it.
+    pub(super) fn extend_request(&self, said: &str) {
+        if let Some(input) = self.request_scope.0.lock().unwrap().as_mut() {
+            if let Some(text) = &mut input.text { *text = super::questionnaire::and_said(text, said); }
+            input.since = Some(input.since.take().map_or_else(|| said.to_owned(), |before| format!("{before}\n\n{said}")));
+        }
+    }
+
+    pub(super) fn typed_since(&self) -> Option<String> {
+        self.request_scope.0.lock().unwrap().as_ref()?.since.clone()
+    }
+
+    /// What the turn does without asking closes an older question of its own. The card of a command typed beside it stays,
+    /// and such a command closes nobody's.
+    pub(super) fn drop_own_question(&self) {
+        if !beside() && !self.question_is_beside() {
+            self.drop_pending();
+        }
+    }
+
+    /// Held from announcing a card until its question is kept: nobody else asks meanwhile, so an answer always finds the
+    /// question that is on screen.
+    pub(super) fn asking_alone(&self) -> MutexGuard<'_, ()> {
+        self.request_scope.2.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The right to ask now. Only one question is open: the turn's takes the place of any other, and a command typed beside
+    /// it does not ask while one waits.
+    pub(super) fn ask_now(&self) -> Result<MutexGuard<'_, ()>, ToolOutcome> {
+        let asking = self.asking_alone();
+        if beside() && self.question_expires().is_some() {
+            return Err(ToolOutcome::Result(format!("refused: {}", Because::State.says("hay otra pregunta abierta; respóndela y vuelve a pedirlo"))));
+        }
+        self.drop_pending();
+        Ok(asking)
+    }
+
+    pub(super) fn open_question(&self, pending: Pending) {
+        let mut slot = self.pending.lock().unwrap();
+        self.question_is_mine();
+        *slot = Some(pending);
+    }
+
+    /// The question about to enter the slot, whose lock is held, belongs to who asks it: the turn or a command beside it.
+    pub(super) fn question_is_mine(&self) {
+        self.request_scope.1.store(beside(), Ordering::SeqCst);
+    }
+
+    /// The question in the slot, whose lock is held, was answered or closed.
+    pub(super) fn question_gone(&self) {
+        self.request_scope.1.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn question_is_beside(&self) -> bool {
+        self.request_scope.1.load(Ordering::SeqCst)
+    }
+
+    /// Whether the open question is of a command that ran beside the turn: its answer does not wait for the turn.
+    pub(crate) fn asks_beside(&self) -> bool {
+        self.question_is_beside() && self.question_expires().is_some()
+    }
+
+    /// Whether the turn stopped at a question of its own. The card of a command typed beside it holds nothing of the turn back.
+    pub(super) fn turn_asks(&self) -> bool {
+        let slot = self.pending.lock().unwrap();
+        slot.as_ref().is_some_and(|open| open.expires_at() >= crate::collector::now_ms()) && !self.question_is_beside()
+    }
+
     pub(super) fn requested_action(&self) -> bool {
+        if beside() {
+            return self.direct_chat() && !self.read_only_host();
+        }
         if !self.direct_chat() || self.read_only_host() || self.stop.load(Ordering::SeqCst) || self.web_tainted() {
             return false;
         }

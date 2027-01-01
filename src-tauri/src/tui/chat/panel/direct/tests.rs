@@ -118,7 +118,51 @@ fn agent(id: &str, title: &str, cwd: &str) -> SessionInfo {
 
 fn rig() -> Rig { rig_with(true) }
 
-fn rig_with(provider_ready: bool) -> Rig {
+/// A model that answers only once its turn is cancelled.
+struct Holding(Arc<AtomicUsize>);
+impl Provider for Holding {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "holding".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, cancel: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(5)); }
+        Err(AssistantError::new("cancelled", "cancelado"))
+    }
+}
+
+fn rig_held() -> Rig { rig_of(|calls| Arc::new(Holding(calls))) }
+
+/// A model that answers once the test writes what it says.
+struct Dictated(Arc<AtomicUsize>, Arc<Mutex<Option<String>>>);
+impl Provider for Dictated {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "dictated".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, cancel: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+            if let Some(response) = self.1.lock().unwrap().take() { return Ok(ProviderReply { response, model: "dictated".into(), usage: None }); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(AssistantError::new("cancelled", "cancelado"))
+    }
+}
+
+fn until(r: &mut Rig, what: &str, done: impl Fn(&Rig) -> bool) {
+    let start = Instant::now();
+    while !done(r) {
+        r.panel.poll();
+        assert!(start.elapsed() < Duration::from_secs(5), "{what}: {:?}", r.entries());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn rig_with(provider_ready: bool) -> Rig { rig_of(move |calls| Arc::new(Counting(calls, provider_ready))) }
+
+fn rig_of(provider: impl Fn(Arc<AtomicUsize>) -> Arc<dyn Provider> + Send + Sync + 'static) -> Rig {
     let dir = crate::tui::tests::work_root_fixture("aether-tui-commands");
     std::fs::create_dir_all(dir.join("proj")).unwrap();
     let folder = dir.join("proj").to_string_lossy().into_owned();
@@ -131,7 +175,7 @@ fn rig_with(provider_ready: bool) -> Rig {
     let store = Arc::new(EventStore::new(32));
     let parts = assistant::Parts { store: store.clone(), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
     let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
-        primary: Arc::new(Counting(counting, provider_ready)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+        primary: provider(counting.clone()), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
     }, host.clone()).ok().expect("assembles over an existing database");
     let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
     Rig { panel, host, model, db, dir, store }
@@ -350,10 +394,81 @@ fn without_a_chat_or_during_a_turn_a_command_is_refused_with_a_note_and_never_se
 
     let mut r = rig();
     assert_eq!(r.panel.submit("hola"), Submit::Sent);
-    r.panel.run_command("agents");
+    r.panel.run_command("missions");
     assert_eq!(r.panel.note(), Some(BUSY_NOTE), "one job at a time, like messages");
     settle(&mut r.panel);
     assert!(!r.entries().iter().any(|e| matches!(e, Entry::Output { .. })));
+}
+
+#[test]
+fn seeing_writing_to_interrupting_and_stopping_an_agent_do_not_wait_for_the_turn() {
+    let shown = |r: &Rig, title: &str| r.entries().iter().any(|e| matches!(e, Entry::Output { title: t, .. } if t.contains(title)));
+    let mut r = rig_held();
+    assert_eq!(r.panel.submit("hola"), Submit::Sent);
+    until(&mut r, "the turn reached the model", |r| r.calls() == 1);
+    r.panel.run_command("agents");
+    until(&mut r, "the list", |r| shown(r, "gentes"));
+    r.panel.run_command("send build corre los tests");
+    until(&mut r, "the message", |r| shown(r, "/send"));
+    assert_eq!(r.writes(), ["a1:corre los tests", "a1:\r"]);
+    r.panel.run_command("interrupt build");
+    until(&mut r, "the key", |r| shown(r, "/interrupt"));
+    assert!(r.panel.busy() && !r.panel.cancelling, "the turn goes on untouched");
+    // Closing a terminal still asks, and its card is answered while the turn runs.
+    r.panel.run_command("stop review");
+    // The card is announced just before the question is stored.
+    until(&mut r, "the card", |r| r.panel.asking() && r.panel.engine.as_ref().unwrap().asks_beside());
+    assert!(!r.writes().iter().any(|w| w.starts_with("kill")), "nothing before the yes: {:?}", r.writes());
+    assert_eq!(r.panel.submit("sí"), Submit::Sent);
+    until(&mut r, "the stop", |r| r.writes().iter().any(|w| w == "kill a2"));
+    until(&mut r, "its outcome", |r| shown(r, "Confirmación"));
+    assert!(r.panel.busy() && !r.panel.asking(), "the turn goes on, and no card is left open");
+    assert_eq!(r.calls(), 1, "none of it reached the model");
+    r.panel.escape();
+    settle(&mut r.panel);
+}
+
+/// What is typed while the desktop is open is for it, but «para» is Ctrl+X, which stops both.
+#[test]
+fn a_typed_stop_cuts_the_turn_while_the_desktop_is_open() {
+    let mut r = rig_held();
+    let aether = r.panel._backend.as_ref().unwrap().aether.clone();
+    assert_eq!(r.panel.submit("hola"), Submit::Sent);
+    until(&mut r, "the turn reached the model", |r| r.calls() == 1);
+    aether::pilot::at_work(&aether, "ordena mis notas", &[]);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    settle(&mut r.panel);
+    until(&mut r, "the desktop stops too", |_| !aether.pilot_working());
+
+    // Open to talk to it, and with nothing of its own to stop.
+    assert_eq!(r.panel.submit("hola otra vez"), Submit::Sent);
+    until(&mut r, "the next turn reached the model", |r| r.calls() == 2);
+    assert!(aether.pilot_command("on").unwrap().contains("es para el escritorio"));
+    // What it asks comes first: there «para» is the «no».
+    let asked = aether::pilot::asks(&aether);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    assert!(!asked.join().unwrap() && r.panel.busy() && !r.panel.cancelling);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    settle(&mut r.panel);
+    aether.pilot_command("off");
+}
+
+#[test]
+fn the_choice_of_a_launch_closes_the_card_of_a_command_typed_beside_the_turn() {
+    use crate::tui::{chat::Card, keys::Question};
+    let answer = Arc::new(Mutex::new(None));
+    let dictated = answer.clone();
+    let mut r = rig_of(move |calls| Arc::new(Dictated(calls, dictated.clone())));
+    assert_eq!(r.panel.submit("hazlo"), Submit::Sent);
+    until(&mut r, "the turn reached the model", |r| r.calls() == 1);
+    r.panel.run_command("stop review");
+    until(&mut r, "the card", |r| r.panel.asking() && r.panel.engine.as_ref().unwrap().asks_beside());
+    let start = serde_json::json!({"tool": "start_agent", "args": {"program": "codex", "folder": r.folder(), "task": "mejora el menú"}});
+    *answer.lock().unwrap() = Some(serde_json::json!({"calls": [start]}).to_string());
+    settle(&mut r.panel);
+    assert!(r.panel.launch_selection().is_some(), "{:?}", r.entries());
+    assert_eq!((r.panel.question_keys(), r.panel.log().card(), r.panel.asking()), (Question::None, Card::Closed, false), "its «sí» would launch instead of closing");
+    assert!(r.writes().is_empty());
 }
 
 #[test]

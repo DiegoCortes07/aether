@@ -158,6 +158,7 @@ impl Aether {
     }
 
     pub(super) fn send_mission_question(&self, q: &Question) -> Result<String, String> {
+        let _typing = self.typing_to(&q.target.reference).map_err(|why| super::refusal::bare(&why).to_owned())?;
         self.mission_question_ready(q)?;
         if self.stop.load(Ordering::SeqCst) || self.read_only_host() { return Err("confirmación de la pregunta cancelada".into()); }
         let owner = q.target.owner.as_ref().expect("identified owner");

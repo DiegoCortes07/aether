@@ -55,11 +55,14 @@ const TOOLS: [&str; 37] = [
     super::github_ci::PR_TOOL,
     deliver::DELIVER, super::resolve::TOOL, super::resolve::STATUS, super::resolve::STOP, super::resolve::PROMPT,
 ];
+/// The ones that do not wait for a running turn: seeing the agents, writing to one, interrupting it and stopping it.
+const BESIDE: [&str; 4] = ["terminal_agents", "message_agent", "stop_agent", work::KEY];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;
 /// Candidates an ambiguous word lists.
 const CANDIDATES: usize = 8;
 const BUSY: &str = "AETHER sigue con un turno: espera a que termine o cancélalo con Ctrl+X";
+const CLOSED: &str = "Esa pregunta ya se cerró: no hice nada.";
 const NO_HOST: &str = "no hay conexión con las terminales de Radar: el host de terminales no está activo; ábrelo desde Radar y vuelve a intentarlo";
 
 /// What a command produced.
@@ -89,6 +92,45 @@ impl Aether {
         // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let _request = self.enter_request(None);
+        self.run_typed(call)
+    }
+
+    /// `run_direct` while a turn runs, without touching it: for the tools of `BESIDE`, in the interactive chat. Closing a
+    /// terminal still asks; that card is answered with `answer_beside` while the turn goes on, or like any other after it.
+    pub(crate) fn run_beside(&self, call: &Call) -> Result<Direct, String> {
+        if !self.direct_chat() || !BESIDE.contains(&call.tool.as_str()) { return Err(BUSY.to_owned()); }
+        let _beside = super::request_policy::run_beside();
+        self.run_typed(call)
+    }
+
+    /// The typed answer to the card a command left beside the turn. `Err`: what the chat says instead of an outcome.
+    pub(crate) fn answer_beside(&self, text: &str) -> Result<String, String> {
+        use super::protocol::{parse_answer, Answer};
+        use crate::assistant::policy::MAX_PHRASE;
+        let _beside = super::request_policy::run_beside();
+        let answer = parse_answer(text);
+        let mut slot = self.pending.lock().unwrap();
+        if !self.question_is_beside() || answer == Answer::Other { return Err(CLOSED.to_owned()); }
+        let Some(pending) = slot.take() else { return Err(CLOSED.to_owned()) };
+        if answer == Answer::Yes && !pending.danger().is_empty() {
+            let why = pending.danger().join("; ");
+            *slot = Some(pending);
+            return Err(format!("Esto es peligroso ({why}). Para autorizarlo escribe exactamente {MAX_PHRASE}; o «no» para cancelar."));
+        }
+        self.question_gone();
+        drop(slot);
+        if answer == Answer::No {
+            self.discard_prepared(&pending);
+            self.note_closed("el usuario dijo «no»", &pending);
+            return Ok("Cancelado. No hice nada.".to_owned());
+        }
+        self.note_closed("el usuario confirmó y se ejecutó", &pending);
+        let phrase = (!pending.danger().is_empty()).then_some(MAX_PHRASE);
+        let (mut ran, mut receipt) = (false, None);
+        Ok(self.run_pending_observed(pending, phrase, crate::collector::now_ms(), &mut ran, &mut receipt))
+    }
+
+    fn run_typed(&self, call: &Call) -> Result<Direct, String> {
         let mut call = call.clone();
         if call.tool != super::compute::auto::chat::TOOL {
             if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
@@ -140,6 +182,8 @@ impl Aether {
         };
         let direct = match outcome {
             // What a turn does with a question: say it (it is stored with the conversation, so the «sí» reads in context).
+            // Beside a turn the card says it alone: the conversation is the turn's now.
+            ToolOutcome::Ask(question) if super::request_policy::beside() => Direct::Asked(question),
             ToolOutcome::Ask(question) => Direct::Asked(self.finish(&question)),
             ToolOutcome::Result(text) => match super::refusal::why(&text) {
                 Some(why) => Direct::Refused(why.to_owned()),

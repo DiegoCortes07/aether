@@ -494,6 +494,8 @@ pub(super) struct PlanStep {
     waits: Option<Arc<Waits>>,
     /// The model wrote it in its own list of what is left, and it was not read in the user's words.
     listed: Option<Listed>,
+    /// The user typed something more after asking for it, which may take it back (`PlanTracker::amend`).
+    amended: bool,
 }
 
 /// When the model listed a step. Its list leaves out what it is calling, so coming next does not make a step the call.
@@ -528,7 +530,7 @@ impl PartialEq for Waits { fn eq(&self, other: &Self) -> bool { std::ptr::eq(sel
 impl Eq for Waits {}
 
 impl PlanStep {
-    fn of(text: String, kind: StepKind, agents: Option<Asked>) -> Self { Self { text, kind, agents, latent: false, was: None, waits: None, listed: None } }
+    fn of(text: String, kind: StepKind, agents: Option<Asked>) -> Self { Self { text, kind, agents, latent: false, was: None, waits: None, listed: None, amended: false } }
 
     /// A call that was never answered, for the model to make again.
     fn again(call: &Call) -> Self {
@@ -1051,9 +1053,13 @@ impl PlanTracker {
         // The user's own count stands when the model lists less than what is left of it.
         let left: usize = self.steps.iter().map(PlanStep::left).sum();
         let short = declared.len() < left && !declared.iter().any(|s| s.several().is_some());
-        if short && self.steps.iter().any(|s| s.several().is_some()) { return; }
+        if short && self.steps.iter().any(|s| s.several().is_some() && !s.amended) { return; }
         self.steps = declared;
     }
+
+    /// What the user typed during the turn («solo ese, los otros ya no») may take back what was left. Only the model can
+    /// tell: it is asked instead of pushed on (`steps_seed`), and what it says then is the last word.
+    pub(super) fn amend(&mut self) { self.steps.iter_mut().chain(&mut self.asleep).for_each(|s| s.amended = true); }
 
     /// The list came in `message` of the turn, or nobody knows in which one when the engine does not say.
     pub(super) fn written_in(&mut self, message: Option<usize>) {
@@ -1077,6 +1083,12 @@ impl PlanTracker {
     pub(super) fn steps(&self) -> &[PlanStep] { &self.steps }
 
     pub(super) fn labels(&self) -> Vec<String> { self.shown().map(PlanStep::label).collect() }
+
+    /// What the answer that ends the turn has to name as left. Of what the user may have taken back, only when the answer
+    /// itself tells nothing (`unsaid`, see `says_nothing`).
+    pub(super) fn pending_labels(&self, unsaid: bool) -> Vec<String> { self.left_by(unsaid).map(PlanStep::label).collect() }
+
+    fn left_by(&self, unsaid: bool) -> impl Iterator<Item = &PlanStep> { self.shown().filter(move |s| unsaid || !s.amended) }
 
     /// A prose/answer step explicitly requested BEFORE a subsequent action step («dime X, y luego crea un agente»).
     pub(super) fn preceding_reply(&self) -> Option<&PlanStep> {
@@ -1239,12 +1251,12 @@ impl PlanTracker {
     pub(super) fn agents_left(&self) -> usize { self.shown().map(PlanStep::owed).sum() }
 
     /// The steps they belong to, for the user.
-    pub(super) fn owed_labels(&self) -> Vec<String> { self.shown().filter(|s| s.owed() > 0).map(PlanStep::label).collect() }
+    pub(super) fn owed_labels(&self, unsaid: bool) -> Vec<String> { self.left_by(unsaid).filter(|s| s.owed() > 0).map(PlanStep::label).collect() }
 
     /// The same, with every other order that had no call.
-    pub(super) fn undone_labels(&self) -> Vec<String> {
+    pub(super) fn undone_labels(&self, unsaid: bool) -> Vec<String> {
         let ordered = |s: &PlanStep| s.kind == StepKind::Action && s.several().is_none() && (s.agents.is_some() || is_action_imperative(&s.text));
-        self.shown().filter(|s| s.owed() > 0 || ordered(s)).map(PlanStep::label).collect()
+        self.left_by(unsaid).filter(|s| s.owed() > 0 || ordered(s)).map(PlanStep::label).collect()
     }
 
     /// How many more launches the user's own words justify.
@@ -1348,8 +1360,14 @@ fn bounded_labels(items: impl IntoIterator<Item = String>, limit: usize) -> Vec<
     labels
 }
 
+/// Whether the user may have taken back some of what is left (`PlanTracker::amend`).
+pub(super) fn amended(steps: &[PlanStep]) -> bool { steps.iter().any(|s| s.shown() && s.amended) }
+
 pub(super) fn steps_seed(steps: &[PlanStep]) -> String {
     let texts: Vec<String> = steps.iter().filter(|s| s.shown()).map(PlanStep::full).collect();
+    if amended(steps) {
+        return format!("[AETHER] De la petición del usuario queda sin hacer: {}. Después de pedirlo escribió algo más. Si con eso ya no lo quiere, o pidió parar, no lo hagas y di en tu respuesta, en una frase, qué queda sin hacer. Si lo sigue queriendo, hazlo ahora, en orden y sin repetir lo hecho; si faltan varios agentes, con todas sus llamadas en esta misma respuesta.\n", texts.join("; "));
+    }
     let each = if steps.iter().any(|s| s.several().is_some()) { SEVERAL_SEED } else { "" };
     // In doubt a step stays in the model's list, so what just ended may be one of them.
     let done = if steps.iter().any(|s| s.listed.is_some()) { " Si alguna ya quedó hecha con lo anterior, sáltala." } else { "" };
@@ -1646,6 +1664,13 @@ pub(super) fn is_substantive_pre_ask_answer(text: &str) -> bool {
         }
     }
     true
+}
+
+/// «Listo.», «Ya quedó todo.», «Voy a lanzar los que faltan.»: an answer that does not tell what was left undone.
+pub(super) fn says_nothing(answer: &str) -> bool {
+    const NODS: &str = "listo lista ya quedo quedaron esta estan hecho hecha hechos ok okay vale dale perfecto claro genial bien si todo todos de acuerdo entendido terminado terminada termine gracias done ready all good sure got it is finished everything";
+    answer.split(['.', '!', ';', '\n']).all(|sentence| super::announces_launch(sentence) || super::announces_work(sentence)
+        || super::context::work_state::fold(sentence).split(|c: char| !c.is_alphanumeric()).all(|word| word.is_empty() || NODS.split(' ').any(|nod| nod == word)))
 }
 
 #[derive(Clone)]
@@ -2001,17 +2026,18 @@ impl Aether {
     }
 
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
-    /// held is noted for the model instead.
+    /// held is noted for the model instead. The card of a command typed beside the turn is none of it: its yes starts
+    /// nothing else.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
+        let question = self.question_identity().filter(|_| !self.question_is_beside());
         // The user's own words say what they are after; around them a turn may carry some of AETHER's (`Answered::brief`).
         let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&questionnaire::chosen(&b.request)); b.listed.clear(); b });
         let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished() || b.means) else {
             // A launch of the batch that did not start stays in sight while one of its questions is open.
-            let asking = self.question_identity().is_some();
-            self.publish_tasks(if asking { self.with_unlaunched(Vec::new()) } else { Vec::new() });
+            self.publish_tasks(if question.is_some() { self.with_unlaunched(Vec::new()) } else { Vec::new() });
             return;
         };
-        match self.question_identity() {
+        match question {
             Some(question) => {
                 backlog.question = question;
                 if backlog.images.is_empty() {
@@ -2162,8 +2188,9 @@ impl Aether {
     pub(super) fn resume_backlog(&self, mut backlog: Backlog, resume: Resume) -> String {
         let Resume { head, head_spoken, ran, expired, yes, evidence, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
         let say_head = || if !head_spoken { self.speak_turn(&head, true, save_transcript); };
-        // A question the answered task opened itself (the delegation after a failed check) is the one open now.
-        if self.pending.lock().unwrap().is_some() {
+        // A question the answered task opened itself (the delegation after a failed check) is the one open now. The card of
+        // a command typed beside the turn is not: nothing waits behind it.
+        if self.pending.lock().unwrap().is_some() && !self.question_is_beside() {
             self.keep_backlog(Some(backlog));
             say_head();
             return head;

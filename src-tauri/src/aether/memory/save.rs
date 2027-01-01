@@ -21,7 +21,7 @@ impl Aether {
         let Some(client) = self.memory_client.lock().unwrap().clone() else { return self.refuse("memory_save", NO_CLIENT) };
         // Keep the existing question intact. Freeze both the approved bytes and transport identity.
         let mut slot = self.pending.lock().unwrap();
-        if slot.is_some() { return self.refuse("memory_save", "Hay otra confirmación pendiente; resuélvela primero."); }
+        if slot.is_some() && !self.question_is_beside() { return self.refuse("memory_save", "Hay otra confirmación pendiente; resuélvela primero."); }
         if self.stop.load(std::sync::atomic::Ordering::SeqCst) { return self.refuse("memory_save", "Guardado cancelado."); }
         let op = Op::MemorySave { request, client };
         if self.direct_chat() {

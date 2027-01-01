@@ -14,8 +14,9 @@ use super::{clean, is_network_path, norm, redact, AssistantError};
 use crate::persistence::{AuditEntry, AutonomySettings, Memory};
 use crate::terminal::protocol::{ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError, PROGRAM_TEST_SHELL};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 pub const TOKEN_TTL_MS: u64 = 60_000;
 pub const MAX_PAYLOAD_CHARS: usize = 2_000;
@@ -518,6 +519,23 @@ pub struct Registry {
     pending: Mutex<HashMap<String, Stored>>,
     /// (when, was it a kill) of the actions that ran without a click, newest last.
     auto_times: Mutex<Vec<(u64, bool)>>,
+    /// The terminals a message is being typed into (`typing`).
+    typed_into: Mutex<HashSet<String>>,
+    typed: Condvar,
+}
+
+/// How long a message waits for another one that is going into the same terminal. One takes a few seconds: its echo, its
+/// Enter and, in Codex, its receipt.
+const TYPING_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// The right to type a message into one terminal, kept until its Enter is in. Two at once would go as one.
+pub(crate) struct Typing<'a> { registry: &'a Registry, reference: String }
+
+impl Drop for Typing<'_> {
+    fn drop(&mut self) {
+        self.registry.typed_into.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.reference);
+        self.registry.typed.notify_all();
+    }
 }
 
 pub const AUTO_WINDOW_MS: u64 = 5 * 60_000;
@@ -684,6 +702,15 @@ impl Plan {
 
 impl Registry {
     pub fn new() -> Self { Self::default() }
+
+    /// `None`: another message is still going into the terminal `reference` (`t-…`). Nobody waits for any other terminal.
+    pub(crate) fn typing(&self, reference: &str) -> Option<Typing<'_>> {
+        let busy = self.typed_into.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut busy, waited) = self.typed.wait_timeout_while(busy, TYPING_WAIT, |busy| busy.contains(reference)).unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() { return None; }
+        busy.insert(reference.to_owned());
+        Some(Typing { registry: self, reference: reference.to_owned() })
+    }
 
     /// An interrupted mission may only get a confirmation for the exact, already-ended
     /// session we inspected. A new session or a restart that would kill a process is not recovery.

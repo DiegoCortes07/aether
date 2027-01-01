@@ -46,7 +46,7 @@ Una acción larga muestra además **sus partes**, cada una cuando empieza. Al la
 ```
 
 - Una búsqueda en la web dice qué busca y con quién. Si el proveedor lo informa, también cuántos resultados llegaron: `Claude Code resume 8 resultados`.
-- Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta.
+- Un mensaje a varios agentes, o su cierre, dice a cuál le toca: `Escribiendo a Codex en web · 2 de 5`. El resultado de cada uno está en la respuesta. Si detienes el turno a la mitad, los que faltaban quedan como estaban.
 - Antes de integrar una misión, dice qué motor revisa sus cambios: `Claude revisa los cambios de «parser»`.
 - Integrar worktrees y publicar ramas siguen **en segundo plano** después de tu «sí». Tienen su propia franja con el paso en que van, como `Subiendo menu-accesible · 1/2`, y su resultado queda en el chat. Desde ahí [el modelo sigue solo](aether-chat-processes.md#cuando-algo-termina-el-modelo-sigue-solo), sin que escribas.
 
@@ -133,8 +133,8 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 |---|---|---|
 | `/agents` | `/agents` | Lista las sesiones del host de terminales. |
 | `/tail` | `/tail <agente> [n]` | Muestra las últimas líneas; predeterminado 20, máximo 60. |
-| `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente; pide confirmación. Comprueba el agente y el texto antes de enviar. |
-| `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. |
+| `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente y pulsa Enter. Si esa terminal muestra una pregunta o un permiso suyo, no escribe nada y te lo dice: respóndelo primero con `/open`, `/approve` o `/deny`. |
+| `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. Como `/agents`, `/send` e `/interrupt`, funciona también mientras AETHER trabaja. |
 | `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
 | `/open` | `/open <agente>` | Abre la terminal de un agente. Solo, lista también los que ocultaste (por ejemplo, con `/clear`): elegir uno lo devuelve al radar y abre su terminal. **más ocultos** lleva a los que no tienen terminal. |
 | `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |
@@ -147,7 +147,7 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | `/approve` | `/approve <agente>` | Responde sí al permiso que solicita un agente (la tarjeta también acepta **Enter**); pide confirmación. |
 | `/deny` | `/deny <agente>` | Rechaza el permiso pendiente (la tarjeta también acepta **Esc**); pide confirmación. |
 | `/deliver` | `/deliver <misión>` | Reintenta escribir la tarea aprobada si no llegó a escribirse; pide confirmación. No aprueba una tarea nueva. |
-| `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente; pide confirmación. |
+| `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente (pulsa Esc en su terminal). Funciona también mientras AETHER trabaja. |
 | `/restart` | `/restart <agente>` | Reinicia el agente en su carpeta y reanuda su sesión enlazada cuando el host lo permite; pide confirmación. Para recuperar una misión interrumpida debe seguir siendo la misma sesión. |
 | `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
 | `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
@@ -203,7 +203,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/edits` | `/edits on` o `/edits off` | Controla las [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) (crear, editar, borrar o renombrar hasta 40 archivos por petición, que `/undo` devuelve) y los comandos locales. En el chat de terminal ya puedes pedirlos sin activar nada si no guardaste ajustes. `on` activa también el interruptor maestro; `off` no lo apaga. |
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
 | `/triage` | `/triage [off o auto o <motor> [modelo]]` | Configura el triaje auxiliar de seguimiento en segundo plano (solo APIs directas sin herramientas o `local`; `off` por defecto, nunca lanza agentes CLI). Véase [despacho](aether-dispatch.md#seguimiento-autónomo-en-5-niveles-conflictos-compute-y-triage). |
-| `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
+| `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la apaga y detiene lo que esté en marcha. El alcance de proyecto debe ser explícito si se usa la opción. |
 | `/budget` | `/budget`, `/budget set <ámbito> <valor>` o `/budget clear <ámbito>` | Muestra el consumo de 24 horas y 7 días o cambia los [topes de gasto y de tokens](#presupuestos-y-avisos). |
 | `/benchmarks` | `/benchmarks [modelos o agentes o proveedores] [24h o 7d o 30d o todo] [filtro]` | Compara rapidez, coste, tokens y detalle de las respuestas medidas del chat y de los agentes. Véase [benchmarks](aether-benchmarks.md). |
 | `/computer` | `/computer [on [30m] o off o pausa o sigue o para o motor [alias] o connect <agente> o <tarea>]` | En Windows 11, Aether usa tu ratón y tu teclado [en tiempo real](aether-desktop.md). También basta pedirlo en el chat con tus palabras y confirmar la tarjeta. Dos palabras o más tras el comando son una tarea. **Esc** dos veces la detiene y **Ctrl+Alt+Shift+Backspace** cierra el control. |

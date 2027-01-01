@@ -127,7 +127,7 @@ pub(crate) const COMMANDS: [Command; 90] = [
     Command { name: "tools", usage: "/tools [disponibles]", about: "uso del turno con ediciones activas; /tools disponibles muestra el catálogo", takes_args: true },
     Command { name: "edits", usage: "/edits on|off", about: "crear, editar y ejecutar; ediciones activadas por defecto en chat local sin ajustes", takes_args: true },
     Command { name: "synthesis", usage: "/synthesis [on|off]", about: "síntesis con IA de la memoria: estado; on la activa (gasta cuota), off la apaga", takes_args: true },
-    Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
+    Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga y detiene lo que corre", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
     // After `budget`, so `/b` still completes to `/budget`.
     Command { name: "benchmarks", usage: "/benchmarks [agentes|…] [7d] [filtro]", about: "compara rapidez, coste, tokens y detalle de las respuestas (24h, 7d, 30d o todo)", takes_args: true },

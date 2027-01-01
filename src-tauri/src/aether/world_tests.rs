@@ -6,7 +6,7 @@ const T0: u64 = 1_800_000_000_000;
 const NOW: u64 = T0 + 600_000;
 
 fn input<'a>(events: &'a [AgentEvent]) -> WorldInput<'a> {
-    WorldInput { events, terminals: &[], programs: &[], alerts: &[], settings: AutonomySettings::default(), roots: &[], audit: &[], memory: &[], quota: "", now: NOW }
+    WorldInput { events, terminals: &[], programs: &[], alerts: &[], settings: AutonomySettings::default(), freedom: None, roots: &[], audit: &[], memory: &[], quota: "", now: NOW }
 }
 
 fn ev(session: &str, ts: u64, kind: Kind) -> AgentEvent {

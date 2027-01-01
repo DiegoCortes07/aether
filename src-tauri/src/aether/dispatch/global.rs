@@ -6,9 +6,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::aether::protocol::Call;
+use crate::aether::refusal::{bare, Because};
 use crate::aether::stages::Stage;
 use crate::aether::{Aether, ConfirmPart, Op, ToolOutcome, PROMPT_CHARS};
-use crate::assistant::actions::{clean_message, launch, targets, Target, Terminals, ACTION_WRITE};
+use crate::assistant::actions::{clean_message, launch, targets, Target, Terminals, Typing, ACTION_WRITE};
 use crate::assistant::policy::{self, Danger};
 use crate::assistant::{clean, redact, session_rows, waiting_sessions};
 use crate::terminal::protocol::{ExpectedOwner, SessionInfo};
@@ -235,7 +236,54 @@ fn waiting_reason(
     crate::aether::looks_like_question(&shown).then(|| "esperando permiso o pregunta en pantalla".into())
 }
 
+/// The prompt of its own `session` shows now, that a text and its Enter would answer. What it only wrote in its chat is not
+/// one: its input is free, and a message to one agent is often the answer to that.
+fn own_prompt(session: &SessionInfo, owner: Option<&ExpectedOwner>, waiting_perm: &[String], term: &dyn Terminals) -> Option<String> {
+    use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
+    if owner.is_some_and(|o| waiting_perm.contains(&o.session_id)) { return Some("espera un permiso".into()); }
+    let shown = crate::aether::screen_prompt::shown_now(term, session);
+    let input = crate::aether::first_task::current_input(&session.program, &shown);
+    if let Some(question) = crate::aether::screen_prompt::question(input) { return Some(format!("pregunta «{}»", clean(&question, 120))); }
+    if let Some(prompt) = crate::aether::live_wait::detect(&session.program, &shown) { return Some(format!("espera {}", prompt.need.label())); }
+    // Only where the input is told apart from the chat above it: elsewhere these words are also an agent's own prose.
+    (matches!(session.program.as_str(), PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_AGY) && crate::aether::looks_like_question(input))
+        .then(|| "muestra una pregunta en pantalla".into())
+}
+
 impl Aether {
+    /// The turn to type a message into the agent `reference` (`t-…`), kept until its Enter: what the user types beside the
+    /// turn and what the turn writes never meet in one input. `Err`: why nothing may be typed now.
+    pub(in crate::aether) fn typing_to(&self, reference: &str) -> Result<Typing<'_>, String> {
+        let typing = self.assistant.typing(reference)
+            .ok_or_else(|| Because::State.says(&format!("todavía estoy escribiendo otro mensaje en {reference}; no escribí este. Vuelve a enviarlo en unos segundos")))?;
+        // The user may have stopped the turn while it waited.
+        if self.cut_short() { return Err(Because::State.says("detuviste el turno antes de enviarlo")); }
+        Ok(typing)
+    }
+
+    /// The user stopped the turn that does this. A command they typed beside a turn is none of it.
+    fn cut_short(&self) -> bool {
+        self.direct_chat() && !crate::aether::request_policy::beside() && self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `typing_to` one agent, which shows no prompt of its own now.
+    pub(in crate::aether) fn may_type(&self, reference: &str) -> Result<Typing<'_>, String> {
+        let typing = self.typing_to(reference)?;
+        match self.prompt_in_the_way(reference) { Some(why) => Err(why), None => Ok(typing) }
+    }
+
+    /// Why nothing may be typed now into the agent `reference` (`t-…`): it shows a prompt of its own. Read just before writing.
+    fn prompt_in_the_way(&self, reference: &str) -> Option<String> {
+        let term = self.assistant.terminals()?;
+        let list = term.list().ok()?;
+        let session = list.iter().find(|s| reference.strip_prefix("t-") == Some(s.id.as_str()) && s.alive)?;
+        let target = targets(std::slice::from_ref(session)).into_iter().next();
+        let why = own_prompt(session, target.as_ref().and_then(|t| t.owner.as_ref()), &waiting_sessions(&self.assistant.events_arc()), &*term)?;
+        Some(Because::State.says(&format!(
+            "{} {why}; no escribí nada, porque mi texto lo contestaría. Respóndelo en su terminal (/open {reference}), o con /approve o /deny si es un permiso, y vuelvo a enviarlo",
+            target_label(session, target.as_ref()))))
+    }
+
     pub(in crate::aether) fn plan_global_message(&self, call: &Call, scope: TargetScope, typed: bool) -> ToolOutcome {
         let payload = clean_message(&call.text("text"));
         if payload.is_empty() {
@@ -438,6 +486,10 @@ impl Aether {
         let mut awaited = 0;
 
         for (i, planned) in op.recipients.iter().enumerate() {
+            if self.cut_short() {
+                skipped.push((planned.label.clone(), "detuviste el turno antes".into()));
+                continue;
+            }
             let current_session = list.iter().find(|s| s.id == planned.hosted_id);
             // By its program and its folder, which is how the user tells them apart; its terminal is in the report.
             let turn = |stops| self.stage(Stage::Agent {
@@ -463,6 +515,10 @@ impl Aether {
                         failed.push((planned.label.clone(), "la terminal ya no pertenece a ese agente; no se envió nada".into()));
                         continue;
                     }
+                    let _typing = match self.typing_to(&target.reference) {
+                        Ok(typing) => typing,
+                        Err(why) => { skipped.push((planned.label.clone(), bare(&why).to_owned())); continue; }
+                    };
                     if !*include_waiting {
                         let events = self.assistant.events();
                         let waiting_perm = waiting_sessions(&events);

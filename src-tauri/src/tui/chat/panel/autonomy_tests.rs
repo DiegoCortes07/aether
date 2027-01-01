@@ -9,6 +9,7 @@ use std::sync::Mutex;
 struct Mem {
     memory: Option<Arc<Memory>>,
     said: Mutex<Vec<String>>,
+    stops: Mutex<usize>,
 }
 
 impl Engine for Mem {
@@ -17,13 +18,14 @@ impl Engine for Mem {
         Ok(())
     }
     fn cancel(&self) {}
+    fn stop_everything(&self, _: bool) -> Option<String> { *self.stops.lock().unwrap() += 1; Some("Detenido: p1 · npm run dev.".into()) }
     fn live_memory(&self) -> Option<Arc<Memory>> { self.memory.clone() }
     fn session_folder(&self, row: &str) -> Option<String> { (row == "s1").then(|| "C:/work/proj/sub".to_owned()) }
 }
 
 fn setup() -> (Arc<Mem>, Arc<Memory>, Panel) {
     let memory = Arc::new(Memory::open_in_memory().unwrap());
-    let engine = Arc::new(Mem { memory: Some(memory.clone()), said: Mutex::default() });
+    let engine = Arc::new(Mem { memory: Some(memory.clone()), said: Mutex::default(), stops: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(engine.clone(), rx);
     (engine, memory, panel)
@@ -53,7 +55,11 @@ fn bare_autonomy_shows_global_and_project_tables_with_limits_and_the_hard_ceilin
     for flag in FLAGS {
         assert!(body.contains(flag), "{flag}: {body}");
     }
-    assert!(body.contains("strict"), "{body}");
+    assert!(body.contains("Todavía no guardaste ningún ajuste"), "{body}");
+    for (name, on) in [("enabled", true), ("edits", true), ("auto_kill", false)] {
+        let row = body.lines().find(|l| l.starts_with(name)).unwrap();
+        assert_eq!(row.matches("sí").count(), if on { 2 } else { 0 }, "what the chat starts with, global and effective: {row}");
+    }
     assert!(body.contains("create_project: máx. 5 cada 5 min"), "{body}");
     assert!(body.contains("acciones automáticas: máx. 6 cada 5 min (paradas: máx. 3)"), "{body}");
     assert!(body.contains("cerrar o eliminar terminales") && body.contains("reiniciar agentes activos"), "{body}");
@@ -65,7 +71,7 @@ fn bare_autonomy_shows_global_and_project_tables_with_limits_and_the_hard_ceilin
     panel.run_command_scoped("autonomy", Some("s1"));
     let body = last_output(&panel);
     assert!(body.contains("C:/work/proj/sub"), "{body}");
-    assert!(body.contains("dev") && body.contains("custom"), "{body}");
+    assert!(body.contains("dev") && body.contains("custom") && !body.contains("Todavía no guardaste"), "{body}");
     let kill = body.lines().find(|l| l.starts_with("auto_kill")).unwrap();
     assert!(kill.contains("no") && kill.contains("sí"), "global off, project on: {kill}");
     let spawn = body.lines().find(|l| l.starts_with("auto_spawn")).unwrap();
@@ -87,7 +93,7 @@ fn a_typed_preset_applies_and_audits_before_and_after_without_a_second_yes() {
     let (engine, memory, mut panel) = setup();
     panel.run_command("autonomy preset dev");
     let change = last_output(&panel);
-    assert!(change.contains("strict") && change.contains("dev") && change.contains("→"), "{change}");
+    assert!(change.contains("custom → dev") && !change.contains("edits:"), "the chat could already edit: {change}");
     assert_eq!(memory.settings(), dev());
     assert_eq!(audits(&memory), 1);
     let row = memory.audit_list(5).into_iter().find(|e| e.action_kind == "autonomy_settings").unwrap();
@@ -135,10 +141,14 @@ fn preset_with_unknown_name_or_custom_is_usage_and_asks_nothing() {
 #[test]
 fn preset_that_changes_nothing_says_so_and_writes_nothing() {
     let (_, memory, mut panel) = setup();
+    assert!(memory.local_chat_edits(None));
+    panel.run_command("autonomy preset strict");
+    assert!(!memory.local_chat_edits(None), "the first one closes what the chat allowed with nothing saved");
+    assert_eq!(audits(&memory), 1);
     panel.run_command("autonomy preset strict");
     assert!(panel.note().unwrap().contains("ya"), "{:?}", panel.note());
     panel.submit("sí");
-    assert_eq!(audits(&memory), 0);
+    assert_eq!(audits(&memory), 1);
 }
 
 #[test]
@@ -146,12 +156,46 @@ fn set_flips_one_switch_immediately_and_audits() {
     let (_, memory, mut panel) = setup();
     panel.run_command("autonomy set auto_kill on");
     assert!(memory.settings().auto_kill);
-    assert!(!memory.settings().enabled, "only the named switch moved");
+    assert!(memory.local_chat_edits(None), "the first switch ever saved takes away nothing the chat allowed");
     assert_eq!(audits(&memory), 1);
     assert!(panel.note().unwrap().contains("auto_kill"), "{:?}", panel.note());
     panel.run_command("autonomy set auto_kill off");
     assert!(!memory.settings().auto_kill);
     assert_eq!(audits(&memory), 2);
+}
+
+#[test]
+fn a_switch_turned_on_keeps_what_was_saved_off_and_a_project_starts_like_the_chat() {
+    let (_, memory, mut panel) = setup();
+    panel.run_command("autonomy set auto_spawn on --project C:/work/proj");
+    let stored = memory.autonomy_override("C:/work/proj").unwrap().unwrap().flags;
+    assert!(stored.enabled && stored.edits && stored.auto_spawn, "{stored:?}");
+    assert!(!panel.note().unwrap().contains("maestro global está apagado"), "{:?}", panel.note());
+    let off = AutonomySettings::default();
+    memory.set_autonomy(&Scope::Global, off, "test", 1).unwrap();
+    panel.run_command("autonomy set auto_spawn on");
+    assert_eq!(memory.settings(), AutonomySettings { auto_spawn: true, ..off }, "a saved no stays a no");
+}
+
+#[test]
+fn autonomy_and_status_say_the_same_lines_about_the_chat() {
+    struct Free(Arc<Memory>);
+    impl Engine for Free {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn cancel(&self) {}
+        fn live_memory(&self) -> Option<Arc<Memory>> { Some(self.0.clone()) }
+        fn freedom(&self, _: Option<&str>, _: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { Some("No edito: las ediciones están apagadas.".into()) }
+    }
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Free(Arc::new(Memory::open_in_memory().unwrap()))), rx);
+    for command in ["autonomy", "status"] {
+        panel.run_command(command);
+        let body = last_output(&panel);
+        assert!(body.contains("No edito: las ediciones están apagadas."), "{command}: {body}");
+        assert!(!body.contains("En el chat, tu pedido basta"), "one answer, not two: {body}");
+    }
+    panel.run_command("autonomy set auto_spawn on");
+    assert!(panel.note().unwrap().contains("En este chat no cambia nada"), "{:?}", panel.note());
 }
 
 #[test]
@@ -197,8 +241,8 @@ fn set_with_a_relative_project_is_refused_and_leaves_nothing() {
 }
 
 #[test]
-fn stop_closes_the_master_switch_and_clears_overrides_without_asking() {
-    let (_, memory, mut panel) = setup();
+fn stop_closes_the_master_switch_clears_overrides_and_stops_what_runs_without_asking() {
+    let (engine, memory, mut panel) = setup();
     memory.set_autonomy(&Scope::Global, dev(), "test", 1).unwrap();
     memory.set_autonomy(&project_scope(), dev(), "test", 2).unwrap();
     memory.set_autonomy(&Scope::Project("C:/other".into()), dev(), "test", 3).unwrap();
@@ -209,6 +253,13 @@ fn stop_closes_the_master_switch_and_clears_overrides_without_asking() {
     let note = panel.note().unwrap();
     assert!(note.contains("2 anulaciones de proyecto") && note.contains("apagada"), "{note}");
     assert_eq!(audits(&memory), 4);
+    for _ in 0..200 {
+        panel.poll();
+        if !panel.halting() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(*engine.stops.lock().unwrap(), 1);
+    assert!(last_output(&panel).contains("npm run dev"), "and it says what it stopped");
 }
 
 #[test]
@@ -223,7 +274,7 @@ fn stop_disables_a_just_applied_preset_without_waiting() {
 
 #[test]
 fn without_a_memory_every_subcommand_says_so() {
-    let engine = Arc::new(Mem { memory: None, said: Mutex::default() });
+    let engine = Arc::new(Mem { memory: None, said: Mutex::default(), stops: Mutex::default() });
     let (_tx, rx) = channel();
     let mut panel = Panel::new(engine, rx);
     for arg in ["", "preset dev", "set auto_kill on", "stop"] {

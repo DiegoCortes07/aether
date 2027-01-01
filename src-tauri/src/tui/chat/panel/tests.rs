@@ -41,9 +41,29 @@ struct Fake {
     voiced: Mutex<Vec<String>>,
     integration: Mutex<Option<Vec<aether::agent_integration::Step>>>,
     view_clarifications: Mutex<Vec<bool>>,
+    /// Every «para todo», with whether a turn ran.
+    stops: Mutex<Vec<bool>>,
+    /// The lines the running turn may read, until a test takes them as that turn would.
+    offers: Mutex<Vec<(u64, String)>>,
 }
 
 impl Engine for Fake {
+    fn steer(&self, text: &str) -> Option<u64> {
+        let mut offers = self.offers.lock().unwrap();
+        let id = offers.last().map_or(0, |(id, _)| *id) + 1;
+        offers.push((id, text.to_owned()));
+        Some(id)
+    }
+    fn unsteer(&self, id: u64) -> bool {
+        let mut offers = self.offers.lock().unwrap();
+        let before = offers.len();
+        offers.retain(|(offered, _)| *offered != id);
+        offers.len() < before
+    }
+    fn stop_everything(&self, turn: bool) -> Option<String> {
+        self.stops.lock().unwrap().push(turn);
+        Some("Detenido: p1 · npm run dev.".into())
+    }
     fn alternative(&self, answer: &str) -> Result<(String, String), String> {
         Ok((format!("Versión: {answer}"), "fixture".into()))
     }
@@ -116,7 +136,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -357,7 +377,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -442,6 +462,196 @@ fn cancelling_the_turn_keeps_the_queue_and_its_next_message_goes_as_a_turn_that_
     wait_idle(&mut panel);
     assert_eq!(said(&fake), ["uno", "dos", "tres"]);
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_typed_stop_word_cuts_the_running_turn_at_once_and_a_longer_sentence_only_waits() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("uno");
+    assert_eq!(panel.submit("para el servidor"), Submit::Queued, "an order like any other");
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(panel.submit("¡Detén, por favor!"), Submit::Sent);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1, "like Ctrl+X");
+    assert!(texts(&panel).iter().any(|t| t.contains("Detén, por favor")), "the user sees their line: {:?}", texts(&panel));
+    assert_eq!(panel.queued(), ["para el servidor"], "what waited goes on waiting");
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    // «Para, …»: the turn stops and the whole line goes next.
+    assert_eq!(panel.submit("para, usa la otra rama"), Submit::Queued);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "para el servidor", "para, usa la otra rama"]);
+    assert!(fake.stops.lock().unwrap().is_empty(), "nothing else was stopped");
+}
+
+#[test]
+fn a_stop_word_with_no_turn_answers_the_card_or_is_a_message_like_any_other() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("para"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    assert_eq!(panel.submit("para"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["para", "para"]);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn para_todo_cuts_the_turn_empties_the_queue_and_shows_what_it_stopped() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("uno");
+    panel.submit("dos");
+    assert_eq!(panel.submit("para todo"), Submit::Sent);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1, "the turn is cut at once");
+    assert!(panel.queued().is_empty(), "nothing that waited starts after it");
+    // What is typed while it stops things goes once it ended.
+    assert_eq!(panel.submit("tres"), Submit::Queued);
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "tres"]);
+    assert_eq!(*fake.stops.lock().unwrap(), [true]);
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Output { title, body } if title == "Parar todo" && body.contains("npm run dev"))), "{:?}", texts(&panel));
+    // Also with nothing running, over an open card, which closes.
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    panel.submit("Parar todo");
+    wait_until(&mut panel, || fake.stops.lock().unwrap().len() == 2);
+    assert_eq!(*fake.stops.lock().unwrap(), [true, false]);
+    assert_eq!(said(&fake).len(), 2, "never a message for the model");
+}
+
+/// An engine whose «para todo» lasts until the test lets it end, and with it the turn it cuts.
+struct SlowStop { gate: Mutex<Receiver<()>>, ended: AtomicBool }
+
+impl Engine for SlowStop {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        let start = Instant::now();
+        while !self.ended.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
+        Ok(())
+    }
+    fn cancel(&self) {}
+    fn stop_everything(&self, _: bool) -> Option<String> {
+        let _ = self.gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        self.ended.store(true, Ordering::SeqCst);
+        Some("Detenido: p1 · npm run dev.".into())
+    }
+}
+
+fn slow_stop() -> (Arc<SlowStop>, Sender<()>, Panel) {
+    let (let_go, gate) = channel();
+    let engine = Arc::new(SlowStop { gate: Mutex::new(gate), ended: AtomicBool::new(false) });
+    let (_events, rx) = channel();
+    (engine.clone(), let_go, Panel::new(engine, rx))
+}
+
+#[test]
+fn an_option_that_reads_like_para_todo_is_the_choice_and_stops_nothing() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Qué hago con los cambios?", &["Guardarlos", "Cancelar todo"]);
+    panel.poll();
+    assert_eq!(panel.submit("Cancelar todo"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((said(&fake), fake.stops.lock().unwrap().len()), (vec!["Cancelar todo".to_owned()], 0));
+    // Said when nothing offers it, it is the order.
+    panel.submit("Cancelar todo");
+    wait_until(&mut panel, || fake.stops.lock().unwrap().len() == 1);
+    assert_eq!(said(&fake).len(), 1);
+}
+
+#[test]
+fn nothing_typed_starts_while_para_todo_is_still_stopping_things() {
+    // Beside the turn it cuts, and with none.
+    for turn in [true, false] {
+        let (_, let_go, mut panel) = slow_stop();
+        if turn { assert_eq!(panel.submit("hola"), Submit::Sent); }
+        assert_eq!(panel.submit("para todo"), Submit::Sent);
+        panel.run_command("stop build");
+        assert_eq!((panel.note(), panel.busy()), (Some(STOPPING_NOTE), turn));
+        let_go.send(()).unwrap();
+        let start = Instant::now();
+        while panel.busy() || panel.halting() {
+            panel.poll();
+            assert!(start.elapsed() < Duration::from_secs(5), "it never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panel.run_command("stop build");
+        assert!(panel.busy(), "repeated, it runs like any other");
+    }
+}
+
+#[test]
+fn quitting_right_after_para_todo_lets_it_end_within_the_bound() {
+    let (engine, let_go, mut panel) = slow_stop();
+    panel.submit("para todo");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let_go.send(()).unwrap();
+    });
+    assert!(panel.shutdown(Duration::from_secs(5)));
+    assert!(engine.ended.load(Ordering::SeqCst), "it reached what lives outside this process");
+    release.join().unwrap();
+
+    let (_, _let_go, mut panel) = slow_stop();
+    panel.submit("para todo");
+    let start = Instant::now();
+    panel.shutdown(Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_line_the_turn_reads_leaves_the_queue_for_the_conversation_and_the_others_go_afterwards() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.events = Some(Box::new(move || rx.try_recv().map(PanelEvent::Console)));
+    let offers = |fake: &Fake| fake.offers.lock().unwrap().iter().map(|(_, text)| text.clone()).collect::<Vec<_>>();
+    panel.submit("uno");
+    assert_eq!(panel.submit("usa la otra rama"), Submit::Queued);
+    panel.submit("y los tests");
+    assert_eq!(offers(&fake), ["usa la otra rama", "y los tests"]);
+    assert_eq!(panel.unqueue_last().as_deref(), Some("y los tests"));
+    assert_eq!(offers(&fake), ["usa la otra rama"], "what is taken back is not read");
+    // The turn reads it: it cannot be taken back any more.
+    fake.offers.lock().unwrap().clear();
+    assert_eq!(panel.unqueue_last(), None);
+    assert_eq!(panel.note(), Some("Aether ya leyó ese mensaje."));
+    // An answer to a question is not offered, nor what comes behind it: they are read in order.
+    panel.submit("sí");
+    panel.submit("y ahora esto");
+    assert!(offers(&fake).is_empty());
+    tx.send(aether::ConsoleMessage::Steered(vec![1])).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.queued(), ["sí", "y ahora esto"]);
+    let shown: Vec<String> = panel.log().entries().filter_map(|e| match e { Entry::User(sent) => Some(sent.text.clone()), Entry::Notice(text) => Some(text.clone()), _ => None }).collect();
+    assert_eq!(shown, ["uno", "usa la otra rama", "Leído en este turno."]);
+    assert_eq!(said(&fake), ["uno"], "it was no turn of its own");
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "y ahora esto"]);
+    // `/undo` gets both lines back as the one message they are.
+    assert!(panel.log.drop_exchange("uno\n\nusa la otra rama"));
+    assert!(!panel.log().entries().any(|e| matches!(e, Entry::User(_))));
+}
+
+#[test]
+fn what_the_turn_did_not_read_goes_as_its_own_message() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    panel.submit("usa la otra rama");
+    // Under another row of the radar it is about something else.
+    assert_eq!(panel.submit_scoped("¿y este?", Some("s-2")), Submit::Queued);
+    panel.submit(&"x".repeat(2_001));
+    assert_eq!(fake.offers.lock().unwrap().len(), 1);
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert!(fake.offers.lock().unwrap().is_empty(), "the next turn does not read it twice");
+    assert_eq!(said(&fake), ["uno", "usa la otra rama"]);
+    assert_eq!(panel.queue_len(), 2);
 }
 
 #[test]

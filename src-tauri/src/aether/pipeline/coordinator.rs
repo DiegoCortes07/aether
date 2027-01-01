@@ -139,13 +139,15 @@ impl Aether {
     }
 
     /// «parar todo»: every running pipeline pauses (manual) and the pause is stored, so nothing is launched by it until
-    /// the user resumes. The caller holds `State::hold`.
-    pub(in crate::aether) fn pause_pipelines_for_stop(&self) {
-        let Some(memory) = self.assistant.memory() else { return };
-        let Ok(active) = memory.pipelines_active() else { return };
+    /// the user resumes. The caller holds `State::hold`. How many paused.
+    pub(in crate::aether) fn pause_pipelines_for_stop(&self) -> usize {
+        let Some(memory) = self.assistant.memory() else { return 0 };
+        let Ok(active) = memory.pipelines_active() else { return 0 };
+        let mut paused = 0;
         for mut p in active.into_iter().filter(|p| p.status == PipelineStatus::Running) {
-            if pl::pause_for(&mut p, "detenido por «parar todo»", pl::PauseCause::Manual).is_ok() { self.save(&memory, &p); }
+            if pl::pause_for(&mut p, "detenido por «parar todo»", pl::PauseCause::Manual).is_ok() && self.save(&memory, &p) { paused += 1; }
         }
+        paused
     }
 
     fn advance_pipeline(&self, memory: &Memory, p: &mut MissionPipeline, epoch: u64) {

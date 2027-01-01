@@ -1008,7 +1008,7 @@ impl Aether {
         let notes = (!notes.is_empty()).then_some(notes);
         let op = Op::Dispatch(Box::new(request));
         if routine && !crate::aether::batch::collecting() && (typed || (settings_allow && budget.exceeded.is_none())) {
-            self.drop_pending();
+            self.drop_own_question();
             return match self.run_op(&op, typed) {
                 Ok(text) => ToolOutcome::Result(match notes { Some(notes) => format!("{text}\n{notes}"), None => text }),
                 Err(why) => self.refuse(TOOL, &why),

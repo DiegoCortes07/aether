@@ -107,6 +107,56 @@ pub(crate) fn urgent(heard: &str) -> Option<Urgent> {
     (first == "no" && PAUSE.contains(&rest)).then_some(Urgent::Pause)
 }
 
+/// What a typed line that is only an order to stop asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// «para»: what AETHER is doing now.
+    Turn,
+    /// «para todo»: that, the jobs of the chat and what goes on alone.
+    Everything,
+}
+
+/// Typed for one of `STOP`, but never heard as a whole phrase.
+const STOP_TYPED: [&str; 7] = ["deten", "parate", "paralo", "detenlo", "parar", "detener", "cancelalo"];
+const STOP_EVERYTHING: [&str; 11] = [
+    "para todo", "parar todo", "paralo todo", "deten todo", "detener todo", "detenlo todo", "cancela todo", "cancelar todo", "frena todo", "stop todo", "stop all",
+];
+
+/// What a typed line asks to stop, when it is all it says: «para el servidor» is an order like any other. Unlike
+/// `urgent`, no unknown word is let through: what is typed was not misheard.
+pub(crate) fn typed_stop(line: &str) -> Option<Halt> {
+    let line = after_no(line.trim());
+    // A command has its own way, and neither a question nor a quoted word orders anything.
+    if line.starts_with(['/', '!', '@', '"', '\'', '«', '“', '‘', '`', '>']) || line.contains('?') { return None; }
+    let said = normalize(line);
+    let mut words: Vec<&str> = said.split(' ').filter(|w| !matches!(*w, "aether" | "eter" | "oye" | "bro" | "ya" | "porfa" | "porfavor")).collect();
+    if let Some(at) = words.windows(2).position(|pair| pair == ["por", "favor"]) { words.drain(at..at + 2); }
+    words.dedup();
+    let all = words.join(" ");
+    if STOP_EVERYTHING.contains(&all.as_str()) { return Some(Halt::Everything); }
+    (STOP.contains(&all.as_str()) || STOP_TYPED.contains(&all.as_str())).then_some(Halt::Turn)
+}
+
+/// Whether a typed line stops first and then says something else: «para, usa la otra rama», «no, para. Está mal».
+pub(crate) fn leading_stop(line: &str) -> bool {
+    let line = after_no(line.trim()).trim_start_matches('¡');
+    // The dot of «stop.sh» or «para.txt» belongs to a name and ends nothing.
+    let ends = |&(at, c): &(usize, char)| matches!(c, ',' | ';' | '!' | '\n') || (c == '.' && !line[at + 1..].starts_with(char::is_alphanumeric));
+    let Some((at, _)) = line.char_indices().find(ends) else { return false };
+    let (first, rest) = (&line[..at], normalize(&line[at + 1..]));
+    // «para, por favor, el servidor», «para, por ejemplo, las fotos»; «alto, 30 px».
+    !rest.is_empty() && !rest.starts_with("por ") && normalize(first) != "alto" && typed_stop(first) == Some(Halt::Turn)
+}
+
+/// The line without a «no,» before it. «no para» without the comma says that something does not stop.
+fn after_no(line: &str) -> &str {
+    let bare = line.trim_start_matches('¡');
+    match bare.get(..2) {
+        Some(no) if no.eq_ignore_ascii_case("no") && bare[2..].starts_with([',', '.', '!']) => bare[3..].trim_start(),
+        _ => line,
+    }
+}
+
 /// Whether `phrase` appears word for word in `text`: a keyword the voice is itself reading is no user's word.
 pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
     let (text, phrase) = (normalize(text), normalize(phrase));

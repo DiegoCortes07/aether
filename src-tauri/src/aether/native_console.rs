@@ -315,7 +315,7 @@ impl Access {
         let Some((weak, grant)) = &self.scope else { return false; };
         let Some(chat) = weak.upgrade() else { return false; };
         if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst)
-            || chat.question_expires().is_some() || grant.validate(&chat).is_err() { return false; }
+            || chat.turn_asks() || grant.validate(&chat).is_err() { return false; }
         let call = Call { tool: operation::TOOL.into(), args: serde_json::json!({
             "folder": self.folder, "command": command
         }) };
@@ -339,7 +339,7 @@ impl Access {
         if self.scope.is_none() { return if self.fixture_answer { Ok(()) } else { Err(EXPIRED.into()) }; }
         let (weak, grant) = self.scope.as_ref().ok_or(EXPIRED)?;
         let chat = weak.upgrade().ok_or(EXPIRED)?;
-        if !self.active() || chat.stop.load(Ordering::SeqCst) || chat.question_expires().is_some() { return Err(EXPIRED.into()); }
+        if !self.active() || chat.stop.load(Ordering::SeqCst) || chat.turn_asks() { return Err(EXPIRED.into()); }
         // Reuse the operation guard and its exact-display constraints; never
         // reconstruct a shell command from provider prose, title or output.
         let call = Call { tool: operation::TOOL.into(), args: serde_json::json!({
@@ -402,7 +402,7 @@ impl Access {
             return Err(Because::Permission.says("Comando rechazado, cancelado o vencido."));
         }
         if !self.active() || cancel.load(Ordering::SeqCst) || Instant::now() >= until
-            || chat.question_expires().is_some() || grant.owner != Identity::current(&chat)? { return Err(EXPIRED.into()); }
+            || chat.turn_asks() || grant.owner != Identity::current(&chat)? { return Err(EXPIRED.into()); }
         op.check(&chat, true)?;
         grant.audit(&chat, "command", Some(true))?;
         if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) { return Err(EXPIRED.into()); }

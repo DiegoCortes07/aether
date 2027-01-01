@@ -136,6 +136,9 @@ const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respues
 const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 /// The envelope loop reports repeated reads once per step; native tools need one result per call.
 const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or identical file read). Use the previous result, request a specific missing range, or answer.";
+/// What the model reads for a call it wrote before the user's words came back with another one of the same message: they
+/// may be about this very call. The envelope loop leaves the rest of its reply out too.
+const WRITTEN_BEFORE_RESULT: &str = "not run: you wrote this call before reading what the user typed, which came with another result of this message. Make it again if it still applies.";
 /// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
 const ANSWER_NOW_AFTER: usize = 3;
 const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
@@ -460,6 +463,8 @@ struct TurnTools {
     guards: Mutex<Guardrails>,
     /// Independent of the provider's own turn accounting; reserve a closing step.
     progress: Mutex<turn_progress::Progress>,
+    /// The message whose calls were written without the words of the user that one of them brought back.
+    heard_in: Mutex<Option<usize>>,
     tool_steps: usize,
     /// Display only: the tighter of the local checkpoint and the CLI's
     /// call budget for this invocation, including short continuations.
@@ -645,6 +650,7 @@ impl TurnTools {
                 if !tasks.is_empty() {
                     guards.plan.replace(&tasks);
                     guards.plan.written_in(self.idle.message.current());
+                    if self.written_before_their_words() { guards.plan.amend(); }
                 }
                 guards.plan.labels()
             };
@@ -808,8 +814,11 @@ impl mcp_rpc::ToolHost for TurnTools {
         if let Some(why) = self.console.as_ref().and_then(|access| access.take_refusal()) {
             text.push_str(&format!(" [AETHER: your last terminal command did not run. refused: {why}]"));
         }
+        super::steering::disarm(&mut text);
         super::project_rules::disarm(&mut text);
         if let Some(rules) = self.aether.project_rules(name, &folder, &text) { text.push_str(&format!("\n\n{rules}")); }
+        // What the user typed meanwhile is the last thing the model reads.
+        if let Some(note) = self.typed_meanwhile() { text.push_str(&format!("\n\n{note}")); }
         (text, failed)
     }
 }
@@ -824,6 +833,27 @@ impl TurnTools {
         tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
         self.add_turned_on(&mut tools, read_only);
         tools
+    }
+
+    /// What the user typed since the last result, unless the turn is ending or has its own closed list of tools. A prompt
+    /// that goes on from here has it among the results, and in the message (`asked_since`).
+    fn typed_meanwhile(&self) -> Option<String> {
+        let asked = self.asked_flag.load(Ordering::Acquire) || !self.questions.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let closing = self.progress.lock().unwrap_or_else(|e| e.into_inner()).closing.is_some();
+        if asked || closing || self.cancel.load(Ordering::SeqCst) || self.delegation_only.is_some()
+            || !matches!(self.gate, backlog::OwnedToolGate::Normal) { return None; }
+        let note = super::steering::note(&self.aether.hear_typed()?);
+        *self.heard_in.lock().unwrap_or_else(|e| e.into_inner()) = self.idle.message.current();
+        self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.amend();
+        self.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes.push(format!("{note}\n"));
+        Some(note)
+    }
+
+    /// Whether the message of the call that runs now was written before the words of the user that one of its results
+    /// brought. Never for an engine that does not say where its messages end.
+    fn written_before_their_words(&self) -> bool {
+        let heard_in = *self.heard_in.lock().unwrap_or_else(|e| e.into_inner());
+        heard_in.is_some() && heard_in == self.idle.message.current()
     }
 
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
@@ -917,6 +947,12 @@ impl TurnTools {
             let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
             self.idle.message.wait_end(stopped);
             if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+        }
+        if !read_only && self.written_before_their_words() {
+            *skipped = true;
+            return (WRITTEN_BEFORE_RESULT.to_owned(), false);
+        }
+        if !non_mutating {
             let at = Instant::now();
             if self.delegation_only.is_none() && matches!(self.gate, backlog::OwnedToolGate::Normal)
                 && self.idle.message.more_to_come(at) && super::batch::automatic(name) && super::batch::joint(&self.user) {
@@ -1140,6 +1176,7 @@ impl Aether {
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),
+            heard_in: Mutex::default(),
             tool_steps,
             call_limit,
             pre_tool_text: Mutex::new(String::new()),
@@ -1338,8 +1375,9 @@ impl Aether {
         // `stop_all` already dropped the question, so nothing is left to wait for.
         let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
         if asked.is_some() && stopped_by_user {
-            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does.
-            drop(self.take_pending());
+            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does. One
+            // of a command typed since then is not the turn's.
+            self.drop_own_question();
             self.close_backlog();
         }
         let asked = asked.filter(|_| !stopped_by_user);
@@ -1734,6 +1772,7 @@ impl Aether {
                     },
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
+                let unsaid = backlog::says_nothing(&answer.text);
                 let mut said = if !answer.text.trim().is_empty() { answer.text }
                     else if questions.is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { questionnaire::LEAD.to_owned() };
                 let promise = clean_completion.then(|| super::promises::promise(&said)).flatten();
@@ -1742,7 +1781,7 @@ impl Aether {
                 // «Listo.» says nothing of an order that had no call; a full answer may have done it with words.
                 let brief = input.continuing && !asks_back && !backlog::is_substantive_pre_ask_answer(&said);
                 said = super::unrun_note(said, &launches);
-                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels() } else { remaining.owed_labels() }); }
+                if closing.is_none() && questions.is_empty() { said = backlog::left_undone(&said, &if brief { remaining.undone_labels(unsaid) } else { remaining.owed_labels(unsaid) }); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
@@ -1974,8 +2013,9 @@ impl Aether {
         let mut results = turn.results.to_vec();
         results.extend(reads);
         let (mut omitted, mut shortened) = (turn.omitted, turn.shortened);
+        let asked = self.asked_since(turn.user);
         let (prompt, _, _) = super::fit_prompt(
-            "", turn.history, turn.user, &mut results, &mut omitted, &mut shortened, true, turn.user_limit,
+            "", turn.history, &asked, &mut results, &mut omitted, &mut shortened, true, turn.user_limit,
             budget, super::ANSWER_NOW, turn.digest, turn.guests,
         );
         let answer = provider.run(&prompt, &self.stop, &limits).ok()?;
@@ -2496,12 +2536,13 @@ impl Aether {
             } else { attached };
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
+            let asked = self.asked_since(t.user);
             let mut typed = None;
             if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(effective_effort) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
-                    let (mut prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                    let (mut prompt, _, _) = super::fit_prompt(t.world, &projection.context, &asked, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                     let fixed = prompt.len() + system.len() + budget.reply + budget.margin + budget.catalog + t.digest.len();
                     prompt.push_str(&projection.fit_with_notice(budget.limit.saturating_sub(fixed)));
                     if !projection.turns.is_empty() {
@@ -2511,12 +2552,12 @@ impl Aether {
                 }
             }
             let (prompt, kept, prior, image_count) = typed.unwrap_or_else(|| {
-                let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                let (prompt, _, kept) = super::fit_prompt(t.world, history, &asked, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 (prompt, kept, Vec::new(), attached.len())
             });
             let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
                 let memory = chat.after_replay(history)?;
-                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), t.user, &mut results.clone(), &mut omitted,
+                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), &asked, &mut results.clone(), &mut omitted,
                     &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 let short = short.strip_prefix(super::stable_prompt_prefix())?;
                 *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
@@ -2595,7 +2636,12 @@ impl Aether {
                     sources = carried;
                     results.extend(tool_results);
                     if why == Again::Steps {
-                        results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
+                        // What the user may have taken back is asked about (`steps_seed`), not pushed on.
+                        results.push(if backlog::amended(&remaining) {
+                            "[AETHER] You already ran the tool(s) above: do not repeat what already ran. What you wrote after them does not stay in the chat, so write your answer whole.\n"
+                        } else {
+                            "[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n"
+                        }.to_owned());
                     }
                     stretches = why == Again::Stretch;
                     if stretches {

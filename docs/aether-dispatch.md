@@ -22,7 +22,7 @@ El router clasifica el texto por palabras clave (interfaz, backend, refactorizac
 
 La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER.
 
-En el chat de terminal, elegir en la pantalla de inicio es la confirmación. AETHER no convierte una recomendación en una elección silenciosa: **nada se inicia hasta tu Enter**. Si eliges escribiendo en el chat, o queda algo que la pantalla no pudo decir, aparece la tarjeta con su «sí» o su `AUTORIZO PELIGRO`; ahí, **cambiar modelo** vuelve a la pantalla. Las autorizaciones de peligro no se sustituyen por un «sí».
+En el chat de terminal, elegir en la pantalla de inicio es la confirmación. AETHER no convierte una recomendación en una elección silenciosa: **nada se inicia hasta tu Enter**. Un «sí» escrito en el chat vale lo mismo: toma lo que la pantalla tiene marcado y lanza, sin un segundo «sí». Si la tarea tiene un riesgo, hay un presupuesto agotado o queda algo que la pantalla no pudo decir, aparece la tarjeta con su «sí» o su `AUTORIZO PELIGRO`; ahí, **cambiar modelo** vuelve a la pantalla. Las autorizaciones de peligro no se sustituyen por un «sí».
 
 El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de esfuerzo puede requerir otra elección. Los catálogos y opciones de modelo dependen de la CLI/proveedor. OpenCode no tiene catálogo de AETHER: el modelo elegido debe existir en la configuración de OpenCode. Una sugerencia puede indicar alternativa porque la primera opción no está disponible; puedes revisar o rechazarla.
 
@@ -81,7 +81,7 @@ Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o 
 | Esc en la pantalla | Cancela ese agente y los que esperaban detrás. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
-| «Parar todo» o **Ctrl+X** | Detiene el resto. |
+| «Para», «para todo» o **Ctrl+X** | Detiene el resto. |
 
 Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
 

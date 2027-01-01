@@ -257,9 +257,10 @@ impl Aether {
     }
 
     /// «parar todo»: every running encargo pauses and the pause is stored, so nothing is launched until the user resumes.
-    /// The caller holds `State::hold`.
-    pub(in crate::aether) fn pause_workbenches_for_stop(&self) {
-        let Some(memory) = self.assistant.memory() else { return };
+    /// The caller holds `State::hold`. How many paused.
+    pub(in crate::aether) fn pause_workbenches_for_stop(&self) -> usize {
+        let Some(memory) = self.assistant.memory() else { return 0 };
+        let mut stopped = 0;
         let warn = |text: String| {
             let weak = self.me.get().cloned().unwrap_or_default();
             Aether::emit_background_notice(&weak, &self.sink, None, text);
@@ -267,6 +268,7 @@ impl Aether {
         let now = crate::collector::now_ms();
         match memory.night_pause_running(now) {
             Ok(paused) => for w in paused {
+                stopped += 1;
                 let reason = w.pause_reason.as_deref().unwrap_or("detenido por «parar todo»");
                 if let Err(why) = memory.workbench_add_entry(&w.id, EntryKind::Pause, None, None, reason, now) {
                     warn(format!("Encargo {} en pausa, pero no pude anotarlo en el diario: {why}", w.id));
@@ -277,14 +279,16 @@ impl Aether {
         }
         let active = match memory.workbenches_active() {
             Ok(active) => active,
-            Err(why) => return warn(format!("No pude consultar los encargos para pausarlos: {why}")),
+            Err(why) => { warn(format!("No pude consultar los encargos para pausarlos: {why}")); return stopped; }
         };
         for mut w in active.into_iter().filter(|w| w.night.is_none() && w.status == Status::Running) {
             if w.pause("detenido por «parar todo»").is_ok() && self.store(&memory, &w) {
+                stopped += 1;
                 self.entry(&memory, &w.id, EntryKind::Pause, None, None, "detenido por «parar todo»");
                 self.store(&memory, &w);
             }
         }
+        stopped
     }
 
     /// Restart safety: an encargo that had a mission in flight is paused by the store; one that was deciding when AETHER

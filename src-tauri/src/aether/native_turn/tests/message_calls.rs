@@ -167,6 +167,57 @@ fn the_users_stop_wins_while_a_call_waits_for_its_message() {
     assert!(pending_op(&r).is_none() && cards(&r) == 0 && tool_starts(&r) == 0 && !project(&r, "uno").exists());
 }
 
+/// What the turn was going to ask once its message was whole goes with the stop. What the user typed since does not.
+#[test]
+fn a_stop_drops_the_calls_that_wait_for_their_message_and_not_the_card_typed_after_it() {
+    let mut r = rig(false);
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    r.aether.attach();
+    r.aether.assistant.set_terminals(Arc::new(super::console::OneAgent(r.folder())));
+    let chat = r.aether.clone();
+    let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, cancel: &AtomicBool| {
+        let close = json!({"target": "t-gs1"});
+        message.complete(2);
+        mcp.call("stop_agent", close.clone());
+        assert!(chat.question_expires().is_none(), "it waits for the other call");
+        chat.cancel_turn();
+        let typed = chat.run_beside(&Call { tool: "stop_agent".into(), args: close });
+        assert!(matches!(typed, Ok(crate::aether::direct::Direct::Asked(_))), "{typed:?}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("cierra los dos agentes juntos", ""), &runner).unwrap();
+    assert!(text.starts_with("Me detuve.") && r.aether.asks_beside(), "{text}");
+}
+
+/// «Ese déjalo», read with the result of the first call, may be about the second one of the same message.
+#[test]
+fn what_was_written_before_the_users_words_is_not_done_until_the_engine_reads_them() {
+    for reports in [true, false] {
+        let mut r = rig(false);
+        Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+        r.aether.attach();
+        std::fs::write(r.folder.join("more.md"), "FOUND_MORE\n").unwrap();
+        let (folder, chat, memory) = (r.folder(), r.aether.clone(), r.memory.clone());
+        let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, _: &AtomicBool| {
+            let (page, agent) = (|path: &str| json!({"folder": folder, "path": path}), json!({"session": "radar-1"}));
+            if reports { message.complete(4); }
+            chat.steer("a ese déjalo").unwrap();
+            assert!(mcp.call("read_file", page("notes.md")).0.contains("a ese déjalo"));
+            let (text, failed) = mcp.call("hide_agent", agent.clone());
+            assert!(!failed && text.starts_with("not run: ") == reports, "{text}");
+            assert_eq!(memory.is_agent_hidden("radar-1"), !reports, "an engine that does not say where its messages end is not held");
+            if reports { assert!(mcp.call("purpose_record", json!({"op": "upsert_goal", "title": "Ocultarlo"})).0.starts_with("not run: ")); }
+            assert!(mcp.call("read_file", page("more.md")).0.contains("FOUND_MORE"), "what only looks goes on");
+            if reports { message.complete(1); }
+            mcp.call("hide_agent", agent);
+            assert!(memory.is_agent_hidden("radar-1"), "asked for again, after reading them");
+            answer("Oculto.")
+        });
+        let _turn = r.aether.enter_request(Some("lee las notas y oculta ese agente"));
+        r.aether.native_turn(&input("lee las notas y oculta ese agente", ""), &runner).unwrap();
+    }
+}
+
 #[test]
 fn a_message_that_goes_quiet_or_a_call_that_never_arrives_does_not_hold_the_question() {
     for ended in [false, true] {

@@ -400,6 +400,15 @@ pub(crate) fn at_work(aether: &Aether, goal: &str, replies: &[&'static str]) {
     until("the model thinks", || lock(&script.asked).len() > replies.len());
 }
 
+/// The open desktop asks for a yes, as it does for an agent that comes back after a stop; the thread ends with the answer.
+pub(crate) fn asks(aether: &Aether) -> std::thread::JoinHandle<bool> {
+    let session = aether.pilot.live().expect("a session is open");
+    session.rearm();
+    let asked = std::thread::spawn(move || session.ask("Enviar el correo", Duration::from_secs(10)));
+    until("it asks", || aether.pilot_asks());
+    asked
+}
+
 #[test]
 fn a_task_cut_because_the_control_closed_still_leaves_what_it_did() {
     let b = build(vec![], AutonomySettings::default());
