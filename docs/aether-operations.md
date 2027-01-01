@@ -51,7 +51,7 @@ Lo decide el texto de tu encargo, nunca lo que diga el modelo. Preguntar cómo s
 | --- | --- |
 | Lleva escrita una clave o una contraseña | Usar la sesión que el programa ya tiene abierta. Un identificador de commit, un UUID o una rama de nombre largo no se confunden con una clave. |
 | Manda fuera del PC un archivo o una variable con credenciales, o una copia hecha en el mismo comando | Quitarlo (`--exclude .env` sirve). Si quieres enviarlo, hazlo tú. |
-| Ejecuta código descargado o decodificado sin que nadie lo lea | Guardarlo, leerlo y ejecutarlo después. |
+| Ejecuta código descargado, decodificado o escrito en base64 sin que nadie lo lea, también si lo guarda y lo ejecuta en el mismo comando | Guardarlo, leerlo y ejecutarlo después en otro comando. |
 | Termina procesos o cierra terminales de agentes | Usar [`stop_process`](aether-process-control.md) o las acciones de agentes. |
 | Contiene caracteres ocultos | Escribirlo sin ellos. |
 

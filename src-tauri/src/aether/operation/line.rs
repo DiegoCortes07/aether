@@ -526,8 +526,9 @@ impl Line {
         at
     }
 
-    /// `.Kill()` ends a process, `.Delete($true)` a folder and `.DownloadString()` fetches; of any other only the plain ones are
-    /// known. `of`: what it is called on, which `from` gives when it is no name. `given`: its arguments as they stand.
+    /// `.Kill()` ends a process, `.Delete($true)` a folder, `.DownloadString()` fetches and `[scriptblock]::Create()` makes
+    /// code of a text; of any other only the plain ones are known. `of`: what it is called on, which `from` gives when it is
+    /// no name. `given`: its arguments as they stand.
     fn method(&mut self, of: &str, method: &str, given: &str, away: bool, mut from: Vec<usize>) -> Vec<usize> {
         let (name, args) = match method {
             "kill" | "terminate" | "terminateprocess" | "closemainwindow" => ("stop-process", Vec::new()),
@@ -535,6 +536,7 @@ impl Line {
                 let whole = of.contains("directory") || given.trim_start().to_lowercase().starts_with("$true") || given.trim() == "1";
                 ("remove-item", whole.then_some("-recurse").into_iter().chain(Some(of).filter(|of| of.starts_with('$'))).map(Word::bare).collect())
             }
+            "create" if of.contains("scriptblock") => ("invoke-expression", Vec::new()),
             method if OF_THE_WEB.contains(&method) => {
                 let mut args = given.split(',').map(|text| Word::bare(text.trim().trim_matches(['\'', '"']))).collect::<Vec<_>>();
                 // The file where it leaves what it fetched is not sent.
@@ -692,7 +694,7 @@ impl Line {
         let mut made = self.nested(&text, shell, away, &step.from);
         // What carries the text to another machine also sends what reaches it. Code that only the shell will know is not
         // what was read here: then the program that runs it counts too.
-        let unknown = matches!(name.as_str(), "iex" | "invoke-expression" | "eval") || text.contains("$(") || text.trim_start().starts_with('$') || text.trim().is_empty();
+        let unknown = matches!(name.as_str(), "iex" | "invoke-expression" | "eval") || text.contains("$(") || text.trim_start().starts_with('$') || matches!(text.trim(), "" | "-");
         if unknown || matches!(name.as_str(), "ssh" | "plink" | "gcloud") { made.extend(self.add(step)); }
         else if !(step.reads.is_empty() && step.writes.is_empty()) { made.extend(self.add(Step { name: String::new(), args: Vec::new(), ..step })); }
         made

@@ -192,10 +192,9 @@ const DECODER_WORDS: &[&str] = &["atob", "frombase64string"];
 /// interpreter itself decodes data and runs it. Needs an interpreter word, a decoder word and an executor word
 /// anywhere in the text. Prose that mentions all three reads the same, so this asks for confirmation instead of refusing.
 fn decodes_and_executes_inline(ws: &[String]) -> bool {
-    ws.iter().any(|w| INTERPRETERS.contains(&w.as_str()))
-        && ws.iter().any(|w| DECODER_WORDS.contains(&w.as_str()) || DECODER_PARTS.iter().any(|p| w.contains(p)))
-        && executes(ws)
+    ws.iter().any(|w| INTERPRETERS.contains(&w.as_str())) && names_a_decoder(ws) && executes(ws)
 }
+fn names_a_decoder(ws: &[String]) -> bool { ws.iter().any(|w| DECODER_WORDS.contains(&w.as_str()) || DECODER_PARTS.iter().any(|p| w.contains(p))) }
 fn executes(ws: &[String]) -> bool {
     EXECUTORS.iter().any(|e| {
         let parts = words(e);
@@ -203,8 +202,9 @@ fn executes(ws: &[String]) -> bool {
     })
 }
 
-/// Inline code of an interpreter that runs text as code.
+/// Inline code of an interpreter that runs text as code, and one that decodes a text.
 pub(crate) fn runs_text(code: &str) -> bool { executes(&words(&fold(code))) }
+pub(crate) fn decodes_in_code(code: &str) -> bool { names_a_decoder(&words(&fold(code))) }
 
 /// `git push origin --delete x` (the remote name sits between the words, so it is not a plain phrase).
 fn deletes_remote_branch(folded: &str) -> bool {

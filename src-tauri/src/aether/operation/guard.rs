@@ -177,30 +177,81 @@ fn says_it_in_code(file: &str) -> bool {
     leaf(file).rsplit_once('.').is_some_and(|(_, end)| WRITTEN.contains(&end))
 }
 
-/// Something fetched or decoded would run before anybody reads it: through a pipe, inside another command, or decoded to a
-/// file that a later command runs.
+/// Something fetched or decoded would run before anybody reads it: through a pipe, inside another command, by a variable,
+/// from the file where it was left for a later command, or written in a code that nobody reads.
 pub(super) fn runs_unseen_code(line: &Line) -> bool {
+    if line.encoded { return true; }
     let text = |step: &Step| fold(&std::iter::once(step.name.as_str()).chain(step.args.iter().map(|w| w.text.as_str())).collect::<Vec<_>>().join(" "));
     let decodes = |step: &Step| policy::decodes(&text(step));
-    let mut decoded: Vec<String> = Vec::new();
+    // The variables and the files that have it, and whether the name of a file says that it is a script.
+    let (mut held, mut left) = (Held::new(), Vec::<(String, bool)>::new());
     for step in &line.steps {
-        let fed = reaching(line, step).into_iter().map(|at| &line.steps[at]).collect::<Vec<_>>();
-        if runs_input(step) && fed.iter().any(|from| policy::fetches(&from.name) || decodes(from)) { return true; }
-        let names = || step.args.iter().map(|w| program(&w.text)).chain([step.name.clone()]);
-        if names().any(|name| decoded.contains(&name)) && (policy::is_interpreter(&step.name) || decoded.contains(&step.name)) { return true; }
-        if decodes(step) || fed.iter().any(|from| decodes(from)) {
-            decoded.extend(step.args.iter().map(|w| &w.text).chain(&step.writes).map(|file| program(file)).filter(|file| file.contains('.')));
+        let says = |from: &Step| from.args.iter().any(|w| mentioned(&w.text, &held).is_some());
+        let gives = |from: &Step| fetches(from) || decodes(from) || says(from);
+        let unseen = reaching(line, step).into_iter().any(|at| gives(&line.steps[at]));
+        if step.name == "=" {
+            if let Some(name) = step.args.first().filter(|_| unseen) { held.push((name.text.to_lowercase(), String::new())); }
+            continue;
         }
+        if runs_input(step) && (unseen || says(step)) { return true; }
+        if step.code().is_some_and(|code| runs_what_it_gets(code) || code.starts_with('$') && !code.contains(['(', ' ']) && mentioned(code, &held).is_some()) { return true; }
+        let was_left = |file: &str, as_script: bool| left.iter().any(|(name, script)| *name == program(held_in(line, file)) && (as_script || *script));
+        if script(step).is_some_and(|file| step.name == "deno" && file.contains("://") || was_left(file, true)) || was_left(&step.name, false) { return true; }
+        if policy::is_interpreter(&step.name) { continue; }
+        // What fetches or decodes names the file itself; what it reaches may write it.
+        let has_it = unseen || gives(step);
+        let names = fetches(step) || decodes(step) || has_it && WRITERS.contains(&step.name.as_str());
+        let words = step.args.iter().filter(|w| names && !w.option()).map(|w| &w.text);
+        left.extend(words.chain(step.writes.iter().filter(|_| has_it)).filter_map(|file| {
+            let name = leaf(held_in(line, file).split(['?', '#']).next().unwrap_or_default());
+            let ends = name.rsplit_once('.').map(|(_, end)| SCRIPTS.contains(&end));
+            (!name.is_empty() && ends != Some(false)).then(|| (program(&name), ends.is_some()))
+        }));
     }
     false
 }
 
+/// How the name of a file that somebody can read and that runs ends.
+const SCRIPTS: &[&str] = &["ps1", "psm1", "sh", "bash", "zsh", "bat", "cmd", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "lua", "vbs"];
+
+fn fetches(step: &Step) -> bool {
+    policy::fetches(&step.name) || matches!(step.name.as_str(), "start-bitstransfer" | "aria2c") || step.name == "certutil" && step.has(&["-urlcache"])
+}
+
+/// The file that a variable names (`$a = 'x.ps1'`, `$a = Join-Path $env:TEMP 'x.ps1'`); any other text, as it stands.
+fn held_in<'a>(line: &'a Line, text: &'a str) -> &'a str {
+    if !text.starts_with('$') || text.contains(['/', '\\', ':']) { return text; }
+    let set = line.steps.iter().find(|s| s.name == "=" && s.args.first().is_some_and(|w| w.is(text)));
+    set.and_then(|s| s.from.last()).map(|at| &line.steps[*at]).filter(|s| matches!(s.name.as_str(), "" | "join-path")).and_then(|s| s.args.last()).map_or(text, |w| &w.text)
+}
+
+/// The file that an interpreter runs; `None` when it runs its input, its own line or a module.
+fn script(step: &Step) -> Option<&str> {
+    if !(policy::is_interpreter(&step.name) || step.name == "source") || step.code().is_some() { return None; }
+    let power = matches!(step.name.as_str(), "powershell" | "pwsh");
+    if step.args.iter().any(|w| matches!(w.text.as_str(), "-s" | "-c" | "-m" | "-n" | "--check") || power && w.option() && "-command".starts_with(&w.text.to_ascii_lowercase())) { return None; }
+    if let Some(file) = step.value(&["-file", "-f"]).filter(|_| power) { return Some(file); }
+    let mut words = step.args.iter().filter(|w| !w.option()).map(|w| w.text.as_str());
+    let first = words.next().filter(|w| *w != "-")?;
+    // `-ExecutionPolicy Bypass -File a.ps1`, `deno run a.ts`.
+    let path = |word: &&str| word.contains(['.', '/', '\\']);
+    Some(first).filter(path).or_else(|| words.find(path)).or(Some(first))
+}
+
+/// Inline code that decodes or fetches a text and runs it, as code or as a command.
+fn runs_what_it_gets(code: &str) -> bool {
+    let gets = |text: &str| policy::decodes_in_code(text) || CALLS.iter().any(|call| text.contains(call));
+    // `/x/.exec(text)` looks for a pattern, and `execSync('git status')` runs what stands there to be read.
+    let runs = |call: &str| code.match_indices(call).any(|(at, _)| !code[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.')));
+    let starts = |call: &str| code.split(call).skip(1).any(|rest| gets(rest.split(';').next().unwrap_or_default()));
+    gets(code) && (["exec(", "eval(", "eval)", "new Function("].into_iter().any(runs) || ["runInThisContext(", "runInNewContext("].iter().any(|call| code.contains(call))
+        || ["system(", "popen(", "execSync(", "spawnSync(", "subprocess.run(", "check_output("].into_iter().any(starts))
+}
+
 /// It runs as code what reaches it. An interpreter with code or a script of its own only reads it, unless that code runs it.
 fn runs_input(step: &Step) -> bool {
-    let shell = matches!(step.name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "powershell" | "cmd" | "iex" | "invoke-expression" | "eval" | "source" | "." | "$(");
-    if shell { return true; }
+    if matches!(step.name.as_str(), "iex" | "invoke-expression" | "eval" | "source" | "." | "$(") { return true; }
     if !policy::is_interpreter(&step.name) { return false; }
     if let Some(code) = step.code() { return policy::runs_text(code); }
-    let script = step.args.iter().find(|w| !w.option()).is_some_and(|w| w.text.contains(['.', '/', '\\']));
-    !(script || step.has(&["-m"]))
+    script(step).is_none() && !step.has(&["-m"])
 }

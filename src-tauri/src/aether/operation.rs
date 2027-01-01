@@ -101,7 +101,7 @@ impl Request {
         if policy::poses_as_radar(&command) { return Err(Because::Safety.says("el comando lleva la marca de una sesión interna de Radar, que esconde a quien la tiene. Quítala")); }
         let line = Line::read(&command);
         if guard::runs_unseen_code(&line) {
-            return Err(Because::Safety.says("ejecutaría sin revisar código descargado o decodificado. Guárdalo en un archivo, léelo y después ejecútalo"));
+            return Err(Because::Safety.says("ejecutaría código descargado o codificado que nadie ha leído. Escríbelo a la vista, o guárdalo en un archivo, léelo y ejecútalo después en otro comando"));
         }
         if let Some(credential) = guard::credential_sent(&line) {
             return Err(Because::Safety.says(&format!("mandaría «{}» fuera de este PC, y es una credencial. Quítala del comando; si el usuario quiere enviarla, que lo haga él", clean(&credential, 80))));
