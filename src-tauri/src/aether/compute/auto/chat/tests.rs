@@ -1310,12 +1310,11 @@ fn only_a_positive_finished_visit_has_something_new_to_deliver() {
 
 fn delivery_temp_base() -> PathBuf {
     let sys = std::env::temp_dir();
-    let base = if crate::assistant::lookups::denied_anywhere(&sys) {
+    if crate::assistant::lookups::denied_anywhere(&sys) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("chat-delivery-tests")
     } else {
         sys
-    };
-    base.join(format!("aether-chat-deliv-{}", uuid::Uuid::new_v4()))
+    }
 }
 
 fn open_aether_delivery(cloud: &Arc<delivery::tests::DeliveryCloud>, add_root: bool) -> Harness {
