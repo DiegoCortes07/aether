@@ -3386,17 +3386,23 @@ impl Aether {
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
         let limit = user_chars(engine.input_limit(None));
         let total = user.chars().count();
-        let (saved_options, build_request) = if answers.is_none() {
+        let can_pick_build = !voice && paths.is_empty() && picked.is_none() && total <= limit
+            && self.pending.lock().unwrap().is_none();
+        let (saved_options, build_request, retry_build) = if answers.is_none() {
             let mut offers = self.last_options.lock().unwrap_or_else(|e| e.into_inner());
-            offers.get_mut(&key).map(|o| (Some(o.labels.clone()), o.build_request.take())).unwrap_or_default()
-        } else { (None, None) };
-        let build_choice = build_request.as_deref().filter(|_| !voice && paths.is_empty()
-            && picked.is_none() && total <= limit && self.pending.lock().unwrap().is_none())
+            offers.get_mut(&key).map(|o| {
+                let retry = can_pick_build && o.build_request.is_some()
+                    && build_location::invalid_choice_number(text, &o.labels);
+                let order = if retry { None } else { o.build_request.take() };
+                (Some(o.labels.clone()), order, retry)
+            }).unwrap_or_default()
+        } else { (None, None, false) };
+        let build_choice = build_request.as_deref().filter(|_| can_pick_build)
             .and_then(|order| build_location::complete_choice(order, text, saved_options.as_deref()?));
         let _request = if woken {
             answers.filter(|a| a.project_followup).and_then(|a| self.continue_project_request(&a.request))
         } else {
-            (!voice && total <= limit && !request_text.trim().is_empty())
+            (!retry_build && !voice && total <= limit && !request_text.trim().is_empty())
                 .then(|| self.enter_request(Some(build_choice.as_deref().unwrap_or(request_text))))
         };
         // The files' lines come after the cut: what the user was told was read is the words, never the paths.
@@ -3538,7 +3544,7 @@ impl Aether {
                 }
             }
         }
-        if !woken {
+        if !woken && !retry_build {
             let choice = saved_options.as_deref().and_then(|opts| protocol::resolve_option_choice(text, opts).map(|i| opts[i].as_str()));
             self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice);
         }
@@ -3595,6 +3601,11 @@ impl Aether {
         if picked.is_none() && !woken {
             self.thread.begin_turn(key.as_ref());
             self.state("escuchando");
+        }
+        if retry_build {
+            let reply = self.finish_turn(build_location::QUESTION, save_transcript);
+            self.emit(AetherEvent::Options { options: saved_options.unwrap_or_default() });
+            return Ok(TurnOutcome { reply });
         }
         if picked.is_none() && answers.is_none() && !voice && paths.is_empty() && attached.is_empty() && total <= limit
             && saved_options.as_ref().is_none_or(Vec::is_empty)
