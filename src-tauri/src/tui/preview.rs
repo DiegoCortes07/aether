@@ -911,7 +911,7 @@ fn page(scenes: &[(String, String)]) -> String {
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
-    use super::chat::orders::tests::{asking, two};
+    use super::chat::orders::tests::{asking, begun, two};
     use super::interface::Interface::{Colony, Horizon, Orbit};
     let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
     let state = |focus: Focus, input: &str, command: bool, modal: bool| {
@@ -1019,10 +1019,11 @@ fn write_the_preview_page() {
         ("160×50 · Órbita · alba, el tema claro", design(Orbit, "alba", || scene(160, 50, &typing, true))),
         ("160×50 · Horizonte · aurora", design(Horizon, "aurora", || scene(160, 50, &typing, true))),
         ("160×50 · Colonia · selene", design(Colony, "selene", || scene(160, 50, &typing, true))),
-        // The list of orders over the corner of the chat: closed, open, with one that waits for the user, beside the list of
-        // agents, by day, and where there is less and less room.
+        // The list of orders over the corner of the chat: closed, open, with an agent on each step, with one that waits for the
+        // user, beside the list of agents, by day, and where there is less and less room.
         ("160×50 · Órbita · lista de encargos", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&two(), false)))),
         ("160×50 · Órbita · lista de encargos desplegada (Ctrl+T)", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&two(), true)))),
+        ("160×50 · Órbita · un encargo que empieza, con sus agentes", design(Orbit, "nebulosa", || scene_with(160, 50, &typing, true, with_orders(&[begun()], true)))),
         ("160×50 · Horizonte · un solo encargo", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, with_orders(&two()[..1], false)))),
         ("160×50 · Horizonte · un solo encargo, desplegado", design(Horizon, "medianoche", || scene_with(160, 50, &typing, true, with_orders(&two()[..1], true)))),
         ("160×50 · Horizonte · con la lista de agentes al lado (Esc)", design(Horizon, "medianoche", || scene_with(160, 50, &State::default(), true, with_orders(&two(), true)))),

@@ -10,6 +10,7 @@
 //! screen waits for no database and is not drawn again for nothing. Nothing in the box moves by itself.
 use super::*;
 use crate::aether::orders::{Order, State, Status, Step};
+use crate::assistant::actions::launch;
 use crate::collector::now_ms;
 use crate::persistence::Memory;
 use crate::tui::{radar::clean, settings};
@@ -81,9 +82,9 @@ impl At {
     }
 }
 
-/// What the box says of a step.
+/// What the box says of a step. `who`: the program of the agent that works on it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Task { at: At, title: String, note: String }
+struct Task { at: At, title: String, note: String, who: Option<String> }
 
 impl Task {
     fn of(step: &Step, paused: bool) -> Self {
@@ -103,8 +104,27 @@ impl Task {
             At::Stuck if step.note.is_empty() => asked(step),
             _ => clean(&step.note, WORDS),
         };
-        Self { at, title: clean(&step.title, WORDS), note }
+        Self { at, title: clean(&step.title, WORDS), note, who: step.run().map(|run| run.program.clone()) }
     }
+
+    /// Its row of `width` cells: its mark, its title and, in what that one leaves, the agent, by its icon alone when the name
+    /// does not fit.
+    fn row(&self, width: usize) -> Row {
+        let title = tool_cell_clip(&self.title, width - 2);
+        let left = width.saturating_sub(4 + cells(&title));
+        let who = self.who.as_ref().and_then(|program| {
+            let icon = theme::identity(program).icon;
+            let said = [format!("{icon} {}", called(program)), icon.to_owned()].into_iter().find(|said| cells(said) <= left)?;
+            Some(Span::styled(format!("  {said}"), Style::new().fg(theme::identity_ink(program))))
+        });
+        Row::quiet([self.at.mark(), Span::styled(title, self.at.title())].into_iter().chain(who).collect())
+    }
+}
+
+/// An agent next to its icon: «Claude» is enough there.
+fn called(program: &str) -> &str {
+    let name = launch::label(program);
+    name.strip_suffix(" Code").or_else(|| name.strip_suffix(" CLI")).unwrap_or(name)
 }
 
 /// What a step without a note needs from the user: what stands out of its question, which the chat tells whole.
@@ -166,7 +186,7 @@ impl Item {
         };
         let mut rows: Vec<Row> = counted(At::Done).into_iter().collect();
         for task in self.tasks.iter().filter(|task| counted(task.at).is_none()) {
-            rows.push(Row::quiet(vec![task.at.mark(), Span::styled(tool_cell_clip(&task.title, width - 2), task.at.title())]));
+            rows.push(task.row(width));
             if !task.note.is_empty() && (tight < 4 || task.at == At::Stuck) {
                 rows.push(Row::quiet(under(&task.note, if task.at == At::Stuck { theme::AMBER } else { MUTED }, width)));
             }

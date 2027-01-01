@@ -132,7 +132,7 @@ Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md
 Un encargo es un trabajo que AETHER lleva hasta el final en segundo plano, paso a paso. Mientras haya alguno sin terminar, arriba a la derecha del chat hay un recuadro con cuántos pasos van hechos y qué hace ahora.
 
 - **Ctrl+T**, o un clic en su primera línea, lo despliega y lo pliega. Queda como lo dejes, también la próxima vez que abras AETHER.
-- Desplegado, cada paso se tacha al terminar. Con varios encargos ves los pasos del que te necesita o, si ninguno, los del más antiguo sin terminar; un clic en otro muestra los suyos.
+- Desplegado, cada paso se tacha al terminar y, mientras un agente trabaja en él, dice cuál es. Con varios encargos ves los pasos del que te necesita o, si ninguno, los del más antiguo sin terminar; un clic en otro muestra los suyos.
 - **Te necesita**, en ámbar, avisa de que un encargo espera algo de ti. Lo que te pregunta está en el chat.
 - El recuadro solo tapa la esquina: el chat conserva su ancho y sus líneas. Para leer lo que queda debajo, desplaza la conversación; también el primer mensaje puede bajar hasta que se vea.
 - Si no cabe entero, cuenta los pasos hechos en una sola línea («✓ 4 hechas»). En un chat de menos de 44 columnas o 10 filas solo se ve plegado, o no se ve.

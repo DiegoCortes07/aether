@@ -29,6 +29,24 @@ pub(in crate::tui) fn two() -> Vec<Order> {
     ]
 }
 
+/// The first of them when it begins, with an agent on each of its tasks.
+pub(in crate::tui) fn begun() -> Order {
+    let mut order = order("cuotas", "Cuotas, avisos y ajustes", "working", &[
+        ("Arreglar las cuotas", "working", "leyendo el código"), ("Avisar cuando termine una tarea", "working", "leyendo el código"),
+        ("Limpiar los ajustes", "working", "leyendo el código"), ("Juntar las tres ramas", "pending", ""), ("Compilar y probar en la nube", "pending", ""),
+        ("Dejarlo en develop", "pending", ""), ("Traer el programa a este PC", "pending", ""),
+    ]);
+    for (step, program) in order.steps.iter_mut().zip(["claude", "codex", "gentle-shell"]) { works(step, program); }
+    order
+}
+
+/// An agent of that program is at work on the step.
+fn works(step: &mut Step, program: &str) {
+    step.runs.push(serde_json::from_value(json!({
+        "mission": "m", "errand": { "kind": "task" }, "program": program, "tree": { "branch": "b", "path": "p", "base": "c" }, "phase": "working", "sinceMs": 1,
+    })).unwrap());
+}
+
 /// The same with the first one waiting for the user.
 pub(in crate::tui) fn asking() -> Vec<Order> {
     let mut orders = two();
@@ -166,6 +184,40 @@ fn one_alone_has_no_header_of_its_own() {
     assert_eq!(said(&open(&two()[1..]), body(100, 30)), [
         "◐ Buscar archivos más rápido                    0 de 3 ▴", "◐ Buscar archivos más rápido", "  2 archivos cambiados", "○ Pasar las pruebas", "○ Dejarlo en la rama buscador",
     ]);
+}
+
+/// As the approved design has it (docs/prototipos/lista-de-encargos.html, at 12:02).
+#[test]
+fn the_agent_of_a_step_is_beside_its_title_while_it_works() {
+    let mut order = begun();
+    let list = open(&[order.clone()]);
+    assert_eq!(shown(&list, body(100, 30)), [
+        "╭──────────────────────────────────────────────────────────╮",
+        "│ ◐ Cuotas, avisos y ajustes                      0 de 7 ▴ │",
+        "│ ◐ Arreglar las cuotas  ✻ Claude                          │",
+        "│   leyendo el código                                      │",
+        "│ ◐ Avisar cuando termine una tarea  ⬡ Codex               │",
+        "│   leyendo el código                                      │",
+        "│ ◐ Limpiar los ajustes  ❀ Gentle Shell                    │",
+        "│   leyendo el código                                      │",
+        "│ ○ Juntar las tres ramas                                  │",
+        "│ ○ Compilar y probar en la nube                           │",
+        "│ ○ Dejarlo en develop                                     │",
+        "│ ○ Traer el programa a este PC                            │",
+        "╰──────────────────────────────────────────────────────────╯",
+    ]);
+    for (words, program) in [("✻ Claude", "claude"), ("⬡ Codex", "codex"), ("❀ Gentle Shell", "gentle-shell")] {
+        assert_eq!(ink(&over(&list, body(100, 30)), words), (theme::identity_ink(program), Modifier::empty()));
+    }
+    // The title goes first: where the name does not fit its icon stays, and then not even that one.
+    for (width, row) in [(60, "◐ Avisar cuando termine una tarea"), (74, "◐ Avisar cuando termine una tarea  ⬡"), (75, "◐ Avisar cuando termine una tarea  ⬡ Codex")] {
+        assert!(said(&list, body(width, 30)).iter().any(|said| said == row), "{width}: {:#?}", said(&list, body(width, 30)));
+    }
+    // Closed it is not said, and once its step is done it is no news.
+    assert_eq!(said(&List::of(&[order.clone()]), body(100, 30))[1], "  Arreglar las cuotas");
+    order.steps[0].done("4 archivos cambiados");
+    asks(&mut order.steps[1], "te pregunta algo", "¿Por dónde?");
+    assert_eq!(said(&open(&[order]), body(100, 30))[1..4], ["✓ Arreglar las cuotas", "⊘ Avisar cuando termine una tarea  ⬡ Codex", "  te pregunta algo"]);
 }
 
 #[test]
@@ -464,15 +516,21 @@ fn every_theme_knows_its_colours_and_every_word_can_be_read() {
     orders.extend([ended(two().remove(1), Status::Done, 1), ended(two().remove(1), Status::Cancelled, 1)]);
     orders[2].id = "otro".into();
     orders[1].status = Status::Paused;
-    let (list, body) = (open(&orders), body(100, 40));
-    let (buf, area) = (over(&list, body), list.area(body).unwrap());
-    for at in area.rows().flat_map(|row| row.columns()).map(|cell| Position::new(cell.x, cell.y)) {
-        let cell = &buf[at];
-        assert!(theme::themed(cell.fg) && theme::themed(cell.bg), "{at:?}: {:?} on {:?}", cell.fg, cell.bg);
-        if "─│╭╮╰╯ ".contains(cell.symbol()) { continue; }
-        for name in theme::theme_names() {
-            let contrast = theme::contrast_under(name, cell.fg, cell.bg);
-            assert!(contrast >= 4.5, "«{}» in {name}: {contrast:.2}", cell.symbol());
+    let programs = ["claude", "codex", "gentle-shell", "opencode", "agy"];
+    let mut agents = order("agentes", "Agentes", "working", &programs.map(|program| (program, "working", "")));
+    for (step, program) in agents.steps.iter_mut().zip(programs) { works(step, program); }
+    for list in [open(&orders), open(&[agents])] {
+        let body = body(100, 40);
+        let (buf, area) = (over(&list, body), list.area(body).unwrap());
+        for at in area.rows().flat_map(|row| row.columns()).map(|cell| Position::new(cell.x, cell.y)) {
+            let cell = &buf[at];
+            let agent = programs.iter().any(|program| theme::identity_ink(program) == cell.fg);
+            assert!((agent || theme::themed(cell.fg)) && theme::themed(cell.bg), "{at:?}: {:?} on {:?}", cell.fg, cell.bg);
+            if "─│╭╮╰╯ ".contains(cell.symbol()) { continue; }
+            for name in theme::theme_names() {
+                let contrast = theme::contrast_under(name, cell.fg, cell.bg);
+                assert!(contrast >= 4.5, "«{}» in {name}: {contrast:.2}", cell.symbol());
+            }
         }
     }
 }
