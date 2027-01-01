@@ -1227,6 +1227,11 @@ impl PlanTracker {
     /// Attends the call normally, then also attends a remaining check when the host observed that this exact call ran it.
     /// The caller supplies that fact from the operation result; text in an unrelated read or command is not evidence.
     pub(super) fn attend_checked_call(&mut self, call: &Call) -> Option<String> {
+        // A later action (e.g. "run lint") also accepts a command, but it cannot
+        // take the receipt for the check that comes first.
+        if matches!(call.tool.as_str(), "run_operation" | "project_process") && self.steps.first().is_some_and(check_step) {
+            return Some(self.steps.remove(0).label());
+        }
         let acted = self.attend_call(call);
         // Only an edit with a check receipt can discharge two tasks. A command
         // that performed the requested change is not the subsequent test.
