@@ -63,6 +63,8 @@ pub(super) struct Origin {
     project_followup: bool,
     /// The `Order` this job belongs to; 0 for none.
     order: u64,
+    /// It was there before that order, which only takes it up again (`State::launched`).
+    taken_up: bool,
     /// `Chat::id`, which goes along when the conversation goes on under another name.
     chat: u64,
     stopped: u64,
@@ -93,6 +95,10 @@ impl Origin {
     pub(super) fn about(self, request: &str) -> Self {
         Self { request: line(request, REQUEST_CHARS), order: 0, project_followup: false, ..self }
     }
+
+    /// The same place, for a job that somebody else launched: this order goes on with what it tells, and its work is not
+    /// that of an agent of its own.
+    pub(super) fn taking_up(self) -> Self { Self { taken_up: true, ..self } }
 
     /// The same place for a job that has nothing to come back with for now, like the watch of an agent that rests: it
     /// makes no promise of the model's true (`State::following`).
@@ -331,7 +337,7 @@ impl Book {
         let chat = self.chat(conversation);
         Origin {
             conversation: conversation.cloned(), request: chat.asked.clone(), follow_up: chat.follow_up, project_followup: false,
-            order: chat.asked_order,
+            order: chat.asked_order, taken_up: false,
             chat: chat.id, stopped, forgotten: chat.forgotten, undone: chat.undone, _live: chat.live.clone(),
             _order: chat.order(chat.asked_order).map(|order| order.jobs.clone()).unwrap_or_default(),
         }
@@ -509,7 +515,7 @@ impl State {
     pub(super) fn launched(&self, origin: &Origin, branch: &str) {
         let mut book = self.book();
         let order = book.open(origin).and_then(|chat| chat.orders.iter_mut().find(|order| order.id == origin.order));
-        let Some(order) = order.filter(|_| origin.project_followup) else { return };
+        let Some(order) = order.filter(|_| origin.project_followup && !origin.taken_up) else { return };
         if !order.branches.iter().any(|one| one == branch) { order.branches.push(branch.to_owned()); }
     }
 

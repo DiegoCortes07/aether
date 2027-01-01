@@ -1598,6 +1598,51 @@ fn a_delivery_takes_the_branches_of_the_agents_its_order_launched() {
     delivered_only_alpha(&h, &cloud);
 }
 
+/// The branches of an order are the work of the agents it sent, and not of one that was there before: neither when it asks
+/// for that one again nor when they open its terminal with a key meanwhile.
+#[test]
+fn an_order_has_the_branches_of_the_agents_it_sent_and_of_no_other() {
+    const ORDER: &str = "Cuando terminen los agentes integra sus ramas en main y compila en la nube";
+    for action in ["agent", "status", "result", "terminal", "key"] {
+        let (cloud, mut db) = lab(VM);
+        let (cloud, data) = (Arc::new(cloud), home(&db));
+        cloud.now.set(now_ms());
+        cloud.leaves(&[("notas.md", "hecho\n")]);
+        let mut args = json!({"action":action,"folder":cloud.pc});
+        if action == "agent" {
+            (args["agent"], args["task"]) = (json!("claude"), json!("Escribe las notas"));
+        } else {
+            cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+            let (repo, work) = (Checkout::new(&SystemRunner, &cloud.pc), Work::agent(Some("claude"), "Escribe las notas").unwrap());
+            let plan = cloud.with(|io| prepare(&mut db, &repo, &cloud.project, &work, None, io)).unwrap();
+            cloud.with(|io| launch(&mut db, &repo, &plan, io)).unwrap();
+        }
+        drop(db);
+        cloud.states.set(vec![(0, "completed")]);
+        let mut says = vec![json!({"calls":[{"tool":TOOL,"args":args}]}).to_string(), json!({"say":"De acuerdo."}).to_string()];
+        if action == "key" { says.remove(0); }
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let h = open_chat(&cloud, &data, Some(&says));
+        h.aether.assistant.set_terminals(Arc::new(Scripted { views: Mutex::default(), code: None, screen: "Aether · claude @nube · trabajando" }));
+        let far = cloud.clone();
+        *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+            // Nobody went into the terminal of the agent.
+            if body["op"] == "agent_visit" { return Ok(json!({"rid":body["rid"], "ok":true, "result":{"visit":0, "state":"completed"}})); }
+            far.now.set(now_ms());
+            far.reply(machine, body)
+        }));
+        h.aether.say(ORDER).unwrap();
+        if action == "key" {
+            let _turn = h.aether.enter_request(Some(ORDER));
+            h.aether.open_cloud_tab(&h.aether.cloud_tabs().unwrap()[0]).unwrap();
+        }
+        let branch = until("its work", || h.aether.missions.lock().unwrap().first().map(|mission| mission.request.plan.branch.clone()));
+        wakes(&h);
+        let sent = h.aether.waits.launched_here(h.aether.conversation_key().as_ref());
+        assert_eq!(sent, if action == "agent" { vec![branch] } else { vec![] }, "{action}");
+    }
+}
+
 /// The news of an order they closed ask, and their «sí» is for that step.
 #[test]
 fn a_yes_to_the_news_of_a_closed_order_delivers_what_it_had_asked_for() {

@@ -397,8 +397,8 @@ fn an_order_knows_the_branches_of_the_agents_it_launched_and_of_no_others() {
     let state = State::default();
     let here = chat();
     let job = ordered(&state, "lanza dos agentes e integra sus ramas en main");
-    let unmarked = Origin { project_followup: false, ..job.clone() };
-    for (origin, branch) in [(&job, "aether/uno-a1b2c3"), (&job, "aether/uno-a1b2c3"), (&unmarked, "aether/ajena-d4e5f6")] { state.launched(origin, branch); }
+    let (unmarked, taken_up) = (Origin { project_followup: false, ..job.clone() }, job.clone().taking_up());
+    for (origin, branch) in [(&job, "aether/uno-a1b2c3"), (&job, "aether/uno-a1b2c3"), (&unmarked, "aether/ajena-d4e5f6"), (&taken_up, "aether/de-antes-0a1b2c")] { state.launched(origin, branch); }
     assert_eq!(state.launched_here(here.as_ref()), ["aether/uno-a1b2c3"]);
     ordered(&state, "publica la web");
     assert!(state.launched_here(here.as_ref()).is_empty(), "this one launched none");
