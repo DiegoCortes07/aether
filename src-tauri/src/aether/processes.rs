@@ -382,7 +382,13 @@ impl Registry {
         if !server && !id.strip_prefix('p').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
             return (inspect || verb == "/kill").then(|| "Usa /processes para ver los identificadores, /processes p1 para ver la salida o /kill p1 para detenerlo.".into());
         }
-        let targets = self.live().into_iter()
+        let live = self.live();
+        // A server outside the project_process allowlist runs as an operation. Don't
+        // stop an arbitrary command: let the model identify it and use stop_process.
+        if server && !live.iter().any(|job| job.kind == Kind::Server) && live.iter().any(|job| job.kind == Kind::Operation) {
+            return None;
+        }
+        let targets = live.into_iter()
             .filter(|job| if server { job.kind == Kind::Server } else { job.id == id }).collect::<Vec<_>>();
         Some(match targets.as_slice() {
             [] if server => "No hay servidores del chat en ejecución.".into(),

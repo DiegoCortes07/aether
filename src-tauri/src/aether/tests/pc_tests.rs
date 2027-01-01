@@ -91,3 +91,18 @@ fn the_supervised_chat_keeps_its_card_and_looks_again_before_closing() {
         assert_eq!(*pc.closed.lock().unwrap(), if replaced { vec![] } else { vec![30] });
     }
 }
+
+
+/// «Libéralo», said of a port, orders to close what holds it, and so does «apaga lo que usa…»: one more question asks for what was
+/// just ordered.
+#[test]
+fn to_free_a_port_is_an_order_to_close_what_holds_it() {
+    for order in ["el puerto 3000 esta tomado, liberalo", "libera el puerto 3000", "apaga lo que usa el puerto 3000"] {
+        let (_, read, closed) = told(fake(), &[&close(40, "juego.exe"), SAID], &[order]);
+        assert_eq!(closed, [40], "{order}: {read}");
+    }
+    for order in ["que esta usando el puerto 3000?", "no liberes el puerto 3000", "¿libera el puerto 3000?", "libera memoria", "puerto 3000, no lo apagues"] {
+        let (_, _, closed) = told(fake(), &[&close(40, "juego.exe"), SAID], &[order]);
+        assert!(closed.is_empty(), "{order}");
+    }
+}

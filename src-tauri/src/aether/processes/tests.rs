@@ -361,3 +361,16 @@ fn a_separate_chat_backend_cannot_stop_another_backends_work() {
     assert!(first.control("cancela el proceso p1").unwrap().contains("p1"));
     assert!(task.stopping());
 }
+
+
+/// A server that `project_process` does not admit runs as a command. Words about «el servidor» are about that one: it stops, or
+/// the model answers them. They never end in «no hay servidores».
+#[test]
+fn stop_the_server_reaches_the_one_that_was_started_as_a_command() {
+    for text in ["apaga el servidor", "mata el servidor", "para el servidor"] {
+        let registry = Registry::default();
+        let api = running(&registry, Kind::Operation, "uvicorn main:app --port 8000");
+        let said = registry.control(text);
+        assert!(api.stopping() || said.is_none(), "{text}: {said:?}");
+    }
+}

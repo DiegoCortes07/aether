@@ -319,11 +319,16 @@ fn asks_to_close(text: &str, name: &str) -> bool {
     const ELSE: &[&str] = &["agente", "agentes", "terminal", "terminales", "sesion", "sesiones", "encargo", "encargos", "tarea", "tareas", "mision", "misiones",
         "rama", "ramas", "pr", "pull", "issue", "chat", "archivo", "archivos", "modal", "tarjeta", "agent", "session", "issues"];
     let name = stem(name);
+    let has_port = words(text).windows(2).any(|pair| pair[0] == "puerto" && pair[1].parse::<u16>().is_ok_and(|n| n > 0));
     text.split_inclusive(['.', ';', '\n', '?', '!', ',']).any(|clause| {
         let (words, question) = (words(clause), clause.ends_with('?'));
         words.iter().enumerate().any(|(at, word)| {
             let word = verb(word);
-            let sure = CLOSE.contains(&word);
+            // «Libéralo» refers to the port in the previous clause, not to arbitrary resources.
+            let port = has_port && !question && !text.contains(['¿', '?', '«', '»', '"', '`'])
+                && (matches!(word, "libera" | "tumba" | "saca") && (words[at].ends_with("lo") || words[at + 1..].iter().any(|w| w == "puerto"))
+                    || matches!(word, "apaga" | "para") && words[at + 1..].windows(3).any(|part| part[0] == "lo" && part[1] == "que" && matches!(part[2].as_str(), "usa" | "ocupa" | "tiene")));
+            let sure = CLOSE.contains(&word) || port;
             if !(sure || MAYBE.contains(&word)) { return false; }
             let before = &words[at.saturating_sub(4)..at];
             let said = |of: &[&str]| before.iter().any(|word| of.contains(&word.as_str()));
