@@ -92,6 +92,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         // Sessions and evidence.
         "session_list" => ("List recorded agent sessions, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Store: pi (default, Gentle Shell), claude, codex, agy, opencode")),
+            ("machine", text("User's Google VM (name from cloud_machine status); this PC if omitted")),
             ("query", text("Words in id, label or folder (<=8)")),
             ("folder", text("Path or project name filter")),
             ("sinceHoursAgo", whole(hours_since)),
@@ -100,7 +101,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("cursor", opaque("Previous next cursor (not pi)")),
         ]),
         "session_read" => ("Read a session's index, text, file history or search.", &["sessionId"], vec![
-            ("sessionId", text("Session id from World, session_list or user")),
+            ("sessionId", text("Session id from World (cloud-… too), session_list or user")),
+            ("machine", text("VM that listed it; takes source, query and at only")),
             ("source", one_of(SOURCES, "Store; pi (Gentle Shell) by default")),
             ("actorId", text("Claude subagent id; omit for main")),
             ("view", one_of(&["index", "text"], "index: milestones; text: content (not with query)")),
@@ -184,7 +186,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "cloud_machine" => ("Run agents, builds, tests or verified deliveries on user's cloud VM.", &["action"], vec![
             ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"], "status(VMs on/off, specs, CPU/RAM/disk use, jobs)|agent|build|deliver(merge+test+build+return)|result|cancel|prepare|terminal|repair(failed build id+agent)|files|restart(VM)")),
-            ("folder", text("Absolute project path (optional for status)")),
+            ("folder", text("Absolute project path (status: omit for all projects, with dates)")),
+            ("sinceHoursAgo", whole("status: jobs and deliveries of the last N hours")),
             ("task", text("Agent brief (<=4 KB); no solution")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair; user-named agent")),
             ("level", one_of(&["release", "full", "release-windows"], "build level: release-windows|release|full")),
@@ -415,9 +418,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("message", text("Single-line message (git commit only)")),
             ("after", one_of(&["continue", "leave"], "continue (default) to resume when ready/done; leave for start-only")),
         ]),
-        "stop_process" => ("Stop one active pN chat job (never OS PID/cloud id).", &["id"], vec![
-            ("id", text("Active process id (e.g. p1)")),
+        "stop_process" => ("Stop a chat job (id) or one program of this PC (pid+name).", &[], vec![
+            ("id", text("Active chat job (p1); alone. Never a cloud id")),
+            ("pid", whole("From pc_status, with name")),
+            ("name", text("Program name that pc_status gives for that pid")),
         ]),
+        "pc_status" => ("This PC now: processor, memory, disks, heaviest programs.", &[], vec![]),
         "run_operation" => ("Run a local command in the current request. Never use it to stop agent terminals..", &["folder", "command"], vec![
             ("folder", text("Absolute working directory under roots")),
             ("command", text(if cfg!(windows) {

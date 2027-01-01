@@ -51,6 +51,15 @@ impl Page {
     }
 }
 
+/// The steps that the machine still keeps of a job, for who asks later. They stay out of the events of the program,
+/// which are of what happens now. Empty when it does not give them.
+pub(in crate::aether::compute) fn steps(db: &Store, r: &Record, root: &Path, now: &dyn Fn() -> u64, request: &Transport<'_>) -> Vec<AgentEvent> {
+    // Room for every page that `read` takes, as each step leaves two events at the most.
+    let events = EventStore::new(32 * 128 * 2 + 1);
+    Feed::with_steps(&events, root, true).read(db, r, now, request);
+    events.snapshot()
+}
+
 /// Does not launch, advance, collect or deliver anything. A manual follower can drive
 /// the same feed with its own status loop, without adopting the chat's approval.
 pub(in crate::aether::compute) struct Feed<'a> {

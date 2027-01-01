@@ -16,6 +16,8 @@ fn a_session_read_names_its_source_a_tag_of_the_id_and_how_it_read() {
     assert_eq!(hint("session_read", json!({"source": "claude", "sessionId": ID, "view": "text"})), format!("claude {t} text"));
     assert_eq!(hint("session_read", json!({"source": "claude", "sessionId": ID, "view": "text", "tail": true, "pageChars": 6000})), format!("claude {t} tail pageChars=6000"));
     assert_eq!(hint("session_read", json!({"sessionId": ID, "cursor": {"line": 4}})), format!("pi {t} cursor"));
+    assert_eq!(hint("session_read", json!({"source": "claude", "machine": "aether-lab", "sessionId": ID, "at": 61})), format!("claude @aether-lab {t} at=61"));
+    assert!(hint("session_read", json!({"sessionId": "cloud-0123456789abcdef"})).starts_with("? @cloud- #"));
     assert_eq!(hint("session_read", json!({"source": "claude", "sessionId": ID, "view": "text", "at": 12, "pageChars": 4000, "fromTs": "2026-11-24T00:00:00Z", "toTs": "2026-11-25T00:00:00Z"})), format!("claude {t} at=12 pageChars=4000 fromTs toTs"));
 }
 
@@ -41,6 +43,8 @@ fn a_session_list_names_its_filters_and_never_their_values() {
     assert_eq!(hint("session_list", json!({"source": "claude", "skip": 40, "limit": 20, "query": "facturación marzo", "folder": "C:/Users/diego/secreto", "sinceHoursAgo": 48})), "claude skip=40 limit=20 query folder sinceHoursAgo=48");
     assert_eq!(hint("session_list", json!({"cursor": {"offset": 9}, "limit": 5})), "pi limit=5 cursor");
     assert_eq!(hint("session_list", json!({})), "pi");
+    assert_eq!(hint("session_list", json!({"machine": "aether-lab", "limit": 5})), "? @aether-lab limit=5");
+    assert_eq!(hint("session_list", json!({"machine": "no es un nombre", "source": "codex"})), "codex");
     let h = hint("session_list", json!({"query": "api_key=sk-live-1234567890abcdef1234567890", "folder": "C:/privado"}));
     assert!(!h.contains("sk-") && !h.contains("privado"), "{h}");
 }

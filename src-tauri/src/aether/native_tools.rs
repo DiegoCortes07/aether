@@ -998,7 +998,9 @@ mod schema_tests {
         let catalog = tools_for(false, "");
         let operation = tool(&catalog, "run_operation");
         let stop = tool(&catalog, "stop_process");
-        assert_eq!(stop["inputSchema"]["required"], json!(["id"]));
+        assert!(stop["inputSchema"].get("required").is_none(), "a job by its id, or a program of the PC by its number and name");
+        for (argument, kind) in [("id", "string"), ("pid", "integer"), ("name", "string")] { assert_eq!(stop["inputSchema"]["properties"][argument]["type"], kind); }
+        assert!(tools_for(true, "").iter().any(|t| t["name"] == "pc_status" && t["annotations"]["readOnlyHint"] == true));
         assert_eq!(stop["annotations"]["readOnlyHint"], false);
         assert!(!tools_for(true, "").iter().any(|t| t["name"] == "stop_process"));
         assert_eq!(operation["inputSchema"]["required"], json!(["folder", "command"]));

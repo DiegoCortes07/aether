@@ -242,7 +242,8 @@ impl Registry {
         let (verb, subject) = (words.next()?, words.collect::<Vec<_>>().join(" "));
         let subject = subject.as_str();
         let inspect = matches!(verb, "/processes" | "/procesos");
-        if inspect && subject.is_empty() || matches!(request,
+        // With nothing of the chat running, those words are about the PC: the model answers them (`pc_status`).
+        if inspect && subject.is_empty() || !self.live().is_empty() && matches!(request,
             "procesos" | "lista los procesos" | "lista procesos" | "que procesos estan activos" |
             "que procesos hay" | "muestra los procesos" | "procesos activos" | "list processes") {
             return Some(self.list());

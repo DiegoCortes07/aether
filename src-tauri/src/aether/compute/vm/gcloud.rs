@@ -31,6 +31,7 @@ use std::{
 
 pub(in crate::aether::compute) mod inventory;
 pub(in crate::aether::compute) mod restart;
+pub(in crate::aether::compute) mod sessions;
 
 /// Audit / background-process kind for `gcloud`-driven VM lifecycle actions.
 pub(in crate::aether) const AUDIT: &str = "aether_cloud_vm";
