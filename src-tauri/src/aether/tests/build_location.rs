@@ -38,6 +38,23 @@ fn ambiguous_build_turn_is_saved_before_the_picker_and_a_choice_does_not_reopen_
 }
 
 #[test]
+fn an_invalid_picker_number_does_not_consume_the_original_build_order() {
+    let deliver = r#"{"calls":[{"tool":"cloud_machine","args":{"action":"deliver","folder":"C:\\repo","target":"main"}}]}"#;
+    let r = rig(&[deliver, r#"{"say":"No hay máquina."}"#], none());
+    r.aether.say("Compila el proyecto").unwrap();
+    let first = offered(&r);
+    assert_eq!(first.len(), 1);
+    let retry = r.aether.say("4").unwrap();
+    assert_eq!(retry.reply, crate::aether::build_location::QUESTION);
+    assert_eq!(offered(&r), [first[0].clone(), first[0].clone()]);
+    assert!(r.prompts().is_empty(), "an invalid number is not a new order");
+    r.aether.say("2").unwrap();
+    assert!(r.events().iter().any(|event| matches!(event, AetherEvent::Tool { tool, summary, .. }
+        if tool == "cloud_machine" && !summary.contains("elegir el destino del build"))), "{:?}", r.events());
+    assert_eq!(offered(&r).len(), 2);
+}
+
+#[test]
 fn a_numbered_build_destination_is_applied_to_the_request_once() {
     let deliver = r#"{"calls":[{"tool":"cloud_machine","args":{"action":"deliver","folder":"C:\\repo","target":"main"}}]}"#;
     let r = rig(&[deliver, r#"{"say":"No hay máquina."}"#, deliver, r#"{"say":"No compilé."}"#], none());

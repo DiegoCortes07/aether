@@ -89,6 +89,20 @@ pub(super) fn is_cancel_choice(text: &str, options: &[String]) -> bool {
         && super::protocol::resolve_option_choice(text, options) == Some(2)
 }
 
+/// An out-of-range menu number is a retry, not a replacement request.
+/// Ordinary text must remain free to move on to a different task.
+pub(super) fn invalid_choice_number(text: &str, options: &[String]) -> bool {
+    if text.chars().count() > 48 || super::protocol::resolve_option_choice(text, options).is_some() {
+        return false;
+    }
+    let folded = super::investigation_intent::fold(text);
+    let words = folded.trim_end_matches(['.', '!', '?']).split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        [number] | ["la" | "el" | "opcion", number] | ["la", "opcion", number] => number.parse::<i64>().is_ok(),
+        _ => false,
+    }
+}
+
 /// A destination selection is trusted only when the host offered this exact
 /// build picker and the current user reply selected one of its destination rows.
 pub(super) fn selected_choice(text: &str, options: &[String]) -> Option<Destination> {

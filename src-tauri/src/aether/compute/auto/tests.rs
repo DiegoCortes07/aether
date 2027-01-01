@@ -308,6 +308,21 @@ fn tools(role: Role, agents: &[(&str, &str)]) -> Vec<String> {
 }
 
 #[test]
+fn paused_builder_falls_back_unless_the_user_named_it_explicitly() {
+    let (cloud, mut db) = lab(&[
+        ("builder-a", "builder-a.invalid", Role::Build, &[]),
+        ("builder-b", "builder-b.invalid", Role::Build, &[]),
+    ]);
+    cloud.commit(SCRIPT, "// verify\n", "Verification");
+    let machine = machines::get(&db.conn, "builder-a").unwrap().unwrap();
+    machines::pause(&db.conn, &machine.id, machine.revision, cloud.now.get()).unwrap();
+    let work = Work::Build { level: "full" };
+    assert_eq!(ask(&cloud, &mut db, &work, None).unwrap().machine(), "builder-b");
+    assert!(ask(&cloud, &mut db, &work, Some("builder-a")).is_err());
+    assert!(!cloud.seen.borrow().iter().any(|op| op.starts_with("start ")));
+}
+
+#[test]
 fn builder_discovery_requires_a_confirmed_active_build_role_and_project_grant() {
     let (agent_cloud, agent_db) = lab(&[("agent-only", "agent.invalid", Role::Agent, &[])]);
     assert!(!has_build_builder(&agent_db, Some(&agent_cloud.project)).unwrap());
