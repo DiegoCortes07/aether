@@ -388,7 +388,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("strategy", one_of(&["merge", "rebase"], "Join strategy")),
             ("verify", one_of(&["full", "quick", "none"], "Checks (default full)")),
             ("rebuild", flag("Run build steps after integrating")),
-            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "preauthorized (confirm now) or confirm_when_ready (default)")),
+            ("mode", one_of(&["confirm_when_ready", "preauthorized"], "preauthorized goes in when due; confirm_when_ready asks")),
         ]),
         "list_scheduled_integrations" => ("List scheduled integrations.", &[], vec![]),
         "cancel_scheduled_integration" => ("Cancel a waiting integration (id or repo, not both).", &[], vec![

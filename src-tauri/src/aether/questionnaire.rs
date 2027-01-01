@@ -181,6 +181,18 @@ pub(super) fn chosen(request: &str) -> String {
     std::iter::once(own).filter(|own| *own != super::waits::SILENCE).chain(answers).collect::<Vec<_>>().join("\n")
 }
 
+/// An answer without the «sí», the «no,» or the «mejor» before what it says. «No en main» denies it, and stays.
+pub(super) fn bare(answer: &str) -> &str {
+    const LEADS: &str = "no si mejor espera pero ok okay vale dale claro perdon yes but wait";
+    let mut rest = answer.trim();
+    while let Some(lead) = rest.split(|c: char| !c.is_alphanumeric()).next().filter(|word| LEADS.split(' ').any(|lead| lead == fold(word))) {
+        let after = &rest[lead.len()..];
+        if fold(lead) == "no" && !after.starts_with([',', '.', ';', ':', '!']) && !after.trim_start().starts_with("mejor") { break; }
+        rest = after.trim_start_matches(|c: char| !c.is_alphanumeric());
+    }
+    rest
+}
+
 /// Whether `text` is AETHER's own wording of a turn (`Answered::brief`): the answers of a form, or news with no message.
 pub(super) fn is_brief(text: &str) -> bool { text.ends_with(BRIEF) || text.ends_with(super::waits::WAKE) }
 

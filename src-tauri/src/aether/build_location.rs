@@ -1,20 +1,38 @@
 //! Destination intent for builds. A destination mention is not an execution decision.
+use super::{protocol::Call, refusal::Because};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Destination { Local, Cloud, Ask, NotBuild }
 pub(super) const QUESTION: &str = "¿Llevo la compilación a la nube? También puedes compilar en este PC solo esta vez o cancelar.";
 pub(super) const CHOICE_OPTIONS: [&str; 3] = ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"];
+/// What an integration that leaves its build for the cloud answers, after how it went.
+pub(super) const CLOUD_AFTER: &str = "No recompila en este PC: el encargo pide la compilación en la nube. Cuando la integración termine, sigue con cloud_machine.";
 pub(super) const HANDOFF: &str = "Honor the user's explicit build location. Otherwise prefer Aether's configured cloud builder, or another compatible free build VM already authorized for this project. Use Aether's build workflow, not a new remote connection. If no suitable VM is available or the target is unclear, ask the user before using this PC. If you cannot ask here, ask the user to return to Aether and do not build locally until they choose this PC. Always respect project policy and confirmation requirements.";
 
-/// Where the user wants the build of a request that a form may have completed (`questionnaire`): the last answer that
-/// names a place by itself, then their own request. The questions, which the model wrote, never decide.
+/// Where the user wants the build of a request that their answers may have completed (`questionnaire`): the last answer that
+/// names a place by itself or wants no build, then their own request, then a place alone («sí, en la nube») for one that asks
+/// for a build and names none. The questions, which the model wrote, never decide.
 pub(super) fn classify_request(original: &str) -> Destination {
     let named = |text: &str| Some(classify(text)).filter(|place| matches!(place, Destination::Local | Destination::Cloud));
     let own = super::questionnaire::asked_for(original);
     let all = super::questionnaire::chosen(original);
     // A job completion omits its host-only SILENCE marker from chosen().
-    all.strip_prefix(own).unwrap_or(&all).lines().rev().find_map(named)
-        .or_else(|| named(own)).unwrap_or_else(|| classify(&all))
+    let answers = || all.strip_prefix(own).unwrap_or(&all).lines().rev().map(super::questionnaire::bare);
+    answers().find_map(|answer| named(answer).or_else(|| without_build(answer).then_some(Destination::NotBuild)))
+        .or_else(|| named(own))
+        .or_else(|| (classify(own) == Destination::Ask && !without_build(own)).then(|| answers().find_map(|answer| named(&format!("compila {answer}")))).flatten())
+        .unwrap_or_else(|| classify(if without_build(own) { own } else { &all }))
+}
+
+/// «Sin compilar», «no la compiles», «no hace falta compilar».
+fn without_build(text: &str) -> bool {
+    let folded = super::investigation_intent::fold(text);
+    let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    (1..words.len()).filter(|i| build_word(words[*i])).any(|i| {
+        let before = if matches!(words[i - 1], "la" | "el" | "una" | "un" | "hacer" | "a" | "the") { i.checked_sub(2) } else { Some(i - 1) };
+        before.is_some_and(|i| matches!(words[i], "sin" | "without"))
+            || words[i.saturating_sub(3)..i].iter().any(|w| matches!(*w, "no" | "nunca" | "not" | "never" | "don" | "dont"))
+    })
 }
 
 /// A preference is not an order: never turn an explanation, a question,
@@ -71,15 +89,28 @@ pub(super) fn blocks_tool(destination: Destination, tool: &str) -> bool {
 
 impl super::Aether {
     /// Only for a recognized build, never for an integration without a rebuild.
-    pub(super) fn build_refusal(&self, original: &str, tool: &str) -> Option<&'static str> {
-        let destination = route(original, || self.direct_chat() && self.has_cloud_builder());
+    pub(super) fn build_refusal(&self, original: &str, tool: &str) -> Option<String> {
+        let destination = self.build_route(original);
         if !blocks_tool(destination, tool) { return None; }
-        Some(match destination {
-            Destination::Cloud => "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC.",
-            Destination::Local => "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube.",
-            Destination::Ask => "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo.",
-            Destination::NotBuild => "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git.",
-        })
+        let (kind, why) = match destination {
+            Destination::Cloud => (Because::Arguments, "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC."),
+            Destination::Local => (Because::Arguments, "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube."),
+            Destination::Ask => (Because::Permission, "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo."),
+            Destination::NotBuild => (Because::Permission, "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git."),
+        };
+        Some(kind.says(why))
+    }
+
+    fn build_route(&self, original: &str) -> Destination { route(original, || self.direct_chat() && self.has_cloud_builder()) }
+
+    /// «Integra … y compila en la nube» asked for with a rebuild here: the same integration without it, because the cloud
+    /// builds what comes of it (`CLOUD_AFTER`).
+    pub(super) fn merges_for_the_cloud(&self, original: &str, call: &Call) -> Option<Call> {
+        if !matches!(call.tool.as_str(), "worktrees_integrate_apply" | "schedule_worktree_integration")
+            || self.build_route(original) != Destination::Cloud { return None; }
+        let mut call = call.clone();
+        call.args.as_object_mut()?.remove("rebuild");
+        Some(call)
     }
 }
 
@@ -147,7 +178,11 @@ pub(super) fn needs_choice(text: &str) -> bool {
 }
 
 fn non_action(text: &str, words: &[&str], cloud: bool) -> bool {
-    if text.contains(['?', '¿', '«', '»', '“', '”', '‘', '’', '"', '\'', '`']) {
+    // The quotes around one name («aether/uno») are no quotation.
+    let names = |word: &&str| word.contains(['/', '#', '-']) && !word.contains(['?', '¿']);
+    if text.split_whitespace().filter(|word| !names(word))
+        .any(|word| word.contains(['?', '¿', '«', '»', '“', '”', '‘', '’', '"', '\'', '`']))
+    {
         return true;
     }
     if words.iter().any(|word| matches!(*word,

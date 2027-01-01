@@ -6,23 +6,30 @@ use crate::aether::{
     edit::handoff::{Handoff, HandoffBrief, HandoffStore},
     mission_web::Policy,
     workspace::SystemRunner,
-    worktree_tools::tests::{harness_over, Harness},
+    worktree_tools::tests::{harness_over, write_project_config, Harness},
     ConsoleEvent, ConsoleMessage,
 };
-use crate::assistant::actions::Terminals;
+use crate::assistant::{actions::Terminals, AssistantError, Limits, Provider, ProviderReply};
 use crate::persistence::{AutonomySettings, MissionBrief};
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use serde_json::json;
-use std::{fs, sync::Mutex};
+use std::{collections::VecDeque, fs, sync::{atomic::{AtomicBool, AtomicU8, Ordering}, Mutex}};
 
 mod away;
 
 /// The chat of a new Aether over the data of another one, with a simulated VM at the other end.
-fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness {
+fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness { open_chat(cloud, data, None) }
+
+/// The same, or the chat of the product with what its model says.
+fn open_chat(cloud: &Arc<Cloud>, data: &Path, interactive: Option<&[&str]>) -> Harness {
     let memory = Arc::new(Memory::open(&data.join("memory.db")).unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
     memory.aether_add_root(&cloud.pc.to_string_lossy(), 2).unwrap();
-    let h = harness_over(&[r#"{"say":"ok"}"#], memory);
+    let mut h = harness_over(interactive.unwrap_or(&[r#"{"say":"ok"}"#]), memory);
+    if interactive.is_some() {
+        Arc::get_mut(&mut h.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+        h.aether.bind_conversation("interactive");
+    }
     // A job is only waited for while its Aether is open.
     let _ = h.aether.me.set(Arc::downgrade(&h.aether));
     let far = cloud.clone();
@@ -42,23 +49,51 @@ fn rig() -> (Harness, Arc<Cloud>, PathBuf) {
     (open_aether(&cloud, &data), cloud, data)
 }
 
+/// A model that says what it is told to, in order, and keeps what it was given to read.
+#[derive(Default)]
+struct Reader { says: Mutex<VecDeque<String>>, read: Mutex<Vec<String>> }
+impl Provider for Reader {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { "reader".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.read.lock().unwrap().push(prompt.to_owned());
+        let response = self.says.lock().unwrap().pop_front().unwrap_or_else(|| r#"{"say":"De acuerdo."}"#.into());
+        Ok(ProviderReply { response, model: "reader".into(), usage: None })
+    }
+}
+
+/// «Integra … y compila»: the cloud builds what comes of it, so the branch goes in without a rebuild here and nothing is
+/// asked. With the build asked for in this PC it is done here.
 #[test]
-fn configured_builder_prevents_a_silent_local_rebuild_in_the_interactive_chat() {
-    let (cloud, db) = lab(VM);
-    let memory = Arc::new(Memory::open(&home(&db).join("memory.db")).unwrap());
-    memory.aether_add_root(&cloud.pc.to_string_lossy(), 1).unwrap();
+fn an_integration_asked_for_with_a_cloud_build_goes_in_without_the_local_rebuild() {
     for tool in ["worktrees_integrate_apply", "schedule_worktree_integration"] {
-        let call = json!({"calls":[{"tool":tool,"args":{"folder":cloud.pc,"rebuild":true}}]}).to_string();
-        let mut h = harness_over(&[&call, r#"{"say":"Usaré la VM."}"#], memory.clone());
-        Arc::get_mut(&mut h.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
-        assert!(h.aether.has_cloud_builder());
-        let reply = h.aether.say("Integra ambas ramas en main y compila").unwrap().reply;
-        assert_ne!(reply, crate::aether::build_location::QUESTION);
-        let events = h.events.lock().unwrap();
-        assert!(events.iter().any(|event| matches!(event,
-            AetherEvent::Tool { tool: name, ok: false, summary }
-                if name == tool && summary.contains("es la nube"))), "{events:?}");
-        assert!(!events.iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
+        for (order, here) in [
+            ("Integra feat-alpha en main y compila", false),
+            ("Integra feat-alpha en main y compila en la nube", false),
+            ("Integra feat-alpha en main y compila en mi PC", true),
+        ] {
+            let (cloud, db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+            drop(db);
+            let cloud = Arc::new(cloud);
+            // A rebuild here leaves this tag.
+            write_project_config(&cloud.pc, json!([{"run":["git", "--version"]}]), json!([{"run":["git", "tag", "rebuilt"]}]));
+            cloud.add_worktree_branch("feat-alpha", "src/alpha.rs", "pub fn alpha() {}\n", "Add alpha");
+            let names = json!(["feat-alpha"]);
+            let call = json!({"calls":[{"tool":tool,"args":{"folder":cloud.pc,"repo":cloud.pc,"only":names,"branches":names,"rebuild":true}}]});
+            let h = delivery_chat(&cloud, true, Some(&[]));
+            let model = Arc::new(Reader::default());
+            model.says.lock().unwrap().push_back(call.to_string());
+            h.aether.assistant.set_claude(model.clone());
+            h.aether.assistant.set_engine("claude", false, 1).unwrap();
+            h.aether.say(order).unwrap();
+            wakes(&h);
+            let read = model.read.lock().unwrap().pop().unwrap();
+            assert_eq!(read.contains(crate::aether::build_location::CLOUD_AFTER), !here, "{tool}, {order}: {read}");
+            assert_eq!(git(&cloud.pc, &["show", "main:src/alpha.rs"]), "pub fn alpha() {}", "{tool}, {order}: {read}");
+            assert_eq!(git(&cloud.pc, &["tag", "--list"]), if here { "rebuilt" } else { "" }, "{tool}, {order}");
+            assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Confirm { .. })), "{tool}, {order}");
+        }
     }
 }
 
@@ -159,22 +194,6 @@ fn one_yes_sends_an_agent_and_its_work_comes_back_as_a_mission() {
 /// 2026-12-30: an agent failed in the machine, the chat promised to bring its error and never came back.
 #[test]
 fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
-    use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
-    use std::sync::atomic::AtomicBool;
-
-    /// A model that keeps what it was given to read.
-    #[derive(Default)]
-    struct Reader(Mutex<Vec<String>>);
-    impl Provider for Reader {
-        fn name(&self) -> &'static str { "claude" }
-        fn model(&self) -> String { "reader".into() }
-        fn readiness(&self) -> Result<(), String> { Ok(()) }
-        fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
-            self.0.lock().unwrap().push(prompt.to_owned());
-            Ok(ProviderReply { response: r#"{"say":"La cuenta de Codex no pudo entrar."}"#.into(), model: "reader".into(), usage: None })
-        }
-    }
-
     const ASK: &str = "Quiero saber si el parser está bien";
     let (h, cloud, _) = rig();
     cloud.states.set(vec![(0, "failed")]);
@@ -192,7 +211,7 @@ fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
     h.aether.assistant.set_claude(reader.clone());
     h.aether.assistant.set_engine("claude", false, 1).unwrap();
     h.aether.wake().unwrap();
-    let prompt = reader.0.lock().unwrap()[0].clone();
+    let prompt = reader.read.lock().unwrap()[0].clone();
     assert!(prompt.lines().any(|line| line.contains("Lo que había pedido") && line.contains(ASK)), "{prompt}");
     for text in ["- Codex no terminó en la nube: falló tras", "Error que dio: «unexpected status 401", "  | unexpected status 401"] {
         assert!(prompt.contains(text), "{text}: {prompt}");
@@ -1511,31 +1530,73 @@ fn cloud_delivery_end_to_end_multi_branch_with_repair_delivers_binaries_and_adva
     assert!(!status.contains("Trabajos de este proyecto"), "internal child runs must not appear as standalone jobs: {status}");
 }
 
-#[test]
-fn interactive_delivery_builds_only_the_ordered_branch_without_a_second_question() {
+/// A project with two branches to integrate, `feat-alpha` and `feat-other`.
+fn two_branches() -> Arc<delivery::tests::DeliveryCloud> {
     let (cloud, db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
     drop(db);
-    let cloud = Arc::new(cloud);
     cloud.add_worktree_branch("feat-alpha", "src/alpha.rs", "pub fn alpha() {}\n", "Add alpha");
     cloud.add_worktree_branch("feat-other", "src/other.rs", "pub fn other() {}\n", "Add other");
-    let delivery = |source: &str| json!({"calls":[{"tool":"cloud_machine","args":{
+    Arc::new(cloud)
+}
+
+/// The call of a model that delivers the branch `source`.
+fn delivers(cloud: &delivery::tests::DeliveryCloud, source: &str) -> String {
+    json!({"calls":[{"tool":"cloud_machine","args":{
         "action":"deliver", "folder":cloud.pc, "branches":[source], "target":"main",
         "platforms":["linux"], "repair_agent":"none", "max_repairs":0
-    }}]}).to_string();
-    let h = delivery_chat(&cloud, true, Some(&[
-        &delivery("feat-other"), &delivery("feat-alpha"), r#"{"say":"En curso."}"#,
-    ]));
-    h.aether.say("Integra feat-alpha en main y compila").unwrap();
+    }}]}).to_string()
+}
+
+/// Nothing was asked, the call about `feat-other` was refused, and `feat-alpha` alone went in.
+fn delivered_only_alpha(h: &Harness, cloud: &delivery::tests::DeliveryCloud) {
     let events = h.events.lock().unwrap().clone();
     assert!(!events.iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::Options { .. })), "{events:?}");
     assert!(events.iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
         if tool == TOOL && summary.contains("vincular las ramas"))), "{events:?}");
-    idle(&h);
-    let rows = delivery_audited(&h);
+    idle(h);
+    let rows = delivery_audited(h);
     assert_eq!(rows.len(), 1, "only the requested delivery was admitted: {rows:?}");
     assert!(!rows[0].1, "an order is not an approval click");
     assert_eq!(git(&cloud.pc, &["show", "main:src/alpha.rs"]), "pub fn alpha() {}");
     assert!(git(&cloud.pc, &["ls-tree", "main", "src/other.rs"]).is_empty());
+}
+
+#[test]
+fn interactive_delivery_builds_only_the_ordered_branch_without_a_second_question() {
+    let cloud = two_branches();
+    let h = delivery_chat(&cloud, true, Some(&[
+        &delivers(&cloud, "feat-other"), &delivers(&cloud, "feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Integra feat-alpha en main y compila").unwrap();
+    delivered_only_alpha(&h, &cloud);
+}
+
+/// The «sí» says none of it: the order that asked does.
+#[test]
+fn a_yes_delivers_what_the_order_it_answers_had_named() {
+    let cloud = two_branches();
+    let h = delivery_chat(&cloud, true, Some(&[
+        r#"{"say":"Son dos commits. ¿Empiezo?"}"#, &delivers(&cloud, "feat-other"), &delivers(&cloud, "feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Integra feat-alpha en main y compila en la nube").unwrap();
+    assert!(delivery_audited(&h).is_empty());
+    h.aether.say("sí").unwrap();
+    delivered_only_alpha(&h, &cloud);
+}
+
+/// Whatever their branches are called, and by AETHER's own record: the words name none.
+#[test]
+fn a_delivery_takes_the_branches_of_the_agents_its_order_launched() {
+    let cloud = two_branches();
+    let h = delivery_chat(&cloud, true, Some(&[
+        r#"{"say":"De acuerdo."}"#, &delivers(&cloud, "feat-other"), &delivers(&cloud, "feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Cuando terminen los agentes integra sus ramas en main y compila en la nube").unwrap();
+    let order = h.aether.waits.origin(h.aether.conversation_key().as_ref()).project_job();
+    h.aether.waits.launched(&order, "feat-alpha");
+    Aether::follow(&Arc::downgrade(&h.aether), &order, "El agente de «alpha» terminó.", "");
+    h.aether.wake().unwrap();
+    delivered_only_alpha(&h, &cloud);
 }
 
 #[test]
@@ -1882,15 +1943,14 @@ fn cloud_launch_shortage_offers_one_shared_vm_recovery_confirmation_without_powe
     assert!(audited(&h).is_empty() && h.aether.background.running().is_empty());
 }
 
-#[test]
-fn confirmed_cloud_recovery_waits_for_terminated_and_ready_then_keeps_launch_separate() {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    let (h, cloud, data) = rig();
+/// A Google VM with 23 minutes left, which a restart opens again for hours, and what `gcloud` was asked. The stage is
+/// 0 running short, 1 terminated, 2 restarted, 3 after its first read was lost.
+fn short_vm(h: &Harness, cloud: &Arc<Cloud>, data: &Path) -> (Arc<AtomicU8>, Arc<Mutex<Vec<Vec<String>>>>, vm::gcloud::TestGcloudScope) {
     {
-        let db = Store::open(&data).unwrap();
+        let db = Store::open(data).unwrap();
         db.conn.execute("UPDATE compute_machines SET trust='google', host='35.188.64.255' WHERE machine_id IN ('nube','nube-compila')", []).unwrap();
     }
-    let stage = Arc::new(AtomicU8::new(0)); // 0 running-short, 1 terminated, 2 restarted
+    let stage = Arc::new(AtomicU8::new(0));
     let far = cloud.clone();
     let link_stage = stage.clone();
     *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
@@ -1927,7 +1987,13 @@ fn confirmed_cloud_recovery_waits_for_terminated_and_ready_then_keeps_launch_sep
         if joined.starts_with("compute ssh") { return Ok((0, String::new(), String::new())); }
         panic!("unexpected synthetic GCE operation: {args:?}");
     });
-    let _scope = vm::gcloud::TestGcloudScope::install(&data, runner);
+    (stage, calls, vm::gcloud::TestGcloudScope::install(data, runner))
+}
+
+#[test]
+fn confirmed_cloud_recovery_waits_for_terminated_and_ready_then_keeps_launch_separate() {
+    let (h, cloud, data) = rig();
+    let (stage, calls, _scope) = short_vm(&h, &cloud, &data);
 
     asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa el parser"}));
     assert!(calls.lock().unwrap().iter().all(|args| !args.join(" ").contains(" instances stop") && !args.join(" ").contains(" instances start")));
@@ -1952,6 +2018,35 @@ fn confirmed_cloud_recovery_waits_for_terminated_and_ready_then_keeps_launch_sep
     assert!(!cloud.seen.borrow().iter().any(|message| message.starts_with("start nube")));
     let audit = h.memory.audit_list(20).into_iter().find(|row| row.action_kind == vm::gcloud::AUDIT).unwrap();
     assert!(audit.approved_by_user && audit.execution_status == "ok");
+}
+
+/// In the chat of the product what waited for the VM goes on by itself while its order stands, and is asked for otherwise.
+#[test]
+fn a_restarted_vm_launches_what_its_order_asked_for_unless_they_closed_it() {
+    let args = json!({"action":"agent","agent":"claude","task":"Revisa el parser"});
+    for (typed, closes, expected) in [
+        (true, false, "Solicitud registrada: Claude en «nube»"),
+        (true, true, "La máquina ya está lista, pero el encargo que pedía este trabajo se cerró y no lancé nada. ¿Lanzo ahora"),
+        // A command of the interface opens no order.
+        (false, false, "La máquina ya está lista. ¿Lanzo ahora"),
+    ] {
+        let (cloud, db) = lab(VM);
+        let (cloud, data) = (Arc::new(cloud), home(&db));
+        let mut call = json!({"calls":[{"tool":TOOL,"args":args}]});
+        call["calls"][0]["args"]["folder"] = json!(cloud.pc);
+        let h = open_chat(&cloud, &data, Some(&[&call.to_string(), r#"{"say":"De acuerdo."}"#]));
+        cloud.states.set(vec![(0, "completed")]);
+        let (_stage, _calls, _scope) = short_vm(&h, &cloud, &data);
+        if typed { h.aether.say("Revisa el parser con Claude en la nube").unwrap(); } else { answered(&h, &cloud, args.clone()); }
+        wakes(&h);
+        if closes { h.aether.say("cancela").unwrap(); }
+        let reply = h.aether.wake().unwrap().reply;
+        assert!(reply.starts_with(expected), "{reply}");
+        idle(&h);
+        let launched = cloud.seen.borrow().iter().filter(|op| *op == "agent_start nube").count();
+        assert_eq!(launched, usize::from(typed && !closes), "{reply}");
+        assert!(!h.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
+    }
 }
 
 #[test]

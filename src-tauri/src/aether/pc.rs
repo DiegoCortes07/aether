@@ -278,11 +278,11 @@ impl Target {
         Ok(())
     }
 
-    /// The words of the order have to ask for it, or answer «sí» to the question that named it.
+    /// The words of the order have to ask for it, or the ones they just typed answer «sí» to the question that named it.
     pub(super) fn asked(&self, chat: &Aether, order: &str) -> Result<(), String> {
-        let told = super::questionnaire::chosen(order);
-        if asks_to_close(&told, &self.name) { return Ok(()); }
-        let yes = told.lines().any(|line| matches!(super::protocol::parse_answer(line), super::protocol::Answer::Yes));
+        if asks_to_close(&super::questionnaire::chosen(order), &self.name) { return Ok(()); }
+        // In a turn that the news of an order opened, a yes of that order answered something else.
+        let yes = !chat.waits.goes_on() && chat.order_text().lines().any(|line| matches!(super::protocol::parse_answer(line), super::protocol::Answer::Yes));
         if yes && chat.history().iter().rev().find(|turn| turn.role == "aether").is_some_and(|turn| offers_to_close(&turn.text, &self.name, self.pid)) { return Ok(()); }
         Err(Because::Permission.says(&format!("el usuario no ha pedido cerrar nada. Pregúntaselo así: «¿Cierro {} (PID {})? Lo que no haya guardado se pierde». Con su sí, llama otra vez.", self.name, self.pid)))
     }

@@ -49,11 +49,11 @@ Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo
 
 La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
-Cuando termina una tarea de proyecto, Aether puede continuar los pasos pedidos sin que repitas la orden. Por ejemplo, tras fusionar una rama puede ejecutar la comprobación que pediste. Una notificación ajena, un encargo deshecho o sustituido y resultados de distintas peticiones no heredan esa autorización.
+Tu encargo sigue en pie después de su turno, así que no repites la orden ni vuelves a autorizar cada paso. Por ejemplo, con «fusiona la rama interfaz en main y cuando termine ejecuta la comprobación», Aether la ejecuta al acabar la fusión, aunque entretanto le hayas preguntado otra cosa. Hace lo que dice ese encargo y nada más. [Hasta cuándo vale un encargo](#hasta-cuándo-vale-un-encargo).
 
 Un servidor no necesita acabar: el modelo también vuelve, una sola vez, cuando su salida da una dirección de este equipo o dice que ya escucha. El servidor sigue vivo y, si después se cae, su final abre otro turno.
 
-**Despachar un agente no activa el seguimiento.** Puedes ver su actividad en la interfaz. Si preguntas «¿cómo va?», Aether consulta lo que pediste una vez, sin programar otra revisión. Para recibir noticias más adelante, pide «avísame cuando termine» o «revisa el avance en cinco minutos». Esto no cambia las mediciones que le encargaste al propio agente.
+**Despachar un agente no activa el seguimiento.** Puedes ver su actividad en la interfaz. Si preguntas «¿cómo va?», Aether consulta lo que pediste una vez, sin programar otra revisión. Para recibir noticias más adelante, pide «avísame cuando termine» o «revisa el avance en cinco minutos». «Cuando terminen, integra sus cambios» también lo pide. Esto no cambia las mediciones que le encargaste al propio agente.
 
 Estos son los casos en que el chat puede continuar por sí solo:
 
@@ -62,19 +62,36 @@ Estos son los casos en que el chat puede continuar por sí solo:
 | Una tarea o mensaje **con aviso solicitado** | el agente contesta, pregunta, falla o termina; la espera de respuesta vence a los 120 minutos. |
 | Una misión **con seguimiento solicitado**, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
 | Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
-| Una integración o una publicación | termina, falla o queda bloqueada. |
+| Una integración o una publicación | termina, falla o queda bloqueada. Una [integración programada](aether-worktrees.md#integración-diferida), también si necesita tu respuesta. |
 | «Avísame cuando termine #etiqueta» | el agente declara que terminó. |
 | Una espera del modelo | llegan noticias del agente o se cumple el tiempo, hasta 12 horas. |
 
 **La espera es real.** Pide «dime qué contesta el agente» o «mira el despliegue en diez minutos»: el modelo deja una espera, que verás en `/processes`, y vuelve con lo que llegue. Una promesa del modelo no activa una espera por sí sola, ni se renueva automáticamente al vencer. Cerrar AETHER termina las esperas, y la conversación guarda una línea que lo dice. Un trabajo en la nube sigue en su máquina: al volver, pregunta por él y el modelo lo retoma.
 
 - **Lo tuyo va primero.** El turno espera a que se envíen tus mensajes en cola y a que respondas una confirmación, un cuestionario o el selector de modelo. No se pierde nada, y los botones de la última respuesta siguen disponibles.
-- **Una notificación no es una orden.** La salida de un proceso no puede ampliar el encargo ni conceder nuevos permisos.
+- **Una notificación no es una orden.** Ni la salida de un proceso, ni un agente, ni una página pueden ampliar el encargo o conceder permisos. Cerrar, quitar o reiniciar la terminal de un agente sigue pidiendo tu confirmación.
+- **Cada encargo, en su turno.** Si llegan noticias de dos encargos, el modelo las atiende por separado.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
-- **Hay un límite.** Tras 12 turnos seguidos sin que escribas, solo llegan las líneas; el modelo continúa con tu siguiente mensaje.
-- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés; lo que sigue vuelve a la conversación que la pidió.
+- **Hay un límite.** Cada encargo abre como mucho 12 turnos seguidos sin que escribas. Después solo llegan sus líneas, y el modelo continúa con tu siguiente mensaje.
+- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La pregunta de una integración programada que ya está lista se hace donde estés; lo que sigue vuelve a la conversación que la pidió.
 
 El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
+
+### Hasta cuándo vale un encargo
+
+| Si escribes… | El encargo… |
+|---|---|
+| Una pregunta («¿cómo va?») o un encargo sobre otra cosa | sigue en pie. |
+| Una respuesta corta: «sí», «dale», «sigue», «en main», «la 2» o las de un cuestionario | sigue, completado con ella. |
+| Un cambio: «espera, mejor en develop» | sigue, con el cambio. |
+| Algo en contra: «cancela», «para», «detente», «olvídalo», «déjalo», «ya no», «mejor no», «no sigas» o «espera» | se cierra, igual que los demás de esa conversación. |
+| `/undo`, `/reset` o «parar todo» | se cierra. |
+
+- **Ctrl+X** cierra solo el encargo del turno que cortas. «Sigue» lo retoma.
+- **Cerrar un encargo no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más. Para detenerlo, usa `/kill`.
+- **Ante la duda, se cierra.** Te cuesta una respuesta; lo contrario sería dar un paso que ya no querías.
+- **Por voz** puedes cerrar un encargo, no completarlo.
+- Aether recuerda los últimos 16 encargos de cada conversación mientras está abierto. Al cerrarlo solo conserva los de las integraciones programadas.
 
 ## Elegir archivos y crear un commit
 

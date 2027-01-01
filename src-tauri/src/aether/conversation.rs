@@ -133,8 +133,8 @@ impl Aether {
     }
 
     /// `/reset`: a new, empty conversation of the family becomes the current one. The old one stays stored and listed;
-    /// a pending question is dropped (its token can never run afterwards), with the tasks queued behind it. Refused
-    /// while a turn runs.
+    /// a pending question is dropped (its token can never run afterwards), with the tasks queued behind it, and what was
+    /// asked for there goes no further. Refused while a turn runs.
     pub fn new_conversation(&self) -> Result<Conversation, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         let bound = self.bound()?;
@@ -143,6 +143,7 @@ impl Aether {
         memory.conversation_create(&id, None, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
         self.drop_pending();
         self.drop_backlog();
+        self.rebind_deferred(|| self.waits.left(Some(&bound.current)));
         self.set_current(&id);
         drop(_turn);
         self.current_conversation()
@@ -279,7 +280,7 @@ impl Aether {
             }
         };
         self.clear_web();
-        self.waits.undo(Some(&bound.current));
+        self.rebind_deferred(|| self.waits.undo(Some(&bound.current)));
         let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));

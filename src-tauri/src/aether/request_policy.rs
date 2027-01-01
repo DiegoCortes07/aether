@@ -1,5 +1,6 @@
-//! A typed chat request lasts only while the host holds its turn lock.
-//! Only the host can bind a completion to an unchanged project request.
+//! What a turn may do is bound to the user's typed words, and only while the host holds its turn lock.
+//! Those words may outlive their turn as an order (`waits.rs`): only the host binds them again, to the
+//! news of what they started or to the answer that completes them.
 use super::{dispatch::global::GlobalKind, refusal::Because, Aether, HostAccess, Op, Pending, ToolOutcome};
 use std::cell::Cell;
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard, PoisonError};
@@ -10,9 +11,12 @@ pub(super) struct Scope(Mutex<Option<Input>>, AtomicBool, Mutex<()>);
 
 struct Input {
     conversation: Option<String>,
+    // The text is an order that was kept, whole, and not only the message of this turn.
     continuing_job: bool,
     // None means a structured command or explicit selection, not model arguments.
     text: Option<String>,
+    // The message of this turn alone, when they typed one: `text` may be the order it goes on with.
+    typed: Option<String>,
     // What the user typed since, which the running turn read (`steering.rs`).
     since: Option<String>,
 }
@@ -94,37 +98,42 @@ impl Aether {
 
     pub(super) fn enter_request(&self, text: Option<&str>) -> Turn<'_> {
         if text.is_some() { self.nothing_handed_over(); }
-        self.bind_request(text, false)
+        self.bind_request(text, text.map(str::to_owned), false)
     }
 
-    /// The host marked every arrival as a project job with the same origin.
-    /// Never derive authority from output, a truncated summary or an old order
-    /// overtaken by a newer message. Stop/undo invalidate the origin in waits.
-    pub(super) fn continue_project_request(&self, request: &str) -> Option<Turn<'_>> {
+    /// The host marked every arrival as a job of the same order. The words come from that order, whole, and
+    /// never from output or from the summary the turn reads. A stop, `/undo` or words against it close it in waits.
+    pub(super) fn continue_project_request(&self) -> Option<Turn<'_>> {
         if !self.direct_chat() || !self.waits.waking() {
             return None;
         }
-        let original = super::questionnaire::chosen(request);
-        if original.is_empty()
-            || original.contains('…')
-            || self.waits.origin(self.conversation_key().as_ref()).request() != original
-        {
-            return None;
-        }
-        Some(self.bind_request(Some(&original), true))
+        let order = self.waits.order(self.conversation_key().as_ref())?;
+        Some(self.bind_request(Some(&order), None, true))
     }
 
-    fn bind_request(&self, text: Option<&str>, continuing_job: bool) -> Turn<'_> {
+    /// What the user typed or chose goes on with `order`, which already has it as its last answer.
+    pub(super) fn join_request(&self, order: String) -> Option<Turn<'_>> {
+        let typed = self.request_scope.0.lock().unwrap().as_ref().and_then(|input| input.typed.clone());
+        self.direct_chat().then(|| self.bind_request(Some(&order), typed, true))
+    }
+
+    /// A choice on a launch screen that opens no turn: it answers the order that opened the screen, when one did.
+    pub(super) fn enter_choice(&self) -> Turn<'_> {
+        let order = self.waits.heard(self.conversation_key().as_ref(), None, None);
+        self.bind_request(order.as_deref(), None, order.is_some())
+    }
+
+    fn bind_request(&self, text: Option<&str>, typed: Option<String>, continuing_job: bool) -> Turn<'_> {
         let conversation = self.conversation_key();
         *self.request_scope.0.lock().unwrap() =
-            Some(Input { conversation, continuing_job, text: text.map(str::to_owned), since: None });
+            Some(Input { conversation, continuing_job, text: text.map(str::to_owned), typed, since: None });
         Turn(&self.request_scope)
     }
 
     /// Words the user typed while the turn runs: as much their request as the line that started it.
     pub(super) fn extend_request(&self, said: &str) {
         if let Some(input) = self.request_scope.0.lock().unwrap().as_mut() {
-            if let Some(text) = &mut input.text { *text = super::questionnaire::and_said(text, said); }
+            for text in [&mut input.text, &mut input.typed].into_iter().flatten() { *text = super::questionnaire::and_said(text, said); }
             input.since = Some(input.since.take().map_or_else(|| said.to_owned(), |before| format!("{before}\n\n{said}")));
         }
     }
@@ -198,17 +207,32 @@ impl Aether {
         }
         let chat = self.conversation_key();
         self.request_scope.0.lock().unwrap().as_ref().is_some_and(|input| {
-            input.conversation == chat && (!self.waits.unasked() || (input.continuing_job && self.waits.waking()))
+            input.conversation == chat && (!self.waits.unasked() || (input.continuing_job && self.waits.goes_on()))
         })
     }
 
-    /// What the user typed for the turn that runs. Empty when nobody asked for it, and for a command.
+    /// What the user typed for the turn that runs: of an answer that goes on with an order, the answer alone. In a turn that the
+    /// news of an order opened, that order. Empty when nobody asked for it, and for a command.
     pub(super) fn order_text(&self) -> String {
-        if !self.requested_action() {
+        if beside() || !self.requested_action() {
             return String::new();
         }
         let scope = self.request_scope.0.lock().unwrap();
-        scope.as_ref().and_then(|input| input.text.as_deref()).map(super::questionnaire::chosen).unwrap_or_default()
+        scope.as_ref().and_then(|input| input.typed.as_deref().or(input.text.as_deref())).map(super::questionnaire::chosen).unwrap_or_default()
+    }
+
+    /// The user's words this turn acts for. None when it acts for none, or for something they chose on a screen.
+    pub(super) fn requested_words(&self) -> Option<String> {
+        if beside() || !self.requested_action() {
+            return None;
+        }
+        self.request_scope.0.lock().unwrap().as_ref().and_then(|input| input.text.clone())
+    }
+
+    /// The same when they are an order that was kept: more than the message of this turn, or than what its news quote.
+    pub(super) fn kept_order(&self) -> Option<String> {
+        let kept = self.request_scope.0.lock().unwrap().as_ref().is_some_and(|input| input.continuing_job);
+        kept.then(|| self.requested_words()).flatten()
     }
 
     /// Provider callbacks have no user text of their own. Check the same host
@@ -217,14 +241,15 @@ impl Aether {
         if super::processes::is_build_command(command) {
             let order = self.request_scope.0.lock().unwrap().as_ref().and_then(|i| i.text.clone()).unwrap_or_default();
             if let Some(reason) = self.build_refusal(&order, super::operation::TOOL) {
-                return Err(reason.to_owned());
+                return Err(reason);
             }
         }
         Ok(())
     }
 
     /// A build location is not a choice of source branches. An inferred
-    /// delivery must not silently take an unrelated worktree along with it.
+    /// delivery must not silently take an unrelated worktree along with it:
+    /// only the ones its words name, and the ones of the agents it launched.
     pub(super) fn requested_delivery<'a>(&self, target: &str, sources: impl Iterator<Item = &'a str>) -> bool {
         if !self.direct_chat() {
             return true;
@@ -232,9 +257,11 @@ impl Aether {
         if !self.requested_action() {
             return false;
         }
+        let launched = self.waits.launched_here(self.conversation_key().as_ref());
         let scope = self.request_scope.0.lock().unwrap();
         let Some(input) = scope.as_ref() else { return false };
         let Some(text) = &input.text else { return true };
+        let sources = sources.filter(|source| !launched.iter().any(|branch| branch == source));
         delivery_matches(&super::questionnaire::chosen(text), target, sources)
     }
 
@@ -243,7 +270,9 @@ impl Aether {
     pub(super) fn run_requested(&self, pending: Pending) -> ToolOutcome {
         if !self.requested_action() || pending.removes_terminal(&self.assistant) {
             self.discard_prepared(&pending);
-            return self.refuse("request", "Esta acción necesita una petición directa en el chat activo.");
+            return self.refuse("request", &Because::Permission.says(
+                "Nadie ha pedido esto en el chat, o lo que lo pedía ya se cerró. Cuéntale qué harías y pregúntaselo en una frase: con su «sí» se hace.",
+            ));
         }
         let edit = matches!(pending, Pending::Op { op: Op::Edit(_), .. });
         let mut ran = false;
@@ -260,12 +289,17 @@ impl Aether {
     }
 }
 
-fn delivery_matches<'a>(text: &str, target: &str, mut sources: impl Iterator<Item = &'a str>) -> bool {
-    let names = text
-        .split(|c: char| c.is_whitespace() || "«»\"'`,;:()[]".contains(c))
+/// The words of `text`, without the marks that a name may have around it.
+fn names(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "«»\"'`,;:()[]".contains(c))
         .map(|word| word.trim_end_matches(['.', '?', '!']))
-        .collect::<Vec<_>>();
+        .filter(|word| !word.is_empty())
+}
+
+fn delivery_matches<'a>(text: &str, target: &str, mut sources: impl Iterator<Item = &'a str>) -> bool {
+    let names = names(text).collect::<Vec<_>>();
     names.contains(&target)
+        && corrected(text).is_none_or(|(branch, wanted)| (branch == target) == wanted)
         && sources.all(|source| {
             if names.contains(&source) {
                 return true;
@@ -276,10 +310,25 @@ fn delivery_matches<'a>(text: &str, target: &str, mut sources: impl Iterator<Ite
             let Some((slug, id)) = topic.rsplit_once('-') else { return false };
             id.len() == 6
                 && id.bytes().all(|c| c.is_ascii_hexdigit())
-                && names.iter().any(|name| {
-                    !name.is_empty() && (*name == topic || *name == slug || name.strip_prefix('#') == Some(id))
-                })
+                && names.iter().any(|name| *name == topic || *name == slug || name.strip_prefix('#') == Some(id))
         })
+}
+
+/// Where their last answer sends it, when it only says that: «no, mejor en develop». False for the place it rejects: «no en
+/// main» about an order that had named it.
+fn corrected(text: &str) -> Option<(&str, bool)> {
+    // «En la nube», «en paralelo»: no branch.
+    const OTHER: [&str; 20] = [
+        "la", "el", "las", "los", "mi", "tu", "un", "una", "este", "esta", "ese", "esa", "the", "my", "this", "paralelo",
+        "segundo", "orden", "cuanto", "local",
+    ];
+    text.lines().enumerate().skip(1).filter_map(|(at, answer)| {
+        let mut words = names(super::questionnaire::bare(answer)).peekable();
+        let no = words.next_if(|word| word.eq_ignore_ascii_case("no")).is_some();
+        let to = words.next().is_some_and(|word| ["en", "a", "in", "into", "to"].contains(&word.to_lowercase().as_str()));
+        let branch = words.next().filter(|branch| to && !OTHER.contains(&branch.to_lowercase().as_str()))?;
+        Some((branch, !no || !text.lines().take(at).any(|line| names(line).any(|name| name == branch))))
+    }).last()
 }
 
 #[cfg(test)]
@@ -301,5 +350,19 @@ mod tests {
             [topic, "aether/sin-confirmacion-extra-vm-965ada"].into_iter()
         ));
         assert!(!delivery_matches("Integra #965ada en main", "main", [topic].into_iter()));
+    }
+
+    /// Their last word on where it goes counts, and not the first.
+    #[test]
+    fn an_answer_that_changes_the_target_leaves_the_first_one_out() {
+        let order = |answer: &str| format!("Integra alfa en main y compila\n{answer}");
+        for answer in ["no, en develop", "no en develop", "no mejor en develop", "mejor en develop", "sí, pero en develop", "en develop"] {
+            assert!(!delivery_matches(&order(answer), "main", ["alfa"].into_iter()), "{answer}");
+            assert!(delivery_matches(&order(answer), "develop", ["alfa"].into_iter()), "{answer}");
+        }
+        for answer in ["sí", "en la nube", "En este PC", "en paralelo", "sí, y compila en la nube", "no lo borres en develop"] {
+            assert!(delivery_matches(&order(answer), "main", ["alfa"].into_iter()), "{answer}");
+        }
+        assert!(!delivery_matches(&order("no en main"), "main", ["alfa"].into_iter()), "they said where it does not go");
     }
 }

@@ -6728,6 +6728,31 @@ fn the_end_of_a_mission_brings_the_model_back_with_the_last_words_of_its_agent()
     assert!(!r.aether.wake_due(), "one turn takes it");
 }
 
+/// In the chat of the product «cuando termine» asks to come back for the next step, and AETHER's own record says which branch
+/// is of the agent that the order launched.
+#[test]
+fn an_order_that_waits_for_its_agent_comes_back_and_keeps_its_branch() {
+    let mut r = rig_with_temp_handoffs();
+    Arc::get_mut(&mut r.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    r.aether.bind_conversation("tui");
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    let order = "lanza un agente para arreglar el CSS e integra su rama en main cuando termine";
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": "estilo"})), DONE.into()]);
+    r.aether.say(order).unwrap();
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert_eq!(confirmation_count(&r), 0);
+    let branch = r.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
+    let launched = || r.aether.waits.launched_here(r.aether.conversation_key().as_ref());
+    assert_eq!(launched(), [branch.clone()]);
+    r.aether.say("¿Qué falta?").unwrap();
+    assert!(launched().is_empty(), "the question launched none");
+    session_event(&r, crate::model::Kind::Message, |e| e.text = Some("Arreglé el menú.".into()));
+    r.host.alive.store(false, Ordering::SeqCst);
+    let read = woken(&r);
+    assert!(read.contains(order) && read.contains("  | Arreglé el menú.\n"), "{read}");
+    assert_eq!(launched(), [branch], "its news go on with the order that launched it");
+}
+
 /// The report takes minutes of silence, and the agent closed its turn long before.
 #[test]
 fn the_model_is_back_when_the_agent_closes_its_turn_and_the_report_is_only_a_line() {

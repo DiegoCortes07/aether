@@ -52,7 +52,7 @@ impl Aether {
         let said = said.join("\n\n");
         self.extend_request(&said);
         // The matter stays the one of the order: a job that comes back does it for both.
-        self.waits.heard(self.conversation_key().as_ref(), None, Some(&said));
+        self.rebind_deferred(|| self.waits.heard(self.conversation_key().as_ref(), None, Some(&said)));
         self.keep_typed(&said);
         self.emit_console_block(|| ConsoleMessage::Steered(ids));
         Some(said)

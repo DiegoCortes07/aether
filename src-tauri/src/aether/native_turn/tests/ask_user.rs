@@ -210,6 +210,33 @@ fn a_turn_refused_before_it_starts_gives_the_form_back() {
     assert_eq!(chat.turns().len(), 1);
 }
 
+/// In the chat of the product they complete the order that asked, and so do the news of what it starts from then on.
+#[test]
+fn the_answers_complete_the_order_that_asked() {
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    // Not `attach`: its look-out takes the turn of a bound chat now and then.
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    let chat = Chat::new(|turn, mcp| {
+        if turn == 1 { mcp.call("ask_user", scope()); return answer("Falta el alcance."); }
+        answer("Exportado.")
+    });
+    let runner: Arc<dyn NativeRunner> = chat.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    r.aether.say("exporta el historial").unwrap();
+    let form = r.aether.waiting_form().unwrap();
+    r.aether.answer_form(form.id, &[Reply::Picked(vec![1])], None, None).unwrap();
+    let job = r.aether.origin().project_job();
+    crate::aether::Aether::follow(&Arc::downgrade(&r.aether), &job, "La exportación terminó.", "12 chats");
+    r.aether.wake().unwrap();
+    let turns = chat.turns();
+    assert!(turns.len() == 3 && turns[2].1.contains(&format!("- Lo que había pedido{BETWEEN}exporta el historial Todos\n")), "{turns:?}");
+}
+
 /// What the request had already got done before the question is not asked of the model again after it.
 #[test]
 fn the_steps_done_before_the_question_do_not_come_back_with_the_answers() {

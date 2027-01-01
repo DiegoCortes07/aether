@@ -1217,6 +1217,7 @@ impl Aether {
         // Every mission keeps its card, delivery checks and result. Only a requested follow-up
         // counts as a reason for the model to come back (`waits::State::following`).
         let origin = self.origin();
+        if !m.plan.is_folder() { self.waits.launched(&origin, &m.plan.branch); }
         let ongoing = origin.follows_updates();
         let rest = origin.resting();
         let awake = origin.follows_agent().then_some(origin);

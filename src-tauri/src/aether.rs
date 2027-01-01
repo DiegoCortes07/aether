@@ -2751,7 +2751,8 @@ impl Aether {
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
         engine.recover_workbenches();
-        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that.
+        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that, or the order it was
+        // kept with.
         engine.recover_schedules();
         engine
     }
@@ -2999,7 +3000,7 @@ impl Aether {
         *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.drop_offered_options();
         drop(self.take_form());
-        self.waits.forget(self.conversation_key().as_ref());
+        self.rebind_deferred(|| self.waits.forget(self.conversation_key().as_ref()));
         self.clear_web();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -3284,6 +3285,8 @@ impl Aether {
         // The turn lock is held for exactly as long as a turn runs, so failing to take it means work is live.
         let working = self.turn.try_lock().is_err();
         self.stop.store(true, Ordering::SeqCst);
+        // The order it was about stops with it: what that left running may still tell how it ended, and nothing more.
+        if working { self.rebind_deferred(|| self.waits.cut(self.conversation_key().as_ref())); }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.assistant.cancel();
         // One take, one answer: what was taken is what gets rejected and what gets reported.
@@ -3456,7 +3459,7 @@ impl Aether {
         let build_choice = build_request.as_deref().filter(|_| can_pick_build)
             .and_then(|order| build_location::complete_choice(order, text, saved_options.as_deref()?));
         let _request = if woken {
-            answers.filter(|a| a.project_followup).and_then(|a| self.continue_project_request(&a.request))
+            answers.filter(|a| a.project_followup).and_then(|_| self.continue_project_request())
         } else {
             (!retry_build && !voice && total <= limit && !request_text.trim().is_empty())
                 .then(|| self.enter_request(Some(build_choice.as_deref().unwrap_or(request_text))))
@@ -3601,10 +3604,30 @@ impl Aether {
                 }
             }
         }
-        if !woken && !retry_build {
-            let choice = saved_options.as_deref().and_then(|opts| protocol::resolve_option_choice(text, opts).map(|i| opts[i].as_str()));
-            self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice);
-        }
+        // A wrong number of the build menu is neither an order nor an answer.
+        // What they typed may go on with an order that was kept, and a choice on the launch screen answers the one that opened
+        // it: the turn acts for all of it then. Words said aloud, or cut, act for none.
+        let choice = saved_options.as_deref().and_then(|opts| protocol::resolve_option_choice(text, opts).map(|i| opts[i].as_str()));
+        let joined = if woken || retry_build { None } else {
+            let asks = saved_options.as_ref().is_some_and(|options| !options.is_empty())
+                || history.iter().rev().find(|(role, _)| role == "aether").is_some_and(|(_, said)| waits::leaves_a_question(said));
+            self.waits.asks(key.as_ref(), asks);
+            self.rebind_deferred(|| if picked.is_some() || _request.is_some() {
+                self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice)
+            } else {
+                self.waits.overheard(key.as_ref(), Some(request_text), choice);
+                None
+            })
+        };
+        let _joined = joined.and_then(|order| self.join_request(order));
+        // A waiting integration may have asked them something: their typed yes or no answers it when nothing else waits for it.
+        let deferred = if woken || retry_build { None } else {
+            let free = _request.is_some() && picked.is_none() && answers.is_none() && paths.is_empty() && attached.is_empty() && profile_offer.is_none()
+                && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none();
+            let since: Vec<String> = history.iter().rev().take_while(|(role, _)| role == "aether").map(|(_, said)| said)
+                .filter(|said| !said.starts_with("[Opciones ofrecidas")).take(2).cloned().collect();
+            self.answer_deferred(free.then_some(choice.unwrap_or(request_text)), &since)
+        };
         if !save_transcript { self.thread.leases.invalidate(); }
         // Saving in the local transcript does not opt into reusable prompt files.
         if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && !excluded && paths.is_empty() && !engine.is_direct_api()); }
@@ -3718,7 +3741,7 @@ impl Aether {
             // It starts the launch chosen or it is an error: it never becomes a message for the model.
             let launched = self.answer_pending(&user, text, false, save_transcript, limit, &history, session_id, &engine, picked);
             Some(launched.ok_or_else(|| AssistantError::new("stale", launch_selection::STALE))?)
-        } else if let Some(reply) = draft {
+        } else if let Some(reply) = draft.or(deferred) {
             Some(self.finish_turn(&reply, save_transcript))
         } else if let Some((message, query)) = ordered {
             Some(self.message_then_search(message, &query, limit, &history, session_id, &engine, save_transcript)?)
@@ -5577,8 +5600,9 @@ impl Aether {
         if self.read_only_host() && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !self.inspector_allows(call) {
             return self.refuse_before_dispatch(&call.tool, READ_ONLY_REFUSAL);
         }
-        // Nobody asked for what runs now, so nothing changes without a card. A batch has one for all it holds.
-        if self.waits.unasked() && !batch::collecting() && ![&READ_ONLY_TOOLS[..], ASK_FIRST].iter().any(|tools| tools.contains(&call.tool.as_str())) {
+        // Nobody asked for what runs now, so nothing changes without a card, unless it goes on with an order of theirs. A batch
+        // has one for all it holds.
+        if self.waits.unasked() && !batch::collecting() && !self.requested_action() && ![&READ_ONLY_TOOLS[..], ASK_FIRST].iter().any(|tools| tools.contains(&call.tool.as_str())) {
             return self.refuse_before_dispatch(&call.tool, UNASKED_REFUSAL);
         }
         if call.tool == "computer_act" && call.args["kind"] == "set_value" {
@@ -6354,7 +6378,9 @@ impl Aether {
     }
 
     fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>) -> ToolOutcome {
-        if let Some(original) = original {
+        // An order that goes on says more than this message, or than what the news of a job quote of it.
+        let kept = self.kept_order();
+        if let Some(original) = kept.as_deref().or(original) {
             let build_action = match call.tool.as_str() {
                 "project_process" | operation::TOOL => processes::is_build_command(&call.text("command")),
                 "run_command" => call.args["command"] == "build",
@@ -6364,13 +6390,21 @@ impl Aether {
                 _ => false,
             };
             if build_action {
+                if let Some(merge) = self.merges_for_the_cloud(original, call) {
+                    let merged = self.run_tool_with_origin(&merge, budget, sources, Some(original), require_start_confirmation, stamp);
+                    let done = merged.dispatch_succeeded();
+                    return match merged {
+                        ToolOutcome::Result(text) if done => ToolOutcome::Result(format!("{text}\n{}", build_location::CLOUD_AFTER)),
+                        other => other,
+                    };
+                }
                 if let Some(reason) = self.build_refusal(original, &call.tool) {
-                    return self.refuse(&call.tool, reason);
+                    return self.refuse(&call.tool, &reason);
                 }
             }
         }
         // From here the order is the user's own request; only the brief of a mission also takes what a form decided.
-        let (whole, original) = (original, original.map(questionnaire::asked_for));
+        let (whole, original) = (kept.as_deref().or(original), original.map(questionnaire::asked_for));
         let selected = self.thread.portable.has_selection();
         if matches!(call.tool.as_str(), "start_agent" | resume::TOOL | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
             && (selected || original.and_then(recall::Range::parse).is_some()) {
@@ -8479,10 +8513,12 @@ impl Aether {
         propose(RunOp { project, local, command, declared: None, conversation }, vec![])
     }
 
-    /// What the user's words name for an edit. A bare «sí» takes it from the question it answers.
+    /// What the user's words name for an edit, also the ones of an order they go on with. A bare «sí» takes it from the
+    /// question it answers, which is the last one only in the turn they typed it.
     fn edit_words(&self) -> edit::words::Words {
-        let said = self.history().into_iter().rev().find(|turn| turn.role == "aether");
+        let said = self.history().into_iter().rev().find(|turn| turn.role == "aether" && !self.waits.goes_on());
         edit::words::Words::read(&self.order_text(), said.as_ref().map(|turn| turn.text.as_str()))
+            .within(self.kept_order().as_deref().map(questionnaire::chosen).as_deref())
     }
 
     fn edit_file_tool(&self, call: &Call) -> ToolOutcome {

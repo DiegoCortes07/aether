@@ -764,7 +764,7 @@ impl Aether {
             return self.refuse(TOOL, &crate::aether::refusal::Because::Arguments.says("sinceHoursAgo solo se usa con action=\"status\""));
         }
         // It opens at once, and nobody asked for it.
-        if req.action == Action::Terminal && self.waits.unasked() { return self.refuse(TOOL, UNASKED_REFUSAL); }
+        if req.action == Action::Terminal && self.waits.unasked() && !self.requested_action() { return self.refuse(TOOL, UNASKED_REFUSAL); }
         if req.action == Action::Deliver {
             if req.task.is_some() || req.level.is_some() || req.id.is_some() || req.agent.is_some() {
                 return self.refuse(TOOL, "en deliver no indiques task, level, id ni agent (usa repair_agent para elegir el agente de reparación)");
@@ -959,7 +959,8 @@ impl Aether {
         Ok(self.offer_cloud_start(db, plan, repair, notes, intent))
     }
 
-    /// Reprobe and build a fresh ordinary approval. A stale launch must never trigger a second power cycle.
+    /// Reprobe and build a fresh ordinary approval, or start it when it goes on with the order that asked for it
+    /// (`Aether::wake`). A stale launch must never trigger a second power cycle.
     pub(in crate::aether) fn resume_after_power(&self, next: ResumeLaunch) -> Result<String, String> {
         if self.read_only_host() || self.stop.load(std::sync::atomic::Ordering::SeqCst) || self.web_tainted() {
             return Err("el chat ya no admite esta operación".into());
@@ -974,9 +975,12 @@ impl Aether {
             return Err("la rama o el commit cambiaron durante la comprobación".into());
         }
         if let Some(failure) = &next.repair { failure.plan(&plan)?; }
-        match self.offer_cloud_start(&db, plan, next.repair, next.notes, LaunchIntent::Propose) {
+        let offered = self.offer_cloud_start(&db, plan, next.repair, next.notes, LaunchIntent::Propose);
+        let started = offered.dispatch_succeeded();
+        match offered {
             ToolOutcome::Ask(question) => Ok(question),
-            ToolOutcome::Result(why) => Err(why),
+            ToolOutcome::Result(text) if started => Ok(text),
+            ToolOutcome::Result(text) => Err(crate::aether::refusal::why(&text).unwrap_or(&text).to_owned()),
         }
     }
 
@@ -1030,7 +1034,7 @@ impl Aether {
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let plan = delivery::prepare_delivery(&mut db, &repo, &project, &dreq, &io)?;
         if !self.requested_delivery(&plan.target_branch, plan.included_branches.iter().map(|source| source.branch.as_str())) {
-            return Err("El destino de compilación ya está elegido, pero no pude vincular las ramas de esta entrega con el encargo. Aclara solo qué ramas o misiones integrar y en cuál; no incluyas otras.".into());
+            return Err(crate::aether::refusal::Because::Permission.says("El destino de compilación ya está elegido, pero no pude vincular las ramas de esta entrega con el encargo. Pregunta en una frase solo qué ramas o misiones integrar y en cuál; no incluyas otras."));
         }
         let details = plan.details(&db);
         let parts = plan.parts(&db);
@@ -1171,7 +1175,7 @@ impl Aether {
 
     /// The script that prepares a machine by hand. It is written at once, so only for whoever asked for it.
     fn cloud_installer(&self, db: &Store, repo: &Checkout, project: &str) -> Result<ToolOutcome, String> {
-        if self.waits.unasked() { return Err(UNASKED_REFUSAL.into()); }
+        if self.waits.unasked() && !self.requested_action() { return Err(UNASKED_REFUSAL.into()); }
         let text = vm::installer(db, repo, project, false)?;
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(text.lines().next().unwrap_or_default(), 160) });
         Ok(ToolOutcome::Result(text))
@@ -1406,11 +1410,7 @@ impl Aether {
                 let trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
-                let mut origin = self.origin();
-                if matches!(&plan.job, Job::Build { .. }) && self.requested_action() {
-                    origin = origin.project_job();
-                }
-                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, origin,
+                let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
                     || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
                     move |line, ticket| line.run(ticket, move |db, repo, io| {
                         if repair.is_some() || matches!(plan.job, Job::Build { level: windows_release::RECIPE }) {
@@ -1458,13 +1458,12 @@ impl Aether {
         let summary = plan.summary();
         let target_lock = plan.target_lock();
         let root = plan.repo_root.clone();
-        let origin = if self.requested_action() { self.origin().project_job() } else { self.origin() };
         let started = self.cloud_thread_with_kind(
             delivery::AUDIT,
             &target_lock,
             &root,
             &summary,
-            origin,
+            self.origin(),
             || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
             move |line, ticket| line.run(ticket, |db, repo, io| {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
@@ -1562,6 +1561,7 @@ impl Aether {
                 Ok(None) => return,
                 Ok(Some(report)) => {
                     if let Some(landed) = report.landed {
+                        if let Some(chat) = line.engine.upgrade() { chat.waits.launched(&line.chat, &landed.plan.branch); }
                         settle(&mut missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner), landed);
                     }
                     (report.text, report.output, report.resume)

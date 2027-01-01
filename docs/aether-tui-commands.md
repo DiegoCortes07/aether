@@ -171,7 +171,7 @@ La autorización de una operación se confirma en su tarjeta o, si es un inicio 
 
 | Comando | Uso | Efecto y límites |
 |---|---|---|
-| `/reset` | `/reset` | Empieza una conversación nueva; la anterior permanece guardada y puede reabrirse con `/resume`. |
+| `/reset` | `/reset` | Empieza una conversación nueva; la anterior permanece guardada y puede reabrirse con `/resume`. [Cierra sus encargos](aether-chat-processes.md#hasta-cuándo-vale-un-encargo): lo que siga en marcha termina, sin dar el paso siguiente. |
 | `/resume` | `/resume` o `/resume <n o id>` | Lista conversaciones guardadas o reabre una por posición o ID. |
 | `/rename` | `/rename <título>` | Cambia el título de la conversación actual. |
 | `/undo` | `/undo` | Borra de la conversación guardada tu último mensaje y la respuesta de AETHER. No revierte acciones externas que ya ocurrieron. |

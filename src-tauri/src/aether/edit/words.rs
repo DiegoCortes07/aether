@@ -30,7 +30,8 @@ struct Clause {
     told: bool,
 }
 
-pub(crate) struct Words(Vec<Clause>);
+/// What they typed last and, apart, the order it goes on with.
+pub(crate) struct Words(Vec<Clause>, Vec<Clause>);
 
 impl Words {
     /// `order`: what the user typed. `reply`: what AETHER said last, which a bare «sí» answers.
@@ -42,11 +43,18 @@ impl Words {
                 // «¿Lo dejo sin tocar?»: the yes leaves it alone.
                 .filter(|clause| !clause.words.iter().any(|word| has("tocar toco dejo dejar dejarlo leave keep", word))));
         }
-        Self(clauses)
+        Self(clauses, Vec::new())
+    }
+
+    /// The same when they go on with `order`, which is read where these words say nothing.
+    pub(crate) fn within(mut self, order: Option<&str>) -> Self {
+        self.1 = order.and_then(backlog::instruction).map(clauses).unwrap_or_default();
+        self
     }
 
     fn open(&self, hit: impl Fn(&Clause) -> bool) -> bool {
-        let found: Vec<&Clause> = self.0.iter().filter(|clause| hit(clause)).collect();
+        let said = if self.0.iter().any(&hit) { &self.0 } else { &self.1 };
+        let found: Vec<&Clause> = said.iter().filter(|clause| hit(clause)).collect();
         !found.iter().any(|clause| clause.denied) && found.iter().any(|clause| !clause.told)
     }
 
@@ -172,6 +180,14 @@ mod tests {
     use super::*;
 
     fn says(order: &str, rel: &str) -> bool { Words::read(order, None).name(Path::new(rel)) }
+
+    #[test]
+    fn what_they_typed_last_decides_and_the_order_it_goes_on_with_says_the_rest() {
+        let file = |said: &str, order: &str| Words::read(said, None).within(Some(order)).name(Path::new("src/quota.rs"));
+        assert!(file("22", "sube el límite de quota.rs al número que te diga"), "the order had named it");
+        assert!(file("sí, edita quota.rs", "arregla todo sin tocar quota.rs"), "they changed their mind");
+        assert!(!file("mejor no toques quota.rs", "arregla quota.rs") && !file("dale", "arregla main.rs"));
+    }
 
     #[test]
     fn a_file_is_named_as_people_write_it() {

@@ -51,6 +51,13 @@ struct Kept {
     choices: Value,
     rebuild: bool,
     rebuild_steps: Vec<String>,
+    /// Only what the interactive chat scheduled has them (`DeferredIntegration::order`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<String>,
 }
 
 pub(super) fn write(item: &DeferredIntegration) -> String {
@@ -66,12 +73,16 @@ pub(super) fn write(item: &DeferredIntegration) -> String {
         choices: json!({ "strategy": strategy_token(item.strategy), "verify": item.verify.token(), "mode": mode.token() }),
         rebuild: item.rebuild,
         rebuild_steps: item.rebuild_steps.clone(),
+        order: item.order.clone(),
+        moved: item.moved.clone(),
+        held: item.held.clone(),
     };
     serde_json::to_string(&kept).unwrap_or_default()
 }
 
 /// A kept integration, waiting again; `None` for one that cannot be read. One allowed to go in without asking needs a
-/// new yes for that: nothing acts just because it was loaded.
+/// new yes for that: nothing acts just because it was loaded. The order it was kept with is that yes in the interactive chat
+/// (`Aether::bind_deferred`).
 pub(super) fn read(kept: &str) -> Option<DeferredIntegration> {
     let kept: Kept = serde_json::from_str(kept).ok()?;
     let choices = Call { tool: String::new(), args: kept.choices };
@@ -81,6 +92,9 @@ pub(super) fn read(kept: &str) -> Option<DeferredIntegration> {
     item.verify = parse_schedule_verify(&choices).ok()?;
     item.rebuild = kept.rebuild;
     item.rebuild_steps = kept.rebuild_steps;
+    item.order = kept.order;
+    item.moved = kept.moved;
+    item.held = kept.held;
     item.renew = parse_schedule_mode(&choices).ok()? == Mode::Preauthorized;
     Some(item)
 }

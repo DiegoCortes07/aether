@@ -59,6 +59,8 @@ enum Why {
 fn uncommitted(n: usize) -> String { if n == 1 { "1 cambio sin commitear".into() } else { format!("{n} cambios sin commitear") } }
 
 impl Holding {
+    pub(super) fn who(&self) -> String { self.name.clone() }
+
     /// `x`, or `x (3 cambios sin commitear)` when it is more than working.
     pub(super) fn label(&self) -> String {
         let why = match &self.why {

@@ -21,7 +21,7 @@ impl IsolatedGit {
     }
 }
 
-fn chat_with_project_merge(repo: &TempRepo) -> Rig {
+pub(in crate::aether::tests) fn chat_with_project_merge(repo: &TempRepo) -> Rig {
     let call = process_merge_call(repo);
     let seq = Arc::new(Seq { replies: Mutex::new([call].into_iter().collect()), prompts: Mutex::new(vec![]) });
     let r = rig_events_runner(seq.clone(), seq, AutonomySettings { enabled: true, edits: true, ..none() },
