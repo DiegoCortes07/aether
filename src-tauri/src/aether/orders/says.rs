@@ -47,10 +47,17 @@ pub fn task(order: &Order, at: usize, run: &Run, before: Option<&Run>) -> String
             tail(output, OUTPUT_CHARS)),
     }];
     parts.push(format!("Es parte de un encargo del usuario, que lo escribió así: «{}»", cut(&order.grant.words, WORDS_CHARS)));
-    let others: Vec<&str> = order.steps.iter().enumerate()
-        .filter(|(i, other)| *i != at && matches!(other.work, Work::Agent { .. })).map(|(_, other)| other.title.as_str()).collect();
-    if run.errand == Errand::Task && !others.is_empty() {
-        parts.push(format!("Otros agentes hacen, cada uno en su rama: {}. No hagas lo de ellos.", others.join("; ")));
+    if run.errand == Errand::Task {
+        let behind = order.behind(at);
+        if let Some(((last, tip), rest)) = behind.split_last() {
+            let mut said = vec![format!("Tu carpeta parte de lo que terminó «{last}» (rama «{}»).", tip.branch)];
+            said.extend(rest.iter().map(|(title, tip)| format!("También terminó «{title}»: si necesitas su trabajo, únelo con `git merge {}`.", tip.branch)));
+            parts.push(said.join(" "));
+        }
+        let others: Vec<&str> = order.steps.iter().enumerate()
+            .filter(|(i, other)| *i != at && matches!(other.work, Work::Agent { .. }) && other.state != State::Dropped && !step.after.contains(&other.id))
+            .map(|(_, other)| other.title.as_str()).collect();
+        if !others.is_empty() { parts.push(format!("Otros agentes hacen, cada uno en su rama: {}. No hagas lo de ellos.", others.join("; "))); }
     }
     if let Some(before) = before {
         parts.push(format!(

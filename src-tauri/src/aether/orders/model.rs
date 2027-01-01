@@ -227,6 +227,9 @@ pub struct Run {
     /// What somebody else saw when comparing its work with what was asked.
     #[serde(default)]
     pub review: Option<Review>,
+    /// The user closed its terminal, and was asked what now.
+    #[serde(default)]
+    pub closed: bool,
 }
 
 /// A look at the work of an agent by another model, over one commit.
@@ -590,6 +593,14 @@ impl Order {
             .filter(|tip| !out.contains(&&tip.branch)).collect()
     }
 
+    /// What the agents that the one at `at` waited for left done, in the order it names them: its folder starts from the last.
+    pub fn behind(&self, at: usize) -> Vec<(&str, &Tip)> {
+        self.steps[at].after.iter().filter_map(|id| self.step(id)).filter_map(|step| match &step.work {
+            Work::Agent { tip: Some(tip), .. } if step.state == State::Done => Some((step.title.as_str(), tip)),
+            _ => None,
+        }).collect()
+    }
+
     /// The commit that passed the checks, while nothing changed after them.
     pub fn passed(&self) -> Option<&Report> {
         self.steps.iter().find_map(|step| match &step.work { Work::Check { report: Some(report), .. } if step.state == State::Done => Some(report), _ => None })
@@ -648,14 +659,22 @@ impl Order {
             }
             Command::Closed { mission } => {
                 let Some(at) = self.of_mission(mission) else { return false };
-                let (text, options) = says::closed_by_the_user(&self.steps[at]);
-                self.steps[at].note = "cerraste su terminal".to_owned();
-                self.steps[at].ask(Asks::Trouble, text, options, now);
-                let title = self.steps[at].title.clone();
-                self.record(now, format!("{title}: cerraste su terminal"));
+                self.closed_by_the_user(at, now);
                 true
             }
         }
+    }
+
+    /// Asks what to do about the agent at `at`, whose terminal the user closed. What the chat says of it.
+    pub fn closed_by_the_user(&mut self, at: usize, now: u64) -> String {
+        let (text, options) = says::closed_by_the_user(&self.steps[at]);
+        let step = &mut self.steps[at];
+        step.note = "cerraste su terminal".to_owned();
+        if let Some(run) = step.runs.last_mut() { run.closed = true; }
+        step.ask(Asks::Trouble, text.clone(), options, now);
+        let title = step.title.clone();
+        self.record(now, format!("{title}: cerraste su terminal"));
+        text
     }
 
     /// Changes what is left to do. What was already done for the old wish is done again only where it has to be.
@@ -752,6 +771,8 @@ impl Order {
         step.note.clear();
         (step.question, step.not_before_ms) = (None, 0);
         if !advice.trim().is_empty() { step.advice = Some(Said { ms: now, words: advice.trim().to_owned() }); }
+        // The terminal they closed is an old story now: from here on, one that is not there is one to open again.
+        if let Some(run) = step.runs.last_mut().filter(|run| run.closed) { (run.closed, run.since_ms) = (false, now.saturating_sub(1)); }
         step.state = if step.runs.is_empty() { State::Pending } else { State::Working };
     }
 

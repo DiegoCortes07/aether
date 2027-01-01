@@ -56,6 +56,8 @@ pub enum Look {
     Unfinished(String),
     /// Its terminal is gone. `fault`: it went by itself, and not with the PC or with the host of all the terminals.
     Gone { fault: bool },
+    /// The user closed its terminal: it is not opened again without asking.
+    Closed,
     /// Alive, without a sign for this long.
     Stuck(String),
     /// Its program has nothing left to spend.
@@ -327,6 +329,11 @@ fn crew(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Crew, Hal
             tell_or_replace(order, at, world, run, says::GO_ON, None).map(Crew::Busy)
         }
         Look::Gone { .. } | Look::Never => recover(order, at, world, run, Problem::Fell, "se cerró su terminal", says::GO_ON),
+        Look::Closed => {
+            let text = order.closed_by_the_user(at, world.now());
+            order.tell_question(at, text);
+            Ok(Crew::Busy(Next::Never))
+        }
         Look::Stuck(said) => recover(order, at, world, run, Problem::Stuck, &said, says::STILL_THERE),
         Look::Unfinished(said) => { let text = says::unfinished(&said); recover(order, at, world, run, Problem::Unfinished, &said, &text) }
         Look::NoQuota(said) => { run.spent = true; recover(order, at, world, run, Problem::Quota, &said, "") }

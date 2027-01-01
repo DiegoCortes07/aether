@@ -14,6 +14,8 @@ enum Fate {
     Keeps,
     Pretends,
     Falls,
+    /// The user closes its terminal, in the window or from anywhere else.
+    Closed,
     Reboots,
     Silent,
     Spent,
@@ -118,7 +120,7 @@ impl World for Fake {
         };
         Ok(Run {
             mission, errand: errand.clone(), program: program.into(), model: None, effort: None, profile: None, tree, phase: Phase::Planned,
-            terminal: None, session: None, since_ms: self.now(), asked: None, spent: false, review: None,
+            terminal: None, session: None, since_ms: self.now(), asked: None, spent: false, review: None, closed: false,
         })
     }
 
@@ -145,6 +147,9 @@ impl World for Fake {
             assert_eq!((&agent.program, &agent.errand), (&run.program, &run.errand));
             match &agent.fates[0] {
                 Fate::Falls => Look::Gone { fault: true },
+                // What they closed before it was given something else is an old story.
+                Fate::Closed if run.since_ms <= agent.since => Look::Closed,
+                Fate::Closed => Look::Gone { fault: true },
                 Fate::Reboots => Look::Gone { fault: false },
                 Fate::Spent => Look::NoQuota("usage limit reached".into()),
                 Fate::Deaf => Look::Untold,
@@ -685,6 +690,43 @@ fn an_agent_that_the_user_closes_stays_closed_until_they_say() {
     say(&real, Reply::Again(String::new()), "inténtalo de nuevo");
     drive(&real, None);
     assert_eq!((end(&real).status, real.borrow().count("launch"), real.borrow().count("tell")), (Status::Done, 3, 1), "its session is taken up");
+}
+
+/// The same when nobody told the order: it is seen in what was recorded of that terminal.
+#[test]
+fn a_terminal_that_is_seen_closed_by_the_user_is_not_opened_again_either() {
+    let real = real(three(), |real| { real.fates.insert("task", [vec![Fate::Closed, Fate::Ends]].into()); });
+    drive(&real, None);
+    let order = end(&real);
+    let first = &order.steps[0];
+    assert_eq!((first.state, first.note.as_str(), first.troubles.len()), (State::Asking, "cerraste su terminal", 0), "no try is spent");
+    assert_eq!((real.borrow().count("launch"), real.borrow().count("tell")), (3, 0));
+    assert!(real.borrow().news.iter().any(|news| news.text.starts_with("**Cerraste la terminal de «Hacer login».**")));
+    assert!(order.steps[1].state == State::Done && order.steps[2].state == State::Done, "the others go on");
+    real.borrow_mut().now += 10;
+    say(&real, Reply::Again("usa la otra API".into()), "inténtalo de nuevo, usa la otra API");
+    drive(&real, None);
+    assert_eq!((end(&real).status, real.borrow().count("launch")), (Status::Done, 3), "its session is taken up");
+    let told = real.borrow().agents.values().flat_map(|agent| agent.told.clone()).collect::<Vec<_>>();
+    assert!(matches!(&told[..], [one] if one.contains("usa la otra API")), "{told:?}");
+}
+
+#[test]
+fn an_agent_that_waits_for_others_is_told_where_their_work_is() {
+    let mut given = order(&["base", "api", "pantalla"], grant(Land::Into("develop".into()), Some(Place::Here), false));
+    given.steps[2].after = vec!["agent-1".into(), "agent-2".into()];
+    assert!(given.behind(2).is_empty(), "none of them ended yet");
+    let real = real(given, |_| {});
+    drive(&real, None);
+    let order = end(&real);
+    assert_eq!(order.status, Status::Done);
+    let (first, second) = (&order.steps[0].runs[0].tree.branch, &order.steps[1].runs[0].tree.branch);
+    assert_eq!(order.behind(2).iter().map(|(title, tip)| (*title, &tip.branch)).collect::<Vec<_>>(), [("Hacer base", first), ("Hacer api", second)]);
+    let real = real.borrow();
+    let task = &real.agents[&order.steps[2].runs[0].mission].task;
+    assert!(task.contains(&format!("Tu carpeta parte de lo que terminó «Hacer api» (rama «{second}»).")), "{task}");
+    assert!(task.contains(&format!("También terminó «Hacer base»: si necesitas su trabajo, únelo con `git merge {first}`.")), "{task}");
+    assert!(!task.contains("Otros agentes hacen"), "nobody else is at work: {task}");
 }
 
 #[test]
