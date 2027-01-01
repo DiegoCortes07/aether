@@ -1503,7 +1503,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return;
         };
         self.note = Some(match engine.set_edits_enabled(on) {
-            Ok(()) if on => "Ediciones activadas: crear, editar, borrar o renombrar hasta 40 archivos por petición, que /undo devuelve, y ejecutar comandos locales.".to_owned(),
+            Ok(()) if on => "Ediciones activadas: crear, editar, borrar o renombrar hasta 200 archivos por petición, que /undo devuelve, y ejecutar comandos locales.".to_owned(),
             Ok(()) => "Ediciones apagadas. También se desactivan los comandos locales del chat.".to_owned(),
             Err(why) => why,
         });

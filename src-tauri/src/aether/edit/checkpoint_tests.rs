@@ -173,7 +173,6 @@ fn checkpoint_enforces_limits_and_prunes_beyond_20_turns() {
     let ckpt_root = temp_dir("ckpt_limits");
     let store = CheckpointStore::new(ckpt_root.clone());
 
-    // 40 files max per turn
     for i in 0..MAX_FILES_PER_TURN {
         store
             .record_before_and_after(
@@ -309,7 +308,7 @@ fn the_limit_of_a_request_is_of_all_its_projects_together() {
         store.record(repo, "conv", 1, &[change], &[]).map(|_| ())
     };
     for n in 0..MAX_FILES_PER_TURN { record(if n % 2 == 0 { &one } else { &two }, format!("f{n}.rs")).unwrap(); }
-    assert!(record(&two, "extra.rs".into()).unwrap_err().contains("40 archivos por petición"));
+    assert!(record(&two, "extra.rs".into()).unwrap_err().contains("200 archivos por petición"));
     assert!(record(&one, "f0.rs".into()).unwrap_err().contains("cambió después"), "it was not there, and now it is");
     for dir in [one, two, root] { let _ = std::fs::remove_dir_all(&dir); }
 }

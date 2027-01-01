@@ -122,7 +122,7 @@ impl Reason {
         match self {
             Reason::Budget => "supera el límite de 1 archivo y 20 líneas cambiadas; conviene delegar",
             Reason::Category => "esta ruta o tipo de cambio requiere delegar a otro agente",
-            Reason::LiveAgent => "hay un agente vivo en el proyecto; conviene delegar o esperar a que termine",
+            Reason::LiveAgent => "hay un agente vivo en esa carpeta: espera a que termine, o trabaja en otra rama con su propia carpeta",
             Reason::VerificationFailed => "tres comprobaciones seguidas fallaron; conviene delegar o usar /undo",
             Reason::UserAsked => "el usuario pidió delegar este cambio",
             Reason::SwitchOff => "las ediciones de AETHER están apagadas (/edits on para activar)",
@@ -133,7 +133,7 @@ impl Reason {
             Reason::Path => "ruta inválida o fuera del proyecto",
             Reason::Secret => "ruta protegida o con posibles secretos",
             Reason::Binary => "no se editan archivos binarios ni texto fuera de UTF-8",
-            Reason::DirtyTree => "el archivo tiene cambios tuyos sin confirmar; confírmalos o delega",
+            Reason::DirtyTree => "el archivo tiene cambios del usuario sin confirmar",
             Reason::Guarded => "el usuario tiene que nombrarlo",
             Reason::GitFailed => "Git no pudo decir qué cambios hay sin confirmar; no escribí nada",
             Reason::NoMatch => "no se encontró el fragmento exacto a reemplazar",
@@ -433,7 +433,8 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Category);
     }
 
-    if ledger.failed_checks >= FAILED_CHECKS {
+    // In the user's own chat what fails is what the next edit repairs.
+    if !ctx.direct && ledger.failed_checks >= FAILED_CHECKS {
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::VerificationFailed);
     }
 

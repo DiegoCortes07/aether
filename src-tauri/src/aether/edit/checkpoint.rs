@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What one request may change, in all its projects together. It is the limit of the interactive chat.
-pub(crate) const MAX_FILES_PER_TURN: usize = 40;
+pub(crate) const MAX_FILES_PER_TURN: usize = 200;
 pub(crate) const MAX_BYTES_PER_TURN: u64 = 20 * 1024 * 1024;
 pub(crate) const MAX_TURNS_KEPT: usize = 20;
 const MAX_MANIFEST: u64 = 256 * 1024;
@@ -446,7 +446,7 @@ fn admit(records: &[Record], project: &Path, changes: &[Change<'_>]) -> Result<(
             }
         }
     }
-    let way_on = "es lo que /undo puede devolver; sigue en otro mensaje del usuario o delega el resto";
+    let way_on = "es lo que /undo puede devolver; cuenta lo que ya cambiaste y sigue cuando el usuario escriba, que es otra petición";
     if files > MAX_FILES_PER_TURN { return Err((Because::Limit, format!("el checkpoint excede el límite de {MAX_FILES_PER_TURN} archivos por petición: {way_on}"))); }
     if bytes > MAX_BYTES_PER_TURN {
         return Err((Because::Limit, format!("el checkpoint excede el límite de {} MiB por petición: {way_on}", MAX_BYTES_PER_TURN / (1024 * 1024))));

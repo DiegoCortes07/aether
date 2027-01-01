@@ -414,35 +414,43 @@ fn a_check_that_was_cut_or_stopped_is_not_a_failed_one() {
     let failed = || r.aether.get_failed_checks("interactive", &repo.repo);
     gives(&r, CHECK, declares(&repo, "process.exit(1);"));
     assert_eq!(failed(), 1);
+    // Each message is a request of its own, and its count begins with it.
     let call = declares(&repo, "console.log('latiendo'); setInterval(() => {}, 1000);");
     r.aether.set_run_timeout_for_test(Some(Duration::from_millis(300)));
     let told = gives(&r, CHECK, call.clone());
     assert!(told.starts_with("failed: Comando: verify.quick (node check.mjs) (")
         && told.contains("\nComprobación cortada sin terminar: llegó a su límite de tiempo.\n\nEstado: sin verificar"), "{told}");
+    assert_eq!(failed(), 0);
     r.aether.set_run_timeout_for_test(None);
     r.aether.processes.wait_at_most(Duration::ZERO);
     gives(&r, CHECK, call);
     until("it never started", || r.aether.background_status(&json!({ "id": "p3" })).unwrap().contains("latiendo"));
     assert_eq!(r.aether.say("/kill p3").unwrap().reply, "Deteniendo p3 · verify.quick.");
     until("it goes on", || r.aether.process_indicator().is_none());
-    assert!(failed() == 1 && !r.aether.wake_due());
+    assert!(failed() == 0 && !r.aether.wake_due());
 }
 
+/// What fails is what the next edit repairs. After three in one request the model is told to change its approach or to stop.
 #[test]
-fn two_failed_checks_in_a_row_let_an_edit_through_and_three_hold_it() {
-    const HELD: &str = "tres comprobaciones seguidas fallaron";
-    for (times, goes) in [(2, true), (3, false)] {
-        let (repo, r, _console) = chat();
-        keeps_copies(&r);
-        r.aether.mock_check_failure.store(true, Ordering::SeqCst);
-        for time in 1..=times {
-            let told = gives(&r, CHECK, json!({ "folder": repo.repo, "command": "cargo check" }));
-            assert!(told.starts_with("failed: Comando: cargo check (") && told.contains(HELD) == (time == 3), "{told}");
-        }
-        let told = gives(&r, "edit_file", json!({ "folder": repo.repo, "path": "README.md", "edits": [{ "old": "# proj", "new": "# Proyecto" }] }));
-        let changed = std::fs::read_to_string(repo.repo.join("README.md")).unwrap().starts_with("# Proyecto");
-        assert!(changed == goes && told.contains(HELD) != goes, "{times}: {told}");
-    }
+fn failed_checks_hold_no_edit_and_the_third_of_a_request_asks_for_another_approach() {
+    const ENOUGH: &str = "van 3 comprobaciones fallidas en esta petición";
+    let (repo, r, _console) = chat();
+    keeps_copies(&r);
+    r.aether.mock_check_failure.store(true, Ordering::SeqCst);
+    let check = || one_call(CHECK, json!({ "folder": repo.repo, "command": "cargo check" }));
+    let edit = |old: &str, new: &str| one_call("edit_file", json!({ "folder": repo.repo, "path": "README.md", "edits": [{ "old": old, "new": new }] }));
+    let readme = || std::fs::read_to_string(repo.repo.join("README.md")).unwrap();
+    // An edit between them does not begin the count again: it is the same problem.
+    let steps = [check(), edit("# proj", "# Uno"), check(), edit("# Uno", "# Dos"), check(), edit("# Dos", "# Tres"), json!({ "say": "Sigue fallando." }).to_string()];
+    *r.seq.replies.lock().unwrap() = VecDeque::from(steps);
+    let before = r.prompts().len();
+    r.aether.say(ORDER).unwrap();
+    let prompts = r.prompts().split_off(before);
+    assert_eq!(prompts.iter().position(|prompt| prompt.contains(ENOUGH)), Some(5), "after the third, and not before");
+    assert!(readme().starts_with("# Tres"), "it goes on with its hands free: {}", prompts.last().unwrap());
+    // What they write next is another request.
+    let told = gives(&r, CHECK, json!({ "folder": repo.repo, "command": "cargo check" }));
+    assert!(told.starts_with("failed: Comando: cargo check (") && !told.contains("comprobaciones fallidas en esta petición"), "{told}");
 }
 
 #[test]

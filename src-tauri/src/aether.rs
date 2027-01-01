@@ -3263,7 +3263,7 @@ impl Aether {
         } else if !live_agents.is_empty() {
             (if self.direct_chat() { "T0 · solo lectura" } else { "T3 · delegar" }, edit::Reason::LiveAgent.code().to_owned())
         } else if self.direct_chat() {
-            ("T1 · edita aquí, hasta 40 archivos y 20 MiB por petición", "listo".to_owned())
+            ("T1 · edita aquí, hasta 200 archivos y 20 MiB por petición", "listo".to_owned())
         } else {
             ("T1 · micro in-place", "listo".to_owned())
         };
@@ -3497,6 +3497,8 @@ impl Aether {
         *self.current_turn_id.lock().unwrap() = None;
         self.delegation_reads.lock().unwrap().clear();
         *self.delegation_reason.lock().unwrap() = None;
+        // What failed before this message was for the request before it.
+        if let Some(chat) = self.conversation_key().filter(|_| !woken && self.direct_chat()) { self.clear_conversation_failed_checks(&chat); }
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let project = session_id.and_then(|id| self.console_project_folder(id, &self.snapshot.get().terminals));
         let policy = memory.as_ref().map(|m| m.settings().effective()).unwrap_or_default();
@@ -7974,7 +7976,8 @@ impl Aether {
         if self.turn_edits_frozen() {
             self.emit_console_block(|| ConsoleMessage::Diff(patch::shown(&crate::assistant::redact(&e.diff)).into_owned()));
         }
-        self.reset_failed_checks(&e.conversation, &e.project);
+        // In the user's own chat they are counted until one passes, or until the user writes again.
+        if !self.direct_chat() { self.reset_failed_checks(&e.conversation, &e.project); }
         for note in &e.notes { text.push(' '); text.push_str(note); }
         Ok(text)
     }
@@ -8056,7 +8059,9 @@ impl Aether {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
                 if here && count == edit::FAILED_CHECKS { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
                 let mut footer = format!("verificación fallida: {}", if summary.is_empty() { clean(detail.trim(), 220) } else { summary });
-                if count >= edit::FAILED_CHECKS {
+                if count >= edit::FAILED_CHECKS && self.direct_chat() {
+                    footer.push_str(&format!("\n\n[AETHER: van {count} comprobaciones fallidas en esta petición. Si es el mismo error, cambia de enfoque; si ya no te queda otro, detente y cuenta qué probaste, cuál es la causa y qué necesitas del usuario.]"));
+                } else if count >= edit::FAILED_CHECKS {
                     self.record_autonomy_decision_with_command(
                         "delegate",
                         &[],
@@ -8141,7 +8146,10 @@ impl Aether {
             // Whatever the conversation: the prompt is the same for all of them, and only a private one has its note.
             return if self.read_only_host() { state } else { state + EDIT_NAMES + self.private_chat_note() };
         }
+        // The supervised host, which shows a card for each one.
         const CONTRACT: &str = "\nAUTONOMY CONTRACT:\n- For one small change to an existing tracked file use edit_file; for one small new text file use write_file with its complete contents. Both pass the same gate and confirmation. Never overwrite or delete a file with write_file.\n- Ordinary operations are separate: use the appropriate Aether tool, including run_operation when needed, with the host handling any required approval.\n- A micro edit changes 1 file and at most 20 changed lines (added plus removed), counting this conversation's pending AETHER changes; no dependency, lockfile, CI, infra, build script, agent-instruction, secret, .aether or .git path; the file has no uncommitted user changes; no live agent in the project.\n- Larger code changes must be delegated with dispatch_mission and a handoff (what is wanted, why and what helps; never how).\n- Never split a larger task into several micro edits, across files or turns, to slip past the gate.\n- If the gate refuses, do not retry the same change through another path; escalate or ask.\n- Unless the user says otherwise, include a known check in the edit or write request (field check) for one confirmation. If the right check becomes clear only later, use run_command: the project's own verification when the line below names one (command verify.quick; verify.full only for a broad change or when the user asks), otherwise an allowed test runner. Never repeat a check that already ran. Without a passing check report the change as unverified.\n";
+        // The chat of the user: what one /undo brings back is the limit, and what they ask for is done here.
+        const HERE: &str = "\nAUTONOMY CONTRACT:\n- Make the change yourself: edit_file for an existing file, also one you created (one call does its edits, or deletes it, or renames it), write_file for one new file with its complete contents; it never replaces one. Up to 200 files and 20 MiB per request, in one or several projects and with any number of lines: what one /undo brings back. Never delegate, split or postpone a change because of its size.\n- Dependencies, lock files, plain YAML, Docker, build scripts and migrations may change: name them in your final answer. CI, .aether, capabilities, agent instructions, hooks, .gitattributes and .gitmodules only when the user's own words name them.\n- A file with the user's uncommitted changes opens when their words name it, or when it has conflict markers and the request is about that conflict; otherwise ask one short question that says its name. Afterwards say that their changes are still there and that /undo returns to their version.\n- Delete or rename only what Git tracks or you created in this chat. Closed whatever they say: secrets, .git, binary files, paths outside the project and a folder with a live agent (wait for it, or send it the change).\n- If the gate refuses, do not try the same change through another path: take the way the refusal says.\n- Unless the user says otherwise, include a known check in the last edit or write request (field check). If the right check becomes clear only later, use run_command: the project's own verification when the line below names one (command verify.quick; verify.full only for a broad change or when the user asks), otherwise an allowed test runner. Never repeat a check that already ran. When one fails, read why, repair it and check again. Without a passing check report the change as unverified.\n";
 
         let has_conversation = self.conversation_key().is_some();
         let read_only_host = self.read_only_host();
@@ -8214,7 +8222,8 @@ impl Aether {
         // next to the task, and every call of the turn was refused. Only `objective` is required now: the example
         // shows the two fields every handoff can fill, and the rest are named as what the user must have asked for.
         const T3_CALL: &str = "For T3 call dispatch_mission with repo, task (one short line that names the work) and handoff, a JSON object inside args: {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"…\",\"task\":\"…\",\"handoff\":{\"objective\":\"the result the user wants and why\",\"context\":\"what is happening and what led here, with literal quotes of the chat\"}}}. Add constraints, format, plan or acceptance only when the user explicitly asked. Write plain prose, not a form; never state a guess, an unverified diagnosis or a line number as a fact, and propose no solution. Radar adds files_read and partial_diff itself; never write them. If the call is refused, change exactly what the refusal names and call it again in the same turn.\n";
-        format!("{CONTRACT}{EDIT_CATALOG}{status}{T3_CALL}{}", self.private_chat_note())
+        let contract = if self.direct_chat() { HERE } else { CONTRACT };
+        format!("{contract}{EDIT_CATALOG}{status}{T3_CALL}{}", self.private_chat_note())
     }
 
     fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
