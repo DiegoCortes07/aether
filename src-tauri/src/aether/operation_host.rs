@@ -4,11 +4,12 @@ use super::{batch, operation::{self, Plan, TOOL}, processes, Aether, AetherEvent
 use std::sync::atomic::Ordering;
 
 impl Aether {
-    pub(super) fn stop_process_tool(&self, call: &Call, selected: bool) -> ToolOutcome {
+    pub(super) fn stop_process_tool(&self, call: &Call, selected: bool, order: Option<&str>) -> ToolOutcome {
         if self.read_only_host() || self.stop.load(Ordering::SeqCst) || selected || batch::collecting() {
             return self.refuse(processes::STOP_TOOL, "Detener un proceso requiere una propuesta individual.");
         }
-        match processes::Stop::prepare(self, call) {
+        match processes::Stop::prepare(self, call, order) {
+            Ok(plan) if plan.is_program() && self.direct_chat() => self.close_program(plan),
             Ok(plan) => self.ask_op(Op::StopProcess(Box::new(plan)), Vec::new()),
             Err(why) => self.refuse(processes::STOP_TOOL, &why),
         }
@@ -43,7 +44,7 @@ impl Aether {
                     return self.refuse(TOOL, "No hay una petición activa para ejecutar este comando.");
                 }
                 if operation::terminal_control(&call.text("command")) {
-                    return self.refuse(TOOL, "Usa stop_agent para cerrar terminales y stop_process para detener un proceso de proyecto.");
+                    return self.refuse(TOOL, "Usa stop_agent para cerrar terminales y stop_process para detener un trabajo del chat (id) o un programa del PC (pid y name).");
                 }
                 let mut duration = None;
                 let op = Op::Operation(Box::new(plan.clone()));

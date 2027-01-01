@@ -415,9 +415,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("message", text("Single-line message (git commit only)")),
             ("after", one_of(&["continue", "leave"], "continue (default) to resume when ready/done; leave for start-only")),
         ]),
-        "stop_process" => ("Stop one active pN chat job (never OS PID/cloud id).", &["id"], vec![
-            ("id", text("Active process id (e.g. p1)")),
+        "stop_process" => ("Stop a chat job (id) or one program of this PC (pid+name).", &[], vec![
+            ("id", text("Active chat job (p1); alone. Never a cloud id")),
+            ("pid", whole("From pc_status, with name")),
+            ("name", text("Program name that pc_status gives for that pid")),
         ]),
+        "pc_status" => ("This PC now: processor, memory, disks, heaviest programs.", &[], vec![]),
         "run_operation" => ("Run a local command in the current request. Never use it to stop agent terminals..", &["folder", "command"], vec![
             ("folder", text("Absolute working directory under roots")),
             ("command", text(if cfg!(windows) {

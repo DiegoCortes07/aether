@@ -1,31 +1,71 @@
-//! Model-callable, confirmation-bound control of a process owned by this conversation.
+//! Model-callable control of a process owned by this conversation, or of one program of this PC (`pc.rs`).
 use super::{Registry, Running};
-use crate::aether::{Aether, Call};
+use crate::aether::{pc, refusal::Because, Aether, Call};
 use std::sync::{Arc, Weak};
 
 pub(in crate::aether) const STOP_TOOL: &str = "stop_process";
 
+#[derive(Clone)]
+pub(in crate::aether) enum Stop { Job(Job), Program(pc::Target) }
+
+impl Stop {
+    /// `order` is what the user wrote: in the interactive chat it is the permission to close a program.
+    pub(in crate::aether) fn prepare(chat: &Aether, call: &Call, order: Option<&str>) -> Result<Self, String> {
+        if call.tool != STOP_TOOL { return Err("herramienta incorrecta".into()); }
+        if let Some((pid, name)) = parse_program(&call.args) {
+            let target = pc::Target::find(chat, pid, name)?;
+            if chat.direct_chat() { target.asked(chat, order.unwrap_or_default())?; }
+            return Ok(Self::Program(target));
+        }
+        let id = parse_id(&call.args).ok_or_else(|| Because::Arguments.says("usa {\"id\":\"pN\"} para un trabajo de este chat, o {\"pid\":número,\"name\":\"programa\"} de pc_status para un programa del PC."))?;
+        Job::prepare(chat, id).map(Self::Job)
+    }
+
+    pub(in crate::aether) fn is_program(&self) -> bool { matches!(self, Self::Program(_)) }
+
+    pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
+        match self {
+            Self::Job(job) => job.check(chat, approved),
+            Self::Program(_) if !approved && !chat.requested_action() => Err("Cerrar un programa necesita que lo pidas.".into()),
+            Self::Program(_) if chat.stop.load(std::sync::atomic::Ordering::SeqCst) || chat.read_only_host() =>
+                Err("La detención se canceló o servicio de solo lectura.".into()),
+            Self::Program(target) => target.recheck(chat),
+        }
+    }
+
+    pub(in crate::aether) fn summary(&self) -> String {
+        match self { Self::Job(job) => job.summary(), Self::Program(target) => format!("cerrar {}", target.said()) }
+    }
+
+    /// Audit label only: do not record the process title or command.
+    pub(in crate::aether) fn target(&self) -> String {
+        match self { Self::Job(job) => format!("proceso {}", job.id), Self::Program(target) => target.said() }
+    }
+
+    pub(in crate::aether) fn execute(&self, chat: &Aether) -> Result<String, String> {
+        match self { Self::Job(job) => job.execute(chat), Self::Program(target) => target.close(chat) }
+    }
+}
+
 /// A confirmation binds both the live allocation and its conversation; the registry itself keeps only weak rows.
 #[derive(Clone)]
-pub(in crate::aether) struct Stop {
+pub(in crate::aether) struct Job {
     id: String,
     conversation: String,
     running: Weak<Running>,
 }
 
-impl Stop {
-    pub(in crate::aether) fn prepare(chat: &Aether, call: &Call) -> Result<Self, String> {
-        if call.tool != STOP_TOOL { return Err("herramienta incorrecta".into()); }
-        let id = parse_id(call.args.clone()).ok_or("stop_process requiere un identificador activo pN")?;
-        let conversation = chat.conversation_key().ok_or("Abre una conversación para detener un proceso.")?;
+impl Job {
+    fn prepare(chat: &Aether, id: String) -> Result<Self, String> {
+        let conversation = chat.conversation_key().ok_or_else(|| Because::State.says("Abre una conversación para detener un proceso."))?;
         let running = resolve_owned(&chat.processes, &id, &conversation)
-            .ok_or_else(|| format!("No hay un proceso activo {id} iniciado por esta conversación."))?;
-        if running.stopping() { return Err(format!("El proceso {id} ya se está deteniendo.")); }
+            .ok_or_else(|| Because::State.says(&format!("No hay un proceso activo {id} iniciado por esta conversación.")))?;
+        if running.stopping() { return Err(Because::State.says(&format!("El proceso {id} ya se está deteniendo."))); }
         Ok(Self { id, conversation, running: Arc::downgrade(&running) })
     }
 
     /// Revalidate user approval, the conversation, and the exact still-live registry allocation.
-    pub(in crate::aether) fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
+    fn check(&self, chat: &Aether, approved: bool) -> Result<(), String> {
         if !approved { return Err("Detener el proceso necesita tu confirmación explícita.".into()); }
         if chat.stop.load(std::sync::atomic::Ordering::SeqCst) || chat.read_only_host() {
             return Err("La detención se canceló o servicio de solo lectura.".into());
@@ -46,12 +86,9 @@ impl Stop {
         Ok(())
     }
 
-    pub(in crate::aether) fn summary(&self) -> String { format!("detener el proceso activo {} de esta conversación", self.id) }
+    fn summary(&self) -> String { format!("detener el proceso activo {} de esta conversación", self.id) }
 
-    /// Audit label only: do not record the process title or command.
-    pub(in crate::aether) fn target(&self) -> String { format!("proceso {}", self.id) }
-
-    pub(in crate::aether) fn execute(&self, chat: &Aether) -> Result<String, String> {
+    fn execute(&self, chat: &Aether) -> Result<String, String> {
         self.check(chat, true)?;
         let running = resolve_owned(&chat.processes, &self.id, &self.conversation)
             .ok_or_else(|| "El proceso terminó antes de que pudiera detenerlo.".to_owned())?;
@@ -61,7 +98,21 @@ impl Stop {
     }
 }
 
-fn parse_id(args: serde_json::Value) -> Option<String> {
+impl Registry {
+    /// The system number of every job that has one, with what it is: how `pc.rs` tells whose a program is.
+    pub(in crate::aether) fn pids(&self) -> Vec<(u32, &'static str, String)> {
+        self.live().iter().filter_map(|job| Some((job.child.lock().unwrap().as_ref()?.id(), job.kind.label(), job.id.clone()))).collect()
+    }
+}
+
+/// Both or nothing: a number alone may be of another program by now.
+fn parse_program(args: &serde_json::Value) -> Option<(u32, &str)> {
+    let object = args.as_object().filter(|object| object.len() == 2)?;
+    let pid = object.get("pid")?.as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0)?;
+    object.get("name")?.as_str().map(str::trim).filter(|name| !name.is_empty() && name.len() <= 260).map(|name| (pid, name))
+}
+
+fn parse_id(args: &serde_json::Value) -> Option<String> {
     let object = args.as_object()?;
     if object.len() != 1 { return None; }
     let id = object.get("id")?.as_str()?;
@@ -96,10 +147,14 @@ mod tests {
     #[test]
     fn malformed_ids_and_finished_processes_cannot_be_selected() {
         let registry = Registry::default();
-        assert!(parse_id(serde_json::json!({"id":"p0"})).is_none());
-        assert!(parse_id(serde_json::json!({"id":"p1x"})).is_none());
-        assert!(parse_id(serde_json::json!({"id":"p1", "pid": 7})).is_none());
-        assert!(parse_id(serde_json::json!({"id": 1})).is_none());
+        for args in [serde_json::json!({"id":"p0"}), serde_json::json!({"id":"p1x"}), serde_json::json!({"id":"p1", "pid": 7}), serde_json::json!({"id": 1})] {
+            assert!(parse_id(&args).is_none() && parse_program(&args).is_none(), "{args}");
+        }
+        for args in [serde_json::json!({"pid": 7}), serde_json::json!({"pid": 0, "name": "a"}), serde_json::json!({"pid": 7, "name": " "}),
+            serde_json::json!({"pid": "7", "name": "a"}), serde_json::json!({"id": "p1", "pid": 7, "name": "a"})] {
+            assert!(parse_program(&args).is_none(), "{args}");
+        }
+        assert_eq!(parse_program(&serde_json::json!({"pid": 7, "name": "notas.exe"})), Some((7, "notas.exe")));
 
         let job = registry.register_for(Kind::Build, "build".into(), None, Some("chat-a".into())).unwrap();
         let id = job.id().to_owned();

@@ -115,6 +115,7 @@ fn words(tool: &str) -> Option<Said> {
         "aether_edits_on" => plain(["Activando", "Activé", "activar"], "la edición de archivos"),
         "project_process" => plain(PREPARE, "una tarea del proyecto"),
         "aether_project_process" => plain(START, "una tarea del proyecto"),
+        "pc_status" => plain(CHECK, "cómo está tu PC"),
         "stop_process" => plain(PREPARE, "la detención de un proceso"),
         "aether_stop_process" => plain(["Solicitando", "Solicité", "solicitar"], "la detención del proceso"),
         "run_operation" => plain(["Revisando", "Revisé", "revisar"], "una operación local"),

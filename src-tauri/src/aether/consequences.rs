@@ -24,6 +24,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::PushInitial { .. } => vec!["Tu código sale de este equipo y lo ve quien tenga acceso al repositorio."],
         Op::Publish(_) => vec!["Los commits salen de este equipo y los ve quien tenga acceso al repositorio."],
         Op::Process(plan) => plan.consequences(),
+        Op::StopProcess(plan) if plan.is_program() => vec!["Se cierra solo ese programa. Lo que no haya guardado se pierde."],
         Op::StopProcess(_) => vec!["Se pedirá detener solo este proceso. Los cambios ya aplicados no se deshacen."],
         Op::Operation(_) => vec![
             "Se ejecutará con tu usuario, sin aislamiento de archivos ni de red. Puede afectar a otras carpetas o servicios.",

@@ -652,6 +652,7 @@ mod plan_steps;
 mod several;
 mod unlaunched;
 mod background;
+mod pc;
 mod processes;
 mod operation;
 mod operation_host;
@@ -1501,7 +1502,8 @@ Tools:
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path\",\"visibility\":\"private|public\",\"description\":\"optional\"}}
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}
 {\"tool\":\"run_operation\",\"args\":{\"folder\":\"absolute path\",\"command\":\"non-interactive command\",\"purpose\":\"effect\"}} (authorized workspace only; never stop agent terminals here)
-{\"tool\":\"stop_process\",\"args\":{\"id\":\"p1\"}} (stop active pN job)
+{\"tool\":\"stop_process\",\"args\":{\"id\":\"p1\"}} (stop active pN job; {\"pid\":1234,\"name\":\"app.exe\"} closes one program of this PC)
+{\"tool\":\"pc_status\",\"args\":{}} (this PC now: processor, memory, disks, heaviest programs and whose they are)
 {\"tool\":\"project_process\",\"args\":{\"folder\":\"absolute Git path\",\"command\":\"git commit\",\"paths\":[\"src/main.rs\"],\"message\":\"fix: msg\"}} (supervised server/build/Git)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute repo path\",\"branches\":[\"branch\"],\"pr\":true,\"base\":\"optional\",\"title\":\"optional\",\"body\":\"optional\"}} (push + PR; never commits)
 {\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute repo path\",\"base\":\"optional\"}}
@@ -1543,13 +1545,13 @@ Tools:
 
 /// The standalone read-only server, restricted continuations and parallel
 /// read batching all use this same allowlist. New tools default to exclusive.
-pub(crate) const READ_ONLY_TOOLS: [&str; 47] = [
+pub(crate) const READ_ONLY_TOOLS: [&str; 48] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, purpose::TOOL, visible_context::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
     "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status", "pipeline_status", "workbench_status", "workbench_report", live_test_tools::STATUS_TOOL,
-    github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL,
+    github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL, pc::TOOL,
 ];
 
 /// Local operational memory writes run mid-turn in normal mode without
@@ -6365,7 +6367,8 @@ impl Aether {
             "run_command" => self.run_command_tool(call, original),
             processes::TOOL => self.project_process_tool(call),
             operation::TOOL => self.operation_tool(call, selected || original.and_then(recall::Range::parse).is_some()),
-            processes::STOP_TOOL => self.stop_process_tool(call, selected || original.and_then(recall::Range::parse).is_some()),
+            processes::STOP_TOOL => self.stop_process_tool(call, selected || original.and_then(recall::Range::parse).is_some(), whole),
+            pc::TOOL => self.pc_status_tool(),
             other => ToolOutcome::Result(self.unknown_tool_refusal(other)),
         };
         if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {

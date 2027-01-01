@@ -2800,7 +2800,7 @@ fn topic(tool: &str) -> Option<&'static str> {
         "verification_status" => "verificación",
         "terminal_tail" | "run_command" | "aether_run" => "terminales",
         "cloud_machine" | "aether_cloud_machine" | "cloud_integration" | "aether_cloud_integration" => "nube",
-        "project_process" | "aether_project_process" | "run_operation" | "stop_process" | "background_status" => "procesos",
+        "project_process" | "aether_project_process" | "run_operation" | "stop_process" | "background_status" | "pc_status" => "procesos",
         "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
         "audit" => "auditoría",
         "memory" => "memoria",

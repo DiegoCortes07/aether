@@ -33,6 +33,7 @@ pub(super) fn is_sensitive_local_tool(name: &str) -> bool {
         || name == super::github_ci::PR_TOOL
         || name == super::github_ci::LOG_TOOL
         || name == super::live_test_tools::STATUS_TOOL
+        || name == super::pc::TOOL
         || name == super::mcp_tools::LIST_TOOL
         || name == super::mcp_tools::DESCRIBE_TOOL
         || name == super::mcp_tools::CALL_TOOL

@@ -184,6 +184,15 @@ fn running(registry: &Registry, kind: Kind, label: &str) -> Arc<Running> {
 }
 
 #[test]
+fn words_about_processes_are_about_the_pc_when_the_chat_runs_nothing() {
+    let registry = Registry::default();
+    for text in ["qué procesos hay?", "lista los procesos", "procesos activos"] { assert_eq!(registry.control(text), None, "{text}"); }
+    assert_eq!(registry.control("/processes").as_deref(), Some("No hay procesos del chat en ejecución."), "the command is always about the chat");
+    let _build = running(&registry, Kind::Build, "cargo build");
+    assert!(registry.control("qué procesos hay?").unwrap().contains("cargo build"));
+}
+
+#[test]
 fn stop_the_server_addresses_only_the_owned_server_not_a_build_or_an_os_pid() {
     let registry = Registry::default();
     let build = running(&registry, Kind::Build, "cargo build");

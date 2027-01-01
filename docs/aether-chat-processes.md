@@ -1,6 +1,6 @@
 # Ver y detener procesos del chat
 
-Usa **`/processes`** o escribe «qué procesos están activos». Cada operación en curso tiene un identificador como `p1`, una descripción y el tiempo transcurrido. El identificador pertenece a esta instancia de AETHER, no al sistema operativo.
+Usa **`/processes`** o, con algo en marcha en el chat, escribe «qué procesos están activos». Si el chat no tiene nada en marcha, esa pregunta es sobre [tu PC](aether-equipo.md). Cada operación en curso tiene un identificador como `p1`, una descripción y el tiempo transcurrido. El identificador pertenece a esta instancia de AETHER, no al sistema operativo.
 
 | Quiero… | Escribo… |
 |---|---|
