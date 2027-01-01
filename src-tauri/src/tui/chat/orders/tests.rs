@@ -524,6 +524,13 @@ fn a_cancelled_one_says_so_and_is_not_counted() {
     let rows = said(&open(&orders), body(100, 30));
     assert_eq!((rows[0].as_str(), rows[2].as_str()), ("◐ 2 encargos                                    0 de 3 ▴", "▸ Cuotas, avisos y ajustes                     cancelado"));
     assert_eq!(ink(&over(&open(&orders), body(100, 30)), "Cuotas, avisos"), (MUTED, Modifier::empty()));
+    // Its steps do not say it again, one after another. What was left out before says why, as always.
+    let mut order = two().remove(0);
+    order.steps[5].drop_it("se queda en su rama");
+    assert!(order.obey(&crate::aether::orders::Command::Cancel, 1));
+    let rows = said(&open(&[order]), body(100, 30));
+    assert!(rows[0].starts_with("✕ Cuotas, avisos y ajustes") && rows[0].ends_with("cancelado ▴"), "{rows:#?}");
+    assert_eq!(rows[5..], ["✕ Compilar y probar en la nube", "✕ Dejarlo en develop", "  se queda en su rama", "✕ Traer el programa a este PC"]);
 }
 
 #[test]

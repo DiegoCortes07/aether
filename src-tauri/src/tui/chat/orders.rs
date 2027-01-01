@@ -41,6 +41,8 @@ const TITLE_LEAST: usize = 11;
 const LEAST: u16 = TITLE_LEAST as u16 + 6;
 /// More letters than a row of it holds.
 const WORDS: usize = 80;
+/// What the row of a cancelled order ends in, and the note that cancelling it leaves on every step it still had.
+const CANCELLED: &str = "cancelado";
 /// How many times the open one can be tightened (`Item::rows`).
 const TIGHTEST: u8 = 5;
 
@@ -102,6 +104,8 @@ impl Task {
         let note = match at {
             // What it was at is no news once it is done.
             At::Done => String::new(),
+            // The row of its order says it once for all of them.
+            At::Out if step.note == CANCELLED => String::new(),
             At::Stuck if step.note.is_empty() => asked(step),
             _ => clean(&step.note, WORDS),
         };
@@ -169,7 +173,7 @@ impl Item {
         let quiet = |text: &'static str| Span::styled(text, Style::new().fg(MUTED));
         let tally = self.at.tally(self.tally);
         match self.at {
-            At::Out => vec![quiet("cancelado")],
+            At::Out => vec![quiet(CANCELLED)],
             At::Paused => std::iter::once(quiet("en pausa")).chain(tally.map(|tally| Span::styled(format!(" · {}", tally.content), tally.style))).collect(),
             _ => tally.into_iter().collect(),
         }
