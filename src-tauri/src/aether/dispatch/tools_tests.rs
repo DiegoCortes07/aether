@@ -475,24 +475,51 @@ fn the_screen_of_a_start_says_the_folder_it_works_in_and_that_it_will_be_remembe
 // Live test of 2026-12-25: «sí» to the choice of model was answered with the same sentence, for ever, wherever the chooser is
 // not on screen. A typed yes takes what it has marked and goes on to the card, which still asks; a spoken one never does.
 #[test]
-fn a_typed_yes_to_the_choice_of_model_takes_what_it_has_marked_and_starts_nothing_yet() {
+fn one_typed_yes_to_the_choice_of_model_takes_what_it_has_marked_and_starts_it() {
     let r = rig();
     *r.host.listed_program.lock().unwrap() = Some("opencode");
     r.aether.enable_launch_selection();
     let model = "opencode/deepseek-v4.1-flash-free";
     *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
-    for (asked, said) in [("", "Decidiste continuar sin elegir modelo"), (model, "Escogiste el modelo opencode/deepseek-v4.1-flash-free")] {
+    for (asked, said) in [("", "Va sin elegir modelo.".to_owned()), (model, format!("Modelo: {model}."))] {
         r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "no_task": true, "model": asked}))]);
         let choose = r.aether.say("Crea un agente OpenCode sin tarea").unwrap().reply;
         assert_eq!(r.aether.say_with("sí", true).unwrap().reply, choose, "a voice chooses nothing");
         assert!(r.aether.launch_selection().is_some() && r.aether.launch_approval().is_none());
+        r.host.spawned.lock().unwrap().clear();
+        r.model(&[DONE.into()]);
         let reply = r.aether.say("sí").unwrap().reply;
-        assert!(reply.starts_with(said) && reply.ends_with("Falta confirmar el inicio de OpenCode."), "{reply}");
-        assert!(r.aether.launch_selection().is_none() && r.aether.launch_approval().is_some());
-        assert!(r.host.spawned.lock().unwrap().is_empty(), "the card still asks");
-        r.aether.say("no").unwrap();
-        assert!(r.aether.launch_approval().is_none() && r.host.spawned.lock().unwrap().is_empty());
+        assert!(reply.starts_with("Hecho.") && reply.contains(&said), "{reply}");
+        assert!(r.aether.launch_selection().is_none() && r.aether.launch_approval().is_none(), "nothing is left to ask");
+        assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+        let row = r.memory.audit_list(1).remove(0);
+        assert!(row.action_kind == "term_spawn" && row.approved_by_user && row.execution_status == "ok", "{row:?}");
     }
+}
+
+/// A risk, or a spending cap already reached, is not settled by taking the model marked: its card asks.
+#[test]
+fn a_typed_yes_to_the_choice_of_model_still_asks_for_a_risk_and_for_a_spent_budget() {
+    use crate::persistence::{budgets::BudgetKind, usage_ledger::{PricingSource, Source, UsageRow}};
+    let risky = rig();
+    let view = mission_on_its_screen(&risky, "haz git push de la rama");
+    assert!(!view.facts.asks);
+    risky.aether.say("sí").unwrap();
+    assert!(risky.aether.launch_approval().is_some() && risky.host.launches.lock().unwrap().is_empty());
+
+    let r = rig();
+    r.memory.budget_set(BudgetKind::GlobalDailyUsd, None, 1.0, "test", 10).unwrap();
+    r.memory.usage_record(&UsageRow {
+        ts_ms: crate::collector::now_ms() - 60_000, source: Source::AetherChat, project_key: Some(r.repo()), mission_id: None, session_id: "s".into(),
+        provider: "p".into(), model: "m".into(), input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100, estimated_usd: Some(2.0),
+        pricing_source: PricingSource::LocalTable, dedupe_key: "a".into(),
+    }).unwrap();
+    let view = mission_on_its_screen(&r, "mejora el menú");
+    assert!(view.facts.asks && view.facts.also.iter().any(|f| f.contains("presupuesto está agotado")), "{:?}", view.facts);
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("Falta confirmar el inicio"), "{reply}");
+    assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains("Presupuesto agotado: global gastó US$2.00 de US$1.00 hoy")));
+    assert!(r.host.launches.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -3838,6 +3838,21 @@ impl Aether {
             } else { parse_answer(user) }
         } else { parse_answer(user) };
         self.unlaunched_answering();
+        // One typed yes to the choice of model takes what it has marked and starts it, as Enter on its screen does.
+        let mut started = None;
+        if !voice && matches!(answer, Answer::Yes | Answer::Phrase) && matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() {
+            let choose = if let Pending::Selection(s) = &pending { s.choose_text().to_owned() } else { String::new() };
+            *slot = Some(pending);
+            drop(slot);
+            let chosen = self.choose_preselected();
+            let Some(launch) = chosen.as_ref().and_then(|_| self.take_settled()) else {
+                let reply = chosen.map_or(choose, |c| c.text());
+                self.speak_turn(&reply, true, save_transcript);
+                return Some(reply);
+            };
+            (pending, started) = (launch, chosen);
+            slot = self.pending.lock().unwrap();
+        }
         let mut already_spoken = false;
         // Set once the question is answered and gone (a «no», or a yes that went through `run_pending`): whether what
         // it confirmed ran, and what it was. Then, and only then, what waited behind it goes on (`resume_backlog`).
@@ -3847,14 +3862,11 @@ impl Aether {
         let mut evidence: Option<String> = None;
         let reply = match answer {
             Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
+                // Spoken: a voice chooses nothing.
                 let choose = if let Pending::Selection(s) = &pending { s.choose_text() } else { "" };
                 *slot = Some(pending);
                 drop(slot);
-                // A typed yes takes what the chooser has marked and goes on to its card; it never starts anything here.
-                match (!voice).then(|| self.choose_preselected()).flatten() {
-                    Some(chosen) => chosen.text(),
-                    None => choose.into(),
-                }
+                choose.into()
             }
             Answer::Yes | Answer::Phrase if voice && (!pending.danger().is_empty() || !pending.voice_ok()) => {
                 // The question stays open for a typed answer.
@@ -3984,6 +3996,7 @@ impl Aether {
                 let project_process = matches!(pending, Pending::Op { op: Op::Process(_), .. });
                 let mut receipt = None;
                 let mut initial_reply = self.run_pending_observed(pending, confirmation, now, &mut ran, &mut receipt);
+                if let Some(chosen) = started.filter(|_| ran) { initial_reply = format!("{initial_reply} {}", chosen.started()); }
                 // Never execute calls proposed before the model could see this command's output.
                 // A terminal process will bring the original user request back when it actually ends.
                 if operation && receipt.is_none() { backlog = None; }

@@ -125,7 +125,7 @@ pub(crate) struct Approval {
     /// The selection the user can revisit from a TUI confirmation.
     selection: Option<Arc<Selection>>,
     /// The launch waits for a decision that is not which agent, model or effort (whether an edit of AETHER is kept or
-    /// taken back): no choice on the launch screen answers it, so its card always asks.
+    /// taken back, or a spending cap already reached): no choice on the launch screen answers it, so its card always asks.
     asks: bool,
 }
 
@@ -199,6 +199,15 @@ impl Request {
         match self {
             Self::Delegation(d) => d.mission.purpose(),
             _ => self.task(),
+        }
+    }
+
+    /// Where the launch works, as its spending caps are looked up.
+    fn folder(&self) -> &std::path::Path {
+        match self {
+            Self::Agent { raw, .. } => std::path::Path::new(&raw.target_session),
+            Self::Mission(m) => &m.plan.repo,
+            Self::Delegation(d) => &d.mission.plan.repo,
         }
     }
 
@@ -532,6 +541,10 @@ impl Aether {
                 also.push(format!("antes te pregunto en el chat si conservo mi cambio en {}", clean(&edit.path.to_string_lossy(), 200)));
             }
         }
+        if self.budget_gate(request.folder(), true).exceeded.is_some() {
+            asks = true;
+            also.push("el presupuesto está agotado: antes te pregunto en el chat".to_owned());
+        }
         Facts { place, also, queued: Vec::new(), danger: danger.to_vec(), asks }
     }
 
@@ -719,7 +732,7 @@ impl Aether {
     }
 
     /// What a typed «sí» chooses while the choice is open: what the request asked for, else what is recommended for the
-    /// task; OpenCode goes on without a model. It is only the choice: the launch still waits for the yes to its card.
+    /// task; OpenCode goes on without a model. `take_settled` then starts it, when nothing else is left to ask.
     /// `None`: nothing is marked, or it is no longer on offer, so the user chooses.
     pub(super) fn choose_preselected(&self) -> Option<Chosen> {
         let view = match self.pending.lock().unwrap().as_ref()? { Pending::Selection(s) => s.view.clone(), _ => return None };
@@ -736,6 +749,13 @@ impl Aether {
         let effort = asked.and_then(|a| a.effort.clone()).or_else(|| advised.effort.clone());
         let profile = asked.and_then(|a| a.profile.clone()).or_else(|| advised.profile.clone());
         self.choose_launch_held(&view.id, None, &model, effort.as_deref(), profile.as_deref(), view.mode).ok()
+    }
+
+    /// Takes the launch just chosen out of its question, when that choice was all it waited for, as with Enter on the launch
+    /// screen. A risk, a spending cap or a decision of its own leaves it open: its card asks.
+    pub(super) fn take_settled(&self) -> Option<Pending> {
+        let mut slot = self.pending.lock().unwrap();
+        slot.take_if(|open| matches!(open, Pending::LaunchApproval(a, inner) if a.settled_by(&a.id, &[]) && inner.danger().is_empty()))
     }
 
     /// The model alone: the effort and the profile stay the request's own.
@@ -950,6 +970,7 @@ impl Aether {
         let confirmed = confirmation(program, &launch, request.task(), request.purpose());
         if mode == Some(LaunchMode::Swarm) { request.apply_swarm()?; }
         let batch = self.list_batch(&backlog_id, request.options().0, &launch);
+        let over = self.budget_gate(request.folder(), true).exceeded;
         let (pending, title, mut what, mut parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
@@ -989,6 +1010,10 @@ impl Aether {
                 (Pending::Op { op, danger: danger.clone(), expires_at, transport: crate::persistence::current_transport() }, title, what, parts, expires_at)
             }
         };
+        if let Some(why) = &over {
+            what.push_str(&format!("\n{why}"));
+            parts.push(ConfirmPart::data("Presupuesto", why.clone()));
+        }
         // One answer for all the launches of a message: what that «sí» also starts is on the card, whole.
         if let Some(batch) = batch {
             what.push_str(&format!("\nCon este mismo «sí» también lanzo:\n{batch}"));
@@ -1006,7 +1031,7 @@ impl Aether {
         }
         // No `question`: this card is published by the screen once the picker closes, with nothing said after it.
         let card = AetherEvent::Confirm { title, what, danger: danger.clone(), parts, question: String::new(), expires_at };
-        let asks = matches!(&pending, Pending::Op { op: Op::Delegate(m), .. } if m.checkpoint.is_some());
+        let asks = over.is_some() || matches!(&pending, Pending::Op { op: Op::Delegate(m), .. } if m.checkpoint.is_some());
         *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card, selection: saved_selection, asks }), Box::new(pending)));
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
@@ -1208,9 +1233,7 @@ impl Chosen {
     /// The same in one sentence: «Escogiste el modelo X (esfuerzo Y, perfil Z) para la tarea «T».», and that the start still
     /// waits for its confirmation. A start without a task says which agent it is for instead.
     pub(crate) fn text(&self) -> String {
-        let beside: Vec<String> = [self.effort.as_deref().map(|e| format!("esfuerzo {e}")), self.mode.map(|m| format!("modo /{}", m.as_str())), self.profile.as_deref().map(|p| format!("perfil {p}"))]
-            .into_iter().flatten().collect();
-        let beside = if beside.is_empty() { String::new() } else { format!(" ({})", beside.join(", ")) };
+        let beside = self.beside();
         // A delegation's typed task only points to its handoff: what the agent is for is what tells the request apart.
         let what = match (self.task.is_empty(), self.purpose.is_empty()) {
             (true, true) => format!("iniciar {} sin tarea", self.agent),
@@ -1223,6 +1246,17 @@ impl Chosen {
             format!("Escogiste el modelo {}{beside}", self.model)
         };
         format!("{decision} para {what}. Falta confirmar el inicio de {}.", self.agent)
+    }
+
+    /// What it started with, for the user who said yes to what the choice had marked.
+    pub(super) fn started(&self) -> String {
+        if self.model == NO_MODEL_CHOSEN { "Va sin elegir modelo.".to_owned() } else { format!("Modelo: {}{}.", self.model, self.beside()) }
+    }
+
+    fn beside(&self) -> String {
+        let beside: Vec<String> = [self.effort.as_deref().map(|e| format!("esfuerzo {e}")), self.mode.map(|m| format!("modo /{}", m.as_str())), self.profile.as_deref().map(|p| format!("perfil {p}"))]
+            .into_iter().flatten().collect();
+        if beside.is_empty() { String::new() } else { format!(" ({})", beside.join(", ")) }
     }
 }
 
