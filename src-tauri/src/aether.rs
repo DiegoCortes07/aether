@@ -8227,9 +8227,9 @@ impl Aether {
         // The call itself, not only its field names: 2026-11-23, «handoff: {…} (all strings)» was read as six arguments
         // next to the task, and every call of the turn was refused. Only `objective` is required now: the example
         // shows the two fields every handoff can fill, and the rest are named as what the user must have asked for.
-        const T3_CALL: &str = "For T3 call dispatch_mission with repo, task (one short line that names the work) and handoff, a JSON object inside args: {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"…\",\"task\":\"…\",\"handoff\":{\"objective\":\"the result the user wants and why\",\"context\":\"what is happening and what led here, with literal quotes of the chat\"}}}. Add constraints, format, plan or acceptance only when the user explicitly asked. Write plain prose, not a form; never state a guess, an unverified diagnosis or a line number as a fact, and propose no solution. Radar adds files_read and partial_diff itself; never write them. If the call is refused, change exactly what the refusal names and call it again in the same turn.\n";
+        const AGENT_CALL: &str = "To launch an agent call dispatch_mission with repo, task (one short line that names the work) and handoff, a JSON object inside args: {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"…\",\"task\":\"…\",\"handoff\":{\"objective\":\"the result the user wants and why\",\"context\":\"what is happening and what led here, with literal quotes of the chat\"}}}. Add constraints, format, plan or acceptance only when the user explicitly asked. Write plain prose, not a form; never state a guess, an unverified diagnosis or a line number as a fact, and propose no solution. Radar adds files_read and partial_diff itself; never write them. If the call is refused, change exactly what the refusal names and call it again in the same turn.\n";
         let contract = if self.direct_chat() { HERE } else { CONTRACT };
-        format!("{contract}{EDIT_CATALOG}{status}{T3_CALL}{}", self.private_chat_note())
+        format!("{contract}{EDIT_CATALOG}{status}{AGENT_CALL}{}", self.private_chat_note())
     }
 
     fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
