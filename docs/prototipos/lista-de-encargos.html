@@ -50,8 +50,8 @@ button:hover, select:hover { border-color: var(--accent) }
     <fieldset>
       <legend class="sr">Versión</legend>
       <label><input type="radio" name="version" value="hoy"><span>Hoy</span></label>
-      <label><input type="radio" name="version" value="abajo" checked><span>Lista abajo</span></label>
-      <label><input type="radio" name="version" value="arriba"><span>Lista arriba</span></label>
+      <label><input type="radio" name="version" value="cuadro" checked><span>Cuadro arriba a la derecha</span></label>
+      <label><input type="radio" name="version" value="abajo"><span>Lista abajo</span></label>
     </fieldset>
     <fieldset>
       <legend class="sr">Ejemplo</legend>
@@ -86,7 +86,7 @@ button:hover, select:hover { border-color: var(--accent) }
   <button type="button" id="play">Ver cómo avanza</button>
   <input type="range" id="when" min="0" max="8" value="0" step="1" aria-label="Momento del encargo">
   <output id="clock" for="when">12:02</output>
-  <button type="button" id="fold">Plegar la lista</button>
+  <button type="button" id="fold">Desplegar</button>
 </div>
 
 <div id="screen" role="img" aria-label="Pantalla de Aether con la lista de tareas del encargo."><canvas></canvas></div>
@@ -95,7 +95,7 @@ button:hover, select:hover { border-color: var(--accent) }
 <main id="notes">
   <section>
     <h2>Qué cambia</h2>
-    <p>Pides todo en un mensaje y Aether lo lleva hasta el final. La lista muestra cada paso y lo tacha cuando de verdad terminó, como en Gentle Shell.</p>
+    <p>Pides todo en un mensaje y Aether lo lleva hasta el final. Un cuadro arriba a la derecha flota sobre el chat: cerrado dice qué está pasando; abierto muestra cada paso y lo tacha cuando de verdad terminó, como en Gentle Shell.</p>
     <p>Pulsa <b>Ver cómo avanza</b> para verlo de principio a fin, con un agente que se cae, un choque entre ramas y una prueba que falla.</p>
   </section>
   <section>
@@ -106,25 +106,24 @@ button:hover, select:hover { border-color: var(--accent) }
       <li><b>⊘</b> te necesita. Es el único que se pone ámbar.</li>
       <li><b>○</b> todavía no empieza.</li>
     </ul>
-    <p>Con varios encargos, se abre el que te necesita o el más antiguo; los otros quedan en una línea.</p>
+    <p>Con varios encargos, se abre el que te necesita o el más antiguo. Un clic en otro muestra sus tareas.</p>
   </section>
   <section>
     <h2>Cómo se maneja</h2>
     <p>Escribiendo: «pausa el de las cuotas», «sigue», «cancela ese», «cómo van». Mientras tanto puedes pedir otras cosas: no se mezclan.</p>
-    <p>Un clic en el título pliega la lista. Al terminar se va sola y queda el resumen en el chat.</p>
+    <p>Un clic en el cuadro lo despliega y lo pliega; en Aether, también <b>Ctrl+T</b>. Queda como lo dejaste. Cuando todo termina se va solo y el resumen queda en el chat.</p>
   </section>
   <section>
     <h2>Qué empeora</h2>
     <ul>
-      <li>Con un encargo abierto, la conversación pierde unas 8 filas.</li>
+      <li>Desplegado, tapa el final de algunas líneas de la conversación. El chat no cambia de ancho ni pierde filas.</li>
       <li>En ventanas bajas, lo ya hecho se junta en una fila («4 hechas»).</li>
-      <li>Abajo queda junto a donde escribes y se mueve cuando crece. Arriba no se mueve, pero la vista tiene que subir.</li>
     </ul>
   </section>
   <section>
-    <h2>Para decidir</h2>
-    <p>Contesta en el chat de la misión con «abajo» o «arriba» y lo que cambiarías. Yo recomiendo <b>abajo</b>: es donde la tiene Gentle Shell y queda junto a lo que escribes.</p>
-    <p>La pantalla sigue igual hasta que lo apruebes. Los agentes, las ramas y las cuotas son de ejemplo.</p>
+    <h2>Qué se eligió</h2>
+    <p>Aprobado el 31 de diciembre de 2026: el cuadro arriba a la derecha, sobre el chat, que se despliega. «Lista abajo» queda aquí para comparar.</p>
+    <p>Los agentes, las ramas y las cuotas son de ejemplo.</p>
   </section>
 </main>
 
@@ -638,13 +637,13 @@ const HOY = (n) => (inner, T) => {
   return [...rows, ...you('y ahora compila en la nube', '12:58'), ...block(...card('Compilar en la nube', [fact('Rama', 'develop'), fact('Para', 'Windows y Linux')], ['Confirmar', 'Cancelar', 'Modificar'], inner, T))];
 };
 
-const state = { version: 'abajo', scene: 'completo', design: 'orbita', size: 'tuya', theme: '', at: 0, folded: false, playing: false };
+const state = { version: 'cuadro', scene: 'completo', design: 'orbita', size: 'tuya', theme: '', at: 0, folded: true, open: '', playing: false };
 const moment = () => { const list = SCENES[state.scene].moments; return list[Math.min(state.at, list.length - 1)]; };
 
 // ---------- The list of tasks ----------
 
 const act = (row, name, ...args) => Object.assign(row, { act: [name, ...args] });
-const ACTS = { fold: () => { state.folded = !state.folded; } };
+const ACTS = { fold: () => { state.folded = !state.folded; }, open: (id) => { state.open = id; } };
 const MARK = { [WAIT]: ['○', 'mute'], [NOW]: ['◐', 'accent'], [DONE]: ['✓', 'ok'], [STOP]: ['⊘', 'warn'], [DROP]: ['✕', 'mute'] };
 
 /** What an order is at: its steps with the state of now, how many are behind, and the one that matters. */
@@ -688,6 +687,51 @@ const board = (width, T, most) => {
   return rows;
 };
 
+/** The box over the chat. Closed: how many orders there are, how far they got and what is going on. Open: their tasks. */
+const SMALL = 40, WIDE = 60;
+const frame = (g, x, y, rows, width, ink, T) => {
+  g.fill(x - 1, y, width + 1, rows.length + 2, T.bg); // what is under it never touches its border
+  g.fill(x, y, width, rows.length + 2, T.plate);
+  g.box(x, y, width, rows.length + 2, ink);
+  rows.forEach((r, i) => { g.spans(x + 2, y + 1 + i, r); if (r.act) SPOTS.push({ y: y + 1 + i, x, w: width, act: r.act }); });
+};
+const floating = (g, x, y, w, tall, T) => {
+  const list = Object.entries(moment().orders).map(([id, states]) => look(id, states));
+  if (!list.length) return;
+  const stopped = list.find((o) => o.stopped), over = list.every((o) => o.over), several = list.length > 1;
+  const width = Math.min(state.folded ? SMALL : WIDE, Math.floor(w * (state.folded ? 0.5 : 0.62))), inner = width - 4;
+  const done = list.reduce((n, o) => n + o.done, 0), all = list.reduce((n, o) => n + o.steps.length, 0);
+  const [glyph, hue] = MARK[stopped ? STOP : over ? DONE : NOW], count = `${done} de ${all}`, tail = state.folded ? ' ▾' : ' ▴';
+  const title = cut(stopped ? 'Te necesita' : several ? `${list.length} encargos` : list[0].title, inner - len(count) - 6);
+  const head = [S(`${glyph} `, T[hue], undefined, true), S(title, stopped ? T.warn : T.text, undefined, true)];
+  const rows = [act([...head, air(inner - cells(head) - len(count) - 2), S(count, stopped ? T.warn : over ? T.ok : T.soft), S(tail, T.mute)], 'fold')];
+  const first = stopped ?? list.find((o) => !o.over) ?? list[0];
+  if (state.folded) {
+    const now = first.now;
+    const say = now ? (now.note && now.state === STOP ? now.note : now.title) : 'Terminado';
+    rows.push(act([air(2), S(cut(say, inner - 2), T.mute)], 'fold'));
+  } else {
+    const main = several ? list.find((o) => o.id === state.open) ?? first : first;
+    for (const o of list) {
+      if (several) {
+        const own = `${o.done} de ${o.steps.length}`, name = cut(o.title, inner - len(own) - 4);
+        rows.push([]);
+        rows.push(act([S(o === main ? '▾ ' : '▸ ', T.mute), S(name, o.over ? T.mute : T.text, undefined, true, o.over), air(inner - 2 - len(name) - len(own)), S(own, o.stopped ? T.warn : o.over ? T.ok : T.soft)], 'open', o.id));
+      }
+      if (o !== main) continue;
+      const past = o.steps.filter((s) => s.state === DONE), notes = o.steps.filter((s) => s.note).length, room = tall - 4 - (several ? list.length * 2 : 0);
+      const fold = o.steps.length + notes > room && past.length > 1;
+      if (fold) rows.push([S('✓ ', T.ok), S(`${past.length} hechas`, T.mute)]);
+      for (const s of o.steps) {
+        if (fold && s.state === DONE) continue;
+        rows.push(row({ ...s, note: '' }, inner, T));
+        if (s.note) rows.push([air(2), S(cut(s.note, inner - 2), s.asks ? T.warn : T.mute)]);
+      }
+    }
+  }
+  frame(g, x + w - width, y, rows, width, stopped ? T.warn : mix(T.plate, T.accent, 0.45), T);
+};
+
 /** The conversation of the moment. */
 const talk = (inner, T) => {
   const block = (...rows) => { rows[0].start = true; return [...rows, []]; }, now = moment();
@@ -716,6 +760,7 @@ const paint = (g, x, y0, y1, rows) => {
 };
 /** The conversation and the list in the column of the chat: the list next to where one writes, or on top. */
 const column = (g, x, y0, y1, w, T) => {
+  if (state.version === 'cuadro') { paint(g, x, y0, y1, talk(w - 2, T)); return floating(g, x, y0, w, Math.floor((y1 - y0) * 0.8), T); }
   const rows = board(w - 2, T, Math.min(12, Math.floor((y1 - y0) * 0.45))), up = state.version === 'arriba', tall = rows.length ? rows.length + 1 : 0;
   const top = up ? y0 : y1 - rows.length + 1;
   if (rows.length) {
@@ -922,7 +967,7 @@ const draw = () => {
   const list = SCENES[state.scene].moments, now = moment();
   $('#when').max = list.length - 1; $('#when').value = state.at; $('#clock').textContent = now.clock;
   $('#time').classList.toggle('still', list.length < 2);
-  $('#fold').textContent = state.folded ? 'Abrir la lista' : 'Plegar la lista'; $('#fold').disabled = state.version === 'hoy';
+  $('#fold').textContent = state.folded ? 'Desplegar' : 'Plegar'; $('#fold').disabled = state.version === 'hoy';
   $('#play').textContent = state.playing ? 'Pausa' : state.at >= list.length - 1 ? 'Ver otra vez' : 'Ver cómo avanza';
   const told = state.version === 'hoy' ? 'Hoy no hay lista: cada paso lo pides tú.' : Object.entries(now.orders).map(([o, s]) => { const l = look(o, s); return `${l.title}: ${l.done} de ${l.steps.length}${l.now ? `, ${l.now.title} ${l.now.note}` : ''}`; }).join('. ');
   if ($('#live').textContent !== told) $('#live').textContent = told;
@@ -949,7 +994,8 @@ canvas.addEventListener('click', (e) => { const spot = spotAt(e); if (spot) { co
 $('#fold').addEventListener('click', () => { ACTS.fold(); draw(); });
 $('#bar form').addEventListener('change', ({ target }) => {
   state[target.name] = target.value;
-  if (target.name === 'scene') { stop(); state.at = 0; }
+  if (target.name === 'scene') { stop(); state.at = 0; state.open = ''; }
+  if (target.name === 'version') state.folded = target.value === 'cuadro';
   draw();
 });
 let later;
