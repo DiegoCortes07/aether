@@ -165,6 +165,14 @@ fn own_words(text: &str) -> String {
 /// lines of a form carry the model's words: what it asks («¿lo busco en internet?») is no order of the user's.
 pub(super) fn asked_for(request: &str) -> &str { request.split_once(DECIDED).map_or(request, |(own, _)| own) }
 
+/// `request` with what the user typed after it, while its turn ran: their own words too, so before what a form decided.
+pub(super) fn and_said(request: &str, said: &str) -> String {
+    match request.split_once(DECIDED) {
+        Some((own, decided)) => format!("{own}\n\n{said}{DECIDED}{decided}"),
+        None => format!("{request}\n\n{said}"),
+    }
+}
+
 /// The same with the answers the user chose or wrote, without the questions and without what they left to AETHER. Of a turn
 /// nobody wrote (`waits.rs`), what they had asked for: its mark is no word of theirs, and it names no project.
 pub(super) fn chosen(request: &str) -> String {

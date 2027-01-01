@@ -80,6 +80,7 @@ impl Panel {
         // `/autonomy stop` already said what it saved.
         if line.is_none() { self.note = note; }
         self.kill_shell();
+        self.withdraw_offers();
         if !self.queue.is_empty() {
             let waiting = self.queue.len();
             self.queue.clear();

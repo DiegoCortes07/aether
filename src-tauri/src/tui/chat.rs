@@ -926,7 +926,18 @@ impl Log {
     /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
     pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
         let user = last::sanitize_bounded(user, last::MAX_CHARS);
-        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
+        // What they typed while its turn ran is stored with it, and has lines of its own here.
+        let typed = |at: &usize| {
+            let mut left = user.as_str();
+            for text in self.entries.iter().skip(*at).filter_map(|e| match e { Entry::User(sent) => Some(sent.text.as_str()), _ => None }) {
+                let Some(rest) = left.strip_prefix(text) else { return false };
+                if rest.is_empty() { return true; }
+                let Some(rest) = rest.strip_prefix("\n\n") else { return false };
+                left = rest;
+            }
+            false
+        };
+        let Some(at) = (0..self.entries.len()).rev().filter(|at| matches!(self.entries[*at], Entry::User(_))).find(typed) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_) | Entry::Benchmarks(_))).collect();
         self.entries.extend(tail);
         self.entries.retain(|e| !matches!(e, Entry::Context(_)));

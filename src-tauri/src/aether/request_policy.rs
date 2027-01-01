@@ -13,6 +13,8 @@ struct Input {
     continuing_job: bool,
     // None means a structured command or explicit selection, not model arguments.
     text: Option<String>,
+    // What the user typed since, which the running turn read (`steering.rs`).
+    since: Option<String>,
 }
 
 pub(super) struct Turn<'a>(&'a Scope);
@@ -114,8 +116,20 @@ impl Aether {
     fn bind_request(&self, text: Option<&str>, continuing_job: bool) -> Turn<'_> {
         let conversation = self.conversation_key();
         *self.request_scope.0.lock().unwrap() =
-            Some(Input { conversation, continuing_job, text: text.map(str::to_owned) });
+            Some(Input { conversation, continuing_job, text: text.map(str::to_owned), since: None });
         Turn(&self.request_scope)
+    }
+
+    /// Words the user typed while the turn runs: as much their request as the line that started it.
+    pub(super) fn extend_request(&self, said: &str) {
+        if let Some(input) = self.request_scope.0.lock().unwrap().as_mut() {
+            if let Some(text) = &mut input.text { *text = super::questionnaire::and_said(text, said); }
+            input.since = Some(input.since.take().map_or_else(|| said.to_owned(), |before| format!("{before}\n\n{said}")));
+        }
+    }
+
+    pub(super) fn typed_since(&self) -> Option<String> {
+        self.request_scope.0.lock().unwrap().as_ref()?.since.clone()
     }
 
     /// Only one question is open: what asks now closes an older one. What does not ask leaves the other's alone: a turn

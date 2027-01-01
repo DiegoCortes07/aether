@@ -783,11 +783,25 @@ impl mcp_rpc::ToolHost for TurnTools {
             let effective_left = if overhead_exhausted { 0 } else { left };
             if let Some(note) = page_brake::left_note(effective_left, "calls") { text.push_str(&format!(" {note}")); }
         }
+        super::steering::disarm(&mut text);
+        if let Some(note) = self.typed_meanwhile() { text.push_str(&format!("\n\n{note}")); }
         (text, failed)
     }
 }
 
 impl TurnTools {
+    /// What the user typed since the last result, unless the turn is ending or has its own closed list of tools. A prompt
+    /// that goes on from here has it among the results.
+    fn typed_meanwhile(&self) -> Option<String> {
+        let asked = self.asked_flag.load(Ordering::Acquire) || !self.questions.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let closing = self.progress.lock().unwrap_or_else(|e| e.into_inner()).closing.is_some();
+        if asked || closing || self.cancel.load(Ordering::SeqCst) || self.delegation_only.is_some()
+            || !matches!(self.gate, backlog::OwnedToolGate::Normal) { return None; }
+        let note = super::steering::note(&self.aether.hear_typed()?);
+        self.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes.push(format!("{note}\n"));
+        Some(note)
+    }
+
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
     /// one that asked. The model never gets to read what the question returned.
     fn end_after(&self, asked: &Asked) {

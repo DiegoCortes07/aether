@@ -84,6 +84,60 @@ fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
     assert!(runs.iter().all(|e| !e.approved_by_user && e.execution_status == "auto_ok"));
 }
 
+#[test]
+fn what_is_typed_during_a_turn_reaches_it_between_two_calls_and_is_part_of_the_request() {
+    let repo = temp_repo();
+    let echo = |word: &str| serde_json::json!({"tool":"run_operation","args":{"folder":repo.repo, "command":format!("echo {word}"), "purpose":"Comprobar la configuración local"}});
+    let both = serde_json::json!({"calls":[echo("first-probe"), echo("second-probe")]}).to_string();
+    let r = interactive(&[&both, r#"{"say":"Hice solo la primera."}"#, r#"{"say":"Nada más."}"#]);
+    save_root(&r, &repo.root);
+    let console = r.aether.console_events();
+    let id = r.aether.steer("la segunda ya no hace falta").unwrap();
+    r.aether.say("Ejecuta las dos consultas de diagnóstico").unwrap();
+    let seen = r.prompts()[1].clone();
+    assert!(seen.contains("first-probe") && seen.contains(&steering::note("la segunda ya no hace falta")), "{seen}");
+    assert!(seen.contains("The last 1 calls of your reply did not run"), "{seen}");
+    assert_eq!(r.memory.audit_list(20).iter().filter(|e| e.action_kind == "aether_operation").count(), 1, "the call written before those words did not run");
+    assert!(console.try_iter().any(|m| matches!(m, ConsoleMessage::Steered(ids) if ids == [id])), "the chat knows it was read");
+    assert!(!r.aether.unsteer(id), "and nobody can take it back now");
+    // One request, one stored message: `/undo` takes it whole.
+    let users = |r: &Rig| r.memory.conversation_turns("interactive", 20).into_iter().filter(|t| t.role == "user").map(|t| t.text).collect::<Vec<_>>();
+    assert_eq!(users(&r), ["Ejecuta las dos consultas de diagnóstico\n\nla segunda ya no hace falta"]);
+    // Once: the next turn starts with its own message alone.
+    r.aether.say("gracias").unwrap();
+    let last = r.prompts().pop().unwrap();
+    assert!(!last.contains(steering::MARK), "{last}");
+}
+
+#[test]
+fn words_typed_during_a_turn_open_the_gates_the_request_would() {
+    let repo = temp_repo();
+    for said in [None, Some("anota que el botón no responde")] {
+        let note = r#"{"calls":[{"tool":"live_test_note","args":{"text":"el botón no responde"}}]}"#;
+        let r = interactive(&[&operation(&repo.repo, "echo probe"), note, r#"{"say":"Listo."}"#]);
+        save_root(&r, &repo.root);
+        if let Some(said) = said { r.aether.steer(said).unwrap(); }
+        r.aether.say("Ejecuta la consulta de diagnóstico").unwrap();
+        assert_eq!(r.prompts()[2].contains("debe citar las palabras del usuario"), said.is_none(), "{said:?}: {}", r.prompts()[2]);
+    }
+}
+
+#[test]
+fn a_supervised_host_and_a_stopped_turn_read_nothing_typed_meanwhile() {
+    let r = rig(&[], none());
+    assert_eq!(r.aether.steer("usa la otra rama"), None, "its messages wait for the turn, as always");
+    let r = interactive(&[]);
+    let id = r.aether.steer("usa la otra rama").unwrap();
+    assert_eq!(r.aether.hear_typed(), None, "no turn of theirs runs");
+    let turn = r.aether.enter_request(Some("revisa el proyecto"));
+    r.aether.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.aether.hear_typed(), None);
+    r.aether.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(r.aether.unsteer(id), "what was not read is still theirs to take back");
+    assert_eq!(r.aether.hear_typed(), None);
+    drop(turn);
+}
+
 /// What is typed into a terminal that shows a prompt of its own answers that prompt: its Enter would be the yes.
 #[test]
 fn nothing_is_typed_into_an_agent_that_shows_a_prompt_of_its_own() {

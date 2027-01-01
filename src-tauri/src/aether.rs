@@ -369,6 +369,8 @@ pub(crate) enum ConsoleMessage {
     /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
     ResponseOrigin { model: String, effort: Option<String>, continuity: &'static str },
     StepAttended(String),
+    /// The running turn read these lines, typed meanwhile (`Aether::steer`).
+    Steered(Vec<u64>),
     Event(ConsoleEvent),
     MissionCard { card: mission_card::MissionCard, launch: bool },
     LaunchEcho { id: String, text: String },
@@ -657,6 +659,7 @@ mod operation;
 mod operation_host;
 mod request_policy;
 mod halt;
+mod steering;
 mod refusal;
 pub(crate) mod orders;
 mod promises;
@@ -781,6 +784,7 @@ pub struct Aether {
     stop: Arc<AtomicBool>,
     host_access: HostAccess,
     request_scope: request_policy::Scope,
+    steering: Mutex<steering::Mailbox>,
     /// Simulate access being withdrawn mid-turn in tests only.
     #[cfg(test)]
     restricted_fixture: AtomicBool,
@@ -2679,7 +2683,7 @@ impl Aether {
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
         let ui_bridge = Arc::new(visible_context::UiBridge::default());
         ui_bridge.set_visual_enabled(assistant.ui_visual_inspect());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), steering: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -4318,6 +4322,8 @@ impl Aether {
         // How many agents of the request were left when the model was last sent on with them.
         let mut sent_on: Option<usize> = None;
         let mut results: Vec<String> = initial_results;
+        // The request with what the user typed since: every step builds its prompt again.
+        let mut amended: Option<String> = None;
         let mut sources = response::Sources::default();
         // Results that no longer fit: the oldest are shortened first, and dropped whole only when that is not enough.
         let (mut omitted, mut shortened) = (false, false);
@@ -4770,6 +4776,7 @@ impl Aether {
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{cut}{sections}{window_prompt}{seen}{inspection}{autonomy}{progress}{nudge}{chain}{depth}{close}{recovery}{active}");
             let window = reduced_history.as_deref().unwrap_or(history);
+            let brief = amended.as_deref().unwrap_or(brief);
             let (mut prompt, base, kept) = fit_prompt(
                 &world, window, brief, &mut results, &mut omitted, &mut shortened, last, user_limit,
                 budget, &suffix, &digest, &guests,
@@ -5283,11 +5290,21 @@ impl Aether {
                         failed_git.record(call, &text);
                         missing_sessions.record(call, &text);
                         page_brake.record(call, &text);
+                        steering::disarm(&mut text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         let (envelope, clipped) = context::tool_text_flagged(&envelope, context::TOOL_RESULT_BYTES);
                         if clipped { sources.clipped(); }
                         results.push(envelope);
                         warning_due = activity.observe(action, &text, false);
+                        // What they typed meanwhile comes before the calls this reply still had: it was written without it.
+                        let hears = matches!(gate, backlog::ToolGate::Normal) && delegation_only.is_none() && !synthesis_only;
+                        if let Some(said) = hears.then(|| self.hear_typed()).flatten() {
+                            let left = reply.calls.len() - i - 1;
+                            let rest = if left == 0 { String::new() } else { format!(" The last {left} calls of your reply did not run: make again the ones that still apply.") };
+                            results.push(format!("[{step}] {}{rest}\n", steering::note(&said)));
+                            amended = Some(questionnaire::and_said(brief, &said));
+                            break;
+                        }
                     },
                     ToolOutcome::Ask(question) => {
                         self.clear_offered_options();
@@ -5444,6 +5461,8 @@ impl Aether {
     fn dispatch_call_with_stamp(&self, call: &Call, user: &str, profile: Option<&str>, delegation_only: Option<&Path>, budget: usize,
         sources: Option<&mut response::Sources>, original: Option<&str>, stamp: Option<&mut Option<crate::assistant::lookups::local::FileStamp>>,
     ) -> ToolOutcome {
+        let typed = self.with_typed(user, original);
+        let (user, original) = typed.as_ref().map_or((user, original), |(user, original)| (user.as_str(), original.as_deref()));
         if self.web_tainted() && !research::is_web_tool(&call.tool) {
             return self.refuse_before_dispatch(&call.tool, "La consulta web cierra las acciones y lecturas locales de este turno. Responde solo con la evidencia recibida.");
         }
