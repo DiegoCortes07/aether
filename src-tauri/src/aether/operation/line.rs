@@ -38,6 +38,8 @@ impl Word {
 pub(super) struct Step {
     /// Its program in lower case, without folder or `.exe`; empty for a value, `=` for a variable that is set.
     pub(super) name: String,
+    /// A directly executed script can share its basename with another file.
+    pub(super) invoked: Option<String>,
     pub(super) args: Vec<Word>,
     /// The files it reads with `<` and writes with `>`.
     pub(super) reads: Vec<String>,
@@ -744,10 +746,11 @@ impl Line {
         let first = if words.is_empty() { Word::default() } else { words.remove(0) };
         let value = shell == Shell::Power && !open.called && (words.first().is_some_and(|w| !w.quoted && w.text == "=") || is_value(&first));
         let name = if value { String::new() } else { program(&first.text) };
+        let invoked = (!value && first.text.contains(['/', '\\'])).then(|| first.text.clone());
         if value { words.insert(0, first); }
         // `while read -r name`: what it gets, nobody knows here.
         if name == "read" { self.held.extend(words.iter().filter(|w| !w.option()).map(|w| (self.steps.len(), w.text.clone(), None))); }
-        let made = self.start(Step { name, args: words, reads: open.reads, writes: open.writes, from, away, ..Step::default() }, shell, open.given);
+        let made = self.start(Step { name, invoked, args: words, reads: open.reads, writes: open.writes, from, away, ..Step::default() }, shell, open.given);
         if let Some(one) = each { all.push(self.set(&one.text, made.clone(), true, away)); }
         stage.extend(&made);
         all.extend(made);
@@ -889,7 +892,9 @@ impl Line {
     fn again(&mut self, mut step: Step, at: usize, shell: Shell, given: Option<String>) -> Vec<usize> {
         if at >= step.args.len() { return self.add(step); }
         let mut words = step.args.split_off(at);
-        step.name = program(&words.remove(0).text);
+        let invoked = words.remove(0).text;
+        step.name = program(&invoked);
+        step.invoked = invoked.contains(['/', '\\']).then_some(invoked);
         step.args = words;
         self.deep += 1;
         let made = self.start(step, shell, given);

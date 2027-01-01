@@ -45,6 +45,30 @@ type Held = Vec<(String, String)>;
 /// The name of a file without its folder.
 fn leaf(path: &str) -> String { path.trim_matches(['"', '\'', '@']).trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase() }
 
+/// Keep folders for literal paths, but don't assume that a variable, an
+/// absolute/relative alias, or an unresolved parent refers to a different file.
+fn file_key(step: &Step, file: &str) -> String {
+    let file = file.trim_matches(['"', '\'', '@']);
+    let local = if file.contains("://") { leaf(file) } else { file.to_owned() };
+    let path = if local.starts_with(['/', '\\']) || local.as_bytes().get(1) == Some(&b':') {
+        local
+    } else {
+        step.at.join(local).to_string_lossy().into_owned()
+    };
+    let path = path.replace('\\', "/").to_lowercase();
+    let prefix = if path.starts_with('/') { "/" } else { "" };
+    let parts = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>();
+    format!("{prefix}{}", parts.join("/"))
+}
+
+fn same_file(a: &str, b: &str, executable: bool) -> bool {
+    if a == b { return true; }
+    let same_name = if executable { program(a) == program(b) } else { leaf(a) == leaf(b) };
+    let uncertain = |s: &str| s.contains(['$', '%', '~', ':', '*', '?']) || s.split('/').any(|p| p == "..");
+    same_name && (uncertain(a) || uncertain(b) || a.starts_with('/') != b.starts_with('/')
+        || a.rsplit_once('/').map(|(dir, _)| dir) == b.rsplit_once('/').map(|(dir, _)| dir))
+}
+
 /// What `text` names of `held`: a variable anywhere in it, as a whole word.
 fn mentioned<'a>(text: &str, held: &'a Held) -> Option<&'a str> {
     let text = text.to_lowercase().replace("${", "$");
@@ -76,7 +100,8 @@ fn given(step: &Step, held: &Held) -> Option<String> {
         if !there(value) {
             for piece in value.split(['=', '@', ';', ',']) {
                 if credential_file(piece) { return Some(piece.to_owned()); }
-                if let Some((_, what)) = held.iter().find(|(name, _)| *name == leaf(piece)) { return Some(what.clone()); }
+                let key = file_key(step, piece);
+                if let Some((_, what)) = held.iter().find(|(name, _)| same_file(name, &key, false)) { return Some(what.clone()); }
             }
         }
         if let Some(name) = secret_references(text) { return Some(name.to_owned()); }
@@ -166,7 +191,7 @@ pub(super) fn credential_sent(line: &Line) -> Option<String> {
         } else { None };
         let Some(what) = taken else { continue };
         let files = if COPIERS.contains(&name) { step.copied_to().into_iter().collect::<Vec<_>>() } else if PACKERS.contains(&name) || WRITERS.contains(&name) { step.args.iter().filter(|w| !w.option()).map(|w| w.text.as_str()).collect() } else { Vec::new() };
-        held.extend(files.into_iter().chain(step.writes.iter().map(String::as_str)).map(|file| (leaf(file), what.clone())).filter(|(file, _)| !file.is_empty()));
+        held.extend(files.into_iter().chain(step.writes.iter().map(String::as_str)).map(|file| (file_key(step, file), what.clone())).filter(|(file, _)| !file.is_empty()));
     }
     None
 }
@@ -195,17 +220,22 @@ pub(super) fn runs_unseen_code(line: &Line) -> bool {
         }
         if runs_input(step) && (unseen || says(step)) { return true; }
         if step.code().is_some_and(|code| runs_what_it_gets(code) || code.starts_with('$') && !code.contains(['(', ' ']) && mentioned(code, &held).is_some()) { return true; }
-        let was_left = |file: &str, as_script: bool| left.iter().any(|(name, script)| *name == program(held_in(line, file)) && (as_script || *script));
-        if script(step).is_some_and(|file| step.name == "deno" && file.contains("://") || was_left(file, true)) || was_left(&step.name, false) { return true; }
+        let was_left = |file: &str, as_script: bool| {
+            let key = file_key(step, held_in(line, file));
+            left.iter().any(|(name, script)| (as_script || *script) && (same_file(name, &key, true)
+                || !as_script && step.invoked.is_none() && program(name) == program(&key)))
+        };
+        if script(step).is_some_and(|file| step.name == "deno" && file.contains("://") || was_left(file, true)) || was_left(step.invoked.as_deref().unwrap_or(&step.name), false) { return true; }
         if policy::is_interpreter(&step.name) { continue; }
         // What fetches or decodes names the file itself; what it reaches may write it.
         let has_it = unseen || gives(step);
         let names = fetches(step) || decodes(step) || has_it && WRITERS.contains(&step.name.as_str());
         let words = step.args.iter().filter(|w| names && !w.option()).map(|w| &w.text);
         left.extend(words.chain(step.writes.iter().filter(|_| has_it)).filter_map(|file| {
-            let name = leaf(held_in(line, file).split(['?', '#']).next().unwrap_or_default());
-            let ends = name.rsplit_once('.').map(|(_, end)| SCRIPTS.contains(&end));
-            (!name.is_empty() && ends != Some(false)).then(|| (program(&name), ends.is_some()))
+            let name = file_key(step, held_in(line, file).split(['?', '#']).next().unwrap_or_default());
+            let base = leaf(&name);
+            let ends = base.rsplit_once('.').map(|(_, end)| SCRIPTS.contains(&end));
+            (!base.is_empty() && ends != Some(false)).then_some((name, ends.is_some()))
         }));
     }
     false
