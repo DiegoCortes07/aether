@@ -250,7 +250,8 @@ impl Aether {
 
     /// A build location is not a choice of source branches. An inferred
     /// delivery must not silently take an unrelated worktree along with it:
-    /// only the ones its words name, and the ones of the agents it launched.
+    /// only the ones its words name, or a question they said yes to, and the
+    /// ones of the agents it launched.
     pub(super) fn requested_delivery<'a>(&self, target: &str, sources: impl Iterator<Item = &'a str>) -> bool {
         if !self.direct_chat() {
             return true;
@@ -258,12 +259,13 @@ impl Aether {
         if !self.requested_action() {
             return false;
         }
-        let launched = self.waits.launched_here(self.conversation_key().as_ref());
+        let here = self.conversation_key();
+        let (launched, agreed) = (self.waits.launched_here(here.as_ref()), self.waits.agreed_here(here.as_ref()));
         let scope = self.request_scope.0.lock().unwrap();
         let Some(input) = scope.as_ref() else { return false };
         let Some(text) = &input.text else { return true };
         let sources = sources.filter(|source| !launched.iter().any(|branch| branch == source));
-        delivery_matches(text, target, sources)
+        delivery_matches(text, &agreed, target, sources)
     }
 
     /// The plan is already validated. Use the same executor (including the
@@ -297,9 +299,9 @@ fn names(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-fn delivery_matches<'a>(text: &str, target: &str, mut sources: impl Iterator<Item = &'a str>) -> bool {
+fn delivery_matches<'a>(text: &str, agreed: &[String], target: &str, mut sources: impl Iterator<Item = &'a str>) -> bool {
     let said = chosen(text);
-    let names = names(&said).collect::<Vec<_>>();
+    let names = names(&said).chain(agreed.iter().flat_map(|question| names(question))).collect::<Vec<_>>();
     names.contains(&target)
         && sent_to(text, target)
         && sources.all(|source| {
@@ -355,6 +357,18 @@ fn corrected(text: &str, own: usize) -> impl Iterator<Item = (&str, bool)> {
 mod tests {
     use super::super::questionnaire::{BETWEEN, DECIDED};
     use super::*;
+
+    fn delivery_matches<'a>(text: &str, target: &str, sources: impl Iterator<Item = &'a str>) -> bool { super::delivery_matches(text, &[], target, sources) }
+
+    #[test]
+    fn a_question_they_said_yes_to_names_the_branches_and_where_they_go() {
+        let agreed = ["Integro login y «aether/pagos-bb7ecb» en develop".to_owned()];
+        let goes = |target, sources: &[&str]| super::delivery_matches("Integra lo que esté listo y compila en la nube", &agreed, target, sources.iter().copied());
+        assert!(goes("develop", &["login", "aether/pagos-bb7ecb"]));
+        assert!(!goes("develop", &["login", "temas"]) && !goes("main", &["login"]));
+        // Their yes is newer than what they had said of where it goes.
+        assert!(super::delivery_matches("Integra lo que esté listo en main", &agreed, "develop", ["login"].into_iter()));
+    }
 
     #[test]
     fn choosing_a_build_machine_does_not_select_an_unrelated_branch() {

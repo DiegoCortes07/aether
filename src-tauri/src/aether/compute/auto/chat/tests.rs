@@ -1584,6 +1584,19 @@ fn a_yes_delivers_what_the_order_it_answers_had_named() {
     delivered_only_alpha(&h, &cloud);
 }
 
+/// They ask for what is ready without its name: the question says it, and a «sí» is for what the question names.
+#[test]
+fn a_yes_delivers_what_the_question_named() {
+    let cloud = two_branches();
+    let h = delivery_chat(&cloud, true, Some(&[
+        r#"{"say":"A feat-other le falta una prueba. ¿Integro feat-alpha en main?"}"#, &delivers(&cloud, "feat-other"), &delivers(&cloud, "feat-alpha"), r#"{"say":"En curso."}"#,
+    ]));
+    h.aether.say("Integra lo que esté listo y compila en la nube").unwrap();
+    assert!(delivery_audited(&h).is_empty());
+    h.aether.say("sí").unwrap();
+    delivered_only_alpha(&h, &cloud);
+}
+
 /// Whatever their branches are called, and by AETHER's own record: the words name none.
 #[test]
 fn a_delivery_takes_the_branches_of_the_agents_its_order_launched() {

@@ -1034,7 +1034,7 @@ impl Aether {
         let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
         let plan = delivery::prepare_delivery(&mut db, &repo, &project, &dreq, &io)?;
         if !self.requested_delivery(&plan.target_branch, plan.included_branches.iter().map(|source| source.branch.as_str())) {
-            return Err(crate::aether::refusal::Because::Permission.says("El destino de compilación ya está elegido, pero no pude vincular las ramas de esta entrega con el encargo. Pregunta en una frase solo qué ramas o misiones integrar y en cuál; no incluyas otras."));
+            return Err(crate::aether::refusal::Because::Permission.says("El destino de compilación ya está elegido, pero no pude vincular las ramas de esta entrega con la petición. Pregúntalo en una sola frase con sus nombres: «¿Integro A y B en C?». Su «sí» basta; no incluyas otras."));
         }
         let details = plan.details(&db);
         let parts = plan.parts(&db);

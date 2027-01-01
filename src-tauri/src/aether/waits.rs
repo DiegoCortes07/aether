@@ -132,6 +132,8 @@ struct Order {
     follow_up: FollowUp,
     /// The branches of the agents it launched, by AETHER's own record (`State::launched`).
     branches: Vec<String>,
+    /// What they were asked about it and answered with a plain yes (`only_question`).
+    agreed: Vec<String>,
     open: bool,
     /// What it started holds it too (`Origin::_order`).
     jobs: Arc<()>,
@@ -139,7 +141,7 @@ struct Order {
 
 impl Order {
     fn new(id: u64, text: String) -> Self {
-        let mut order = Self { id, text, follow_up: FollowUp::default(), branches: Vec::new(), open: true, jobs: Arc::default() };
+        let mut order = Self { id, text, follow_up: FollowUp::default(), branches: Vec::new(), agreed: Vec::new(), open: true, jobs: Arc::default() };
         order.follow_up = FollowUp::requested(&order.asked());
         order
     }
@@ -194,6 +196,8 @@ struct Chat {
     follow_up: FollowUp,
     /// What AETHER said last waits for an answer (`State::asks`).
     asks: bool,
+    /// What it asks, when it is only one thing (`only_question`).
+    question: Option<String>,
     /// Something besides its words does: a card, a launch screen, a form, an integration that is due.
     shown: bool,
     /// For the order of the last turn, when that one is closed.
@@ -403,6 +407,9 @@ impl State {
         (chat.asks, chat.shown) = (asks, chat.shown || shows);
     }
 
+    /// What `asks` is about, known right before `heard` too.
+    pub(super) fn question(&self, conversation: Option<&String>, question: Option<String>) { self.book().chat(conversation).question = question; }
+
     /// The turn that runs leaves them something to answer: that is for its own order, when it has one. With `options` they
     /// may pick one later, past what the next turns ask.
     pub(super) fn leaves(&self, conversation: Option<&String>, options: bool) {
@@ -421,7 +428,7 @@ impl State {
         book.orders += 1;
         let id = book.orders;
         let chat = book.chat(conversation);
-        let (asks, shown) = (std::mem::take(&mut chat.asks), std::mem::take(&mut chat.shown));
+        let (asks, shown, question) = (std::mem::take(&mut chat.asks), std::mem::take(&mut chat.shown), chat.question.take());
         chat.back(choice.is_some(), asks || shown);
         let step = std::mem::take(&mut chat.step) == Step::Asked;
         chat.alone.clear();
@@ -460,7 +467,8 @@ impl State {
         let (reading, resumes) = (request::reading(said, asks), request::resumes(said));
         // A yes to a card is not one to what the news of a closed order asked.
         let step = step && asks && !shown && request::agrees(said);
-        match (reading, kept) {
+        let agreed = question.filter(|_| asks && !shown && request::yes_or_no(said) == Some(true));
+        let whole = match (reading, kept) {
             // Out of the blue it may be against what goes on.
             (Reading::No, _) => { if !asks && !shown && request::denies(said) { chat.close(); } None }
             (Reading::GoOn, Some(kept)) => chat.go_on(kept),
@@ -468,7 +476,10 @@ impl State {
             (Reading::GoOn | Reading::Adds, None) if last && (step || resumes) => chat.reopen(id, &answer, reading, resumes),
             (Reading::GoOn, None) => None,
             (Reading::Own | Reading::Adds, _) => { chat.open(id, said.to_owned()); None }
-        }
+        };
+        let last = chat.asked_order;
+        if let Some(order) = chat.orders.iter_mut().find(|order| order.id == last) { order.agreed.extend(agreed); }
+        whole
     }
 
     /// The same for what nothing may act on later: words said aloud, or a message too long to be read whole. They close an
@@ -505,6 +516,11 @@ impl State {
     /// The branches of the agents that order launched.
     pub(super) fn launched_here(&self, conversation: Option<&String>) -> Vec<String> {
         self.here(conversation, |order| order.branches.clone()).unwrap_or_default()
+    }
+
+    /// What they were asked about it and said yes to: what a question names, they asked for.
+    pub(super) fn agreed_here(&self, conversation: Option<&String>) -> Vec<String> {
+        self.here(conversation, |order| order.agreed.clone()).unwrap_or_default()
     }
 
     fn here<T>(&self, conversation: Option<&String>, what: impl FnOnce(&Order) -> T) -> Option<T> {
@@ -805,6 +821,14 @@ fn turn(arrivals: &[Arrival], last: bool, limit: usize) -> Answered {
 /// Whether what AETHER `said` ends by asking something.
 pub(super) fn leaves_a_question(said: &str) -> bool {
     said.lines().rev().filter(|line| !line.trim().is_empty()).take(2).any(|line| line.contains('?'))
+}
+
+/// What they are asked, when all that AETHER `said` since they last wrote asks one thing only: a plain yes is for what it names.
+pub(super) fn only_question<'a>(said: impl Iterator<Item = &'a str>) -> Option<String> {
+    let said = said.collect::<Vec<_>>().join("\n");
+    let (before, _) = said.split_once('?').filter(|(_, rest)| !rest.contains('?'))?;
+    let from = before.rfind('¿').map(|at| at + '¿'.len_utf8()).or_else(|| before.rfind(['\n', '.', '!']).map(|at| at + 1)).unwrap_or(0);
+    Some(before[from..].trim().to_owned())
 }
 
 fn count(text: &str) -> usize { text.chars().count() }

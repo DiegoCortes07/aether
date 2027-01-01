@@ -166,6 +166,25 @@ fn a_few_words_are_an_answer_only_after_a_question() {
     }
 }
 
+#[test]
+fn a_plain_yes_agrees_to_what_the_only_question_names() {
+    let here = chat();
+    let agreed = |said: &[&str], answer: &str, shows: bool| {
+        let state = State::default();
+        ordered(&state, "integra lo que esté listo");
+        state.asks(here.as_ref(), true, shows);
+        state.question(here.as_ref(), only_question(said.iter().copied()));
+        state.heard(here.as_ref(), Some(answer), None);
+        state.agreed_here(here.as_ref())
+    };
+    const ONE: &str = "A temas le falta una prueba. ¿Integro login y pagos en develop?";
+    assert_eq!(agreed(&[ONE], "sí, dale", false), ["Integro login y pagos en develop"]);
+    for (said, answer) in [(&["¿Integro login? ¿Y pagos?"][..], "sí"), (&["¿Lo miro?", ONE], "sí"), (&[ONE], "no"), (&[ONE], "sí, pero sin pagos"), (&["Listo."], "sí")] {
+        assert!(agreed(said, answer, false).is_empty(), "{said:?}: {answer}");
+    }
+    assert!(agreed(&[ONE], "sí", true).is_empty(), "the yes is for the card");
+}
+
 /// Out of the blue it may be against what goes on. To a question, a card or a form it is only about that.
 #[test]
 fn a_bare_no_ends_what_goes_on_only_when_nothing_was_asked() {

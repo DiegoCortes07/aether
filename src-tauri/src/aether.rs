@@ -3631,10 +3631,11 @@ impl Aether {
         let choice = saved_options.as_deref().and_then(|opts| protocol::resolve_option_choice(text, opts).map(|i| opts[i].as_str()));
         let joined = if woken || retry_build { None } else {
             // A notice may have come after the question.
-            let asks = saved_options.as_ref().is_some_and(|options| !options.is_empty())
-                || history.iter().rev().skip_while(|(role, _)| role != "aether").take_while(|(role, _)| role == "aether").any(|(_, said)| waits::leaves_a_question(said));
+            let told = || history.iter().rev().skip_while(|(role, _)| role != "aether").take_while(|(role, _)| role == "aether").map(|(_, said)| said.as_str());
+            let asks = saved_options.as_ref().is_some_and(|options| !options.is_empty()) || told().any(waits::leaves_a_question);
             let shows = profile_offer.is_some() || self.pending.lock().unwrap().is_some() || self.scheduled.asks_in(self.open_chat().chat_id()).is_some();
             self.waits.asks(key.as_ref(), asks, shows);
+            self.waits.question(key.as_ref(), waits::only_question(told()));
             self.rebind_deferred(|| if picked.is_some() || _request.is_some() {
                 self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice)
             } else {
