@@ -64,6 +64,28 @@ fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
     assert!(runs.iter().all(|e| !e.approved_by_user && e.execution_status == "auto_ok"));
 }
 
+/// What is typed into a terminal that shows a prompt of its own answers that prompt: its Enter would be the yes.
+#[test]
+fn nothing_is_typed_into_an_agent_that_shows_a_prompt_of_its_own() {
+    let asks = vec!["Bash command: rm -r build".to_owned(), "Do you want to proceed?".to_owned(), "❯ 1. Yes".to_owned(), "  2. No, and tell Claude what to do differently".to_owned()];
+    let call = Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "corre los tests"}) };
+    let r = interactive(&[&msg_call("continúa"), r#"{"say":"Está esperando tu respuesta."}"#]);
+    *r.host.screen_for.lock().unwrap() = Some("gs1".into());
+    *r.host.screen.lock().unwrap() = Some(asks);
+    r.aether.say("dile que continúe").unwrap();
+    let seen = r.prompts()[1].clone();
+    assert!(seen.contains("message_agent -> refused: [state] ") && seen.contains("Do you want to proceed?") && seen.contains("/open t-gs1"), "{seen}");
+    // The command typed by the user looks the same way.
+    let sent = r.aether.run_direct(&call).unwrap();
+    assert!(matches!(&sent, direct::Direct::Refused(text) if text.contains("no escribí nada") && !text.contains("[state]")), "{sent:?}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "not a key reached it");
+
+    // Answered: the same message goes in, and what an agent only asks in its chat never stops it.
+    *r.host.screen.lock().unwrap() = Some(vec!["Terminé la fase 1. ¿Sigo con el login de la fase 2?".into(), "> ".into()]);
+    r.aether.run_direct(&call).unwrap();
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r"]);
+}
+
 #[test]
 fn interactive_agent_stop_still_requires_a_decision_even_with_auto_kill() {
     let call = r#"{"calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#;

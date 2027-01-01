@@ -235,7 +235,33 @@ fn waiting_reason(
     crate::aether::looks_like_question(&shown).then(|| "esperando permiso o pregunta en pantalla".into())
 }
 
+/// The prompt of its own `session` shows now, that a text and its Enter would answer. What it only wrote in its chat is not
+/// one: its input is free, and a message to one agent is often the answer to that.
+fn own_prompt(session: &SessionInfo, owner: Option<&ExpectedOwner>, waiting_perm: &[String], term: &dyn Terminals) -> Option<String> {
+    use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
+    if owner.is_some_and(|o| waiting_perm.contains(&o.session_id)) { return Some("espera un permiso".into()); }
+    let shown = crate::aether::screen_prompt::shown_now(term, session);
+    let input = crate::aether::first_task::current_input(&session.program, &shown);
+    if let Some(question) = crate::aether::screen_prompt::question(input) { return Some(format!("pregunta «{}»", clean(&question, 120))); }
+    if let Some(prompt) = crate::aether::live_wait::detect(&session.program, &shown) { return Some(format!("espera {}", prompt.need.label())); }
+    // Only where the input is told apart from the chat above it: elsewhere these words are also an agent's own prose.
+    (matches!(session.program.as_str(), PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_AGY) && crate::aether::looks_like_question(input))
+        .then(|| "muestra una pregunta en pantalla".into())
+}
+
 impl Aether {
+    /// Why nothing may be typed now into the agent `reference` (`t-…`): it shows a prompt of its own. Read just before writing.
+    pub(in crate::aether) fn prompt_in_the_way(&self, reference: &str) -> Option<String> {
+        let term = self.assistant.terminals()?;
+        let list = term.list().ok()?;
+        let session = list.iter().find(|s| reference.strip_prefix("t-") == Some(s.id.as_str()) && s.alive)?;
+        let target = targets(std::slice::from_ref(session)).into_iter().next();
+        let why = own_prompt(session, target.as_ref().and_then(|t| t.owner.as_ref()), &waiting_sessions(&self.assistant.events_arc()), &*term)?;
+        Some(crate::aether::refusal::Because::State.says(&format!(
+            "{} {why}; no escribí nada, porque mi texto lo contestaría. Respóndelo en su terminal (/open {reference}), o con /approve o /deny si es un permiso, y vuelvo a enviarlo",
+            target_label(session, target.as_ref()))))
+    }
+
     pub(in crate::aether) fn plan_global_message(&self, call: &Call, scope: TargetScope, typed: bool) -> ToolOutcome {
         let payload = clean_message(&call.text("text"));
         if payload.is_empty() {

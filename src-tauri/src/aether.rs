@@ -4139,6 +4139,15 @@ impl Aether {
         }
         if let Pending::LaunchApproval(_, inner) = pending { return self.execute_prepared(*inner, decision, now, ran, receipt); }
         if let Pending::Batch(batch) = pending { return self.run_batch(batch, decision, ran); }
+        let writes_to = match &pending {
+            Pending::Action { proposal, .. } if self.direct_chat() && proposal.action == crate::assistant::actions::ACTION_WRITE => Some(&proposal.target_session),
+            _ => None,
+        };
+        if let Some(why) = writes_to.and_then(|target| self.prompt_in_the_way(target)) {
+            self.discard_prepared(&pending);
+            self.emit(AetherEvent::Tool { tool: crate::assistant::actions::ACTION_WRITE.into(), ok: false, summary: clean(refusal::bare(&why), 160) });
+            return if matches!(decision, Decision::Requested) { why } else { format!("No pude hacerlo: {}", refusal::bare(&why)) };
+        }
         self.state("actuando");
         let _acting = self.acting(&pending);
         match pending {
