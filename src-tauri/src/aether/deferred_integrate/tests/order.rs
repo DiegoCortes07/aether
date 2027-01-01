@@ -405,6 +405,28 @@ fn an_order_they_took_back_leaves_it_to_ask() {
     }
 }
 
+/// The order goes on, and what it had scheduled for the first branch is theirs to decide.
+#[test]
+fn an_order_that_goes_to_another_branch_now_leaves_what_it_had_scheduled_to_ask() {
+    for (words, asks) in [("mejor en develop", true), ("espera, mejor en develop", true), ("en main no", true), ("en español", false), ("sí, en main", false)] {
+        for closed in [false, true] {
+            let mut chat = Chat::new();
+            chat.orders(ORDER, json!({}));
+            chat.says(words);
+            if closed { chat = chat.reopened(|_| {}); }
+            chat.rest();
+            if !asks {
+                assert_eq!(chat.c.look(), "started", "{words}");
+                chat.ends();
+                continue;
+            }
+            let question = chat.asks();
+            let why = if closed { "La programaste en una ventana de AETHER que ya se cerró." } else { "Después dijiste que fuera a otra rama." };
+            assert!(question.contains(why), "{words}: {question}");
+        }
+    }
+}
+
 /// Its agents may have gone on meanwhile.
 #[test]
 fn the_order_kept_on_disk_lets_it_go_in_when_aether_is_opened_again() {

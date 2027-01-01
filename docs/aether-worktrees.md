@@ -809,6 +809,7 @@ abierta: «¿La integro?». Pregunta si, después de tu petición:
 - se alcanzó un tope de gasto;
 - [cerraste la petición](aether-chat-processes.md#hasta-cuándo-vale-una-petición), por ejemplo con
   «ya no hace falta» o `/reset`;
+- cambiaste la rama a la que iba («mejor en develop»);
 - AETHER se cerró y no había guardado ninguna petición con el lote;
 - pediste decidir al final.
 

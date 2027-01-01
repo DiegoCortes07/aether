@@ -192,7 +192,8 @@ impl Aether {
         let (root, project) = self.cloud_project_of(&mut db, origin.root.to_str())?;
         let r = db.lookup(&project, &tab.run)?;
         if approved_tab(&db, &root, &r)? != *tab { return Err(NO_HOST.into()); }
-        let chat = self.origin();
+        // A key of theirs, whatever turn runs meanwhile: it is of no order.
+        let chat = self.open_chat();
         let (view, _) = self.open_view(&db, &root, &r, &chat)?;
         if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None, chat); }
         Ok(view)
@@ -205,7 +206,7 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let r = pick(&db, &project, given(&req.id), can_open, "no hay un agente con una terminal disponible en este proyecto")?;
-        let chat = self.origin();
+        let chat = self.origin().taking_up();
         let (_, shown) = self.open_view(&db, &root, &r, &chat)?;
         if r.phase != Phase::Ended { let _ = self.cloud_resume(&db, &r, &root, None, chat); }
         let (agent, machine) = (r.agent_name(), &r.plan.run.destination);

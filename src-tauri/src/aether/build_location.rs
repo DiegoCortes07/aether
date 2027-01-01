@@ -24,14 +24,23 @@ pub(super) fn classify_request(original: &str) -> Destination {
         .unwrap_or_else(|| classify(if without_build(own) { own } else { &all }))
 }
 
-/// «Sin compilar», «no la compiles», «no hace falta compilar».
+/// «Sin compilar», «no hace falta que compiles», «nada de compilar», «la compilación no». Each part of a sentence speaks for
+/// itself, so «no importa, compila» and «no hagas push y compila» want one. So do «no olvides compilar» and «no lo subas sin
+/// compilar».
 fn without_build(text: &str) -> bool {
     let folded = super::investigation_intent::fold(text);
-    let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    (1..words.len()).filter(|i| build_word(words[*i])).any(|i| {
-        let before = if matches!(words[i - 1], "la" | "el" | "una" | "un" | "hacer" | "a" | "the") { i.checked_sub(2) } else { Some(i - 1) };
-        before.is_some_and(|i| matches!(words[i], "sin" | "without"))
-            || words[i.saturating_sub(3)..i].iter().any(|w| matches!(*w, "no" | "nunca" | "not" | "never" | "don" | "dont"))
+    folded.split([',', ';', '.', ':', '\n']).any(|clause| {
+        let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        words.split(|word| matches!(*word, "y" | "e" | "pero" | "and" | "but")).any(|part| {
+            let Some(at) = part.iter().position(|word| build_word(word)) else { return false };
+            let (before, after) = (&part[..at], &part[at + 1..]);
+            if let Some(no) = before.iter().rposition(|word| matches!(*word, "no" | "nunca" | "not" | "never" | "don" | "dont")) {
+                return !before[no..].iter().any(|word| matches!(*word, "olvides" | "olvidar" | "dejes" | "forget" | "sin" | "without" | "hasta" | "until" | "antes" | "before"));
+            }
+            before.iter().rev().find(|word| !matches!(**word, "la" | "el" | "una" | "un" | "de" | "hacer" | "a" | "the"))
+                .is_some_and(|word| matches!(*word, "sin" | "without" | "ni" | "nada" | "olvida" | "olvidate" | "omite" | "quita" | "salta" | "saltate" | "skip"))
+                || matches!(after, ["no"] | ["no", "hace" | "es", ..])
+        })
     })
 }
 

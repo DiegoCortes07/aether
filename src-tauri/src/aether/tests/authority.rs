@@ -182,6 +182,23 @@ fn words_against_an_order_leave_the_end_of_its_jobs_only_to_tell() {
     assert!(chat.r.aether.process_indicator().is_none());
 }
 
+/// To a question it is about that one, also with the news of a job in between.
+#[test]
+fn a_bare_no_closes_the_order_only_when_nothing_was_asked() {
+    let chat = Chat::new();
+    for (last, closes) in [("Listo. ¿Ejecuto también las pruebas largas?", false), ("De acuerdo.", true)] {
+        chat.answers(&[&serde_json::json!({"say": last}).to_string()]);
+        chat.r.aether.say(MERGE).unwrap();
+        let job = chat.job();
+        chat.ends(&job);
+        chat.wakes(&[]);
+        chat.says("no");
+        let (read, ran) = chat.goes_on(&job);
+        assert_eq!((ran, read.contains(CLOSED)), (!closes, closes), "{last}: {read}");
+    }
+    assert_eq!(chat.cards(), 0);
+}
+
 #[test]
 fn a_short_answer_goes_on_with_the_order_that_asked() {
     let chat = Chat::new();
@@ -196,6 +213,27 @@ fn a_short_answer_goes_on_with_the_order_that_asked() {
     chat.r.aether.say("Fusiona topic cuando acabe la revisión").unwrap();
     let (read, ran) = chat.goes_on(&chat.says("2"));
     assert!(ran && read.contains(&asked("Fusiona topic cuando acabe la revisión En develop")), "{read}");
+}
+
+/// The end of another job may be told, or ask something too, between what an order asked or offered and their answer.
+#[test]
+fn an_answer_goes_on_with_the_order_that_asked_and_not_with_the_news_told_since() {
+    let chat = Chat::new();
+    for (asks, told, answer, order) in [
+        (r#"{"say":"¿La fusiono en main?"}"#, DONE, "sí", "Fusiona topic"),
+        (r#"{"say":"¿En qué rama?","options":["En main","En develop"]}"#, r#"{"say":"Terminó. ¿Qué más reviso?"}"#, "2", "Fusiona topic En develop"),
+        (r#"{"say":"¿La fusiono en main?"}"#, r#"{"say":"Terminó. ¿Lo repito?"}"#, "sí", LOOK),
+    ] {
+        let look = chat.says(LOOK);
+        chat.answers(&[asks]);
+        chat.r.aether.say("Fusiona topic").unwrap();
+        chat.ends(&look);
+        chat.answers(&[told]);
+        assert!(chat.r.aether.wake_due());
+        chat.r.aether.wake().unwrap();
+        let (read, ran) = chat.goes_on(&chat.says(answer));
+        assert!(ran && read.contains(&asked(order)), "{answer}: {read}");
+    }
 }
 
 /// Anybody in the room may be heard.
@@ -280,4 +318,5 @@ fn closing_an_agent_still_asks_in_a_turn_that_goes_on_with_an_order() {
     assert!(chat.r.aether.question_expires().is_some() && chat.cards() == 1);
     chat.says("no");
     assert!(chat.r.aether.question_expires().is_none() && chat.r.host.log.lock().unwrap().is_empty());
+    assert!(chat.goes_on(&job).1, "the «no» was for that terminal");
 }

@@ -95,12 +95,15 @@ Con la noticia, el modelo recibe el final de la salida, con las claves reconocib
 |---|---|
 | Una pregunta («¿cómo va?») o una petición sobre otra cosa | sigue en pie. |
 | Una respuesta corta: «sí», «dale», «sigue», «en main», «la 2» o las de un cuestionario | sigue, completado con ella. |
+| «No» a una pregunta, a una confirmación o en un cuestionario | sigue: solo descartas eso. |
 | Un cambio: «espera, mejor en develop» | sigue, con el cambio. |
-| Algo en contra: «cancela», «para», «detente», «olvídalo», «déjalo», «ya no», «mejor no», «no sigas» o «espera» | se cierra, igual que las demás de esa conversación. |
+| Algo en contra: «cancela», «para», «detente», «olvídalo», «déjalo», «ya no», «mejor no», «no sigas», «espera», o un «no» cuando nadie te preguntó nada | se cierra, igual que las demás de esa conversación. |
+| «Cancelar» en un botón o en un cuestionario | se cierra solo la que te preguntaba. |
 | `/undo`, `/reset` o «parar todo» | se cierra. |
 
+- **Tu respuesta es para quien te preguntó**, aunque antes de escribirla llegue la noticia de otra petición.
 - **Ctrl+X** cierra solo la petición del turno que cortas. «Sigue» la retoma.
-- **Cerrar una petición no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más. Para detenerlo, usa `/kill`.
+- **Cerrar una petición no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más: tu «sí» vale para ese paso, y «sigue» retoma la petición entera. Para detenerlo, usa `/kill`.
 - **Ante la duda, se cierra.** Te cuesta una respuesta; lo contrario sería dar un paso que ya no querías.
 - **Por voz** puedes cerrar una petición, no completarla.
 - Aether recuerda las últimas 16 peticiones de cada conversación mientras está abierto. Al cerrarlo solo conserva las de las integraciones programadas.

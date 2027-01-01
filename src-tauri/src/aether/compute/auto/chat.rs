@@ -1215,7 +1215,7 @@ impl Aether {
                 if r.phase == Phase::Ended && deliver::settled(&db, &r) {
                     if !visits::pending(&db, &r, &io) { continue; }
                 }
-                if self.cloud_resume(&db, &r, root, None, self.origin()).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
+                if self.cloud_resume(&db, &r, root, None, self.origin().taking_up()).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
             }
         }
         Ok(text)
@@ -1319,7 +1319,7 @@ impl Aether {
             let step = if job.step.is_empty() { String::new() } else { format!(" Ahora: {}.", job.step) };
             return Ok(format!("Todavía no: sigo con {}.{step} {}", what(&r), self.where_it_ends(&job)));
         }
-        self.cloud_resume(&db, &r, &root, None, self.origin())?;
+        self.cloud_resume(&db, &r, &root, None, self.origin().taking_up())?;
         Ok(match r.phase {
             Phase::Ended => format!("Voy a traer el resultado de {}. Te aviso aquí.", what(&r)),
             _ => format!("Retomo {}. Te aviso aquí cuando termine.", what(&r)),
