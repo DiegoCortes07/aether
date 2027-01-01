@@ -653,6 +653,9 @@ fn a_refusal_allows_one_wait_only_for_the_known_busy_agent_it_names() {
     r.store.push(ev(Agent::Claude, "otra-sesion", Kind::Prompt, crate::collector::now_ms(), Some(&project), Some("Estoy trabajando")));
     let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
     assert!(told.contains("wait_for") && told.contains("t-otro"), "the refusal names the exact busy terminal: {told}");
+    for other in [json!({"agent":"t-hypothetical"}), json!({"agent":"t-otro","minutes":5}), json!({"agent":"t-otro","then":"otro trabajo"})] {
+        assert!(r.aether.wait_for(&other).is_err_and(|reason| reason.contains("seguimiento")));
+    }
     let waits = r.aether.wait_for(&json!({ "agent": "t-otro" }));
     assert!(waits.is_ok(), "the refusal's exact one-use way on must work: {waits:?}");
     let again = r.aether.wait_for(&json!({ "agent": "t-otro" }));

@@ -439,17 +439,16 @@ impl State {
         grants.push(grant);
     }
 
-    /// Consume only the exact terminal/session the current request's refusal named.
-    pub(super) fn take_refusal_wait(&self, origin: &Origin, agent: &wait_for::Agent) -> bool {
-        let (Some(terminal), Some(session)) = (agent.hosted.as_deref(), agent.session.as_deref()) else { return false };
+    /// Resolve no agent at all before checking the scope of a refusal.
+    fn take_refusal_wait(&self, origin: &Origin, named: &str) -> Option<String> {
+        let terminal = named.strip_prefix("t-")?;
         let mut grants = self.refusal_waits.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(at) = grants.iter().position(|grant| {
+        let at = grants.iter().position(|grant| {
             grant.conversation == origin.conversation && grant.chat == origin.chat_id()
                 && grant.order == origin.order_id() && grant.request == origin.request
-                && grant.terminal == terminal && grant.session == session
-        }) else { return false };
-        grants.remove(at);
-        true
+                && grant.terminal == terminal
+        })?;
+        Some(grants.remove(at).session)
     }
 
     /// What waits for an answer in `conversation`, known right before `heard`: what AETHER said last (`asks`), so a few words

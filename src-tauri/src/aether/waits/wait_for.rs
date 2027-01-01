@@ -413,14 +413,20 @@ impl Aether {
             return Err("el usuario pidió una revisión por tiempo, no un aviso al responder el agente. Usa solo minutes con el plazo solicitado".into());
         }
         let requested = if named.is_empty() { origin.follow_up.timer } else { origin.follows_agent() };
+        const NOT_ASKED: &str = "el usuario no pidió este seguimiento. No programes consultas ni prometas volver; responde solo a lo que pidió";
+        if unasked { return Err(NOT_ASKED.into()); }
+        let expected = if requested { None } else {
+            // An offered wait has no independent timer or model-authored follow-up.
+            if minutes.is_some() || !text(args, "then").is_empty() { return Err(NOT_ASKED.into()); }
+            Some(self.waits.take_refusal_wait(&origin, &named).ok_or(NOT_ASKED)?)
+        };
         // What a web page says must not come back later as the model's own plan.
         let note = if self.web_tainted() { String::new() } else { clean(&text(args, "then"), NOTE_CHARS) };
         let agent = if named.is_empty() { None } else { Some(self.waited_agent(&named)?) };
-        // An operation refusal may authorize exactly one wait for the known, busy agent it named. It is tied to the same
-        // request/order and consumed here; it never authorizes a different agent or a later message.
-        let refusal_wait = !requested && !unasked && minutes.is_none() && note.is_empty() && agent.as_ref().is_some_and(|agent| self.waits.take_refusal_wait(&origin, agent));
-        if unasked || (!requested && !refusal_wait) {
-            return Err("el usuario no pidió este seguimiento. No programes consultas ni prometas volver; responde solo a lo que pidió".into());
+        if let Some(session) = expected {
+            if !agent.as_ref().is_some_and(|a| a.hosted.as_deref() == named.strip_prefix("t-") && a.session.as_ref() == Some(&session)) {
+                return Err(NOT_ASKED.into());
+            }
         }
         // What one that already finished said is there to read now, unless a message is on its way to it.
         let rest = agent.as_ref().filter(|agent| !self.awaited(agent)).and_then(|agent| self.at_rest(agent));
