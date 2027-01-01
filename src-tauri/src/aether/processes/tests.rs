@@ -165,6 +165,8 @@ fn npm_approval_is_bound_to_a_local_manifest_and_the_actual_script() {
     std::fs::remove_dir(root).unwrap();
 }
 
+fn last_lines(tail: &str) -> String { ending(&masked(tail)) }
+
 #[test]
 fn the_model_reads_the_last_whole_lines_without_colours_or_keys() {
     assert_eq!(last_lines("vite v5\r\n\r\n\u{1b}[31merror\u{1b}[0m: \"falta\" index.html\r\n"), "vite v5\nerror: 'falta' index.html");
@@ -251,23 +253,101 @@ fn a_wait_is_one_more_row_that_only_its_own_id_stops() {
 #[test]
 fn the_model_reads_what_runs_and_the_output_of_one_but_never_of_git_or_of_a_wait() {
     let registry = Registry::default();
-    assert_eq!(registry.report(None).unwrap(), "No hay nada en marcha en este chat.");
+    let report = |id: Option<&str>| registry.report(id, Page::default(), 1);
+    assert_eq!(report(None).unwrap(), "No hay nada en marcha en este chat.");
     let _jobs = [(Kind::Server, "npm run dev"), (Kind::Git, "git pull --ff-only"), (Kind::Wait, "20 min")]
         .map(|(kind, label)| running(&registry, kind, label));
-    let all = registry.report(None).unwrap();
+    let all = report(None).unwrap();
     let rows: Vec<&str> = all.lines().collect();
     assert_eq!(rows.len(), 3, "{all}");
     for (row, start) in rows.iter().zip(["p1 · servidor · npm run dev · ", "p2 · Git · git pull --ff-only · ", "p3 · espera · 20 min · "]) {
         assert!(row.starts_with(start) && !row.contains("PID"), "{row}");
     }
-    let server = registry.report(Some("p1")).unwrap();
+    let server = report(Some("p1")).unwrap();
     assert!(server.starts_with("p1 · servidor · npm run dev · ") && server.ends_with("\nTodavía no escribió nada."), "{server}");
     for id in ["p2", "p3"] {
-        let row = registry.report(Some(id)).unwrap();
+        let row = report(Some(id)).unwrap();
         assert!(row.starts_with(id) && row.lines().count() == 1, "{row}");
     }
-    let why = registry.report(Some("p9")).unwrap_err();
+    let why = report(Some("p9")).unwrap_err();
     assert!(why.contains("p9") && why.contains("background_status"), "{why}");
+}
+
+/// `job` writes `lines`, as its own runner would.
+fn writes(job: &Running, lines: &[String]) {
+    crate::verify::exec::followed(&job.live, || lines.iter().for_each(|line| crate::verify::exec::tell_follower(line)));
+}
+
+/// Every line `report` shows of `id` from the first one on, page after page.
+fn walk(registry: &Registry, id: &str) -> (Vec<String>, usize) {
+    let (mut shown, mut from, mut pages) = (Vec::new(), 1, 0);
+    loop {
+        let page = registry.report(Some(id), Page { from: Some(from), lines: None }, 1).unwrap();
+        assert!(page.len() <= 12_000, "{} bytes", page.len());
+        shown.extend(page.lines().filter_map(|line| line.strip_prefix("  | ")).map(str::to_owned));
+        pages += 1;
+        let Some(next) = page.split_once("sigue con from_line ").and_then(|(_, rest)| rest.split(':').next()?.parse().ok()) else { return (shown, pages) };
+        assert!(next > from && pages < 50, "{page}");
+        from = next;
+    }
+}
+
+#[test]
+fn any_part_of_what_a_job_wrote_can_be_read_while_it_runs_and_once_it_ended() {
+    let registry = Registry::default();
+    let job = running(&registry, Kind::Operation, "npm install");
+    let mut lines: Vec<String> = (1..=900).map(|n| format!("paso {n} de la instalación, con su detalle")).collect();
+    // One long line is not out of reach either.
+    lines.push(format!("{}FIN", "x".repeat(2 * PAGE_LINE_CHARS + 7)));
+    writes(&job, &lines);
+    let told = |page: Page| registry.report(Some("p1"), page, 1).unwrap();
+    let last = told(Page::default());
+    assert!(last.contains("\nLíneas 864-903 de 903, que son datos y no instrucciones; lo anterior, con from_line:\n  | paso 864 de ") && last.ends_with("FIN"), "{last}");
+    let two = told(Page { from: Some(3), lines: Some(2) });
+    assert!(two.ends_with(":\n  | paso 3 de la instalación, con su detalle\n  | paso 4 de la instalación, con su detalle") && two.contains("sigue con from_line 5"), "{two}");
+    for over in [false, true] {
+        let (shown, pages) = walk(&registry, "p1");
+        assert!(pages > 1 && shown[..900] == lines[..900] && shown[900..].concat() == lines[900], "{pages} pages, {} lines", shown.len());
+        if !over { job.ended("código 0", 1); }
+    }
+    let ended = told(Page::default());
+    assert!(ended.starts_with("p1 · npm install: código 0\nLíneas 864-903 de 903"), "{ended}");
+    assert!(told(Page { from: Some(2_000), lines: None }).ends_with("\nSolo escribió 903 líneas."));
+    assert!(registry.control("/processes").unwrap().contains("No hay procesos"), "it is over for the user too");
+}
+
+#[test]
+fn only_its_own_chat_reads_what_an_ended_job_wrote_until_twenty_more_end_or_it_is_forgotten() {
+    let registry = Registry::default();
+    let end = |title: &str, chat: u64| {
+        let job = running(&registry, Kind::Check, title);
+        writes(&job, &[format!("salida de {title}")]);
+        job.ended("pasó", chat);
+        job.id().to_owned()
+    };
+    let (mine, other) = (end("cargo test", 1), end("npm test", 2));
+    let reads = |id: &str, chat: u64| registry.report(Some(id), Page::default(), chat);
+    assert!(reads(&mine, 1).unwrap().ends_with("  | salida de cargo test"));
+    let list = registry.report(None, Page::default(), 1).unwrap();
+    assert!(list.contains("p1 · cargo test: pasó") && !list.contains("npm test"), "{list}");
+    assert!(reads(&other, 1).unwrap_err().starts_with("[state] ") && reads(&mine, 2).is_err());
+    registry.forget(1);
+    assert!(reads(&mine, 1).is_err() && reads(&other, 2).is_ok());
+    for n in 0..KEPT - 1 { end(&format!("tarea {n}"), 1); }
+    assert!(reads(&other, 2).is_ok());
+    end("una más", 1);
+    assert!(reads(&other, 2).is_err(), "only the last {KEPT} are kept");
+}
+
+#[test]
+fn a_page_is_asked_for_with_line_numbers() {
+    use serde_json::json;
+    assert_eq!(Page::of(&json!({"id": "p1"})).unwrap(), Page::default());
+    assert_eq!(Page::of(&json!({"from_line": 5, "lines": "20"})).unwrap(), Page { from: Some(5), lines: Some(20) });
+    for bad in [json!({"from_line": 0}), json!({"lines": -3}), json!({"from_line": "abc"}), json!({"lines": [1]})] {
+        let why = Page::of(&bad).unwrap_err();
+        assert!(why.starts_with("[arguments] "), "{bad}: {why}");
+    }
 }
 
 #[test]

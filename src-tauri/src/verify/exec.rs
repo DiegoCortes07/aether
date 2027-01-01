@@ -18,6 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::allowlist::{self, Program};
+use crate::assistant::run_text::redact_output;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -41,6 +42,8 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Output kept from the start and from the end of a run, in bytes, before redaction.
 pub const HEAD_BYTES: usize = 8 * 1024;
 pub const TAIL_BYTES: usize = 56 * 1024;
+/// The same for who follows a run while it goes on (`Live`): 1 MiB in all.
+const LIVE_ROOM: (usize, usize) = (256 * 1024, 768 * 1024);
 /// Summary lines kept, and the most of one: a run that writes more has them cut and says so.
 pub const MAX_SUMMARY_LINES: usize = 400;
 pub const MAX_SUMMARY_LINE_CHARS: usize = 300;
@@ -266,23 +269,38 @@ pub fn clean_path(path_var: &str, forbidden: &[&Path]) -> String {
 
 /// The environment the check gets: the listed names of the app's own, a clean `PATH`, and a few fixed ones.
 pub fn build_env(spec: &Spec) -> Vec<(String, String)> {
+    let tmp = spec.scratch.join("tmp").to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let own = vec![("TEMP", tmp.clone()), ("TMP", tmp)];
+    #[cfg(unix)]
+    let own = vec![("TEMP", tmp.clone()), ("TMP", tmp.clone()), ("TMPDIR", tmp)];
+    env_with(spec, &|name, _| ENV_ALLOW.iter().chain(&ENV_ALLOW_UNIX).any(|allowed| same_name(allowed, name)), own)
+}
+
+/// The environment of a command of the user's: theirs, but for what opens an account of a provider. What it leaves in
+/// their temporary folder is there for the next one. Each PowerShell finds its own modules: the list of the one that
+/// started Aether breaks the other.
+pub(crate) fn user_env(spec: &Spec) -> Vec<(String, String)> {
+    let passes = |name: &str, value: &str| !name.starts_with('=') && !name.eq_ignore_ascii_case("PSModulePath") && !crate::assistant::run_text::opens_an_account(name, value);
+    env_with(spec, &passes, Vec::new())
+}
+
+fn env_with(spec: &Spec, passes: &dyn Fn(&str, &str) -> bool, own: Vec<(&'static str, String)>) -> Vec<(String, String)> {
     let forbidden: Vec<&Path> = spec.forbidden.iter().map(PathBuf::as_path).collect();
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in &spec.host_env {
-        if name.is_empty() || !ENV_ALLOW.iter().chain(&ENV_ALLOW_UNIX).any(|allowed| same_name(allowed, name)) || out.iter().any(|(n, _)| same_name(n, name)) {
+        if name.is_empty() || !passes(name, value) || out.iter().any(|(n, _)| same_name(n, name)) {
             continue;
         }
         let value = if same_name(name, "PATH") { clean_path(value, &forbidden) } else { value.clone() };
         out.push((name.clone(), value));
     }
-    let tmp = spec.scratch.join("tmp").to_string_lossy().into_owned();
-    let mut fixed = vec![
-        ("TEMP", tmp.clone()), ("TMP", tmp), ("CI", "1".to_string()), ("NO_COLOR", "1".to_string()), ("TERM", "dumb".to_string()),
+    let mut fixed = own;
+    fixed.extend([
+        ("CI", "1".to_string()), ("NO_COLOR", "1".to_string()), ("TERM", "dumb".to_string()),
         ("CARGO_TERM_COLOR", "never".to_string()), ("DOTNET_CLI_TELEMETRY_OPTOUT", "1".to_string()), ("DOTNET_NOLOGO", "1".to_string()),
         ("NoDefaultCurrentDirectoryInExePath", "1".to_string()),
-    ];
-    #[cfg(unix)]
-    fixed.push(("TMPDIR", spec.scratch.join("tmp").to_string_lossy().into_owned()));
+    ]);
     if let Some(target) = &spec.target_dir {
         fixed.push(("CARGO_TARGET_DIR", target.to_string_lossy().into_owned()));
     }
@@ -296,13 +314,56 @@ pub fn build_env(spec: &Spec) -> Vec<(String, String)> {
 pub fn effective_timeout(asked: Duration) -> Duration { asked.min(MAX_TIMEOUT) }
 
 /// What the program wrote: the first bytes, the last bytes and how many there were in all.
-#[derive(Default)]
 pub(super) struct Buf {
+    /// The most of each.
+    room: (usize, usize),
     head: Vec<u8>,
     tail: Vec<u8>,
     total: u64,
     pub(super) summary: Vec<String>,
     pub(super) summary_truncated: bool,
+}
+
+impl Default for Buf {
+    fn default() -> Self { Self { room: (HEAD_BYTES, TAIL_BYTES), head: Vec::new(), tail: Vec::new(), total: 0, summary: Vec::new(), summary_truncated: false } }
+}
+
+/// What a run has written so far, for the chat that started it (`followed`).
+#[derive(Clone)]
+pub(crate) struct Live(Arc<Mutex<Buf>>);
+
+impl Default for Live {
+    fn default() -> Self { Self(Arc::new(Mutex::new(Buf { room: LIVE_ROOM, ..Buf::default() }))) }
+}
+
+impl Live {
+    fn push(&self, data: &[u8]) { self.0.lock().unwrap_or_else(|p| p.into_inner()).push(data); }
+
+    /// Masked; where bytes were left out, a line says how many.
+    pub(crate) fn text(&self) -> String { self.0.lock().unwrap_or_else(|p| p.into_inner()).render().0 }
+}
+
+thread_local! {
+    static FOLLOWED: std::cell::RefCell<Option<Live>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `run` starts on this thread is a job of a chat: `live` gets its output as it comes, and where something else is
+/// told to come back later it waits for its turn (`aether::edit::run::turn`).
+pub(crate) fn followed<R>(live: &Live, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Live>);
+    impl Drop for Restore {
+        fn drop(&mut self) { FOLLOWED.replace(self.0.take()); }
+    }
+    let _restore = Restore(FOLLOWED.replace(Some(live.clone())));
+    run()
+}
+
+/// Who follows what runs on this thread.
+pub(crate) fn follower() -> Option<Live> { FOLLOWED.with(|live| live.borrow().clone()) }
+
+/// A line of Aether's own in what the follower reads, between the steps of one job.
+pub(crate) fn tell_follower(line: &str) {
+    if let Some(live) = follower() { live.push(format!("{line}\n").as_bytes()); }
 }
 
 /// A line that says how many tests ran, in the first column: libtest's `running N tests` and `test result:`, node's `ℹ tests N`
@@ -345,18 +406,18 @@ impl Buf {
                 self.summary_truncated = true;
                 return;
             }
-            self.summary.push(crate::assistant::redact(&text).chars().take(MAX_SUMMARY_LINE_CHARS).collect());
+            self.summary.push(redact_output(&text).chars().take(MAX_SUMMARY_LINE_CHARS).collect());
         }
     }
 
     fn push(&mut self, data: &[u8]) {
         self.total += data.len() as u64;
-        let room = HEAD_BYTES - self.head.len();
+        let room = self.room.0 - self.head.len();
         let (first, rest) = data.split_at(room.min(data.len()));
         self.head.extend_from_slice(first);
         self.tail.extend_from_slice(rest);
-        if self.tail.len() > 2 * TAIL_BYTES {
-            let cut = self.tail.len() - TAIL_BYTES;
+        if self.tail.len() > 2 * self.room.1 {
+            let cut = self.tail.len() - self.room.1;
             self.tail.drain(..cut);
         }
     }
@@ -365,12 +426,12 @@ impl Buf {
     /// not hide it from the redaction). Where bytes were left out the cut falls on a line boundary, a private key block the
     /// window cut in two is dropped on the side that has half of it, and each side is redacted on its own.
     fn render(&self) -> (String, bool) {
-        let tail = &self.tail[self.tail.len().saturating_sub(TAIL_BYTES)..];
+        let tail = &self.tail[self.tail.len().saturating_sub(self.room.1)..];
         let kept = (self.head.len() + tail.len()) as u64;
         if kept == self.total {
             let mut all = self.head.clone();
             all.extend_from_slice(tail);
-            return (crate::assistant::redact(&plain(&all)), false);
+            return (redact_output(&plain(&all)), false);
         }
         let head_end = self.head.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let tail_start = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
@@ -378,7 +439,7 @@ impl Buf {
         let tail_text = plain(&tail[tail_start..]);
         let (head, tail) = (head_before_open_key(&head_text), tail_after_stray_end(&tail_text));
         let omitted = self.total - (head.len() + tail.len()) as u64;
-        let joined = format!("{}[… {omitted} bytes omitidos …]\n{}", crate::assistant::redact(head), crate::assistant::redact(tail));
+        let joined = format!("{}[… {omitted} bytes omitidos …]\n{}", redact_output(head), redact_output(tail));
         (joined, true)
     }
 }
@@ -472,12 +533,13 @@ fn tail_after_stray_end(text: &str) -> &str {
 const MAX_PENDING_LINE: usize = 64 * 1024;
 
 /// Reads one pipe and hands the buffer whole lines, so that what the other pipe writes never lands in the middle of one.
-fn reader<R: Read + Send + 'static>(mut pipe: R, buf: Arc<Mutex<Buf>>) -> JoinHandle<()> {
+fn reader<R: Read + Send + 'static>(mut pipe: R, buf: Arc<Mutex<Buf>>, live: Option<Live>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let push = |bytes: &[u8]| {
             let mut buf = buf.lock().unwrap_or_else(|p| p.into_inner());
             buf.note_summary(bytes);
             buf.push(bytes);
+            if let Some(live) = &live { live.push(bytes); }
         };
         let mut chunk = [0u8; 8192];
         let mut pending: Vec<u8> = Vec::new();
@@ -533,10 +595,10 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
 /// Runs a command and reports its PID only after it is contained and, on Windows, resumed.
 /// The callback is observational; it does not participate in admission or process control.
 pub(crate) fn run_observed(
-    spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool,
+    spec: &Spec, env: Vec<(String, String)>, new_containment: &NewContainment, stop: &AtomicBool,
     started: impl FnOnce(u32),
 ) -> Run {
-    run_inner(spec, build_env(spec), effective_timeout(spec.timeout), new_containment, stop, started)
+    run_inner(spec, env, effective_timeout(spec.timeout), new_containment, stop, started)
 }
 
 /// `run` with the environment and the time limit the caller settled: a project's declared verification names its own
@@ -615,8 +677,8 @@ fn run_inner(
     on_start(child.id());
     let buf = Arc::new(Mutex::new(Buf::default()));
     let mut readers = Vec::new();
-    if let Some(pipe) = child.stdout.take() { readers.push(reader(pipe, buf.clone())); }
-    if let Some(pipe) = child.stderr.take() { readers.push(reader(pipe, buf.clone())); }
+    if let Some(pipe) = child.stdout.take() { readers.push(reader(pipe, buf.clone(), follower())); }
+    if let Some(pipe) = child.stderr.take() { readers.push(reader(pipe, buf.clone(), follower())); }
     let deadline = started.checked_add(timeout).unwrap_or_else(|| started + MAX_TIMEOUT);
     let outcome = loop {
         if stop.load(Ordering::SeqCst) {

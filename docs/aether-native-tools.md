@@ -77,7 +77,7 @@ La llamada vuelve enseguida y puedes seguir conversando. Cuando el agente cierra
 
 No hace falta duplicar una espera confirmada. Los procesos supervisados, las operaciones en segundo plano y los trabajos en la nube tienen su propia continuación. Lanzar una misión o enviar una tarea no pide un informe: para eso indica, por ejemplo, «mantenme al tanto» o «dime qué contesta».
 
-`background_status` dice qué dejó en marcha el chat y, con `id`, las últimas líneas de un proceso. Sirve para contestar «¿cómo va?».
+`background_status` dice qué dejó en marcha el chat y, con `id`, las últimas líneas de un proceso. Sirve para contestar «¿cómo va?». Con `from_line` y `lines` lee cualquier parte de la salida, también la de los últimos 20 trabajos que ya terminaron.
 
 `wait_for` solo se ofrece en la terminal cuando Aether reconoce una petición de seguimiento. Los motores sin adaptador nativo no tienen estas herramientas, pero reciben los resultados de las operaciones que continúan por sí mismas.
 

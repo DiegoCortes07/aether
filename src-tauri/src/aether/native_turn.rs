@@ -547,10 +547,14 @@ impl TurnTools {
             }),
             json!({
                 "name": BACKGROUND_STATUS,
-                "description": "Dice qué dejó en marcha este chat (procesos, operaciones y esperas) y desde cuándo; con «id», las últimas líneas de ese proceso. Para cuando el usuario pregunta cómo va; nunca para esperar a que termine, porque su final te abre un turno solo.",
+                "description": "Dice qué dejó en marcha este chat (procesos, comandos, comprobaciones y esperas) y desde cuándo; con «id», lo que escribió uno, también después de terminar: las últimas líneas, o las que pidas con from_line y lines. Para leer una salida que no cupo o cuando el usuario pregunta cómo va; nunca para esperar a que termine, porque su final te abre un turno solo.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"id": {"type": "string", "description": "El proceso: p1, p2..."}},
+                    "properties": {
+                        "id": {"type": "string", "description": "El trabajo: p1, p2..."},
+                        "from_line": {"type": "integer", "minimum": 1, "description": "Desde qué línea de su salida; sin esto, las últimas"},
+                        "lines": {"type": "integer", "minimum": 1, "description": "Cuántas; sin esto, las que quepan en la respuesta"},
+                    },
                 },
                 "annotations": {"readOnlyHint": true},
             }),

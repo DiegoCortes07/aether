@@ -23,7 +23,7 @@ pub(in crate::aether) struct Plan {
 /// no model reads.
 pub(super) fn afterwards(kind: Kind, leave: bool, follows: bool) -> Option<&'static str> {
     match kind {
-        Kind::Git | Kind::Wait | Kind::Operation => None,
+        Kind::Git | Kind::Wait | Kind::Operation | Kind::Check => None,
         _ if leave => Some("Se queda en marcha y el chat solo muestra su estado. Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
         _ if !follows => Some("Si preguntas por él, el modelo puede leer las últimas líneas de su salida, sin claves reconocibles."),
         Kind::Server => Some("Cuando empiece a responder, o si se cae, el modelo de este chat lee las últimas líneas de su salida, sin claves reconocibles, y sigue con lo que pediste."),
@@ -176,7 +176,10 @@ impl Aether {
     }
 
     pub(in crate::aether) fn start_project_process(&self, op: &Op, plan: &Plan, receipt: &mut Option<String>) -> Result<String, String> {
-        let ticket = self.background.start(op.kind(), &plan.project.to_string_lossy(), &plan.summary(), crate::collector::now_ms(), self.origin().chat_id())?;
+        let (project, now, chat) = (plan.project.to_string_lossy(), crate::collector::now_ms(), self.origin().chat_id());
+        // A server may run all day: builds, Git and agents go on beside it.
+        let ticket = if plan.recipe.kind == Kind::Server { self.background.list(op.kind(), &project, &plan.summary(), now, chat) }
+            else { self.background.start(op.kind(), &project, &plan.summary(), now, chat)? };
         let (memory, audit) = self.admit_op(op, true)?;
         let result = self.launch_project_process(plan, ticket, memory.clone(), audit.clone(), receipt);
         if result.is_err() { let _ = memory.audit_update_status(&audit, "failed"); }
@@ -279,7 +282,9 @@ impl Aether {
             trace.finish(outcome, &handle);
             // One the user stopped leaves nothing to go on with.
             let output = (follows && !task.stopping()).then(|| task.last_words());
-            let text = line(&result.unwrap_or_else(|why| why));
+            let state = result.unwrap_or_else(|why| why);
+            let text = line(&state);
+            task.ended(&state, origin.chat_id());
             drop(task);
             drop(ticket);
             Aether::arrive(&engine, &sink, &memory, &origin, text, output.as_deref());

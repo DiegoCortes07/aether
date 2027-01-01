@@ -779,7 +779,7 @@ fn a_server_left_alone_shows_its_lines_and_opens_no_turn() {
     r.aether.say("sí").unwrap();
     until("its first line did not arrive", || line_says(&console, ANSWERS));
     // The model may still look at it when the user asks.
-    let report = r.aether.processes.report(Some("p1")).unwrap();
+    let report = r.aether.background_status(&serde_json::json!({ "id": "p1" })).unwrap();
     assert!(report.starts_with("p1 · servidor · node server.js · ") && !report.contains("PID"), "{report}");
     assert!(report.contains("\n  | Local: http://localhost:5173/"), "{report}");
     assert!(!r.aether.wake_due() && r.aether.process_indicator().is_some());
@@ -788,6 +788,28 @@ fn a_server_left_alone_shows_its_lines_and_opens_no_turn() {
     until("its last line did not arrive", || line_says(&console, ": terminó con código 3."));
     std::thread::sleep(Duration::from_millis(200));
     assert!(!r.aether.wake_due());
+}
+
+/// It may run all day, so a build or an integration goes on beside it.
+#[test]
+fn a_server_takes_no_turn_of_its_folder_and_a_git_step_waits_for_it() {
+    for (command, order, server) in [
+        ("node server.js", "Levanta el servidor de este proyecto con node server.js", true), ("git switch target", "Cambia a la rama target", false),
+    ] {
+        let (r, repo) = if server { project_chat(command) } else { isolated_git_chat(command) };
+        if server { std::fs::write(repo.repo.join("server.js"), SERVER).unwrap(); } else { fixture_git(&repo.repo, &["branch", "target"]); }
+        let folder = repo.repo.to_string_lossy();
+        r.aether.say(order).unwrap();
+        let turn = r.aether.background.start("aether_worktrees_integrate", &folder, "integrar", 0, 1).unwrap();
+        let told = r.aether.say("sí").unwrap().reply;
+        drop(turn);
+        assert_eq!(told.contains("ya hay una operación en segundo plano"), !server, "{told}");
+        assert_eq!(r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"), server);
+        assert_eq!(r.aether.background.running().len(), usize::from(server));
+        assert!(r.aether.background.available(&folder, 0).is_ok(), "{command}");
+        r.aether.say("/kill p1").unwrap();
+        until("the server did not stop", || r.aether.process_indicator().is_none());
+    }
 }
 
 /// The plan that waits for the user's yes.

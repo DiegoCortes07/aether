@@ -43,7 +43,16 @@ El modelo elige según lo que pides. Si falta una decisión que cambia el result
 
 No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutables. Los scripts del proyecto **sí ejecutan código con tus permisos** y deciden qué puertos abrir. Usa solo proyectos de confianza. El servidor estático comparte el contenido de la carpeta: elige una carpeta pública sin secretos.
 
-Solo hay una operación de fondo por repositorio a la vez. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat. No guarda un registro completo de su salida.
+Solo hay una compilación u operación de Git de fondo por repositorio a la vez. Un servidor y los [comandos sueltos](#comandos-y-comprobaciones) no ocupan ese lugar: mientras el servidor corre puedes compilar o lanzar un agente. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat.
+
+## Comandos y comprobaciones
+
+Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comprobar-la-edición) que termina en menos de **20 segundos** le da al modelo su resultado en el mismo turno. Si tarda más, queda en la lista como `operación` o `comprobación`, puedes seguir conversando y [el modelo vuelve solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando acaba. Nunca recibe el resultado dos veces.
+
+- **Ctrl+X** mientras el modelo espera detiene el comando. Después solo corta el turno: para detenerlo, `/kill p1`.
+- **Tiempo máximo:** 30 minutos para un comando, 10 para una comprobación y lo que declare el proyecto en sus propios pasos.
+- **Varios a la vez:** los comandos corren juntos. Una segunda comprobación espera su turno.
+- **Detener no deshace.** Los cambios que el comando ya hizo se quedan.
 
 ## Cuando algo termina, el modelo sigue solo
 
@@ -59,6 +68,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 
 | Quedó en marcha… | El modelo vuelve cuando… |
 |---|---|
+| Un [comando o una comprobación](#comandos-y-comprobaciones) de más de 20 segundos | termina, bien o mal. |
 | Una tarea o mensaje **con aviso solicitado** | el agente contesta, pregunta, falla o termina; la espera de respuesta vence a los 120 minutos. |
 | Una misión **con seguimiento solicitado**, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
 | Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
@@ -75,7 +85,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 - **Hay un límite.** Cada encargo abre como mucho 12 turnos seguidos sin que escribas. Después solo llegan sus líneas, y el modelo continúa con tu siguiente mensaje.
 - **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La pregunta de una integración programada que ya está lista se hace donde estés; lo que sigue vuelve a la conversación que la pidió.
 
-El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
+Con la noticia, el modelo recibe el final de la salida, con las claves reconocibles tapadas: como mucho 40 líneas de un servidor o una compilación. También puede leerla cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha, o volver a cualquier parte de ella: AETHER guarda la salida de los últimos 20 trabajos del chat, también después de que terminen, hasta que lo cierras. La salida de Git nunca se le envía.
 
 ### Hasta cuándo vale un encargo
 

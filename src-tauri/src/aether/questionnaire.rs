@@ -196,6 +196,12 @@ pub(super) fn bare(answer: &str) -> &str {
 /// Whether `text` is AETHER's own wording of a turn (`Answered::brief`): the answers of a form, or news with no message.
 pub(super) fn is_brief(text: &str) -> bool { text.ends_with(BRIEF) || text.ends_with(super::waits::WAKE) }
 
+/// What the user decided about `request`: each question with its answer, without the ones they left to AETHER.
+pub(super) fn decided(request: &str) -> Vec<(&str, &str)> {
+    let decided = request.split_once(DECIDED).map_or("", |(_, decided)| decided);
+    decided.lines().filter_map(|line| line.split_once(BETWEEN)).filter(|(_, answer)| !answer.ends_with(LEFT)).collect()
+}
+
 fn fold(text: &str) -> String {
     super::context::work_state::fold(text).trim_matches(|c: char| !c.is_alphanumeric()).to_owned()
 }

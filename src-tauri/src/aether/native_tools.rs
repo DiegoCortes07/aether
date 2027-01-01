@@ -1003,7 +1003,7 @@ mod schema_tests {
         assert!(tools_for(true, "").iter().any(|t| t["name"] == "pc_status" && t["annotations"]["readOnlyHint"] == true));
         assert_eq!(stop["annotations"]["readOnlyHint"], false);
         assert!(!tools_for(true, "").iter().any(|t| t["name"] == "stop_process"));
-        assert_eq!(operation["inputSchema"]["required"], json!(["folder", "command"]));
+        assert_eq!(operation["inputSchema"]["required"], json!(["command"]), "without a folder it is about the PC");
         assert_eq!(operation["inputSchema"]["properties"]["purpose"]["type"], "string");
         assert_eq!(operation["annotations"]["readOnlyHint"], false);
         assert!(!tools_for(true, "").iter().any(|t| t["name"] == "run_operation"));

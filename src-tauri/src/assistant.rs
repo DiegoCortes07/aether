@@ -22,6 +22,7 @@ pub(crate) mod native_api;
 pub(crate) mod overflow;
 pub(crate) mod vision;
 pub(crate) mod image_reader;
+pub(crate) mod run_text;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -363,12 +364,24 @@ pub(crate) fn field_key_is_sensitive(key: &str) -> bool {
 /// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
 pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String {
     let stripped = strip_pem(input);
-    let masked = mask_userinfo(&stripped);
-    let text = masked.as_ref();
+    let text = mask_userinfo(&stripped);
+    let mut out = String::with_capacity(text.len());
+    let mut mask_next = false;
+    each_token(&text, &mut out, |tok, after, out| {
+        let rest = past_quotes(after);
+        // `e.key === 'ArrowDown'` compares the key pressed, it does not set one: its value is code (S7). A credential
+        // compared in code (`password == "hunter2"`) still masks.
+        let compares = rest.starts_with("==") || rest.starts_with("!=");
+        let sets = !rest.is_empty() && (rest.starts_with(':') || rest.starts_with('=') || compares) && !(compares && compares_a_key(tok));
+        redact_token_into(tok, sets, &mut mask_next, keep, out);
+    });
+    out
+}
+
+/// Copies `text` to `out`, but for what stands between its delimiters: `token` writes each of those, and sees what follows.
+fn each_token<'a>(text: &'a str, out: &mut String, mut token: impl FnMut(&'a str, &'a str, &mut String)) {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut mask_next = false;
     let mut i = 0;
     while i < len {
         let b = bytes[i];
@@ -390,26 +403,12 @@ pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String
                 i += c.len_utf8();
             }
         }
-        let tok = &text[start..i];
-        let mut j = i;
-        while j < len {
-            let b = bytes[j];
-            if b < 128 {
-                if (b as char).is_whitespace() || b == b'"' || b == b'\'' { j += 1; } else { break; }
-            } else {
-                let c = text[j..].chars().next().unwrap();
-                if c.is_whitespace() { j += c.len_utf8(); } else { break; }
-            }
-        }
-        let rest = &text[j..];
-        // `e.key === 'ArrowDown'` compares the key pressed, it does not set one: its value is code (S7). A credential
-        // compared in code (`password == "hunter2"`) still masks.
-        let compares = rest.starts_with("==") || rest.starts_with("!=");
-        let sets = !rest.is_empty() && (rest.starts_with(':') || rest.starts_with('=') || compares) && !(compares && compares_a_key(tok));
-        redact_token_into(tok, sets, &mut mask_next, keep, &mut out);
+        token(&text[start..i], &text[i..], out);
     }
-    out
 }
+
+/// Past the blanks and quotes that may stand between a name and its `=` or `:`.
+fn past_quotes(after: &str) -> &str { after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'')) }
 
 /// One line, no control characters, no double quotes, redacted, capped by characters.
 pub(crate) fn clean(s: &str, max: usize) -> String { clean_keeping(s, max, &|_| false) }

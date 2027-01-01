@@ -146,12 +146,13 @@ fn inside(path: &Path, project: &Path) -> bool {
 /// Runs the declared steps in order and stops at the first one that does not pass. Each step is contained and bounded like
 /// any other check (`exec`), with the project's own time limit instead of the default one.
 pub(crate) fn run(project: &Path, declared: &Declared, timeout: Option<Duration>, scratch: PathBuf, stop: &AtomicBool) -> Result<CommandRun, String> {
-    let _guard = run::lock()?;
     let plan = &declared.plan;
     let shown_command = format!("{} ({})", declared.name(), crate::assistant::clean(&declared.line(), 200));
+    let Some(_guard) = run::turn(stop)? else { return Ok(CommandRun::empty(shown_command, project, RunOutcome::Stopped)) };
     let mut done = CommandRun::empty(shown_command, project, RunOutcome::Passed);
     let mut summaries: Vec<String> = Vec::new();
     for step in &plan.steps {
+        exec::tell_follower(&format!("$ {}", shown(step)));
         let ran = run_step(project, step, plan, timeout.unwrap_or(plan.timeout), scratch.clone(), stop);
         done.duration_ms += ran.duration_ms;
         done.total_bytes += ran.total_bytes;
