@@ -624,9 +624,9 @@ fn the_local_wire_runs_a_tool_round_trip_without_a_key_or_a_limit() {
 }
 
 #[test]
-fn a_local_tool_the_bridge_did_not_list_is_tool_use_and_nothing_is_called() {
+fn a_local_tool_the_bridge_did_not_list_ends_after_three_answers_and_nothing_is_called() {
     let wire = Wire::Local;
-    let r = run(wire, vec![ok(calls(wire, "", "call_1", "rm_rf", &["{}"], 1, 1))], setup());
+    let r = run(wire, (1..=4).map(|n| ok(calls(wire, "", &format!("call_{n}"), "rm_rf", &["{}"], 1, 1))).collect(), setup());
     assert_eq!(code(&r), "tool_use");
     assert_eq!(r.result.err().unwrap().message, crate::assistant_local::fail("tool_use").message);
     assert!(r.tool_calls.is_empty());
@@ -703,25 +703,42 @@ fn keyed_compat_http_errors_are_the_rows_fixed_wording() {
 // ---- (b) fail closed ----
 
 #[test]
-fn a_tool_the_bridge_did_not_list_stops_the_run_before_anything_is_called() {
+fn a_tool_the_bridge_did_not_list_is_answered_with_the_near_names_and_the_run_goes_on() {
     for wire in WIRES {
-        let r = run(wire, vec![ok(calls(wire, "", "call_1", "rm_rf", &["{}"], 1, 1)), ok(says(wire, "no", 1, 1))], setup());
-        assert_eq!(code(&r), "tool_use", "{wire:?}");
-        assert!(r.tool_calls.is_empty(), "{wire:?}: the host was never called");
-        assert_eq!(r.requests.len(), 1, "{wire:?}");
+        let r = run(wire, vec![ok(calls(wire, "", "call_1", "ecco", &["{}"], 1, 1)), ok(calls(wire, "", "call_2", "echo", &["{\"msg\":\"x\"}"], 1, 1)), ok(says(wire, "listo", 1, 1))], setup());
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("listo"), "{wire:?}");
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"x"}))], "{wire:?}: the host only saw the listed one");
+        let told = r.requests[1].to_string();
+        assert!(told.contains("refused: [no-tool] «ecco» no está entre las herramientas de este turno. ¿Querías decir echo?"), "{wire:?}: {told}");
     }
 }
 
 #[test]
-fn one_unlisted_call_among_listed_ones_calls_none_of_them() {
+fn three_answers_in_a_row_with_unlisted_tools_are_the_most_and_a_listed_one_starts_again() {
+    let wire = Wire::OpenAi;
+    let stray = |n: u32| ok(calls(wire, "", &format!("call_{n}"), "rm_rf", &["{}"], 1, 1));
+    let good = |n: u32| ok(calls(wire, "", &format!("call_{n}"), "echo", &["{\"msg\":\"x\"}"], 1, 1));
+    let r = run(wire, vec![stray(1), stray(2), stray(3), stray(4), ok(says(wire, "no", 1, 1))], setup());
+    assert_eq!(code(&r), "tool_use");
+    assert_eq!((r.requests.len(), r.tool_calls.len()), (4, 0));
+    let r = run(wire, vec![stray(1), stray(2), stray(3), good(4), stray(5), ok(says(wire, "listo", 1, 1))], setup());
+    assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("listo"));
+    assert_eq!(r.tool_calls.len(), 1);
+}
+
+#[test]
+fn one_unlisted_call_among_listed_ones_does_not_stop_the_others() {
     let wire = Wire::OpenAi;
     let body = response("", vec![
         json!({"type":"function_call","call_id":"a","name":"echo","arguments":"{\"msg\":\"x\"}"}),
         json!({"type":"function_call","call_id":"b","name":"shell","arguments":"{}"}),
     ], 1, 1);
-    let r = run(wire, vec![ok(body)], setup());
-    assert_eq!(code(&r), "tool_use");
-    assert!(r.tool_calls.is_empty());
+    let r = run(wire, vec![ok(body), ok(says(wire, "listo", 1, 1))], setup());
+    assert_eq!(code(&r), "ok");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"x"}))]);
+    let results: Vec<_> = r.requests[1]["input"].as_array().unwrap().iter().filter(|m| m["type"] == "function_call_output").cloned().collect();
+    assert_eq!((&results[0]["call_id"], &results[1]["call_id"]), (&json!("a"), &json!("b")), "each call has its own answer, in order");
+    assert!(results[1].to_string().contains("refused: [no-tool] «shell»"), "{results:?}");
 }
 
 #[test]
@@ -800,9 +817,16 @@ fn arguments_that_are_not_json_become_a_tool_error_for_the_model_and_nothing_is_
 }
 
 #[test]
-fn a_tool_name_that_is_not_exactly_a_listed_one_is_tool_use_and_the_host_is_never_called() {
+fn a_tool_name_that_is_not_exactly_a_listed_one_never_reaches_the_host() {
     for wire in WIRES {
-        for name in ["ECHO", "Echo", " echo", "echo ", "echo\n", "echo\u{200b}", "mcp__aether__echo", "aether.echo", "echo\0"] {
+        // A plain name can be answered in the history of the run.
+        for name in ["ECHO", "Echo", "mcp__aether__echo"] {
+            let r = run(wire, vec![ok(calls(wire, "", "call_1", name, &["{\"msg\":\"x\"}"], 1, 1)), ok(says(wire, "no", 1, 1))], setup());
+            assert_eq!(code(&r), "ok", "{wire:?} {name:?}");
+            assert!(r.tool_calls.is_empty(), "{wire:?} {name:?}: the host was never called");
+            assert!(r.requests[1].to_string().contains("¿Querías decir echo?"), "{wire:?} {name:?}");
+        }
+        for name in [" echo", "echo ", "echo\n", "echo\u{200b}", "aether.echo", "echo\0"] {
             let r = run(wire, vec![ok(calls(wire, "", "call_1", name, &["{\"msg\":\"x\"}"], 1, 1)), ok(says(wire, "no", 1, 1))], setup());
             assert_eq!(code(&r), "tool_use", "{wire:?} {name:?}");
             assert!(r.tool_calls.is_empty(), "{wire:?} {name:?}: the host was never called");

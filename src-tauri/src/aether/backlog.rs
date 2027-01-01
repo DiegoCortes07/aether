@@ -1600,8 +1600,8 @@ impl OwnedToolGate {
             Self::LocalSources(_) => name == "read_file",
             Self::Observations => super::native_tools::OBSERVATION_TOOLS.contains(&name),
             Self::MessageThenSearch(_) => handoff_tool(name),
-            // What a turn waits for, or left running, changes nothing either (`native_turn::TURN_TOOLS`).
-            Self::ReadOnly => READ_ONLY_TOOLS.contains(&name) || matches!(name, native_turn::WAIT_FOR | native_turn::BACKGROUND_STATUS),
+            // What a turn waits for, left running or does not show changes nothing either (`native_turn::TURN_TOOLS`).
+            Self::ReadOnly => READ_ONLY_TOOLS.contains(&name) || matches!(name, native_turn::WAIT_FOR | native_turn::BACKGROUND_STATUS | native_turn::MORE_TOOLS),
             Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
                 (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
             Self::PairNoMoreLaunches => name != super::batch::TOOL && !LAUNCH_TOOLS.contains(&name),

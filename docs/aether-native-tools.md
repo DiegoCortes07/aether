@@ -6,7 +6,7 @@ Las herramientas son operaciones que el modelo puede solicitar a AETHER. No son 
 
 Con `/tools disponibles` ves el número y los nombres del último turno de esta conversación, además de la terminal conectada. Es una consulta, no una activación. La cifra varía con el proyecto, la interfaz, el proveedor y los permisos. Las herramientas nativas del proveedor no se suman a esa cifra.
 
-En un chat local nuevo con un proyecto y sin ajustes previos, las cuatro CLI probadas recibieron **67 herramientas de Aether**, además de su propia terminal. No sumes simplemente los catálogos: el chat filtra y combina las herramientas que corresponden al turno.
+En un chat local nuevo con un proyecto y sin ajustes previos, las cuatro CLI probadas recibieron **67 herramientas de Aether**, además de su propia terminal. Desde esa medición se añadió [`more_tools`](#herramientas-que-el-turno-no-muestra), que siempre está. No sumes simplemente los catálogos: el chat filtra y combina las herramientas que corresponden al turno.
 
 El catálogo base de 65 nombres distintos se extrae de las líneas `{"tool":"…"}` de `RULES` en `src-tauri/src/aether.rs`.
 Cada herramienta de este catálogo lleva un esquema JSON declarado en [`native_schemas.rs`](../src-tauri/src/aether/native_schemas.rs): una descripción por argumento, los obligatorios, los valores admitidos y la forma de los anidados. Las líneas de `RULES` siguen siendo el texto que leen los motores que usan el protocolo de mensajes JSON. Las herramientas que solo existen en algunos turnos (PR y CI, cadenas de misiones, servidores MCP) conservan un esquema deducido de su línea de ejemplo. Un esquema describe la llamada, no la autoriza: cada herramienta vuelve a comprobar sus argumentos.
@@ -68,6 +68,30 @@ No hace falta duplicar una espera confirmada. Los procesos supervisados, las ope
 `wait_for` solo se ofrece en la terminal cuando Aether reconoce una petición de seguimiento. Los motores sin adaptador nativo no tienen estas herramientas, pero reciben los resultados de las operaciones que continúan por sí mismas.
 
 Si una respuesta promete volver y no quedó nada en marcha, Aether le da al modelo un paso más para corregir lo que dijo o dejar la espera que pediste. Si insiste sin haberla dejado, la respuesta termina con una nota que lo aclara.
+
+## Herramientas que el turno no muestra
+
+La lista de un turno se recorta según tus palabras y lo que hay en marcha. `more_tools` siempre está y da acceso al resto:
+
+- sin argumentos, nombra los grupos ocultos en ese turno, con una línea y sus herramientas;
+- con `{"group":"nombre"}`, enciende uno para el resto de la petición y devuelve cómo se usan sus herramientas;
+- con `{"call":{"tool":"nombre","args":{…}}}`, ejecuta una de ellas. Sirve para los motores que no vuelven a leer la lista a mitad de turno.
+
+| Grupo | Para qué |
+|---|---|
+| `integracion` | integrar ramas y worktrees de agentes, resolver conflictos y programar integraciones |
+| `misiones` | preguntar al agente de una misión, ver lo pendiente y pasar su trabajo |
+| `ocultos` | ver los agentes ocultos y volver a mostrarlos |
+| `sesiones` | reanudar una sesión guardada |
+| `cadenas` | encadenar misiones |
+| `mesa` | agentes que trabajan solos por rondas |
+| `pruebas` | proponer una prueba en vivo |
+| `github` | PR, revisiones y fallos de CI |
+| `nube` | máquinas virtuales e integración en la nube |
+
+No da permisos. Cada llamada pasa por las mismas comprobaciones, confirmaciones y auditoría que si se hiciera directamente, y en un turno de solo lectura solo enciende lecturas. Las herramientas encendidas van al final de la lista: lo anterior no cambia, así que el proveedor conserva su caché.
+
+Los motores por API contestan una herramienta que no está en la lista con los nombres parecidos, sin ejecutarla, y el turno sigue. Lo hacen hasta tres respuestas seguidas; la cuarta termina el turno.
 
 ## Cuando pides un agente
 

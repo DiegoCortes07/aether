@@ -124,6 +124,10 @@ pub(crate) fn handle(host: &dyn ToolHost, message: &Value) -> Vec<Value> {
         }
         other => Err(json!({"code": -32601, "message": format!("método desconocido: {other}")})),
     };
+    // A call can change the list itself (`more_tools`): the client hears it with its answer, not with the next one.
+    if method == "tools/call" && host.take_list_changed() {
+        out.push(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+    }
     out.push(match reply {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),

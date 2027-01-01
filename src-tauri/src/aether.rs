@@ -8968,7 +8968,7 @@ fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hi
     }
 }
 
-fn suggest_known_tools(raw: &str, catalog: &[String]) -> Vec<String> {
+pub(crate) fn suggest_known_tools(raw: &str, catalog: &[String]) -> Vec<String> {
     if raw.len() > 128 {
         return Vec::new();
     }

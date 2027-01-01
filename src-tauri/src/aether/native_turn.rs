@@ -47,8 +47,12 @@ pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 pub(crate) const WAIT_FOR: &str = super::waits::wait_for::TOOL;
 pub(crate) const BACKGROUND_STATUS: &str = "background_status";
 
+/// The way to the groups of tools a turn does not list (`more_tools.rs`).
+mod more_tools;
+pub(crate) use more_tools::NAME as MORE_TOOLS;
+
 /// The tools only a native turn has, in the order its catalog lists them (`TurnTools::effect_free_tools`).
-pub(crate) const TURN_TOOLS: [&str; 6] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS];
+pub(crate) const TURN_TOOLS: [&str; 7] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS, MORE_TOOLS];
 
 /// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
 fn is_local_refusal(text: &str) -> bool {
@@ -256,6 +260,8 @@ pub(super) struct NativeInput<'a> {
     pub draft: Arc<Mutex<Draft>>,
     /// The same user turn may continue in a second native invocation.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
+    /// The groups `more_tools` turned on, which last for the same turn.
+    more: Arc<more_tools::TurnedOn>,
     pub user: &'a str,
     pub profile: Option<&'a str>,
     pub delegation_only: Option<&'a Path>,
@@ -460,6 +466,7 @@ struct TurnTools {
     gate: backlog::OwnedToolGate,
     /// Non-security action refusals, for the backlog and the final launch status.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
+    more: Arc<more_tools::TurnedOn>,
     /// The provider's own terminal, when this turn lent it.
     console: Option<Arc<super::native_console::Access>>,
     tool_log: Mutex<ToolLog>,
@@ -534,6 +541,7 @@ impl TurnTools {
                 },
                 "annotations": {"readOnlyHint": true},
             }),
+            more_tools::schema(),
         ]
     }
 
@@ -679,17 +687,14 @@ impl mcp_rpc::ToolHost for TurnTools {
         if !self.listed.swap(true, Ordering::SeqCst) { self.idle.renew(); }
         let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
         self.listed_read_only.store(read_only, Ordering::SeqCst);
-        let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
-        let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
-        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
-        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
-        tools
+        self.more.news.store(false, Ordering::SeqCst);
+        self.listing(read_only)
     }
 
     fn take_list_changed(&self) -> bool {
         let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
-        self.listed_read_only.swap(read_only, Ordering::SeqCst) != read_only
+        let grew = self.more.news.swap(false, Ordering::SeqCst);
+        self.listed_read_only.swap(read_only, Ordering::SeqCst) != read_only || grew
     }
 
     fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
@@ -703,6 +708,8 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        let inner = more_tools::inner(name, &args);
+        let (name, args) = match inner { Some((ref tool, args)) => (tool.as_str(), args), None => (name, args) };
         // Revoked generations are inert, including for the new turn's budget.
         if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
@@ -723,7 +730,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     };
                 }
                 let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS);
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS | MORE_TOOLS);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -797,6 +804,17 @@ impl mcp_rpc::ToolHost for TurnTools {
 }
 
 impl TurnTools {
+    /// What this turn offers now. Asking changes nothing.
+    fn listing(&self, read_only: bool) -> Vec<Value> {
+        let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
+        let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
+        let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
+        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
+        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
+        self.add_turned_on(&mut tools, read_only);
+        tools
+    }
+
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
     /// one that asked. The model never gets to read what the question returned.
     fn end_after(&self, asked: &Asked) {
@@ -823,6 +841,7 @@ impl TurnTools {
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             WAIT_FOR => return self.wait_for(&args),
             BACKGROUND_STATUS => return Self::told(self.aether.background_status(&args)),
+            MORE_TOOLS => return self.more_tools(&args),
             PROPOSE_TASKS => {
                 if self.aether.web_tainted() {
                     return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
@@ -1115,6 +1134,7 @@ impl Aether {
             order_nudged: AtomicBool::new(false),
             gate: input.gate.clone(),
             unrun: input.unrun.clone(),
+            more: input.more.clone(),
             console: binding.as_ref().and_then(|chat| chat.session.console.clone()),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
@@ -2245,6 +2265,7 @@ impl Aether {
         let mut prior_committed: Vec<String> = Vec::new();
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
+        let more = Arc::new(more_tools::TurnedOn::default());
         let mut allow_nudge = !t.continuing;
         let mut web_nudged = false;
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
@@ -2429,6 +2450,7 @@ impl Aether {
             let input = NativeInput {
                 draft: draft.clone(),
                 unrun: unrun.clone(),
+                more: more.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(turn_model.as_ref()), effort: effective_effort,
                 system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 has_image_guide: !image_guide.is_empty(),
