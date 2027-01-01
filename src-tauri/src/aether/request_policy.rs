@@ -106,6 +106,14 @@ impl Aether {
         })
     }
 
+    /// The user's words this turn acts for. None when it acts for none, or for something they chose on a screen.
+    pub(super) fn requested_words(&self) -> Option<String> {
+        if !self.requested_action() {
+            return None;
+        }
+        self.request_scope.0.lock().unwrap().as_ref().and_then(|input| input.text.clone())
+    }
+
     /// Provider callbacks have no user text of their own. Check the same host
     /// order as the tool path, not the provider's command or description.
     pub(super) fn check_native_build(&self, command: &str) -> Result<(), String> {

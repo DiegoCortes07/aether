@@ -17,6 +17,7 @@ mod git_tests;
 mod command;
 mod control;
 mod git;
+pub(super) mod job;
 mod launch;
 mod routing;
 mod serving;
@@ -135,6 +136,10 @@ struct Index {
     rows: Vec<Weak<Running>>,
     /// The last ones that ended, the newest at the end.
     ended: VecDeque<Ended>,
+    /// What the user was asked about commands that cannot be undone.
+    asked: super::operation::Asked,
+    #[cfg(test)]
+    patience: Option<Duration>,
 }
 
 /// A job that is over, and what it wrote.
@@ -292,8 +297,24 @@ impl Registry {
         open(&self.0).rows.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// «Olvida lo que hablamos»: nor is what its jobs wrote there to read.
-    pub(super) fn forget(&self, chat: u64) { open(&self.0).ended.retain(|job| job.chat != chat); }
+    /// How long a call waits for the end of what it started.
+    fn patience(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(patience) = open(&self.0).patience { return patience; }
+        job::PATIENCE
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_at_most(&self, patience: Duration) { open(&self.0).patience = Some(patience); }
+
+    /// «Olvida lo que hablamos»: nor is what its jobs wrote there to read, or a yes to lose something still a yes.
+    pub(super) fn forget(&self, chat: u64) {
+        let mut index = open(&self.0);
+        index.ended.retain(|job| job.chat != chat);
+        index.asked = Default::default();
+    }
+
+    pub(super) fn asked<R>(&self, with: impl FnOnce(&mut super::operation::Asked) -> R) -> R { with(&mut open(&self.0).asked) }
 
     fn shutdown(&self) {
         let live = {

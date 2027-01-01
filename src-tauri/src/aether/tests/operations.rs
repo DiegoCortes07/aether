@@ -2,6 +2,7 @@ use super::*;
 use dispatch::worktree_tests::temp_repo;
 
 mod merge;
+mod jobs;
 
 #[test]
 fn native_console_follows_the_users_folder_without_a_console_command_or_an_ambient_root() {
@@ -89,6 +90,8 @@ fn unrelated_arrivals_do_not_authorize_a_new_command() {
     r.aether.wake().unwrap();
     assert!(!r.aether.requested_action());
     assert!(!r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_operation"));
+    // What stopped it says how to go on: with a question to the user.
+    assert!(r.prompts().last().is_some_and(|p| p.contains("run_operation -> refused: [permission] Nadie ha pedido esto en el chat")));
 }
 
 #[test]

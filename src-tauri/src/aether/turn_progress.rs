@@ -160,6 +160,13 @@ pub(crate) struct IdleClock {
 // explicitly; independent requests keep their original fixed timeouts.
 thread_local! {
     static ENVELOPE: std::cell::RefCell<Option<IdleClock>> = const { std::cell::RefCell::new(None) };
+    /// The clock of the turn whose tool runs on this thread.
+    static WORKING: std::cell::RefCell<Option<IdleClock>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The tool of this thread waits for something that it started: to its turn that is work, not silence.
+pub(super) fn still_working() {
+    WORKING.with_borrow(|clock| if let Some(clock) = clock { clock.renew(); });
 }
 
 impl From<Duration> for IdleClock {
@@ -248,14 +255,17 @@ impl IdleClock {
 
     pub(super) fn begin_tool(&self) -> ToolActivity<'_> {
         self.renew();
-        ToolActivity(self)
+        ToolActivity(self, WORKING.replace(Some(self.clone())))
     }
 }
 
-/// Early returns and failed tools are completed tool exchanges too.
-pub(super) struct ToolActivity<'a>(&'a IdleClock);
+/// Early returns and failed tools are completed tool exchanges too. It keeps the clock that this thread had before.
+pub(super) struct ToolActivity<'a>(&'a IdleClock, Option<IdleClock>);
 impl Drop for ToolActivity<'_> {
-    fn drop(&mut self) { self.0.renew(); }
+    fn drop(&mut self) {
+        WORKING.replace(self.1.take());
+        self.0.renew();
+    }
 }
 
 /// Only text from the provider's visible-text channel. In particular this is
@@ -496,6 +506,27 @@ mod clock_tests {
         let before = Instant::now();
         idle.clone().pulse();
         assert!(idle.last() >= before && idle.heard().is_some_and(|at| at >= before), "one clock, whoever holds it");
+    }
+
+    #[test]
+    fn a_tool_that_waits_for_what_it_started_renews_the_clock_of_its_own_turn() {
+        let renewed = |clock: &IdleClock| {
+            let before = clock.last();
+            std::thread::sleep(Duration::from_millis(20));
+            still_working();
+            clock.last() > before
+        };
+        let (turn, inner) = (IdleClock::from(Duration::from_secs(90)), IdleClock::from(Duration::from_secs(90)));
+        assert!(!renewed(&turn), "no tool runs on this thread");
+        let tool = turn.begin_tool();
+        assert!(renewed(&turn) && turn.heard().is_none(), "work of AETHER, no sign of the model");
+        let other = inner.begin_tool();
+        assert!(renewed(&inner) && !renewed(&turn));
+        drop(other);
+        assert!(renewed(&turn) && !renewed(&inner));
+        std::thread::scope(|scope| { scope.spawn(|| assert!(!renewed(&turn), "nor does any other thread")); });
+        drop(tool);
+        assert!(!renewed(&turn));
     }
 
     #[test]

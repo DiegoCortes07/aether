@@ -1500,7 +1500,7 @@ Tools:
 {\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional\",\"root\":\"optional\",\"git\":false}}
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path\",\"visibility\":\"private|public\",\"description\":\"optional\"}}
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}
-{\"tool\":\"run_operation\",\"args\":{\"folder\":\"absolute path\",\"command\":\"non-interactive command\",\"purpose\":\"effect\"}} (authorized workspace only; never stop agent terminals here)
+{\"tool\":\"run_operation\",\"args\":{\"command\":\"non-interactive command\",\"folder\":\"optional absolute path; omit it for the PC itself\",\"purpose\":\"optional effect\",\"background\":false}} (longer than 20 s: it goes on and brings you back; never ends processes or agent terminals)
 {\"tool\":\"stop_process\",\"args\":{\"id\":\"p1\"}} (stop active pN job)
 {\"tool\":\"project_process\",\"args\":{\"folder\":\"absolute Git path\",\"command\":\"git commit\",\"paths\":[\"src/main.rs\"],\"message\":\"fix: msg\"}} (supervised server/build/Git)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute repo path\",\"branches\":[\"branch\"],\"pr\":true,\"base\":\"optional\",\"title\":\"optional\",\"body\":\"optional\"}} (push + PR; never commits)
@@ -3514,6 +3514,8 @@ impl Aether {
             recall::Selection::select(range, memory.as_ref(), key.as_ref(), &turns, &private)
         });
         if private_api { turns.extend(private); }
+        // A spoken answer never allows what cannot be undone.
+        if !woken && !voice && picked.is_none() { self.hear_about_losses(text, request_text, saved_options.as_deref(), &turns); }
         let context = memory.as_ref().map(|m| continuous::prompt_text(m, key.as_deref())).unwrap_or_default();
         let mut projected = portable::Context::assemble(turns, request.as_ref(), context);
         if projected.original.is_none() {

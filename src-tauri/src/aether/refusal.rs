@@ -34,6 +34,11 @@ impl Because {
     pub(in crate::aether) fn says(self, why: &str) -> String { format!("{}{why}", self.tag()) }
 }
 
+/// `why` with its kind: the one it already says, or `kind`.
+pub(in crate::aether) fn of_kind(kind: Because, why: &str) -> String {
+    if bare(why) == why { kind.says(why) } else { why.to_owned() }
+}
+
 /// A reason as the user reads it: the word is only for the model.
 pub(in crate::aether) fn bare(why: &str) -> &str {
     Because::ALL.iter().find_map(|kind| why.strip_prefix(kind.tag())).unwrap_or(why)

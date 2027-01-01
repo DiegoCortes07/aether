@@ -418,14 +418,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         "stop_process" => ("Stop one active pN chat job (never OS PID/cloud id).", &["id"], vec![
             ("id", text("Active process id (e.g. p1)")),
         ]),
-        "run_operation" => ("Run a local command in the current request. Never use it to stop agent terminals..", &["folder", "command"], vec![
-            ("folder", text("Absolute working directory under roots")),
+        "run_operation" => ("Run a local command for the current request; one longer than 20 s goes on and brings you back. Never to end processes or agent terminals.", &["command"], vec![
             ("command", text(if cfg!(windows) {
-                "One non-interactive PowerShell command"
+                "PowerShell, non-interactive; several lines are fine"
             } else {
-                "One non-interactive /bin/sh command"
+                "/bin/sh, non-interactive; several lines are fine"
             })),
+            ("folder", text("Absolute working directory under roots; omit it for the PC itself")),
             ("purpose", text("Short intended effect")),
+            ("background", flag("Do not wait for its end")),
         ]),
         "run_command" => ("Run a requested project check.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),

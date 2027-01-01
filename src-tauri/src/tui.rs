@@ -59,7 +59,7 @@ mod mention;
 mod motion;
 mod mission_stages;
 mod radar;
-mod shell;
+pub(crate) mod shell;
 mod search;
 mod roster;
 mod scene;

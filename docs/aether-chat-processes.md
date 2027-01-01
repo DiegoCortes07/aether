@@ -43,7 +43,16 @@ El modelo elige según lo que pides. Si falta una decisión que cambia el result
 
 No se aceptan cadenas de shell, redirecciones ni rutas arbitrarias de ejecutables. Los scripts del proyecto **sí ejecutan código con tus permisos** y deciden qué puertos abrir. Usa solo proyectos de confianza. El servidor estático comparte el contenido de la carpeta: elige una carpeta pública sin secretos.
 
-Solo hay una compilación u operación de Git de fondo por repositorio a la vez. Un servidor no ocupa ese lugar: mientras corre puedes compilar o lanzar un agente. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat.
+Solo hay una compilación u operación de Git de fondo por repositorio a la vez. Un servidor y los [comandos sueltos](#comandos-y-comprobaciones) no ocupan ese lugar: mientras el servidor corre puedes compilar o lanzar un agente. El proceso sigue vivo aunque termine el turno. Cerrar AETHER detiene los procesos locales del chat.
+
+## Comandos y comprobaciones
+
+Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comprobar-la-edición) que termina en menos de **20 segundos** le da al modelo su resultado en el mismo turno. Si tarda más, queda en la lista como `operación` o `comprobación`, puedes seguir conversando y [el modelo vuelve solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando acaba. Nunca recibe el resultado dos veces.
+
+- **Ctrl+X** mientras el modelo espera detiene el comando. Después solo corta el turno: para detenerlo, `/kill p1`.
+- **Tiempo máximo:** 30 minutos para un comando, 10 para una comprobación y lo que declare el proyecto en sus propios pasos.
+- **Varios a la vez:** los comandos corren juntos. Una segunda comprobación espera su turno.
+- **Detener no deshace.** Los cambios que el comando ya hizo se quedan.
 
 ## Cuando algo termina, el modelo sigue solo
 
@@ -59,6 +68,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 
 | Quedó en marcha… | El modelo vuelve cuando… |
 |---|---|
+| Un [comando o una comprobación](#comandos-y-comprobaciones) de más de 20 segundos | termina, bien o mal. |
 | Una tarea o mensaje **con aviso solicitado** | el agente contesta, pregunta, falla o termina; la espera de respuesta vence a los 120 minutos. |
 | Una misión **con seguimiento solicitado**, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
 | Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
