@@ -484,8 +484,13 @@ impl State {
     }
 
     /// Whether the job of `origin` was started for an order that is still open.
-    pub(super) fn holds(&self, origin: &Origin) -> bool {
-        origin.project_followup && self.book().open(origin).and_then(|chat| chat.order(origin.order)).is_some_and(|order| order.open)
+    pub(super) fn holds(&self, origin: &Origin) -> bool { self.words(origin).is_some() }
+
+    /// The whole text of that order, with what they answered since.
+    pub(super) fn words(&self, origin: &Origin) -> Option<String> {
+        let mut book = self.book();
+        let order = book.open(origin)?.order(origin.order)?;
+        (origin.project_followup && order.open).then(|| order.text.clone())
     }
 
     /// An order that what it scheduled kept on disk (`deferred_integrate`), open again in `conversation`. Nobody has just said

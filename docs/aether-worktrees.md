@@ -809,6 +809,7 @@ abierta: «¿La integro?». Pregunta si, después de tu encargo:
 - se alcanzó un tope de gasto;
 - [cerraste el encargo](aether-chat-processes.md#hasta-cuándo-vale-un-encargo), por ejemplo con
   «ya no hace falta» o `/reset`;
+- cambiaste la rama a la que iba («mejor en develop»);
 - AETHER se cerró y no había guardado ningún encargo con el lote;
 - pediste decidir al final.
 

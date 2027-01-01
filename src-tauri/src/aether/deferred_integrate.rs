@@ -1332,9 +1332,14 @@ impl Aether {
         ended
     }
 
+    /// Whether what they answered later sends it to another branch: «no, mejor en develop».
+    fn sent_elsewhere(&self, item: &DeferredIntegration) -> bool {
+        item.origin.as_ref().and_then(|origin| self.waits.words(origin)).is_some_and(|words| !crate::aether::request_policy::sent_to(&words, &item.base))
+    }
+
     /// Keeps `item` with the order that scheduled it. One of an earlier run goes on with its words in the chat that is open;
-    /// one whose order was closed loses them, also on disk, so that no later run starts it because of them. A yes that they
-    /// took back before it was used does the same, and it is asked for again.
+    /// one whose order was closed, or goes elsewhere now, loses them, also on disk, so that no later run starts it because of
+    /// them. A yes that they took back before it was used does the same, and it is asked for again.
     fn bind_deferred(&self, item: &mut DeferredIntegration) {
         if !self.direct_chat() { return; }
         let closed = |origin: &Option<Origin>| origin.as_ref().is_some_and(|origin| !self.waits.holds(origin));
@@ -1343,7 +1348,7 @@ impl Aether {
                 item.origin = Some(self.waits.adopt(self.conversation_key().as_ref(), words));
                 if std::mem::take(&mut item.renew) { item.mode = Mode::Preauthorized; }
             }
-            order if order.is_some() && closed(&item.origin) || item.asked == Asked::Yes && closed(&item.asked_at) => item.order = None,
+            order if order.is_some() && (closed(&item.origin) || self.sent_elsewhere(item)) || item.asked == Asked::Yes && closed(&item.asked_at) => item.order = None,
             _ => return,
         }
         self.scheduled.change(&item.id, |x| {
@@ -1372,6 +1377,8 @@ impl Aether {
         why.extend(doubts.iter().cloned().chain(exceeded));
         if item.renew {
             why.push("La programaste en una ventana de AETHER que ya se cerró.".to_owned());
+        } else if self.sent_elsewhere(item) {
+            why.push("Después dijiste que fuera a otra rama.".to_owned());
         } else if item.mode == Mode::Preauthorized && item.order.is_none() {
             why.push("El encargo que la pedía ya se cerró.".to_owned());
         }
