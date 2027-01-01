@@ -64,8 +64,12 @@ fn file_key(step: &Step, file: &str) -> String {
 fn same_file(a: &str, b: &str, executable: bool) -> bool {
     if a == b { return true; }
     let same_name = if executable { program(a) == program(b) } else { leaf(a) == leaf(b) };
-    let uncertain = |s: &str| s.contains(['$', '%', '~', ':', '*', '?']) || s.split('/').any(|p| p == "..");
-    same_name && (uncertain(a) || uncertain(b) || a.starts_with('/') != b.starts_with('/')
+    let drive = |s: &str| matches!(s.as_bytes(), [b'a'..=b'z', b':', b'/', ..]);
+    let uncertain = |s: &str| {
+        let path = if drive(s) { &s[2..] } else { s };
+        path.contains(['$', '%', '~', ':', '*', '?']) || path.split('/').any(|p| p == "..")
+    };
+    same_name && (uncertain(a) || uncertain(b) || drive(a) != drive(b) || a.starts_with('/') != b.starts_with('/')
         || a.rsplit_once('/').map(|(dir, _)| dir) == b.rsplit_once('/').map(|(dir, _)| dir))
 }
 
@@ -230,7 +234,11 @@ pub(super) fn runs_unseen_code(line: &Line) -> bool {
         // What fetches or decodes names the file itself; what it reaches may write it.
         let has_it = unseen || gives(step);
         let names = fetches(step) || decodes(step) || has_it && WRITERS.contains(&step.name.as_str());
-        let words = step.args.iter().filter(|w| names && !w.option()).map(|w| &w.text);
+        // With an explicit download destination, the URL is not another local
+        // copy in the current directory. Keep implicit output names otherwise.
+        let explicit = matches!(step.name.as_str(), "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod")
+            && step.value(&["-outfile"]).is_some();
+        let words = step.args.iter().filter(|w| names && !w.option() && !(explicit && w.text.contains("://"))).map(|w| &w.text);
         left.extend(words.chain(step.writes.iter().filter(|_| has_it)).filter_map(|file| {
             let name = file_key(step, held_in(line, file).split(['?', '#']).next().unwrap_or_default());
             let base = leaf(&name);
