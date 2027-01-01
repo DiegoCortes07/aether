@@ -2093,12 +2093,14 @@ fn progress_block(step: usize, notes: &[String]) -> String {
     out
 }
 
+const UNRUN_PREFIX: &str = "No se ejecutó: ";
+
 /// Action tools refused this turn that no later call of the same tool got past: the final answer names them, whatever the
 /// model wrote, so a reply can never pass for an action that did not run.
 fn unrun_note(said: String, unrun: &[(String, String)]) -> String {
     if unrun.is_empty() { return said; }
     let lines: Vec<String> = unrun.iter().take(backlog::MAX_QUEUED)
-        .map(|(tool, why)| format!("No se ejecutó: {tool} — {}.", why.trim().trim_end_matches('.')))
+        .map(|(tool, why)| format!("{UNRUN_PREFIX}{tool} — {}.", why.trim().trim_end_matches('.')))
         .collect();
     format!("{}\n\n{}", said.trim_end(), lines.join("\n"))
 }

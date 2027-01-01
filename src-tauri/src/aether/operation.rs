@@ -402,6 +402,9 @@ impl Aether {
         // What came by itself after the question did not answer it.
         let since = || turns.iter().rev().take_while(|(_, role, _)| role == "aether").map(|(_, _, text)| text.as_str());
         let asked = since().find(|text| text.contains('?')).or_else(|| since().next()).unwrap_or_default();
+        // The host appends an audit footer that can quote a proposed question.
+        // That quote is not a question the model actually asked.
+        let asked = asked.split_once(&format!("\n\n{}", super::UNRUN_PREFIX)).map_or(asked, |(reply, _)| reply);
         let plain = matches!(protocol::parse_answer(said), protocol::Answer::Yes);
         let decided = questionnaire::decided(request);
         self.processes.asked(|losses| losses.answered(questionnaire::asked_for(request), |loss| loss.asked(unpasted(said))
