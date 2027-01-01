@@ -3568,9 +3568,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         form.split(area).0
     }
 
-    /// This frame does not show the form: it takes no key and no click until one does.
+    /// This frame does not show the form: it takes no key and no click until one does. Neither does the list of orders, which a
+    /// frame with the conversation places after this (`render_beside`).
     pub(in crate::tui) fn form_unseen(&self) {
         if let Some(form) = &self.form { form.unseen(); }
+        self.orders.unseen();
     }
 
     /// The mouse was pressed: a form that had the keys of a message being written gives them back, unless it is on the form.

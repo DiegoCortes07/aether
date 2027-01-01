@@ -360,8 +360,13 @@ fn in_a_narrow_conversation_only_the_closed_one_fits_and_then_nothing() {
         assert!(list.open);
     }
     assert_eq!(said(&list, body(44, 10)).len(), 6, "with room again it is open, as it was");
+    // Nor does the key do anything in a frame without the conversation.
+    list.unseen();
     list.toggle();
-    assert!(!list.open, "and the key is its own again");
+    assert!(list.open);
+    over(&list, body(44, 10));
+    list.toggle();
+    assert!(!list.open, "on screen again, the key is its own");
     list.toggle();
     // That it needs the user is the last thing to go.
     assert_eq!(said(&List::of(&asking()), body(34, 5)), ["⊘ Te necesita", "  3 intentos…"]);

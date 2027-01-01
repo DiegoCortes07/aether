@@ -426,6 +426,9 @@ impl List {
     /// The cells it covers of the conversation in `body`: what is under them takes no click and is not marked.
     pub(super) fn area(&self, body: Rect) -> Option<Rect> { self.look(body).map(|look| look.covers()) }
 
+    /// A frame without the conversation has no room for the open one either.
+    pub(super) fn unseen(&self) { self.cramped.set(true); }
+
     /// How many of the first rows of the conversation it covered in the last frame.
     pub(super) fn covered(&self) -> usize { self.covered.get().into() }
 

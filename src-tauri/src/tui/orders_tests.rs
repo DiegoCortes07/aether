@@ -183,24 +183,27 @@ fn a_window_over_it_takes_the_click() {
 
 /// With no room beside the chat the inspector covers the list. A window of the detail puts the chat in its place again.
 #[test]
-fn under_the_inspector_it_takes_the_click_only_where_it_is_drawn() {
+fn under_the_inspector_it_takes_neither_the_click_nor_its_key() {
     use crate::tui::{detail::tests::{board_of, fleet}, keys::{Pane, Win}};
     interface::set(Interface::Rail);
     // So high that the window is under the list.
     let area = Rect::new(0, 0, 120, 60);
-    let (mut board, panel, mut state) = (board_of(fleet()), ordered(), State::default());
+    let (mut board, mut panel, mut state) = (board_of(fleet()), ordered(), State::default());
     state.inspector = inspector::View::Agent;
     let Screen::Panels(p) = screen_for(area, &state) else { panic!("too small") };
-    let drawn_and_hit = |board: &Board| {
+    // Whether it is on screen, whether a press there is on it and whether its key opens it.
+    let mut look = |board: &Board| {
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|f| render_board_chat(f, &state, None, board.content(), &Picker::default(), Some(&panel))).unwrap();
         let list = panel.orders_area(chat_inside(&p)).unwrap();
-        (screen(&terminal).contains("2 encargos"), on_orders(&p, &state, board.content(), &panel, Position::new(list.right() - 2, list.y + 1)))
+        let hit = on_orders(&p, &state, board.content(), &panel, Position::new(list.right() - 2, list.y + 1));
+        panel.orders.toggle();
+        (screen(&terminal).contains("2 encargos"), hit, panel.orders_area(chat_inside(&p)).unwrap().height > list.height)
     };
-    assert_eq!(drawn_and_hit(&board), (false, false));
+    assert_eq!(look(&board), (false, false, false));
     board.window(Win::Open(Pane::Session), (96, 26));
     assert!(board.window_open());
-    assert_eq!(drawn_and_hit(&board), (true, true));
+    assert_eq!(look(&board), (true, true, true));
     interface::set(Interface::Classic);
 }
 
