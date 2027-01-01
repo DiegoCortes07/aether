@@ -347,7 +347,7 @@ fn remade(at: &Path, target: &str) -> bool {
     if there.is_empty() || target.is_empty() || absolute(target).is_some() || target.starts_with(['/', '\\', '$', '%', '~']) { return rebuilt(target); }
     let whole = format!("{there}/{target}");
     // The name of a folder that has the whole project in it says nothing of this.
-    rebuilt(target) || in_temp(&whole, false) || !(at.is_absolute() || there.starts_with(['/', '$'])) && rebuilt(&whole)
+    rebuilt(target) || in_temp(&whole, false) || !(at.is_absolute() || absolute(&there).is_some() || there.starts_with(['/', '\\', '$'])) && rebuilt(&whole)
 }
 
 /// A word of the order, folded, with what follows it. What stands in quotes is one.
