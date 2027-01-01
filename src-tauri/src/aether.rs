@@ -6131,6 +6131,8 @@ impl Aether {
                     && entry.roots.as_slice() == roots
                     && entry.seen == seen
                     && entry.cwd == cwd
+                    // A folder deleted meanwhile is no longer a place to read or work in.
+                    && entry.result.0.iter().all(|folder| folder.is_dir())
                 {
                     return entry.result.clone();
                 }
