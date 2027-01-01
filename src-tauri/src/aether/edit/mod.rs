@@ -193,11 +193,11 @@ impl Scope {
             ),
             (Reason::ProjectNotAllowed, Scope::Folder(_)) => (
                 "la carpeta está fuera de las raíces de trabajo: añádela con /roots add <ruta>",
-                "the project's folder is outside the working roots; the user can allow it with /roots add <path>",
+                "the project is outside working roots; for a user-named folder ask with add_root if available, otherwise explain /roots add <path>",
             ),
             (Reason::NotGit, _) => (
-                "la carpeta no es un repositorio git: créalo con git init",
-                "the project's folder is not a git repository; the user must run git init there first",
+                "sin Git no hay /undo: en el chat puedes pedir una operación local permitida",
+                "this folder has no Git undo; in interactive chat, explain this and use run_operation only if permitted for the requested change",
             ),
             _ => (reason.message(), reason.message()),
         }

@@ -36,7 +36,12 @@ impl Plan {
         let conversation = chat.conversation_key().ok_or("Abre una conversación para iniciar un proceso.")?;
         let folder = chat.git_folder_allowed(folder)?;
         let (code, top) = chat.runner.run_readonly_git(&["rev-parse".into(), "--show-toplevel".into()], &folder)?;
-        if code != 0 || top.trim().is_empty() { return Err("Necesito la carpeta de un proyecto Git.".into()); }
+        if code != 0 || top.trim().is_empty() {
+            if recipe.git.is_none() && chat.direct_chat() {
+                return Err("El proceso de proyecto necesita Git. Si la petición lo permite, usa run_operation en esa carpeta sin /undo.".into());
+            }
+            return Err("Necesito la carpeta de un proyecto Git.".into());
+        }
         let project = chat.git_folder_allowed(top.trim())?;
         if !project.join(".git").exists() || !folder.starts_with(&project) {
             return Err("El directorio no pertenece al proyecto autorizado.".into());

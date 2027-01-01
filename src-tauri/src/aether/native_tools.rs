@@ -644,7 +644,7 @@ fn compact_hint(name: &str) -> Option<&'static str> {
         "git" => Some("args* is string[] without shell quoting, e.g. [\"status\",\"--short\",\"--branch\"]"),
         "message_agent" => Some("use instruction:{objective} for tasks/follow-ups; text ONLY for short direct replies (sí/no), never both"),
         "ask_user" => Some("questions:[{question, header, options:[{label, description}], multiSelect}]; 1-4 questions with 2-4 options each, recommended first; then end your turn"),
-        "wait_for" => Some("only on request: agent, minutes or both; end your turn"),
+        "wait_for" => Some("on request or for the blocking agent identified by a refusal: agent, minutes or both; end your turn"),
         "dispatch_mission" => Some("supports Git repos, non-Git folders, and Git repos with no commits yet (runs in folder with warning when no Git/commits)"),
         _ => None,
     }
@@ -789,7 +789,7 @@ fn rules_with_caps(intro: &str, caps: RuleCapabilities) -> String {
             out.push_str("- Every model turn costs time: batch every independent read in parallel in the same turn, never one per turn. When ready, answer directly in the AETHER voice (no JSON).\n");
             out.push_str("- Complete EVERY part of the request in order: a call, confirmation or launch never finishes remaining questions or actions. Answer X before calling an action when asked («dime X, y luego...»). For remaining steps after an action, call propose_tasks with only YOUR remaining concrete work (never current call, confirmation, waiting, reporting or the agent's brief). Several agents together: one launch call each, all in the same reply inside ONE batch_actions.actions list.\n");
             out.push_str("- Ask before you assume. Only when real ambiguity leads to different outcomes (scope, target, format, what to delete/keep), call ask_user BEFORE you act or launch: 1-4 questions in one call, 2-4 concrete options each (recommended first), then end your turn briefly. Do NOT ask when the request is clear, a tool can answer it, for your own step order, for permission (confirmation cards handle that) or for minor details.\n");
-            out.push_str("- Keep your word. Processes (except after=leave), background operations and cloud runs can bring you back. An agent launch or message alone cannot. Only for a future check the user explicitly asked for, if not already covered, call wait_for BEFORE you answer. Announce a wait only if confirmed, then end your turn. Never poll, invent a deadline or renew a wait on your own.\n");
+            out.push_str("- Keep your word. Processes (except after=leave), background operations and cloud runs can bring you back. An agent launch or message alone cannot. For a future check explicitly requested or an agent named by a blocking refusal in this request, if not already covered, call wait_for BEFORE you answer. Announce a wait only if confirmed, then end your turn. Never poll, invent a deadline or renew a wait on your own.\n");
             continue;
         }
         if in_envelope {

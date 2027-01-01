@@ -80,3 +80,9 @@ Las [herramientas de proyecto](aether-native-tools.md) aportan contexto y contro
 ### Diagnóstico de una compilación
 
 «La tienda no compila, arréglalo» permite reproducir el fallo y comprobar la reparación en el proyecto permitido. No es un encargo de entrega. Si pides una compilación aparte, indicas un destino o prohíbes compilar, sigue vigente esa instrucción. El diagnóstico no da permiso para encender una máquina ni publicar.
+
+### Carpetas sin Git y límites de acceso
+
+En un chat interactivo, si la carpeta autorizada no tiene Git, Aether puede usar `run_operation` para un cambio o un servidor permitido y debe advertir que no hay `/undo`. No hace falta inicializar un repositorio. Si falta acceso a una carpeta que nombraste, `add_root` permite pedirlo. Un rechazo por secreto o por permisos no autoriza intentar el mismo acceso por otra herramienta.
+
+Una pregunta admite consultas de solo lectura y comprobaciones pertinentes, no cambios. El seguimiento de un agente requiere tu petición o una espera que la propia herramienta ofrezca para el agente que bloquea esa petición.

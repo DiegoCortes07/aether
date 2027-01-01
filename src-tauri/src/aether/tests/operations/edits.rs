@@ -313,3 +313,17 @@ fn what_the_user_had_unsaved_stays_theirs_after_a_command() {
     assert!(seen.contains("refused: [permission] dirty_tree"), "{seen}");
     assert_eq!(chat.read("b.txt"), "lo que estoy escribiendo\n");
 }
+
+/// A folder without Git has files too: the change is made, or the refusal says how to make it there.
+#[test]
+fn a_file_of_a_folder_without_git_is_changed_or_its_refusal_says_the_way_on() {
+    let chat = Chat::new(&[]);
+    let plain = chat.repo.root.join("sueltos");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(plain.join("servidor.js"), "const puerto = 3000;\n").unwrap();
+    let call = json!({ "tool": "edit_file", "args": { "folder": plain, "path": "servidor.js", "edits": [{ "old": "3000", "new": "4000" }] } });
+    let seen = chat.ask("cambia el puerto a 4000 en servidor.js", &[call]);
+    let told = seen.rsplit_once("] edit_file -> ").map_or("", |(_, rest)| rest.split("</tool_results>").next().unwrap_or_default());
+    let done = std::fs::read_to_string(plain.join("servidor.js")).unwrap().contains("4000");
+    assert!(done || told.contains("run_operation"), "{told}");
+}
