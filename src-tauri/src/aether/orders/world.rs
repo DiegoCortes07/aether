@@ -20,8 +20,6 @@ pub(super) struct Real {
     repo: PathBuf,
     crew: Crew,
     bench: Bench,
-    /// What the user wrote and the order already did: it goes with the next save.
-    pub taken: Vec<i64>,
 }
 
 fn local(said: impl Into<String>) -> Snag { Snag::new(Problem::Local, "", said) }
@@ -29,7 +27,7 @@ fn local(said: impl Into<String>) -> Snag { Snag::new(Problem::Local, "", said) 
 impl Real {
     pub(super) fn new(engine: Arc<Aether>, memory: Arc<Memory>, order: &Order) -> Self {
         let repo = PathBuf::from(&order.repo);
-        Self { crew: Crew::new(engine.clone(), &repo), bench: Bench::new(engine.clone(), &repo), engine, memory, repo, taken: Vec::new() }
+        Self { crew: Crew::new(engine.clone(), &repo), bench: Bench::new(engine.clone(), &repo), engine, memory, repo }
     }
 
     fn git(&self) -> &dyn Runner { &*self.engine.runner }
@@ -41,8 +39,8 @@ impl World for Real {
     fn now(&self) -> u64 { now_ms() }
 
     fn save(&mut self, order: &mut Order) -> Result<(), Halt> {
-        match self.memory.order_save(order, &self.taken, now_ms()) {
-            Ok(()) => { self.taken.clear(); Ok(()) }
+        match self.memory.order_save(order, &[], now_ms()) {
+            Ok(()) => Ok(()),
             Err(Unsaved::Stale | Unsaved::Unread) => Err(Halt::Read),
             Err(Unsaved::Failed(why)) => Err(Halt::Unsaved(why)),
         }

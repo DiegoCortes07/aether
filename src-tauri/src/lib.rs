@@ -110,7 +110,7 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
         return tui::night_worker(args.len());
     }
     if let Some(code) = aether::agent_integration::worker::dispatch(args) { return code; }
-    if let Some(code) = aether::orders::checks::dispatch(args) { return code; }
+    if let Some(code) = aether::orders::checks::dispatch(args).or_else(|| aether::orders::worker::dispatch(args)) { return code; }
     observer::cli::main(args)
 }
 
@@ -130,7 +130,7 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
         return Some(tui::night_worker(args.len() - 1));
     }
     if let Some(code) = aether::agent_integration::worker::dispatch(&args[1..]) { return Some(code); }
-    if let Some(code) = aether::orders::checks::dispatch(&args[1..]) { return Some(code); }
+    if let Some(code) = aether::orders::checks::dispatch(&args[1..]).or_else(|| aether::orders::worker::dispatch(&args[1..])) { return Some(code); }
     #[cfg(windows)]
     if first == "--computer-worker" {
         return Some(if args.len() == 2 { aether::computer::entry() } else { 2 });

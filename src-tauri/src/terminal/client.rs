@@ -43,10 +43,10 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// The running Radar executable and the default (or `AGENT_RADAR_TERMINAL_DIR`) directory.
+    /// The Radar executable that the user started and the default (or `AGENT_RADAR_TERMINAL_DIR`) directory.
     pub fn for_app() -> Self {
         ClientConfig {
-            exe: std::env::current_exe().unwrap_or_default(),
+            exe: crate::platform_paths::app_exe().unwrap_or_default(),
             base_dir: super::base_dir(),
             host_env: Vec::new(),
         }

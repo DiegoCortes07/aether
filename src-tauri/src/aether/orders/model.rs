@@ -611,6 +611,15 @@ impl Order {
         if self.log.len() > MOST_LOGGED { self.log.drain(..self.log.len() - MOST_LOGGED); }
     }
 
+    /// It broke whoever carried it again and again at the same point: it stops there and says so.
+    pub fn fell(&mut self, why: &str, now: u64) {
+        self.drops.clear();
+        if self.status.is_over() { return; }
+        self.status = Status::Paused;
+        self.record(now, format!("se detuvo por un error de Aether: {why}"));
+        self.news.push(News { kind: Telling::Question, text: says::fell(self, why), about: String::new() });
+    }
+
     /// The step whose agent is that mission now.
     pub fn of_mission(&self, mission: &str) -> Option<usize> { self.steps.iter().position(|step| step.run().is_some_and(|run| run.mission == mission)) }
 

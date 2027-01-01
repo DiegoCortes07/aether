@@ -94,6 +94,22 @@ fn stale_observer_copies_go_and_other_files_stay() {
     assert!(copy.is_file() && !stale.exists() && host.is_file() && other.is_file());
 }
 
+/// The process that carries the orders has a copy of its own: the one of the observer may be running, and the other way round.
+#[test]
+fn each_use_keeps_its_own_copy_and_sweeps_only_that_one() {
+    let dir = Dir::new();
+    let root = dir.0.join("root");
+    let old = fake_exe(&dir, b"old build");
+    let (observer, orders) = (ensure_copy(&old, &root).unwrap(), ensure_orders_copy(&old, &root).unwrap());
+    assert_ne!(observer, orders);
+    assert!(exe_name(&orders).starts_with("agent-radar-orders-") && !is_copy_name(&exe_name(&orders)));
+    let new = fake_exe(&dir, b"a newer build");
+    let newer = ensure_orders_copy(&new, &root).unwrap();
+    assert!(newer.is_file() && !orders.exists() && observer.is_file());
+    ensure_copy(&new, &root).unwrap();
+    assert!(newer.is_file() && !observer.exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn a_locked_stale_copy_is_skipped_without_error() {

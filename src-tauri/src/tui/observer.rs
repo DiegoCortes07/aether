@@ -319,6 +319,13 @@ fn launch_of(result: LaunchResult) -> Launch {
 /// Launches or joins through `launcher`, then runs as a client whatever it answered. Creates no folder
 /// and no lock file; opens no database.
 pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchResult) -> Session {
+    let mut session = start_whole(root, launcher);
+    session.db_poller = start_db_poller(root.memory_path(), session.events.clone(), session.spend.clone());
+    session
+}
+
+/// The same without what the user hid from their list, for whoever has to look after every agent.
+pub(super) fn start_whole(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchResult) -> Session {
     let launch = Some(launch_of(launcher(root)));
     let events = Arc::new(EventStore::new(RING_CAPACITY));
     let usage = Arc::new(UsageStore::new());
@@ -343,9 +350,8 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_agy, on_facts, on_feed);
     let spend: Arc<Mutex<Vec<crate::persistence::ApiSpend>>> = Arc::default();
-    let db_poller = start_db_poller(root.memory_path(), events.clone(), spend.clone());
 
-    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, fleet: None, hidden_seen: Mutex::default(), events_seen: Mutex::new((0, 0)), spend, db_poller, clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, fleet: None, hidden_seen: Mutex::default(), events_seen: Mutex::new((0, 0)), spend, db_poller: None, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {

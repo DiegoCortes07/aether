@@ -178,6 +178,10 @@ pub fn which_place() -> (String, Vec<String>) {
     ("**¿Dónde lo compilo?** Los agentes ya están trabajando.".to_owned(), vec!["En la nube".to_owned(), "En este PC".to_owned()])
 }
 
+pub fn fell(order: &Order, why: &str) -> String {
+    format!("**Detuve «{}».** Se me rompió tres veces seguidas en el mismo punto: {why}. Di «sigue» y lo intento otra vez desde ahí.", order.title)
+}
+
 pub fn their_yes(step: &Step) -> (String, Vec<String>) {
     (format!("**«{}» espera tu sí.** Me pediste que te avisara antes. ¿Lo hago?", step.title), vec!["Sí, hazlo".to_owned(), "No, déjalo en su rama".to_owned()])
 }

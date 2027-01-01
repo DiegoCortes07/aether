@@ -4,7 +4,12 @@
 //!
 //! `model` is what an order is made of and what the user may do with it; `words` reads what they allowed from what they
 //! typed; `driver` moves it one look at a time over a `World`, which a test can stop anywhere; `says` is every text; `trees` is the Git of an order.
+mod carry;
+#[cfg(test)]
+mod carry_tests;
 pub(crate) mod checks;
+mod logon;
+pub(crate) mod worker;
 mod crew;
 mod driver;
 #[cfg(test)]

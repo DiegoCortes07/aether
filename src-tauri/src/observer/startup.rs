@@ -9,6 +9,7 @@ use std::sync::Arc;
 /// can name them. Visibility only.
 pub(crate) use super::launch::Outcome as LaunchResult;
 pub(crate) use super::launch::Reason as LaunchFailure;
+pub(crate) use super::launch::start_apart;
 
 /// The real launcher: starts the detached observer for `root` unless one answers, with the default timing.
 /// Blocks the caller: typically ~250 ms; on failure up to the copy time + 10 s (`launch::DEADLINE`) + one

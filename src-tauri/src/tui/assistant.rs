@@ -505,6 +505,39 @@ pub(crate) fn night_worker(argc: usize) -> i32 {
     }
 }
 
+/// The process that carries the orders (`orders::worker`): the engine of the chat without a window, apart from the ones that
+/// are open. What belongs to a window stays with them.
+pub(crate) fn orders_worker() -> i32 {
+    use crate::observer::startup::launch_real;
+    let Ok(root) = super::root::data_root() else { return 1 };
+    aether::orders::worker::carry(root.as_path(), |memory| {
+        let session = super::observer::start_whole(&root, launch_real);
+        let Parts { store, usage, claude } = session.chat_parts();
+        let Providers { primary, fallback, limits, key_reader } = Providers::from_env();
+        let (spent, known) = (usage.clone(), usage.clone());
+        let backend = Backend::new(Inputs {
+            store: store.clone(), primary, fallback, limits, memory: None,
+            monitor: Arc::new(Monitor::new(Arc::new(|_| {}))),
+            key_reader, spend: Arc::new(SpendLog::new()),
+            jarvis_slot: Arc::new(OnceLock::new()), feed: None,
+        }, Callbacks {
+            note: Arc::new(|_| {}),
+            event: Arc::new(|_| {}),
+            quota: Arc::new(move || quota_text(&*spent, &*claude)),
+        });
+        // Before it knows the database: what waits there for a window is not its own.
+        backend.aether.work_apart();
+        backend.assistant.set_memory(memory.clone());
+        backend.wire_terminal(None, Some(Arc::new(HostTerminals::system().with_store(store))));
+        aether::orders::worker::Hands {
+            aether: backend.aether.clone(),
+            ready: Box::new(move || !known().is_empty()),
+            observe: Box::new(|| if let Ok(root) = super::root::data_root() { let _ = launch_real(&root); }),
+            held: Box::new((session, backend)),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests;
 

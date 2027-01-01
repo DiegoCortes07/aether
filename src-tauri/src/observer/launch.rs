@@ -143,15 +143,27 @@ pub(crate) struct ProcessSpawner;
 
 impl Spawner for ProcessSpawner {
     fn spawn(&self, root: &DataRoot) -> io::Result<Box<dyn Child>> {
-        let copy = ensure_copy(&std::env::current_exe()?, root.as_path())?;
+        let copy = ensure_copy(&crate::platform_paths::app_exe()?, root.as_path())?;
         // The root is passed as spelled: the pipe label depends on its exact spelling.
         let (flag, value): (OsString, OsString) = ("--observer".into(), "--data-root".into());
         let args: [&OsStr; 3] = [&flag, &value, root.as_path().as_os_str()];
-        let env: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .filter(|(k, _)| !k.starts_with('=')).collect();
-        start_copy(&copy, &args, &env, root.as_path())
+        start_copy(&copy, &args, &own_env(), root.as_path())
     }
+}
+
+/// What a copy gets as its environment: the one of this process.
+fn own_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !k.starts_with('=')).collect()
+}
+
+/// Starts a copy of the program that outlives this process, with `extra` in its environment.
+pub(crate) fn start_apart(copy: &Path, args: &[&OsStr], extra: (&str, &str), cwd: &Path) -> io::Result<()> {
+    let mut env = own_env();
+    env.retain(|(name, _)| !name.eq_ignore_ascii_case(extra.0));
+    env.push((extra.0.to_owned(), extra.1.to_owned()));
+    start_copy(copy, args, &env, cwd).map(drop)
 }
 
 /// Starts the observer copy detached. A copy just written can be refused with `ETXTBSY` for a moment (see

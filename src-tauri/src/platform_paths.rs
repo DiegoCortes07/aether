@@ -228,6 +228,20 @@ pub(crate) fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }
 
+static APP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The program as the user started it. What it launches is made from that one, also by the process that carries the orders,
+/// which runs from a copy and says of which (`stand_in_for`).
+pub(crate) fn app_exe() -> std::io::Result<PathBuf> {
+    match APP.get() {
+        Some(app) if app.is_file() => Ok(app.clone()),
+        _ => std::env::current_exe(),
+    }
+}
+
+/// This process is a copy of `app`.
+pub(crate) fn stand_in_for(app: PathBuf) { let _ = APP.set(app); }
+
 fn process_env(name: &str) -> Option<OsString> {
     #[cfg(all(test, unix))]
     if let Some(value) = TEST_ENV.with(|slot| slot.borrow().as_ref().map(|env| env(name))) {
@@ -293,6 +307,14 @@ pub(crate) mod windows {
         data4: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D],
     };
 
+    /// `FOLDERID_Startup` {B97D20BB-F46A-4C97-BA10-5E3608430854}.
+    const FOLDERID_STARTUP: Guid = Guid {
+        data1: 0xB97D_20BB,
+        data2: 0xF46A,
+        data3: 0x4C97,
+        data4: [0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54],
+    };
+
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHGetKnownFolderPath(folder: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
@@ -311,10 +333,15 @@ pub(crate) mod windows {
     }
 
     /// The Roaming AppData folder, or `None` when the shell cannot answer. Does not touch the folder.
-    pub(crate) fn roaming_app_data() -> Option<PathBuf> {
+    pub(crate) fn roaming_app_data() -> Option<PathBuf> { known_folder(&FOLDERID_ROAMING_APP_DATA) }
+
+    /// The folder of what starts with this user's session, or `None` when the shell cannot answer.
+    pub(crate) fn startup() -> Option<PathBuf> { known_folder(&FOLDERID_STARTUP) }
+
+    fn known_folder(folder: &Guid) -> Option<PathBuf> {
         let mut raw: *mut u16 = std::ptr::null_mut();
         // KF_FLAG_DEFAULT (0) and no token: the current user, exactly like `dirs`.
-        let result = unsafe { SHGetKnownFolderPath(&FOLDERID_ROAMING_APP_DATA, 0, std::ptr::null_mut(), &mut raw) };
+        let result = unsafe { SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut raw) };
         let buffer = Buffer(raw);
         if result != 0 || buffer.0.is_null() { return None; }
         let mut len = 0;

@@ -167,6 +167,12 @@ impl Memory {
         rows.collect::<Result<_, _>>().map_err(unavailable)
     }
 
+    /// Whether the user wrote something for an order that nobody read yet.
+    pub(crate) fn order_has_commands(&self, id: &str) -> bool {
+        let Ok(conn) = self.read_conn.as_ref().unwrap_or(&self.conn).lock() else { return false };
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM aether_order_commands WHERE order_id = ?1)", [id], |row| row.get(0)).unwrap_or(false)
+    }
+
     /// An order with what the user wrote for it since, in order. Reading takes nothing away: saving does.
     pub(crate) fn order_with_commands(&self, id: &str) -> Result<Option<(Order, Vec<(i64, Command)>)>, String> {
         let mut conn = self.conn.lock().map_err(unavailable)?;
@@ -224,6 +230,24 @@ impl Memory {
         Ok(())
     }
 
+    /// An order that could be neither read nor saved stays as it is, and the user knows. Nobody tries again until they write
+    /// something for it.
+    pub(crate) fn order_set_aside(&self, id: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(unavailable)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(unavailable)?;
+        let body: Option<String> = tx.query_row("SELECT body FROM aether_orders WHERE id = ?1", [id], |row| row.get(0)).optional().map_err(unavailable)?;
+        let Some(body) = body else { return Ok(()) };
+        let known: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let text = format!("**Dejé quieto «{}».** No pude leerlo ni guardarlo varias veces seguidas. Di «sigue» y lo intento otra vez.", known["title"].as_str().unwrap_or("un encargo"));
+        tx.execute("UPDATE aether_orders SET runs = 0 WHERE id = ?1", [id]).map_err(unavailable)?;
+        tx.execute("DELETE FROM aether_order_commands WHERE order_id = ?1", [id]).map_err(unavailable)?;
+        tx.execute(
+            "INSERT INTO aether_order_news (order_id, conversation, kind, about, text, ts) VALUES (?1,?2,'question','',?3,?4)",
+            params![id, known["conversation"].as_str(), text, now as i64],
+        ).map_err(unavailable)?;
+        tx.commit().map_err(unavailable)
+    }
+
     /// Leaves what the user wrote for whoever carries the order. `false`: it is over, so there is nothing to do with it.
     pub(crate) fn order_command(&self, id: &str, command: &Command, now: u64) -> Result<bool, String> {
         let body = serde_json::to_string(command).map_err(unavailable)?;
@@ -272,6 +296,9 @@ impl Memory {
         tx.commit().map_err(unavailable)?;
         Ok(found.into_iter().map(|(_, told)| told).collect())
     }
+
+    #[cfg(test)]
+    pub(crate) fn order_spoil(&self, id: &str) { self.conn.lock().unwrap().execute("UPDATE aether_orders SET body = '{\"title\":\"Roto\"}' WHERE id = ?1", [id]).unwrap(); }
 
     /// Whether `status` of an order still lets something be done with it.
     pub(crate) fn order_is_open(&self, id: &str) -> bool {
