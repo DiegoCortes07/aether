@@ -297,13 +297,33 @@ fn what_does_not_fit_folds() {
     let mut asked = order("uno", "Uno", "working", &[("Primero", "working", "a"), ("Segundo", "working", "b"), ("Tercero", "working", "c")]);
     asks(&mut asked.steps[1], "necesito que elijas", "¿Qué hago?");
     assert_eq!(said(&open(&[asked]), body(wide, 10))[1..], ["◐ Primero", "⊘ Segundo", "  necesito que elijas", "◐ Tercero"]);
-    // And what does not fit even so is cut where it says so.
-    let many: Vec<Order> = (0..9).map(|n| order(&n.to_string(), &format!("Encargo {n}"), "working", &[("Hacerlo", "working", "")])).collect();
-    let cut = said(&open(&many), body(wide, 10));
-    assert_eq!((cut.len(), cut[0].starts_with("◐ 9 encargos"), cut[5].as_str()), (6, true, "…"));
+    // With less room still, only what matters most is left of it: how far it got is in the header.
+    let busy = order("uno", "Uno", "working", &[("Uno", "done", ""), ("Dos", "done", ""), ("Tres", "working", "a"), ("Cuatro", "working", "b"), ("Cinco", "working", "c"), ("Seis", "working", "d"), ("Siete", "pending", ""), ("Ocho", "pending", "")]);
+    assert_eq!(said(&open(&[busy]), body(wide, 10))[1..], ["◐ Tres", "◐ Cuatro", "◐ Cinco", "◐ Seis"]);
     // One step alone is not counted: it takes the same row with its title.
     let one = order("uno", "Uno", "working", &[("Primero", "done", ""), ("Segundo", "working", "a"), ("Tercero", "working", "b"), ("Cuarto", "working", "c")]);
     assert_eq!(said(&open(&[one]), body(wide, 10))[1], "✓ Primero");
+}
+
+/// What does not fit even folded is cut where it says so, and never what the user opened or has to answer.
+#[test]
+fn the_order_with_its_steps_on_screen_is_the_last_one_to_be_cut() {
+    let (low, mut many) = (body(100, 10), (0..9).map(|n| order(&n.to_string(), &format!("Encargo {n}"), "working", &[("Hacerlo", "working", "nota"), ("Dejarlo", "pending", "")])).collect::<Vec<_>>());
+    let rows = |list: &List, body: Rect| said(list, body).iter().map(|row| row.split("  ").next().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(rows(&open(&many), low), ["◐ 9 encargos", "▾ Encargo 0", "◐ Hacerlo", "▸ Encargo 1", "▸ Encargo 2", "…"]);
+    asks(&mut many[4].steps[1], "necesito que elijas", "¿Qué hago?");
+    let mut list = open(&many);
+    assert_eq!(said(&list, low)[1..], ["…", "▾ Encargo 4                                       0 de 2", "⊘ Dejarlo", "  necesito que elijas", "…"]);
+    asks(&mut many[8].steps[1], "te pregunta algo", "¿Por dónde?");
+    reads(&list, &many);
+    // Another one that is opened is in sight too, and a press on each row is still its own.
+    assert!(list.poll(now_ms()) && press(&mut list, body(100, 40), "▸ Encargo 8"));
+    assert_eq!(rows(&list, low), ["⊘ Te necesita", "…", "▸ Encargo 7", "▾ Encargo 8", "⊘ Dejarlo", ""]);
+    assert!(press(&mut list, low, "▸ Encargo 7"));
+    assert_eq!(rows(&list, low), ["⊘ Te necesita", "…", "▸ Encargo 6", "▾ Encargo 7", "◐ Hacerlo", "▸ Encargo 8"]);
+    // One with more at once than what fits says that there is more.
+    for step in &mut many[4].steps { asks(step, "te pregunta algo", "¿Por dónde?"); }
+    assert_eq!(rows(&open(&many), low), ["⊘ Te necesita", "…", "▾ Encargo 4", "⊘ Hacerlo", "", "…"]);
 }
 
 #[test]

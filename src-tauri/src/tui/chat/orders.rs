@@ -16,6 +16,7 @@ use crate::persistence::Memory;
 use crate::tui::{radar::clean, settings};
 use ratatui::layout::Position;
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Widget};
+use std::ops::Range;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -41,7 +42,7 @@ const LEAST: u16 = TITLE_LEAST as u16 + 6;
 /// More letters than a row of it holds.
 const WORDS: usize = 80;
 /// How many times the open one can be tightened (`Item::rows`).
-const TIGHTEST: u8 = 4;
+const TIGHTEST: u8 = 5;
 
 /// Called on every look while an order goes on without the user, from the thread that reads and never from the one that
 /// draws: here goes what makes sure that the process that carries the orders lives.
@@ -176,16 +177,18 @@ impl Item {
 
     /// Its steps in rows of `width` cells, each with what it is at under it. One step of `tight` after another they say less:
     /// what is done is only counted, the blank rows go (`List::opened`), what is to come and what was left out are counted
-    /// too, and last only what waits for the user keeps its note.
+    /// too, only what waits for the user keeps its note, and last there is only what matters most of it now.
     fn rows(&self, tight: u8, width: usize) -> Vec<Row> {
+        let most = self.tasks.iter().map(|task| task.at).max();
+        let tasks = || self.tasks.iter().filter(move |task| tight < 5 || Some(task.at) == most);
         let counted = |at: At| {
             let (from, words) = match at { At::Done => (1, "hechas"), At::ToCome => (3, "por hacer"), At::Out => (3, "fuera"), _ => return None };
-            let many = self.tasks.iter().filter(|task| task.at == at).count();
+            let many = tasks().filter(|task| task.at == at).count();
             // One alone takes the same row with its title.
             (tight >= from && many > 1).then(|| Row::quiet(vec![at.mark(), Span::styled(format!("{many} {words}"), Style::new().fg(MUTED))]))
         };
         let mut rows: Vec<Row> = counted(At::Done).into_iter().collect();
-        for task in self.tasks.iter().filter(|task| counted(task.at).is_none()) {
+        for task in tasks().filter(|task| counted(task.at).is_none()) {
             rows.push(task.row(width));
             if !task.note.is_empty() && (tight < 4 || task.at == At::Stuck) {
                 rows.push(Row::quiet(under(&task.note, if task.at == At::Stuck { theme::AMBER } else { MUTED }, width)));
@@ -223,6 +226,20 @@ fn headed(mark: Span<'static>, title: &str, style: Style, mut end: Vec<Span<'sta
 /// `text` under a title, on the column where the title starts.
 fn under(text: &str, ink: Color, width: usize) -> Vec<Span<'static>> {
     vec![Span::raw("  "), Span::styled(tool_cell_clip(text, width - 2), Style::new().fg(ink))]
+}
+
+/// As many of `rows` as `room`, with «…» where there were more. The ones in `main` are the last to be left out.
+fn cut(mut rows: Vec<Row>, main: Range<usize>, room: usize) -> Vec<Row> {
+    if rows.len() <= room { return rows; }
+    let more = || Row::quiet(vec![Span::styled("…", Style::new().fg(MUTED))]);
+    let from = if main.end < room { 0 } else { main.start.saturating_sub(1).min(rows.len() - room) };
+    rows.drain(..from);
+    if from > 0 { rows[0] = more(); }
+    if rows.len() > room {
+        rows.truncate(room);
+        rows[room - 1] = more();
+    }
+    rows
 }
 
 /// The box as it is over a conversation.
@@ -355,21 +372,24 @@ impl List {
         }
     }
 
-    /// What the open box says under its header.
-    fn opened(&self, tight: u8, width: usize) -> Vec<Row> {
+    /// What the open box says under its header, and which of those rows are of the order that shows its steps.
+    fn opened(&self, tight: u8, width: usize) -> (Vec<Row>, Range<usize>) {
         let main = self.main().map(|item| &item.id);
-        let mut rows = Vec::new();
+        let (mut rows, mut shown) = (Vec::new(), 0..0);
         for item in &self.items {
-            let open = Some(&item.id) == main;
+            let (open, from) = (Some(&item.id) == main, rows.len());
             // One alone is already in the header of the box.
             if self.items.len() > 1 {
                 if tight < 2 { rows.push(Row::quiet(Vec::new())); }
                 let mark = Span::styled(if open { "▾ " } else { "▸ " }, Style::new().fg(MUTED));
                 rows.push(Row { line: headed(mark, &item.title, item.at.title(), item.end(), "", width), act: Some(Act::Open(item.id.clone())) });
             }
-            if open { rows.extend(item.rows(tight, width)); }
+            if open {
+                rows.extend(item.rows(tight, width));
+                shown = from..rows.len();
+            }
         }
-        rows
+        (rows, shown)
     }
 
     /// The box over a conversation in `body`; `None` without orders or without room for it.
@@ -386,13 +406,9 @@ impl List {
         let (act, arrow) = match (roomy, open) { (false, _) => (None, ""), (_, false) => (Some(Act::Fold), " ▾"), (_, true) => (Some(Act::Fold), " ▴") };
         let mut rows = vec![Row { line: self.header(at, open, arrow, inner), act: act.clone() }];
         if open {
-            let mut rest = self.opened(0, inner);
-            for tight in 1..=TIGHTEST { if rest.len() >= room { rest = self.opened(tight, inner); } }
-            if rest.len() >= room {
-                rest.truncate(room - 2);
-                rest.push(Row::quiet(vec![Span::styled("…", Style::new().fg(MUTED))]));
-            }
-            rows.extend(rest);
+            let (rest, main) = (0..TIGHTEST).map(|tight| self.opened(tight, inner)).find(|(rest, _)| rest.len() < room)
+                .unwrap_or_else(|| self.opened(TIGHTEST, inner));
+            rows.extend(cut(rest, main, room - 1));
         } else {
             rows.push(Row { line: Line::from(under(self.now(at), MUTED, inner)), act });
         }
