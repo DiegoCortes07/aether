@@ -3642,7 +3642,7 @@ fn first_request_guidance_distinguishes_future_capability_from_immediate_action(
         "For a genuinely immediate operational request, follow the existing tool and confirmation rules",
         "Only Aether may confirm closing/removing agent terminals or restarting a live agent",
         "For an explicitly quoted stand-alone instruction to be sent unchanged, use instruction with only verbatim (the exact contents of the user's quote)",
-        "only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can",
+        "Merge its branch with the integration tools when the user asks. Only their own typed /discard deletes its worktree and branch",
         "Without an observed binding, say the active profile is not confirmed",
     ] {
         assert!(rules.contains(guidance), "missing delivered guidance: {guidance}");
@@ -5745,7 +5745,11 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
     assert!(goals.iter().all(|tool| !bound.iter().any(|t| t == tool)), "{bound:?}");
     // The clock of the world has seconds, and the two turns may fall on either side of one: only that line and where the
     // turn names those two tools may differ.
+    // Each one reads what its own gates let it do: a host that shows cards, and the chat of the user.
+    let alone = |prompt: &str| prompt.split_once("## What you may do alone").unwrap().1.split("\n\n").next().unwrap().to_owned();
+    assert!(alone(&prompts[0]).starts_with(" (user switches)") && alone(&prompts[1]).starts_with(" (as the gates answer now"));
     let comparable = |prompt: &str| -> String {
+        let prompt = prompt.replace(&alone(prompt), "");
         let (before, rest) = prompt.split_once("## Now\n").expect("the world says what time it is");
         let (_, after) = rest.split_once('\n').expect("the time is a line of its own");
         let after: Vec<String> = after.split('\n').map(|line| match line.strip_prefix("Inactive this turn: ") {

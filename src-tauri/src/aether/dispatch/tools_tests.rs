@@ -6728,15 +6728,15 @@ fn the_end_of_a_mission_brings_the_model_back_with_the_last_words_of_its_agent()
     assert!(!r.aether.wake_due(), "one turn takes it");
 }
 
-/// In the chat of the product «cuando termine» asks to come back for the next step, and AETHER's own record says which branch
-/// is of the agent that the order launched.
+/// In the chat of the product «cuando termine» asks to come back, and AETHER's own record says which branch is of the agent
+/// that the request launched.
 #[test]
-fn an_order_that_waits_for_its_agent_comes_back_and_keeps_its_branch() {
+fn a_request_that_waits_for_its_agent_comes_back_and_keeps_its_branch() {
     let mut r = rig_with_temp_handoffs();
     Arc::get_mut(&mut r.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
     r.aether.bind_conversation("tui");
     let _ = r.aether.me.set(Arc::downgrade(&r.aether));
-    let order = "lanza un agente para arreglar el CSS e integra su rama en main cuando termine";
+    let order = "lanza un agente para arreglar el CSS y avísame cuando termine";
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": "estilo"})), DONE.into()]);
     r.aether.say(order).unwrap();
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
@@ -6794,7 +6794,9 @@ fn the_end_of_a_mission_waits_in_the_chat_that_launched_it() {
     assert!(notices(&r, "espera").is_empty() && !r.aether.wake_due(), "another chat is open");
     r.aether.resume_conversation("tui").unwrap();
     let read = woken(&r);
-    assert!(news(&read) == 1 && read.contains("\n- Misión «espera» con Claude Code: "), "{read}");
+    assert!(read.matches("\n- Misión «").count() == 1 && read.contains("\n- Misión «espera» con Claude Code: "), "{read}");
+    // Going to a new conversation ended what they had asked for in this one.
+    assert!(read.contains("pregunta antes de hacer nada más"), "{read}");
 }
 
 /// An agent at rest has nothing to come back with, so nothing the model promises rests on it (`Aether::comes_back`).

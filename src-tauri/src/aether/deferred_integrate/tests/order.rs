@@ -345,9 +345,10 @@ fn a_branch_that_moved_with_nobody_at_work_on_it_is_asked_for_first() {
 fn an_agent_that_stopped_halfway_is_asked_for_first() {
     let chat = Chat::new();
     chat.orders(ORDER, json!({}));
-    chat.c.event("dos", Kind::ToolStart, 0, |e| e.tool = Some("Bash".into()));
     chat.rest();
-    chat.c.terminal("dos", |t| t.alive = false);
+    chat.c.event("dos", Kind::ToolStart, 0, |e| e.tool = Some("Bash".into()));
+    // It wrote until it closed.
+    chat.c.terminal("dos", |t| (t.idle_ms, t.alive) = (Some(0), false));
     let question = chat.asks();
     assert!(question.contains("El agente de «dos» se detuvo a medio trabajo."), "{question}");
 }
