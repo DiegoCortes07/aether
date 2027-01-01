@@ -9,6 +9,7 @@ use std::sync::Mutex;
 struct Mem {
     memory: Option<Arc<Memory>>,
     said: Mutex<Vec<String>>,
+    stops: Mutex<usize>,
 }
 
 impl Engine for Mem {
@@ -17,13 +18,14 @@ impl Engine for Mem {
         Ok(())
     }
     fn cancel(&self) {}
+    fn stop_everything(&self, _: bool) -> Option<String> { *self.stops.lock().unwrap() += 1; Some("Detenido: p1 · npm run dev.".into()) }
     fn live_memory(&self) -> Option<Arc<Memory>> { self.memory.clone() }
     fn session_folder(&self, row: &str) -> Option<String> { (row == "s1").then(|| "C:/work/proj/sub".to_owned()) }
 }
 
 fn setup() -> (Arc<Mem>, Arc<Memory>, Panel) {
     let memory = Arc::new(Memory::open_in_memory().unwrap());
-    let engine = Arc::new(Mem { memory: Some(memory.clone()), said: Mutex::default() });
+    let engine = Arc::new(Mem { memory: Some(memory.clone()), said: Mutex::default(), stops: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(engine.clone(), rx);
     (engine, memory, panel)
@@ -197,8 +199,8 @@ fn set_with_a_relative_project_is_refused_and_leaves_nothing() {
 }
 
 #[test]
-fn stop_closes_the_master_switch_and_clears_overrides_without_asking() {
-    let (_, memory, mut panel) = setup();
+fn stop_closes_the_master_switch_clears_overrides_and_stops_what_runs_without_asking() {
+    let (engine, memory, mut panel) = setup();
     memory.set_autonomy(&Scope::Global, dev(), "test", 1).unwrap();
     memory.set_autonomy(&project_scope(), dev(), "test", 2).unwrap();
     memory.set_autonomy(&Scope::Project("C:/other".into()), dev(), "test", 3).unwrap();
@@ -209,6 +211,13 @@ fn stop_closes_the_master_switch_and_clears_overrides_without_asking() {
     let note = panel.note().unwrap();
     assert!(note.contains("2 anulaciones de proyecto") && note.contains("apagada"), "{note}");
     assert_eq!(audits(&memory), 4);
+    for _ in 0..200 {
+        panel.poll();
+        if !panel.halting() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(*engine.stops.lock().unwrap(), 1);
+    assert!(last_output(&panel).contains("npm run dev"), "and it says what it stopped");
 }
 
 #[test]
@@ -223,7 +232,7 @@ fn stop_disables_a_just_applied_preset_without_waiting() {
 
 #[test]
 fn without_a_memory_every_subcommand_says_so() {
-    let engine = Arc::new(Mem { memory: None, said: Mutex::default() });
+    let engine = Arc::new(Mem { memory: None, said: Mutex::default(), stops: Mutex::default() });
     let (_tx, rx) = channel();
     let mut panel = Panel::new(engine, rx);
     for arg in ["", "preset dev", "set auto_kill on", "stop"] {

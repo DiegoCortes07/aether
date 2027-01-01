@@ -2726,12 +2726,14 @@ fn verification_status_is_a_known_tool_not_refused_as_unknown() {
 }
 
 #[test]
-fn stop_all_cuts_the_turn_switches_autonomy_off_and_the_next_turn_starts_clean() {
+fn stop_all_cuts_the_turn_keeps_the_saved_switches_and_the_next_turn_starts_clean() {
     let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     let r = rig(&[r#"{"say":"Hola."}"#], on);
-    r.aether.stop_all();
-    assert!(!r.memory.settings().enabled, "the master switch is off");
-    assert!(r.memory.audit_list(5).iter().any(|a| a.action_kind == "autonomy_settings"), "and the change is audited");
+    let before = r.memory.settings();
+    let audit = r.memory.audit_list(50).len();
+    assert_eq!(r.aether.stop_everything(false), "No había nada en marcha.");
+    assert_eq!(r.memory.settings(), before, "stopping changes no saved setting");
+    assert_eq!(r.memory.audit_list(50).len(), audit, "so there is no change to audit");
     assert_eq!(r.states().last(), Some(&"parado"));
     assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "a new turn is not poisoned by the old stop");
 }
@@ -2800,18 +2802,21 @@ fn cancelling_a_turn_in_progress_stops_it_without_touching_autonomy_or_history()
 }
 
 #[test]
-fn a_per_turn_cancel_leaves_autonomy_on_while_parar_todo_still_switches_it_off_and_audits_it() {
+fn neither_a_per_turn_cancel_nor_parar_todo_switches_autonomy_off() {
     let on = AutonomySettings { enabled: true, ..Default::default() };
-    let r = rig(&[&msg_call("hola")], on);
+    let r = rig(&[&msg_call("hola"), &msg_call("hola")], on);
     let autonomy_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "autonomy_settings").count();
     r.aether.say("escríbele").unwrap();
     let before = autonomy_rows(&r.memory);
     assert_eq!(r.aether.cancel_turn(), "pending");
     assert!(r.memory.settings().enabled, "a cancelled question never turns autonomy off");
     assert_eq!(autonomy_rows(&r.memory), before, "and it writes no autonomy row");
-    r.aether.stop_all();
-    assert!(!r.memory.settings().enabled, "parar todo still switches it off");
-    assert_eq!(autonomy_rows(&r.memory), before + 1, "and it is still audited");
+    r.aether.say("escríbele").unwrap();
+    let said = r.aether.stop_everything(false);
+    assert!(said.contains("la pregunta abierta"), "it says what it closed: {said}");
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.memory.settings().enabled, "parar todo does not either: /autonomy stop is the one that saves it");
+    assert_eq!(autonomy_rows(&r.memory), before);
 }
 
 #[test]
@@ -6422,7 +6427,7 @@ fn prompt_is_byte_identical_when_edits_is_off_and_contains_no_autonomy_contract(
 }
 
 #[test]
-fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
+fn edits_switch_audits_respects_the_emergency_stop_and_freezes_per_turn() {
     let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok2"}"#], none());
     assert!(!r.aether.edits_enabled());
     // L2-2A: /edits on enables edits and enabled without touching other switches.
@@ -6443,10 +6448,11 @@ fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
     assert!(!r.aether.edits_enabled());
     assert!(r.aether.turn_edits_frozen());
 
-    // Re-enable then stop_all() cuts effective().edits.
+    // «Para todo» keeps what is saved; only /autonomy stop switches it off.
     r.aether.set_edits_enabled(true).unwrap();
-    assert!(r.aether.edits_enabled());
     r.aether.stop_all();
+    assert!(r.aether.edits_enabled());
+    r.memory.autonomy_emergency_stop(crate::collector::now_ms()).unwrap();
     assert!(!r.aether.edits_enabled());
 
     // Next turn sees the updated off state.

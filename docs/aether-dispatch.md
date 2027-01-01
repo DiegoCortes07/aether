@@ -81,7 +81,7 @@ Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o 
 | Esc en la pantalla | Cancela ese agente y los que esperaban detrás. |
 | Otra cosa, por ejemplo «con otro modelo» | Cierra la pregunta y no ejecuta nada de lo que esperaba. Cuando AETHER vuelve a proponer ese agente, sigue también con los que faltaban. |
 | «Solo ese» u «olvida los otros» | Descarta los que faltaban. |
-| «Parar todo» o **Ctrl+X** | Detiene el resto. |
+| «Para», «para todo» o **Ctrl+X** | Detiene el resto. |
 
 Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo que faltaba. Lo que quedó de una pregunta cerrada se olvida después de tres mensajes. Lo mismo vale para enviar mensajes a varios agentes y para un pedido con dos partes, como «detén los agentes y luego dime si tengo la última versión».
 

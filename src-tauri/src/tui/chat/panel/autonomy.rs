@@ -4,7 +4,7 @@
 //! - `/autonomy` shows the switches globally and for the selected session's project, the profile of each, and the rate limits.
 //! - `/autonomy preset <strict|dev> [--project <ruta>]` applies that exact preset and shows before → after.
 //! - `/autonomy set <bandera> <on|off> [--project <ruta>]` moves one switch at once.
-//! - `/autonomy stop` is the emergency brake and takes effect immediately.
+//! - `/autonomy stop` is the emergency brake: it takes effect immediately and stops what runs too, as «para todo» does.
 use super::{commands, Panel};
 use crate::aether::{CREATE_WINDOW_MS, MAX_CREATES_PER_WINDOW};
 use crate::assistant::actions::{AUTO_WINDOW_MS, MAX_AUTO_KILLS_PER_WINDOW, MAX_AUTO_PER_WINDOW};
@@ -85,6 +85,7 @@ impl Panel {
         };
         let Some(memory) = self.autonomy_memory() else {
             self.note = Some(NO_MEMORY.to_owned());
+            if matches!(parsed, Parsed::Stop) { self.stop_everything(None); }
             return;
         };
         match parsed {
@@ -102,6 +103,7 @@ impl Panel {
                     ),
                     Err(why) => why,
                 });
+                self.stop_everything(None);
             }
             Parsed::Preset(preset, scope) => self.autonomy_preset(&memory, preset, scope),
             Parsed::Set(name, on, scope) => self.autonomy_set(&memory, &name, on, scope),

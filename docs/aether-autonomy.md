@@ -8,7 +8,8 @@ En el chat interactivo, tu pedido autoriza los pasos necesarios para cumplirlo. 
 | `/autonomy preset strict` | Apaga las capacidades automáticas. Sin preferencias guardadas, el chat local sí puede proponer cambios; aplicar `strict` también lo desactiva. |
 | `/autonomy preset dev` | Activa `enabled`, `auto_create`, `auto_spawn` y `edits`. No activa `auto_kill` ni `auto_verify`. |
 | `/autonomy set auto_spawn off` | Cambia un interruptor inmediatamente. |
-| `/autonomy stop` | Apaga el interruptor maestro y retira los ajustes por proyecto de inmediato. No revierte acciones pasadas. |
+| `/autonomy stop` | Apaga el interruptor maestro, retira los ajustes por proyecto y detiene lo que esté en marcha, como «para todo». Te dice qué detuvo. No revierte acciones pasadas. |
+| «para todo» | Detiene el turno, los procesos del chat y las integraciones en espera, y pausa encargos y pipelines. No cambia ningún ajuste guardado. |
 
 Al escribir el comando de un perfil, Aether lo aplica, muestra el antes y el después y registra el cambio. El siguiente mensaje vuelve al chat. `custom` describe una combinación de ajustes, no es un perfil que puedas aplicar por nombre.
 

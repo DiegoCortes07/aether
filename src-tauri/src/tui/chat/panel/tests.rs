@@ -41,9 +41,15 @@ struct Fake {
     voiced: Mutex<Vec<String>>,
     integration: Mutex<Option<Vec<aether::agent_integration::Step>>>,
     view_clarifications: Mutex<Vec<bool>>,
+    /// Every «para todo», with whether a turn ran.
+    stops: Mutex<Vec<bool>>,
 }
 
 impl Engine for Fake {
+    fn stop_everything(&self, turn: bool) -> Option<String> {
+        self.stops.lock().unwrap().push(turn);
+        Some("Detenido: p1 · npm run dev.".into())
+    }
     fn alternative(&self, answer: &str) -> Result<(String, String), String> {
         Ok((format!("Versión: {answer}"), "fixture".into()))
     }
@@ -116,7 +122,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -357,7 +363,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -442,6 +448,65 @@ fn cancelling_the_turn_keeps_the_queue_and_its_next_message_goes_as_a_turn_that_
     wait_idle(&mut panel);
     assert_eq!(said(&fake), ["uno", "dos", "tres"]);
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_typed_stop_word_cuts_the_running_turn_at_once_and_a_longer_sentence_only_waits() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("uno");
+    assert_eq!(panel.submit("para el servidor"), Submit::Queued, "an order like any other");
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(panel.submit("¡Detén, por favor!"), Submit::Sent);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1, "like Ctrl+X");
+    assert!(texts(&panel).iter().any(|t| t.contains("Detén, por favor")), "the user sees their line: {:?}", texts(&panel));
+    assert_eq!(panel.queued(), ["para el servidor"], "what waited goes on waiting");
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    // «Para, …»: the turn stops and the whole line goes next.
+    assert_eq!(panel.submit("para, usa la otra rama"), Submit::Queued);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "para el servidor", "para, usa la otra rama"]);
+    assert!(fake.stops.lock().unwrap().is_empty(), "nothing else was stopped");
+}
+
+#[test]
+fn a_stop_word_with_no_turn_answers_the_card_or_is_a_message_like_any_other() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("para"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    assert_eq!(panel.submit("para"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["para", "para"]);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn para_todo_cuts_the_turn_empties_the_queue_and_shows_what_it_stopped() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("uno");
+    panel.submit("dos");
+    assert_eq!(panel.submit("para todo"), Submit::Sent);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1, "the turn is cut at once");
+    assert!(panel.queued().is_empty(), "nothing that waited starts after it");
+    // What is typed while it stops things goes once it ended.
+    assert_eq!(panel.submit("tres"), Submit::Queued);
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "tres"]);
+    assert_eq!(*fake.stops.lock().unwrap(), [true]);
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Output { title, body } if title == "Parar todo" && body.contains("npm run dev"))), "{:?}", texts(&panel));
+    // Also with nothing running, over an open card, which closes.
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    panel.submit("Parar todo");
+    wait_until(&mut panel, || fake.stops.lock().unwrap().len() == 2);
+    assert_eq!(*fake.stops.lock().unwrap(), [true, false]);
+    assert_eq!(said(&fake).len(), 2, "never a message for the model");
 }
 
 #[test]

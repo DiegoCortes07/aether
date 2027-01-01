@@ -656,6 +656,7 @@ mod processes;
 mod operation;
 mod operation_host;
 mod request_policy;
+mod halt;
 mod refusal;
 pub(crate) mod orders;
 mod promises;
@@ -3193,35 +3194,6 @@ impl Aether {
             "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}{pending_suffix} · último checkpoint: {checkpoint}",
             live_agents.len()
         ))
-    }
-
-    /// Cuts what AETHER is doing and switches its autonomy off (audited). The user turns it back on.
-    pub fn stop_all(&self) {
-        self.native_console.revoke();
-        self.computer.revoke();
-        self.pilot.close();
-        // A pipeline tick in progress finishes first, so none launches between the stop and the pause below.
-        let pipelines = self.pipelines.hold();
-        let workbenches = self.workbenches.hold();
-        self.stop.store(true, Ordering::SeqCst);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.mission_epoch.fetch_add(1, Ordering::SeqCst);
-        self.pause_pipelines_for_stop();
-        self.pause_workbenches_for_stop();
-        drop(workbenches);
-        drop(pipelines);
-        let _ = self.scheduled.cancel_all("detenido por «parar todo»");
-        self.stop_integrators();
-        // After everything that may still leave news on its way to stopping.
-        self.waits.stop();
-        self.drop_pending();
-        self.close_form(questionnaire::DISCARDED);
-        self.drop_backlog();
-        if let Some(m) = self.assistant.memory() {
-            let mut s = m.settings();
-            if s.enabled { s.enabled = false; let _ = m.set_settings(&s, crate::collector::now_ms()); }
-        }
-        self.state("parado");
     }
 
     /// Cuts the current turn and drops the open question, and nothing else: autonomy keeps its settings,

@@ -289,6 +289,18 @@ impl Aether {
         answer
     }
 
+    /// «Para todo»: each job of this chat is asked to stop as `/kill` does, and none of them comes back with news.
+    pub(super) fn stop_jobs(&self) -> Vec<String> {
+        let live = self.processes.live();
+        let mut asked = Vec::new();
+        for job in live {
+            if !job.stopping() { asked.push(format!("{} · {}", job.id, job.title)); }
+            job.stop();
+            self.waits.withdraw(job.id());
+        }
+        asked
+    }
+
     pub(crate) fn process_indicator(&self) -> Option<String> {
         let live = self.processes.live();
         let first = live.first()?;

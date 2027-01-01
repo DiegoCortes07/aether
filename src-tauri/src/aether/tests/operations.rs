@@ -46,6 +46,26 @@ fn interactive(replies: &[&str]) -> Rig {
 }
 
 #[test]
+fn para_todo_stops_the_jobs_pauses_the_orders_and_says_it_without_touching_the_settings() {
+    use crate::aether::orders::{Command, Grant, Hire, Land, Order};
+    let r = interactive(&[r#"{"say":"Aquí sigo."}"#]);
+    let job = r.aether.processes.register(processes::Kind::Server, "npm run dev".into(), None).unwrap();
+    let order = Order::new("o1", Some("interactive"), "Dos mejoras", "C:/repos/app", vec![Hire { name: "login".into(), title: "Hacer login".into(), task: "Haz login".into(), ..Default::default() }],
+        Grant { words: "Lanza un agente".into(), later: vec![], land: Land::Apart, build: false, place: None, unchecked: false, strays: false }, 1);
+    r.memory.order_create(&order, 1).unwrap();
+    let before = r.memory.settings();
+    let said = r.aether.stop_everything(true);
+    assert!(said.contains("Detenido: el turno en curso; p1 · npm run dev."), "{said}");
+    assert!(said.contains("En pausa: 1 encargo."), "{said}");
+    assert!(job.stopping());
+    assert_eq!(r.memory.order_with_commands("o1").unwrap().unwrap().1.into_iter().map(|(_, c)| c).collect::<Vec<_>>(), [Command::Pause]);
+    assert_eq!(r.memory.settings(), before, "what is saved stays as it was");
+    let again = r.aether.stop_everything(false);
+    assert!(!again.contains("npm run dev"), "one that is already stopping is not told twice: {again}");
+    assert_eq!(r.aether.say("¿sigues ahí?").unwrap().reply, "Aquí sigo.", "the next message is a turn like any other");
+}
+
+#[test]
 fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
     let repo = temp_repo();
     let first = operation(&repo.repo, "echo first-probe");

@@ -1016,6 +1016,28 @@ fn one_unknown_word_may_come_before_a_stop_word() {
 }
 
 #[test]
+fn a_typed_line_stops_only_when_it_says_nothing_else() {
+    use text::{leading_stop, typed_stop, Halt};
+    for stop in ["para", "¡Para!", "para ya", "Detente", "detén", "párate", "alto", "cancela", "cancelar", "STOP", "basta", "para por favor", "por favor, para", "aether para", "para, para", "no, para", "¡No, para!"] {
+        assert_eq!(typed_stop(stop), Some(Halt::Turn), "{stop}");
+    }
+    for all in ["para todo", "Parar todo", "detén todo", "detener todo", "¡para todo ya!", "cancela todo, por favor", "stop all"] {
+        assert_eq!(typed_stop(all), Some(Halt::Everything), "{all}");
+    }
+    for other in ["para el servidor", "para qué sirve", "¿para?", "no para", "cancela la misión", "para todo el proyecto", "stop the server", "izar para", "/stop", "!stop", "pulsa cancelar", "alto 30 px", "para p1", "no", ""] {
+        assert_eq!(typed_stop(other), None, "{other}");
+        assert!(!leading_stop(other), "{other}");
+    }
+    for first in ["para, usa la otra rama", "no, para. Está mal", "detente; mejor empieza por los tests", "¡Para! eso no es", "cancela, lo hago yo"] {
+        assert!(leading_stop(first), "{first}");
+        assert_eq!(typed_stop(first), None, "{first}");
+    }
+    for not in ["para", "para todo", "para, por ejemplo, las fotos", "para, por favor, el servidor", "alto, 30 px", "para mañana, termina el informe", "para todo, usa tabs"] {
+        assert!(!leading_stop(not), "{not}");
+    }
+}
+
+#[test]
 fn every_phrase_the_recognizer_listens_for_in_control_stops_or_pauses() {
     for phrase in text::URGENT_PHRASES {
         assert!(matches!(text::urgent(phrase), Some(Urgent::Stop | Urgent::Pause)), "{phrase}");
