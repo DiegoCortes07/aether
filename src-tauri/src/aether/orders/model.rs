@@ -101,6 +101,9 @@ pub struct Grant {
     /// What waits for their yes, because they said so: «compila cuando yo te diga».
     #[serde(default)]
     pub holds: Vec<Hold>,
+    /// What else they asked for once it ends. It only reminds the chat of it: what it may do then is read from `words`.
+    #[serde(default)]
+    pub then: String,
 }
 
 /// What the user may want to say yes to once it is its turn.
@@ -178,7 +181,7 @@ pub struct Step {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Work {
     /// An agent in a worktree of its own.
-    Agent { name: String, task: String, #[serde(default)] wish: Wish, #[serde(default)] tip: Option<Tip> },
+    Agent { task: String, #[serde(default)] wish: Wish, #[serde(default)] tip: Option<Tip> },
     /// The branches of the agents, one by one, into the order's own.
     Join(Merging),
     /// The project's checks over the joined work, and its build when it was asked for. `count`: how many were started.
@@ -599,9 +602,12 @@ impl Order {
     /// What waits for the user now, one name for each thing.
     pub fn awaiting(&self) -> Vec<String> { self.steps.iter().filter_map(Step::awaits).collect() }
 
-    /// Has the chat tell that the step at `at` waits for the user.
+    /// Has the chat tell that the step at `at` waits for the user. It may be read in the middle of something else, so it says
+    /// which order it is about.
     pub fn tell_question(&mut self, at: usize, text: String) {
-        let about = self.steps[at].awaits().unwrap_or_default();
+        let step = &self.steps[at];
+        let options = step.question.as_ref().filter(|_| step.state == State::Asking).map(|asked| asked.options.as_slice()).unwrap_or_default();
+        let (about, text) = (step.awaits().unwrap_or_default(), says::of_order(&self.title, &says::with_options(&text, options)));
         self.news.push(News { kind: Telling::Question, text, about });
     }
 
@@ -764,7 +770,7 @@ impl Order {
                 let join = self.steps.iter().position(|step| matches!(step.work, Work::Join(_)));
                 let (Some(join), true) = (join, agents < MOST_AGENTS) else { return false };
                 let id = format!("agent-{}", agents + 1);
-                let work = Work::Agent { name: hire.name.clone(), task: hire.task.clone(), wish: hire.wish.clone(), tip: None };
+                let work = Work::Agent { task: hire.task.clone(), wish: hire.wish.clone(), tip: None };
                 self.steps[join].after.push(id.clone());
                 self.steps[join].title = joining(agents + 1);
                 self.steps.insert(join, Step::new(&id, &hire.title, Vec::new(), work));
@@ -903,12 +909,14 @@ impl Order {
         }
     }
 
-    /// Asks from the start for what the words leave out, so that the answer can come while the agents work.
-    pub fn ask_missing(&mut self, branches: &[String], now: u64) {
+    /// Asks from the start for what the words leave out, so that the answer can come while the agents work. `not_there`: why it
+    /// cannot be checked where they said, and whether it can in the other place.
+    pub fn ask_missing(&mut self, branches: &[String], not_there: Option<(&str, bool)>, now: u64) {
         for step in &mut self.steps {
-            let (asks, (text, options)) = match step.work {
-                Work::Land { .. } if self.grant.land == Land::Unsaid => (Asks::Target, says::which_branch(branches)),
-                Work::Check { .. } if self.grant.place.is_none() => (Asks::Place, says::which_place()),
+            let (asks, (text, options)) = match (&step.work, self.grant.place, not_there) {
+                (Work::Land { .. }, ..) if self.grant.land == Land::Unsaid => (Asks::Target, says::which_branch(branches)),
+                (Work::Check { .. }, None, _) => (Asks::Place, says::which_place()),
+                (Work::Check { .. }, Some(place), Some((why, other))) => (Asks::Place, says::check_it_elsewhere(place, why, other)),
                 _ => continue,
             };
             step.ask(asks, text, options, now);
@@ -943,7 +951,7 @@ fn checking(place: Option<Place>, build: bool) -> String {
 /// An agent as the start of an order names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Hire { pub name: String, pub title: String, pub task: String, pub after: Vec<usize>, pub wish: Wish }
+pub struct Hire { pub title: String, pub task: String, pub after: Vec<usize>, pub wish: Wish }
 
 fn joining(agents: usize) -> String { if agents > 1 { format!("Juntar las {agents} ramas") } else { "Ponerlo al día con el resto".to_owned() } }
 
@@ -953,7 +961,7 @@ pub fn steps(agents: Vec<Hire>, grant: &Grant) -> Vec<Step> {
     let many = agents.len();
     let mut steps: Vec<Step> = agents.into_iter().enumerate().map(|(at, hire)| {
         let after = hire.after.iter().filter(|&&before| before < at).map(|&before| id(before)).collect();
-        Step::new(&id(at), &hire.title, after, Work::Agent { name: hire.name, task: hire.task, wish: hire.wish, tip: None })
+        Step::new(&id(at), &hire.title, after, Work::Agent { task: hire.task, wish: hire.wish, tip: None })
     }).collect();
     steps.push(Step::new(JOIN, &joining(many), (0..many).map(id).collect(), Work::Join(Merging::default())));
     steps.push(Step::new(CHECK, &checking(grant.place, grant.build), vec![JOIN.to_owned()], Work::Check { job: None, report: None, count: 0, did: Vec::new() }));

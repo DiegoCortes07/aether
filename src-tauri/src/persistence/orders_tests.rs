@@ -5,8 +5,8 @@ use crate::aether::orders::{Command, Grant, Hire, Land, Order, Place, Status, Te
 const NOW: u64 = 1_794_744_000_000;
 
 fn sample(id: &str, chat: Option<&str>, now: u64) -> Order {
-    let grant = Grant { words: "Lanza dos agentes, integra en develop y compila".into(), later: vec![], land: Land::Into("develop".into()), build: true, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![] };
-    let hire = |name: &str| Hire { name: name.into(), title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() };
+    let grant = Grant { words: "Lanza dos agentes, integra en develop y compila".into(), later: vec![], land: Land::Into("develop".into()), build: true, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![], then: String::new() };
+    let hire = |name: &str| Hire { title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() };
     Order::new(id, chat, "Dos mejoras", "C:/repos/app", vec![hire("login"), hire("ajustes")], grant, now)
 }
 
@@ -108,7 +108,7 @@ fn news_are_told_once_and_by_the_chat_of_their_order_first() {
     asking(&mut order, NOW + 1);
     m.order_save(&mut order, &[], NOW + 1).unwrap();
     assert!(order.news.is_empty(), "they are the store's now");
-    assert_eq!(lines(&m, "chat-a"), ["**Necesito que elijas.**"], "a window that is opened tomorrow reads it there");
+    assert_eq!(lines(&m, "chat-a"), ["«Dos mejoras» · **Necesito que elijas.**\n1. Sí"], "a window that is opened tomorrow reads it there");
     assert!(m.orders_tell(Some("chat-b"), NOW + 2_000).unwrap().is_empty(), "its own chat goes first");
     let told = m.orders_tell(Some("chat-a"), NOW + 2_000).unwrap();
     assert_eq!((told.len(), told[0].kind, told[0].here, told[0].order.as_str()), (1, Telling::Question, true, "o1"));

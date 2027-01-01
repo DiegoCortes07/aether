@@ -1,6 +1,7 @@
 //! The engine of orders over a made up world, which can be cut before or after anything it does.
 use super::driver::{turn, Checking, Halt, Judged, Landed, Look, Merged, Next, Snag, World};
 use super::model::*;
+use super::says;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -67,6 +68,8 @@ struct Reality {
     unsaved: usize,
     /// How many times an agent cannot be told anything yet.
     shut: usize,
+    /// How many times an agent cannot be opened again at all.
+    lost: usize,
 }
 
 impl Reality {
@@ -199,6 +202,7 @@ impl World for Fake {
         self.call(|real| {
             let now = real.now;
             if real.shut > 0 { real.shut -= 1; return Err(Snag::Busy("su terminal no acepta texto todavía".into())); }
+            if real.lost > 0 { real.lost -= 1; return Err(Snag::new(Problem::Launch, "", "su sesión ya no está guardada")); }
             real.did.push(format!("tell {}", kind(&run.errand)));
             let Some(agent) = real.agents.get_mut(&run.mission) else { return Err(Snag::new(Problem::Fell, "", "no está")) };
             agent.told.push(text.into());
@@ -277,10 +281,10 @@ impl World for Fake {
 }
 
 fn grant(land: Land, place: Option<Place>, build: bool) -> Grant {
-    Grant { words: "Lanza tres agentes que hagan esto, integra y compila".into(), later: vec![], land, build, place, unchecked: false, strays: false, holds: vec![] }
+    Grant { words: "Lanza tres agentes que hagan esto, integra y compila".into(), later: vec![], land, build, place, unchecked: false, strays: false, holds: vec![], then: String::new() }
 }
 
-fn hire(name: &str) -> Hire { Hire { name: name.into(), title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() } }
+fn hire(name: &str) -> Hire { Hire { title: format!("Hacer {name}"), task: format!("Haz {name}"), ..Default::default() } }
 
 fn order(names: &[&str], grant: Grant) -> Order {
     Order::new("ord1", None, "Tres mejoras", "C:/repo", names.iter().map(|name| hire(name)).collect(), grant, 1)
@@ -429,7 +433,7 @@ fn an_agent_that_falls_is_taken_up_then_replaced_and_then_only_its_step_asks() {
     assert_eq!(order.steps[0].runs.iter().map(|run| run.tree.path.as_str()).collect::<std::collections::BTreeSet<_>>().len(), 1, "they go on in the same folder");
     let news = real.borrow().news.clone();
     assert_eq!(news.len(), 1);
-    assert_eq!(news[0].text, "**Me quedé en «Hacer login» y necesito que elijas.** Se cayó, y 3 intentos no lo arreglaron. Lo último: se cerró su terminal. Lo demás sigue.");
+    assert_eq!(news[0].text, "«Tres mejoras» · **Me quedé en «Hacer login» y necesito que elijas.** Se cayó, y 3 intentos no lo arreglaron. Lo último: se cerró su terminal. Lo demás sigue.\n1. Inténtalo de nuevo\n2. Sigue sin ese agente\n3. Cancela el encargo");
     assert_eq!(order.steps[0].question.as_ref().unwrap().options, ["Inténtalo de nuevo", "Sigue sin ese agente", "Cancela el encargo"]);
 
     say(&real, Reply::Without, "sigue sin ese");
@@ -507,6 +511,18 @@ fn an_agent_that_cannot_be_told_yet_is_told_later() {
     assert_eq!(order.steps[0].troubles.iter().map(|trouble| trouble.tries).collect::<Vec<_>>(), [1]);
 }
 
+/// Another one goes on, and the order says why it was not the same.
+#[test]
+fn an_agent_that_cannot_be_opened_again_is_replaced_and_the_order_says_why() {
+    let real = real(three(), |real| { real.fates.insert("task", [vec![Fate::Falls, Fate::Ends]].into()); real.lost = 1; });
+    drive(&real, None);
+    let order = end(&real);
+    let (at, runs) = order.steps.iter().enumerate().map(|(at, step)| (at, step.runs.len())).max_by_key(|(_, runs)| *runs).unwrap();
+    assert_eq!((order.status, runs, real.borrow().count("tell")), (Status::Done, 2, 0));
+    let why = format!("{}: no pude retomarlo (su sesión ya no está guardada); sigue otro agente", order.steps[at].title);
+    assert!(order.log.iter().any(|said| said.words == why), "{why}: {:#?}", order.log);
+}
+
 #[test]
 fn a_task_that_never_got_to_the_agent_is_told_again_and_then_given_to_another() {
     let real = real(three(), |real| { real.fates.insert("task", [vec![Fate::Deaf, Fate::Deaf]].into()); });
@@ -521,7 +537,7 @@ fn what_an_agent_asks_in_its_terminal_is_told_once() {
     let mut world = Fake { real: real.clone(), calls: 0, cut: None };
     for _ in 0..20 { let next = turn(&mut order, &mut world).unwrap(); assert_ne!(next, Next::Never); real.borrow_mut().now += 5_000; }
     assert_eq!(order.steps[0].note, "te espera en su terminal");
-    assert_eq!(real.borrow().news.iter().map(|news| news.text.as_str()).collect::<Vec<_>>(), ["**«Hacer login» te espera en su terminal.** ¿Puedo ejecutar npm install?"]);
+    assert_eq!(real.borrow().news.iter().map(|news| news.text.as_str()).collect::<Vec<_>>(), ["«Tres mejoras» · **«Hacer login» te espera en su terminal.** ¿Puedo ejecutar npm install?"]);
 }
 
 /// Looks at the order for a while, like the process does when something waits for the user.
@@ -543,7 +559,7 @@ fn what_an_agent_asks_at_the_end_of_its_turn_is_answered_from_the_chat() {
     });
     let order = for_a_while(&real, 10);
     assert_eq!((order.steps[0].state, order.steps[0].question.as_ref().unwrap().asks, order.steps[0].note.as_str()), (State::Asking, Asks::Agent, "te pregunta algo"));
-    assert_eq!(real.borrow().news.iter().map(|news| news.text.as_str()).collect::<Vec<_>>(), ["**«Hacer login» pregunta:** ¿Uso SQLite o archivos?\n\nRespóndeme aquí y se lo digo."]);
+    assert_eq!(real.borrow().news.iter().map(|news| news.text.as_str()).collect::<Vec<_>>(), ["«Tres mejoras» · **«Hacer login» pregunta:** ¿Uso SQLite o archivos?\n\nRespóndeme aquí y se lo digo."]);
     assert!(order.runs() && order.steps[0].troubles.is_empty(), "it is still looked at, and nothing failed");
     say(&real, Reply::Tell("SQLite, en la misma base".into()), "SQLite, en la misma base");
     drive(&real, None);
@@ -704,7 +720,7 @@ fn a_terminal_that_is_seen_closed_by_the_user_is_not_opened_again_either() {
     let first = &order.steps[0];
     assert_eq!((first.state, first.note.as_str(), first.troubles.len()), (State::Asking, "cerraste su terminal", 0), "no try is spent");
     assert_eq!((real.borrow().count("launch"), real.borrow().count("tell")), (3, 0));
-    assert!(real.borrow().news.iter().any(|news| news.text.starts_with("**Cerraste la terminal de «Hacer login».**")));
+    assert!(real.borrow().news.iter().any(|news| news.text.starts_with("«Tres mejoras» · **Cerraste la terminal de «Hacer login».**")));
     assert!(order.steps[1].state == State::Done && order.steps[2].state == State::Done, "the others go on");
     real.borrow_mut().now += 10;
     say(&real, Reply::Again("usa la otra API".into()), "inténtalo de nuevo, usa la otra API");
@@ -737,7 +753,7 @@ fn an_order_remembers_what_it_did_and_why() {
     let real = real(three(), |real| { real.verdicts = ["login", "yes"].into(); real.fates.insert("task", [vec![Fate::Falls, Fate::Ends]].into()); });
     drive(&real, None);
     let log: Vec<String> = end(&real).log.into_iter().map(|said| said.words).collect();
-    for what in ["Hacer login: lo hace claude en aether/agent-1", "Hacer login: se cayó; lo retomo · intento 1 de 3. se cerró su terminal", "Hacer ajustes: terminó en ", "Pasar las pruebas en este PC: falló; login; lo arregla un agente · intento 1 de 3", "Pasaron las comprobaciones en este PC en head-3-", "develop quedó en head-3-"] {
+    for what in ["Hacer login: lo hace Claude Code en aether/agent-1", "Hacer login: se cayó; lo retomo · intento 1 de 3. se cerró su terminal", "Hacer ajustes: terminó en ", "Pasar las pruebas en este PC: falló; login; lo arregla un agente · intento 1 de 3", "Pasaron las comprobaciones en este PC en head-3-", "develop quedó en head-3-"] {
         assert!(log.iter().any(|line| line.starts_with(what)), "{what}: {log:#?}");
     }
 }
@@ -783,7 +799,7 @@ fn what_only_the_user_can_do_is_told_once_and_spends_no_try() {
     assert!(order.status == Status::Done && order.steps.iter().all(|step| step.troubles.is_empty() && step.waits.is_none()), "{:#?}", order.rows());
     let told: Vec<String> = real1.borrow().news.iter().map(|news| news.text.clone()).collect();
     assert_eq!((told.len(), real1.borrow().count("land")), (2, 1));
-    assert_eq!(told[0], "**«Dejarlo en develop» espera por ti.** El worktree de «develop» tiene 3 cambio(s) sin commitear. Cuando esté, sigo solo.");
+    assert_eq!(told[0], "«Tres mejoras» · **«Dejarlo en develop» espera por ti.** El worktree de «develop» tiene 3 cambio(s) sin commitear. Cuando esté, sigo solo.");
 }
 
 #[test]
@@ -873,7 +889,7 @@ fn without_the_target_it_stays_in_its_own_branch() {
 #[test]
 fn what_the_words_leave_out_is_asked_while_the_agents_work() {
     let mut asks = order(&["login", "ajustes"], grant(Land::Unsaid, None, true));
-    asks.ask_missing(&["develop".into(), "main".into()], 5);
+    asks.ask_missing(&["develop".into(), "main".into()], None, 5);
     assert_eq!(asks.questions().map(|(step, asked)| (step.id.as_str(), asked.asks, asked.options.join("|"))).collect::<Vec<_>>(), [
         ("check", Asks::Place, "En la nube|En este PC".to_owned()), ("land", Asks::Target, "develop|main|En una rama aparte".to_owned()),
     ]);
@@ -899,7 +915,7 @@ fn what_is_still_asked_survives_a_change() {
     let asking = |order: &Order| order.questions().map(|(_, asked)| asked.asks).collect::<Vec<_>>();
     let with = |change: Change| {
         let mut order = order(&["login", "ajustes"], grant(Land::Unsaid, None, false));
-        order.ask_missing(&["develop".into()], 5);
+        order.ask_missing(&["develop".into()], None, 5);
         assert!(order.obey(&Command::Change { change, words: "cambia eso".into() }, 9));
         asking(&order)
     };
@@ -907,6 +923,58 @@ fn what_is_still_asked_survives_a_change() {
     assert_eq!(with(Change::Build(true)), [Asks::Place, Asks::Target]);
     assert_eq!(with(Change::Add(hire("temas"))), [Asks::Place, Asks::Target]);
     assert_eq!(with(Change::Land(Land::Into("develop".into()))), [Asks::Place]);
+}
+
+/// Where they said cannot be: nobody waits for the agents to end to find that out.
+#[test]
+fn a_place_that_cannot_be_is_asked_from_the_start() {
+    let with = |place, not_there| {
+        let mut order = order(&["login"], grant(Land::Into("develop".into()), Some(place), false));
+        order.ask_missing(&[], Some(not_there), 5);
+        let (step, asked) = order.questions().next().expect("it asks");
+        assert_eq!((step.id.as_str(), asked.asks, step.state), ("check", Asks::Place, State::Asking));
+        let asked = (asked.text.clone(), asked.options.join("|"));
+        // Saying it is enough: it is not asked again.
+        assert!(order.obey(&Command::Answer { step: "check".into(), asked_ms: 5, reply: Reply::Place(Place::Cloud), words: "en la nube".into() }, 9));
+        assert_eq!((order.questions().count(), order.grant.place), (0, Some(Place::Cloud)));
+        asked
+    };
+    assert_eq!(with(Place::Here, ("este proyecto no se prueba en este PC", true)),
+        ("**No lo puedo comprobar en este PC:** este proyecto no se prueba en este PC. ¿Lo hago en la nube?".to_owned(), "En la nube|Déjalo en su rama".to_owned()));
+    assert_eq!(with(Place::Cloud, ("no hay ninguna máquina preparada", false)).1, "En la nube|Déjalo en su rama");
+}
+
+/// What the chat says of an order when it begins, and before it does when it did not understand everything.
+#[test]
+fn the_chat_says_who_does_what_and_where_it_ends() {
+    let mut order = order(&["login", "ajustes"], grant(Land::Unsaid, Some(Place::Cloud), true));
+    if let Work::Agent { wish, .. } = &mut order.steps[1].work { *wish = Wish { program: Some("codex".into()), model: Some("uno-que-nadie-conoce".into()), effort: Some("high".into()), ..Wish::default() }; }
+    order.steps[1].after = vec!["agent-1".into()];
+    order.ask_missing(&["develop".into(), "main".into()], None, 5);
+    assert_eq!(says::started(&order, "app", "Uso la nube porque hay una máquina lista."),
+        "**En marcha: Tres mejoras** · app\n1. Hacer login · lo elige Aether\n2. Hacer ajustes · Codex · uno-que-nadie-conoce · esfuerzo high, cuando termine 1\nDespués los junto, compilo y pruebo en la nube y lo dejo en la rama que me digas. Uso la nube porque hay una máquina lista.\n\n**¿En qué rama lo dejo cuando esté listo?** Los agentes ya están trabajando.\n1. develop\n2. main\n3. En una rama aparte");
+    order.grant.holds = vec![Hold::Land];
+    order.grant.land = Land::Into("develop".into());
+    assert_eq!(says::proposed(&order, "app", Some("C:/app")),
+        "**¿Parto con esto en app?** (`C:/app`)\n1. Hacer login · lo elige Aether\n2. Hacer ajustes · Codex · uno-que-nadie-conoce · esfuerzo high, cuando termine 1\nDespués los junto, compilo y pruebo en la nube y lo dejo en `develop`. Antes de dejarlo ahí espero tu sí.");
+}
+
+#[test]
+fn an_agent_of_which_only_the_effort_was_said_is_still_for_aether_to_choose() {
+    let mut order = order(&["login", "ajustes", "pagos"], grant(Land::Apart, Some(Place::Here), false));
+    if let Work::Agent { wish, .. } = &mut order.steps[0].work { *wish = Wish { effort: Some("max".into()), ..Wish::default() }; }
+    if let Work::Agent { wish, .. } = &mut order.steps[1].work { *wish = Wish { program: Some("gentle-shell".into()), profile: Some("opus-sonnet".into()), ..Wish::default() }; }
+    order.steps[2].after = vec!["agent-1".into(), "agent-2".into()];
+    assert!(says::plan(&order).starts_with("1. Hacer login · lo elige Aether · esfuerzo max\n2. Hacer ajustes · Gentle Shell · perfil opus-sonnet\n3. Hacer pagos · lo elige Aether, cuando terminen 1 y 2\n"), "{}", says::plan(&order));
+}
+
+/// What else they asked for is not done by the order, and nobody forgets it.
+#[test]
+fn what_they_wanted_afterwards_is_still_there_at_the_end() {
+    let real = real(order(&["login"], Grant { then: "el push".into(), ..grant(Land::Into("develop".into()), Some(Place::Here), false) }), |_| {});
+    drive(&real, None);
+    let text = real.borrow().news.last().unwrap().text.clone();
+    assert!(text.ends_with("No subí nada a GitHub.\nFalta lo que pediste para después: el push."), "{text}");
 }
 
 /// «Compila cuando te diga, y pregúntame antes de integrar».
@@ -917,7 +985,7 @@ fn what_they_want_to_be_asked_about_first_waits_for_their_yes() {
     let real = held(&[Hold::Check, Hold::Land]);
     assert!(!drive(&real, None));
     assert_eq!(did(&real), (0, 0));
-    assert_eq!(real.borrow().news[0].text, "**«Compilar y probar en este PC» espera tu sí.** Me pediste que te avisara antes. ¿Lo hago?");
+    assert_eq!(real.borrow().news[0].text, "«Tres mejoras» · **«Compilar y probar en este PC» espera tu sí.** Me pediste que te avisara antes. ¿Lo hago?\n1. Sí, hazlo\n2. No, déjalo en su rama");
     say(&real, Reply::GoAhead, "dale");
     drive(&real, None);
     assert_eq!((did(&real), notes(&end(&real))[3].clone()), ((1, 0), (State::Asking, "espera tu sí".into())));
@@ -948,7 +1016,7 @@ fn what_cannot_be_checked_there_asks_where() {
     let order = end(&here);
     let (step, asked) = order.questions().next().expect("it asks");
     assert_eq!((step.id.as_str(), asked.asks, asked.options.join("|")), ("check", Asks::Place, "En este PC|Déjalo en su rama".to_owned()));
-    assert!(asked.text.contains("scripts/verify.mjs") && here.borrow().news.last().unwrap().text == asked.text, "{}", asked.text);
+    assert!(asked.text.contains("scripts/verify.mjs") && here.borrow().news.last().unwrap().text.contains(&asked.text), "{}", asked.text);
     say(&here, Reply::Place(Place::Here), "en este pc");
     drive(&here, None);
     let order = end(&here);
@@ -1010,7 +1078,7 @@ fn the_cloud_is_tried_again_with_a_check_of_its_own_each_time() {
 #[test]
 fn an_old_answer_changes_nothing() {
     let mut order = order(&["login"], grant(Land::Unsaid, Some(Place::Here), false));
-    order.ask_missing(&[], 5);
+    order.ask_missing(&[], None, 5);
     let answer = |asked_ms| Command::Answer { step: "land".into(), asked_ms, reply: Reply::Branch("develop".into()), words: "develop".into() };
     assert!(!order.obey(&answer(4), 9) && order.grant.land == Land::Unsaid);
     assert!(!order.obey(&Command::Answer { step: "land".into(), asked_ms: 5, reply: Reply::Place(Place::Here), words: "aquí".into() }, 9), "nor one to something else");

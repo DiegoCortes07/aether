@@ -192,7 +192,10 @@ impl Crew {
             return Ok((chosen.program, options));
         }
         let best = chosen.top.iter().find(|pick| pick.program == chosen.program);
-        let options = best.and_then(|pick| valid(pick.model.as_deref(), pick.effort.as_deref(), pick.profile.as_deref()).ok()).unwrap_or_default();
+        let (model, effort, profile) = best.map_or((None, None, None), |pick| (pick.model.as_deref(), pick.effort.as_deref(), pick.profile.as_deref()));
+        // How hard to think is theirs to say, also of one that AETHER chose, when that one knows the level.
+        let asked = wish.effort.as_deref().and_then(|asked| valid(model, Some(asked), profile).ok());
+        let options = asked.or_else(|| valid(model, effort, profile).ok()).unwrap_or_default();
         Ok((chosen.program, options))
     }
 

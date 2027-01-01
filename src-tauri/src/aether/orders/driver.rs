@@ -385,7 +385,11 @@ fn tell_or_replace(order: &mut Order, at: usize, world: &mut dyn World, mut run:
     world.save(order)?;
     match world.tell(order, &mut run, &text) {
         Ok(()) => { put_back(order, at, &run); Ok(Next::In(AGENT_MS)) }
-        Err(Snag::Trouble { .. }) => replace(order, at, world, run),
+        Err(Snag::Trouble { said, .. }) => {
+            let text = format!("{}: {}", order.steps[at].title, says::not_taken_up(&said));
+            order.record(world.now(), text);
+            replace(order, at, world, run)
+        }
         Err(snag) => {
             (run.since_ms, run.asked) = before;
             put_back(order, at, &run);
@@ -417,7 +421,9 @@ fn hire(order: &mut Order, at: usize, world: &mut dyn World, errand: Errand) -> 
             works(order, at, &mut run);
             let who = says::who(&run);
             let title = order.steps[at].title.clone();
-            order.record(world.now(), format!("{title}: lo hace {who} en {}", run.tree.branch));
+            let asked = match &order.steps[at].work { Work::Agent { wish, .. } if errand == Errand::Task => wish.effort.clone(), _ => None };
+            let other = asked.filter(|asked| run.effort.as_ref() != Some(asked)).map(|asked| format!(", que no trabaja con esfuerzo {asked}")).unwrap_or_default();
+            order.record(world.now(), format!("{title}: lo hace {who}{other} en {}", run.tree.branch));
             Ok(Next::In(AGENT_MS))
         }
         Err(snag) => { run.phase = Phase::Refused; put_back(order, at, &run); trouble(order, at, world, snag) }

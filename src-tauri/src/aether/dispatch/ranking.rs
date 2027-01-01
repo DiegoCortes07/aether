@@ -93,7 +93,7 @@ impl Pick {
 }
 
 /// The name of `model` as the catalogue of its program, or of the one that serves it, shows it.
-fn shown(program: &str, model: &str) -> String {
+pub(crate) fn shown(program: &str, model: &str) -> String {
     let id = model.rsplit('/').next().unwrap_or(model);
     launch::engine_for(program).into_iter().chain(["claude", "openai", "agy", "deepseek"])
         .find_map(|engine| catalogue::display_name(engine, id)).unwrap_or(id).to_owned()

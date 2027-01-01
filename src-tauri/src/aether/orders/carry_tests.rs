@@ -58,8 +58,8 @@ impl World for Desk {
 }
 
 fn order(id: &str, land: Land) -> Order {
-    let hire = Hire { name: "uno".into(), title: "Hacer uno".into(), task: "Haz uno".into(), ..Default::default() };
-    let grant = Grant { words: "Lanza un agente e integra".into(), later: vec![], land, build: false, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![] };
+    let hire = Hire { title: "Hacer uno".into(), task: "Haz uno".into(), ..Default::default() };
+    let grant = Grant { words: "Lanza un agente e integra".into(), later: vec![], land, build: false, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![], then: String::new() };
     Order::new(id, None, &format!("Encargo {id}"), "C:/repo", vec![hire], grant, 1)
 }
 
@@ -144,7 +144,7 @@ fn what_the_user_writes_is_heard_while_it_waits() {
 fn it_ends_when_only_the_user_can_go_on_and_starts_again_with_their_answer() {
     let stage = stage(&[]);
     let mut uno = order("uno", Land::Unsaid);
-    uno.ask_missing(&["main".into(), "develop".into()], 1);
+    uno.ask_missing(&["main".into(), "develop".into()], None, 1);
     stage.memory.order_create(&uno, 1).unwrap();
     stage.run();
     let uno = stage.order("uno");

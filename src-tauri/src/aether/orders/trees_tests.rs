@@ -2,7 +2,7 @@
 use super::driver::{Landed, Merged, Snag};
 use super::model::{Aim, Tip, Tree};
 use super::stopped::Left;
-use super::trees::{carry, grow, head, land, left, merge, name, plant, strays};
+use super::trees::{branches, carry, grow, head, land, left, main_checkout, merge, name, plant, strays};
 use crate::aether::workspace::{Runner, SystemRunner};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -189,6 +189,19 @@ fn what_the_user_has_in_that_folder_is_theirs() {
 }
 
 /// The runner of the crate, used here only so that the trait is the real one.
+/// What the chat offers as the place where an order ends: first the ones that people work on.
+#[test]
+fn the_branches_of_a_project_are_listed_by_who_uses_them() {
+    let repo = Repo::new();
+    git(&repo.repo, &["checkout", "-b", "zeta/mia"]);
+    for name in ["aether/otra-1a2b3c", "alfa"] { git(&repo.repo, &["branch", name]); }
+    assert_eq!(branches(&SystemRunner, &repo.repo).unwrap(), ["develop", "main", "zeta/mia", "alfa", "aether/otra-1a2b3c"]);
+    let side = repo.root.join("side");
+    git(&repo.repo, &["worktree", "add", "-b", "aether/lado-4d5e6f", &side.to_string_lossy()]);
+    assert_eq!(main_checkout(&side), main_checkout(&repo.repo), "a folder of a branch is the same project");
+    assert!(branches(&SystemRunner, &repo.root).is_err());
+}
+
 #[test]
 fn git_runs_through_the_runner_of_the_crate() {
     let repo = Repo::new();

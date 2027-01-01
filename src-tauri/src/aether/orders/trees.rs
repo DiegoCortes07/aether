@@ -6,7 +6,7 @@ use super::model::{Aim, Problem, Tip, Tree};
 use super::stopped::Left;
 use crate::aether::compute::auto::delivery::{advance_branch, branch_tip, conflicted_files, git, git_with_identity, is_ancestor, Advance};
 use crate::aether::dispatch::worktree;
-use crate::aether::workspace::Runner;
+use crate::aether::workspace::{worktree_project, Runner};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +16,22 @@ const LOCK_IS_OLD: Duration = Duration::from_secs(60);
 fn local(said: impl Into<String>) -> Snag { Snag::new(Problem::Local, "", said) }
 
 fn folder(tree: &Tree) -> PathBuf { PathBuf::from(&tree.path) }
+
+/// The main checkout of the repository that `path` is a worktree of, or `path` itself.
+pub(super) fn main_checkout(path: &Path) -> PathBuf { worktree_project(path).map_or_else(|| path.to_owned(), |tree| tree.parent) }
+
+/// Every branch of the repository: first the ones that work usually ends in, then the last ones used.
+pub(super) fn branches(runner: &dyn Runner, repo: &Path) -> Result<Vec<String>, String> {
+    let list = git(runner, repo, &["for-each-ref", "--sort=-committerdate", "--format=%(if)%(HEAD)%(then)here%(else)other%(end) %(refname:lstrip=2)", "refs/heads"])?;
+    let mut branches: Vec<(u8, String)> = list.lines().filter_map(|line| {
+        // Git puts its own warnings among them.
+        let (place, name) = line.trim().split_once(' ').filter(|(place, _)| matches!(*place, "here" | "other"))?;
+        let usual = ["develop", "main", "master"].contains(&name);
+        Some((match (usual, place) { (true, _) => 0, (_, "here") => 1, _ if name.starts_with("aether/") => 3, _ => 2 }, name.to_owned()))
+    }).collect();
+    branches.sort_by_key(|(place, _)| *place);
+    Ok(branches.into_iter().map(|(_, name)| name).collect())
+}
 
 pub(super) fn planned(repo: &Path, tree: &Tree) -> worktree::Plan {
     let path = folder(tree);

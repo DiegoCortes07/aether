@@ -58,7 +58,8 @@ impl Host {
             id: id.clone(), program: program.into(), title: program.into(), cwd: cwd.into(), linked_session_id: None, started_ms: now, alive: true, exit_code: None,
             idle_ms: Some(5_000), agents: native_launch_run(&id, program, cwd, now).into_iter().collect(),
         };
-        seats.push(Seat { info, session: resume.map_or_else(|| format!("s-{id}"), str::to_owned), rows: vec!["ready".into()], times: 0 });
+        let session = resume.map_or_else(|| format!("5e5510f0-0000-4000-8000-{:012}", seats.len() + 1), str::to_owned);
+        seats.push(Seat { info, session, rows: vec!["ready".into()], times: 0 });
         id
     }
 
@@ -209,7 +210,7 @@ impl Stage {
     }
 
     fn ask(&self, id: &str, repo: &Path, agents: Vec<Hire>, land: Land) -> String {
-        let grant = Grant { words: "Lanza los agentes, integra y comprueba".into(), later: vec![], land, build: false, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![] };
+        let grant = Grant { words: "Lanza los agentes, integra y comprueba".into(), later: vec![], land, build: false, place: Some(Place::Here), unchecked: false, strays: false, holds: vec![], then: String::new() };
         self.memory.order_create(&Order::new(id, None, &format!("Encargo {id}"), &repo.to_string_lossy(), agents, grant, now_ms()), now_ms()).unwrap();
         id.to_owned()
     }
@@ -232,7 +233,7 @@ impl Stage {
     }
 }
 
-fn hire(name: &str, after: &[usize]) -> Hire { Hire { name: name.into(), title: format!("Hacer {name}"), task: format!("Crea {name}.txt"), after: after.to_vec(), ..Default::default() } }
+fn hire(name: &str, after: &[usize]) -> Hire { Hire { title: format!("Hacer {name}"), task: format!("Crea {name}.txt"), after: after.to_vec(), ..Default::default() } }
 
 fn main_branch() -> Land { Land::Into("main".into()) }
 
@@ -271,7 +272,6 @@ fn several_agents_end_joined_checked_and_in_the_branch_that_was_asked_for() {
     assert!(told[0].text.contains("main"), "{}", told[0].text);
 }
 
-#[test]
 /// Two that write the same file, and the third one that puts their work together.
 fn clash_and_are_joined(told: &Told) -> Does {
     if told.has("Crea uno.txt") { told.write("igual.txt", "de uno\n"); return makes_its_file(told); }
@@ -285,6 +285,7 @@ fn clash_and_are_joined(told: &Told) -> Does {
     told.commit("merge: both")
 }
 
+#[test]
 fn two_that_clash_are_put_together_by_another_one() {
     let stage = stage(clash_and_are_joined);
     stage.checks(&["uno.txt", "dos.txt", "igual.txt"]);
@@ -427,7 +428,6 @@ fn a_project_that_only_uses_git_here_is_never_run_here() {
     assert_eq!(git(&stage.temp.repo, &["log", "--format=%s", "main"]).matches("feat: uno").count(), 0);
 }
 
-#[test]
 /// The policy of such a project forbids its agents to integrate branches, and one of them has to join one to its own.
 #[test]
 fn whoever_joins_a_branch_there_is_told_that_it_may() {
@@ -446,6 +446,7 @@ fn whoever_joins_a_branch_there_is_told_that_it_may() {
     assert_eq!(told_so, [(true, false), (true, false), (true, true)]);
 }
 
+#[test]
 fn what_checks_an_order_is_what_its_target_says_and_not_its_agents() {
     let stage = stage(|told| {
         told.write(".aether/project.json", r#"{"verify":{"full":[{"run":"git --version"}]}}"#);
