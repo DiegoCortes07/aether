@@ -1140,6 +1140,7 @@ impl TurnState {
                 Ok(())
             }
             "item/completed" => {
+                access.closed(id);
                 if !self.native_commands.remove(id) {
                     return Err(tool_use());
                 }
@@ -1323,7 +1324,12 @@ fn process_turn_message(
                     return Err(tool_use());
                 };
                 let decision = match console_slot.approve("Codex", cmd, access.folder(), cancel) {
-                    Ok(()) => "accept",
+                    Ok(()) => {
+                        if let Some(id) = params["itemId"].as_str() {
+                            access.opened(id);
+                        }
+                        "accept"
+                    }
                     Err(_) => "decline",
                 };
                 req.idle.pulse();

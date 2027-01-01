@@ -30,5 +30,6 @@ mod words_tests;
 mod world;
 
 pub(crate) use model::{Command, Order, Status, Telling};
+pub(in crate::aether) use words::asked;
 #[cfg(test)]
 pub(crate) use model::{Asks, Grant, Hire, Job, Land, Place, Reply};

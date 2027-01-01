@@ -1,0 +1,99 @@
+//! A request that runs out of steps while it still finds something goes on by itself, three stretches at the most.
+use super::ask_user::Chat;
+use super::*;
+
+const ORDER: &str = "Prepara un resumen del menú nuevo";
+
+fn rig_of(access: crate::aether::HostAccess) -> Rig {
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = access;
+    r.aether.attach();
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    for n in 1..=2 * crate::aether::MAX_STEPS { std::fs::write(r.folder.join(format!("parte-{n}.md")), format!("TEXTO_{n} de la guía\n")).unwrap(); }
+    r
+}
+
+fn run(r: &Rig, script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Arc<Chat> {
+    let chat = Chat::new(script);
+    let runner = chat.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    chat
+}
+
+fn part(folder: &str, n: usize) -> Value { json!({"folder": folder, "path": format!("parte-{n}.md")}) }
+fn out_of_steps() -> Result<NativeAnswer, AssistantError> { Err(AssistantError::new("max_turns", "demasiados pasos")) }
+
+fn progress(r: &Rig) -> Vec<String> {
+    r.events().into_iter().filter_map(|e| match e { AetherEvent::Say { text, is_final: false } if text.contains("límite de pasos") => Some(text), _ => None }).collect()
+}
+
+#[test]
+fn a_request_that_still_finds_something_has_three_stretches_before_it_asks() {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    let folder = r.folder();
+    let chat = run(&r, move |turn, mcp| {
+        let (text, failed) = mcp.call("read_file", part(&folder, turn));
+        assert!(!failed && text.contains(&format!("TEXTO_{turn}")), "{text}");
+        out_of_steps()
+    });
+    let reply = r.aether.say(ORDER).unwrap().reply;
+    let turns = chat.turns();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[2].1.contains("TEXTO_1") && turns[2].1.contains("TEXTO_2"), "each one starts from what the others found: {}", turns[2].1);
+    assert_eq!(progress(&r), ["Llegué al límite de pasos de este tramo y sigo (2 de 3).", "Llegué al límite de pasos de este tramo y sigo (3 de 3)."]);
+    assert!(reply.starts_with("Llegué al límite de pasos antes de concluir."), "{reply}");
+    assert_eq!(reply.matches("¿Quieres que continúe?").count(), 1, "{reply}");
+}
+
+#[test]
+fn a_later_stretch_gives_the_answer_and_keeps_the_groups_that_were_turned_on() {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    let folder = r.folder();
+    let chat = run(&r, move |turn, mcp| {
+        if turn == 2 {
+            assert!(mcp.names().iter().any(|n| n == "hidden_agents"));
+            return answer("La guía tiene una sola parte.");
+        }
+        assert!(!mcp.call("more_tools", json!({"group": "ocultos"})).1);
+        assert!(!mcp.call("read_file", part(&folder, 1)).1);
+        out_of_steps()
+    });
+    assert_eq!(r.aether.say(ORDER).unwrap().reply.lines().next(), Some("La guía tiene una sola parte."));
+    assert_eq!(chat.turns().len(), 2);
+}
+
+#[test]
+fn a_stretch_that_ended_well_goes_on_in_the_same_session_of_the_provider() {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    let folder = r.folder();
+    let chat = run(&r, move |turn, mcp| {
+        if turn == 2 { return answer("Esto es lo que dicen todas."); }
+        let last = (1..=2 * crate::aether::MAX_STEPS).find(|n| mcp.call("read_file", part(&folder, *n)).0.contains("No more tools"));
+        assert!(last.is_some(), "the calls of a turn have a limit");
+        answer("Leí casi todas las partes.")
+    });
+    let reply = r.aether.say(ORDER).unwrap().reply;
+    assert!(reply.starts_with("Esto es lo que dicen todas.") && !reply.contains("¿Quieres que continúe?"), "{reply}");
+    let turns = chat.turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].0, Some(uuid::Uuid::from_u128(9).to_string()));
+    assert!(turns[1].1.contains("Leí casi todas las partes."), "{}", turns[1].1);
+}
+
+#[test]
+fn without_anything_new_or_in_the_supervised_chat_the_first_limit_asks() {
+    let r = rig_of(crate::aether::HostAccess::Interactive);
+    let chat = run(&r, |_, _| out_of_steps());
+    r.aether.say(ORDER).unwrap();
+    assert_eq!((chat.turns().len(), progress(&r).len()), (1, 0));
+
+    let r = rig_of(crate::aether::HostAccess::Chat);
+    let folder = r.folder();
+    let chat = run(&r, move |turn, mcp| { mcp.call("read_file", part(&folder, turn)); out_of_steps() });
+    let reply = r.aether.say(ORDER).unwrap().reply;
+    assert_eq!(chat.turns().len(), 1);
+    assert!(reply.contains("¿Quieres que continúe?"), "{reply}");
+}

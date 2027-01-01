@@ -1,0 +1,158 @@
+//! `more_tools`: the groups of tools a turn does not list, and the way to them. The list of a turn is cut by the words of
+//! the request, and no list of words foresees every way of asking: the model names what it needs instead of answering that
+//! it has no tool for it. It gives no permission: a call for one of them goes through the same gate as any other.
+use super::super::{backlog, cloud_guide, github_ci, investigation_intent, live_test_tools, native_tools, refusal::Because, resume, Aether};
+use super::TurnTools;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+pub(crate) const NAME: &str = "more_tools";
+
+pub(super) struct Group {
+    name: &'static str,
+    /// What it is for, in one line.
+    about: &'static str,
+    /// Its tools in the base catalog, which a turn lists only when its subsystem is at work. The others come with their guide.
+    base: &'static [&'static str],
+}
+
+/// The order and the words are part of the schema the providers cache: they never depend on the turn.
+static GROUPS: [Group; 9] = [
+    Group { name: "integracion", about: "integrar las ramas y los worktrees de los agentes, resolver sus conflictos y programar integraciones",
+        base: &["worktrees_integrate_plan", "worktrees_integrate_apply", "resolve_worktree_conflicts", "integrate_agent_projects",
+            "agent_integration_status", "schedule_worktree_integration", "list_scheduled_integrations", "cancel_scheduled_integration"] },
+    Group { name: "misiones", about: "preguntar al agente de una misión, ver lo que dejó pendiente y pasar su trabajo", base: &["ask_mission_agent", "mission_followups", "mission_handoff"] },
+    Group { name: "ocultos", about: "ver los agentes ocultos y volver a mostrarlos", base: &["unhide_agent", "hidden_agents"] },
+    Group { name: "sesiones", about: "reanudar en una terminal una sesión de agente ya guardada", base: &[] },
+    Group { name: "cadenas", about: "encadenar misiones, una tras otra", base: &[] },
+    Group { name: "mesa", about: "dejar agentes trabajando solos por rondas, con límites", base: &[] },
+    Group { name: "pruebas", about: "proponer una prueba en vivo de una pantalla o una web local", base: &[] },
+    Group { name: "github", about: "leer los PR, sus revisiones y los fallos de CI", base: &[] },
+    Group { name: "nube", about: "las máquinas virtuales del usuario y la integración en la nube", base: &[] },
+];
+
+/// The groups the model turned on. They last for every step of one request.
+#[derive(Default)]
+pub(super) struct TurnedOn {
+    groups: Mutex<Vec<&'static Group>>,
+    /// The provider was not told yet that its list grew.
+    pub(super) news: AtomicBool,
+}
+
+impl TurnedOn {
+    fn all(&self) -> Vec<&'static Group> { self.groups.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+
+    fn add(&self, group: &'static Group) {
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        if groups.iter().any(|on| on.name == group.name) { return; }
+        groups.push(group);
+        self.news.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(super) fn schema() -> Value {
+    let names: Vec<&str> = GROUPS.iter().map(|group| group.name).collect();
+    json!({
+        "name": NAME,
+        "description": format!("Las herramientas que este turno no muestra, por grupos ({}). Úsala antes de decir que no tienes una herramienta. Sin argumentos nombra los grupos ocultos; con «group» enciende uno para el resto del turno y te da sus parámetros; con «call» ejecuta una de ellas si tu lista no la muestra. No da permisos: cada llamada conserva sus confirmaciones.", names.join(", ")),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group": {"type": "string", "enum": names, "description": "El grupo que enciendes"},
+                "call": {
+                    "type": "object", "description": "Una llamada a otra herramienta de Aether: se trata igual que si la hicieras directamente",
+                    "properties": {
+                        "tool": {"type": "string", "description": "Su nombre exacto"},
+                        "args": {"type": "object", "description": "Sus argumentos, como los pide esa herramienta",
+                            "properties": {"_opaque": {"type": "string", "description": "Opaque object; pass exact fields verbatim"}}},
+                    },
+                    "required": ["tool"],
+                },
+            },
+        },
+        "annotations": {"readOnlyHint": true},
+    })
+}
+
+/// The call that comes inside one of `more_tools`. It takes its place before anything looks at it: the budget, the questions
+/// that wait, the guards and the gate see only the tool it names.
+pub(super) fn inner(name: &str, args: &Value) -> Option<(String, Value)> {
+    if name != NAME { return None; }
+    let call = args.get("call")?;
+    let tool = call["tool"].as_str().map(str::trim).filter(|tool| !tool.is_empty() && *tool != NAME)?;
+    let args = match call.get("args") { None | Some(Value::Null) => json!({}), Some(args @ Value::Object(_)) => args.clone(), Some(_) => return None };
+    Some((tool.to_owned(), args))
+}
+
+impl Group {
+    /// The section a turn carries when its words name this group.
+    fn guide(&self, aether: &Aether) -> String {
+        match self.name {
+            "sesiones" => aether.resume_prompt(resume::TOOL).to_owned(),
+            "cadenas" => aether.pipeline_prompt("pipeline_").to_owned(),
+            "mesa" => aether.workbench_prompt("workbench_").to_owned(),
+            "pruebas" => live_test_tools::prompt_for(live_test_tools::PLAN_TOOL).to_owned(),
+            "github" => github_ci::prompt_for("pr").to_owned(),
+            "nube" => cloud_guide::prompt_for("cloud_integration").to_owned() + aether.cloud_machine_prompt("vm"),
+            _ => String::new(),
+        }
+    }
+
+    /// Its tools, as the gate of this turn leaves them.
+    fn tools(&self, aether: &Aether, read_only: bool, gate: &backlog::OwnedToolGate) -> Vec<Value> {
+        let guide = self.guide(aether);
+        let named: Vec<&str> = self.base.iter().copied()
+            .chain(guide.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool))).collect();
+        let mut tools = native_tools::turn_tools_for(read_only, &guide);
+        tools.retain(|tool| tool["name"].as_str().is_some_and(|name| named.contains(&name) && gate.advertises(name)));
+        tools
+    }
+}
+
+fn names(tools: &[Value]) -> Vec<&str> { tools.iter().filter_map(|tool| tool["name"].as_str()).collect() }
+
+impl TurnTools {
+    /// What the model turned on goes after everything else: the list it already had stays the same.
+    pub(super) fn add_turned_on(&self, tools: &mut Vec<Value>, read_only: bool) {
+        for group in self.more.all() {
+            for tool in group.tools(&self.aether, read_only, &self.gate) {
+                if !tools.iter().any(|listed| listed["name"] == tool["name"]) { tools.push(tool); }
+            }
+        }
+    }
+
+    /// `more_tools` without a call it can make.
+    pub(super) fn more_tools(&self, args: &Value) -> (String, bool) {
+        let refused = |because: Because, why: &str| (format!("refused: {}", because.says(why)), true);
+        if self.delegation_only.is_some() { return refused(Because::State, "more_tools no se usa en este paso: termina con lo que tienes."); }
+        if args.get("call").is_some_and(|call| !call.is_null()) {
+            return refused(Because::Arguments, "«call» lleva {\"tool\":\"nombre exacto\",\"args\":{…}}, con una herramienta que no sea more_tools.");
+        }
+        let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
+        let listed = self.listing(read_only);
+        let hidden: Vec<(&Group, Vec<Value>)> = GROUPS.iter().map(|group| (group, group.tools(&self.aether, read_only, &self.gate)))
+            .filter(|(_, tools)| names(tools).iter().any(|name| !names(&listed).contains(name))).collect();
+        let wanted = investigation_intent::fold(args["group"].as_str().unwrap_or_default().trim());
+        if wanted.is_empty() {
+            if hidden.is_empty() { return ("Este turno ya muestra todos los grupos.".into(), false); }
+            let lines: Vec<String> = hidden.iter().map(|(group, tools)| format!("- {}: {} ({})", group.name, group.about, names(tools).join(", "))).collect();
+            return (format!("Grupos ocultos en este turno:\n{}\nEnciende uno con more_tools {{\"group\":\"nombre\"}}.", lines.join("\n")), false);
+        }
+        let Some(group) = GROUPS.iter().find(|group| group.name == wanted) else {
+            let all: Vec<&str> = GROUPS.iter().map(|group| group.name).collect();
+            return refused(Because::Arguments, &format!("no hay un grupo «{}». Los que hay: {}.", super::super::clean(&wanted, 40), all.join(", ")));
+        };
+        let tools = group.tools(&self.aether, read_only, &self.gate);
+        if tools.is_empty() { return refused(Because::State, &format!("en este turno no se puede usar nada del grupo «{}»: solo admite lecturas.", group.name)); }
+        self.more.add(group);
+        let list = names(&tools).join(", ");
+        // A provider that does not read its list again still has to learn what to call, and how.
+        let schemas = native_tools::compact_tool_reference(&tools);
+        let schemas = schemas.trim_start_matches('\n').split_once('\n').map_or("", |(_, body)| body);
+        let prose = native_tools::strip_catalog_lines(&group.guide(&self.aether));
+        self.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes.push(format!("tool: {NAME} -> «{}»: {list}\n", group.name));
+        let text = format!("Grupo «{}» encendido para el resto del turno: {list}.\n{}\nParámetros (* obligatorios):\n{schemas}Si tu lista no las muestra, llama a more_tools {{\"call\":{{\"tool\":\"nombre\",\"args\":{{…}}}}}}. Conservan sus permisos y confirmaciones.", group.name, prose.trim());
+        (text, false)
+    }
+}

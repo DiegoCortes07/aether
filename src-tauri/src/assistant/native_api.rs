@@ -35,6 +35,25 @@ type Result<T> = std::result::Result<T, AssistantError>;
 const BRIDGE_CONNECT: Duration = Duration::from_secs(5);
 /// How often a run looks at the cancel flag and the clock while the model streams.
 const WATCH_EVERY: Duration = Duration::from_millis(25);
+/// How many answers in a row may ask only for tools that are not listed: each gets the near names, and the next one ends the run.
+const STRAY_ROUNDS: u32 = 3;
+
+/// What a call for a tool that is not in the list gets. Nothing of it reaches the host.
+fn not_listed(name: &str, names: &HashSet<String>) -> ToolResult {
+    let mut listed: Vec<String> = names.iter().cloned().collect();
+    listed.sort_unstable();
+    let near = crate::aether::suggest_known_tools(name, &listed);
+    let near = if near.is_empty() { String::new() } else { format!(" ¿Querías decir {}?", near.join(" o ")) };
+    let more = if names.contains(crate::aether::native_turn::MORE_TOOLS) { ", o busca su grupo con more_tools" } else { "" };
+    let why = crate::aether::refusal::Because::NoTool.says(&format!("«{name}» no está entre las herramientas de este turno.{near} Usa un nombre exacto de tu lista{more}."));
+    ToolResult { text: format!("refused: {why}"), is_error: true, images: Vec::new() }
+}
+
+/// A name every provider takes back in the history of the run. Any other one cannot be answered.
+fn plain_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// What the model reads when its arguments were not a JSON object: nothing was called.
 const BAD_ARGUMENTS: &str = "los argumentos de la llamada no son un objeto JSON válido: no se ejecutó. Repite la llamada con argumentos válidos.";
 
@@ -763,7 +782,7 @@ impl NativeRunner for ApiNativeRunner {
         };
         idle.renew();
         let mut messages = Vec::new();
-        let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
+        let (mut total, mut reported, mut tool_turns, mut stray_rounds) = (Usage::default(), None, 0u32, 0u32);
         let mut preserved_text = String::new();
         let mut text_only = false;
         let mut cached_tools: Option<(Vec<Value>, HashSet<String>)> = None;
@@ -830,7 +849,10 @@ impl NativeRunner for ApiNativeRunner {
                 return Ok(NativeAnswer { text, model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
             }
             // Enforce the text-only continuation locally even if the provider ignores tool_choice.
-            if text_only || reply.calls.iter().any(|call| !names.contains(&call.name)) { return Err(wire.fail("tool_use")); }
+            let unlisted = |call: &ToolCall| !names.contains(&call.name);
+            if text_only || reply.calls.iter().any(|call| unlisted(call) && !plain_name(&call.name)) { return Err(wire.fail("tool_use")); }
+            stray_rounds = if reply.calls.iter().all(unlisted) { stray_rounds + 1 } else { 0 };
+            if stray_rounds > STRAY_ROUNDS { return Err(wire.fail("tool_use")); }
             if reply.calls.iter().all(|call| crate::aether::native_turn::is_presentation_tool(&call.name)) {
                 let text = reply.text.trim();
                 if !text.is_empty() { preserved_text = text.to_owned(); }
@@ -843,13 +865,13 @@ impl NativeRunner for ApiNativeRunner {
             let mut results = Vec::new();
             let allow_images = mcp_rpc::supports_screenshot(wire.engine(), model);
             // The whole message is here: a call that asks the user waits for the ones behind it, which queue after its question.
-            req.idle.message.complete(reply.calls.iter().filter(|call| call.args.is_some()).count());
+            req.idle.message.complete(reply.calls.iter().filter(|call| call.args.is_some() && !unlisted(call)).count());
             let mut i = 0;
             while i < reply.calls.len() {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;
                 idle.renew();
-                let is_ro = |c: &ToolCall| c.args.is_some() && crate::aether::READ_ONLY_TOOLS.contains(&c.name.as_str());
+                let is_ro = |c: &ToolCall| c.args.is_some() && !unlisted(c) && crate::aether::READ_ONLY_TOOLS.contains(&c.name.as_str());
                 if is_ro(&reply.calls[i]) {
                     let mut end = i + 1;
                     while end < reply.calls.len() && is_ro(&reply.calls[end]) { end += 1; }
@@ -869,6 +891,7 @@ impl NativeRunner for ApiNativeRunner {
                 }
                 let call = &reply.calls[i];
                 let result = match &call.args {
+                    _ if unlisted(call) => Ok(not_listed(&call.name, names)),
                     Some(args) => {
                         let out = transport.call(&call.name, args.clone(), allow_images);
                         ran_tool_rpc = true;

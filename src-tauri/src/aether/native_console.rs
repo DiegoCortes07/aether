@@ -1,7 +1,9 @@
 //! Native tools are available alongside Aether tools in a scoped interactive turn.
 //! Provider permission requests stay in the chat while the original turn is running.
 //! No approvals, paths, or provider cursors are restored in another conversation.
+use super::refusal::{self, Because};
 use super::{operation, Aether, Call, ConsoleMessage, MAX_PHRASE};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const EXPIRED: &str = "Este permiso ya no es válido. No se autorizó nada.";
 const DECISION_LIMIT: Duration = Duration::from_secs(180);
+/// How long one approved command of the provider's terminal holds the turn's clock, counted from its approval.
+pub(super) const COMMAND_LIMIT: Duration = Duration::from_secs(600);
 
 #[derive(PartialEq, Eq)]
 struct Identity {
@@ -212,7 +216,7 @@ impl Aether {
         let chat = Arc::downgrade(&self.engine()?);
         *self.native_console.permissions.lock().unwrap() = Slot { active: Some(grant.clone()), pending: None };
         Some(Arc::new(Access {
-            folder: grant.folder.clone(), scope: Some((chat, grant)), used: AtomicBool::new(false),
+            folder: grant.folder.clone(), scope: Some((chat, grant)), used: AtomicBool::new(false), terminal: Mutex::default(),
             #[cfg(test)] fixture_answer: false,
         }))
     }
@@ -222,13 +226,52 @@ pub(crate) struct Access {
     folder: PathBuf,
     scope: Option<(Weak<Aether>, Arc<Grant>)>,
     used: AtomicBool,
+    terminal: Mutex<Terminal>,
     #[cfg(test)] fixture_answer: bool,
+}
+
+/// What the provider does in the terminal it was lent, as its runner tells it.
+#[derive(Default)]
+struct Terminal {
+    /// The approved commands that did not end, by the provider's own call id.
+    open: HashMap<String, Instant>,
+    /// The last refusal the provider has no field for: the model reads it with the next result of Aether.
+    refused: Option<String>,
+    /// A command ran since somebody last asked.
+    ran: bool,
+    /// A command ran in this turn.
+    worked: bool,
 }
 
 impl Access {
     pub(crate) fn folder(&self) -> &Path { &self.folder }
     pub(crate) fn mark_used(&self) { self.used.store(true, Ordering::Release); }
     pub(crate) fn used(&self) -> bool { self.used.load(Ordering::Acquire) }
+
+    fn terminal(&self) -> std::sync::MutexGuard<'_, Terminal> { self.terminal.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// The provider was told to run the command of `id`: until `closed`, its silence is the command's.
+    pub(crate) fn opened(&self, id: &str) {
+        let mut terminal = self.terminal();
+        (terminal.ran, terminal.worked) = (true, true);
+        terminal.open.insert(id.to_owned(), Instant::now());
+    }
+
+    pub(crate) fn closed(&self, id: &str) {
+        let mut terminal = self.terminal();
+        if terminal.open.remove(id).is_some() { terminal.ran = true; }
+    }
+
+    /// Whether an approved command is still open, and not for longer than `limit`.
+    pub(super) fn running(&self, limit: Duration) -> bool { self.terminal().open.values().any(|since| since.elapsed() < limit) }
+
+    pub(crate) fn take_refusal(&self) -> Option<String> { self.terminal().refused.take() }
+
+    /// Whether a command ran there in this turn.
+    pub(crate) fn worked(&self) -> bool { self.terminal().worked }
+
+    /// Whether a command ran there since the last time this was asked.
+    pub(super) fn take_ran(&self) -> bool { std::mem::take(&mut self.terminal().ran) }
 
     /// Native provider receipts are scoped to this live chat grant. The command itself is
     /// reduced to the shared allowlisted label before it reaches the activity stream.
@@ -262,7 +305,7 @@ impl Access {
 
     #[cfg(test)]
     pub(crate) fn fixture(folder: PathBuf, allow: bool) -> Arc<Self> {
-        Arc::new(Self { folder, scope: None, used: AtomicBool::new(false), fixture_answer: allow })
+        Arc::new(Self { folder, scope: None, used: AtomicBool::new(false), terminal: Mutex::default(), fixture_answer: allow })
     }
 
     /// No callback means there is nothing to approve. Accept only existing
@@ -282,8 +325,15 @@ impl Access {
 
     /// Synchronous by design: the provider retains its own call ID and resumes
     /// the same tool invocation after this answer. A busy turn must not call say().
+    /// A refusal is for the model: its kind first, and it does not end the turn.
     pub(crate) fn approve(&self, tool: &str, exact_command: &str, cwd: &Path, cancel: &AtomicBool) -> Result<(), String> {
         self.mark_used();
+        let answer = self.decide(tool, exact_command, cwd, cancel).map_err(|why| refusal::of_kind(Because::State, &why));
+        self.terminal().refused = answer.as_ref().err().cloned();
+        answer
+    }
+
+    fn decide(&self, tool: &str, exact_command: &str, cwd: &Path, cancel: &AtomicBool) -> Result<(), String> {
         if cancel.load(Ordering::SeqCst) || cwd != self.folder { return Err(EXPIRED.into()); }
         #[cfg(test)]
         if self.scope.is_none() { return if self.fixture_answer { Ok(()) } else { Err(EXPIRED.into()) }; }
@@ -304,9 +354,9 @@ impl Access {
         // dedicated Aether tools; other host types retain the supervised flow.
         if chat.direct_chat() {
             if !chat.requested_action() || operation::terminal_control(exact_command) {
-                return Err("La consola no puede eliminar ni controlar terminales. Usa las herramientas dedicadas de Aether dentro de una petición activa.".into());
+                return Err(Because::Safety.says("La consola no puede eliminar ni controlar terminales. Usa las herramientas dedicadas de Aether dentro de una petición activa."));
             }
-            chat.check_native_build(exact_command)?;
+            chat.check_native_build(exact_command).map_err(|why| refusal::of_kind(Because::Safety, &why))?;
             grant.validate(&chat)?;
             if !self.active() || cancel.load(Ordering::SeqCst) || chat.stop.load(Ordering::SeqCst) {
                 return Err(EXPIRED.into());
@@ -349,7 +399,7 @@ impl Access {
         chat.native_console.clear_pending(&id);
         if !allowed {
             grant.audit(&chat, "command", Some(false))?;
-            return Err("Comando rechazado, cancelado o vencido.".into());
+            return Err(Because::Permission.says("Comando rechazado, cancelado o vencido."));
         }
         if !self.active() || cancel.load(Ordering::SeqCst) || Instant::now() >= until
             || chat.question_expires().is_some() || grant.owner != Identity::current(&chat)? { return Err(EXPIRED.into()); }

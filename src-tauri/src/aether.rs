@@ -657,7 +657,7 @@ mod processes;
 mod operation;
 mod operation_host;
 mod request_policy;
-mod refusal;
+pub(crate) mod refusal;
 pub(crate) mod orders;
 mod promises;
 mod waits;
@@ -4089,6 +4089,7 @@ impl Aether {
         };
         if let (Some((ran, expired, confirmed)), Some(backlog)) = (resolved, backlog) {
             if confirmed_now && !ran && !expired { backlog.asking_failed(self, &reply); }
+            if ran { backlog.asking_ran(self); }
             let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, expired, yes: confirmed_now && !expired && !voice, evidence, confirmed, user_limit, history, session_id, engine, save_transcript };
             return Some(close(self.resume_backlog(backlog, resume)));
         }
@@ -5302,6 +5303,7 @@ impl Aether {
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
                         reads.record_plain(call, stamp, &text);
+                        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ") { failed_git.acted_by(call); }
                         failed_git.record(call, &text);
                         missing_sessions.record(call, &text);
                         page_brake.record(call, &text);
@@ -5502,9 +5504,9 @@ impl Aether {
         // that permits only delegation after a failed verification.
         if delegation_only.is_none() {
             if matches!(call.tool.as_str(), operation::TOOL | processes::TOOL | "edit_file" | "write_file" | "run_command")
-                && processes::requires_agent(confirmation_input) {
+                && self.awaits_agent(confirmation_input) {
                 return self.refuse_before_dispatch(&call.tool,
-                    "Este encargo pide un agente o una misión amplia. Usa dispatch_mission o start_agent con la tarea original y sus permisos, no un comando local.");
+                    &refusal::Because::State.says("El usuario pidió un agente para esto y todavía no hay ninguno. Lánzalo con dispatch_mission o start_agent, con la tarea original y sus permisos; no lo hagas tú en su lugar."));
             }
             let launch = matches!(call.tool.as_str(),
                 "recommend_agent" | "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start");
@@ -9010,7 +9012,7 @@ fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hi
     }
 }
 
-fn suggest_known_tools(raw: &str, catalog: &[String]) -> Vec<String> {
+pub(crate) fn suggest_known_tools(raw: &str, catalog: &[String]) -> Vec<String> {
     if raw.len() > 128 {
         return Vec::new();
     }

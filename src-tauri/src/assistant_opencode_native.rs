@@ -507,6 +507,7 @@ impl<'a> Turn<'a> {
             Some("completed" | "failed" | "error" | "cancelled") if call.state == ShellState::Running || call.state == ShellState::Denied => {
                 let status = update["status"].as_str().unwrap_or("");
                 call.state = ShellState::Finished;
+                if let Some(access) = self.console_slot.current() { access.closed(id); }
                 self.in_flight.remove(id);
                 if self.in_flight.is_empty() { self.batch_open = false; }
                 drop(calls);
@@ -681,6 +682,7 @@ impl<'a> Acp<'a> {
                 if pending.state == ShellState::Prepared { pending.state = if approved { ShellState::Approved } else { ShellState::Denied }; }
                 else { return Err(tool_use("shell", "permission")); }
             }
+            if approved { access.opened(id); }
         }
         let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": {"outcome": "selected", "optionId": option_id}}});
         self.child.write_line(reply.to_string().as_bytes()).map_err(|_| disconnected())

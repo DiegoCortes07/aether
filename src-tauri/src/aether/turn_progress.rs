@@ -416,6 +416,9 @@ pub(super) struct Progress {
     recent: Vec<(u64, u64)>,
     warned: Option<u64>,
     pub(super) closing: Option<Brake>,
+    /// What the calls brought, and how many were made since the last one that brought something new.
+    found: std::collections::HashSet<(u64, u64)>,
+    stale: usize,
 }
 
 fn fingerprint(value: impl std::hash::Hash) -> u64 {
@@ -434,7 +437,13 @@ pub(super) fn outcome_fingerprint(text: &str, failed: bool) -> u64 {
     if failed || text.starts_with("refused: ") || text.starts_with("not run:") { 0 } else { fingerprint(text) }
 }
 
+/// How many calls a cycle is looked for in, and how many without anything new leave a turn without fresh evidence.
+const WINDOW: usize = 12;
+
 impl Progress {
+    /// Whether the last calls still brought something.
+    pub(super) fn fresh(&self) -> bool { !self.found.is_empty() && self.stale < WINDOW }
+
     /// Warn first. Only trying to start the same cycle again suppresses
     /// dispatch; a different approach is allowed and gets a fresh window.
     pub(super) fn allow(&mut self, next: u64) -> bool {
@@ -451,7 +460,8 @@ impl Progress {
 
     pub(super) fn observe_fingerprint(&mut self, action: u64, outcome: u64) -> bool {
         self.warned = None;
-        if self.recent.len() == 12 { self.recent.remove(0); }
+        self.stale = if outcome != 0 && self.found.insert((action, outcome)) { 0 } else { self.stale + 1 };
+        if self.recent.len() == WINDOW { self.recent.remove(0); }
         self.recent.push((action, outcome));
         let n = self.recent.len();
         for period in 1..=n / 3 {

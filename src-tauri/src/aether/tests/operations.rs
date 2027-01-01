@@ -231,7 +231,7 @@ fn mandatory_delegation_cannot_be_replaced_by_a_direct_operation() {
     let r = rig(&[], AutonomySettings { enabled: true, edits: true, ..none() });
     save_root(&r, &repo.root);
     r.aether.bind_conversation("delegate");
-    for request in ["Crea un agente para comprobar la versión", "Implementa un sistema completo desde cero"] {
+    for request in ["Crea un agente para comprobar la versión", "Lanza tres agentes para comprobar la versión"] {
         for (tool, command) in [("run_operation", "echo not-delegation"), ("project_process", "git switch main"), ("run_command", "cargo check")] {
             let call = Call { tool: tool.into(), args: serde_json::json!({"folder":repo.repo, "command":command}) };
             let outcome = r.aether.dispatch_call(&call, request, None, None, 4000, None);
@@ -239,6 +239,31 @@ fn mandatory_delegation_cannot_be_replaced_by_a_direct_operation() {
             assert!(r.aether.question_expires().is_none());
         }
     }
+}
+
+#[test]
+fn words_that_ask_for_an_agent_only_close_doing_its_work_by_hand() {
+    let repo = temp_repo();
+    let r = interactive(&[]);
+    save_root(&r, &repo.root);
+    let run = |request: &str| {
+        let call = Call { tool: "run_operation".into(), args: serde_json::json!({"folder":repo.repo, "command":"echo por-pasos", "purpose":"Comprobar"}) };
+        match r.aether.dispatch_call(&call, request, None, None, 4000, None) { ToolOutcome::Result(text) => text, ToolOutcome::Ask(text) => text }
+    };
+    let only = "Lanza tres agentes para revisar el menú";
+    let refused = run(only);
+    assert!(refused.starts_with("refused: [state] ") && refused.contains("dispatch_mission o start_agent"), "{refused}");
+    // The other steps of the order are not the agents', and how much is asked says nothing of who does it.
+    for request in ["Lanza tres agentes para revisar el menú y luego ejecuta la comprobación", "Implementa un sistema completo desde cero"] {
+        let out = run(request);
+        assert!(!out.contains("dispatch_mission"), "{request}: {out}");
+    }
+    // Once the work is with an agent, the rest is open.
+    let launch = Call { tool: "start_agent".into(), args: serde_json::json!({"program":"claude"}) };
+    r.aether.track_launch(&launch, &ToolOutcome::Result("refused: sin permiso".into()), unlaunched::Origin::Turn);
+    assert!(run(only).contains("dispatch_mission"), "a refused launch gives it to nobody");
+    r.aether.track_launch(&launch, &ToolOutcome::Result("ok".into()), unlaunched::Origin::Turn);
+    assert!(!run(only).contains("dispatch_mission"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! A routing hint and a backstop against opening a coding agent for a simple operation.
 //! This never authorizes, rewrites, or executes a command. The chosen tool still has all its own gates.
-use crate::aether::investigation_intent;
+use crate::aether::{backlog, investigation_intent, orders, several};
 use super::command::Recipe;
 
 pub(in crate::aether) const NUDGE: &str = "[AETHER: Do not offer or start an agent for this routine request. Use this chat's guarded tools now: read_file/search or git for local inspection, run_operation for one general command, project_process for a server or local build, cloud_machine for a VM build, and publish_branches for pushing. Ask only for a genuinely missing fact.]\n";
@@ -22,8 +22,26 @@ pub(in crate::aether) fn delegate_on_failure(request: &str) -> bool {
         .any(|prefix| folded.split_once(prefix).is_some_and(|(_, next)| requires_agent(next)))
 }
 
-/// Positive, unambiguous user direction to create/use an agent or mission, or
-/// to hand off clearly extensive development. Questions and mentions are not directions.
+/// A request for agents and for nothing else: until one is launched, doing it by hand takes their place. With another step
+/// of its own («…y luego compila») the local tools stay open, for that step is not the agents'.
+pub(in crate::aether) fn only_for_agents(request: &str) -> bool {
+    if !requires_agent(request) || orders::asked(request, &[]).is_some_and(|asked| asked.whole) { return false; }
+    // The lines of a list under it are their tasks.
+    let item = |line: &str| line.trim_start().starts_with(['-', '*', '•']) || line.trim_start().split_once(['.', ')']).is_some_and(|(n, _)| !n.is_empty() && n.len() < 3 && n.bytes().all(|c| c.is_ascii_digit()));
+    let own = request.lines().filter(|line| !item(line)).collect::<Vec<_>>().join("\n");
+    // «…y luego compile» is still what the agent does.
+    const ORDERS: [&str; 24] = ["compila", "recompila", "sube", "instala", "levanta", "configura", "prueba", "valida", "testea", "commitea", "comitea", "guarda",
+        "limpia", "formatea", "renombra", "mueve", "copia", "agrega", "anade", "implementa", "build", "compile", "install", "commit"];
+    !backlog::decompose_request(&own).iter().skip(1).any(|step| {
+        let text = investigation_intent::fold(&step.text);
+        let first = text.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or_default();
+        step.kind != backlog::StepKind::Reply && (ORDERS.contains(&first) || backlog::asks_something(&step.text))
+            && !requires_agent(&step.text) && several::asks(&step.text).is_empty()
+    })
+}
+
+/// Positive, unambiguous user direction to create/use an agent or mission. Questions and mentions are not directions, and
+/// neither is the size of what is asked.
 pub(in crate::aether) fn requires_agent(request: &str) -> bool {
     // Only inspect a direction at the start. Its payload can be long, quoted or contain
     // negatives ("crea un agente para ver por qué no funciona") without negating the verb.
@@ -33,7 +51,6 @@ pub(in crate::aether) fn requires_agent(request: &str) -> bool {
     let words = text.split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty()).collect::<Vec<_>>();
     if words.is_empty() { return false; }
-    let joined = words.join(" ");
     let mut task = words.as_slice();
     loop {
         task = match task {
@@ -53,7 +70,11 @@ pub(in crate::aether) fn requires_agent(request: &str) -> bool {
         | "abre" | "open" | "create" | "start" | "launch" | "dispatch" | "delegate" | "spawn"))
         && task[1..].iter().find(|word| !matches!(**word,
             "a" | "an" | "un" | "una" | "el" | "la" | "otro" | "otra" | "nuevo" | "nueva" | "new" | "another" | "the" | "al"
-            | "en" | "con" | "with" | "to" | "este" | "esto" | "this"))
+            | "en" | "con" | "with" | "to" | "este" | "esto" | "this"
+            | "dos" | "tres" | "cuatro" | "cinco" | "seis" | "siete" | "ocho" | "nueve" | "diez" | "once" | "doce"
+            | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "eleven" | "twelve"
+            | "unos" | "unas" | "varios" | "varias" | "algunos" | "algunas" | "otros" | "otras" | "nuevos" | "nuevas" | "los" | "las"
+            | "par" | "de" | "several" | "some" | "couple" | "of" | "more") && !word.bytes().all(|c| c.is_ascii_digit()))
             .is_some_and(|word| matches!(*word,
                 "agente" | "agentes" | "agent" | "agents" | "mision" | "misiones" | "mission" | "missions"));
     if asks_for_agent { return true; }
@@ -71,26 +92,7 @@ pub(in crate::aether) fn requires_agent(request: &str) -> bool {
         && task.windows(3).any(|clause| matches!(clause, ["con", "un", "agente"] | ["with", "an", "agent"])) {
         return true;
     }
-
-    // A deterministic guard only catches obviously broad development. Smaller or unclear
-    // work remains the model's decision rather than growing a keyword-based classifier.
-    let development = task.first().is_some_and(|word| matches!(*word,
-        "implementa" | "implementar" | "desarrolla" | "desarrollar" | "construye" | "construir"
-        | "refactoriza" | "refactorizar" | "reescribe" | "reescribir" | "migrate" | "migrar"
-        | "implement" | "develop" | "build" | "refactor" | "rewrite" | "create"));
-    let extensive = [
-        "todo el proyecto", "todo el repositorio", "proyecto completo", "aplicacion completa",
-        "sistema completo", "en toda la base de codigo", "multiples modulos",
-        "entire project", "entire repository", "whole codebase", "complete application",
-        "complete system", "multiple modules", "large scale",
-    ].iter().any(|cue| joined.contains(cue))
-        || ((joined.contains("desde cero") || joined.contains("from scratch"))
-            && task.iter().any(|word| matches!(*word, "proyecto" | "sistema" | "aplicacion" | "app" | "project" | "system" | "application")));
-    // "Build the entire project" normally means compile, not implement.
-    if task.first() == Some(&"build") && !joined.contains("from scratch") && !joined.contains("complete application") && !joined.contains("complete system") {
-        return false;
-    }
-    development && extensive
+    false
 }
 
 fn routine(request: &str, build: Option<&'static str>) -> Option<&'static str> {

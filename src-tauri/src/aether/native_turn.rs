@@ -47,8 +47,18 @@ pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 pub(crate) const WAIT_FOR: &str = super::waits::wait_for::TOOL;
 pub(crate) const BACKGROUND_STATUS: &str = "background_status";
 
+/// The way to the groups of tools a turn does not list (`more_tools.rs`).
+mod more_tools;
+pub(crate) use more_tools::NAME as MORE_TOOLS;
+
+/// How many times one request may use up its steps: each stretch that ends with something new goes on by itself, and the
+/// last one asks.
+const MAX_STRETCHES: u32 = 3;
+/// What a stretch tells the next one of its calls when the provider keeps the conversation: it has them there, whole.
+const STRETCH_NOTES: usize = 24;
+
 /// The tools only a native turn has, in the order its catalog lists them (`TurnTools::effect_free_tools`).
-pub(crate) const TURN_TOOLS: [&str; 6] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS];
+pub(crate) const TURN_TOOLS: [&str; 7] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS, MORE_TOOLS];
 
 /// Whether `text` is a local refusal or invalid-argument response that should not consume substantive `budget_calls`.
 fn is_local_refusal(text: &str) -> bool {
@@ -256,6 +266,10 @@ pub(super) struct NativeInput<'a> {
     pub draft: Arc<Mutex<Draft>>,
     /// The same user turn may continue in a second native invocation.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
+    /// The groups `more_tools` turned on, which last for the same turn.
+    more: Arc<more_tools::TurnedOn>,
+    /// Which of the `MAX_STRETCHES` of the request this is, from 1.
+    stretch: u32,
     pub user: &'a str,
     pub profile: Option<&'a str>,
     pub delegation_only: Option<&'a Path>,
@@ -372,7 +386,10 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str, stamp: Option<crate::assistant::lookups::local::FileStamp>) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) { self.made.push(call.clone()); }
+        if !refused && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) {
+            if !text.starts_with("failed: ") { self.made.push(call.clone()); }
+            self.failed_git.acted_by(call);
+        }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.reads.record_plain(call, stamp, text);
@@ -457,6 +474,9 @@ struct TurnTools {
     gate: backlog::OwnedToolGate,
     /// Non-security action refusals, for the backlog and the final launch status.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
+    more: Arc<more_tools::TurnedOn>,
+    /// The provider's own terminal, when this turn lent it.
+    console: Option<Arc<super::native_console::Access>>,
     tool_log: Mutex<ToolLog>,
 }
 
@@ -529,6 +549,7 @@ impl TurnTools {
                 },
                 "annotations": {"readOnlyHint": true},
             }),
+            more_tools::schema(),
         ]
     }
 
@@ -674,17 +695,14 @@ impl mcp_rpc::ToolHost for TurnTools {
         if !self.listed.swap(true, Ordering::SeqCst) { self.idle.renew(); }
         let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
         self.listed_read_only.store(read_only, Ordering::SeqCst);
-        let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
-        let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
-        let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
-        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
-        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
-        tools
+        self.more.news.store(false, Ordering::SeqCst);
+        self.listing(read_only)
     }
 
     fn take_list_changed(&self) -> bool {
         let read_only = self.gate.requires_read_only() || self.aether.read_only_host();
-        self.listed_read_only.swap(read_only, Ordering::SeqCst) != read_only
+        let grew = self.more.news.swap(false, Ordering::SeqCst);
+        self.listed_read_only.swap(read_only, Ordering::SeqCst) != read_only || grew
     }
 
     fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
@@ -698,6 +716,8 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        let inner = more_tools::inner(name, &args);
+        let (name, args) = match inner { Some((ref tool, args)) => (tool.as_str(), args), None => (name, args) };
         // Revoked generations are inert, including for the new turn's budget.
         if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
@@ -718,7 +738,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     };
                 }
                 let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS);
+                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS | MORE_TOOLS);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -783,11 +803,26 @@ impl mcp_rpc::ToolHost for TurnTools {
             let effective_left = if overhead_exhausted { 0 } else { left };
             if let Some(note) = page_brake::left_note(effective_left, "calls") { text.push_str(&format!(" {note}")); }
         }
+        // Only Claude carries why a command of its terminal was refused: with the others the model saw a bare refusal.
+        if let Some(why) = self.console.as_ref().and_then(|access| access.take_refusal()) {
+            text.push_str(&format!(" [AETHER: your last terminal command did not run. refused: {why}]"));
+        }
         (text, failed)
     }
 }
 
 impl TurnTools {
+    /// What this turn offers now. Asking changes nothing.
+    fn listing(&self, read_only: bool) -> Vec<Value> {
+        let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
+        let desktop = if self.delegation_only.is_none() { self.aether.pilot_tools() } else { Vec::new() };
+        let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
+        let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
+        tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
+        self.add_turned_on(&mut tools, read_only);
+        tools
+    }
+
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
     /// one that asked. The model never gets to read what the question returned.
     fn end_after(&self, asked: &Asked) {
@@ -814,6 +849,7 @@ impl TurnTools {
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             WAIT_FOR => return self.wait_for(&args),
             BACKGROUND_STATUS => return Self::told(self.aether.background_status(&args)),
+            MORE_TOOLS => return self.more_tools(&args),
             PROPOSE_TASKS => {
                 if self.aether.web_tainted() {
                     return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
@@ -864,6 +900,10 @@ impl TurnTools {
             && self.guards.lock().unwrap_or_else(|e| e.into_inner()).reads.plain_candidate(&call);
         // Do not hold the guard lock across file validation; check against the records still held after it returns.
         let validation = plain_candidate.then(|| read_progress::ReadProgress::revalidate_plain(&call, &self.aether));
+        // What the provider's terminal ran does not come through here.
+        if let Some(access) = self.console.as_ref().filter(|access| access.take_ran()) {
+            self.guards.lock().unwrap_or_else(|e| e.into_inner()).failed_git.acted(&access.folder().to_string_lossy());
+        }
         if let Some(skip_text) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
             .skip(&call, &self.aether, validation.as_ref().map(Option::as_ref), observation) {
             *skipped = true;
@@ -958,6 +998,8 @@ impl TurnTools {
 // The actual capabilities and approvals are still decided by the new turn's bridge.
 const CODEX_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use only the tools on the `aether` MCP server listed for this turn. Do not use built-in commands, plans, file tools or other servers. If a step is unavailable, explain what is missing. Do not claim a step ran without its result.\n";
 const AGY_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use ONLY `call_mcp_tool` with `ServerName: \"aether\"` and an exact `ToolName` from the catalog listed for this turn. Do not call built-in tools, bare tool names without `call_mcp_tool`, or any other MCP server. If a step is unavailable, respond in plain text explaining what is missing without inventing results.\n";
+/// What the provider's own terminal did is in none of AETHER's results.
+const TERMINAL_WORKED: &str = "[AETHER] You also ran commands in your own terminal in this turn. They are done: never repeat one. If they already did a step that is listed as left, just say so in your answer.\n";
 const MARKUP_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call because raw tool-call markup was printed in assistant text. Never print raw tool-call markup or pseudo-XML/JSON tool invocations in assistant text: invoke tools through the active MCP transport or respond in plain text.\n";
 
 enum NativeOutcome {
@@ -984,6 +1026,8 @@ enum Again {
     Search,
     /// Its answer, which the user already has, promises to come back, or seems to, and nothing will bring it back.
     Promise(super::promises::Promise),
+    /// It ran out of steps while it still found something new.
+    Stretch,
 }
 
 enum RetryReason {
@@ -1100,6 +1144,8 @@ impl Aether {
             order_nudged: AtomicBool::new(false),
             gate: input.gate.clone(),
             unrun: input.unrun.clone(),
+            more: input.more.clone(),
+            console: binding.as_ref().and_then(|chat| chat.session.console.clone()),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
                 answer_reads: ((input.engine == "openai" || (matches!(input.engine, "opencode" | "agy") && (!input.continuing || web_nudged)))
@@ -1195,7 +1241,8 @@ impl Aether {
                 while !*guard {
                     if let Some(access) = &console {
                         if !access.active() { cancel.store(true, Ordering::SeqCst); }
-                        if access.waiting() { host.idle.renew(); }
+                        // While the user decides, or while a command that was approved works, the silence is not the model's.
+                        if access.waiting() || access.running(super::native_console::COMMAND_LIMIT) { host.idle.renew(); }
                     }
                     if let Some(at) = host.idle.heard() { self.tell_sign(at, &mut told); }
                     if self.stop.load(Ordering::SeqCst)
@@ -1507,6 +1554,29 @@ impl Aether {
                 return NativeOutcome::Done(Ok(text));
             }
         }
+        let worked = console.as_ref().is_some_and(|access| access.worked());
+        let out_of_steps = match &result {
+            Ok(_) => closing == Some(Brake::Checkpoint),
+            Err(e) => (e.code == "max_turns" && closing.is_none_or(|brake| brake == Brake::Checkpoint))
+                || (e.code == "cancelled" && closing == Some(Brake::Checkpoint)),
+        };
+        let goes_on = out_of_steps && turn.is_some() && self.direct_chat() && input.stretch < MAX_STRETCHES
+            && !stopped_by_user && !ran_out && questions.is_empty() && options.is_empty() && !self.has_web_evidence()
+            && input.mending.is_none() && input.delegation_only.is_none() && matches!(input.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnly)
+            && (worked || host.progress.lock().unwrap_or_else(|e| e.into_inner()).fresh());
+        if goes_on && result.is_err() {
+            let remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+            return NativeOutcome::Continue {
+                tool_results: self.next_stretch(input, &host, &remaining, "", worked, false),
+                remaining: remaining.into_steps(),
+                sources,
+                committed,
+                sent_on: input.sent_on,
+                // The provider ended that conversation halfway through a call.
+                carry_session: None,
+                why: Again::Stretch,
+            };
+        }
         if let Some(reason) = closing.filter(|_| result.is_err() && !stopped_by_user) {
             if self.has_web_evidence() {
                 if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
@@ -1534,11 +1604,22 @@ impl Aether {
                 // and unattended steps remain from the user's request or propose_tasks.
                 let mut remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
                 remaining.close(input.sent_on.is_some(), &answer.text);
+                if goes_on {
+                    return NativeOutcome::Continue {
+                        tool_results: self.next_stretch(input, &host, &remaining, &answer.text, worked, carry_session.is_some()),
+                        remaining: remaining.into_steps(),
+                        sources,
+                        committed,
+                        sent_on: input.sent_on,
+                        carry_session,
+                        why: Again::Stretch,
+                    };
+                }
                 // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
                 let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left) && questions.is_empty();
-                let chained = !native_used && allow_nudge && questions.is_empty() && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                let chained = allow_nudge && questions.is_empty() && !input.continuing && (worked || host.calls.load(Ordering::SeqCst) > 0) && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.read_only_host() {
@@ -1555,6 +1636,7 @@ impl Aether {
                         }
                         tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
                     }
+                    if worked { tool_results.push(TERMINAL_WORKED.to_owned()); }
                     self.publish_tasks(remaining.labels());
                     return NativeOutcome::Continue {
                         tool_results,
@@ -1673,7 +1755,7 @@ impl Aether {
                     && launches.is_empty();
                 let mend = unkept.filter(|sure| {
                     !(*sure == super::promises::Promise::Doubtful && pure_read_only_obs)
-                        && !native_used && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                        && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
                         && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal)
                 });
                 if mend.is_none() && unkept == Some(super::promises::Promise::Clear) { said = format!("{said}\n\n{}", super::promises::note(self.server_up())); }
@@ -1776,6 +1858,11 @@ impl Aether {
                 NativeOutcome::Done(Err(e))
             }
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
+            // The stretch before this one did find something: what it says is what the limit would have said without it.
+            Err(e) if input.stretch > 1 && !native_used && host.calls.load(Ordering::SeqCst) == 0 && (has_draft || !sources.is_empty()) => {
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
+                NativeOutcome::Done(Ok(close(Brake::Checkpoint)))
+            }
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if (opencode_disconnect || agy_disconnect) && has_draft => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
@@ -1851,6 +1938,26 @@ impl Aether {
                 NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
             }
         }
+    }
+
+    /// What a stretch that ran out of steps leaves to the next one. The user sees that the turn goes on, not a question.
+    fn next_stretch(&self, input: &NativeInput<'_>, host: &TurnTools, remaining: &backlog::NativePlan, said: &str, worked: bool, carried: bool) -> Vec<String> {
+        let mut notes = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+        if carried { notes.drain(..notes.len().saturating_sub(STRETCH_NOTES)); }
+        {
+            let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
+            if draft.is_empty() { draft.push(said); }
+            draft.push("\n\n");
+        }
+        if !said.trim().is_empty() {
+            notes.push(format!("[AETHER] Your own summary when the steps ran out:\n{}\n", context::tool_text(said, context::TOOL_RESULT_BYTES)));
+        }
+        if worked { notes.push(TERMINAL_WORKED.to_owned()); }
+        self.publish_tasks(remaining.labels());
+        if input.save_transcript {
+            self.emit(AetherEvent::Say { text: format!("Llegué al límite de pasos de este tramo y sigo ({} de {MAX_STRETCHES}).", input.stretch + 1), is_final: false });
+        }
+        notes
     }
 
     /// A fresh, ephemeral request: no bridge, native session, streamed draft or dispatch loop.
@@ -2226,6 +2333,10 @@ impl Aether {
         let mut prior_committed: Vec<String> = Vec::new();
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
+        let more = Arc::new(more_tools::TurnedOn::default());
+        let mut stretch = 1;
+        // The attempt that runs is a whole stretch, not what was left of one.
+        let mut stretches = false;
         let mut allow_nudge = !t.continuing;
         let mut web_nudged = false;
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
@@ -2248,7 +2359,7 @@ impl Aether {
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let max_turns = if mending.is_some() {
                 2
-            } else if attempt > 0 {
+            } else if attempt > 0 && !stretches {
                 backlog::CONTINUE_STEPS as u32
             } else {
                 (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS)
@@ -2306,9 +2417,9 @@ impl Aether {
                 && t.engine.images().is_empty() && !self.thread.portable.attachment() && !retried;
             let (mut binding, console_system) = if !can_bind {
                 (None, None)
-            } else if attempt > 0 {
+            } else if attempt > 0 && !stretches {
                 let cont = carry_session.as_ref().and_then(|(id, from_console)| {
-                    let mut bound = self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, extra_system_hash, id)?;
+                    let mut bound = self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, None, None, extra_system_hash, id)?;
                     if *from_console {
                         Arc::get_mut(&mut bound.session).expect("fresh continuation session").console_resumable = true;
                     }
@@ -2316,9 +2427,9 @@ impl Aether {
                 });
                 (cont, None)
             } else {
-                let wants_console = save_transcript && !read_only && !continuing
+                let wants_console = save_transcript && !read_only && (!continuing || stretches)
                     && matches!(gate, backlog::OwnedToolGate::Normal)
-                    && !super::processes::requires_agent(t.original.unwrap_or(t.user));
+                    && !self.awaits_agent(t.original.unwrap_or(t.user));
                 let console_folder = wants_console
                     .then(|| self.console_access_folder(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id))
                     .flatten();
@@ -2330,15 +2441,20 @@ impl Aether {
                 });
                 let console_rules_hash = console_system_base.as_deref().map(super::chat_session::hash_text);
                 let scoped_folder = if console_system_base.is_some() { console_folder.as_deref() } else { None };
-                let mut bound = self.chat_binding_for(
-                    native.id,
-                    &turn_model,
-                    t.profile,
-                    rule_caps,
-                    scoped_folder,
-                    console_rules_hash,
-                    extra_system_hash,
-                );
+                // A new stretch goes on in the provider's own conversation when it ended that one well.
+                let mut bound = match &carry_session {
+                    Some((id, from_console)) if stretches && *from_console == scoped_folder.is_some() =>
+                        self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, scoped_folder, console_rules_hash, extra_system_hash, id),
+                    _ => self.chat_binding_for(
+                        native.id,
+                        &turn_model,
+                        t.profile,
+                        rule_caps,
+                        scoped_folder,
+                        console_rules_hash,
+                        extra_system_hash,
+                    ),
+                };
                 let mut clear_bound = false;
                 let sys = match (bound.as_mut(), console_system_base, scoped_folder) {
                     (Some(chat), Some(sys), Some(expected_folder)) => {
@@ -2410,6 +2526,8 @@ impl Aether {
             let input = NativeInput {
                 draft: draft.clone(),
                 unrun: unrun.clone(),
+                more: more.clone(),
+                stretch,
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(turn_model.as_ref()), effort: effective_effort,
                 system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 has_image_guide: !image_guide.is_empty(),
@@ -2473,7 +2591,12 @@ impl Aether {
                     if why == Again::Steps {
                         results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
                     }
-                    let read_or_reply_only = !remaining.is_empty()
+                    stretches = why == Again::Stretch;
+                    if stretches {
+                        stretch += 1;
+                        results.push("[AETHER] You ran out of steps and have a new stretch of them for the same request. The user has read nothing of yours yet. Go on from the results above: never repeat what changed something, and read again only what you need in full. When the request is done, write the whole final answer. Do not ask whether to continue.\n".to_owned());
+                    }
+                    let read_or_reply_only = !stretches && !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
                     mending = if let Again::Promise(sure) = why { Some(sure) } else { None };
                     // To keep a promise it only looks, or leaves a wait: what it did is done.

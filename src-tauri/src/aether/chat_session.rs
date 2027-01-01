@@ -173,7 +173,7 @@ impl Aether {
     }
 
     /// Re-binds an already-observed provider session cursor for a same-turn continuation
-    /// (`Again::Steps`, `Again::Search`, `Again::Promise`) without consuming or deleting the
+    /// (`Again::Steps`, `Again::Search`, `Again::Promise`, `Again::Stretch`) without consuming or deleting the
     /// persisted cursor row in SQLite.
     pub(super) fn chat_binding_continuation(
         &self,
@@ -181,12 +181,14 @@ impl Aether {
         model: &str,
         profile: Option<&str>,
         caps: super::native_tools::RuleCapabilities,
+        console_folder: Option<&std::path::Path>,
+        console_rules_hash: Option<u64>,
         extra_system_hash: u64,
         resume_id: &str,
     ) -> Option<ChatBinding> {
         if !valid_for(provider, resume_id) { return None; }
         let (conversation, memory, turn, before, scope, slot, meter_scope) = self.binding_envelope(
-            provider, model, profile, caps, None, None, extra_system_hash,
+            provider, model, profile, caps, console_folder, console_rules_hash, extra_system_hash,
         )?;
         let lease = self.thread.leases.checkout(
             super::lease::Key { chat: conversation.clone(), provider: slot.clone(), scope },
@@ -194,6 +196,7 @@ impl Aether {
             std::time::Instant::now(),
         )?;
         let mut session = NativeSession::new(Some(resume_id.to_owned()));
+        session.console_resumable = console_folder.is_some();
         session.meter_scope = meter_scope;
         Some(ChatBinding {
             lease,

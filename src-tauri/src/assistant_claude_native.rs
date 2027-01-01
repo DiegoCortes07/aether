@@ -114,6 +114,9 @@ pub(crate) struct Stream {
     pending_native: HashMap<String, NativeCall>,
     /// Native result blocks are accepted only after the exact pending call was approved.
     approved_native: HashMap<String, NativeCall>,
+    /// Native calls the host refused, by id, and whether their error result came. Only these may be in the CLI's own list of
+    /// denials. A warm process may list those of its earlier turns too, so its worker keeps them (`ClaudeWarmWorker`).
+    denied_native: HashMap<String, bool>,
     /// Aether tool result ids, so console-mode result frames can distinguish them from unapproved native calls.
     pending_aether: HashSet<String>,
     /// Host request ids are one-shot and may not be replayed within a turn.
@@ -144,7 +147,7 @@ impl Stream {
         Self {
             max_turns, requested: requested.to_owned(), checked, turns: HashSet::new(), anonymous: 0,
             current_msg_id: None, current_text: String::new(), current_tools: Vec::new(),
-            pending_native: HashMap::new(), approved_native: HashMap::new(), pending_aether: HashSet::new(), control_requests: HashSet::new(),
+            pending_native: HashMap::new(), approved_native: HashMap::new(), denied_native: HashMap::new(), pending_aether: HashSet::new(), control_requests: HashSet::new(),
             last_text_only: String::new(), preserved_text: String::new(), message: Arc::default(),
             #[cfg(test)]
             seen: Vec::new(),
@@ -312,16 +315,14 @@ impl Stream {
             if name.starts_with(&prefix) {
                 if console {
                     let Some(id) = block["id"].as_str().filter(|id| valid_control_id(id)) else { return Event::Fail(tool_use()) };
-                    if self.pending_aether.contains(id) || self.pending_native.contains_key(id) || self.approved_native.contains_key(id)
+                    if self.known_call(id)
                         || !aether_ids.insert(id.to_owned()) { return Event::Fail(tool_use()); }
                 }
                 continue;
             }
             if !console || !native_tool(name) { return Event::Fail(tool_use()); }
             let Some(id) = block["id"].as_str().filter(|id| valid_control_id(id)) else { return Event::Fail(tool_use()) };
-            if self.pending_native.contains_key(id) || self.approved_native.contains_key(id) || self.pending_aether.contains(id) {
-                return Event::Fail(tool_use());
-            }
+            if self.known_call(id) { return Event::Fail(tool_use()); }
             if !block["input"].is_object() { return Event::Fail(tool_use()); }
             native_calls.push((id.to_owned(), NativeCall { tool: name.to_owned(), input: block["input"].clone() }));
         }
@@ -348,6 +349,10 @@ impl Stream {
         if fresh { Event::Progress } else { Event::Ignore }
     }
 
+    fn known_call(&self, id: &str) -> bool {
+        self.pending_aether.contains(id) || self.pending_native.contains_key(id) || self.approved_native.contains_key(id) || self.denied_native.contains_key(id)
+    }
+
     fn user(&mut self, message: &Value, console: bool) -> Event {
         if !console { return Event::Ignore; }
         let Some(blocks) = message["message"]["content"].as_array() else { return Event::Ignore };
@@ -356,6 +361,9 @@ impl Stream {
             let Some(id) = block["tool_use_id"].as_str().filter(|id| valid_control_id(id)) else { return Event::Fail(tool_use()) };
             if self.approved_native.remove(id).is_some() {
                 results.push((id.to_owned(), block["is_error"].as_bool()));
+            } else if let Some(told) = self.denied_native.get_mut(id) {
+                // What the host refused can only come back once, and as an error.
+                if std::mem::replace(told, true) || block["is_error"] != true { return Event::Fail(tool_use()); }
             } else if !self.pending_aether.remove(id) {
                 return Event::Fail(tool_use());
             }
@@ -373,8 +381,9 @@ impl Stream {
                 .or_else(|| result["error"]["message"].as_str()).unwrap_or("");
             return Event::Fail(transport_error(diagnostic));
         }
-        // Any denial, of any shape, means a tool outside the allowed ones was asked for.
-        if !matches!(&result["permission_denials"], Value::Null) && result["permission_denials"].as_array().is_none_or(|d| !d.is_empty()) {
+        // A denial the host did not give, of any shape, means a tool outside the allowed ones was asked for.
+        let ours = |denial: &Value| denial["tool_use_id"].as_str().is_some_and(|id| self.denied_native.contains_key(id));
+        if !matches!(&result["permission_denials"], Value::Null) && result["permission_denials"].as_array().is_none_or(|d| !d.iter().all(ours)) {
             return Event::Fail(tool_use());
         }
         if !self.pending_native.is_empty() || !self.approved_native.is_empty() {
@@ -413,48 +422,67 @@ fn valid_control_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160 && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// What the host answers to a well-formed request for its terminal.
+enum Verdict {
+    Allow,
+    /// With the reason as the model reads it: it can correct the call or go on with the rest.
+    Deny(String),
+}
+
+impl From<Result<(), String>> for Verdict {
+    fn from(answer: Result<(), String>) -> Self { answer.map_or_else(Self::Deny, |()| Self::Allow) }
+}
+
+/// An error ends the run: the request is malformed, or there is nothing granted to check it against.
 fn authorize_native_permission(
     access: &crate::aether::native_console::Access,
     request: &NativePermission,
     cancel: &AtomicBool,
-) -> Result<(), AssistantError> {
+) -> Result<Verdict, AssistantError> {
+    use crate::aether::refusal::Because;
+    let outside = || Ok(Verdict::Deny(Because::Access.says(&format!("fuera de la carpeta de este turno ({}) o no existe. Usa las herramientas de Aether para otras carpetas", access.folder().display()))));
     let root = access.folder();
     if !root.is_absolute() { return Err(tool_use()); }
     let root = std::fs::canonicalize(root).map_err(|_| tool_use())?;
     match request.tool.as_str() {
         "Bash" => {
             let input = request.input.as_object().ok_or_else(tool_use)?;
-            if input.keys().any(|key| !matches!(key.as_str(), "command" | "cwd" | "description" | "timeout" | "run_in_background")) {
-                return Err(tool_use());
-            }
             if input.get("description").is_some_and(|value| !value.is_string())
                 || input.get("timeout").is_some_and(|value| !value.is_u64())
-                || input.get("run_in_background").is_some_and(|value| value != false) {
+                || input.get("run_in_background").is_some_and(|value| !value.is_boolean()) {
                 return Err(tool_use());
             }
             let command = input.get("command").and_then(Value::as_str)
                 .filter(|command| !command.trim().is_empty() && command.chars().count() <= 8_192).ok_or_else(tool_use)?;
+            if let Some(key) = input.keys().find(|key| !matches!(key.as_str(), "command" | "cwd" | "description" | "timeout" | "run_in_background")) {
+                return Ok(Verdict::Deny(Because::Arguments.says(&format!("esta terminal no acepta el argumento «{}». Repite el comando sin él", key.chars().take(40).collect::<String>()))));
+            }
+            if input.get("run_in_background") == Some(&Value::Bool(true)) {
+                return Ok(Verdict::Deny(Because::Arguments.says("esta terminal no deja procesos en segundo plano. Usa project_process para un servidor, run_operation para algo largo, o repite el comando sin run_in_background")));
+            }
             let cwd = match input.get("cwd") {
-                Some(value) => scoped_existing_path(&root, value.as_str().ok_or_else(tool_use)?).ok_or_else(tool_use)?,
+                Some(value) => match scoped_existing_path(&root, value.as_str().ok_or_else(tool_use)?) { Some(path) => path, None => return outside() },
                 // canonicalize can return a verbatim drive path on Windows.
                 // An omitted working directory is the already verified root,
                 // not an untrusted UNC path supplied by the model.
                 None => root.clone(),
             };
-            if !same_canonical_path(&cwd, &root) { return Err(tool_use()); }
-            access.approve("Bash", command, access.folder(), cancel).map_err(|_| permission_refused())
+            if !same_canonical_path(&cwd, &root) { return outside(); }
+            Ok(access.approve("Bash", command, access.folder(), cancel).into())
         }
         "Read" => {
             let input = request.input.as_object().ok_or_else(tool_use)?;
-            if input.keys().any(|key| !matches!(key.as_str(), "file_path" | "offset" | "limit"))
-                || input.get("offset").is_some_and(|value| !value.is_u64())
+            if input.get("offset").is_some_and(|value| !value.is_u64())
                 || input.get("limit").is_some_and(|value| !value.is_u64()) {
                 return Err(tool_use());
             }
             let path = input.get("file_path").and_then(Value::as_str).filter(|path| !path.is_empty()).ok_or_else(tool_use)?;
-            let path = scoped_existing_path(&root, path).ok_or_else(tool_use)?;
+            if let Some(key) = input.keys().find(|key| !matches!(key.as_str(), "file_path" | "offset" | "limit")) {
+                return Ok(Verdict::Deny(Because::Arguments.says(&format!("esta lectura no acepta el argumento «{}». Repítela sin él", key.chars().take(40).collect::<String>()))));
+            }
+            let Some(path) = scoped_existing_path(&root, path) else { return outside() };
             let label = format!("Read {}", path.to_string_lossy());
-            access.approve("Read", &label, access.folder(), cancel).map_err(|_| permission_refused())
+            Ok(access.approve("Read", &label, access.folder(), cancel).into())
         }
         _ => Err(tool_use()),
     }
@@ -507,10 +535,6 @@ fn path_within(root: &Path, candidate: &Path) -> bool {
     let sep = if cfg!(windows) { '\\' } else { '/' };
     let prefix = if root.ends_with(sep) { root } else { format!("{root}{sep}") };
     candidate.starts_with(&prefix)
-}
-
-fn permission_refused() -> AssistantError {
-    AssistantError::new("permission_denied", "La consola nativa de Claude no fue autorizada en esta conversación")
 }
 
 /// Recognize only clear transport failures from Claude's CLI frames. Authentication and quota errors stay provider errors,
@@ -646,6 +670,8 @@ struct ClaudeWarmWorker {
     bridge: PersistentBridge,
     console_slot: Arc<ConsoleSlot>,
     active_session_id: Option<String>,
+    /// What the host refused this process in its earlier turns (`Stream::denied_native`).
+    denied_native: HashMap<String, bool>,
     init_verified: bool,
     turns: usize,
     idle_since: Instant,
@@ -1100,6 +1126,7 @@ impl ClaudeNativeRunner {
             bridge,
             console_slot: Arc::new(ConsoleSlot::new()),
             active_session_id: resume.map(str::to_owned),
+            denied_native: HashMap::new(),
             init_verified: false,
             turns: 0,
             idle_since: Instant::now(),
@@ -1160,6 +1187,7 @@ impl ClaudeNativeRunner {
             Stream::new(req.max_turns, model)
         };
         stream.message = req.idle.message.clone();
+        stream.denied_native = std::mem::take(&mut worker.denied_native);
         let result = Self::drive_with_console(
             &mut worker.child,
             &mut stream,
@@ -1172,6 +1200,7 @@ impl ClaudeNativeRunner {
         );
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
+        worker.denied_native = std::mem::take(&mut stream.denied_native);
         if result.is_ok() {
             worker.init_verified = stream.checked;
             worker.turns += 1;
@@ -1509,7 +1538,23 @@ impl ClaudeNativeRunner {
                         Event::Text(text) => { req.idle.pulse(); on_text(&text); }
                         Event::Permission(permission) => {
                             let Some(access) = console_slot.current() else { return Err(tool_use()) };
-                            authorize_native_permission(&access, &permission, cancel)?;
+                            if let Verdict::Deny(why) = authorize_native_permission(&access, &permission, cancel)? {
+                                // Claude carries the reason itself, so it is not said again with a result of Aether.
+                                access.take_refusal();
+                                stream.denied_native.insert(permission.tool_use_id, false);
+                                let response = serde_json::json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "success",
+                                        "request_id": permission.request_id,
+                                        "response": {"behavior": "deny", "message": format!("refused: {why}")}
+                                    }
+                                });
+                                child.write_line(response.to_string().as_bytes())
+                                    .map_err(|_| disconnected("Claude Code terminó al recibir la respuesta de consola"))?;
+                                req.idle.pulse();
+                                continue;
+                            }
                             let call = NativeCall { tool: permission.tool.clone(), input: permission.input.clone() };
                             if stream.approved_native.insert(permission.tool_use_id.clone(), call).is_some() { return Err(tool_use()); }
                             let response = serde_json::json!({
@@ -1522,6 +1567,7 @@ impl ClaudeNativeRunner {
                             });
                             child.write_line(response.to_string().as_bytes())
                                 .map_err(|_| disconnected("Claude Code terminó al recibir la autorización de consola"))?;
+                            access.opened(&permission.tool_use_id);
                             let trace = match permission.tool.as_str() {
                                 "Bash" => permission.input["command"].as_str().and_then(|cmd| access.command_activity("Claude Code · shell", cmd)),
                                 "Read" => permission.input["file_path"].as_str().and_then(|path| access.read_activity(path)),
@@ -1537,6 +1583,7 @@ impl ClaudeNativeRunner {
                             // does not give us their individual start times.
                             use crate::aether::activity::Outcome;
                             for (id, is_error) in results {
+                                if let Some(access) = console_slot.current() { access.closed(&id); }
                                 let Some(trace) = command_traces.remove(&id) else { continue };
                                 let outcome = match is_error {
                                     Some(false) => Outcome::Succeeded,
@@ -1545,6 +1592,7 @@ impl ClaudeNativeRunner {
                                 };
                                 trace.finish(outcome, "PC");
                             }
+                            req.idle.pulse();
                         }
                         Event::Done(answer) => return Ok(answer),
                         Event::Fail(error) => return Err(error),

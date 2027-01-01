@@ -4,7 +4,7 @@
 
 /// Goes at the start of the reason: `refuse(tool, &Because::State.says("…"))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::aether) enum Because {
+pub(crate) enum Because {
     /// The user has not allowed it: one plain question to them settles it.
     Permission,
     /// Out of reach from here: a host that does not answer, a folder outside the allowed ones, a login that is missing.
@@ -31,7 +31,12 @@ impl Because {
         }
     }
 
-    pub(in crate::aether) fn says(self, why: &str) -> String { format!("{}{why}", self.tag()) }
+    pub(crate) fn says(self, why: &str) -> String { format!("{}{why}", self.tag()) }
+}
+
+/// `why` with its kind: the one it already says, or `kind`.
+pub(in crate::aether) fn of_kind(kind: Because, why: &str) -> String {
+    if bare(why) == why { kind.says(why) } else { why.to_owned() }
 }
 
 /// A reason as the user reads it: the word is only for the model.
@@ -56,5 +61,7 @@ mod tests {
         }
         assert_eq!(why("refused: [otra cosa] sin clase"), Some("[otra cosa] sin clase"));
         assert_eq!(why("failed: salió con código 1"), None);
+        assert_eq!(of_kind(Because::State, "vencido"), "[state] vencido");
+        assert_eq!(of_kind(Because::State, &Because::Safety.says("no aquí")), "[safety] no aquí", "it keeps the kind it has");
     }
 }

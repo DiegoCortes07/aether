@@ -10,10 +10,13 @@ mod ask_user;
 mod codex_continuity;
 mod console;
 mod message_calls;
+mod more_tools;
+mod provider_terminal;
 mod several_agents;
 mod opencode;
 mod promises;
 mod source_eval;
+mod stretches;
 mod wakes;
 
 struct Quiet;
@@ -674,7 +677,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
         draft: Default::default(),
-        unrun: Default::default(),
+        unrun: Default::default(), more: Default::default(), stretch: 1,
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
@@ -1195,7 +1198,7 @@ fn read_only_host_lists_only_read_only_tools_and_the_effect_free_ones_and_normal
     assert!(expected_read_only.iter().all(|t| normal.iter().any(|n| n == t)));
     let mut expected: Vec<String> = expected_read_only.into_iter()
         // `wait_for` is not among them: no terminal reads this chat, so nothing would open the turn it promises.
-        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into(), "background_status".into()])
+        .chain(["ask_user".into(), "offer_options".into(), "propose_tasks".into(), "suggest_replies".into(), "background_status".into(), "more_tools".into()])
         .collect();
     let mut got = plan.clone();
     expected.sort();

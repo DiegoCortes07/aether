@@ -15,6 +15,6 @@ Al identificar el proyecto del chat, Aether ofrece automáticamente la terminal 
 - No autoriza ejecutar comandos en carpetas, VM o destinos remotos no solicitados.
 - No reutiliza un hilo persistido de Codex en un turno con terminal; ese turno usa una ejecución efímera.
 
-Durante una petición interactiva activa, el pedido del usuario basta para comandos ordinarios de la consola; Aether no añade otra confirmación. La consola no puede eliminar ni controlar terminales: esas acciones se tramitan mediante las herramientas dedicadas de Aether, que conservan sus protecciones. Un rechazo de la consola nativa no se reintenta con más permisos.
+Durante una petición interactiva activa, el pedido del usuario basta para comandos ordinarios de la consola; Aether no añade otra confirmación. La consola no puede eliminar ni controlar terminales: esas acciones se tramitan mediante las herramientas dedicadas de Aether, que conservan sus protecciones. Un rechazo de la consola nativa no se reintenta con más permisos; su motivo llega al modelo con el siguiente resultado de una herramienta de Aether. Mientras un comando aprobado sigue abierto, el reloj de inactividad espera, 10 minutos como máximo.
 
 Las llamadas MCP de Aether siguen disponibles en el mismo chat y mantienen sus propias protecciones. Para modificar archivos se usan `edit_file` y `write_file`. Para una acción general está `run_operation`. No se rebaja el aislamiento de la CLI ni se cambian tus preferencias de Codex.
