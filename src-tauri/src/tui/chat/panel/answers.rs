@@ -48,7 +48,7 @@ impl Panel {
     pub(in crate::tui) fn alternative(&mut self, text: String) {
         if self.busy() || !self.queue.is_empty() {
             self.note = Some(BUSY_NOTE.into());
-        } else if self.question_waits() || self.autonomy_pending.is_some() || self.launch_selection().is_some() {
+        } else if self.question_waits() || self.launch_selection().is_some() {
             self.note = Some("Resuelve la pregunta pendiente antes de regenerar.".into());
         } else if let Some(engine) = self.engine.clone() {
             self.start(engine, "regenerando", move |engine| {

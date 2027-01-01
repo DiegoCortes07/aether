@@ -14,6 +14,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Working {
     news: AtomicUsize,
+    memory: Option<Arc<Memory>>,
     /// Every turn it ran, in order: the user's words, or what a turn of its own begins with.
     turns: Mutex<Vec<String>>,
     /// While set, a turn does not end.
@@ -35,6 +36,7 @@ impl Working {
 }
 
 impl Engine for Working {
+    fn live_memory(&self) -> Option<Arc<Memory>> { self.memory.clone() }
     fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> { self.turn(text) }
     fn cancel(&self) { self.busy.store(false, Ordering::SeqCst); }
     fn question_expires(&self) -> Option<u64> { self.card.load(Ordering::SeqCst).then_some(u64::MAX) }
@@ -151,15 +153,15 @@ fn a_card_and_a_form_hold_it_until_they_are_answered() {
     assert_eq!(engine.turns(), [ALONE]);
 }
 
-/// A turn of its own may bring a card, and the yes meant for the change of autonomy would answer that one.
 #[test]
-fn a_change_of_autonomy_that_waits_for_its_yes_holds_it_too() {
-    let (engine, _tx, mut panel) = setup();
-    panel.autonomy_pending = Some(autonomy::Pending::for_test());
+fn a_completed_preset_does_not_block_the_next_job_result() {
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    let engine = Arc::new(Working { memory: Some(memory.clone()), ..Working::default() });
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(engine.clone(), rx);
+    panel.run_command("autonomy preset dev");
+    assert!(memory.settings().enabled);
     engine.news.store(1, Ordering::SeqCst);
-    panel.poll();
-    assert!(!panel.busy() && panel.autonomy_pending.is_some(), "the change waits");
-    panel.autonomy_pending = None;
     rest(&mut panel);
     assert_eq!(engine.turns(), [ALONE]);
 }

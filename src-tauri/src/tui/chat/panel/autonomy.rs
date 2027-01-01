@@ -2,10 +2,9 @@
 //! `autonomy_emergency_stop`, which audit it with before and after in the same step; nothing here writes settings.
 //!
 //! - `/autonomy` shows the switches globally and for the selected session's project, the profile of each, and the rate limits.
-//! - `/autonomy preset <strict|dev> [--project <ruta>]` shows before → after and waits: the next line typed is the answer
-//!   (`sí`, `si`, `s`, `y`, `yes` apply; anything else cancels, and says so).
+//! - `/autonomy preset <strict|dev> [--project <ruta>]` applies that exact preset and shows before → after.
 //! - `/autonomy set <bandera> <on|off> [--project <ruta>]` moves one switch at once.
-//! - `/autonomy stop` is the emergency brake: no confirmation, and it withdraws a confirmation that waits.
+//! - `/autonomy stop` is the emergency brake and takes effect immediately.
 use super::{commands, Panel};
 use crate::aether::{CREATE_WINDOW_MS, MAX_CREATES_PER_WINDOW};
 use crate::assistant::actions::{AUTO_WINDOW_MS, MAX_AUTO_KILLS_PER_WINDOW, MAX_AUTO_PER_WINDOW};
@@ -16,21 +15,6 @@ use std::sync::Arc;
 const NO_MEMORY: &str = "La memoria de AETHER no está disponible: /autonomy no puede leer ni guardar la autonomía.";
 const CEILING: &str = "En el chat, tu pedido basta para ejecutar sus pasos. Solo se pide confirmación para cerrar o eliminar terminales de agentes o reiniciar agentes activos, incluso con auto_kill. Los bloqueos de seguridad siguen vigentes.";
 const AUTO_VERIFY_NOTE: &str = "auto_verify queda guardada, pero ninguna función lo usa todavía.";
-
-/// A preset that waits for the user's answer.
-pub(super) struct Pending {
-    scope: Scope,
-    after: AutonomySettings,
-    origin: String,
-}
-
-#[cfg(test)]
-impl Pending {
-    /// A preset that waits, for the tests of other answers (the voice never gives one).
-    pub(super) fn for_test() -> Self {
-        Self { scope: Scope::Global, after: AutonomySettings::default(), origin: String::new() }
-    }
-}
 
 enum Parsed {
     Show,
@@ -89,17 +73,12 @@ fn label(scope: &Scope) -> String {
     }
 }
 
-fn is_yes(text: &str) -> bool {
-    matches!(text.trim().to_lowercase().as_str(), "sí" | "si" | "s" | "y" | "yes")
-}
-
 impl Panel {
     fn autonomy_memory(&self) -> Option<Arc<Memory>> {
         self.engine.as_ref().and_then(|engine| engine.live_memory())
     }
 
     pub(super) fn autonomy_command(&mut self, arg: &str, session: Option<&str>) {
-        let cancelled = self.autonomy_pending.take().is_some();
         let Some(parsed) = parse(arg) else {
             self.note = Some(commands::direct::usage_note("autonomy"));
             return;
@@ -117,10 +96,9 @@ impl Panel {
             Parsed::Stop => {
                 self.note = Some(match memory.autonomy_emergency_stop(crate::collector::now_ms()) {
                     Ok(n) => format!(
-                        "Freno de emergencia: autonomía apagada (interruptor maestro en no). {n} {} de proyecto {}.{}",
+                        "Freno de emergencia: autonomía apagada (interruptor maestro en no). {n} {} de proyecto {}.",
                         if n == 1 { "anulación" } else { "anulaciones" },
                         if n == 1 { "limpiada" } else { "limpiadas" },
-                        if cancelled { " Confirmación pendiente cancelada." } else { "" },
                     ),
                     Err(why) => why,
                 });
@@ -159,13 +137,17 @@ impl Panel {
         if matches!(scope, Scope::Project(_)) && !memory.settings().enabled {
             lines.push("Aviso: el interruptor maestro global está apagado; esta anulación no tendrá efecto hasta que lo enciendas.".to_owned());
         }
-        self.print(("Autonomía".to_owned(), lines.join("\n")));
-        self.note = Some("Escribe «sí» para aplicarlo; cualquier otra respuesta cancela.".to_owned());
         let origin = match &scope {
             Scope::Global => format!("/autonomy preset {}", preset.name()),
             Scope::Project(p) => format!("/autonomy preset {} --project {p}", preset.name()),
         };
-        self.autonomy_pending = Some(Pending { scope, after, origin });
+        self.note = Some(match memory.set_autonomy(&scope, after, &origin, crate::collector::now_ms()) {
+            Ok(()) => {
+                self.print(("Autonomía".to_owned(), lines.join("\n")));
+                format!("Autonomía de {}: perfil {} aplicado.", label(&scope), preset.name())
+            }
+            Err(why) => why,
+        });
     }
 
     fn autonomy_set(&mut self, memory: &Memory, name: &str, on: bool, scope: Scope) {
@@ -201,24 +183,6 @@ impl Panel {
             }
             Err(why) => why,
         });
-    }
-
-    /// The line typed while a preset waits: a yes applies it, anything else cancels it. Said in the note; never sent to the model.
-    pub(super) fn answer_autonomy(&mut self, text: &str) {
-        let Some(pending) = self.autonomy_pending.take() else { return };
-        if !is_yes(text) {
-            self.note = Some("Confirmación cancelada: no cambié nada.".to_owned());
-            return;
-        }
-        let Some(memory) = self.autonomy_memory() else {
-            self.note = Some(NO_MEMORY.to_owned());
-            return;
-        };
-        self.note = Some(match memory.set_autonomy(&pending.scope, pending.after, &pending.origin, crate::collector::now_ms()) {
-            Ok(()) => format!("Autonomía de {}: perfil {} aplicado.", label(&pending.scope), Preset::of(pending.after).name()),
-            Err(why) => why,
-        });
-        self.refresh_engine_view();
     }
 
     /// The text of bare `/autonomy`: a table of the six switches, the profiles, the limits and the hard ceiling.
