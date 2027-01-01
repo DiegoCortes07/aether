@@ -7,6 +7,7 @@
 //! slow repository never stops the keys. Nothing is written without Ctrl+S; with an agent at work on the file it takes a
 //! second one, and a file that changed on disk is never written over without the user choosing it.
 use crate::aether::changes::{self, file, Group, Head, Row, Snapshot, Tree};
+use crate::aether::edit::checkpoint::CheckpointStore;
 use crate::aether::workspace::{Runner, SystemRunner};
 use crate::file_diff::FileDiff;
 use crate::model::AgentEvent;
@@ -118,13 +119,16 @@ enum Ask {
 }
 
 enum Done {
-    Scan { trees: Vec<Tree>, seen: Vec<String>, events: Arc<Vec<AgentEvent>>, snapshot: Snapshot },
+    Scan { trees: Vec<Tree>, seen: Vec<String>, events: Arc<Vec<AgentEvent>>, snapshot: Snapshot, own: Own },
     Diff(Target, Result<FileDiff, String>),
     Open(Target, Result<file::Document, String>),
     Save(Vec<u8>, Result<(), file::NotSaved>),
     /// What is on disk when it is not what was opened (`Err`: it cannot be read any more).
     Disk(Option<Result<Vec<u8>, String>>),
 }
+
+/// The files the chat of AETHER changed: folder, path and when.
+type Own = Vec<(String, String, u64)>;
 
 /// The threads of one opening of the view: what they answer after it closed goes nowhere.
 struct Crew {
@@ -163,6 +167,9 @@ struct View {
     snapshot: Snapshot,
     /// What git answered last; `None` until it does.
     trees: Option<Vec<Tree>>,
+    /// Where the chat notes what it changes, and what the last scan read there.
+    checkpoints: Option<CheckpointStore>,
+    own: Own,
     items: Vec<Item>,
     /// The selected line of `items`: a file, when there is one.
     at: usize,
@@ -198,11 +205,14 @@ pub(super) struct Changes {
     view: Option<View>,
     by: By,
     runner: Arc<dyn Runner>,
+    checkpoints: Option<CheckpointStore>,
 }
 
 impl Default for Changes {
     fn default() -> Self {
-        Self { view: None, by: By::default(), runner: Arc::new(SystemRunner) }
+        // A test never reads the ones of the user.
+        let checkpoints = if cfg!(test) { None } else { CheckpointStore::default_system() };
+        Self { view: None, by: By::default(), runner: Arc::new(SystemRunner), checkpoints }
     }
 }
 
@@ -300,6 +310,8 @@ impl Changes {
             pane: Pane::List,
             snapshot: Snapshot::default(),
             trees: None,
+            checkpoints: self.checkpoints.clone(),
+            own: Own::new(),
             items: Vec::new(),
             at: 0,
             top: 0,
@@ -376,15 +388,18 @@ impl View {
     fn scan(&mut self, feed: &Feed) {
         // Share this immutable event batch. Even deriving the candidate folders from a full
         // radar and attributing changes can take several frames, independently of Git.
-        let (events, worktrees, now) = (feed.events.clone(), feed.worktrees.clone(), feed.now);
+        let (events, mut folders, now, checkpoints) = (feed.events.clone(), feed.worktrees.clone(), feed.now, self.checkpoints.clone());
         self.scan_stamp = stamp(feed.events);
         self.scanning = true;
         self.again = false;
         self.crew.run(move |runner, roots| {
-            let access = file::Access { roots, seen: changes::folders(&events, &worktrees) };
+            let own = checkpoints.map(|store| store.touched()).unwrap_or_default();
+            folders.extend(own.iter().map(|(folder, ..)| folder.clone()));
+            let access = file::Access { roots, seen: changes::folders(&events, &folders) };
             let trees = changes::scan(runner, &access.seen, &access);
-            let snapshot = changes::build(&events, trees.clone(), now);
-            Done::Scan { trees, seen: access.seen, events, snapshot }
+            let mut snapshot = changes::build(&events, trees.clone(), now);
+            changes::sign(&mut snapshot, &own);
+            Done::Scan { trees, seen: access.seen, events, snapshot, own }
         });
     }
 
@@ -396,7 +411,8 @@ impl View {
             let current = turn == self.crew.turn;
             changed |= !matches!(done, Done::Disk(None));
             match done {
-                Done::Scan { trees, seen, events, snapshot } => {
+                Done::Scan { trees, seen, events, snapshot, own } => {
+                    self.own = own;
                     self.scanning = false;
                     self.scanned = Instant::now();
                     self.trees = Some(trees);
@@ -438,7 +454,11 @@ impl View {
     fn rebuild(&mut self, feed: &Feed, prepared: Option<Snapshot>) -> bool {
         let Some(trees) = self.trees.as_ref() else { return false };
         self.built = Instant::now();
-        let snapshot = prepared.unwrap_or_else(|| changes::build(feed.events, trees.clone(), feed.now));
+        let snapshot = prepared.unwrap_or_else(|| {
+            let mut snapshot = changes::build(feed.events, trees.clone(), feed.now);
+            changes::sign(&mut snapshot, &self.own);
+            snapshot
+        });
         if snapshot == self.snapshot && !self.items.is_empty() {
             return false;
         }

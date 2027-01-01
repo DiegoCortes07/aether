@@ -34,6 +34,9 @@ const AT_ONCE: usize = 6;
 /// An untracked file larger than this gets no line count.
 const COUNTED_BYTES: u64 = 256 * 1024;
 
+/// The author of what the chat itself changed. No session has this name.
+const AETHER: &str = "AETHER";
+
 /// How a file is tied to a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Evidence {
@@ -619,6 +622,24 @@ pub(crate) fn build(events: &[AgentEvent], mut trees: Vec<Tree>, now: u64) -> Sn
         }
     }
     Snapshot { trees, authors, rows }
+}
+
+/// Whose files the chat of AETHER changed: it has no session of its own, and its checkpoints say which ones
+/// (folder, path and when). Only what git still reports as different is tied to it.
+pub(crate) fn sign(snapshot: &mut Snapshot, own: &[(String, String, u64)]) {
+    let own: HashMap<String, u64> = own.iter().map(|(folder, path, at)| (key(&format!("{folder}/{path}")), *at)).collect();
+    let Snapshot { trees, authors, rows } = snapshot;
+    for row in rows.iter_mut().filter(|row| row.state != State::Clean) {
+        let Some(tree) = row.tree.map(|at| &trees[at]) else { continue };
+        let spelled = |root: &str| own.get(&key(&format!("{root}/{}", row.rel))).copied();
+        let Some(at) = spelled(&tree.root.to_string_lossy()).or_else(|| spelled(tree.seen_as.as_deref()?)) else { continue };
+        let author = authors.iter().position(|a| a.session == AETHER).unwrap_or_else(|| {
+            authors.push(Author { session: AETHER.into(), agent: AETHER.into(), source: None, project: None, last_ts: at, live: false });
+            authors.len() - 1
+        });
+        authors[author].last_ts = authors[author].last_ts.max(at);
+        row.who.push(Who { author, evidence: Evidence::Observed, editing: false });
+    }
 }
 
 impl Snapshot {
