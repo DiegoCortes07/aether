@@ -215,6 +215,27 @@ fn a_short_answer_goes_on_with_the_order_that_asked() {
     assert!(ran && read.contains(&asked("Fusiona topic cuando acabe la revisión En develop")), "{read}");
 }
 
+/// The end of another job may be told, or ask something too, between what an order asked or offered and their answer.
+#[test]
+fn an_answer_goes_on_with_the_order_that_asked_and_not_with_the_news_told_since() {
+    let chat = Chat::new();
+    for (asks, told, answer, order) in [
+        (r#"{"say":"¿La fusiono en main?"}"#, DONE, "sí", "Fusiona topic"),
+        (r#"{"say":"¿En qué rama?","options":["En main","En develop"]}"#, r#"{"say":"Terminó. ¿Qué más reviso?"}"#, "2", "Fusiona topic En develop"),
+        (r#"{"say":"¿La fusiono en main?"}"#, r#"{"say":"Terminó. ¿Lo repito?"}"#, "sí", LOOK),
+    ] {
+        let look = chat.says(LOOK);
+        chat.answers(&[asks]);
+        chat.r.aether.say("Fusiona topic").unwrap();
+        chat.ends(&look);
+        chat.answers(&[told]);
+        assert!(chat.r.aether.wake_due());
+        chat.r.aether.wake().unwrap();
+        let (read, ran) = chat.goes_on(&chat.says(answer));
+        assert!(ran && read.contains(&asked(order)), "{answer}: {read}");
+    }
+}
+
 /// Anybody in the room may be heard.
 #[test]
 fn words_said_aloud_complete_no_order_and_may_close_one() {

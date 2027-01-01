@@ -2904,6 +2904,7 @@ impl Aether {
     fn remember_options(&self, options: &[String], build_request: Option<String>) {
         let offer = OfferedOptions { labels: options.to_vec(), build_request };
         let key = self.conversation_key();
+        self.waits.leaves(key.as_ref(), true);
         self.last_options.lock().unwrap_or_else(|e| e.into_inner()).insert(key, offer);
     }
 

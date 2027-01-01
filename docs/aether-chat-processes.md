@@ -89,6 +89,7 @@ El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves
 | «Cancelar» en un botón o en un cuestionario | se cierra solo el que te preguntaba. |
 | `/undo`, `/reset` o «parar todo» | se cierra. |
 
+- **Tu respuesta es para quien te preguntó**, aunque antes de escribirla llegue la noticia de otro encargo.
 - **Ctrl+X** cierra solo el encargo del turno que cortas. «Sigue» lo retoma.
 - **Cerrar un encargo no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más: tu «sí» vale para ese paso, y «sigue» retoma el encargo entero. Para detenerlo, usa `/kill`.
 - **Ante la duda, se cierra.** Te cuesta una respuesta; lo contrario sería dar un paso que ya no querías.

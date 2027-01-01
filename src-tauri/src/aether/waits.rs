@@ -173,6 +173,9 @@ struct Arrival {
     request: String,
 }
 
+/// What a conversation is about: the order of its last turn, that one in one line, how it is followed, and its step.
+type Talk = (u64, String, FollowUp, Step);
+
 #[derive(Default)]
 struct Chat {
     id: u64,
@@ -189,6 +192,10 @@ struct Chat {
     shown: bool,
     /// For the order of the last turn, when that one is closed.
     step: Step,
+    /// What it was about before the news told since, which left them nothing to answer.
+    before: Option<Talk>,
+    /// The same when AETHER last offered them options: they may pick one even after the question of another order.
+    offered: Option<Talk>,
     arrived: Vec<Arrival>,
     /// Turns opened here for each order since the user last wrote.
     alone: HashMap<u64, u32>,
@@ -213,6 +220,17 @@ impl Chat {
         let last = self.order(self.asked_order).filter(|order| order.open)?;
         let does = |order: &&Order| !request::only_asks(questionnaire::asked_for(&order.text));
         Some(last).filter(does).or_else(|| self.orders.iter().rev().filter(|order| order.open).find(does)).or(Some(last)).map(|order| order.id)
+    }
+
+    fn talk(&self) -> Talk { (self.asked_order, self.asked.clone(), self.follow_up, self.step) }
+
+    fn talk_of(&mut self, talk: Talk) { (self.asked_order, self.asked, self.follow_up, self.step) = talk; }
+
+    /// They write again. What they pick, or answer when something `waits`, is for the order that offered or asked it: the
+    /// news of another one only came in between. So did those of no order at all.
+    fn back(&mut self, picks: bool, waits: bool) {
+        let before = self.before.take().filter(|_| waits || self.order(self.asked_order).is_none());
+        if let Some(talk) = self.offered.clone().filter(|_| picks).or(before) { self.talk_of(talk); }
     }
 
     /// A new order of theirs.
@@ -260,13 +278,13 @@ impl Chat {
 
     fn close_but(&mut self, kept: Option<u64>) {
         for order in &mut self.orders { order.open &= Some(order.id) == kept; }
-        (self.follow_up, self.step) = Default::default();
+        (self.follow_up, self.step, self.before, self.offered) = Default::default();
     }
 
     fn close_last(&mut self) {
         let last = self.asked_order;
         for order in self.orders.iter_mut().filter(|order| order.id == last) { order.open = false; }
-        (self.follow_up, self.step) = Default::default();
+        (self.follow_up, self.step, self.before) = Default::default();
     }
 
     /// Whether the news of this order may still open a turn by themselves.
@@ -377,6 +395,15 @@ impl State {
         (chat.asks, chat.shown) = (asks, chat.shown || shows);
     }
 
+    /// The turn that runs leaves them something to answer: that is for its own order, when it has one. With `options` they
+    /// may pick one later, past what the next turns ask.
+    pub(super) fn leaves(&self, conversation: Option<&String>, options: bool) {
+        let mut book = self.book();
+        let chat = book.chat(conversation);
+        if chat.order(chat.asked_order).is_some() { chat.before = None; }
+        if options { chat.offered = Some(chat.before.clone().unwrap_or_else(|| chat.talk())); }
+    }
+
     /// The user is here, and typed what they `said`: an order of its own, more about the one of the last turn, or something
     /// against what goes on. What they pick on a screen says nothing (None), and a `choice` among options is an answer. A
     /// question, or an order about something else, leaves the others open. Gives back the whole order when these words go on
@@ -386,7 +413,9 @@ impl State {
         book.orders += 1;
         let id = book.orders;
         let chat = book.chat(conversation);
-        let (asks, shown, step) = (std::mem::take(&mut chat.asks), std::mem::take(&mut chat.shown), std::mem::take(&mut chat.step) == Step::Asked);
+        let (asks, shown) = (std::mem::take(&mut chat.asks), std::mem::take(&mut chat.shown));
+        chat.back(choice.is_some(), asks || shown);
+        let step = std::mem::take(&mut chat.step) == Step::Asked;
         chat.alone.clear();
         let kept = chat.kept();
         // «Sigue» needs something to go on with.
@@ -442,6 +471,7 @@ impl State {
         let id = book.orders;
         let chat = book.chat(conversation);
         let asked = std::mem::take(&mut chat.asks) | std::mem::take(&mut chat.shown);
+        chat.back(choice.is_some(), asked);
         chat.step = Step::None;
         chat.alone.clear();
         if [said, choice].into_iter().flatten().any(request::against) || !asked && said.is_some_and(request::denies) { chat.close(); }
@@ -629,6 +659,8 @@ impl State {
         let last = *turns == MAX_ALONE;
         // What this turn starts, and the «sí» to what it asks, belong to the same order. An agent it launches is followed like
         // the ones before it; the timer that opened it is not set again.
+        let talk = chat.talk();
+        chat.before.get_or_insert(talk);
         chat.follow_up = FollowUp::default();
         chat.asked_order = id;
         chat.step = if arrivals[0].closed { Step::Asked } else { Step::None };
@@ -670,6 +702,7 @@ impl State {
         chat.undone += 1;
         chat.asked.clear();
         chat.orders.clear();
+        (chat.before, chat.offered) = Default::default();
         chat.follow_up = FollowUp::default();
         chat.arrived.retain(|a| a.launch.is_none());
         for arrival in &mut chat.arrived { arrival.request.clear(); }
@@ -897,12 +930,20 @@ impl Aether {
             } else {
                 self.resume_after_power(*next).unwrap_or_else(|why| format!("No se lanzó el trabajo: {why}"))
             };
-            return Ok(TurnOutcome { reply: self.finish_turn(&text, true) });
+            let reply = self.finish_turn(&text, true);
+            self.left_to_answer(&reply);
+            return Ok(TurnOutcome { reply });
         }
         let turn = turn(&arrivals, last, self.context_limits().0);
         let result = self.say_locked_with_context(&turn.shown, &[], false, None, None, None, None, Some(&turn));
         self.benchmark_turn(&result);
+        self.left_to_answer(result.as_ref().map_or("", |out| out.reply.as_str()));
         result
+    }
+
+    /// A turn nobody wrote ends with `reply`. Only when it asks them something does it take the place of what waited before.
+    fn left_to_answer(&self, reply: &str) {
+        if leaves_a_question(reply) || !self.nothing_asked() { self.waits.leaves(self.conversation_key().as_ref(), false); }
     }
 
     fn unasked(&self, why: &AtomicBool) -> Unasked<'_> {

@@ -217,6 +217,58 @@ fn a_button_and_a_form_end_an_order_only_when_they_cancel_it() {
     }
 }
 
+/// The news of another order may come between what AETHER asked and their answer.
+#[test]
+fn an_answer_is_for_the_order_that_asked_and_not_for_the_news_told_since() {
+    let here = chat();
+    // «Integra alfa» was the last they typed, and the job of the other one ends after its turn.
+    let two = || {
+        let state = State::default();
+        let beta = ordered(&state, "lanza beta");
+        ordered(&state, "integra alfa");
+        (state, beta)
+    };
+    let news = |state: &State, job: &Origin, asks: bool| {
+        state.push(job, "p1 · beta: terminó.", "");
+        state.take(here.as_ref()).unwrap();
+        if asks { state.leaves(here.as_ref(), false); }
+    };
+    let says = |state: &State, asked: bool, said: &str, choice: Option<&str>| {
+        state.asks(here.as_ref(), asked, false);
+        state.heard(here.as_ref(), Some(said), choice).map(|order| questionnaire::chosen(&order))
+    };
+    for (asks, order) in [(false, "integra alfa"), (true, "lanza beta")] {
+        let (state, beta) = two();
+        for _ in 0..2 { news(&state, &beta, asks); }
+        assert_eq!(says(&state, true, "sí", None).as_deref(), Some(order));
+        assert_eq!(state.order(here.as_ref()).as_deref(), Some(order), "what this turn starts is of the same one");
+    }
+    // Nothing asked: it is about what they read last.
+    let (state, beta) = two();
+    news(&state, &beta, false);
+    assert_eq!(says(&state, false, "dale", None).as_deref(), Some("lanza beta"));
+    // An option is still of the order that offered it, whatever another one asked since.
+    let (state, beta) = two();
+    state.leaves(here.as_ref(), true);
+    news(&state, &beta, true);
+    assert_eq!(says(&state, true, "2", Some("En develop")).as_deref(), Some("integra alfa\nEn develop"));
+    // «Avísame» is no order: what it told, or asked, leaves them with the one before.
+    for asks in [false, true] {
+        let (state, beta) = two();
+        news(&state, &beta.about("avísame cuando termine beta"), asks);
+        assert_eq!(says(&state, asks, "sí, en main", None).as_deref(), Some("integra alfa\nsí, en main"));
+    }
+    // A stop, or a cut of the turn that told them, leaves nothing of it.
+    let (state, beta) = two();
+    news(&state, &beta, false);
+    state.stop();
+    assert_eq!(says(&state, true, "sí", None), None);
+    let (state, beta) = two();
+    news(&state, &beta, false);
+    state.cut(here.as_ref());
+    assert_eq!(says(&state, true, "sigue", None).as_deref(), Some("lanza beta\nsigue"));
+}
+
 /// The news of a closed order ask before anything else: what they agree to is that step, and not all it had asked for.
 #[test]
 fn a_yes_to_the_news_of_a_closed_order_is_for_that_step() {
@@ -229,6 +281,7 @@ fn a_yes_to_the_news_of_a_closed_order_is_for_that_step() {
         state.heard(here.as_ref(), Some("cancela"), None);
         state.push(&job, "El agente de «uno» terminó.", "");
         assert!(state.take(here.as_ref()).unwrap().0[0].closed && state.launched_here(here.as_ref()).is_empty());
+        if asks || shows { state.leaves(here.as_ref(), false); }
         state.asks(here.as_ref(), asks, shows);
         (state, job)
     };
