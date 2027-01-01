@@ -16,6 +16,7 @@ mod several_agents;
 mod opencode;
 mod promises;
 mod source_eval;
+mod stretches;
 mod wakes;
 
 struct Quiet;
@@ -676,7 +677,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
         draft: Default::default(),
-        unrun: Default::default(), more: Default::default(),
+        unrun: Default::default(), more: Default::default(), stretch: 1,
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, has_image_guide: false, save_transcript: true, meter: None,
         sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,

@@ -93,6 +93,10 @@ No da permisos. Cada llamada pasa por las mismas comprobaciones, confirmaciones 
 
 Los motores por API contestan una herramienta que no está en la lista con los nombres parecidos, sin ejecutarla, y el turno sigue. Lo hacen hasta tres respuestas seguidas; la cuarta termina el turno.
 
+## Cuando se acaban los pasos
+
+En el chat interactivo, un turno que llega a su límite de pasos sigue solo si las últimas llamadas todavía traían algo nuevo. Aether lo dice en una línea («Llegué al límite de pasos de este tramo y sigo (2 de 3).»). Una petición tiene tres tramos como máximo; el tercero termina con lo que se hizo, lo que falta y «¿Quieres que continúe?». Cada tramo conserva su detector de llamadas repetidas y Esc lo detiene. Si no había nada nuevo, si quedó una pregunta abierta o si se consultó la web, pregunta en el primer límite. No hay tramos en el chat supervisado ni en los motores sin adaptador nativo.
+
 ## Cuando pides un agente
 
 Si pides uno o varios agentes («lanza tres agentes para…»), el modelo no puede hacer ese mismo trabajo a mano con `run_operation`, `project_process`, `run_command`, `edit_file` ni `write_file` hasta que algún agente lo reciba. Si la petición tiene además pasos propios («…y luego compila»), esas herramientas quedan abiertas. El tamaño de lo que pides ya no decide nada.

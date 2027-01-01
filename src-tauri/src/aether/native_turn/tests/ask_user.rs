@@ -7,7 +7,7 @@ type ChatScript = Box<dyn Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantE
 /// A chat engine that keeps its session: each turn runs the script with its number.
 pub(super) struct Chat { script: ChatScript, turns: Mutex<Vec<(Option<String>, String)>> }
 impl Chat {
-    fn new(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Arc<Self> {
+    pub(super) fn new(script: impl Fn(usize, &mut Mcp) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self { script: Box::new(script), turns: Mutex::default() })
     }
     pub(super) fn turns(&self) -> Vec<(Option<String>, String)> { self.turns.lock().unwrap().clone() }

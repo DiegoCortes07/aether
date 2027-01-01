@@ -51,6 +51,12 @@ pub(crate) const BACKGROUND_STATUS: &str = "background_status";
 mod more_tools;
 pub(crate) use more_tools::NAME as MORE_TOOLS;
 
+/// How many times one request may use up its steps: each stretch that ends with something new goes on by itself, and the
+/// last one asks.
+const MAX_STRETCHES: u32 = 3;
+/// What a stretch tells the next one of its calls when the provider keeps the conversation: it has them there, whole.
+const STRETCH_NOTES: usize = 24;
+
 /// The tools only a native turn has, in the order its catalog lists them (`TurnTools::effect_free_tools`).
 pub(crate) const TURN_TOOLS: [&str; 7] = [OFFER_OPTIONS, SUGGEST_REPLIES, PROPOSE_TASKS, ASK_USER, WAIT_FOR, BACKGROUND_STATUS, MORE_TOOLS];
 
@@ -262,6 +268,8 @@ pub(super) struct NativeInput<'a> {
     unrun: Arc<Mutex<Vec<(String, String)>>>,
     /// The groups `more_tools` turned on, which last for the same turn.
     more: Arc<more_tools::TurnedOn>,
+    /// Which of the `MAX_STRETCHES` of the request this is, from 1.
+    stretch: u32,
     pub user: &'a str,
     pub profile: Option<&'a str>,
     pub delegation_only: Option<&'a Path>,
@@ -1018,6 +1026,8 @@ enum Again {
     Search,
     /// Its answer, which the user already has, promises to come back, or seems to, and nothing will bring it back.
     Promise(super::promises::Promise),
+    /// It ran out of steps while it still found something new.
+    Stretch,
 }
 
 enum RetryReason {
@@ -1545,6 +1555,28 @@ impl Aether {
             }
         }
         let worked = console.as_ref().is_some_and(|access| access.worked());
+        let out_of_steps = match &result {
+            Ok(_) => closing == Some(Brake::Checkpoint),
+            Err(e) => (e.code == "max_turns" && closing.is_none_or(|brake| brake == Brake::Checkpoint))
+                || (e.code == "cancelled" && closing == Some(Brake::Checkpoint)),
+        };
+        let goes_on = out_of_steps && turn.is_some() && self.direct_chat() && input.stretch < MAX_STRETCHES
+            && !stopped_by_user && !ran_out && questions.is_empty() && options.is_empty() && !self.has_web_evidence()
+            && input.mending.is_none() && input.delegation_only.is_none() && matches!(input.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnly)
+            && (worked || host.progress.lock().unwrap_or_else(|e| e.into_inner()).fresh());
+        if goes_on && result.is_err() {
+            let remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+            return NativeOutcome::Continue {
+                tool_results: self.next_stretch(input, &host, &remaining, "", worked, false),
+                remaining: remaining.into_steps(),
+                sources,
+                committed,
+                sent_on: input.sent_on,
+                // The provider ended that conversation halfway through a call.
+                carry_session: None,
+                why: Again::Stretch,
+            };
+        }
         if let Some(reason) = closing.filter(|_| result.is_err() && !stopped_by_user) {
             if self.has_web_evidence() {
                 if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
@@ -1572,6 +1604,17 @@ impl Aether {
                 // and unattended steps remain from the user's request or propose_tasks.
                 let mut remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
                 remaining.close(input.sent_on.is_some(), &answer.text);
+                if goes_on {
+                    return NativeOutcome::Continue {
+                        tool_results: self.next_stretch(input, &host, &remaining, &answer.text, worked, carry_session.is_some()),
+                        remaining: remaining.into_steps(),
+                        sources,
+                        committed,
+                        sent_on: input.sent_on,
+                        carry_session,
+                        why: Again::Stretch,
+                    };
+                }
                 // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
@@ -1815,6 +1858,11 @@ impl Aether {
                 NativeOutcome::Done(Err(e))
             }
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
+            // The stretch before this one did find something: what it says is what the limit would have said without it.
+            Err(e) if input.stretch > 1 && !native_used && host.calls.load(Ordering::SeqCst) == 0 && (has_draft || !sources.is_empty()) => {
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
+                NativeOutcome::Done(Ok(close(Brake::Checkpoint)))
+            }
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if (opencode_disconnect || agy_disconnect) && has_draft => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
@@ -1890,6 +1938,26 @@ impl Aether {
                 NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
             }
         }
+    }
+
+    /// What a stretch that ran out of steps leaves to the next one. The user sees that the turn goes on, not a question.
+    fn next_stretch(&self, input: &NativeInput<'_>, host: &TurnTools, remaining: &backlog::NativePlan, said: &str, worked: bool, carried: bool) -> Vec<String> {
+        let mut notes = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
+        if carried { notes.drain(..notes.len().saturating_sub(STRETCH_NOTES)); }
+        {
+            let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
+            if draft.is_empty() { draft.push(said); }
+            draft.push("\n\n");
+        }
+        if !said.trim().is_empty() {
+            notes.push(format!("[AETHER] Your own summary when the steps ran out:\n{}\n", context::tool_text(said, context::TOOL_RESULT_BYTES)));
+        }
+        if worked { notes.push(TERMINAL_WORKED.to_owned()); }
+        self.publish_tasks(remaining.labels());
+        if input.save_transcript {
+            self.emit(AetherEvent::Say { text: format!("Llegué al límite de pasos de este tramo y sigo ({} de {MAX_STRETCHES}).", input.stretch + 1), is_final: false });
+        }
+        notes
     }
 
     /// A fresh, ephemeral request: no bridge, native session, streamed draft or dispatch loop.
@@ -2266,6 +2334,9 @@ impl Aether {
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
         let more = Arc::new(more_tools::TurnedOn::default());
+        let mut stretch = 1;
+        // The attempt that runs is a whole stretch, not what was left of one.
+        let mut stretches = false;
         let mut allow_nudge = !t.continuing;
         let mut web_nudged = false;
         // The attempt that runs is the step to keep a promise or take it back: the user has the answer that made it.
@@ -2288,7 +2359,7 @@ impl Aether {
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let max_turns = if mending.is_some() {
                 2
-            } else if attempt > 0 {
+            } else if attempt > 0 && !stretches {
                 backlog::CONTINUE_STEPS as u32
             } else {
                 (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS)
@@ -2346,9 +2417,9 @@ impl Aether {
                 && t.engine.images().is_empty() && !self.thread.portable.attachment() && !retried;
             let (mut binding, console_system) = if !can_bind {
                 (None, None)
-            } else if attempt > 0 {
+            } else if attempt > 0 && !stretches {
                 let cont = carry_session.as_ref().and_then(|(id, from_console)| {
-                    let mut bound = self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, extra_system_hash, id)?;
+                    let mut bound = self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, None, None, extra_system_hash, id)?;
                     if *from_console {
                         Arc::get_mut(&mut bound.session).expect("fresh continuation session").console_resumable = true;
                     }
@@ -2356,7 +2427,7 @@ impl Aether {
                 });
                 (cont, None)
             } else {
-                let wants_console = save_transcript && !read_only && !continuing
+                let wants_console = save_transcript && !read_only && (!continuing || stretches)
                     && matches!(gate, backlog::OwnedToolGate::Normal)
                     && !self.awaits_agent(t.original.unwrap_or(t.user));
                 let console_folder = wants_console
@@ -2370,15 +2441,20 @@ impl Aether {
                 });
                 let console_rules_hash = console_system_base.as_deref().map(super::chat_session::hash_text);
                 let scoped_folder = if console_system_base.is_some() { console_folder.as_deref() } else { None };
-                let mut bound = self.chat_binding_for(
-                    native.id,
-                    &turn_model,
-                    t.profile,
-                    rule_caps,
-                    scoped_folder,
-                    console_rules_hash,
-                    extra_system_hash,
-                );
+                // A new stretch goes on in the provider's own conversation when it ended that one well.
+                let mut bound = match &carry_session {
+                    Some((id, from_console)) if stretches && *from_console == scoped_folder.is_some() =>
+                        self.chat_binding_continuation(native.id, &turn_model, t.profile, rule_caps, scoped_folder, console_rules_hash, extra_system_hash, id),
+                    _ => self.chat_binding_for(
+                        native.id,
+                        &turn_model,
+                        t.profile,
+                        rule_caps,
+                        scoped_folder,
+                        console_rules_hash,
+                        extra_system_hash,
+                    ),
+                };
                 let mut clear_bound = false;
                 let sys = match (bound.as_mut(), console_system_base, scoped_folder) {
                     (Some(chat), Some(sys), Some(expected_folder)) => {
@@ -2451,6 +2527,7 @@ impl Aether {
                 draft: draft.clone(),
                 unrun: unrun.clone(),
                 more: more.clone(),
+                stretch,
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(turn_model.as_ref()), effort: effective_effort,
                 system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 has_image_guide: !image_guide.is_empty(),
@@ -2514,7 +2591,12 @@ impl Aether {
                     if why == Again::Steps {
                         results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
                     }
-                    let read_or_reply_only = !remaining.is_empty()
+                    stretches = why == Again::Stretch;
+                    if stretches {
+                        stretch += 1;
+                        results.push("[AETHER] You ran out of steps and have a new stretch of them for the same request. The user has read nothing of yours yet. Go on from the results above: never repeat what changed something, and read again only what you need in full. When the request is done, write the whole final answer. Do not ask whether to continue.\n".to_owned());
+                    }
+                    let read_or_reply_only = !stretches && !remaining.is_empty()
                         && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
                     mending = if let Again::Promise(sure) = why { Some(sure) } else { None };
                     // To keep a promise it only looks, or leaves a wait: what it did is done.
