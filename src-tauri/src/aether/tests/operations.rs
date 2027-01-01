@@ -86,7 +86,7 @@ fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
 
 #[test]
 fn how_free_the_chat_is_comes_from_its_gates_and_the_model_reads_the_same_lines() {
-    let r = interactive(&[r#"{"say":"Hola."}"#, r#"{"say":"Dictado."}"#]);
+    let r = interactive(&[r#"{"say":"Hola."}"#]);
     let now = || r.aether.freedom(None, &[]).unwrap();
     let free = now();
     assert!(free.contains("sin volver a preguntar") && free.contains("Siempre pregunto antes de cerrar, borrar o reiniciar un agente"), "{free}");
@@ -94,12 +94,11 @@ fn how_free_the_chat_is_comes_from_its_gates_and_the_model_reads_the_same_lines(
     r.aether.say("hola").unwrap();
     let prompt = r.prompts()[0].clone();
     assert!(prompt.contains(&free) && !prompt.contains("Anything else waits for the user's yes"), "{prompt}");
-    // A spoken message edits nothing by itself, and the model knows.
-    r.aether.say_with_images("hola", &[], true, None, None).unwrap();
-    assert_eq!(r.prompts()[1].contains("que lo pida escrito"), !r.aether.turn_edits_frozen());
     // What closes it is said with what opens it.
     r.aether.set_edits_enabled(false).unwrap();
     assert!(now().contains("No edito archivos ni ejecuto comandos") && now().contains("/edits on"), "{}", now());
+    r.aether.set_edits_enabled(true).unwrap();
+    assert_eq!(now(), free);
     r.memory.autonomy_emergency_stop(5).unwrap();
     assert!(now().contains("/autonomy set enabled on"), "{}", now());
     // A supervised host goes by its switches, and its model reads them.
@@ -111,16 +110,20 @@ fn how_free_the_chat_is_comes_from_its_gates_and_the_model_reads_the_same_lines(
 
 #[test]
 fn a_typed_line_with_an_image_starts_like_any_other_and_a_spoken_one_does_not() {
-    let mut r = rig(&[r#"{"say":"Vista."}"#, r#"{"say":"Oído."}"#], none());
+    let mut r = interactive(&[r#"{"say":"Vista."}"#, r#"{"say":"Oído."}"#]);
     // Nothing saved: what the chat allows is its first-use default.
     r.memory = Arc::new(Memory::open_in_memory().unwrap());
     r.aether.assistant.set_memory(r.memory.clone());
     let _console = r.aether.console_events();
-    r.aether.bind_conversation("fresh");
-    r.aether.say_with_images("arregla lo que se ve aquí", &["missing-test-image.png".into()], false, None, None).unwrap();
+    r.aether.say_with_images("¿qué ves aquí?", &["missing-test-image.png".into()], false, None, None).unwrap();
     assert!(r.aether.turn_edits_frozen());
-    r.aether.say_with_images("arregla el título", &[], true, None, None).unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("sin volver a preguntar") && !prompt.contains("que lo pida escrito"), "{prompt}");
+    // A spoken one edits nothing by itself, and the model knows.
+    r.aether.say_with_images("¿y ahora?", &[], true, None, None).unwrap();
     assert!(!r.aether.turn_edits_frozen());
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("que lo pida escrito"), "{prompt}");
 }
 
 #[test]

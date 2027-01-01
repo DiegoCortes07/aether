@@ -54,8 +54,10 @@ impl Aether {
         let Some(memory) = self.assistant.memory() else { return Some("la memoria no está disponible.".into()) };
         if folder.map_or_else(|| self.edits_enabled(), |folder| self.project_edits_enabled(Path::new(folder))) { return None; }
         let chat = memory.chat_settings();
-        Some(if !chat.enabled { "el interruptor maestro está apagado; enciéndelo con /autonomy set enabled on".into() }
-            else if let Some(own) = folder.and_then(|folder| memory.autonomy_override_for(folder).ok().flatten()) {
+        let own = folder.and_then(|folder| memory.autonomy_override_for(folder).ok().flatten());
+        // `/edits on` turns both on, so the master is named only where it is all that is missing.
+        Some(if !chat.enabled && (chat.edits || own.is_some()) { "el interruptor maestro está apagado; enciéndelo con /autonomy set enabled on".into() }
+            else if let Some(own) = own {
                 format!("este proyecto lo tiene apagado; enciéndelo con /autonomy set {} on --project {}", if own.flags.enabled { "edits" } else { "enabled" }, own.project)
             }
             else { "las ediciones están apagadas; enciéndelas con /edits on".into() })
