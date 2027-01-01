@@ -2090,7 +2090,7 @@ fn a_restarted_vm_launches_what_its_order_asked_for_unless_they_closed_it() {
     let args = json!({"action":"agent","agent":"claude","task":"Revisa el parser"});
     for (typed, closes, expected) in [
         (true, false, "Solicitud registrada: Claude en «nube»"),
-        (true, true, "La máquina ya está lista, pero el encargo que pedía este trabajo se cerró y no lancé nada. ¿Lanzo ahora"),
+        (true, true, "La máquina ya está lista, pero la petición de este trabajo ya se cerró y no lancé nada. ¿Lanzo ahora"),
         // A command of the interface opens no order.
         (false, false, "La máquina ya está lista. ¿Lanzo ahora"),
     ] {

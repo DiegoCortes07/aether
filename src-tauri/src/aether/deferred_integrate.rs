@@ -1382,7 +1382,7 @@ impl Aether {
         } else if self.sent_elsewhere(item) {
             why.push("Después dijiste que fuera a otra rama.".to_owned());
         } else if item.mode == Mode::Preauthorized && item.order.is_none() {
-            why.push("El encargo que la pedía ya se cerró.".to_owned());
+            why.push("La petición de esta integración ya se cerró.".to_owned());
         }
         (item.mode == Mode::ConfirmWhenReady || !why.is_empty()).then_some(why)
     }

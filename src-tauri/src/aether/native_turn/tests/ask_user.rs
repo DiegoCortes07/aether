@@ -258,7 +258,7 @@ fn a_form_ends_the_order_that_asked_only_with_an_answer_that_cancels_it() {
         crate::aether::Aether::follow(&Arc::downgrade(&r.aether), &job, "La exportación terminó.", "12 chats");
         r.aether.wake().unwrap();
         let turns = chat.turns();
-        assert!(turns.len() == 3 && turns[2].1.contains("Ese encargo ya se cerró") == closes, "{reply:?}: {turns:?}");
+        assert!(turns.len() == 3 && turns[2].1.contains("Esa petición ya se cerró") == closes, "{reply:?}: {turns:?}");
     }
 }
 

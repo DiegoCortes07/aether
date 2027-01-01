@@ -8,7 +8,7 @@ use dispatch::worktree_tests::{temp_repo, TempRepo};
 const DONE: &str = r#"{"say":"De acuerdo."}"#;
 const MERGE: &str = "Fusiona topic en main y cuando termine ejecuta la comprobación";
 const LOOK: &str = "Ejecuta las dos consultas de diagnóstico";
-const CLOSED: &str = "Ese encargo ya se cerró";
+const CLOSED: &str = "Esa petición ya se cerró";
 
 /// The scripted model. Each time it answers it has started a job, and what that one would come back with stays here. It may
 /// also think until the user cuts it.

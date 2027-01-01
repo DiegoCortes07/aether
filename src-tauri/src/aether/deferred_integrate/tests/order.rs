@@ -399,7 +399,7 @@ fn an_order_they_took_back_leaves_it_to_ask() {
             if closed { chat = chat.reopened(|_| {}); }
             chat.rest();
             let question = chat.asks();
-            let why = if closed { "La programaste en una ventana de AETHER que ya se cerró." } else { "El encargo que la pedía ya se cerró." };
+            let why = if closed { "La programaste en una ventana de AETHER que ya se cerró." } else { "La petición de esta integración ya se cerró." };
             assert!(question.contains(why), "{question}");
         }
     }

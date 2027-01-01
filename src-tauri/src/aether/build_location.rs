@@ -6,7 +6,7 @@ pub(super) enum Destination { Local, Cloud, Ask, NotBuild }
 pub(super) const QUESTION: &str = "¿Llevo la compilación a la nube? También puedes compilar en este PC solo esta vez o cancelar.";
 pub(super) const CHOICE_OPTIONS: [&str; 3] = ["Compila en mi PC", "Compila en la nube (VM)", "Cancelar (no compilar)"];
 /// What an integration that leaves its build for the cloud answers, after how it went.
-pub(super) const CLOUD_AFTER: &str = "No recompila en este PC: el encargo pide la compilación en la nube. Cuando la integración termine, sigue con cloud_machine.";
+pub(super) const CLOUD_AFTER: &str = "No recompila en este PC: la petición pide la compilación en la nube. Cuando la integración termine, sigue con cloud_machine.";
 pub(super) const HANDOFF: &str = "Honor the user's explicit build location. Otherwise prefer Aether's configured cloud builder, or another compatible free build VM already authorized for this project. Use Aether's build workflow, not a new remote connection. If no suitable VM is available or the target is unclear, ask the user before using this PC. If you cannot ask here, ask the user to return to Aether and do not build locally until they choose this PC. Always respect project policy and confirmation requirements.";
 
 /// Where the user wants the build of a request that their answers may have completed (`questionnaire`): the last answer that
@@ -104,8 +104,8 @@ impl super::Aether {
         let (kind, why) = match destination {
             Destination::Cloud => (Because::Arguments, "No hace falta volver a elegir el destino del build: es la nube. Usa cloud_machine para el proyecto solicitado, sin cambiar al PC."),
             Destination::Local => (Because::Arguments, "No hace falta volver a elegir el destino del build: es este PC. Usa la operación local del proyecto, no la nube."),
-            Destination::Ask => (Because::Permission, "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita el encargo."),
-            Destination::NotBuild => (Because::Permission, "Antes de elegir el destino del build, comprueba el encargo: no se pidió compilar. Para fusionar sin compilar, usa las herramientas de Git."),
+            Destination::Ask => (Because::Permission, "Falta elegir el destino del build. Pregunta solo ese dato, sin exigir que repita la petición."),
+            Destination::NotBuild => (Because::Permission, "Antes de elegir el destino del build, comprueba la petición: no pide compilar. Para fusionar sin compilar, usa las herramientas de Git."),
         };
         Some(kind.says(why))
     }
