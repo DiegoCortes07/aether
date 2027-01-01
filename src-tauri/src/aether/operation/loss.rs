@@ -1,8 +1,9 @@
 //! What a command would lose for good, and whether the words of the order asked for it. The commands are the destructive
 //! ones of `assistant::policy`, read as commands and not as words; the order is the user's, as the host bound it, and
 //! never the model's text. When in doubt nobody asked: one plain «sí» to the question settles it (`Asked`).
-use super::line::{Line, Step, Word};
+use super::line::{absolute, Line, Step, Word};
 use crate::assistant::policy::fold;
+use std::path::Path;
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,8 @@ pub(super) struct Loss {
     pub(super) what: What,
     /// What goes, as the command names it; empty when it does not.
     pub(super) target: String,
+    /// The project or the machine where it goes, when `target` alone does not say it.
+    pub(super) place: String,
 }
 
 /// What the user was asked about and what they said yes to, while the order is the same one.
@@ -46,6 +49,11 @@ impl Asked {
         open
     }
 
+    /// The same thing as one of `losses` was asked about in another place.
+    pub(super) fn elsewhere(&self, losses: &[Loss]) -> bool {
+        losses.iter().any(|loss| self.asked.iter().chain(&self.settled).any(|known| known.place != loss.place && known.what == loss.what && known.target == loss.target))
+    }
+
     /// The user wrote `said`: a yes settles what was asked, and nobody asks it any more.
     pub(super) fn answered(&mut self, said: &str, yes: impl Fn(&Loss) -> bool) {
         let settled = std::mem::take(&mut self.asked).into_iter().filter(|loss| yes(loss)).collect::<Vec<_>>();
@@ -69,46 +77,69 @@ const EMPTIES: &[&str] = &["drop table", "drop database", "drop schema", "trunca
 const NAME_CHARS: usize = 120;
 
 impl Loss {
-    fn new(what: What, target: &str) -> Self { Self { what, target: target.trim_matches(['"', '\'']).to_owned() } }
+    fn new(what: What, target: &str) -> Self { Self { what, target: target.trim_matches(['"', '\'']).to_owned(), place: String::new() } }
 
     fn shown(&self) -> String {
-        let last = self.target.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
-        let name = if self.target.chars().count() > NAME_CHARS { format!("…/{last}") } else { self.target.clone() };
+        let name = if self.target.chars().count() > NAME_CHARS { format!("…/{}", last(&self.target)) } else { self.target.clone() };
         format!("«{}»", crate::assistant::clean(&name, NAME_CHARS))
     }
 
-    /// Nobody can be asked about it: the command says it with a variable, or not at all.
-    pub(super) fn hidden(&self) -> bool {
-        let lower = self.target.to_lowercase();
-        self.what == What::Folder && lower.is_empty()
-            || lower.match_indices('$').any(|(at, _)| !["env:", "home", "pwd", "userprofile", "tmpdir"].iter().any(|known| lower[at + 1..].trim_start_matches('{').starts_with(known)))
+    /// What nobody can be asked about: the command says what goes, or where, with a variable or not at all.
+    pub(super) fn hidden(&self) -> Option<&str> {
+        let unknown = |text: &&str| {
+            let lower = text.to_lowercase();
+            lower.match_indices('$').any(|(at, _)| !["env:", "home", "pwd", "userprofile", "tmpdir"].iter().any(|known| lower[at + 1..].trim_start_matches('{').starts_with(known)))
+        };
+        if self.what == What::Folder && self.target.is_empty() { return Some(""); }
+        [self.target.as_str(), self.place.as_str()].into_iter().find(unknown)
     }
 }
 
+/// The last part of a path.
+fn last(path: &str) -> &str { path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default() }
+
+/// «a», «b» y «c», each once.
+fn joined(names: impl Iterator<Item = String>) -> (String, usize) {
+    let mut all: Vec<String> = Vec::new();
+    for name in names { if !all.contains(&name) { all.push(name); } }
+    let count = all.len();
+    (match all.pop() { Some(last) if count > 1 => format!("{} y {last}", all.join(", ")), last => last.unwrap_or_default() }, count)
+}
+
 /// The questions that settle `losses`, for the user: one for each kind of thing, with the names the command gives.
-pub(super) fn questions(losses: &[Loss]) -> String {
+/// `elsewhere`: they were asked the same about another place, so each question says its own.
+pub(super) fn questions(losses: &[Loss], elsewhere: bool) -> String {
     let mut asks: Vec<String> = Vec::new();
+    let (places, known) = joined(losses.iter().filter(|loss| elsewhere && !loss.place.is_empty()).map(|loss| format!("«{}»", crate::assistant::clean(last(&loss.place), NAME_CHARS))));
+    if known > 0 { asks.push(format!("En {places}:")); }
     for (at, loss) in losses.iter().enumerate() {
         if losses[..at].iter().any(|before| before.what == loss.what) { continue; }
         let (one, several, none, after) = loss.what.question();
         let same = || losses.iter().filter(|other| other.what == loss.what);
         if same().any(|other| other.target.is_empty()) { asks.push(format!("{none}{after}?")); }
-        let names = same().filter(|other| !other.target.is_empty()).map(Loss::shown).collect::<Vec<_>>();
-        let Some((last, others)) = names.split_last() else { continue };
-        asks.push(if others.is_empty() { format!("{one}{last}{after}?") } else { format!("{several}{} y {last}{after}?", others.join(", ")) });
+        let (names, count) = joined(same().filter(|other| !other.target.is_empty()).map(Loss::shown));
+        if count > 0 { asks.push(format!("{}{names}{after}?", if count > 1 { several } else { one })); }
     }
     format!("{} No se puede deshacer.", asks.join(" "))
 }
 
-/// What `line` would lose. `exists`: whether a name is a file or folder there, which tells `git checkout <file>` from a branch.
-pub(super) fn of(line: &Line, exists: &dyn Fn(&str) -> bool) -> Vec<Loss> {
+/// What `line` would lose. `exists`: whether a file or folder is there, which tells `git checkout <file>` from a branch.
+/// `project`: the one that holds a folder. Both get paths from where the line starts.
+pub(super) fn of(line: &Line, exists: &dyn Fn(&Path) -> bool, project: &dyn Fn(&Path) -> String) -> Vec<Loss> {
     let mut found: Vec<Loss> = Vec::new();
     for step in &line.steps {
+        let there = |name: &str| exists(&step.at.join(name)) || exists(Path::new(name));
         let losses = match step.git() {
-            Some((sub, args)) => of_git(sub, args, exists),
+            Some((sub, args)) => of_git(sub, args, &there),
             None => of_program(line, step),
         };
-        for loss in losses { if !found.contains(&loss) { found.push(loss); } }
+        for mut loss in losses {
+            // A yes is for the place it was asked about, unless the name says it all: a whole path, a repository of a service.
+            let whole = absolute(&loss.target).is_some() || matches!(loss.what, What::Disk | What::Elsewhere) && !loss.target.is_empty();
+            let at = step.at.to_string_lossy();
+            if step.away { loss.place = line.machines(); } else if !whole { loss.place = if at.contains('$') { at.into_owned() } else { project(&step.at) }; }
+            if !found.contains(&loss) { found.push(loss); }
+        }
     }
     found
 }

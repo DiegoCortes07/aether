@@ -1,9 +1,15 @@
 use super::super::line::Shell;
 use super::*;
 
-/// What `command` would lose where the files `a.txt` and `src` exist, as `Kind target`.
+/// What `command` would lose where `a.txt`, `src` and `../otro/b.txt` exist, each folder a project of its name.
+fn there(shell: Shell, command: &str) -> Vec<Loss> {
+    let exists = |path: &Path| ["a.txt", "src", "../otro/b.txt"].iter().any(|known| Path::new(known) == path);
+    of(&Line::written_for(command, shell), &exists, &|at| at.to_string_lossy().into_owned())
+}
+
+/// The same, as `Kind target`.
 fn lost(shell: Shell, command: &str) -> Vec<String> {
-    of(&Line::written_for(command, shell), &|name| matches!(name, "a.txt" | "src")).iter().map(|l| format!("{:?} {}", l.what, l.target).trim().to_owned()).collect()
+    there(shell, command).iter().map(|l| format!("{:?} {}", l.what, l.target).trim().to_owned()).collect()
 }
 
 #[test]
@@ -11,7 +17,8 @@ fn what_cannot_be_undone_is_known_and_named() {
     for (command, expected) in [
         ("git push --force origin feature", vec!["Push feature"]), ("git push -f", vec!["Push"]), ("git push --force-with-lease=main origin main", vec!["Push main"]),
         ("git push origin +feature:main", vec!["Push main"]), ("git push origin --delete vieja", vec!["RemoteBranch vieja"]), ("git push origin :vieja", vec!["RemoteBranch vieja"]),
-        ("git push --mirror", vec!["RemoteBranch"]), ("git reset --hard HEAD~2", vec!["Changes"]), ("git -C C:\\x reset --hard", vec!["Changes"]),
+        ("git push --mirror", vec!["RemoteBranch"]), ("git reset --hard HEAD~2", vec!["Changes"]), ("git -C C:\\x reset --hard", vec!["Changes"]), ("wsl bash -c 'rm -rf src'", vec!["Folder src"]), ("wsl -d Ubuntu -- sh -c \"cd x && rm -rf 'un sitio'\"", vec!["Folder un sitio"]), ("wsl rm -rf src", vec!["Folder src"]),
+        ("cmd /c bash -c \"rm -rf src\"", vec!["Folder src"]), ("cmd /c \"C:\\Program Files\\Git\\bin\\git.exe\" reset --hard", vec!["Changes"]), ("cmd /c rd /s /q \"un sitio\"", vec!["Folder un sitio"]),
         ("git clean -fdx", vec!["Untracked"]), ("git branch -D vieja otra", vec!["Branch vieja", "Branch otra"]), ("git branch --delete --force vieja", vec!["Branch vieja"]),
         ("git checkout -- a.txt", vec!["Changes a.txt"]), ("git checkout .", vec!["Changes ."]), ("git checkout a.txt", vec!["Changes a.txt"]), ("git checkout -f main", vec!["Changes"]),
         ("git restore src", vec!["Changes src"]), ("git switch --discard-changes main", vec!["Changes"]), ("git stash drop", vec!["Stash"]), ("git stash clear", vec!["Stash"]),
@@ -65,7 +72,7 @@ fn what_is_made_again_or_kept_somewhere_is_not_a_loss() {
 }
 
 fn all_asked(order: &str, command: &str) -> bool {
-    let losses = of(&Line::written_for(command, Shell::Power), &|_| false);
+    let losses = there(Shell::Power, command);
     assert!(!losses.is_empty(), "{command}");
     losses.iter().all(|loss| loss.asked(order))
 }
@@ -226,6 +233,38 @@ fn a_yes_lasts_as_long_as_its_order_and_covers_only_what_was_asked() {
 }
 
 #[test]
+fn a_yes_is_for_the_project_or_the_machine_it_was_asked_about() {
+    let settled = |first: &str| {
+        let mut asked = Asked::default();
+        assert!(!asked.open(1, "ponlo al día", there(Shell::Power, first)).is_empty(), "{first}");
+        asked.answered("sí", |loss| loss.agreed("sí"));
+        asked
+    };
+    for (first, other) in [
+        ("git reset --hard", "git -C ../otro reset --hard"), ("git reset --hard", "cd ../otro; git reset --hard"), ("Remove-Item docs -Recurse", "cd ../otro; Remove-Item docs -Recurse"), ("docker compose down -v", "cd ../otro; docker compose down -v"),
+        ("ssh uno 'rm -rf /srv/app'", "ssh dos 'rm -rf /srv/app'"), ("rm -rf /srv/app", "ssh dos 'rm -rf /srv/app'"), ("docker exec uno rm -rf /datos", "docker exec dos rm -rf /datos"),
+    ] {
+        let mut asked = settled(first);
+        let open = asked.open(1, "ponlo al día", there(Shell::Power, other));
+        assert!(!open.is_empty() && asked.elsewhere(&open), "{first} / {other}");
+        assert!(asked.open(1, "ponlo al día", there(Shell::Power, first)).is_empty(), "{first}");
+    }
+    // The same place said in another way, and what its name alone tells.
+    for (first, same) in [
+        ("git -C ../otro reset --hard", "cd ../otro; git reset --hard"), ("Remove-Item C:\\datos\\docs -Recurse", "cd ../otro; Remove-Item C:\\datos\\docs -Recurse"), ("gh repo delete diego/prueba", "cd ../otro; gh repo delete diego/prueba"),
+        ("ssh uno 'rm -rf /srv/app'", "ssh uno \"rm -rf /srv/app; ls\""),
+    ] { assert!(settled(first).open(1, "ponlo al día", there(Shell::Power, same)).is_empty(), "{first} / {same}"); }
+    // The question says where when the same one was for another place.
+    let losses = there(Shell::Power, "git -C ../otro branch -D vieja");
+    assert_eq!(questions(&losses, true), "En «otro»: ¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer.");
+    assert!(losses[0].named_in(&questions(&losses, true)));
+    assert_eq!(questions(&there(Shell::Power, "git branch -D vieja; git -C ../otro branch -D vieja"), false), "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer.");
+    // A file is looked for where the command works.
+    assert_eq!(lost(Shell::Power, "cd ../otro; git checkout b.txt"), ["Changes b.txt"]);
+    assert_eq!(lost(Shell::Power, "git -C ../otro checkout b.txt"), ["Changes b.txt"]);
+}
+
+#[test]
 fn another_order_another_chat_and_the_same_words_again_begin_from_nothing() {
     let docs = Loss::new(What::Folder, "docs");
     let settled = || {
@@ -246,7 +285,8 @@ fn another_order_another_chat_and_the_same_words_again_begin_from_nothing() {
 
 #[test]
 fn the_question_names_what_goes_and_that_it_does_not_come_back() {
-    let of = |command: &str| of(&Line::written_for(command, Shell::Power), &|_| false);
+    let of = |command: &str| there(Shell::Power, command);
+    let questions = |losses: &[Loss]| questions(losses, false);
     for (command, question) in [
         ("git push --force origin main", "¿Sobrescribo en el remoto la rama «main»? No se puede deshacer."),
         ("git branch -D vieja", "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer."),
@@ -269,7 +309,8 @@ fn the_question_names_what_goes_and_that_it_does_not_come_back() {
 
 #[test]
 fn what_goes_by_a_variable_cannot_be_asked_about() {
-    let hidden = |command: &str| of(&Line::written_for(command, Shell::Power), &|_| false).iter().any(Loss::hidden);
-    for command in ["$carpeta = 'src'; Remove-Item $carpeta -Recurse", "$todo | ForEach-Object { Remove-Item $_ -Recurse }", "git branch | % { git branch -D $_ }"] { assert!(hidden(command), "{command}"); }
-    for command in ["Remove-Item src -Recurse", "Remove-Item $HOME\\docs -Recurse", "Remove-Item \"$env:USERPROFILE\\docs\" -Recurse", "terraform destroy"] { assert!(!hidden(command), "{command}"); }
+    let hidden = |command: &str| there(Shell::Power, command).iter().any(|loss| loss.hidden().is_some());
+    for command in ["$carpeta = 'src'; Remove-Item $carpeta -Recurse", "$todo | ForEach-Object { Remove-Item $_ -Recurse }", "git branch | % { git branch -D $_ }",
+        "cd $otro; git reset --hard", "foreach ($uno in 'a', 'b') { git -C $uno clean -fd }", "ssh $maquina 'rm -rf /srv/app'"] { assert!(hidden(command), "{command}"); }
+    for command in ["Remove-Item src -Recurse", "Remove-Item $HOME\\docs -Recurse", "Remove-Item \"$env:USERPROFILE\\docs\" -Recurse", "terraform destroy", "cd $HOME\\docs; git reset --hard", "cd $PWD; git clean -fd", "ssh uno 'rm -rf /srv/app'"] { assert!(!hidden(command), "{command}"); }
 }

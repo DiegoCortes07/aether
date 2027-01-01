@@ -244,9 +244,9 @@ impl Plan {
             return Err(Because::Safety.says("Usa stop_agent para cerrar terminales y stop_process para detener un trabajo del chat (id) o un programa del PC (pid y name)."));
         }
         if line.only_looks() { return Ok(()); }
-        // Where it works, and the projects of what else it names.
-        let reached = |changed: bool| self.folder.iter().cloned()
-            .chain(line.places(changed).into_iter().filter_map(|place| project_of(Path::new(&place)))).collect::<BTreeSet<_>>();
+        // Where it works with its project, and the projects of what else it names, also from there.
+        let reached = |changed: bool| self.folder.iter().cloned().chain(self.folder.as_deref().and_then(project_of))
+            .chain(line.places(changed, self.project()).iter().filter_map(|place| project_of(&line::plain(Path::new(place))))).collect::<BTreeSet<_>>();
         let changed = reached(true);
         if !chat.turn_edits_frozen() || !chat.edits_enabled() || !changed.iter().all(|folder| chat.project_edits_enabled(folder)) {
             return Err(Because::Permission.says(&format!("{}. Mientras, pasan los comandos que solo leen.", edit::Reason::SwitchOff.message())));
@@ -269,21 +269,22 @@ impl Plan {
 
     /// What cannot be undone runs when the user's own words asked for it, or after one yes to its question.
     fn agreed_to_lose(&self, chat: &Aether, line: &Line) -> Result<(), String> {
-        let exists = |name: &str| match &self.folder { Some(folder) => folder.join(name).exists(), None => Path::new(name).is_absolute() && Path::new(name).exists() };
-        let losses = loss::of(line, &exists);
+        let from = |path: &Path| Some(line::plain(&self.project().join(path))).filter(|path| path.is_absolute());
+        let project = |at: &Path| from(at).map(|at| project_of(&at).unwrap_or(at)).map(|at| super::workspace::real_path(&at).unwrap_or(at)).map_or_else(String::new, |at| at.to_string_lossy().into_owned());
+        let losses = loss::of(line, &|path| from(path).is_some_and(|path| path.exists()), &project);
         if losses.is_empty() { return Ok(()); }
         let order = chat.requested_words().unwrap_or_default();
         let (own, decided) = (questionnaire::asked_for(&order), questionnaire::decided(&order));
         let left = losses.into_iter().filter(|loss| !loss.asked(unpasted(own))
             && !decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))).collect::<Vec<_>>();
-        if let Some(loss) = left.iter().find(|loss| loss.hidden()) {
-            let shown = if loss.target.is_empty() { String::new() } else { format!(" («{}»)", clean(&loss.target, 80)) };
-            return Err(Because::Arguments.says(&format!("el comando borra algo que no nombra{shown}: escribe ahí su ruta, sin variables ni listas, para poder preguntárselo al usuario")));
+        if let Some(hidden) = left.iter().find_map(|loss| loss.hidden()) {
+            let shown = if hidden.is_empty() { String::new() } else { format!(" («{}»)", clean(hidden, 80)) };
+            return Err(Because::Arguments.says(&format!("el comando borra algo que no nombra{shown}: escribe ahí su nombre o su ruta, sin variables ni listas, para poder preguntárselo al usuario")));
         }
         let chat_id = chat.waits.chat_id(chat.conversation_key().as_ref());
-        let open = chat.processes.asked(|asked| asked.open(chat_id, own, left));
+        let (open, elsewhere) = chat.processes.asked(|asked| { let open = asked.open(chat_id, own, left); let elsewhere = asked.elsewhere(&open); (open, elsewhere) });
         if open.is_empty() { return Ok(()); }
-        Err(Because::Permission.says(&format!("No tiene vuelta atrás y el encargo no lo pide. Pregúntaselo al usuario con estas palabras: {} Con su «sí», repite el mismo comando.", loss::questions(&open))))
+        Err(Because::Permission.says(&format!("No tiene vuelta atrás y el encargo no lo pide. Pregúntaselo al usuario con estas palabras: {} Con su «sí», repite el mismo comando.", loss::questions(&open, elsewhere))))
     }
 
     pub(super) fn summary(&self) -> String {

@@ -130,20 +130,55 @@ fn a_build_a_test_or_a_server_is_told_from_the_rest_of_the_work() {
 
 #[test]
 fn the_places_a_command_names_are_found_wherever_they_stand_and_told_from_those_it_changes() {
+    let nowhere = Path::new("");
     let line = power("Copy-Item 'C:\\un proyecto\\a.txt' D:/otro/b.txt -Force; git -C C:\\work status > C:\\logs\\x.txt; Get-Content C:\\notas.md");
-    assert_eq!(line.places(false), ["C:\\un proyecto\\a.txt", "D:/otro/b.txt", "C:\\work", "C:\\logs\\x.txt", "C:\\notas.md"]);
-    assert_eq!(line.places(true), ["D:/otro/b.txt", "C:\\work", "C:\\logs\\x.txt"]);
+    assert_eq!(line.places(false, nowhere), ["C:\\un proyecto\\a.txt", "D:/otro/b.txt", "C:\\work", "C:\\logs\\x.txt", "C:\\notas.md"]);
+    assert_eq!(line.places(true, nowhere), ["D:/otro/b.txt", "C:\\work", "C:\\logs\\x.txt"]);
     for (command, to) in [
         ("robocopy C:\\a C:\\b *.txt /E", "C:\\b"), ("Copy-Item -Path C:\\a -Destination C:\\b -Recurse", "C:\\b"), ("Copy-Item C:\\a\\* C:\\b -Filter *.txt", "C:\\b"),
-        ("scp vm:/srv/a.txt C:\\b", "C:\\b"), ("Move-Item C:\\b docs", "C:\\b"), ("Get-ChildItem C:\\a; cd C:\\b; npm test", "C:\\b"),
-    ] { assert_eq!(power(command).places(true), [to], "{command}"); }
-    assert!(power("scp C:\\a\\x.txt vm:/srv").places(true).is_empty());
-    assert!(power("Get-Date; npm test --prefix src").places(false).is_empty());
+        ("scp vm:/srv/a.txt C:\\b", "C:\\b"), ("Move-Item C:\\b docs", "C:\\b"), ("Get-ChildItem C:\\a; cd C:\\b; make", "C:\\b"),
+        ("Start-Process make -WorkingDirectory C:\\b -Wait", "C:\\b"), ("pwsh -WorkingDirectory C:\\b -Command make", "C:\\b"),
+    ] { assert_eq!(power(command).places(true, nowhere), [to], "{command}"); }
+    assert!(power("scp C:\\a\\x.txt vm:/srv").places(true, nowhere).is_empty());
+    assert!(power("Get-Date; npm test --prefix src").places(false, nowhere).is_empty());
     for command in ["Get-Content ~\\notas.txt", "Get-Content $env:USERPROFILE\\notas.txt", "cat $HOME/notas.txt"] {
         let home = std::env::home_dir().unwrap().to_string_lossy().into_owned();
-        let places = power(command).places(false);
+        let places = power(command).places(false, nowhere);
         assert!(places.len() == 1 && places[0].starts_with(&home) && places[0].ends_with("notas.txt"), "{places:?}");
     }
+}
+
+#[test]
+fn a_place_without_its_whole_path_is_looked_for_from_where_the_command_works() {
+    let root = PathBuf::from(if cfg!(windows) { "C:\\datos" } else { "/datos" });
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let (from, other) = (root.join("uno"), at("otro"));
+    for command in [
+        "cd ../otro; make", "cd ..; cd otro; make", "git -C ../otro reset --hard", "git -c a.b=c -C .. -C otro clean -fd", "npm --prefix ../otro run build", "npm run build --prefix=../otro", "Remove-Item ../otro -Recurse", "echo hola > ../otro/a.txt",
+        "Copy-Item a.txt ../otro", "$donde = '../otro'; cd $donde; make", "cmd /c \"cd /d ../otro && make\"", "bash -c 'cd ../otro && make'", "Start-Process make -WorkingDirectory ../otro", "wsl --cd ../otro make",
+        "Push-Location ../otro; make; Pop-Location; make",
+    ] {
+        let places = power(command).places(true, &from);
+        assert!(places.iter().any(|place| Path::new(place).starts_with(&other)), "{command}: {places:?}");
+    }
+    // From a folder with several projects, the name of one is a place.
+    for command in ["cd otro; make", "docker build otro", "Remove-Item otro -Recurse"] { assert!(power(command).places(true, &root).contains(&other), "{command}"); }
+    for command in [
+        "make", "cd uno; make", "git checkout otro", "npm test -- --name=otro", "Copy-Item ../otro/a.txt .", "Get-ChildItem ../otro", "Invoke-WebRequest https://host/../otro", "ssh vm 'cd ../otro && make'",
+    ] {
+        let places = power(command).places(true, &from);
+        assert!(!places.iter().any(|place| Path::new(place).starts_with(&other)), "{command}: {places:?}");
+    }
+    // Where each step works: a `cd` lasts, `git -C` is only for its own, and a folder that was left is not there any more.
+    let steps = |command: &str| power(command).steps.iter().map(|step| plain(&from.join(&step.at)).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!(steps("git status; cd ../otro; git status; git -C ../dos status; git status"), ["uno", "uno", "otro", "dos", "otro"]);
+    assert_eq!(steps("pushd ../otro; git status; popd; git status"), ["uno", "otro", "otro", "uno"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_is_the_same_one_as_wsl_and_git_bash_write_it() {
+    for command in ["wsl bash -c 'cd /mnt/c/datos/uno && make'", "bash -c 'cd /c/datos/uno && make'"] { assert_eq!(power(command).places(true, Path::new("")), ["c:/datos/uno"], "{command}"); }
 }
 
 #[test]

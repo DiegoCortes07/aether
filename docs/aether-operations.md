@@ -25,7 +25,7 @@ Por ejemplo, al leer una clave de un archivo local con `git config --file ajuste
 
 ## Qué pasa según el proyecto
 
-Un comando que solo lee pasa siempre: procesos, archivos, disco, red, Git y `gh` de consulta. Los demás dependen de dónde trabajan, también cuando nombran otra carpeta:
+Un comando que solo lee pasa siempre: procesos, archivos, disco, red, Git y `gh` de consulta. Los demás dependen de dónde trabajan y de las otras carpetas a las que van, con su ruta entera o con una como `../otro`. Cuentan las reglas de cada proyecto:
 
 | Situación | Qué pasa además |
 | --- | --- |
@@ -37,7 +37,7 @@ Los comandos no ocupan la carpeta: pueden correr varios a la vez.
 
 ## Lo que no tiene vuelta atrás
 
-Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se hace. Si no, Aether pregunta una vez y nombra lo que se perdería: «¿Borro la rama «prueba» con el trabajo que no esté fusionado? No se puede deshacer.». Con tu «sí» escrito, sigue. Cuenta como pérdida:
+Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se hace. Si no, Aether pregunta una vez y nombra lo que se perdería: «¿Borro la rama «prueba» con el trabajo que no esté fusionado? No se puede deshacer.». Con tu «sí» escrito, sigue. Ese «sí» vale para ese proyecto o esa máquina: si hace falta lo mismo en otro, vuelve a preguntar y dice dónde. Cuenta como pérdida:
 
 - **Git:** `push --force`, borrar ramas del remoto, `reset --hard`, `clean -f`, `branch -D`, restaurar archivos, `stash drop` y quitar una copia de trabajo con cambios.
 - **Archivos:** borrar una carpeta entera. No pregunta por las que se vuelven a generar: `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `coverage` y la carpeta temporal del sistema.

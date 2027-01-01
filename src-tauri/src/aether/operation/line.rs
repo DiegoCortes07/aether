@@ -3,6 +3,7 @@
 //! sandbox: what runs is contained by `verify::exec`.
 use crate::aether::git_tools::read_only_args;
 use crate::assistant::{lookups::secretish, policy};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,8 @@ pub(super) struct Step {
     pub(super) from: Vec<usize>,
     /// It runs on another machine or in a container, not here.
     pub(super) away: bool,
+    /// The folder it works in, from the one where the line starts: where a `cd` before it or its own `git -C` goes.
+    pub(super) at: PathBuf,
 }
 
 impl Step {
@@ -74,9 +77,19 @@ impl Step {
         let mut at = 0;
         while let Some(arg) = self.args.get(at) {
             if !arg.option() { return Some((&arg.text, &self.args[at + 1..])); }
-            at += if ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"].contains(&arg.text.as_str()) { 2 } else { 1 };
+            at += if GIT_TAKES.contains(&arg.text.as_str()) { 2 } else { 1 };
         }
         None
+    }
+
+    /// Where a command of Git says that it works: `git -C <folder>`.
+    fn sent_to(&self) -> Vec<&str> {
+        let (mut found, mut at) = (Vec::new(), 0);
+        while let Some(arg) = self.args.get(at).filter(|w| self.name == "git" && w.option()) {
+            if arg.text == "-C" { found.extend(self.args.get(at + 1).map(|w| w.text.as_str())); }
+            at += if GIT_TAKES.contains(&arg.text.as_str()) { 2 } else { 1 };
+        }
+        found
     }
 
     /// Its words of Git after the options that change nothing of what it says: the pager and, with `anywhere`, the folder
@@ -111,6 +124,8 @@ impl Step {
     }
 }
 
+/// The options of Git's own that take a value.
+const GIT_TAKES: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"];
 /// Programs that end a process, and the tools and verbs of Aether that close a terminal.
 const ENDERS: &[&str] = &[
     "kill", "killall", "pkill", "taskkill", "tskill", "stop-process", "spps", "kill-port", "fkill", "fkill-cli", "pskill", "pskill64", "xkill", "terminateprocess",
@@ -302,7 +317,21 @@ impl Line {
     pub(super) fn written_for(command: &str, shell: Shell) -> Self {
         let mut line = Self::default();
         line.nested(command, shell, false, &[]);
+        line.walk();
         line
+    }
+
+    /// Gives each step the folder it works in.
+    fn walk(&mut self) {
+        let go = |at: &Path, to: &str| absolute(to).map_or_else(|| at.join(to), PathBuf::from);
+        let (mut at, mut left) = (PathBuf::new(), Vec::new());
+        for step in self.steps.iter_mut().filter(|step| !step.away) {
+            step.at = step.sent_to().into_iter().fold(at.clone(), |at, to| go(&at, to));
+            let name = step.name.as_str();
+            if matches!(name, "push-location" | "pushd") { left.push(at.clone()); }
+            if matches!(name, "pop-location" | "popd") { at = left.pop().unwrap_or_default(); }
+            else if let Some(to) = step.args.iter().find(|w| GOES.contains(&name) && !(w.option() || w.text == "-" || w.is("/d"))) { at = go(&at, &to.text); }
+        }
     }
 
     fn nested(&mut self, text: &str, shell: Shell, away: bool, fed: &[usize]) -> Vec<usize> {
@@ -579,7 +608,7 @@ impl Line {
         let value = shell == Shell::Power && !open.called && (words.first().is_some_and(|w| !w.quoted && w.text == "=") || is_value(&first));
         let name = if value { String::new() } else { program(&first.text) };
         if value { words.insert(0, first); }
-        let made = self.start(Step { name, args: words, reads: open.reads, writes: open.writes, from, away }, shell, open.given);
+        let made = self.start(Step { name, args: words, reads: open.reads, writes: open.writes, from, away, ..Step::default() }, shell, open.given);
         if let Some(one) = each {
             self.steps.push(Step { name: "=".into(), args: vec![Word::bare(&one.text.to_lowercase())], from: made.clone(), away, ..Step::default() });
             all.push(self.steps.len() - 1);
@@ -606,7 +635,21 @@ impl Line {
             if name == "timeout" { at = if arg(at).is_some_and(|w| w.text.starts_with(|c: char| c.is_ascii_digit())) { at + 1 } else { step.args.len() }; }
             return self.again(step, at, shell, given);
         }
+        // `Start-Process npm -WorkingDirectory C:\b`: the folder is named too.
+        if matches!(name.as_str(), "start-process" | "saps" | "start" | "powershell" | "pwsh" | "wsl") {
+            let folder = step.args.iter().position(|w| { let lower = w.text.to_lowercase(); matches!(lower.as_str(), "-wd" | "--cd") || lower.len() > 3 && "-workingdirectory".starts_with(&lower) });
+            if let Some(to) = folder.and_then(|at| step.args.get(at + 1)).cloned() { self.steps.push(Step { args: vec![to], away: step.away, ..Step::default() }); }
+        }
         let joined = |from: usize| step.args[from.min(step.args.len())..].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        // The same, where each word goes on being one: `wsl bash -c 'two words'`. PowerShell runs a quoted one with `&`.
+        let kept = |from: usize, shell: Shell| {
+            let words = step.args.get(from..).unwrap_or_default();
+            words.iter().enumerate().map(|(at, word)| match shell {
+                _ if words.len() == 1 || !word.text.contains(char::is_whitespace) => word.text.clone(),
+                Shell::Power => format!("{}'{}'", if at == 0 { "& " } else { "" }, word.text.replace('\'', "''")),
+                Shell::Posix => format!("'{}'", word.text.replace('\'', r"'\''")),
+            }).collect::<Vec<_>>().join(" ")
+        };
         // A text that is code: read for the shell it goes to, and on which machine.
         let code: Option<(String, Shell, bool)> = match name.as_str() {
             "start-process" | "saps" | "start" => {
@@ -624,7 +667,7 @@ impl Line {
                 }
                 if words.is_empty() { None } else { return self.again(Step { args: words, ..step }, 0, shell, given); }
             }
-            "cmd" => step.args.iter().position(|w| w.is("/c") || w.is("/k")).map(|at| (joined(at + 1), Shell::Power, step.away)),
+            "cmd" => step.args.iter().position(|w| w.is("/c") || w.is("/k")).map(|at| (kept(at + 1, Shell::Power), Shell::Power, step.away)),
             "powershell" | "pwsh" => {
                 let mut at = 0;
                 loop {
@@ -647,7 +690,7 @@ impl Line {
             "wsl" if !step.has(&["--unregister"]) => {
                 let mut at = 0;
                 while let Some(word) = arg(at).filter(|w| w.option()) { at += if matches!(word.text.as_str(), "-d" | "-u" | "--distribution" | "--user" | "--cd") { 2 } else { 1 }; }
-                (at < step.args.len()).then(|| (joined(at), Shell::Posix, step.away))
+                (at < step.args.len()).then(|| (kept(at, Shell::Posix), Shell::Posix, step.away))
             }
             "ssh" | "plink" => {
                 let mut at = 0;
@@ -719,6 +762,12 @@ impl Line {
 
     /// What runs on this PC.
     fn here(&self) -> impl Iterator<Item = &Step> { self.steps.iter().filter(|step| !step.away) }
+
+    /// The machine or the container of what does not run here, as the line names it.
+    pub(super) fn machines(&self) -> String {
+        let words = self.here().filter(|step| matches!(step.name.as_str(), "ssh" | "plink" | "gcloud" | "docker" | "podman")).flat_map(|step| &step.args).map(|w| w.text.as_str());
+        words.filter(|text| !text.contains(char::is_whitespace)).collect::<Vec<_>>().join(" ")
+    }
 
     /// It ends a process or closes a terminal of Aether's, which have tools of their own.
     pub(super) fn ends_processes(&self) -> bool {
@@ -792,18 +841,28 @@ impl Line {
         })
     }
 
-    /// The absolute folders and files it names on this PC, where the rules of those folders hold. `changed`: only those
-    /// it may change, and those it goes to work in.
-    pub(super) fn places(&self, changed: bool) -> Vec<String> {
-        self.here().flat_map(|step| {
+    /// The folders and files it names on this PC and those it works in, where the rules of those folders hold, when it
+    /// starts in `from`. Without one, what is relative says no place. `changed`: only those it may change, and those it goes
+    /// to work in.
+    pub(super) fn places(&self, changed: bool, from: &Path) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for step in self.here() {
             let name = step.name.as_str();
-            let mut words: Vec<&str> = if changed && !GOES.contains(&name) && (LOOKS.contains(&name) || SHOWS.contains(&name)) { Vec::new() }
+            let looks = changed && !GOES.contains(&name) && (LOOKS.contains(&name) || SHOWS.contains(&name));
+            let mut words: Vec<&str> = if looks { Vec::new() }
                 else if changed && COPIES.contains(&name) { step.copied_to().into_iter().collect() }
                 else { step.args.iter().map(|w| w.text.as_str()).collect() };
             words.extend(step.writes.iter().map(String::as_str));
             if !changed { words.extend(step.reads.iter().map(String::as_str)); }
-            words
-        }).flat_map(|text| text.split([',', ';', '=', '"', '\''])).filter_map(|text| absolute(text.trim())).collect()
+            let (at, own) = (from.join(&step.at), step.at.to_string_lossy());
+            let works = if looks || own.is_empty() { None } else { absolute(&own).or_else(|| near(from, &own)) };
+            // A word of Git's that is no path is a name of its own: a subcommand, a branch.
+            let named = |text: &str| absolute(text).or_else(|| if name != "git" || text == ".." || text.contains(['/', '\\']) { near(&at, text) } else { None });
+            for place in works.into_iter().chain(words.into_iter().flat_map(|text| text.split([',', ';', '=', '"', '\''])).map(str::trim).filter_map(named)) {
+                if !found.contains(&place) { found.push(place); }
+            }
+        }
+        found
     }
 }
 
@@ -813,8 +872,26 @@ fn acts(step: &Step) -> bool {
     ACTS_WITH.iter().any(|(name, options)| step.name == *name && options.iter().any(|option| with(option))) || step.name == "uniq" && step.args.iter().filter(|w| !w.option()).count() > 1
 }
 
+/// `text` as a path from `at`; none when it is an option or an address, or when `at` is no place.
+fn near(at: &Path, text: &str) -> Option<String> {
+    let other = text.is_empty() || text.len() > 1_024 || text.starts_with(['-', '$', '%', '@']) || text.starts_with("//") || text.starts_with(r"\\") || text.contains([':', '<', '>', '|', '\n']);
+    let whole = at.join(text);
+    (!other && whole.is_absolute()).then(|| plain(&whole).to_string_lossy().into_owned())
+}
+
+/// `path` without its `.` and `..`.
+pub(super) fn plain(path: &Path) -> PathBuf {
+    path.components().fold(PathBuf::new(), |mut plain, part| {
+        match part { Component::CurDir => {} Component::ParentDir => { plain.pop(); } part => plain.push(part) }
+        plain
+    })
+}
+
 /// An absolute path as it stands on this PC, with the user's own folder in the place of its names.
-fn absolute(text: &str) -> Option<String> {
+pub(super) fn absolute(text: &str) -> Option<String> {
+    // A drive as WSL and Git Bash write it: `/mnt/c/Users`, `/c/Users`.
+    let unix = text.strip_prefix("/mnt").unwrap_or(text);
+    if cfg!(windows) && unix.len() > 3 && matches!(unix.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic()) { return Some(format!("{}:{}", &unix[1..2], &unix[2..])); }
     for name in ["~", "$HOME", "${HOME}", "$env:USERPROFILE", "${env:USERPROFILE}", "%USERPROFILE%"] {
         let Some(rest) = text.get(..name.len()).filter(|start| start.eq_ignore_ascii_case(name)).map(|_| &text[name.len()..]) else { continue };
         if rest.is_empty() || rest.starts_with(['/', '\\']) { return std::env::home_dir().map(|home| format!("{}{rest}", home.to_string_lossy())); }
