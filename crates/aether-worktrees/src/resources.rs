@@ -549,7 +549,7 @@ fn parse_linux_process(pid: u32, stat: &str, statm: &str, booted: Option<u64>) -
     let pages: Vec<u64> = statm.split_whitespace().filter_map(|n| n.parse().ok()).collect();
     let born = number(22)?;
     Some(Process {
-        pid, parent: number(4)? as u32, name: stat.get(open + 1..close)?.to_owned(), born,
+        pid, parent: number(4)? as u32, name: stat.get(open + 1..close)?.rsplit(['/', '\\']).next()?.to_owned(), born,
         started_ms: booted.map(|at| at * 1000 + born * 1000 / TICKS),
         busy: number(14)?.saturating_add(number(15)?),
         memory: pages.get(1).copied().unwrap_or(0).saturating_sub(pages.get(2).copied().unwrap_or(0)) * PAGE,
@@ -749,6 +749,11 @@ mod tests {
         let found = super::parse_linux_process(42, stat, "900 300 100 1 0 1 0", Some(1_000)).unwrap();
         assert_eq!((found.name.as_str(), found.parent, found.busy, found.born, found.started_ms, found.memory),
             ("a (b) c", 7, 200, 1000, Some(1_010_000), 200 * 4096));
+        // Linux comm is not necessarily a filename (kernel workers use slashes).
+        for label in ["kworker/0:1", "/bin/0:1", r"job\0:1"] {
+            let named = super::parse_linux_process(42, &stat.replace("a (b) c", label), "", None).unwrap();
+            assert_eq!(named.name, "0:1");
+        }
         assert_eq!(super::parse_linux_process(42, &stat.replace(") S ", ") Z "), "", None), None, "it ended");
         let mounts = "22 1 259:2 / / rw shared:1 - ext4 /dev/nvme0n1p2 rw\n23 22 259:2 / /again rw - ext4 /dev/nvme0n1p2 rw\n\
             24 22 7:1 / /snap/x ro - squashfs /dev/loop1 ro\n25 22 0:5 / /proc rw - proc proc rw\n";
