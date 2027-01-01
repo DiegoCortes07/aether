@@ -25,6 +25,40 @@ fn mission_rig(repo: &dispatch::worktree_tests::TempRepo, global: AutonomySettin
 
 const ROUTINE: &str = "organiza el recomendador por familias y proveedores";
 
+/// The user's own chat, about the project of an agent: each gate that closes something, and what opens it again.
+#[test]
+fn what_holds_the_interactive_chat_back_has_a_line_of_its_own() {
+    use crate::persistence::budgets::BudgetKind;
+    let repo = dispatch::worktree_tests::temp_repo();
+    let folder = repo.repo.to_string_lossy().into_owned();
+    let mut r = rig(&[], AutonomySettings { enabled: true, edits: true, ..none() });
+    Arc::get_mut(&mut r.aether).unwrap().host_access = HostAccess::Interactive;
+    let terminals = [SessionInfo {
+        id: "gs2".into(), program: "claude".into(), title: "t".into(), cwd: folder.clone(), linked_session_id: Some("radar-2".into()),
+        started_ms: 2, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    }];
+    let now = || r.aether.freedom(Some("t-gs2"), &terminals).unwrap();
+    assert!(now().contains(&format!("{folder} está fuera de las carpetas de trabajo: añádela con /roots add {folder}")), "{}", now());
+    save_root(&r, &repo.root);
+    let free = now();
+    for closed in ["/roots add", "fuera de este PC", "Antes de lanzar", "No edito", "Este turno", "eliges el modelo"] {
+        assert!(!free.contains(closed), "{closed}: {free}");
+    }
+
+    r.aether.enable_launch_selection();
+    assert!(now().contains("Al lanzar un solo agente, tú eliges el modelo en su pantalla."), "{}", now());
+    r.memory.cloud_enable_for_test(&repo.repo);
+    assert!(now().contains("van fuera de este PC, salvo que pidas hacerlas aquí."), "{}", now());
+    r.memory.budget_set(BudgetKind::GlobalDailyUsd, None, 1.0, "test", 10).unwrap();
+    budget_gate_tests::spend(&r, &repo, "a", Some(1.01));
+    assert!(now().contains("Antes de lanzar un agente pregunto. Presupuesto agotado: global gastó US$1.01 de US$1.00"), "{}", now());
+    set_project(&r.memory, &folder, AutonomySettings { edits: false, ..r.memory.settings() });
+    assert!(now().contains("No edito archivos ni ejecuto comandos: este proyecto lo tiene apagado; enciéndelo con /autonomy set edits on --project "), "{}", now());
+    r.aether.mark_web_taint();
+    assert!(now().contains("Este turno leyó la web: hasta que termine no uso herramientas de este PC."), "{}", now());
+    assert!(r.aether.as_nobodys(now).contains("Este turno se abrió solo: puedo consultar; para actuar pregunto antes."));
+}
+
 #[test]
 fn a_strict_project_override_makes_a_routine_mission_ask_while_another_repo_still_runs_alone() {
     let a = dispatch::worktree_tests::temp_repo();

@@ -25,7 +25,7 @@ fn cap_project(r: &Rig, repo: &dispatch::worktree_tests::TempRepo, usd: f64) {
     r.memory.budget_set(BudgetKind::ProjectDailyUsd, Some(&project(repo)), usd, "test", 10).unwrap();
 }
 
-fn spend(r: &Rig, repo: &dispatch::worktree_tests::TempRepo, key: &str, usd: Option<f64>) {
+pub(super) fn spend(r: &Rig, repo: &dispatch::worktree_tests::TempRepo, key: &str, usd: Option<f64>) {
     r.memory.usage_record(&UsageRow {
         ts_ms: crate::collector::now_ms() - 60_000, source: Source::AetherChat, project_key: Some(project(repo)), mission_id: None, session_id: "s".into(),
         provider: "p".into(), model: "m".into(), input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100, estimated_usd: usd,

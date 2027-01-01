@@ -15,7 +15,7 @@ Al escribir el comando de un perfil, Aether lo aplica, muestra el antes y el des
 
 ## Qué puede hacer ahora
 
-`/autonomy`, `/status` y el propio modelo leen las mismas líneas, que salen de los controles reales y no solo de lo guardado: si puede editar y ejecutar, si la carpeta está fuera de las de trabajo, si el proyecto compila fuera de este PC, si se agotó un tope de gasto y qué sigue preguntando. Cuando algo está cerrado, la línea dice con qué comando se abre.
+`/autonomy`, `/status` y el propio modelo leen las mismas líneas, que salen de los controles reales y no solo de lo guardado: si puede editar y ejecutar, si la carpeta está fuera de las de trabajo, si el proyecto compila fuera de este PC, si se agotó un tope de gasto, si al lanzar un agente eliges tú el modelo y qué sigue preguntando. Cuando algo está cerrado, la línea dice con qué comando se abre.
 
 `auto_spawn`, `auto_create`, `auto_kill` y `auto_verify` no cambian nada en el chat interactivo: lo que pides se hace, y cerrar, borrar o reiniciar un agente siempre pregunta.
 

@@ -4,6 +4,7 @@
 use super::{edit, Aether};
 use crate::terminal::protocol::SessionInfo;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 /// Saved switches that decide nothing in this chat: the user's words are enough for what three of them would allow,
 /// stopping an agent asks whatever the fourth says, and nothing reads the last one.
@@ -33,6 +34,8 @@ impl Aether {
             None => "Lo que me pides lo hago sin volver a preguntar: leer, editar, ejecutar comandos, lanzar agentes y escribirles.".into(),
             Some(why) => format!("Sin preguntar puedo leer, lanzar agentes y escribirles. No edito archivos ni ejecuto comandos: {why}"),
         });
+        // The one step of a launch that their words do not settle (`stage_launch`).
+        if self.select_launch_model.load(Ordering::SeqCst) { lines.push("Al lanzar un solo agente, tú eliges el modelo en su pantalla.".into()); }
         if let Some(folder) = folder {
             if self.git_folder_allowed(folder).is_err() {
                 lines.push(format!("{folder} está fuera de las carpetas de trabajo: añádela con /roots add {folder}"));
