@@ -486,6 +486,10 @@ impl Aether {
         let mut awaited = 0;
 
         for (i, planned) in op.recipients.iter().enumerate() {
+            if self.cut_short() {
+                skipped.push((planned.label.clone(), "detuviste el turno antes".into()));
+                continue;
+            }
             let current_session = list.iter().find(|s| s.id == planned.hosted_id);
             // By its program and its folder, which is how the user tells them apart; its terminal is in the report.
             let turn = |stops| self.stage(Stage::Agent {

@@ -113,6 +113,21 @@ fn a_message_that_cannot_wait_any_longer_says_so_and_holds_back_no_other_agent()
     assert_eq!(*r.host.log.lock().unwrap(), ["gs2:corre los tests", "gs2:\r"]);
 }
 
+/// Closing an agent cannot be undone: the stop counts for the ones the turn had not reached.
+#[test]
+fn a_stop_leaves_alone_the_agents_that_the_turn_had_not_reached() {
+    for (asked, cut_at, done) in [
+        (json!({"tool": "message_agent", "args": {"target": "all", "text": "corre los tests"}}), "gs1:\r", &["gs1:corre los tests", "gs1:\r"][..]),
+        (json!({"tool": "stop_agent", "args": {"target": "all"}}), "kill gs1", &["kill gs1"][..]),
+    ] {
+        let r = typing(|_, _| (), |r| { another_agent(r); vec![asked.clone()] });
+        meanwhile(&r, move |chat, did| if did == cut_at { chat.cancel_turn(); });
+        r.aether.say("hazlo con todos los agentes").unwrap();
+        if r.aether.turn_asks() { r.aether.say("sí").unwrap(); }
+        assert_eq!(*r.host.log.lock().unwrap(), done, "{asked}");
+    }
+}
+
 #[test]
 fn what_is_typed_and_asks_nothing_leaves_the_card_of_another_command_open() {
     let r = interactive(&[]);
