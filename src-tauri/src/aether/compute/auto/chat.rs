@@ -719,7 +719,7 @@ impl Aether {
         if guide::named(user) || running() || answered() { guide::GUIDE } else { "" }
     }
 
-    fn cloud_link(&self) -> Link {
+    pub(super) fn cloud_link(&self) -> Link {
         #[cfg(test)]
         if let Some(link) = self.cloud_link.lock().unwrap().clone() { return link; }
         Arc::new(crate::aether::compute::ssh::request)

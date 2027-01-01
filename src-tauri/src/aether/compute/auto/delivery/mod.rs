@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 pub(super) mod candidate;
 pub(super) mod diagnostics;
+pub(in crate::aether) mod for_order;
 pub(super) mod install;
 pub(super) mod integrate;
 pub(super) mod loop_runner;

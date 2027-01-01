@@ -45,6 +45,8 @@ const CHANGED: &str = "la máquina, su permiso o el agente ya no son los de la t
 const AGAIN: &str = "ejecuta otra vez el instalador en ella y pega aquí su línea";
 const PREPARE: &str = "Pide «prepara la máquina de la nube»";
 const RETRY: Duration = Duration::from_secs(10);
+/// How a delivery that repairs nothing by itself says that the code is what failed, and not the machine.
+pub(super) const NO_REPAIRS: &str = "(reparación automática desactivada)";
 
 /// Prepares the complete upfront Delivery Contract without mutating Git or starting any job.
 pub(in crate::aether::compute) fn prepare_delivery(
@@ -294,7 +296,7 @@ fn offline_preview_target(
     })
 }
 
-fn discover_matching_gce(
+pub(super) fn discover_matching_gce(
     db: &Store,
     machine: &Machine,
     wanted: Option<&str>,
@@ -670,6 +672,19 @@ pub(in crate::aether::compute) fn run_delivery(
     plan: &DeliveryPlan,
     io: &Io<'_>,
 ) -> Result<DeliveryReport, String> {
+    start_delivery(db, repo, plan, &uuid::Uuid::new_v4().simple().to_string(), io, &|| true)
+}
+
+/// The same with an id that whoever asks for it chose before, so that it finds it again. `still`: whether it is wanted,
+/// asked when everything is ready and nothing was registered yet.
+pub(super) fn start_delivery(
+    db: &mut Store,
+    repo: &Checkout<'_>,
+    plan: &DeliveryPlan,
+    delivery_id: &str,
+    io: &Io<'_>,
+    still: &dyn Fn() -> bool,
+) -> Result<DeliveryReport, String> {
     db.writable()?;
     machines::initialize(&db.conn)?;
     delivery_store::initialize(&db.conn)?;
@@ -703,7 +718,9 @@ pub(in crate::aether::compute) fn run_delivery(
         return Err(CHANGED.into());
     }
 
-    let delivery_id = uuid::Uuid::new_v4().simple().to_string();
+    if !still() {
+        return Err("ya no hace falta; no se inició nada".into());
+    }
     let mut contract = DeliveryContract::from(plan);
     if plan.vm_preflight.is_some() {
         contract.build_target = build_now;
@@ -716,9 +733,9 @@ pub(in crate::aether::compute) fn run_delivery(
         }
     }
     let initial = DeliveryState::initial(plan.target_base_sha.clone());
-    delivery_store::create(db, &delivery_id, &plan.project, &contract, &initial, (io.now)())?;
+    delivery_store::create(db, delivery_id, &plan.project, &contract, &initial, (io.now)())?;
 
-    drive_delivery(db, repo, &plan.project, &delivery_id, io)
+    drive_delivery(db, repo, &plan.project, delivery_id, io)
 }
 
 /// Resumes an existing non-terminal Cloud Delivery (by ID prefix, or the project's active one)
@@ -1353,7 +1370,7 @@ fn drive_delivery(
                                 } else if r.outcome != Some(Outcome::Failed) {
                                     format!("la validación en la nube terminó con estado {:?}", r.outcome)
                                 } else if rec.contract.max_repairs == 0 {
-                                    format!("falló la validación «{recipe}» (reparación automática desactivada)")
+                                    format!("falló la validación «{recipe}» {NO_REPAIRS}")
                                 } else if rec.state.round >= rec.contract.max_repairs {
                                     format!(
                                         "falló la validación «{recipe}» tras agotar las {} ronda(s) de reparación",
