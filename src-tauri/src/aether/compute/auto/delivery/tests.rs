@@ -105,11 +105,12 @@ pub(in crate::aether::compute::auto) struct DeliveryCloud {
 
 impl DeliveryCloud {
     pub(in crate::aether::compute::auto) fn new() -> (Self, Store) {
-        Self::new_in(std::env::temp_dir().join(format!("aether-deliv-test-{}", uuid::Uuid::new_v4())))
+        Self::new_in(std::env::temp_dir())
     }
 
-    pub(in crate::aether::compute::auto) fn new_in(base: PathBuf) -> (Self, Store) {
-        let temp = Temp(base);
+    pub(in crate::aether::compute::auto) fn new_in(parent: PathBuf) -> (Self, Store) {
+        // Leave room for Git's quarantine pack paths under long Windows worktree names.
+        let temp = Temp(parent.join(uuid::Uuid::new_v4().simple().to_string()));
         let raw_pc = temp.0.join("app");
         let raw_data = temp.0.join("data");
         fs::create_dir_all(&raw_pc).unwrap();
