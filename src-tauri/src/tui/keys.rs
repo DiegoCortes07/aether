@@ -588,6 +588,11 @@ pub(crate) struct State {
     submitted: Option<Draft>,
     /// The paths of the image chips of the plain message just sent, in marker order (`take_images`).
     sent_images: Vec<String>,
+    /// What was typed of that message, when the rest of it was pasted or quoted (`take_written`).
+    sent_written: Option<String>,
+    /// The newest texts pasted or quoted in what was sent. The history and the queue bring a message back whole, and these are
+    /// still not what the user typed of it.
+    pasted: std::collections::VecDeque<String>,
     /// Whether the model that answers sees images, and who reads them if not; the loop sets it before each frame.
     pub(crate) eyes: Option<super::attachments::Eyes>,
     /// Enter attached an image the line named and waits for another one: who reads it had not been on screen yet.
@@ -1106,6 +1111,24 @@ impl State {
     /// empty after any other line. The loop takes them with the message it hands the chat.
     pub(crate) fn take_images(&mut self) -> Vec<String> {
         std::mem::take(&mut self.sent_images)
+    }
+
+    /// What was typed of the message Enter just sent, without what was pasted or quoted in it: only that can order
+    /// something for good. None when all of it was typed.
+    pub(crate) fn take_written(&mut self) -> Option<String> { self.sent_written.take() }
+
+    /// `line` without what was pasted in it, now or before it came back from the history or the queue, and without `quoted`.
+    /// `text`: the whole message.
+    fn written(&mut self, line: &str, text: &str, quoted: Option<&str>) -> Option<String> {
+        const PASTED: usize = 20;
+        let chip = |c: char| chip_index(c).and_then(|i| self.chips.get(i)).filter(|chip| !chip.image);
+        let own = self.expand(&line.replace(|c| chip(c).is_some(), " "));
+        let pieces: Vec<String> = line.chars().filter_map(chip).map(|chip| chip.text.as_str()).chain(quoted)
+            .map(|piece| piece.trim().to_owned()).filter(|piece| !piece.is_empty()).collect();
+        self.pasted.extend(pieces);
+        while self.pasted.len() > PASTED { self.pasted.pop_front(); }
+        let own = self.pasted.iter().fold(own, |own, piece| own.replace(piece.as_str(), " "));
+        (quoted.is_some() || own != text).then_some(own)
     }
 
     /// What a chip's sentinel reads in the input bar (rules 11, 14); `None` for any other character.
@@ -2376,6 +2399,7 @@ impl State {
         }
         let text = self.text();
         self.sent_images.clear();
+        self.sent_written = None;
         let line = std::mem::take(&mut self.input);
         let cursor = std::mem::take(&mut self.cursor);
         self.typing_run = false;
@@ -2413,13 +2437,14 @@ impl State {
                     return Action::None;
                 }
                 self.sent_images = self.images_in(&line);
+                let quoted = self.quote.as_ref().map(|quote| format!("> {}", quote.replace('\n', "\n> ")));
+                self.sent_written = self.written(&line, &text, quoted.as_deref());
                 self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
                 self.undo.clear();
-                if let Some(quote) = &self.quote {
-                    let quoted = quote.replace('\n', "\n> ");
-                    return Action::SubmitQuoted(format!("> {quoted}\n\n{text}"));
+                match quoted {
+                    Some(quoted) => Action::SubmitQuoted(format!("{quoted}\n\n{text}")),
+                    None => Action::Submit(text),
                 }
-                Action::Submit(text)
             },
         }
     }

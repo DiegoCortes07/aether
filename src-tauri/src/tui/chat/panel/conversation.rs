@@ -134,6 +134,7 @@ impl Panel {
             self.note = Some(refusal(NOTHING_SENT, "retry"));
             return;
         };
+        self.written = self.last_written.clone();
         if self.submit_with_origin(&text, self.last_images.clone(), session, None) == Submit::Sent {
             self.note = Some(format!("Reenviado: «{}».", clean(&text, 60)));
         }
@@ -195,6 +196,7 @@ impl Panel {
         self.arrivals.clear();
         self.last_submitted = None;
         self.last_images.clear();
+        self.last_written = None;
         self.told_reader = None;
         self.asking = false;
         self.question = None;

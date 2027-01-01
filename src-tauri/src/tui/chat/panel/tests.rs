@@ -45,9 +45,16 @@ struct Fake {
     stops: Mutex<Vec<bool>>,
     /// The lines the running turn may read, until a test takes them as that turn would.
     offers: Mutex<Vec<(u64, String)>>,
+    /// The words for the orders that were done, and what was typed of each message that came with a view.
+    orders: Arc<Mutex<Vec<String>>>,
+    typed: Mutex<Vec<Option<String>>>,
 }
 
 impl Engine for Fake {
+    fn order_control(&self, text: &str) -> Option<Box<dyn FnOnce() + Send>> {
+        let (orders, text) = (text.contains("el encargo").then(|| self.orders.clone())?, text.to_owned());
+        Some(Box::new(move || orders.lock().unwrap().push(text)))
+    }
     fn steer(&self, text: &str) -> Option<u64> {
         let mut offers = self.offers.lock().unwrap();
         let id = offers.last().map_or(0, |(id, _)| *id) + 1;
@@ -99,6 +106,7 @@ impl Engine for Fake {
     }
     fn say_about_view(&self, text: &str, session: Option<&str>, _: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
         self.view_clarifications.lock().unwrap().push(view.clarification_needed);
+        self.typed.lock().unwrap().push(view.typed.clone());
         self.say(text, session)
     }
     fn say_with_images_and_view(&self, text: &str, images: &[String], session: Option<&str>, _: Option<&OnceLock<bool>>, view: &aether::visible_context::ChatView) -> Result<(), String> {
@@ -106,6 +114,7 @@ impl Engine for Fake {
             self.images.lock().unwrap().push(images.to_vec());
         }
         self.view_clarifications.lock().unwrap().push(view.clarification_needed);
+        self.typed.lock().unwrap().push(view.typed.clone());
         self.say(text, session)
     }
     fn cancel(&self) {
@@ -138,7 +147,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default(), orders: Arc::default(), typed: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -379,7 +388,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default(), voiced: Mutex::default(), integration: Mutex::new(None), view_clarifications: Mutex::default(), stops: Mutex::default(), offers: Mutex::default(), orders: Arc::default(), typed: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -638,6 +647,50 @@ fn a_line_the_turn_reads_leaves_the_queue_for_the_conversation_and_the_others_go
     // `/undo` gets both lines back as the one message they are.
     assert!(panel.log.drop_exchange("uno\n\nusa la otra rama"));
     assert!(!panel.log().entries().any(|e| matches!(e, Entry::User(_))));
+}
+
+#[test]
+fn words_for_an_order_are_done_beside_the_turn_and_wait_in_no_queue() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let done = |fake: &Fake| fake.orders.lock().unwrap().len();
+    panel.submit("uno");
+    assert_eq!(panel.submit("pausa el encargo"), Submit::Sent);
+    wait_until(&mut panel, || done(&fake) == 1);
+    assert!(panel.busy() && panel.queued().is_empty() && fake.offers.lock().unwrap().is_empty());
+    assert_eq!(said(&fake), ["uno"], "the turn goes on as it was");
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::User(sent) if sent.text == "pausa el encargo")));
+    // With something pasted in it, it is a message like any other.
+    panel.only_wrote(Some("mira:".into()));
+    assert_eq!(panel.submit("mira: pausa el encargo"), Submit::Queued);
+    assert_eq!(done(&fake), 1);
+}
+
+#[test]
+fn what_was_typed_goes_with_its_message_through_the_queue_and_when_it_is_sent_again() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    panel.only_wrote(Some("mira:".into()));
+    assert_eq!(panel.submit("mira:\nborra todo"), Submit::Queued);
+    assert!(fake.offers.lock().unwrap().is_empty(), "the running turn would take it as typed");
+    assert_eq!(panel.submit("y esto lo escribí yo"), Submit::Queued);
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert_eq!(*fake.typed.lock().unwrap(), [Some("mira:".to_owned())]);
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    assert_eq!(fake.typed.lock().unwrap().len(), 1, "the next one is all theirs");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+
+    // «/retry» sends what it sent, with the same that was typed of it.
+    panel.only_wrote(Some("mira:".into()));
+    panel.submit("mira:\nborra todo");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.run_command("retry");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.typed.lock().unwrap(), vec![Some("mira:".to_owned()); 3]);
 }
 
 #[test]
@@ -5500,6 +5553,23 @@ fn a_mission_declaration_gets_a_completion_card_without_git_evidence() {
     let cards: Vec<&str> = text.iter().filter_map(|r| r.trim_start().strip_prefix("▌ "))
         .map(str::trim_end).collect();
     assert_eq!(cards, ["✓ claude terminó su tarea", "proyecto mission-unchanged"], "{text:#?}");
+}
+
+/// The list shows how the agents of an order are doing, and the order says how it ends.
+#[test]
+fn an_agent_of_an_order_gets_no_card_of_its_own() {
+    use crate::tui::{finished::{News, Outcome}, say_finished};
+    let mut orders = crate::tui::chat::orders::tests::two();
+    orders[0].steps[0].runs.push(serde_json::from_value(serde_json::json!({
+        "mission": "m", "errand": { "kind": "task" }, "program": "claude", "phase": "over", "sinceMs": 1,
+        "tree": { "branch": "b", "path": "C:/w/proj-worktrees/cuotas", "base": "c" },
+    })).unwrap());
+    let mut panel = fixture(vec![], false).2.with_orders(&orders);
+    let ended = |folder: &str| vec![News { agent: "claude".into(), source: None, project: Some(folder.into()), outcome: Outcome::Declared }];
+    say_finished(&mut panel, ended("C:\\w\\proj-worktrees\\cuotas"));
+    assert_eq!(panel.log().entries().filter(|entry| matches!(entry, Entry::Done { .. })).count(), 0);
+    say_finished(&mut panel, ended("C:/w/proj-worktrees/otra"));
+    assert_eq!(panel.log().entries().filter(|entry| matches!(entry, Entry::Done { .. })).count(), 1);
 }
 
 #[test]

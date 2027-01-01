@@ -247,6 +247,8 @@ trait Stop {
 /// Tells the chat about fresh root declarations and observed pauses, named as the radar names the sessions.
 fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
     for n in news {
+        // The list of the orders already shows how the agents of one are doing, and the order says how it ends.
+        if n.project.as_deref().is_some_and(|folder| panel.an_order_works_in(folder)) { continue; }
         let who = theme::display_name(&n.agent, n.source.as_deref());
         let project = n.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default();
         match n.outcome {
@@ -4399,7 +4401,7 @@ where
         }
         if let Action::Submit(text) | Action::SubmitQuoted(text) = &action {
             // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
-            let images = state.take_images();
+            let (images, written) = (state.take_images(), state.take_written());
             let quoted = matches!(action, Action::SubmitQuoted(_));
             let situation = capture_submit_situation(
                 &state,
@@ -4408,12 +4410,15 @@ where
                 attached.as_ref(),
                 code_reader.borrow().is_some(),
             );
-            let result = panel.as_mut().map(|p| if quoted {
-                p.submit_quoted_with_situation(text, images, board.selected_session(), situation)
-            } else if images.is_empty() {
-                p.submit_input_with_situation(text, board.selected_session(), situation)
-            } else {
-                p.submit_input_with_images_and_situation(text, images, board.selected_session(), situation)
+            let result = panel.as_mut().map(|p| {
+                p.only_wrote(written);
+                if quoted {
+                    p.submit_quoted_with_situation(text, images, board.selected_session(), situation)
+                } else if images.is_empty() {
+                    p.submit_input_with_situation(text, board.selected_session(), situation)
+                } else {
+                    p.submit_input_with_images_and_situation(text, images, board.selected_session(), situation)
+                }
             });
             match result {
                 Some(Submit::Sent | Submit::Queued) => {

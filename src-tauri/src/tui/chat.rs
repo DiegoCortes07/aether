@@ -2811,6 +2811,7 @@ fn topic(tool: &str) -> Option<&'static str> {
         "read_file" | "list_dir" | "search" | "edit_file" | "aether_edit" | "aether_undo" => "archivos",
         "git" | "git_status" | "publish_branches" | "create_github_repo" => "git",
         "mission_status" | "mission_handoff" | "dispatch_mission" | "dispatch_pipeline" => "misiones",
+        "start_order" | "order_tell" | "orders_status" => "encargos",
         "verification_status" => "verificación",
         "terminal_tail" | "run_command" | "aether_run" => "terminales",
         "cloud_machine" | "aether_cloud_machine" | "cloud_integration" | "aether_cloud_integration" => "nube",

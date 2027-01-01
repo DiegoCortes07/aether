@@ -610,19 +610,20 @@ fn soon(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn a_thread_reads_the_orders_and_wakes_the_screen_only_for_what_it_shows() {
-    static CARRIED: AtomicUsize = AtomicUsize::new(0);
-    let carried = || CARRIED.load(Ordering::SeqCst);
-    let memory = Arc::new(Memory::open_in_memory().unwrap());
-    let mut list = List::watch(&memory, || { CARRIED.fetch_add(1, Ordering::SeqCst); });
-    std::thread::sleep(EVERY * 3);
-    assert!(!list.poll(now_ms()) && list.area(body(100, 30)).is_none() && carried() == 0, "without orders there is nothing to do");
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (memory, each) = (Arc::new(Memory::open_in_memory().unwrap()), looks.clone());
+    let looked = || looks.load(Ordering::SeqCst);
+    let mut list = List::watch(&memory, move || { each.fetch_add(1, Ordering::SeqCst); });
+    // What the orders need of an open window may not be in the list: it is called on every look.
+    soon("it does not look", || looked() > 3);
+    assert!(!list.poll(now_ms()) && list.area(body(100, 30)).is_none());
 
     memory.order_create(&two()[0], now_ms()).unwrap();
     soon("the order was not read", || list.poll(now_ms()));
     assert_eq!(said(&list, body(100, 30))[1], "  Compilar y probar en la nube");
-    // It goes on looking, and keeps alive whoever carries it, but nothing changed: nobody is told.
-    let looks = carried();
-    soon("it stopped looking", || carried() > looks + 3);
+    // It goes on looking, but nothing changed: nobody is told.
+    let before = looked();
+    soon("it stopped looking", || looked() > before + 3);
     assert!(list.read.lock().unwrap().is_none() && !list.poll(now_ms()));
 
     // A save with nothing that the box says is read, and the screen is not drawn again.
@@ -637,9 +638,6 @@ fn a_thread_reads_the_orders_and_wakes_the_screen_only_for_what_it_shows() {
     memory.order_save(&mut order, &[], now_ms()).unwrap();
     soon("the pause was not read", || list.poll(now_ms()));
     assert_eq!(said(&list, body(100, 30))[1], "  En pausa");
-    let looks = carried();
-    std::thread::sleep(EVERY * 5);
-    assert_eq!(carried(), looks);
 
     // One that ended a while ago is not in it: what came out of it was told already.
     memory.order_create(&ended(two().remove(1), Status::Done, 1), 1).unwrap();

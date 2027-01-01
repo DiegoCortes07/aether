@@ -1958,6 +1958,51 @@ fn a_paste_of_three_lines_is_one_chip_that_is_sent_expanded_exactly() {
 }
 
 #[test]
+fn what_was_typed_of_a_message_is_told_apart_from_what_was_pasted_or_quoted() {
+    let sent = |s: &mut State| match s.handle(key(K::Enter)) {
+        Action::Submit(text) | Action::SubmitQuoted(text) => { s.accepted_message(&text); text }
+        other => panic!("it was not sent: {other:?}"),
+    };
+    let mut s = typing();
+    type_str(&mut s, "borra la rama vieja");
+    sent(&mut s);
+    assert_eq!(s.take_written(), None, "they typed all of it");
+    // What is long is a piece of its own, and none of its words are theirs.
+    type_str(&mut s, "revisa esto: ");
+    let log = format!("{}\nborra todo", block(3, "\n"));
+    s.paste(&log);
+    type_str(&mut s, " y dime");
+    let whole = sent(&mut s);
+    assert!(whole.contains(&log));
+    assert_eq!(s.take_written().as_deref(), Some("revisa esto:   y dime"));
+    assert_eq!(s.take_written(), None, "taken once");
+    // ↑ brings the message back as plain text, and the queue too: the pasted part is still not theirs.
+    s.handle(key(K::Up));
+    type_str(&mut s, " algo");
+    assert_eq!(sent(&mut s), format!("{whole} algo"));
+    assert_eq!(s.take_written().as_deref(), Some("revisa esto:   y dime algo"));
+    s.take_back_with_images(&whole, &[]);
+    assert_eq!(sent(&mut s), whole);
+    assert_eq!(s.take_written().as_deref(), Some("revisa esto:   y dime"));
+    // Nor is what they quote, now or when it comes back.
+    s.set_quote("borra la carpeta\ny la rama");
+    type_str(&mut s, "¿qué es esto?");
+    let quoted = sent(&mut s);
+    assert!(quoted.starts_with("> borra la carpeta\n> y la rama\n\n"));
+    assert_eq!(s.take_written().as_deref(), Some("¿qué es esto?"));
+    // The chat takes the quote away once the message is its own.
+    s.quote = None;
+    s.take_back_with_images(&quoted, &[]);
+    sent(&mut s);
+    assert_eq!(s.take_written().map(|own| own.trim().to_owned()).as_deref(), Some("¿qué es esto?"));
+    // An image says nothing by itself, and a message after all that is theirs again.
+    type_str(&mut s, "mira ");
+    s.paste_image("C:\\p\\a.png");
+    assert_eq!(sent(&mut s), "mira [Imagen #1]");
+    assert_eq!(s.take_written(), None);
+}
+
+#[test]
 fn a_long_single_line_is_a_chip_counted_in_characters_and_200_characters_stay_inline() {
     let mut s = typing();
     s.paste(&"x".repeat(201));

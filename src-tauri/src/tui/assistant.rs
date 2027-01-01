@@ -115,7 +115,14 @@ pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> 
 /// the observer sends (S4) goes in with it: AETHER's coverage tools read it as the observer reported it.
 pub(super) fn open_with_feed(root: &DataRoot, parts: Parts, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
     let terminals = Arc::new(HostTerminals::system().with_store(parts.store.clone()));
-    assemble_feed(&root.memory_path(), parts, Providers::from_env, terminals, feed)
+    let chat = assemble_feed(&root.memory_path(), parts, Providers::from_env, terminals, feed)?;
+    // The orders go on in a process of their own, and this window sees to it that there is one. A test starts none.
+    #[cfg(not(test))]
+    chat.backend.aether.carried_by({
+        let root = root.as_path().to_owned();
+        move || aether::orders::worker::ensure(&root)
+    });
+    Ok(chat)
 }
 
 /// Builds the chat over the database at `db`, which must already be a file.

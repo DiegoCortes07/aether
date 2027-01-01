@@ -10,7 +10,7 @@
 //! screen waits for no database and is not drawn again for nothing. Nothing in the box moves by itself.
 use super::*;
 use crate::aether::orders::{Order, State, Status, Step};
-use crate::assistant::actions::launch;
+use crate::assistant::{actions::launch, norm};
 use crate::collector::now_ms;
 use crate::persistence::Memory;
 use crate::tui::{radar::clean, settings};
@@ -45,10 +45,6 @@ const WORDS: usize = 80;
 const CANCELLED: &str = "cancelado";
 /// How many times the open one can be tightened (`Item::rows`).
 const TIGHTEST: u8 = 5;
-
-/// Called on every look while an order goes on without the user, from the thread that reads and never from the one that
-/// draws: here goes what makes sure that the process that carries the orders lives.
-pub(super) fn carry() {}
 
 /// What a step is at, or an order, or all of them: the one that matters most comes last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +145,8 @@ struct Item {
     tally: (usize, usize),
     ended_ms: Option<u64>,
     tasks: Vec<Task>,
+    /// Where its agents work.
+    folders: Vec<String>,
 }
 
 impl Item {
@@ -162,7 +160,8 @@ impl Item {
             Status::Working if tasks.iter().any(|task| task.at == At::Stuck) => At::Stuck,
             Status::Working => At::Going,
         };
-        Self { id: order.id.clone(), title: clean(&order.title, WORDS), at, tally: order.tally(), ended_ms: order.ended_ms, tasks }
+        let folders = order.steps.iter().flat_map(|step| &step.runs).map(|run| norm(&run.tree.path)).collect();
+        Self { id: order.id.clone(), title: clean(&order.title, WORDS), at, tally: order.tally(), ended_ms: order.ended_ms, tasks, folders }
     }
 
     /// Whether it still has a place in the list.
@@ -295,20 +294,26 @@ pub(in crate::tui) struct List {
 }
 
 impl List {
-    /// The list of the orders of `memory`, open or closed as the user left it. `carry` is called while one of them goes on
-    /// without the user.
-    pub(super) fn watch(memory: &Arc<Memory>, carry: fn()) -> Self {
+    /// The list of the orders of `memory`, open or closed as the user left it. `tick` is called on every look, from the thread
+    /// that reads and never from the one that draws.
+    pub(super) fn watch(memory: &Arc<Memory>, tick: impl Fn() + Send + 'static) -> Self {
         let (alive, gone) = channel();
         let read: Arc<Mutex<Option<Vec<Item>>>> = Arc::default();
         let (memory, left) = (Arc::downgrade(memory), Arc::clone(&read));
         // Without the thread there is no list, and the chat is as it was.
-        let _ = std::thread::Builder::new().name("aether-orders".into()).spawn(move || look_after(&memory, carry, &left, &gone));
+        let _ = std::thread::Builder::new().name("aether-orders".into()).spawn(move || look_after(&memory, tick, &left, &gone));
         Self { open: settings::saved_orders_open(), read, _alive: Some(alive), ..Self::default() }
     }
 
     /// The list of these orders, closed, with nobody reading them.
     #[cfg(test)]
     pub(super) fn of(orders: &[Order]) -> Self { Self { items: orders.iter().map(Item::of).collect(), ..Self::default() } }
+
+    /// Whether an agent of one of them works in `folder`.
+    pub(super) fn works_in(&self, folder: &str) -> bool {
+        let folder = norm(folder);
+        self.items.iter().any(|item| item.folders.contains(&folder))
+    }
 
     /// Takes what was read and lets go of what ended a while ago. True when the box says something else.
     pub(super) fn poll(&mut self, now: u64) -> bool {
@@ -460,13 +465,13 @@ impl List {
 }
 
 /// Reads the orders until the list or the database goes, and leaves in `left` what the box says of them when one changed.
-fn look_after(memory: &Weak<Memory>, carry: fn(), left: &Mutex<Option<Vec<Item>>>, gone: &Receiver<()>) {
+fn look_after(memory: &Weak<Memory>, tick: impl Fn(), left: &Mutex<Option<Vec<Item>>>, gone: &Receiver<()>) {
     let mut seen: Vec<(String, i64)> = Vec::new();
     loop {
         let Some(read) = memory.upgrade().map(|memory| memory.orders_seen(now_ms().saturating_sub(STAYS_MS))) else { return };
         // One that fails is made again in a moment; until then the box keeps what it says.
+        tick();
         if let Ok(orders) = read {
-            if orders.iter().any(Order::runs) { carry(); }
             let now: Vec<_> = orders.iter().map(|order| (order.id.clone(), order.revision)).collect();
             if now != seen {
                 *left.lock().unwrap_or_else(PoisonError::into_inner) = Some(orders.iter().map(Item::of).collect());

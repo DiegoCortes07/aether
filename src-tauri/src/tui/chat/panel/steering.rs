@@ -9,11 +9,12 @@ const MAX_CHARS: usize = 2_000;
 impl Panel {
     /// Offers a line that is only words, and only after all the ones before it: they are read in the order they were
     /// typed. What answers a question, a command, a `!` line, one with images, a spoken one and one about what is on
-    /// screen or under another row wait as they always did.
+    /// screen or under another row wait as they always did. So does one with something pasted or quoted in it: the turn
+    /// takes what it reads here as typed.
     pub(super) fn offer(&self, engine: &dyn Engine, message: &Queued) -> Option<u64> {
         let turn = self.turn.as_ref()?;
         let text = message.text.as_str();
-        let words = !message.voice && message.images.is_empty() && message.choice.is_none() && message.view.is_none()
+        let words = !message.voice && message.images.is_empty() && message.choice.is_none() && message.view.is_none() && message.written.is_none()
             && !text.starts_with(['/', '!']) && parse_answer(text) == Answer::Other && text.chars().count() <= MAX_CHARS;
         let free = !self.cancelling && !self.halting() && !self.question_waits() && self.form.is_none()
             && turn.session == message.session && self.queue.iter().all(|queued| queued.offered.is_some());

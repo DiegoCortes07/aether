@@ -280,6 +280,11 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn asks_beside(&self) -> bool { false }
     /// The typed answer to it, and what came of it.
     fn answer_beside(&self, _text: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
+    /// Typed words for the orders, which need no turn: what does what they ask and answers in the chat, which takes long enough
+    /// not to be done by who draws. `None`: they are a message like any other.
+    fn order_control(&self, _text: &str) -> Option<Box<dyn FnOnce() + Send>> { None }
+    /// Called about once a second, and never by who draws: what the orders need of an open window.
+    fn orders_tick(&self) {}
     /// Leaves a line for the running turn to read between two of its calls; `None` when this engine's turns do not.
     fn steer(&self, _text: &str) -> Option<u64> { None }
     /// Takes it back. False: a turn already read it.
@@ -480,6 +485,8 @@ impl Engine for aether::Aether {
         self.run_direct(call)
     }
     fn direct_beside(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { self.run_beside(call) }
+    fn order_control(&self, text: &str) -> Option<Box<dyn FnOnce() + Send>> { aether::Aether::order_control(self, text) }
+    fn orders_tick(&self) { aether::Aether::orders_tick(self); }
     fn steer(&self, text: &str) -> Option<u64> { aether::Aether::steer(self, text) }
     fn unsteer(&self, id: u64) -> bool { aether::Aether::unsteer(self, id) }
     fn asks_beside(&self) -> bool { aether::Aether::asks_beside(self) }
@@ -722,6 +729,8 @@ struct Queued {
     voice: bool,
     /// The running turn may read it before it ends (`steering.rs`): under which name.
     offered: Option<u64>,
+    /// What the user typed of it, when they pasted or quoted the rest.
+    written: Option<String>,
 }
 
 /// The newest question a `Confirm` announced (S14): whether it is dangerous, when it was asked and when it expires (ms
@@ -903,6 +912,10 @@ pub(in crate::tui) struct Panel {
     long_told: Option<String>,
     /// The paths of the images `last_submitted` carried, which `/retry` sends again with it.
     last_images: Vec<String>,
+    /// What was typed of it, when the rest was pasted or quoted.
+    last_written: Option<String>,
+    /// The same of the message that is sent next (`only_wrote`).
+    written: Option<String>,
     /// The model that does not see, and who reads for it, as this conversation was last told (`tell_reader`).
     told_reader: Option<(String, Option<String>)>,
     /// One receipt for the newest accepted input-history line. Queued lines start with no eligibility.
@@ -1204,7 +1217,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -2372,12 +2385,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         panel
     }
 
-    /// From now on the list of orders shows the ones of this chat's database. Its thread ends with the panel.
+    /// From now on the list of orders shows the ones of this chat's database, and the engine does what they need of an open
+    /// window. Its thread ends with the panel, and does not keep the engine.
     pub(in crate::tui) fn watch_orders(&mut self) {
-        if let Some(memory) = self.engine.as_ref().and_then(|engine| engine.live_memory()) {
-            self.orders = super::orders::List::watch(&memory, super::orders::carry);
-        }
+        let Some((engine, memory)) = self.engine.as_ref().and_then(|engine| Some((Arc::downgrade(engine), engine.live_memory()?))) else { return };
+        self.orders = super::orders::List::watch(&memory, move || if let Some(engine) = engine.upgrade() { engine.orders_tick(); });
     }
+
+    /// Whether an agent of an order that goes on works in `folder`.
+    pub(in crate::tui) fn an_order_works_in(&self, folder: &str) -> bool { self.orders.works_in(folder) }
+
+    /// Of the message that is sent next, the user typed only this: the rest they pasted or quoted.
+    pub(in crate::tui) fn only_wrote(&mut self, written: Option<String>) { self.written = written; }
 
     /// These orders in the list, for the tests and the preview that need some.
     #[cfg(test)]
@@ -2573,7 +2592,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -3118,6 +3137,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     fn submit_observed(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>,
         voice: bool, situation: Option<crate::aether::visible_context::UiSituation>) -> Submit {
+        let written = self.written.take();
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -3175,6 +3195,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.escape();
             return Submit::Sent;
         }
+        // Words for an order need no turn: it goes on by itself, whatever the chat is doing.
+        if let Some(deed) = (typed && choice.is_none() && written.is_none()).then(|| engine.order_control(text)).flatten() {
+            if let Some(origin) = prompt_save { let _ = origin.set(false); }
+            self.show_desktop_words(text, false);
+            self.run_aside(engine, false, move |_| { deed(); Ok(Finished::default()) });
+            return Submit::Sent;
+        }
         let length = text.chars().count();
         if let Some(max) = engine.message_chars().filter(|max| !voice && length > *max) {
             if self.long_told.as_deref() != Some(text) {
@@ -3186,7 +3213,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.long_told = None;
         let view = if voice || self.asking { None } else { self.chat_view_with_situation(text, situation) };
         self.recent_surface = None;
-        let mut message = Queued { text: text.to_owned(), choice, view, images, session: session.map(str::to_owned), prompt_save, voice, offered: None };
+        let mut message = Queued { text: text.to_owned(), choice, view, images, session: session.map(str::to_owned), prompt_save, voice, offered: None, written };
         if self.turn.is_some() || self.halting() {
             // «Para, usa la otra rama»: the turn stops now and the whole line goes next.
             if typed && self.turn.is_some() && message.choice.is_none() && leading_stop(text) { self.escape(); }
@@ -3208,7 +3235,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
     fn send_now(&mut self, engine: Arc<dyn Engine>, message: Queued) -> bool {
-        let Queued { text, choice, mut view, images, session: scope, prompt_save, voice, offered: _ } = message;
+        let Queued { text, choice, mut view, images, session: scope, prompt_save, voice, offered: _, written } = message;
         let session = scope.clone();
         if let Some(snapshot) = view.as_mut().filter(|snapshot| !snapshot.is_fresh()) {
             // Queued UI evidence is bound to the frame at Enter, not to whatever the UI
@@ -3222,6 +3249,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             snapshot.expired = true;
             snapshot.clarification_needed = true;
         }
+        // It goes with the message also when there is nothing to say of the screen.
+        if let Some(written) = &written { view.get_or_insert_with(Default::default).typed = Some(written.clone()); }
         let text = text.as_str();
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
@@ -3274,7 +3303,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // Nor is a spoken one: `/retry` would send what was heard as typed text.
         if !answers && !voice {
             self.last_submitted = Some(text.to_owned());
-            self.last_images = images;
+            (self.last_images, self.last_written) = (images, written);
             if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
         if let Some(turn) = &mut self.turn { (turn.voice, turn.session) = (voice, session); }
@@ -3649,7 +3678,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.launch_echo = None;
         self.log.plan_open = false;
         self.last_submitted = Some(said.clone());
-        self.last_images = Vec::new();
+        (self.last_images, self.last_written) = (Vec::new(), None);
         if let Some(turn) = &mut self.turn { turn.resendable = true; }
         self.log.push(Entry::User(super::Sent::at(&said, crate::collector::now_ms())));
         self.rendered.take();
