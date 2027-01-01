@@ -1468,7 +1468,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let mut next = if now > 0 { (now + after).saturating_sub(before) } else { 0 };
         let up = self.rendered.borrow().get(self.render_key()).and_then(|entry| entry.2.activity.iter().find(|a| a.first == shown.first).map(|a| a.up));
         let height = self.view.get().1;
-        if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - height; }
+        if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - self.clear_rows(); }
         self.scroll_by(next as isize - now as isize);
     }
 
@@ -2936,11 +2936,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.view.set((width, height));
         if self.scroll.get() > 0 {
             if let Some(total) = self.cached_rendered_len() {
-                self.scroll.set(self.scroll.get().min(total.saturating_sub(height)));
+                self.scroll.set(self.scroll.get().min(total.saturating_sub(self.clear_rows())));
             } else {
                 let extent = self.scroll.get().saturating_add(height);
                 let laid = super::visible_rows_count(&self.log, width, extent);
-                if laid < extent { self.scroll.set(self.scroll.get().min(laid.saturating_sub(height))); }
+                if laid < extent { self.scroll.set(self.scroll.get().min(laid.saturating_sub(self.clear_rows()))); }
             }
         }
     }
@@ -2950,16 +2950,23 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if self.scroll.get() > 0 {
             return true;
         }
-        let (width, height) = self.view.get();
+        let (width, height) = (self.view.get().0, self.clear_rows());
         if let Some(len) = self.cached_rendered_len() {
             return len > height;
         }
         super::exceeds_height(&self.log, width, height)
     }
 
-    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
+    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits), with the ones that the
+    /// list of orders covers: the oldest can be brought below it too.
     pub(in crate::tui) fn max_scroll(&self) -> usize {
-        self.rendered_rows().len().saturating_sub(self.view.get().1)
+        self.rendered_rows().len().saturating_sub(self.clear_rows())
+    }
+
+    /// The rows of the view below the list of orders, which covers the first ones. A jump leaves what it looks for on the first
+    /// of these, and a page turns so many: nothing goes by without having been in sight.
+    pub(super) fn clear_rows(&self) -> usize {
+        self.view.get().1.saturating_sub(self.orders.covered()).max(1)
     }
 
     /// Moves the view `lines` rows: positive towards older messages, negative towards the newest (the mouse wheel of T18b
@@ -2974,7 +2981,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 let height = self.view.get().1;
                 let extent = requested.saturating_add(height);
                 let laid = super::visible_rows_count(&self.log, self.view.get().0, extent);
-                if laid < extent { requested.min(laid.saturating_sub(height)) } else { requested }
+                if laid < extent { requested.min(laid.saturating_sub(self.clear_rows())) } else { requested }
             } else {
                 requested.min(self.max_scroll())
             }
@@ -2987,7 +2994,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// A chat scroll key (`keys` rule 6).
     pub(in crate::tui) fn scroll(&mut self, key: Scroll) {
-        let page = self.view.get().1.saturating_sub(1).max(1) as isize;
+        let page = self.clear_rows().saturating_sub(1).max(1) as isize;
         match key {
             Scroll::PageUp => self.scroll_by(page),
             Scroll::PageDown => self.scroll_by(-page),
@@ -2996,7 +3003,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Scroll::PreviousQuestion | Scroll::NextQuestion => {
                 self.rendered_rows();
                 let now = self.scroll.get();
-                let top = now + self.view.get().1.saturating_sub(1);
+                let top = now + self.clear_rows() - 1;
                 let target = self.rendered.borrow().get(self.render_key()).and_then(|entry| {
                     let mut starts = entry.2.questions.iter().copied();
                     if key == Scroll::PreviousQuestion {
@@ -3446,6 +3453,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if choices.is_empty() { return Vec::new(); }
         let Some(area) = self.transcript_area(inner) else { return Vec::new() };
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
+        let orders = self.orders_area(inner);
         let cache = self.rendered.borrow();
         let spots = cache.get(self.render_key()).map_or(&[][..], |entry| entry.2.spots.as_slice());
         // A card's buttons, an answer's options and its suggestions are never mixed up.
@@ -3453,7 +3461,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
             let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
-            Some((spot.button, ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1)))
+            let cells = ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1);
+            Some((spot.button, super::orders::beside(cells, orders))).filter(|(_, cells)| !cells.is_empty())
         }).collect()
     }
 

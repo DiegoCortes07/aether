@@ -125,6 +125,8 @@ impl Engine for Fake {
     fn agent_integration_progress(&self) -> Option<Vec<aether::agent_integration::Step>> { self.integration.lock().unwrap().clone() }
 }
 
+#[path = "orders_tests.rs"]
+mod orders_tests;
 #[path = "voice_tests.rs"]
 mod voice_tests;
 #[path = "visible_context_tests.rs"]

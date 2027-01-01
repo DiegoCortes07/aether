@@ -3943,7 +3943,7 @@ fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     })
 }
 
-/// Which turn the top row is in and how many there are, oldest first. `None` with fewer than two.
+/// Which turn the top one of `height` rows is in and how many there are, oldest first. `None` with fewer than two.
 fn turn_now(questions: &[usize], older: usize, height: usize, scroll: usize) -> Option<(usize, usize)> {
     let of = older + questions.len();
     let top = scroll.saturating_add(height);
@@ -4044,6 +4044,7 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
     universe::paint(frame.buffer_mut(), inner);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
+    // Before the view, which goes up a little further with the list over its first rows (`Panel::clear_rows`).
     let orders = panel.orders.place(parts.body, taken);
     let mut progress = None;
     if pinned.progress.height > 0 {
@@ -4325,7 +4326,7 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
             // user entries without wrapping every message just to paint the footer.
             let older = panel.log().entries.iter().take(visible.remaining_entries)
                 .filter(|entry| matches!(entry, Entry::User(_))).count();
-            let turn = turn_now(&visible_noted.questions, older, talk, below);
+            let turn = turn_now(&visible_noted.questions, older, panel.clear_rows(), below);
             scrolled_footer(turn, usize::from(footer.width).saturating_sub(MARGIN + 1))
         } else {
             Vec::new()

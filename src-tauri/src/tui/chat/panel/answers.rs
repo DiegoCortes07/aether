@@ -112,7 +112,7 @@ impl Panel {
             }
         }
         if let Some(up) = matched {
-            self.scroll.set(up.saturating_add(1).saturating_sub(self.view.get().1).min(self.max_scroll()));
+            self.scroll.set(up.saturating_add(1).saturating_sub(self.clear_rows()).min(self.max_scroll()));
         } else {
             self.note = Some("No encontré la cita en esta conversación.".into());
         }
@@ -142,7 +142,7 @@ impl Panel {
         if self.find.is_some() { return false; }
         let n = self.rendered_rows().len();
         let below = self.scroll.get();
-        let height = self.view.get().1;
+        let (height, clear) = (self.view.get().1, self.clear_rows());
         let fold = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
             let mut folds = noted.user_folds.iter();
             if let Some((x, row)) = click {
@@ -153,10 +153,10 @@ impl Panel {
         });
         let Some(fold) = fold else { return false };
         if !self.log.toggle_user_fold(fold.index) { return false; }
-        let top = n.saturating_sub(below + height);
+        let end = n.saturating_sub(below).max(clear);
         self.rendered.take();
         let new_len = self.rendered_rows().len();
-        self.scroll.set(new_len.saturating_sub(top + height).min(self.max_scroll()));
+        self.scroll.set(new_len.saturating_sub(end).min(self.max_scroll()));
         true
     }
 }
