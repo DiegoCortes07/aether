@@ -2776,6 +2776,7 @@ impl Aether {
     }
 
     fn emit_console(&self, e: AetherEvent, argument: Option<String>, duration_ms: Option<u128>) {
+        if request_policy::beside() && !matches!(e, AetherEvent::Confirm { .. }) { return; }
         if matches!(&e, AetherEvent::Say { text, .. } | AetherEvent::SayDelta { text } if !text.trim().is_empty()) {
             self.latency.observe(false);
         }
@@ -3222,6 +3223,7 @@ impl Aether {
     /// Takes the open question out of the slot, if there is one, and invalidates a terminal action's token.
     fn take_pending(&self) -> Option<Pending> {
         let taken = self.pending.lock().unwrap().take();
+        self.question_gone();
         if let Some(pending) = &taken {
             self.discard_prepared(pending);
             self.note_closed("se descartó (cancelación, parada o una nueva petición)", pending);
@@ -3791,6 +3793,7 @@ impl Aether {
         let mut slot = self.pending.lock().unwrap();
         if picked.is_some_and(|choice| !choice.covers(slot.as_ref(), now)) { return None; }
         let mut pending = slot.take()?;
+        self.question_gone();
         self.clear_offered_options();
         // The screen said every risk of the launch (`covers`), so choosing there is also the phrase they need.
         let chosen = picked.map(|_| if pending.danger().is_empty() { Answer::Yes } else { Answer::Phrase });
@@ -6806,8 +6809,7 @@ impl Aether {
             return ToolOutcome::Result(text);
         }
         if let Some(p) = pending {
-            // Replace any older question; only one is open at a time.
-            self.drop_pending();
+            self.drop_own_question();
             let mut danger = p.danger.clone();
             danger.extend(extra_danger);
             if self.direct_chat() && !batch::collecting() && !self.assistant.removes_terminal(&p.token) {
@@ -6826,10 +6828,12 @@ impl Aether {
             if batch::collecting() {
                 return batch::prepare(what, parts, Pending::Action { token: p.token, proposal: p.proposal, danger, expires_at: p.expires_at, then });
             }
+            // Replace any older question; only one is open at a time.
+            self.drop_pending();
             self.waiting_row(WAITING_CONFIRMATION);
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
-            *self.pending.lock().unwrap() = Some(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });
+            self.open_question(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });
             return ToolOutcome::Ask(question);
         }
         let why = rejected.unwrap_or_else(|| "no se pudo".to_owned());
@@ -7099,6 +7103,8 @@ impl Aether {
     /// Closes the model's running tool call as waiting for the user, once: the call did not fail, it stopped at a
     /// question. Nothing is emitted when no call is running (a typed command asks with its card alone).
     fn waiting_row(&self, summary: &str) {
+        // The running call is the turn's, not of the command that asks beside it.
+        if request_policy::beside() { return; }
         if let Some(tool) = self.call_in_flight.lock().unwrap().take() {
             self.emit(AetherEvent::ToolWaiting { tool, summary: summary.into() });
         }
@@ -7137,7 +7143,7 @@ impl Aether {
         if review.is_some() && self.stop.load(Ordering::SeqCst) {
             return self.refuse(op.kind(), "revisión cancelada; no se pidió integrar nada");
         }
-        self.drop_pending();
+        self.drop_own_question();
         if self.direct_chat() && !batch::collecting() && !op.removes_terminal() {
             return self.run_requested(Pending::Op {
                 op, danger, expires_at: crate::assistant::actions::NO_DEADLINE,
@@ -7171,10 +7177,11 @@ impl Aether {
         if batch::collecting() {
             return batch::prepare(what, parts, Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
         }
+        self.drop_pending();
         self.waiting_row(WAITING_CONFIRMATION);
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts, question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
-        *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
+        self.open_question(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
         ToolOutcome::Ask(question)
     }
 

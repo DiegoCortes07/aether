@@ -2,10 +2,11 @@
 //! Only the host can bind a completion to an unchanged project request.
 use super::{dispatch::global::GlobalKind, Aether, HostAccess, Op, Pending, ToolOutcome};
 use std::cell::Cell;
-use std::sync::{atomic::Ordering, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
+/// The request of the turn, and whether the open question is of a command that ran beside it.
 #[derive(Default)]
-pub(super) struct Scope(Mutex<Option<Input>>);
+pub(super) struct Scope(Mutex<Option<Input>>, AtomicBool);
 
 struct Input {
     conversation: Option<String>,
@@ -34,6 +35,27 @@ thread_local! { static REQUESTED: Cell<bool> = const { Cell::new(false) }; }
 
 pub(super) fn executing_request() -> bool {
     REQUESTED.get()
+}
+
+// A command the user typed while a turn runs (`Aether::run_beside`), on a thread of its own. It is their order whatever
+// the turn read or whoever opened it, and the turn's rows, its state and its question are not the command's.
+thread_local! { static BESIDE: Cell<bool> = const { Cell::new(false) }; }
+
+pub(super) fn beside() -> bool {
+    BESIDE.get()
+}
+
+pub(super) struct Beside(());
+
+pub(super) fn run_beside() -> Beside {
+    BESIDE.set(true);
+    Beside(())
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        BESIDE.set(false);
+    }
 }
 
 struct AuditScope(bool);
@@ -96,7 +118,38 @@ impl Aether {
         Turn(&self.request_scope)
     }
 
+    /// Only one question is open: what asks now closes an older one. What does not ask leaves the other's alone: a turn
+    /// that goes on must not close the card of a command typed beside it, nor the command the turn's.
+    pub(super) fn drop_own_question(&self) {
+        if self.question_is_beside() == beside() {
+            self.drop_pending();
+        }
+    }
+
+    pub(super) fn open_question(&self, pending: Pending) {
+        let mut slot = self.pending.lock().unwrap();
+        self.request_scope.1.store(beside(), Ordering::SeqCst);
+        *slot = Some(pending);
+    }
+
+    /// The question in the slot was answered or closed.
+    pub(super) fn question_gone(&self) {
+        self.request_scope.1.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn question_is_beside(&self) -> bool {
+        self.request_scope.1.load(Ordering::SeqCst)
+    }
+
+    /// Whether the open question is of a command that ran beside the turn: its answer does not wait for the turn.
+    pub(crate) fn asks_beside(&self) -> bool {
+        self.question_is_beside() && self.question_expires().is_some()
+    }
+
     pub(super) fn requested_action(&self) -> bool {
+        if beside() {
+            return self.direct_chat() && !self.read_only_host();
+        }
         if !self.direct_chat() || self.read_only_host() || self.stop.load(Ordering::SeqCst) || self.web_tainted() {
             return false;
         }

@@ -216,7 +216,7 @@ impl Aether {
         let result = self.assistant.execute_action(&p.token, &p.proposal, None);
         Some(match result {
             Ok(done) => {
-                self.drop_pending();
+                self.drop_own_question();
                 let awaited = self.await_reply(&raw.action, &raw.target_session, sent_ms).map(|awaited| format!(" {awaited}")).unwrap_or_default();
                 self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
                 ToolOutcome::Result(format!("done: {}{awaited}", done.message))

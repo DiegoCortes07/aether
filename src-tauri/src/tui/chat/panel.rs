@@ -270,6 +270,12 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// «Para todo»: stops the turn (`turn`: one ran when the user asked), the jobs and what goes on alone, and says what
     /// it stopped. Blocking. `None` for an engine that has nothing else to stop.
     fn stop_everything(&self, _turn: bool) -> Option<String> { None }
+    /// `direct` for a command that does not wait for the running turn (`direct::goes_beside`).
+    fn direct_beside(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { self.direct(call) }
+    /// Whether the open question is of one of those: it is answered now, whatever the turn does.
+    fn asks_beside(&self) -> bool { false }
+    /// The typed answer to it, and what came of it.
+    fn answer_beside(&self, _text: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
     /// A directly typed, local process-control request. `None` means ordinary chat should continue.
     fn process_control(&self, _text: &str) -> Option<String> { None }
     /// A compact local-only status for supervised processes that are still alive.
@@ -463,6 +469,9 @@ impl Engine for aether::Aether {
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
     }
+    fn direct_beside(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { self.run_beside(call) }
+    fn asks_beside(&self) -> bool { aether::Aether::asks_beside(self) }
+    fn answer_beside(&self, text: &str) -> Result<String, String> { aether::Aether::answer_beside(self, text) }
     fn compute_command(&self, command: &str, args: &str, folder: Option<&str>) -> Result<String, String> {
         aether::Aether::compute_command(self, command, args, folder)
     }
@@ -1823,7 +1832,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         Ok(rx)
     }
 
-    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, a write comes while a question
+    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs (but for `direct::goes_beside`,
+    /// which run beside it), a write comes while a question
     /// waits for its answer (only one is open at a time: the new one would replace it), or `/new` or `/project` has no
     /// folder to go to; otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees
     /// it end. `/watch` alone and `/watch off` answer at once from the panel's own list.
@@ -1851,12 +1861,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.note = Some(format!("Sin chat no hay AETHER que ejecute /{}.", command.name()));
             return;
         };
-        if self.turn.is_some() {
+        let beside = self.turn.is_some() && direct::goes_beside(&command);
+        if self.turn.is_some() && !beside {
             self.note = Some(BUSY_NOTE.to_owned());
             return;
         }
         if command.is_write() && self.question_waits() {
             self.note = Some(QUESTION_FIRST.to_owned());
+            return;
+        }
+        if beside {
+            self.note = None;
+            self.run_aside(engine, false, move |engine| direct::run_beside(engine, command));
             return;
         }
         if command.needs_selected_folder() && session.is_none() {
@@ -3070,6 +3086,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // answer to a question of the chat are still the chat's.
         if images.is_empty() && !self.question_waits() && self._backend.as_ref().is_some_and(|b| b.aether.pilot_hears(text, voice)) {
             self.show_desktop_words(text, voice);
+            return Submit::Sent;
+        }
+        // The card of a command that ran beside the turn is answered now: what the card expects comes first.
+        if typed && self.turn.is_some() && self.answer_beside(&engine, text) {
+            if let Some(origin) = prompt_save { let _ = origin.set(false); }
             return Submit::Sent;
         }
         // A word that only says stop cuts the turn at once, like Ctrl+X. With no turn it answers the card that waits, or is

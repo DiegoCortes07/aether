@@ -134,7 +134,7 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | `/agents` | `/agents` | Lista las sesiones del host de terminales. |
 | `/tail` | `/tail <agente> [n]` | Muestra las últimas líneas; predeterminado 20, máximo 60. |
 | `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente y pulsa Enter. Si esa terminal muestra una pregunta o un permiso suyo, no escribe nada y te lo dice: respóndelo primero con `/open`, `/approve` o `/deny`. |
-| `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. |
+| `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. Como `/agents`, `/send` e `/interrupt`, funciona también mientras AETHER trabaja. |
 | `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
 | `/open` | `/open <agente>` | Abre la terminal de un agente. Solo, lista también los que ocultaste (por ejemplo, con `/clear`): elegir uno lo devuelve al radar y abre su terminal. **más ocultos** lleva a los que no tienen terminal. |
 | `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |

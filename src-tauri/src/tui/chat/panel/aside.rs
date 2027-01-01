@@ -1,7 +1,7 @@
 //! What runs beside the turn, on a thread of its own: the commands that do not wait for it (`/stop`, `/interrupt`,
 //! `/send`, `/agents`), the answer to the card one of them left, and «para todo». Like a `!` line (`bang.rs`) it is no
 //! turn: nothing is queued behind it, except behind a «para todo», which would stop what came next as well.
-use super::{Engine, Entry, Finished, Panel, NOT_STARTED};
+use super::{Card, Engine, Entry, Finished, Panel, NOT_STARTED};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -49,6 +49,24 @@ impl Panel {
             }
         }
         changed
+    }
+
+    /// «Sí», «no» or the phrase of a dangerous one, to the card a command left beside the running turn. False when that is
+    /// not what `text` is. What it did is told like the output of a command.
+    pub(super) fn answer_beside(&mut self, engine: &Arc<dyn Engine>, text: &str) -> bool {
+        use crate::aether::protocol::{parse_answer, Answer};
+        let answer = parse_answer(text);
+        let Some(asked) = self.question.filter(|_| answer != Answer::Other && engine.asks_beside()) else { return false };
+        let button = self.chosen_button(text, answer);
+        self.show_desktop_words(text, false);
+        // A plain yes does not authorize a dangerous one: its card stays.
+        if !(asked.danger && answer == Answer::Yes) {
+            (self.question, self.asking) = (None, false);
+            self.log.set_card(Card::Closed);
+            self.log.answer_card(button);
+        }
+        let text = text.to_owned();
+        self.run_aside(engine.clone(), false, move |engine| engine.answer_beside(&text).map(|said| Finished { output: Some(("Confirmación".into(), said)), ..Finished::default() }))
     }
 
     /// «Para todo» (`line`, the words as typed) or `/autonomy stop` (`None`): the turn is cut at once, as Ctrl+X does,

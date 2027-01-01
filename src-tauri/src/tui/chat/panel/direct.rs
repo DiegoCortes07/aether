@@ -2,7 +2,8 @@
 //! `Engine::direct` (AETHER's own tools, with a separate review for `/merge`), and its answer as what the log shows.
 use super::{Effect, Engine, Finished, Request};
 use crate::aether::direct::Direct as Ran;
-use crate::tui::commands::direct::{profiles_text, refusal, Direct};
+use crate::aether::protocol::Call;
+use crate::tui::commands::direct::{profiles_text, refusal, Direct, Key};
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,20 @@ const NO_PRS_PROJECT: &str = "sin proyecto seleccionado: selecciona en el radar 
 /// profile (`/profile`). `Err` is one refusal sentence with the usage. A write that now waits for the user's yes returns
 /// nothing more: its card and its question already went out as events.
 pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>, profile: Option<String>) -> Result<Finished, String> {
+    run_through(engine, command, session, profile, |call| engine.direct(call))
+}
+
+/// The commands that do not wait for a running turn: seeing the agents, writing to one, interrupting it, stopping it.
+pub(super) fn goes_beside(command: &Direct) -> bool {
+    matches!(command, Direct::Agents | Direct::Send { .. } | Direct::Stop { .. } | Direct::Key { key: Key::Interrupt, .. })
+}
+
+/// `run` for one of `goes_beside`, while a turn runs.
+pub(super) fn run_beside(engine: &dyn Engine, command: Direct) -> Result<Finished, String> {
+    run_through(engine, command, None, None, |call| engine.direct_beside(call))
+}
+
+fn run_through(engine: &dyn Engine, command: Direct, session: Option<String>, profile: Option<String>, through: impl FnOnce(&Call) -> Result<Ran, String>) -> Result<Finished, String> {
     let name = command.name();
     match &command {
         Direct::Compute { command, args } => {
@@ -74,7 +89,7 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
             call.args["profile"] = serde_json::json!(profile);
         }
     }
-    match engine.direct(&call).map_err(|why| refusal(&why, name))? {
+    match through(&call).map_err(|why| refusal(&why, name))? {
         Ran::Answer(answer) => match &command {
             Direct::Integrator => {
                 let value: serde_json::Value = serde_json::from_str(&answer).map_err(|_| "No pude leer el estado del integrador.".to_owned())?;
