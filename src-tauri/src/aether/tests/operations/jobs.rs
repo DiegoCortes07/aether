@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Instant};
 
 const RUN: &str = "run_operation";
+const CHECK: &str = "run_command";
 const ORDER: &str = "Ejecuta las dos consultas de diagnóstico";
 /// A machine with other work needs its time to start a shell.
 const LONG: Duration = Duration::from_secs(60);
@@ -327,4 +328,127 @@ fn a_folder_that_is_made_again_goes_without_a_question_and_any_other_does_not() 
     let told = delete("docs");
     assert!(told.starts_with("refused: [permission] ") && told.contains("¿Borro «docs» con todo su contenido? No se puede deshacer."), "{told}");
     assert!(repo.repo.join("docs/dentro/uno.txt").exists());
+}
+
+/// The project declares `node check.mjs`, with this text, as its quick check, and has it committed. Gives the call that asks
+/// for it.
+fn declares(repo: &TempRepo, script: &str) -> Value {
+    std::fs::create_dir_all(repo.repo.join(".aether")).unwrap();
+    std::fs::write(repo.repo.join(".aether/project.json"), r#"{"verify":{"quick":[{"run":"node check.mjs"}],"timeoutSecs":120}}"#).unwrap();
+    std::fs::write(repo.repo.join("check.mjs"), script).unwrap();
+    fixture_git(&repo.repo, &["add", "-A"]);
+    fixture_git(&repo.repo, &["commit", "-q", "-m", "check"]);
+    json!({ "folder": repo.repo, "command": "verify.quick" })
+}
+
+/// The edits of these chats leave their copies in the folder of the test.
+fn keeps_copies(r: &Rig) { *r.aether.checkpoints.lock().unwrap() = Some(edit::checkpoint::CheckpointStore::new(r.folder.join("checkpoints"))); }
+
+#[test]
+fn a_check_that_ends_in_time_answers_its_own_call() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (repo, r, console) = chat();
+    let told = gives(&r, CHECK, declares(&repo, "console.log('todo bien');"));
+    assert!(told.starts_with("Comando: verify.quick (node check.mjs) (") && told.contains("\nverificado: verify.quick (node check.mjs)\n") && told.ends_with("\ntodo bien"), "{told}");
+    let told = gives(&r, CHECK, declares(&repo, "console.log('roto'); process.exit(3);"));
+    assert!(told.starts_with("failed: Comando: verify.quick (node check.mjs) (") && told.contains("\nverificación fallida: ") && told.ends_with("\nroto"), "{told}");
+    let shown = console.try_iter().collect::<Vec<_>>();
+    assert_eq!(shown.iter().filter(|message| matches!(message, ConsoleMessage::Check { .. })).count(), 2);
+    assert!(!shown.iter().any(|message| matches!(message, ConsoleMessage::BackgroundSay(_))) && !r.aether.wake_due());
+    assert_eq!(rows(&r, "aether_run"), [("ok".to_owned(), false), ("failed".to_owned(), false)]);
+}
+
+#[test]
+fn a_second_check_waits_for_its_turn_and_both_bring_the_model_back() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (repo, r, console) = chat();
+    r.aether.processes.wait_at_most(Duration::ZERO);
+    let call = declares(&repo, "import fs from 'node:fs';\nwhile (!fs.existsSync('ya.txt')) await new Promise(next => setTimeout(next, 30));\nconsole.log('todo bien');");
+    let shows = |id: &str, what: &str| r.aether.background_status(&json!({ "id": id })).unwrap().contains(what);
+    let told = gives(&r, CHECK, call.clone());
+    assert!(told.starts_with("running: p1 · verify.quick. "), "{told}");
+    until("the first one never started", || shows("p1", "$ node check.mjs"));
+    let told = gives(&r, CHECK, call);
+    assert!(told.starts_with("running: p2 · verify.quick. "), "{told}");
+    until("the second one does not wait", || shows("p2", "Espera su turno: hay otra comprobación en marcha."));
+    std::fs::write(repo.repo.join("ya.txt"), "").unwrap();
+    let mut news: Vec<String> = Vec::new();
+    until("they never ended", || { news.extend(lines(&console)); news.len() == 2 });
+    news.sort();
+    assert!(["p1", "p2"].iter().zip(&news).all(|(id, line)| line.starts_with(&format!("{id} · verify.quick · pasó en "))), "{news:?}");
+    let (before, mut seen) = (r.prompts().len(), String::new());
+    until("the model never heard of both", || {
+        if r.aether.wake_due() { r.aether.wake().unwrap(); }
+        seen = r.prompts().split_off(before).join("\n");
+        news.iter().all(|line| seen.contains(line.as_str()))
+    });
+    assert!(seen.contains("tool: run_command -> completed") && seen.contains("verificado: verify.quick (node check.mjs)") && seen.contains("  | todo bien"), "{seen}");
+}
+
+#[test]
+fn a_check_that_was_cut_or_stopped_is_not_a_failed_one() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let (repo, r, _console) = chat();
+    let failed = || r.aether.get_failed_checks("interactive", &repo.repo);
+    gives(&r, CHECK, declares(&repo, "process.exit(1);"));
+    assert_eq!(failed(), 1);
+    let call = declares(&repo, "console.log('latiendo'); setInterval(() => {}, 1000);");
+    r.aether.set_run_timeout_for_test(Some(Duration::from_millis(300)));
+    let told = gives(&r, CHECK, call.clone());
+    assert!(told.starts_with("failed: Comando: verify.quick (node check.mjs) (")
+        && told.contains("\nComprobación cortada sin terminar: llegó a su límite de tiempo.\n\nEstado: sin verificar"), "{told}");
+    r.aether.set_run_timeout_for_test(None);
+    r.aether.processes.wait_at_most(Duration::ZERO);
+    gives(&r, CHECK, call);
+    until("it never started", || r.aether.background_status(&json!({ "id": "p3" })).unwrap().contains("latiendo"));
+    assert_eq!(r.aether.say("/kill p3").unwrap().reply, "Deteniendo p3 · verify.quick.");
+    until("it goes on", || r.aether.process_indicator().is_none());
+    assert!(failed() == 1 && !r.aether.wake_due());
+}
+
+#[test]
+fn two_failed_checks_in_a_row_let_an_edit_through_and_three_hold_it() {
+    const HELD: &str = "tres comprobaciones seguidas fallaron";
+    for (times, goes) in [(2, true), (3, false)] {
+        let (repo, r, _console) = chat();
+        keeps_copies(&r);
+        r.aether.mock_check_failure.store(true, Ordering::SeqCst);
+        for time in 1..=times {
+            let told = gives(&r, CHECK, json!({ "folder": repo.repo, "command": "cargo check" }));
+            assert!(told.starts_with("failed: Comando: cargo check (") && told.contains(HELD) == (time == 3), "{told}");
+        }
+        let told = gives(&r, "edit_file", json!({ "folder": repo.repo, "path": "README.md", "edits": [{ "old": "# proj", "new": "# Proyecto" }] }));
+        let changed = std::fs::read_to_string(repo.repo.join("README.md")).unwrap().starts_with("# Proyecto");
+        assert!(changed == goes && told.contains(HELD) != goes, "{times}: {told}");
+    }
+}
+
+#[test]
+fn an_edit_whose_check_fails_is_made_and_says_that_it_failed() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for (script, start, verdict) in [("console.log('todo bien');", "Hecho. ", "\nverificado: "), ("process.exit(1);", "failed: Hecho. ", "\n\nSin verificar: Comando: ")] {
+        let (repo, r, _console) = chat();
+        keeps_copies(&r);
+        declares(&repo, script);
+        let told = gives(&r, "edit_file", json!({ "folder": repo.repo, "path": "README.md", "edits": [{ "old": "# proj", "new": "# Proyecto" }], "check": "verify.quick" }));
+        assert!(told.starts_with(start) && told.contains(verdict), "{told}");
+        assert!(std::fs::read_to_string(repo.repo.join("README.md")).unwrap().starts_with("# Proyecto"), "{told}");
+    }
+}
+
+#[test]
+fn a_check_that_may_not_run_says_its_kind_and_the_way_on() {
+    let (repo, r, _console) = chat();
+    let check = |command: &str| gives(&r, CHECK, json!({ "folder": repo.repo, "command": command }));
+    let told = check("python servidor.py");
+    assert!(told.starts_with("refused: [arguments] solo comandos de verificación permitidos") && told.ends_with("; para cualquier otro comando, run_operation"), "{told}");
+    let told = check("verify.full");
+    assert!(told.starts_with("refused: [arguments] el proyecto no declara verify.full"), "{told}");
+    r.aether.set_edits_enabled(false).unwrap();
+    assert_eq!(check("cargo check"), "refused: [permission] Las ediciones están desactivadas (/edits on para activarlas). No cambié tus permisos.");
+    r.aether.set_edits_enabled(true).unwrap();
+    r.memory.cloud_enable_for_test(&repo.repo);
+    let told = check("cargo check");
+    assert!(told.starts_with("refused: [permission] ") && told.contains(cloud_policy::CLOUD_ALTERNATIVE), "{told}");
+    assert!(rows(&r, "aether_run").is_empty());
 }

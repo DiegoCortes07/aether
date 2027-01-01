@@ -278,7 +278,7 @@ impl Aether {
                 super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
             });
             let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
-            origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category })
+            origin.unwrap_or(if failed >= super::edit::FAILED_CHECKS { Reason::VerificationFailed } else { Reason::Category })
         };
         let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose().map_err(&release_on_err)?;
         if history.as_ref().is_some_and(|text| !handoff.markdown().contains(text)) {

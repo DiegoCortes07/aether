@@ -428,7 +428,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("purpose", text("Short intended effect")),
             ("background", flag("Do not wait for its end")),
         ]),
-        "run_command" => ("Run a requested project check.", &["folder", "command"], vec![
+        "run_command" => ("Run a requested project check; one longer than 20 s goes on and brings you back.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full, allowed check, or build (git-only local once)")),
         ]),

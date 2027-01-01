@@ -657,7 +657,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
 }
 
 #[test]
-fn autonomy_t3_second_failed_check_continues_to_confirmation_when_delegation_was_requested() {
+fn autonomy_t3_third_failed_check_continues_to_confirmation_when_delegation_was_requested() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -667,12 +667,14 @@ fn autonomy_t3_second_failed_check_continues_to_confirmation_when_delegation_was
         "repo":repo,"program":"claude","slug":"fix-check","task":"Fix check",
         "handoff":{"objective":"Fix check","context":"Check failed","constraints":"Preserve API","format":"Report","plan":"Diagnose","acceptance":"Check passes"}
     }}]}).to_string();
-    let rig = rig_with_runner(root.clone(), repo, root.join("checkpoints"), &[&run, &run, &delegation], true, runner.clone());
+    let rig = rig_with_runner(root.clone(), repo, root.join("checkpoints"), &[&run, &run, &run, &delegation], true, runner.clone());
     rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
     *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
     rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
-    rig.aether.say("Verifica").unwrap();
-    assert!(rig.aether.say("sí").unwrap().reply.contains("verificación fallida:"));
+    for _ in 0..2 {
+        rig.aether.say("Verifica").unwrap();
+        assert!(rig.aether.say("sí").unwrap().reply.contains("verificación fallida:"));
+    }
     rig.aether.say("Verifica otra vez y si falla crea un agente").unwrap();
     rig.clear_events();
     rig.aether.say("sí").unwrap();
@@ -1368,17 +1370,19 @@ fn a_check_that_fails_on_the_way_to_a_fix_goes_on_with_it_and_one_that_was_the_r
 }
 
 #[test]
-fn a_second_failed_check_can_inform_the_next_step_without_forcing_a_mission() {
+fn a_third_failed_check_can_inform_the_next_step_without_forcing_a_mission() {
     let rig = setup_rig(&[], true);
     rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
     let check = run_call_json(&rig.repo, "node --test");
     *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![
-        check.clone(), check, r#"{"say":"Falló dos veces. Voy a revisar la configuración."}"#.into(),
+        check.clone(), check.clone(), check, r#"{"say":"Falló tres veces. Voy a revisar la configuración."}"#.into(),
     ]);
     let goal = "Arregla los tests tú mismo";
     rig.aether.say(goal).unwrap();
-    rig.aether.say("sí").unwrap();
-    assert!(rig.aether.question_expires().is_some());
+    for _ in 0..2 {
+        rig.aether.say("sí").unwrap();
+        assert!(rig.aether.question_expires().is_some());
+    }
     let answer = rig.aether.say("sí").unwrap().reply;
     let prompts = rig.prompts();
     let last = prompts.last().unwrap();
@@ -1689,12 +1693,12 @@ fn a_declared_check_that_fails_is_never_called_verified_and_counts_like_any_othe
     let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rig = setup_rig(&[], true);
     declare_check(&rig, 1);
-    for round in 1..=2 {
+    for round in 1..=3 {
         *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "node check.mjs --all")]);
         rig.aether.say("verifica").unwrap();
         let reply = rig.aether.say("sí").unwrap().reply;
         assert!(reply.contains("verificación fallida:") && !reply.contains("verificado:"), "{reply}");
-        assert_eq!(reply.contains("verification_failed"), round == 2, "{reply}");
+        assert_eq!(reply.contains("verification_failed"), round == 3, "{reply}");
     }
 }
 
@@ -1845,7 +1849,7 @@ fn typo_edit_plus_node_test_takes_two_cards_and_ends_verified() {
 
 #[cfg(windows)]
 #[test]
-fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subsequent_edit() {
+fn three_consecutive_failed_checks_trigger_verification_failed_and_escalate_subsequent_edit() {
     let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rig = setup_rig(&[], true);
     std::fs::write(
@@ -1856,22 +1860,22 @@ fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subseq
     run_git(&rig.repo, &["add", "fail.test.mjs"]);
     run_git(&rig.repo, &["commit", "-m", "add fail test"]);
 
-    // 1st failing check: reports verificación fallida without verification_failed escalation
-    let run_call1 = run_call_json(&rig.repo, "node --test fail.test.mjs");
-    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call1]);
-    rig.aether.say("corre el test").unwrap();
-    let fail1 = rig.aether.say("sí").unwrap();
-    assert!(fail1.reply.contains("verificación fallida:"), "{}", fail1.reply);
-    assert!(!fail1.reply.contains("verification_failed"), "{}", fail1.reply);
+    // The first two: report verificación fallida without verification_failed escalation
+    for asked in ["corre el test", "corre el test otra vez"] {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "node --test fail.test.mjs")]);
+        rig.aether.say(asked).unwrap();
+        let early = rig.aether.say("sí").unwrap();
+        assert!(early.reply.contains("verificación fallida:"), "{}", early.reply);
+        assert!(!early.reply.contains("verification_failed"), "{}", early.reply);
+    }
 
-    // 2nd consecutive failing check: triggers verification_failed + /undo or /mission suggestion
-    let run_call2 = run_call_json(&rig.repo, "node --test fail.test.mjs");
-    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call2]);
-    rig.aether.say("corre el test otra vez").unwrap();
-    let fail2 = rig.aether.say("sí").unwrap();
-    assert!(fail2.reply.contains("verificación fallida:"), "{}", fail2.reply);
-    assert!(fail2.reply.contains("verification_failed"), "{}", fail2.reply);
-    assert!(fail2.reply.contains("/undo") && fail2.reply.contains("/mission"), "{}", fail2.reply);
+    // 3rd consecutive failing check: triggers verification_failed + /undo or /mission suggestion
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "node --test fail.test.mjs")]);
+    rig.aether.say("corre el test una vez más").unwrap();
+    let third = rig.aether.say("sí").unwrap();
+    assert!(third.reply.contains("verificación fallida:"), "{}", third.reply);
+    assert!(third.reply.contains("verification_failed"), "{}", third.reply);
+    assert!(third.reply.contains("/undo") && third.reply.contains("/mission"), "{}", third.reply);
 
     let audit = rig.memory.audit_list(15);
     assert!(
@@ -2133,7 +2137,7 @@ fn advisory_a3_edit_file_refuses_when_no_turn_id_persisted() {
 
 #[cfg(windows)]
 #[test]
-fn run_command_long_summary_preserves_footers_on_pass_and_double_fail() {
+fn run_command_long_summary_preserves_footers_on_pass_and_third_fail() {
     let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let rig = setup_rig(&[], true);
     std::fs::write(
@@ -2177,7 +2181,7 @@ fn run_command_long_summary_preserves_footers_on_pass_and_double_fail() {
         .text
         .contains("verificado: node --test long_summary_pass.test.mjs"));
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         let fail_call = run_call_json(&rig.repo, "node --test long_summary_fail.test.mjs");
         *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![fail_call]);
         rig.aether.say("corre fail largo").unwrap();
@@ -2194,7 +2198,7 @@ fn run_command_long_summary_preserves_footers_on_pass_and_double_fail() {
             AetherEvent::Say { text, is_final: true } => Some(text.clone()),
             _ => None,
         })
-        .expect("final Say on 2nd fail");
+        .expect("final Say on 3rd fail");
     assert!(say_fail.contains("verificación fallida:"), "{say_fail}");
     assert!(say_fail.contains("verification_failed"), "{say_fail}");
     let last_hist = rig.aether.history().pop().unwrap().text;

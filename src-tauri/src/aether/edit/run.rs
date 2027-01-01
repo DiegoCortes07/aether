@@ -51,11 +51,27 @@ impl CommandRun {
 }
 
 /// One check at a time in the whole process.
-pub(crate) fn lock() -> Result<MutexGuard<'static, ()>, String> {
+fn lock() -> Result<MutexGuard<'static, ()>, String> {
     match RUN_LOCK.try_lock() {
         Ok(guard) => Ok(guard),
         Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
         Err(TryLockError::WouldBlock) => Err("ya hay una comprobación en curso; espera a que termine".to_owned()),
+    }
+}
+
+/// The turn of a check. One that runs as a job (`exec::follower`) waits for it, and `None` is that it was stopped meanwhile;
+/// anybody else is told that there is one already.
+pub(crate) fn turn(stop: &AtomicBool) -> Result<Option<MutexGuard<'static, ()>>, String> {
+    use crate::verify::exec::{follower, tell_follower};
+    let mut told = false;
+    loop {
+        match lock() {
+            Err(_) if follower().is_some() => {}
+            taken => return taken.map(Some),
+        }
+        if stop.load(Ordering::SeqCst) { return Ok(None); }
+        if !std::mem::replace(&mut told, true) { tell_follower("Espera su turno: hay otra comprobación en marcha."); }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -173,7 +189,7 @@ pub(crate) fn run_allowed_with_scratch(
         return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped));
     }
 
-    let _guard = lock()?;
+    let Some(_guard) = turn(stop)? else { return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped)) };
 
     {
         use crate::verify::exec::{

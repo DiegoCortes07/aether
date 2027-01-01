@@ -655,6 +655,7 @@ mod background;
 mod processes;
 mod operation;
 mod operation_host;
+mod check_host;
 mod request_policy;
 mod refusal;
 pub(crate) mod orders;
@@ -3997,7 +3998,7 @@ impl Aether {
                 }
                 if let Some(short) = instead.filter(|_| ran) { evidence = Some(std::mem::replace(&mut initial_reply, short.to_owned())); }
                 resolved = Some((ran, expired, confirmed));
-                // A second failed check still guards subsequent source edits. It is not in itself
+                // A third failed check still guards subsequent source edits. It is not in itself
                 // a request to open a mission: the user may just need an operational correction.
                 let escalation_requested = backlog.as_ref().is_some_and(|b| processes::delegate_on_failure(&b.request));
                 let escalate_project = checked_project.filter(|checked| escalation_requested && self.delegation_reason.lock().unwrap().as_ref()
@@ -4108,7 +4109,9 @@ impl Aether {
             return Err("La operación se detuvo o cambió el chat. No ejecuté la comprobación.".into());
         }
         operation::workspace_permission(self, &check.project)?;
-        self.execute_confirmed_op(&Op::Run(check))
+        let op = Op::Run(check);
+        if let (Op::Run(check), true) = (&op, self.direct_chat()) { return self.check_job(&op, check).1; }
+        self.execute_confirmed_op(&op)
     }
 
     fn run_pending_observed(&self, pending: Pending, confirmation: Option<&str>, now: u64, ran: &mut bool, receipt: &mut Option<String>) -> String {
@@ -4172,6 +4175,15 @@ impl Aether {
                     };
                     return self.confirm_operation(&op, plan, confirmation, ran, receipt);
                 }
+                if let (Op::Run(check), Decision::Requested) = (&op, &decision) {
+                    let (started, told) = self.check_job(&op, check);
+                    *ran = started;
+                    return match told {
+                        Ok(text) => text,
+                        Err(why) if started => format!("failed: {why}"),
+                        Err(why) => refusal::of_kind(refusal::Because::State, &why),
+                    };
+                }
                 let result = self.execute_confirmed_op(&op);
                 *ran = result.is_ok();
                 match result {
@@ -4182,6 +4194,8 @@ impl Aether {
                             let change = clean(&msg, 100);
                             return match self.check_after_edit(check) {
                                 Ok(report) => format!("Hecho. {change}\n\n{report}"),
+                                // The change is made: for the model this failed, it was not refused.
+                                Err(why) if matches!(decision, Decision::Requested) => format!("failed: Hecho. {change}\n\nSin verificar: {why}"),
                                 Err(why) => {
                                     *ran = false;
                                     format!("Hecho. {change}\n\nSin verificar: {why}")
@@ -7726,7 +7740,8 @@ impl Aether {
         ))
     }
 
-    fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
+    /// Lets a check run now, and gives what runs it, on whatever thread.
+    fn check_to_run(&self, op: &RunOp) -> Result<check_host::CheckRun, String> {
         if let Some(local) = &op.local {
             local.consume(self, &op.project, &op.command)?;
         } else if op.declared.is_some() || cloud_policy::blocks_command(&op.command) {
@@ -7735,36 +7750,36 @@ impl Aether {
             }
         }
         #[cfg(test)]
-        let timeout = *self.run_timeout.lock().unwrap();
+        let (timeout, mock_failure) = (*self.run_timeout.lock().unwrap(), self.mock_check_failure.load(Ordering::SeqCst));
         #[cfg(not(test))]
         let timeout = None;
+        let op = op.clone();
+        Ok(Box::new(move |stop| {
+            #[cfg(test)]
+            if mock_failure {
+                return Ok(edit::run::CommandRun { duration_ms: 1, summary: "check failed".into(),
+                    ..edit::run::CommandRun::empty(op.command, &op.project, edit::run::RunOutcome::Failed { exit_code: Some(1), detail: "check failed".into() }) });
+            }
+            match &op.declared {
+                // The file may have changed while the question waited: only what was confirmed runs.
+                Some(declared) if !declared.unchanged(&op.project) => Err(format!(
+                    "{} ({} ya no declara los pasos que confirmaste); no se ejecutó nada",
+                    edit::Reason::ChangedSinceProposal.code(),
+                    aether_worktrees::config::CONFIG_FILE
+                )),
+                Some(declared) => edit::declared::run(&op.project, declared, timeout, edit::run::default_scratch_dir(), stop),
+                None => edit::run::run_allowed(&op.project, &op.command, timeout, stop),
+            }
+        }))
+    }
 
-        let execute = || match &op.declared {
-            // The file may have changed while the question waited: only what was confirmed runs.
-            Some(declared) if !declared.unchanged(&op.project) => Err(format!(
-                "{} ({} ya no declara los pasos que confirmaste); no se ejecutó nada",
-                edit::Reason::ChangedSinceProposal.code(),
-                aether_worktrees::config::CONFIG_FILE
-            )),
-            Some(declared) => edit::declared::run(&op.project, declared, timeout, edit::run::default_scratch_dir(), &self.stop),
-            None => edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop),
-        };
-        #[cfg(not(test))]
-        let run = execute()?;
-        #[cfg(test)]
-        let run = if self.mock_check_failure.load(Ordering::SeqCst) {
-            edit::run::CommandRun { command: op.command.clone(), cwd: op.project.clone(),
-                outcome: edit::run::RunOutcome::Failed { exit_code: Some(1), detail: "check failed".into() },
-                duration_ms: 1, output: String::new(), total_bytes: 0, truncated: false,
-                summary: "check failed".into(), summary_truncated: false }
-        } else { execute()? };
-        if matches!(&run.outcome, edit::run::RunOutcome::Passed | edit::run::RunOutcome::Failed { .. } | edit::run::RunOutcome::TimedOut | edit::run::RunOutcome::Stopped) {
-            *duration = Some(u128::from(run.duration_ms));
-        }
-        // Console output is transient. Only the verification message is saved in conversation history.
+    /// Shows the output of a check, and says how long it took. It is transient: only its message is saved in the
+    /// conversation history.
+    fn show_check(&self, run: &edit::run::CommandRun) -> Option<u128> {
+        use edit::run::RunOutcome;
+        let duration = (!matches!(run.outcome, RunOutcome::NotRun(_))).then(|| u128::from(run.duration_ms));
         if self.turn_edits_frozen() {
             self.emit_console_block(|| {
-                use edit::run::RunOutcome;
                 let exit = match &run.outcome {
                     RunOutcome::Passed => Some(0),
                     RunOutcome::Failed { exit_code, .. } => *exit_code,
@@ -7773,13 +7788,66 @@ impl Aether {
                 let exit = exit.map_or_else(|| "sin código".into(), |code| code.to_string());
                 let timing = duration.map_or_else(|| "sin duración".into(), |ms| format!("{ms} ms"));
                 let header = format!("{} · cwd: {} · salida: {exit} · {timing}", clean(&run.command, 300), clean(&run.cwd.to_string_lossy(), 300));
-                ConsoleMessage::Check { header, body: crate::assistant::redact(&run.output), truncated: run.truncated }
+                // Its runner already masked it (`verify::exec`).
+                ConsoleMessage::Check { header, body: run.output.clone(), truncated: run.truncated }
             });
         }
-        let raw_output = if self.console_events.lock().unwrap().is_some() || run.output.trim().is_empty() {
+        duration
+    }
+
+    /// What a check gave: whether it passed, what ran, and how it ended. The failed ones are counted; one that was cut or
+    /// stopped says nothing of the code. `here`: the turn that asked for it goes on from this.
+    fn check_verdict(&self, op: &RunOp, run: &edit::run::CommandRun, here: bool) -> (bool, String, String) {
+        use edit::run::RunOutcome;
+        const UNVERIFIED: &str = "Estado: sin verificar";
+        let summary = clean(&edit::run::told(&run.output, run.summary.trim()), 220);
+        let header = format!("Comando: {} ({} ms)", run.command, run.duration_ms);
+        match &run.outcome {
+            RunOutcome::Passed => {
+                self.reset_failed_checks(&op.conversation, &op.project);
+                let header = if summary.is_empty() { header } else { format!("{header} · {summary}") };
+                let footer = match (op.local.is_some(), op.command.as_str()) {
+                    (true, edit::declared::BUILD) => format!("compilación local completada: {} · sin validación externa", run.command),
+                    (true, _) => format!("verificado en este PC: {} · sin validación externa", run.command),
+                    (false, _) => format!("verificado: {}", run.command),
+                };
+                (true, header, footer)
+            }
+            RunOutcome::Failed { detail, .. } => {
+                let count = self.increment_failed_checks(&op.conversation, &op.project);
+                if here && count == edit::FAILED_CHECKS { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
+                let mut footer = format!("verificación fallida: {}", if summary.is_empty() { clean(detail.trim(), 220) } else { summary });
+                if count >= edit::FAILED_CHECKS {
+                    self.record_autonomy_decision_with_command(
+                        "delegate",
+                        &[],
+                        0,
+                        edit::Reason::VerificationFailed,
+                        Some(&op.command),
+                        None,
+                    );
+                    footer.push_str(&format!(
+                        "\n\n{} ({}; usa /undo o /mission para delegar)",
+                        edit::Reason::VerificationFailed.code(),
+                        edit::Reason::VerificationFailed.message()
+                    ));
+                }
+                (false, header, footer)
+            }
+            RunOutcome::TimedOut => (false, header, format!("Comprobación cortada sin terminar: llegó a su límite de tiempo.\n\n{UNVERIFIED}")),
+            RunOutcome::Stopped => (false, header, format!("Comprobación detenida por el usuario.\n\n{UNVERIFIED}")),
+            RunOutcome::NotRun(why) => (false, format!("No se pudo ejecutar: {why}"), UNVERIFIED.to_owned()),
+        }
+    }
+
+    fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
+        let run = self.check_to_run(op)?(&self.stop)?;
+        *duration = self.show_check(&run);
+        let told = !matches!(run.outcome, edit::run::RunOutcome::Stopped | edit::run::RunOutcome::NotRun(_));
+        let raw_output = if !told || self.console_events.lock().unwrap().is_some() || run.output.trim().is_empty() {
             String::new()
         } else {
-            context::tool_text(&crate::assistant::redact(&run.output), context::TOOL_RESULT_BYTES)
+            context::tool_text(&run.output, context::TOOL_RESULT_BYTES)
         };
 
         // Keep the full message strictly under `speak_turn`'s 2,000-char cap (leaving room for `Hecho. ` / error prefix)
@@ -7815,87 +7883,9 @@ impl Aether {
             }
         };
 
-        let bounded_summary = clean(&edit::run::told(&run.output, run.summary.trim()), 220);
-        let base_header = format!("Comando: {} ({} ms)", run.command, run.duration_ms);
-
-        match run.outcome {
-            edit::run::RunOutcome::Passed => {
-                self.reset_failed_checks(&op.conversation, &op.project);
-                let header = if bounded_summary.is_empty() {
-                    base_header
-                } else {
-                    format!("{base_header} · {bounded_summary}")
-                };
-                let footer = match (op.local.is_some(), op.command.as_str()) {
-                    (true, edit::declared::BUILD) => format!("compilación local completada: {} · sin validación externa", run.command),
-                    (true, _) => format!("verificado en este PC: {} · sin validación externa", run.command),
-                    (false, _) => format!("verificado: {}", run.command),
-                };
-                Ok(format_bounded(&header, &raw_output, &footer))
-            }
-            edit::run::RunOutcome::Failed { detail, .. } => {
-                let count = self.increment_failed_checks(&op.conversation, &op.project);
-                if count == 2 { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
-                let summary = if bounded_summary.is_empty() {
-                    clean(detail.trim(), 220)
-                } else {
-                    bounded_summary
-                };
-                let mut footer = format!("verificación fallida: {summary}");
-                if count >= 2 {
-                    self.record_autonomy_decision_with_command(
-                        "delegate",
-                        &[],
-                        0,
-                        edit::Reason::VerificationFailed,
-                        Some(&op.command),
-                        None,
-                    );
-                    footer.push_str(&format!(
-                        "\n\n{} ({}; usa /undo o /mission para delegar)",
-                        edit::Reason::VerificationFailed.code(),
-                        edit::Reason::VerificationFailed.message()
-                    ));
-                }
-                Err(format_bounded(&base_header, &raw_output, &footer))
-            }
-            edit::run::RunOutcome::TimedOut => {
-                let count = self.increment_failed_checks(&op.conversation, &op.project);
-                if count == 2 { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
-                let summary = if bounded_summary.is_empty() {
-                    "tiempo límite agotado".to_owned()
-                } else {
-                    bounded_summary
-                };
-                let mut footer = format!("verificación fallida: {summary}");
-                if count >= 2 {
-                    self.record_autonomy_decision_with_command(
-                        "delegate",
-                        &[],
-                        0,
-                        edit::Reason::VerificationFailed,
-                        Some(&op.command),
-                        None,
-                    );
-                    footer.push_str(&format!(
-                        "\n\n{} ({}; usa /undo o /mission para delegar)",
-                        edit::Reason::VerificationFailed.code(),
-                        edit::Reason::VerificationFailed.message()
-                    ));
-                }
-                Err(format_bounded(&base_header, &raw_output, &footer))
-            }
-            edit::run::RunOutcome::Stopped => {
-                Err(format_bounded(
-                    &base_header,
-                    "",
-                    "Comprobación detenida por el usuario.\n\nEstado: sin verificar",
-                ))
-            }
-            edit::run::RunOutcome::NotRun(why) => {
-                Err(format!("No se pudo ejecutar: {why}\n\nEstado: sin verificar"))
-            }
-        }
+        let (passed, header, footer) = self.check_verdict(op, &run, true);
+        let text = format_bounded(&header, &raw_output, &footer);
+        if passed { Ok(text) } else { Err(text) }
     }
 
     /// `PRIVATE_CHAT_NOTE` in the chats it is for, nothing in any other.
@@ -8115,7 +8105,7 @@ impl Aether {
     /// told which command to type and to ask again. The call itself is not kept: with the yes the request goes on.
     fn ask_edits_on(&self, tool: &str) -> ToolOutcome {
         if self.direct_chat() {
-            return self.refuse(tool, "Las ediciones están desactivadas. No cambié tus permisos.");
+            return self.refuse(tool, &refusal::Because::Permission.says("Las ediciones están desactivadas (/edits on para activarlas). No cambié tus permisos."));
         }
         let reason = if self.read_only_host() { edit::Reason::ReadOnlyHost } else { edit::Reason::SwitchOff };
         if reason == edit::Reason::ReadOnlyHost || self.assistant.memory().is_none() || self.conversation_key().is_none() {
@@ -8136,7 +8126,7 @@ impl Aether {
         let folder = call.text("folder");
         let command = call.text("command");
         if folder.trim().is_empty() || command.trim().is_empty() {
-            return self.refuse("run_command", "faltan «folder» y «command»");
+            return self.refuse("run_command", &refusal::Because::Arguments.says("faltan «folder» y «command»"));
         }
 
         let Some(conversation) = self.conversation_key() else {
@@ -8150,11 +8140,11 @@ impl Aether {
             );
             return self.refuse(
                 "run_command",
-                &format!(
+                &refusal::Because::State.says(&format!(
                     "{} ({})",
                     edit::Reason::NoConversation.code(),
                     edit::Reason::NoConversation.message()
-                ),
+                )),
             );
         };
 
@@ -8169,11 +8159,11 @@ impl Aether {
             );
             return self.refuse(
                 "run_command",
-                &format!(
-                    "{} ({})",
+                &refusal::Because::Access.says(&format!(
+                    "{} ({}; para trabajar en otra usa add_root)",
                     edit::Reason::ProjectNotAllowed.code(),
                     edit::Reason::ProjectNotAllowed.message()
-                ),
+                )),
             );
         };
 
@@ -8195,11 +8185,11 @@ impl Aether {
                         );
                         return self.refuse(
                             "run_command",
-                            &format!(
+                            &refusal::Because::State.says(&format!(
                                 "{} ({})",
                                 edit::Reason::NotGit.code(),
                                 edit::Reason::NotGit.message()
-                            ),
+                            )),
                         );
                     }
                 }
@@ -8215,11 +8205,11 @@ impl Aether {
                 );
                 return self.refuse(
                     "run_command",
-                    &format!(
+                    &refusal::Because::State.says(&format!(
                         "{} ({})",
                         edit::Reason::NotGit.code(),
                         edit::Reason::NotGit.message()
-                    ),
+                    )),
                 );
             }
         };
@@ -8229,12 +8219,12 @@ impl Aether {
         // validate the command and require a written confirmation.
         let git_only = self.cloud_git_only(&project);
         let requested = self.local_checks.requested(original);
-        let blocked = |why: &str| {
+        let blocked = |kind: refusal::Because, why: &str| {
             self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
-            self.refuse("run_command", why)
+            self.refuse("run_command", &kind.says(why))
         };
         if git_only && requested.is_none() && cloud_policy::blocks_command(&command) {
-            return blocked(cloud_policy::CLOUD_ALTERNATIVE);
+            return blocked(refusal::Because::Permission, cloud_policy::CLOUD_ALTERNATIVE);
         }
         let exception = |name: &str| {
             if !git_only { return Ok(None); }
@@ -8249,10 +8239,13 @@ impl Aether {
             edit::declared::asked(&project, &command)
         } else { None };
         if let Some(declared) = declared {
-            let ready = declared.and_then(|d| Ok((d.danger()?, exception(d.name())?, d)));
+            let ready = declared.map_err(|why| (refusal::Because::Arguments, why)).and_then(|d| {
+                let danger = d.danger().map_err(|why| (refusal::Because::Safety, why))?;
+                Ok((danger, exception(d.name()).map_err(|why| (refusal::Because::Permission, why))?, d))
+            });
             let (danger, local, declared) = match ready {
                 Ok(ready) => ready,
-                Err(why) => return blocked(&clean(&why, 300)),
+                Err((kind, why)) => return blocked(kind, &clean(&why, 300)),
             };
             return propose(RunOp {
                 project, local, command: declared.name().to_owned(), declared: Some(declared), conversation,
@@ -8276,7 +8269,7 @@ impl Aether {
                 );
                 let own = edit::declared::available(&project);
                 let hint = if own.is_empty() { String::new() } else { format!("; este proyecto declara su propia verificación: usa {} como «command»", own.join(" o ")) };
-                return self.refuse("run_command", &format!("{why}{hint}"));
+                return self.refuse("run_command", &refusal::Because::Arguments.says(&format!("{why}{hint}; para cualquier otro comando, run_operation")));
             }
         };
 
@@ -8284,7 +8277,7 @@ impl Aether {
         let local = if cloud_policy::blocks_command(&command) {
             match exception(&command) {
                 Ok(local) => local,
-                Err(why) => return blocked(&why),
+                Err(why) => return blocked(refusal::Because::Permission, &why),
             }
         } else { None };
 

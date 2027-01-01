@@ -76,6 +76,10 @@ Si la prueba se decide después, Aether puede usar `run_command`. Las restriccio
 | Un ejecutor de pruebas de la lista | Esa orden. | 10 minutos. |
 | `build` (solo para una petición local explícita en `git-only`) | Los pasos de `build.steps` del proyecto, sin ejecutar la configuración de la nube. | `build.timeoutSecs` por paso, o el límite predeterminado. |
 
+En el chat interactivo, una comprobación de más de 20 segundos [sigue en marcha como `p1`](aether-chat-processes.md#comandos-y-comprobaciones) y el modelo vuelve solo con el resultado. Si ya hay otra, la nueva espera su turno.
+
+**Tres comprobaciones fallidas seguidas** detienen las ediciones de ese proyecto hasta que una pase: conviene usar `/undo` o encargar una misión. Una edición entre medias empieza la cuenta de nuevo. Una comprobación que llega a su límite de tiempo o que detienes no cuenta como fallida: el resultado queda «sin verificar».
+
 Para la verificación declarada por el proyecto:
 
 - **El modelo solo elige el nivel.** Los programas, argumentos, carpetas y variables salen del archivo. También vale la orden escrita tal cual la declara el proyecto, si el nivel tiene un solo paso.

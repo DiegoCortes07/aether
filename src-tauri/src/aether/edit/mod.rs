@@ -101,7 +101,7 @@ impl Reason {
             Reason::Budget => "supera el límite de 1 archivo y 20 líneas cambiadas; conviene delegar",
             Reason::Category => "esta ruta o tipo de cambio requiere delegar a otro agente",
             Reason::LiveAgent => "hay un agente vivo en el proyecto; conviene delegar o esperar a que termine",
-            Reason::VerificationFailed => "dos comprobaciones seguidas fallaron; conviene delegar o usar /undo",
+            Reason::VerificationFailed => "tres comprobaciones seguidas fallaron; conviene delegar o usar /undo",
             Reason::UserAsked => "el usuario pidió delegar este cambio",
             Reason::SwitchOff => "las ediciones de AETHER están apagadas (/edits on para activar)",
             Reason::ReadOnlyHost => "servicio de solo lectura",
@@ -224,6 +224,9 @@ impl GateContext {
         self
     }
 }
+
+/// How many checks in a row fail before AETHER's own edits are held.
+pub(crate) const FAILED_CHECKS: u8 = 3;
 
 /// Cumulative per-conversation AETHER change ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -383,7 +386,7 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Category);
     }
 
-    if ledger.failed_checks >= 2 {
+    if ledger.failed_checks >= FAILED_CHECKS {
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::VerificationFailed);
     }
 

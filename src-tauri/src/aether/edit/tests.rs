@@ -180,12 +180,12 @@ fn gate_escalates_on_user_asked_verification_failed_and_live_agent() {
     );
 
     let mut ledger = ImpactLedger::default();
-    ledger.failed_checks = 1;
+    ledger.failed_checks = 2;
     assert_eq!(
         check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 2)),
         Verdict::Allow(Tier::InPlace)
     );
-    ledger.failed_checks = 2;
+    ledger.failed_checks = 3;
     assert_eq!(
         check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 2)),
         Verdict::Escalate(Tier::Delegate, Reason::VerificationFailed)
