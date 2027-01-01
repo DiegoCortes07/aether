@@ -188,7 +188,7 @@ fn exact_command_delta_opens_a_fresh_edit_undo_boundary_but_later_user_changes_s
     let edited = b"command output plus edit\n";
     let edited_hash = crate::aether::edit::checkpoint::hash_bytes(&runner, &repo, edited).unwrap();
     let change = Change { path, before: Some((command, command_hash.clone())), after: Some(edited_hash), yours: false, mode: None };
-    assert!(store.record(&repo, "conv_boundary", 1, &[change], &[]).is_err(), "ordinary edits still fail closed");
+    assert!(store.record(&repo, "conv_boundary", 1, std::slice::from_ref(&change), &[]).is_err(), "ordinary edits still fail closed");
 
     let noted = store.record_after_command(&runner, &repo, "conv_boundary", 1, &[change], &[], &[(path.to_owned(), command_hash.clone())]).unwrap();
     std::fs::write(repo.join(path), edited).unwrap();

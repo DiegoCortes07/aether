@@ -403,7 +403,7 @@ fn another_project_keeps_its_rules_whichever_way_a_command_goes_there() {
     std::fs::create_dir(&inside).unwrap();
     for (folder, command) in [(&repo.repo, format!("git -C {way} stash")), (&repo.repo, format!("cd {way}; git checkout README.md")), (&inside, "git add -A".to_owned())] {
         let told = gives(&r, RUN, json!({ "folder": folder, "command": command }));
-        assert!(told.starts_with("refused: [state] Hay un agente activo en esa carpeta"), "{command}: {told}");
+        assert!(told.starts_with("refused: [state] Hay un agente o una sesión sin estado verificable en esa carpeta"), "{command}: {told}");
     }
     assert_eq!(fixture_git(&other.repo, &["status", "--porcelain"]).trim(), "?? copia.md");
     let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
@@ -513,7 +513,8 @@ fn a_check_that_was_cut_or_stopped_is_not_a_failed_one() {
     r.aether.set_run_timeout_for_test(Some(Duration::from_millis(300)));
     let told = gives(&r, CHECK, call.clone());
     assert!(told.starts_with("failed: Comando: verify.quick (node check.mjs) (")
-        && told.contains("\nComprobación cortada sin terminar: llegó a su límite de tiempo.\n\nEstado: sin verificar"), "{told}");
+        && told.contains("\nComprobación cortada sin terminar: llegó a su límite de tiempo (2 min; revisa timeoutSecs")
+        && told.contains("\n\nEstado: sin verificar"), "{told}");
     assert_eq!(failed(), 0);
     r.aether.set_run_timeout_for_test(None);
     r.aether.processes.wait_at_most(Duration::ZERO);
