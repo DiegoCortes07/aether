@@ -278,7 +278,8 @@ impl Ask {
             Approval::Deliver { plan, .. } => plan.summary(),
             Approval::VmManage { plan, .. } => plan.summary(),
             Approval::RestartVm(cycle) => cycle.plan.summary(),
-            Approval::Stop { what, .. } | Approval::StopDelivery { what, .. } => format!("parar {what}"),
+            Approval::Stop { what, id, .. } => format!("parar {what} · {id:.12}"),
+            Approval::StopDelivery { what, .. } => format!("parar {what}"),
         }
     }
 
@@ -1048,23 +1049,27 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let id = given(&req.id);
-        let delivery = if let Some(id) = id {
-            if id.len() < 6 {
-                return Err("el id de un trabajo tiene al menos 6 caracteres; pide el estado de la nube para verlo".into());
-            }
-            delivery::find_delivery(&db, &project, id)?
-        } else {
-            let mut open = delivery::delivery_status(&db, &project, None)?;
-            open.retain(|d| !d.phase.is_terminal() && d.repo_root == root);
-            if open.len() > 1 {
-                let choices = open.iter().map(|d| format!("{:.8} → {}", d.delivery_id, d.target_branch))
-                    .collect::<Vec<_>>().join(", ");
-                return Err(format!("Hay varias entregas abiertas: {choices}. ¿Cuál quieres detener? Indica su id."));
-            }
-            open.pop()
-        };
-        if let Some(d) = delivery {
-            if d.repo_root != root { return Err(MANUAL_RESULT.into()); }
+        if id.is_some_and(|id| id.len() < 6) {
+            return Err("el id de un trabajo tiene al menos 6 caracteres; pide los trabajos activos para verlo".into());
+        }
+        // Resolve across both offline registries. Never pick a delivery over an independent
+        // run just because we looked it up first. Its own child runs are not separate targets.
+        let prefix = id.unwrap_or_default().to_ascii_lowercase();
+        let deliveries = delivery::delivery_status(&db, &project, None)?.into_iter()
+            .filter(|d| d.repo_root == root && d.delivery_id.starts_with(&prefix)
+                && (id.is_some() || !d.phase.is_terminal())).collect::<Vec<_>>();
+        let owned_runs = delivery::delivery_owned_run_ids(&db, &project)?;
+        let runs = jobs(&db, Some(&project))?.into_iter().filter(|r| {
+            r.id().starts_with(&prefix) && (id.is_some() || r.phase != Phase::Ended)
+                && !owned_runs.contains(r.id()) && authorized_origin(&db, &root, r.id()).is_ok()
+        }).collect::<Vec<_>>();
+        if deliveries.len() + runs.len() > 1 {
+            let choices = deliveries.iter().map(|d| format!("{:.12} → {}", d.delivery_id, clean(&d.target_branch, 80)))
+                .chain(runs.iter().map(|r| format!("{:.12} → {}", r.id(), clean(&what(r), 80))))
+                .collect::<Vec<_>>().join(", ");
+            return Err(format!("Hay varios trabajos: {choices}. ¿Cuál quieres detener? Indica su id."));
+        }
+        if let Some(d) = deliveries.first() {
             if d.phase.is_terminal() {
                 return Err(format!("la entrega {:.8} ya había terminado ({})", d.delivery_id, d.phase.label_es()));
             }
@@ -1072,9 +1077,15 @@ impl Aether {
             let ask = Ask(Approval::StopDelivery { project, root, id: d.delivery_id.clone(), what, target: d.target_lock() });
             return Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()));
         }
-        let r = pick(&db, &project, id, |r| r.phase != Phase::Ended, "no hay ningún trabajo en marcha en la nube en este proyecto")?;
-        if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(&r))); }
-        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(&r), machine: r.plan.run.destination.clone(), agent: r.agent().is_some() });
+        let Some(r) = runs.first() else {
+            return Err(match id {
+                Some(_) => "no hay un trabajo del chat con ese id en esta carpeta",
+                None => "no hay ningún trabajo en marcha en la nube en este proyecto",
+            }.into());
+        };
+        if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(r))); }
+        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(r),
+            machine: r.plan.run.destination.clone(), agent: r.agent().is_some() });
         Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()))
     }
 
@@ -1236,28 +1247,33 @@ impl Aether {
                 windows_release::RECIPE => "compilación para Windows",
                 "release" => "compilación Linux",
                 delivery::RECIPE => "compilación Windows y Linux",
+                "full" => "pruebas",
                 _ => r.agent_name(),
             };
             format!("{:.12} · {name} · commit {:.12}", r.id(), r.plan.run.source_sha)
         };
         let Some(id) = given(&req.id) else {
             let mut lines = vec!["Trabajos recientes del chat · registro de este PC, sin consultar la VM".to_owned()];
-            for d in delivery::delivery_status(&db, &project, None)?.into_iter()
-                .filter(|d| d.repo_root == root)
-                .take(FINISHED)
+            let deliveries = delivery::delivery_status(&db, &project, None)?.into_iter().filter(|d| d.repo_root == root).collect::<Vec<_>>();
+            for d in deliveries.iter().filter(|d| !d.phase.is_terminal())
+                .chain(deliveries.iter().filter(|d| d.phase.is_terminal()).take(FINISHED))
             {
-                lines.push(format!(
-                    "- {:.12} · entrega {} -> {} · {}",
-                    d.delivery_id, d.branches.join(", "), d.target_branch, d.phase.label_es()
-                ));
+                let active = !d.phase.is_terminal();
+                lines.push(format!("- {:.12} · entrega {} -> {} · {}{}", d.delivery_id, d.branches.join(", "),
+                    d.target_branch, d.phase.label_es(), if active { " · ACTIVA: id listo para cancelar" } else { "" }));
             }
             let owned_runs = delivery::delivery_owned_run_ids(&db, &project)?;
-            for r in jobs(&db, Some(&project))?.iter().filter(|r| {
-                !owned_runs.contains(r.id())
-                    && r.phase == Phase::Ended
+            let runs = jobs(&db, Some(&project))?;
+            let visible = |r: &&Record| !owned_runs.contains(r.id()) && authorized_origin(&db, &root, r.id()).is_ok();
+            let active = runs.iter().filter(|r| r.phase != Phase::Ended).filter(visible);
+            let finished = runs.iter().filter(|r| {
+                r.phase == Phase::Ended
                     && (r.agent().is_some() || matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE))
-                    && authorized_origin(&db, &root, r.id()).is_ok()
-            }).take(FINISHED) {
+            }).filter(visible).take(FINISHED);
+            for r in active {
+                lines.push(format!("- {:.12} · {} · ACTIVO según el registro local", r.id(), what(r)));
+            }
+            for r in finished {
                 lines.push(format!("- {}", label(r)));
             }
             lines.push(if lines.len() == 1 { "No hay entregas registradas para esta carpeta." }

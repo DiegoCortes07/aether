@@ -652,6 +652,18 @@ fn a_job_is_stopped_from_the_chat_and_said_only_once() {
 }
 
 #[test]
+fn an_explicit_cloud_job_id_only_creates_a_confirmation_before_any_stop_request() {
+    let (h, cloud, _, record) = working(true);
+    cloud.seen.take();
+    let listed = answered(&h, &cloud, json!({"action":"files"}));
+    assert!(listed.contains(&record.id()[..12]) && listed.contains("ACTIVO según el registro local"), "{listed}");
+
+    let question = asked(&h, &cloud, json!({"action":"cancel", "id": &record.id()[..8]}));
+    assert!(question.contains(&record.id()[..8]) && question.contains("parar"), "{question}");
+    assert!(cloud.seen.borrow().is_empty(), "contacted the VM before confirmation: {:?}", cloud.seen.borrow());
+}
+
+#[test]
 fn a_build_that_fails_says_why_and_one_that_works_brings_its_programs() {
     let (h, cloud, data) = rig();
     let commit = cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
