@@ -854,6 +854,7 @@ fn a_project_without_checks_needs_the_users_word() {
     let real1 = real(three(), |real| real.verdicts = ["nothing"; 3].into());
     drive(&real1, None);
     assert_eq!((end(&real1).questions().next().unwrap().1.asks, real1.borrow().count("land")), (Asks::Unchecked, 0));
+    assert_eq!(end(&real1).questions().next().unwrap().0.note, "necesito que elijas", "its note says what the step waits for");
     say(&real1, Reply::Unchecked, "sí, sin comprobar");
     drive(&real1, None);
     assert_eq!((end(&real1).status, real1.borrow().count("land")), (Status::Done, 1));
