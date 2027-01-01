@@ -144,7 +144,7 @@ pub fn valid_slug(slug: &str) -> Result<(), String> {
 
 fn valid_shortid(id: &str) -> bool { id.len() == 6 && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) }
 
-pub(super) fn is_commit_id(id: &str) -> bool { matches!(id.len(), 40 | 64) && id.chars().all(|c| c.is_ascii_hexdigit()) }
+pub(in crate::aether) fn is_commit_id(id: &str) -> bool { matches!(id.len(), 40 | 64) && id.chars().all(|c| c.is_ascii_hexdigit()) }
 
 pub(super) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), dir)

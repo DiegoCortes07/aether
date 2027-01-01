@@ -668,7 +668,7 @@ pub(super) fn verify_candidate_ancestry(
     Ok(())
 }
 
-pub(super) fn is_ancestor(
+pub(in crate::aether) fn is_ancestor(
     runner: &dyn Runner,
     root: &Path,
     ancestor: &str,
@@ -687,7 +687,7 @@ pub(super) fn is_ancestor(
     }
 }
 
-pub(super) fn branch_tip(runner: &dyn Runner, root: &Path, branch: &str) -> Result<Option<String>, String> {
+pub(in crate::aether) fn branch_tip(runner: &dyn Runner, root: &Path, branch: &str) -> Result<Option<String>, String> {
     let args = [
         "rev-parse".into(),
         "--verify".into(),
@@ -707,7 +707,7 @@ pub(super) fn branch_tip(runner: &dyn Runner, root: &Path, branch: &str) -> Resu
     }
 }
 
-fn conflicted_files(runner: &dyn Runner, wt: &Path) -> Result<Vec<String>, String> {
+pub(in crate::aether) fn conflicted_files(runner: &dyn Runner, wt: &Path) -> Result<Vec<String>, String> {
     let out = git(runner, wt, &["diff", "--name-only", "--diff-filter=U"])?;
     Ok(out
         .lines()
@@ -732,7 +732,7 @@ pub(super) fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(in crate::aether) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     match runner.run("git", &owned, dir)? {
         (0, out) => Ok(out),
@@ -747,7 +747,7 @@ pub(super) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<Stri
     }
 }
 
-pub(super) fn git_with_identity(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(in crate::aether) fn git_with_identity(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
     git(runner, dir, args).or_else(|first_err| {
         let mut fallback = Vec::with_capacity(IDENTITY.len() + args.len());
         fallback.extend_from_slice(&IDENTITY);

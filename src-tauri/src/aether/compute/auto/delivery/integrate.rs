@@ -29,6 +29,75 @@ pub(super) struct CleanupOutcome {
     pub kept: Vec<String>,
 }
 
+/// How a try to move a branch to a verified commit ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::aether) enum Advance {
+    Done,
+    /// It ends somewhere else now. Nothing changed.
+    Moved,
+    /// The folder where it is checked out cannot be moved safely, and why. Nothing changed.
+    Held(String),
+    /// Git refused, and why.
+    Failed(String),
+}
+
+/// Moves `branch` from `from` to `to`, which descends from it, together with the folder where it is checked out if
+/// there is one. Never forces, stashes, rebases or overwrites anything.
+pub(in crate::aether) fn advance_branch(
+    runner: &dyn crate::aether::workspace::Runner,
+    root: &Path,
+    branch: &str,
+    from: &str,
+    to: &str,
+) -> Result<Advance, String> {
+    if branch_tip(runner, root, branch)?.as_deref() != Some(from) {
+        return Ok(Advance::Moved);
+    }
+    // Locate whether the branch is checked out in any worktree.
+    let target_wt = wt_git::worktrees(root)?
+        .into_iter()
+        .find(|wt| wt.branch.as_deref() == Some(branch) && wt.prunable.is_none() && wt.path.is_dir())
+        .map(|wt| wt.path);
+    let Some(base_wt) = target_wt else {
+        // Not checked out anywhere: atomic CAS update-ref!
+        return Ok(match git(runner, root, &["update-ref", &format!("refs/heads/{branch}"), to, from]) {
+            Ok(_) => Advance::Done,
+            Err(problem) => Advance::Failed(problem),
+        });
+    };
+    // Guard its folder: clean, no in-progress op, no hidden index flags, no overwritten untracked/ignored paths.
+    if let Err(reason) = ensure_target_worktree_safe(runner, &base_wt, branch, from, to) {
+        return Ok(Advance::Held(reason));
+    }
+    // Fast-forward strictly without autostash or overwriting ignored files.
+    let merged = git_with_identity(
+        runner,
+        &base_wt,
+        &[
+            "--no-replace-objects",
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--no-edit",
+            to,
+        ],
+    );
+    if let Err(problem) = merged {
+        let _ = git(runner, &base_wt, &["merge", "--abort"]);
+        return Ok(Advance::Failed(problem));
+    }
+    let head_after = git(runner, &base_wt, &["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_owned();
+    if head_after != to {
+        return Err(format!(
+            "el worktree de «{branch}» no quedó en el commit verificado ({head_after:.7} vs {to:.7})"
+        ));
+    }
+    Ok(Advance::Done)
+}
+
 /// Integrates `verified_sha` into `rec.contract.target_branch` using strict CAS verification.
 /// If `target_branch` moved concurrently or its checked-out worktree became dirty/unsafe,
 /// preserves `verified_sha` on a unique branch `aether/cloud-delivered-<shortid>` instead.
@@ -83,82 +152,25 @@ pub(super) fn integrate_verified_commit(
         });
     }
 
-    // 4. Locate whether `target_branch` is checked out in any worktree.
-    let target_wt = wt_git::worktrees(repo.root)?
-        .into_iter()
-        .find(|wt| wt.branch.as_deref() == Some(target_branch.as_str()) && wt.prunable.is_none() && wt.path.is_dir())
-        .map(|wt| wt.path);
-
-    if let Some(base_wt) = target_wt {
-        // Guard target worktree: clean, no in-progress op, no hidden index flags, no overwritten untracked/ignored paths.
-        if let Err(reason) = ensure_target_worktree_safe(repo.runner, &base_wt, target_branch, expected_base, verified_sha) {
-            let preserved = preserve_on_branch(repo, rec, verified_sha)?;
+    // 4. Move the branch, and the worktree that has it checked out.
+    let problem = match advance_branch(repo.runner, repo.root, target_branch, expected_base, verified_sha)? {
+        Advance::Done => {
             return Ok(IntegrationOutcome {
-                integrated_ref: None,
-                preserved_branch: Some(preserved),
-                notes: vec![format!(
-                    "No se pudo avanzar el worktree de «{target_branch}» de forma segura: {reason}"
-                )],
-            });
+                integrated_ref: Some(target_ref),
+                preserved_branch: None,
+                notes: Vec::new(),
+            })
         }
-
-        // Fast-forward strictly without autostash or overwriting ignored files.
-        let merged = git_with_identity(
-            repo.runner,
-            &base_wt,
-            &[
-                "--no-replace-objects",
-                "merge",
-                "--ff-only",
-                "--no-autostash",
-                "--no-overwrite-ignore",
-                "--no-edit",
-                verified_sha,
-            ],
-        );
-        if let Err(problem) = merged {
-            let _ = git(repo.runner, &base_wt, &["merge", "--abort"]);
-            let preserved = preserve_on_branch(repo, rec, verified_sha)?;
-            return Ok(IntegrationOutcome {
-                integrated_ref: None,
-                preserved_branch: Some(preserved),
-                notes: vec![format!(
-                    "Falló el fast-forward de «{target_branch}»: {problem}"
-                )],
-            });
+        Advance::Moved => format!("La rama «{target_branch}» cambió en paralelo; no se sobrescribió."),
+        Advance::Held(reason) => {
+            format!("No se pudo avanzar el worktree de «{target_branch}» de forma segura: {reason}")
         }
-        let head_after = git(repo.runner, &base_wt, &["rev-parse", "--verify", "HEAD"])?
-            .trim()
-            .to_owned();
-        if head_after != verified_sha {
-            return Err(format!(
-                "el worktree de «{target_branch}» no quedó en el commit verificado ({:.7} vs {:.7})",
-                head_after, verified_sha
-            ));
-        }
-    } else {
-        // Target branch is not checked out anywhere: atomic CAS update-ref!
-        let cas = git(
-            repo.runner,
-            repo.root,
-            &["update-ref", &target_ref, verified_sha, expected_base],
-        );
-        if let Err(problem) = cas {
-            let preserved = preserve_on_branch(repo, rec, verified_sha)?;
-            return Ok(IntegrationOutcome {
-                integrated_ref: None,
-                preserved_branch: Some(preserved),
-                notes: vec![format!(
-                    "La actualización CAS de «{target_branch}» fue rechazada (cambió en paralelo): {problem}"
-                )],
-            });
-        }
-    }
-
+        Advance::Failed(problem) => format!("No se pudo mover «{target_branch}» al commit verificado: {problem}"),
+    };
     Ok(IntegrationOutcome {
-        integrated_ref: Some(target_ref),
-        preserved_branch: None,
-        notes: Vec::new(),
+        integrated_ref: None,
+        preserved_branch: Some(preserve_on_branch(repo, rec, verified_sha)?),
+        notes: vec![problem],
     })
 }
 

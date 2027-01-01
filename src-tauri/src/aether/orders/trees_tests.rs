@@ -1,0 +1,195 @@
+//! The Git of an order over real repositories.
+use super::driver::{Landed, Merged, Snag};
+use super::model::{Aim, Tip, Tree};
+use super::trees::{grow, head, land, merge, name, plant, strays};
+use crate::aether::workspace::{Runner, SystemRunner};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Repo { root: PathBuf, repo: PathBuf }
+
+impl Drop for Repo { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(["-c", "user.name=Ana", "-c", "user.email=ana@example.com", "-c", "core.autocrlf=false"]).args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write(dir: &Path, file: &str, text: &str) { std::fs::write(dir.join(file), text).unwrap(); }
+
+fn commit(dir: &Path, file: &str, text: &str) -> String {
+    write(dir, file, text);
+    git(dir, &["add", "--all"]);
+    git(dir, &["commit", "-m", &format!("change {file}")]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+impl Repo {
+    fn new() -> Self {
+        let root = crate::aether::workspace::real_path(&std::env::temp_dir()).unwrap().join(format!("aether-order-{}", uuid::Uuid::new_v4().simple()));
+        let repo = root.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        for (key, value) in [("user.name", "Ana"), ("user.email", "ana@example.com"), ("core.autocrlf", "false")] { git(&repo, &["config", key, value]); }
+        commit(&repo, "a.txt", "one\n");
+        git(&repo, &["branch", "develop"]);
+        Self { root, repo }
+    }
+
+    /// A branch with a commit of its own, as an agent leaves it.
+    fn agent(&self, name: &str, from: &str, file: &str, text: &str) -> Tip {
+        let dir = self.root.join(name);
+        git(&self.repo, &["worktree", "add", "-b", name, &dir.to_string_lossy(), from]);
+        Tip { branch: name.into(), sha: commit(&dir, file, text) }
+    }
+
+    fn order(&self) -> Tree {
+        let tree = plant(&SystemRunner, &self.repo, Some("develop"), "Tres mejoras", "ab12cd").unwrap();
+        grow(&SystemRunner, &self.repo, &tree).unwrap();
+        tree
+    }
+
+    fn tip(&self, branch: &str) -> String { git(&self.repo, &["rev-parse", branch]) }
+}
+
+fn clean(tree: &Tree) -> bool { git(Path::new(&tree.path), &["status", "--porcelain", "--untracked-files=all"]).is_empty() }
+
+fn aim(repo: &Repo, tree: &Tree, branch: &str) -> Aim { Aim { branch: branch.into(), from: repo.tip(branch), to: head(&SystemRunner, tree).unwrap() } }
+
+#[test]
+fn an_order_has_a_branch_and_a_folder_of_its_own() {
+    let repo = Repo::new();
+    let tree = plant(&SystemRunner, &repo.repo, Some("develop"), "Tres mejoras", "ab12cd").unwrap();
+    assert!(tree.branch == "aether/encargo-tres-mejoras-ab12cd" && tree.base == repo.tip("develop") && !Path::new(&tree.path).exists(), "{tree:?}");
+    grow(&SystemRunner, &repo.repo, &tree).unwrap();
+    grow(&SystemRunner, &repo.repo, &tree).unwrap();
+    assert_eq!((head(&SystemRunner, &tree).unwrap(), clean(&tree)), (tree.base.clone(), true));
+    // The same title again, with its folder there.
+    let other = plant(&SystemRunner, &repo.repo, Some("develop"), "Tres mejoras", "ab12ce").unwrap();
+    assert!(other.path != tree.path && other.branch != tree.branch, "{other:?}");
+    assert!(name(&SystemRunner, &repo.repo, Some("nope"), "x", "ab12cf").unwrap_err().contains("no existe"));
+}
+
+#[test]
+fn branches_are_joined_once_and_a_clash_leaves_the_folder_as_it_was() {
+    let repo = Repo::new();
+    let (one, two, three) = (repo.agent("one", "develop", "b.txt", "b\n"), repo.agent("two", "develop", "c.txt", "c\n"), repo.agent("three", "develop", "b.txt", "otra cosa\n"));
+    let tree = repo.order();
+    for tip in [&one, &two] { assert_eq!(merge(&SystemRunner, &tree, tip).unwrap(), Merged::Yes); }
+    let joined = head(&SystemRunner, &tree).unwrap();
+    assert_eq!(merge(&SystemRunner, &tree, &one).unwrap(), Merged::Yes);
+    assert_eq!(head(&SystemRunner, &tree).unwrap(), joined, "what is there is not joined again");
+    assert_eq!(merge(&SystemRunner, &tree, &three).unwrap(), Merged::Clash(vec!["b.txt".into()]));
+    assert_eq!((head(&SystemRunner, &tree).unwrap(), clean(&tree)), (joined, true));
+    assert!(git(&repo.repo, &["log", "-1", "--format=%s", &tree.branch]).contains("Merge branch 'two'"));
+    assert_eq!(git(&repo.repo, &["status", "--porcelain"]), "", "the folder of the user is not touched");
+}
+
+#[test]
+fn what_a_cut_left_half_done_is_undone_and_kept() {
+    let repo = Repo::new();
+    let (one, three) = (repo.agent("one", "develop", "b.txt", "b\n"), repo.agent("three", "develop", "b.txt", "otra cosa\n"));
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    let joined = head(&SystemRunner, &tree).unwrap();
+    let path = Path::new(&tree.path);
+    // The process died between the clash and its abort, with something else there.
+    assert!(!Command::new("git").args(["merge", &three.sha]).current_dir(path).output().unwrap().status.success());
+    write(path, "notes.txt", "a medias\n");
+    grow(&SystemRunner, &repo.repo, &tree).unwrap();
+    assert!(clean(&tree) && head(&SystemRunner, &tree).unwrap() == joined && !path.join("notes.txt").exists());
+    let kept = git(&repo.repo, &["for-each-ref", "--format=%(refname)", "refs/aether/orders"]);
+    assert_eq!(kept.lines().count(), 1, "{kept}");
+    assert_eq!(git(&repo.repo, &["show", &format!("{kept}:notes.txt")]), "a medias");
+    assert_eq!(merge(&SystemRunner, &tree, &three).unwrap(), Merged::Clash(vec!["b.txt".into()]), "and it can be tried again");
+}
+
+#[test]
+fn a_lock_that_nobody_holds_is_taken_away_only_when_it_is_old() {
+    let repo = Repo::new();
+    let tree = repo.order();
+    let lock = PathBuf::from(git(Path::new(&tree.path), &["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]));
+    std::fs::write(&lock, "").unwrap();
+    assert!(matches!(grow(&SystemRunner, &repo.repo, &tree), Err(Snag::Busy(_))) && lock.exists());
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::File::options().write(true).open(&lock).unwrap().set_modified(old).unwrap();
+    grow(&SystemRunner, &repo.repo, &tree).unwrap();
+    assert!(!lock.exists());
+}
+
+#[test]
+fn a_folder_that_somebody_removed_comes_back_with_its_commits() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    std::fs::remove_dir_all(&tree.path).unwrap();
+    grow(&SystemRunner, &repo.repo, &tree).unwrap();
+    assert!(Path::new(&tree.path).join("b.txt").exists() && head(&SystemRunner, &tree).unwrap() == one.sha);
+}
+
+#[test]
+fn commits_that_the_target_lacks_are_counted() {
+    let repo = Repo::new();
+    let start = repo.tip("main");
+    assert_eq!(strays(&SystemRunner, &repo.repo, "develop", std::slice::from_ref(&start)).unwrap(), 0);
+    commit(&repo.repo, "b.txt", "b\n");
+    let later = commit(&repo.repo, "c.txt", "c\n");
+    assert_eq!(strays(&SystemRunner, &repo.repo, "develop", &[start, later]).unwrap(), 2);
+    assert!(matches!(strays(&SystemRunner, &repo.repo, "gone", &["x".into()]), Err(Snag::Yours(_))));
+}
+
+#[test]
+fn the_target_moves_with_its_folder_or_without_one() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    // Nobody has it open.
+    let develop = aim(&repo, &tree, "develop");
+    assert_eq!(land(&SystemRunner, &repo.repo, &develop).unwrap(), Landed::Yes);
+    assert_eq!((repo.tip("develop"), land(&SystemRunner, &repo.repo, &develop).unwrap()), (develop.to.clone(), Landed::Yes), "and it is found moved");
+    // The user has it open: their folder goes with it.
+    assert_eq!(land(&SystemRunner, &repo.repo, &aim(&repo, &tree, "main")).unwrap(), Landed::Yes);
+    assert!(repo.repo.join("b.txt").exists() && git(&repo.repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn a_target_that_went_on_is_not_overwritten() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    let main = aim(&repo, &tree, "main");
+    let moved = commit(&repo.repo, "z.txt", "z\n");
+    assert_eq!(land(&SystemRunner, &repo.repo, &main).unwrap(), Landed::Moved);
+    assert_eq!(repo.tip("main"), moved);
+}
+
+#[test]
+fn what_the_user_has_in_that_folder_is_theirs() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    let main = aim(&repo, &tree, "main");
+    write(&repo.repo, "a.txt", "sin guardar\n");
+    let Err(Snag::Yours(why)) = land(&SystemRunner, &repo.repo, &main) else { panic!("it moved a folder with changes") };
+    assert!(why.contains("1 cambio(s) sin commitear"), "{why}");
+    assert_eq!((repo.tip("main"), std::fs::read_to_string(repo.repo.join("a.txt")).unwrap()), (main.from.clone(), "sin guardar\n".to_owned()));
+    git(&repo.repo, &["checkout", "a.txt"]);
+    // A file of theirs that Git does not know, with the name of one that comes.
+    write(&repo.repo, "b.txt", "mío\n");
+    assert!(matches!(land(&SystemRunner, &repo.repo, &main), Err(Snag::Yours(_))));
+    assert_eq!(std::fs::read_to_string(repo.repo.join("b.txt")).unwrap(), "mío\n");
+    std::fs::remove_file(repo.repo.join("b.txt")).unwrap();
+    assert_eq!(land(&SystemRunner, &repo.repo, &main).unwrap(), Landed::Yes);
+}
+
+/// The runner of the crate, used here only so that the trait is the real one.
+#[test]
+fn git_runs_through_the_runner_of_the_crate() {
+    let repo = Repo::new();
+    assert_eq!(SystemRunner.run("git", &["rev-parse".into(), "--is-inside-work-tree".into()], &repo.repo).unwrap().0, 0);
+}

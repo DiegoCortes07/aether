@@ -1,0 +1,131 @@
+//! The Git of an order: a branch and a folder of its own, where the work of its agents is joined, and the move of the
+//! target once that passed. Nothing is ever joined in a folder of the user, and no branch is forced. What a process that
+//! died left half done is undone, and kept under a reference of the order in case it was worth something.
+use super::driver::{Landed, Merged, Snag};
+use super::model::{Aim, Problem, Tip, Tree};
+use crate::aether::compute::auto::delivery::{advance_branch, branch_tip, conflicted_files, git, git_with_identity, is_ancestor, Advance};
+use crate::aether::dispatch::worktree;
+use crate::aether::workspace::Runner;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A lock older than this belongs to a Git that died: in the folder of an order only its own process writes.
+const LOCK_IS_OLD: Duration = Duration::from_secs(60);
+
+fn local(said: impl Into<String>) -> Snag { Snag::new(Problem::Local, "", said) }
+
+fn folder(tree: &Tree) -> PathBuf { PathBuf::from(&tree.path) }
+
+fn planned(repo: &Path, tree: &Tree) -> worktree::Plan {
+    let path = folder(tree);
+    let slug = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    worktree::Plan { repo: repo.to_owned(), path, branch: tree.branch.clone(), slug, commit_base: tree.base.clone(), source_branch: None, folder_reason: None }
+}
+
+pub(super) fn tree_of(plan: &worktree::Plan) -> Tree {
+    Tree { branch: plan.branch.clone(), path: plan.path.to_string_lossy().into_owned(), base: plan.commit_base.clone() }
+}
+
+/// Names a branch and a folder that nobody has. They start from the end of `from`, or from where the repository is when it
+/// is not known. `id`: six hexadecimal digits that nobody else uses.
+pub(super) fn name(runner: &dyn Runner, repo: &Path, from: Option<&str>, title: &str, id: &str) -> Result<worktree::Plan, String> {
+    let plan = |slug: &str| match from {
+        Some(branch) => worktree::plan_from_branch(runner, repo, branch, branch, slug, id),
+        None => worktree::plan(runner, repo, slug, id),
+    };
+    let slug = worktree::slugify(title);
+    // The folder has the name without the id, so the same title twice would want the same one.
+    plan(&slug).or_else(|why| if why.starts_with("ya existe la carpeta") { plan(&worktree::slugify(&format!("{id} {title}"))) } else { Err(why) })
+}
+
+pub(super) fn plant(runner: &dyn Runner, repo: &Path, from: Option<&str>, title: &str, id: &str) -> Result<Tree, Snag> {
+    name(runner, repo, from, &format!("encargo {title}"), id).map(|plan| tree_of(&plan)).map_err(local)
+}
+
+/// Makes the branch and the folder, or finds them made and ready to join something in them.
+pub(super) fn grow(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
+    let path = folder(tree);
+    if path.exists() {
+        worktree::registered(runner, &planned(repo, tree)).map_err(local)?;
+        return tidy(runner, repo, tree);
+    }
+    match branch_tip(runner, repo, &tree.branch).map_err(local)? {
+        None => worktree::create(runner, &planned(repo, tree)).map_err(local),
+        // Somebody removed the folder, and the commits are still there.
+        Some(_) => {
+            git(runner, repo, &["worktree", "prune"]).map_err(local)?;
+            git(runner, repo, &["worktree", "add", &tree.path, &tree.branch]).map(|_| ()).map_err(local)
+        }
+    }
+}
+
+/// Leaves the folder at the last commit of its branch. It is only called when no agent works in it, so whatever is there
+/// was left by a join that was cut.
+fn tidy(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
+    let path = folder(tree);
+    let lock = git(runner, &path, &["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]).map_err(local)?;
+    let lock = PathBuf::from(lock.trim());
+    if let Ok(found) = std::fs::metadata(&lock) {
+        let age = found.modified().ok().and_then(|at| at.elapsed().ok()).unwrap_or_default();
+        if age < LOCK_IS_OLD { return Err(Snag::Busy("Git todavía trabaja en la carpeta del encargo".into())); }
+        std::fs::remove_file(&lock).map_err(|e| local(e.to_string()))?;
+    }
+    let changes = git(runner, &path, &["status", "--porcelain", "--untracked-files=all"]).map_err(local)?;
+    let joining = aether_worktrees::status::operation_in(&path).is_some();
+    if changes.trim().is_empty() && !joining { return Ok(()); }
+    if !changes.trim().is_empty() {
+        git(runner, &path, &["add", "--all"]).map_err(local)?;
+        let kept = git_with_identity(runner, &path, &["stash", "create", "AETHER: un encargo que se cortó"]).map_err(local)?;
+        // Nothing to keep when the join had only come to what the branch already has.
+        if let Some(sha) = kept.lines().map(str::trim).rfind(|line| worktree::is_commit_id(line)) {
+            let name = tree.branch.replace('/', "-");
+            git(runner, repo, &["update-ref", &format!("refs/aether/orders/{name}/{sha}"), sha]).map_err(local)?;
+        }
+    }
+    git(runner, &path, &["reset", "--hard", "HEAD"]).map_err(local)?;
+    git(runner, &path, &["clean", "-fd"]).map(|_| ()).map_err(local)
+}
+
+/// Joins a commit into the order's own branch. What clashes leaves it as it was.
+pub(super) fn merge(runner: &dyn Runner, tree: &Tree, tip: &Tip) -> Result<Merged, Snag> {
+    let path = folder(tree);
+    if is_ancestor(runner, &path, &tip.sha, "HEAD").map_err(local)? { return Ok(Merged::Yes); }
+    let message = format!("Merge branch '{}'", tip.branch);
+    let Err(why) = git_with_identity(runner, &path, &["merge", "--no-edit", "--no-verify", "-m", &message, &tip.sha]) else { return Ok(Merged::Yes) };
+    let files = conflicted_files(runner, &path).map_err(local)?;
+    let _ = git(runner, &path, &["merge", "--abort"]);
+    if files.is_empty() { Err(local(why)) } else { Ok(Merged::Clash(files)) }
+}
+
+pub(super) fn head(runner: &dyn Runner, tree: &Tree) -> Result<String, Snag> {
+    git(runner, &folder(tree), &["rev-parse", "--verify", "HEAD"]).map(|sha| sha.trim().to_owned()).map_err(local)
+}
+
+pub(super) fn end_of(runner: &dyn Runner, repo: &Path, branch: &str) -> Result<String, Snag> {
+    branch_tip(runner, repo, branch).map_err(local)?.ok_or_else(|| Snag::Yours(format!("la rama «{branch}» ya no existe")))
+}
+
+/// How many commits the agents started from that the branch does not have. `starts`: the commits they started from that
+/// are not the work of another agent of the same order.
+pub(super) fn strays(runner: &dyn Runner, repo: &Path, branch: &str, starts: &[String]) -> Result<usize, Snag> {
+    if starts.is_empty() { return Ok(0); }
+    let without = format!("^{}", end_of(runner, repo, branch)?);
+    let mut args = vec!["rev-list", "--count"];
+    args.extend(starts.iter().map(String::as_str));
+    args.push(&without);
+    git(runner, repo, &args).map_err(local)?.trim().parse().map_err(|_| local("no pude contar los commits que faltan"))
+}
+
+/// Moves the target to what passed, or finds it moved.
+pub(super) fn land(runner: &dyn Runner, repo: &Path, aim: &Aim) -> Result<Landed, Snag> {
+    let tip = end_of(runner, repo, &aim.branch)?;
+    if is_ancestor(runner, repo, &aim.to, &tip).map_err(local)? { return Ok(Landed::Yes); }
+    if tip != aim.from { return Ok(Landed::Moved); }
+    match advance_branch(runner, repo, &aim.branch, &aim.from, &aim.to).map_err(local)? {
+        Advance::Done => Ok(Landed::Yes),
+        Advance::Moved => Ok(Landed::Moved),
+        // Something of the user in the folder of that branch: it is theirs to save, and this looks again by itself.
+        Advance::Held(why) => Err(Snag::Yours(why)),
+        Advance::Failed(why) => Err(local(why)),
+    }
+}
