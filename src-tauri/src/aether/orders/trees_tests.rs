@@ -263,3 +263,68 @@ fn whoever_goes_on_gets_what_was_not_committed_and_the_other_folder_is_not_touch
     assert_eq!(head(&SystemRunner, &new).unwrap(), repo.tip("one"));
     assert_eq!((git(from, &["status", "--porcelain", "--untracked-files=all"]), read(from, "a.txt").as_deref()), (before.0, Some("half way\n")));
 }
+
+
+/// A folder of packages that no `.gitignore` names has more files than what is read of any other command of Git.
+#[test]
+fn an_agent_that_left_thousands_of_loose_files_is_read_all_the_same() {
+    let repo = Repo::new();
+    let start = repo.tip("develop");
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = Tree { branch: "one".into(), path: repo.root.join("one").to_string_lossy().into_owned(), base: start.clone() };
+    let packages = Path::new(&tree.path).join("paquetes");
+    std::fs::create_dir(&packages).unwrap();
+    for n in 0..2_000 { write(&packages, &format!("{n:0>30}"), ""); }
+    let found = left(&SystemRunner, &tree, &start).unwrap();
+    assert!(found.head == one.sha && !found.loose.is_empty());
+}
+
+
+#[test]
+fn a_target_that_took_commits_during_the_check_keeps_them() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    // While that is checked, somebody else brings a commit to the branch where it ends, which nobody has open.
+    let side = repo.root.join("side");
+    git(&repo.repo, &["worktree", "add", &side.to_string_lossy(), "develop"]);
+    let other = commit(&side, "c.txt", "c\n");
+    git(&repo.repo, &["worktree", "remove", "--force", &side.to_string_lossy()]);
+    // The end of the target is read once the checks passed, as the driver does.
+    assert_eq!(land(&SystemRunner, &repo.repo, &aim(&repo, &tree, "develop")).unwrap(), Landed::Moved);
+    assert_eq!(repo.tip("develop"), other);
+}
+
+#[test]
+fn a_target_open_in_a_folder_that_took_commits_during_the_check_is_joined_again() {
+    let repo = Repo::new();
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    // The user has `main` open, and commits there while that is checked.
+    let mine = commit(&repo.repo, "d.txt", "d\n");
+    assert_eq!(land(&SystemRunner, &repo.repo, &aim(&repo, &tree, "main")).unwrap(), Landed::Moved);
+    assert_eq!(repo.tip("main"), mine);
+}
+
+/// The index of the open target can exceed the ordinary Git output limit even when clean.
+#[test]
+fn an_open_target_with_more_than_64_kib_of_tracked_names_can_land() {
+    let repo = Repo::new();
+    for n in 0..850 { write(&repo.repo, &format!("{n:080}"), "tracked\n"); }
+    git(&repo.repo, &["add", "--all"]);
+    git(&repo.repo, &["commit", "-m", "track long names"]);
+    git(&repo.repo, &["switch", "develop"]);
+    git(&repo.repo, &["merge", "--ff-only", "main"]);
+    git(&repo.repo, &["switch", "main"]);
+    let one = repo.agent("one", "develop", "b.txt", "b\n");
+    let tree = repo.order();
+    merge(&SystemRunner, &tree, &one).unwrap();
+    let target = aim(&repo, &tree, "main");
+    assert!(git(&repo.repo, &["ls-files", "-v", "-z"]).len() > 65_536);
+    assert_eq!(land(&SystemRunner, &repo.repo, &target).unwrap(), Landed::Yes);
+    assert_eq!(repo.tip("main"), target.to);
+    assert_eq!(std::fs::read_to_string(repo.repo.join(format!("{:080}", 849))).unwrap(), "tracked\n");
+    assert!(git(&repo.repo, &["status", "--porcelain"]).is_empty());
+}

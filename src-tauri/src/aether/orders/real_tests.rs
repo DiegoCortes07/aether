@@ -465,3 +465,136 @@ fn what_checks_an_order_is_what_its_target_says_and_not_its_agents() {
     assert_eq!(git(&stage.temp.repo, &["log", "--format=%s", "main"]).matches("feat: uno").count(), 0, "{}", stage.story(&id));
     assert!(norm(&stage.order(&id).tree.unwrap().path).contains("proj-worktrees"));
 }
+
+
+/// A project whose checks go on until its repository has the tag «ya», with a branch `develop` that nobody has open.
+fn checked_until_tagged(stage: &Stage) {
+    let recipe = serde_json::json!({ "verify": { "full": [{ "run": ["git", "-c", "alias.w=!until git rev-parse -q --verify refs/tags/ya >/dev/null; do sleep 0.1; done", "w"] }] } });
+    git(stage.project(&[(".aether/project.json", &recipe.to_string())]), &["branch", "develop"]);
+}
+
+/// Somebody else brings a commit with that file to a branch that nobody has open.
+fn brings_to(stage: &Stage, branch: &str, file: &str) {
+    let side = stage.temp.root.join("side");
+    git(&stage.temp.repo, &["worktree", "add", "-q", &side.to_string_lossy(), branch]);
+    std::fs::write(side.join(file), file).unwrap();
+    git(&side, &["add", "-A"]);
+    git(&side, &["commit", "-q", "-m", &format!("feat: {file}")]);
+    git(&stage.temp.repo, &["worktree", "remove", "--force", &side.to_string_lossy()]);
+}
+
+fn is_checking(stage: &Stage, id: &str) -> bool {
+    stage.order(id).steps.iter().any(|step| matches!(step.work, super::model::Work::Check { .. }) && step.state == State::Working)
+}
+
+fn has_joined(stage: &Stage, id: &str) -> bool {
+    stage.order(id).steps.iter().any(|step| matches!(step.work, super::model::Work::Join(_)) && step.state != State::Pending)
+}
+
+fn in_branch(stage: &Stage, branch: &str, file: &str) -> bool {
+    git(&stage.temp.repo, &["ls-tree", "--name-only", branch]).lines().any(|name| name == file)
+}
+
+#[test]
+fn a_target_changed_during_the_check_keeps_its_own_commits() {
+    let stage = stage(makes_its_file);
+    checked_until_tagged(&stage);
+    // «estable» has a commit that the first target does not, and nobody has it open.
+    git(&stage.temp.repo, &["branch", "estable", "develop"]);
+    brings_to(&stage, "estable", "propio.txt");
+    let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[])], Land::Into("develop".into()));
+    let (started, mut said) = (Instant::now(), false);
+    stage.carry(|| {
+        assert!(started.elapsed() < Duration::from_secs(90), "{}", stage.story(&id));
+        if !said && is_checking(&stage, &id) {
+            said = true;
+            let change = super::model::Change::Land(Land::Into("estable".into()));
+            assert!(stage.memory.order_command(&id, &Command::Change { change, words: "mejor déjalo en estable".into() }, now_ms()).unwrap());
+            git(&stage.temp.repo, &["tag", "ya"]);
+        }
+        true
+    });
+    stage.done(&id);
+    for file in ["uno.txt", "propio.txt"] { assert!(in_branch(&stage, "estable", file), "{file}\n{}", stage.story(&id)); }
+}
+
+#[test]
+fn what_the_target_took_during_the_check_is_still_there_when_the_order_lands() {
+    let stage = stage(makes_its_file);
+    checked_until_tagged(&stage);
+    let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[])], Land::Into("develop".into()));
+    let (started, mut came) = (Instant::now(), false);
+    stage.carry(|| {
+        assert!(started.elapsed() < Duration::from_secs(90), "{}", stage.story(&id));
+        if !came && is_checking(&stage, &id) {
+            came = true;
+            brings_to(&stage, "develop", "otro.txt");
+            git(&stage.temp.repo, &["tag", "ya"]);
+        }
+        true
+    });
+    stage.done(&id);
+    for file in ["uno.txt", "otro.txt"] { assert!(in_branch(&stage, "develop", file), "{file}\n{}", stage.story(&id)); }
+}
+
+#[test]
+fn two_orders_into_one_branch_leave_the_work_of_both_in_it() {
+    let stage = stage(makes_its_file);
+    checked_until_tagged(&stage);
+    let into = || Land::Into("develop".into());
+    let ids = [stage.ask("a", &stage.temp.repo, vec![hire("uno", &[])], into()), stage.ask("b", &stage.temp.repo, vec![hire("dos", &[])], into())];
+    let (started, mut tagged) = (Instant::now(), false);
+    stage.carry(|| {
+        assert!(started.elapsed() < Duration::from_secs(90), "{}\n{}", stage.story(&ids[0]), stage.story(&ids[1]));
+        // Both got to where their work is joined before either of them lands, also the one that waits for its turn there.
+        if !tagged && ids.iter().all(|id| has_joined(&stage, id)) && ids.iter().any(|id| is_checking(&stage, id)) {
+            tagged = true;
+            git(&stage.temp.repo, &["tag", "ya"]);
+        }
+        true
+    });
+    for id in &ids { stage.done(id); }
+    for file in ["uno.txt", "dos.txt"] { assert!(in_branch(&stage, "develop", file), "{file}\n{}\n{}", stage.story(&ids[0]), stage.story(&ids[1])); }
+}
+
+#[test]
+fn a_commit_of_the_user_during_the_check_is_joined_and_checked_again() {
+    let stage = stage(makes_its_file);
+    checked_until_tagged(&stage);
+    let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[])], main_branch());
+    let (started, mut came) = (Instant::now(), false);
+    stage.carry(|| {
+        assert!(started.elapsed() < Duration::from_secs(90), "{}", stage.story(&id));
+        if !came && is_checking(&stage, &id) {
+            came = true;
+            std::fs::write(stage.temp.repo.join("mio.txt"), "mío").unwrap();
+            git(&stage.temp.repo, &["add", "-A"]);
+            git(&stage.temp.repo, &["commit", "-q", "-m", "feat: mío"]);
+            git(&stage.temp.repo, &["tag", "ya"]);
+        }
+        // Its tries wait for minutes: the first one that Git refuses is enough to know.
+        !stage.order(&id).steps.iter().any(|step| step.troubles.iter().any(|trouble| trouble.problem == super::model::Problem::Local))
+    });
+    stage.done(&id);
+    for file in ["uno.txt", "mio.txt"] { assert!(stage.temp.repo.join(file).is_file(), "{file}\n{}", stage.story(&id)); }
+}
+
+
+/// It committed its own file and left a folder of packages that no `.gitignore` names.
+#[test]
+fn one_that_leaves_thousands_of_loose_files_is_told_and_its_order_goes_on() {
+    let stage = stage(|told| {
+        let packages = told.folder.join("paquetes");
+        if packages.exists() { std::fs::remove_dir_all(&packages).unwrap(); return Does::Says("Quité lo que sobraba."); }
+        let does = makes_its_file(told);
+        std::fs::create_dir(&packages).unwrap();
+        for n in 0..2_000 { std::fs::write(packages.join(format!("{n:0>30}")), "").unwrap(); }
+        does
+    });
+    stage.checks(&["uno.txt"]);
+    let id = stage.ask("a", &stage.temp.repo, vec![hire("uno", &[])], main_branch());
+    let started = Instant::now();
+    // Today nothing ever comes of it, so it is left after a while and its story says where it stayed.
+    stage.carry(|| started.elapsed() < Duration::from_secs(45) && stage.order(&id).status == Status::Working);
+    stage.done(&id);
+}

@@ -57,6 +57,8 @@ Cada problema tiene **tres intentos**. Si no sale, ese encargo queda en espera y
 | Un agente se cae o deja de responder | Lo reabre con su conversación, o lanza otro con el trabajo que ya estaba hecho |
 | Se acaba la cuota | Sigue con otra cuenta u otro programa que ya tengas configurado |
 | Dos ramas chocan | Un agente resuelve el choque y se comprueba otra vez |
+| Cambias el destino o llegan commits mientras se comprueba | Si el resultado no incluye la punta del destino, Aether vuelve a juntar las ramas y a comprobar. No reemplaza esos commits, aunque la rama no esté abierta. |
+| Se agota el tiempo de una comprobación | Aether informa del límite que alcanzó. No da la prueba por aprobada ni manda a reparar el código por ese motivo. |
 | Falla una prueba o la compilación | Un agente la corrige y se comprueba otra vez |
 | La máquina de la nube está apagada o el envío falla | La prende y reintenta. Puede generar costo en Google Cloud |
 
@@ -84,6 +86,8 @@ Si solo tú puedes resolverlo y no es una pregunta (guardar cambios sin confirma
 Cada paso se guarda antes de darlo. Por eso un corte a mitad de camino no repite una integración ni lanza dos veces al mismo agente.
 
 ## Comprobar en la nube
+
+Dos entregas del mismo proyecto pueden avanzar en paralelo si no comparten ramas de origen ni de destino. La máquina puede poner las compilaciones en cola. Consultar el estado no interrumpe a quien ya sigue una entrega. Si pides detener una y hay varias abiertas, Aether te muestra sus identificadores y te pregunta cuál. Elegirla no sustituye la confirmación de parada.
 
 Hace falta una [máquina preparada](compute/ask.md) y que el proyecto traiga `scripts/verify.mjs`. Con «compila en la nube» Aether puede prender la máquina y actualizar en ella sus propias herramientas; cuenta cada cosa que hizo. Nunca crea accesos de Google por su cuenta.
 

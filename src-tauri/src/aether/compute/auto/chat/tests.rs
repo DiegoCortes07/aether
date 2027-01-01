@@ -2498,3 +2498,74 @@ fn two_concurrent_vm_agents_on_same_project_run_simultaneously_and_land_distinct
     assert_ne!(missions[0].request.plan.branch, missions[1].request.plan.branch);
     assert_ne!(missions[0].request.plan.path, missions[1].request.plan.path);
 }
+
+
+/// The process of the orders, or another window, follows it already: whoever asks how the cloud goes hears of no failure.
+#[test]
+fn asking_for_the_state_tells_no_failure_of_a_delivery_that_somebody_else_follows() {
+    let (cloud, mut db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    let cloud = Arc::new(cloud);
+    cloud.add_worktree_branch("aether/encargo", "src/login.rs", "pub fn entra() {}\n", "Login");
+    cloud.now.set(now_ms());
+    cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+    cloud.closing.set(true);
+    // As an order asks for it: its own branch, and nothing moves.
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let mut request = delivery::DeliveryRequest::new(cloud.pc.clone());
+    request.branches = Some(vec!["aether/encargo".into()]);
+    request.target = Some("aether/encargo".into());
+    request.max_repairs = Some(0);
+    request.integrate_target = false;
+    let plan = cloud.with(|io| delivery::prepare_delivery(&mut db, &repo, &cloud.project, &request, io)).unwrap();
+    let going = cloud.with(|io| delivery::run_delivery(&mut db, &repo, &plan, io)).unwrap();
+    assert!(!going.phase.is_terminal());
+    cloud.closing.set(false);
+    // Whoever follows it holds this for as long as it does.
+    let _followed = crate::aether::compute::private::lock(&db.dir.join(format!(".delivery-{}.lock", going.delivery_id))).unwrap();
+    drop(db);
+
+    let h = open_aether_delivery(&cloud, true);
+    let state = answered_deliv(&h, &cloud, json!({"action": "status"}));
+    assert!(!state.contains("Sigo pendiente de la entrega"), "{state}");
+    idle(&h);
+    // The news of a job arrive right after it ends.
+    std::thread::sleep(Duration::from_millis(500));
+    let told: Vec<String> = h.events.lock().unwrap().iter().filter_map(|event| match event {
+        AetherEvent::Say { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    assert!(!told.iter().any(|text| text.contains("No pude seguir")), "{state}\n{told:?}");
+}
+
+/// Without an id a stop must not turn the newest of two unrelated deliveries into a pending cancellation.
+#[test]
+fn stopping_one_of_two_open_deliveries_needs_its_id() {
+    let (cloud, mut db) = delivery::tests::DeliveryCloud::new_in(delivery_temp_base());
+    let cloud = Arc::new(cloud);
+    cloud.now.set(now_ms());
+    cloud.build_caps.borrow_mut().push(aether_run::BUILD_QUEUE_CAPABILITY);
+    cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+    cloud.closing.set(true);
+    let repo = Checkout::new(&SystemRunner, &cloud.pc);
+    let mut ids = Vec::new();
+    for branch in ["first-order", "second-order"] {
+        cloud.add_worktree_branch(branch, &format!("src/{branch}.rs"), "pub fn run() {}\n", branch);
+        let mut req = delivery::DeliveryRequest::new(cloud.pc.clone());
+        req.branches = Some(vec![branch.into()]);
+        req.target = Some(branch.into());
+        req.integrate_target = false;
+        let plan = cloud.with(|io| delivery::prepare_delivery(&mut db, &repo, &cloud.project, &req, io)).unwrap();
+        let going = cloud.with(|io| delivery::run_delivery(&mut db, &repo, &plan, io)).unwrap();
+        assert!(!going.phase.is_terminal());
+        ids.push(going.delivery_id);
+    }
+    drop(db);
+    cloud.closing.set(false);
+    let h = open_aether_delivery(&cloud, true);
+    let Direct::Refused(why) = direct_deliv(&h, &cloud, json!({"action": "cancel"})) else {
+        panic!("a cancellation was selected without an id");
+    };
+    assert!(why.contains("¿Cuál") && ids.iter().all(|id| why.contains(&id[..8])), "{why}");
+    let ask = asked_deliv(&h, &cloud, json!({"action": "cancel", "id": &ids[0][..8]}));
+    assert!(ask.contains(&ids[0][..8]) && !ask.contains(&ids[1][..8]), "{ask}");
+}

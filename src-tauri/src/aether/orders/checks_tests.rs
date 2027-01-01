@@ -152,3 +152,12 @@ fn the_cloud_is_left_alone_a_little_longer_each_time_and_then_the_user_hears_of_
     assert!(matches!(followed().cloud(Ended::Busy("otra entrega".into()), 0, false), Err(Snag::Busy(_))));
     assert!(matches!(followed().cloud(Ended::Yours("inicia sesión en Google".into()), 0, false), Err(Snag::Yours(_))), "only they can do it: it is told at once");
 }
+
+
+#[test]
+fn a_check_cut_by_its_time_limit_does_not_say_that_the_code_is_wrong() {
+    let repo = temp_repo();
+    let recipe = serde_json::json!({ "verify": { "full": [shell("sleep 5")], "timeoutSecs": 1 } });
+    let cut = checked(&ask(&repo, recipe, false));
+    assert!(matches!(cut, Verdict::Slow { .. }), "{cut:?}");
+}

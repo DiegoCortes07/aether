@@ -316,7 +316,8 @@ pub(super) fn in_the_way<'a>(
         let (id, contract) = (text(0)?, text(1)?);
         let contract: DeliveryContract = serde_json::from_str(&contract).map_err(|e| format!("{INVALID}: {e}"))?;
         let held = contract.included_branches.iter().map(|source| source.branch.as_str()).chain([contract.target_branch.as_str()]);
-        if let Some(branch) = held.into_iter().find(|branch| wanted.contains(branch)) {
+        let conflict = held.into_iter().find(|branch| wanted.contains(branch));
+        if let Some(branch) = conflict {
             return Ok(Some(format!(
                 "ya hay una entrega en la nube en curso con la rama «{branch}» ({id:.8}); consúltala o cancélala antes de lanzar otra"
             )));
@@ -518,9 +519,9 @@ pub(super) fn lock_delivery(db: &Store, delivery_id: &str) -> Result<PrivateLock
 }
 
 /// Whether some process goes on with it now. One that took it only to look gives it back at once.
-pub(super) fn followed(db: &Store, delivery_id: &str) -> bool {
+pub(in crate::aether::compute::auto) fn followed(db: &Store, delivery_id: &str) -> bool {
     lock_delivery(db, delivery_id).is_err_and(|why| why == FOLLOWED)
 }
 
 /// Whether that is the reason why it was not taken up.
-pub(super) fn is_followed(why: &str) -> bool { why == FOLLOWED }
+pub(in crate::aether::compute::auto) fn is_followed(why: &str) -> bool { why == FOLLOWED }

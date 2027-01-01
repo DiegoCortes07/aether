@@ -211,3 +211,23 @@ fn a_reason_goes_to_whoever_can_do_something_about_it() {
     // One of the user's own that goes off: nobody here can turn it on.
     assert_eq!(kind("a «taller» le quedan 23 minutos útiles antes de apagarse sola y hacen falta 45. Detenla e iníciala para que el plazo vuelva a empezar"), "yours");
 }
+
+
+/// Its order was paused half way, or the window that followed it was closed, and the machine ended it since.
+#[test]
+fn one_that_nobody_follows_any_more_holds_no_check_of_another_branch() {
+    let (cloud, mut db) = DeliveryCloud::new();
+    // A machine of today, where builds wait for their turn.
+    cloud.build_caps.borrow_mut().push(aether_run::BUILD_QUEUE_CAPABILITY);
+    let first = ask(&cloud, false);
+    cloud.build_behavior.set(Some(Arc::new(|_, _, _| ("running", String::new()))));
+    cloud.closing.set(true);
+    assert!(matches!(run(&cloud, &mut db, &first), Ended::Silent(_)));
+    cloud.closing.set(false);
+    cloud.build_behavior.set(None);
+    for (_, run) in cloud.build_outcomes.borrow_mut().iter_mut() { run.0 = "ok"; }
+    let (_, tip) = cloud.add_worktree_branch("aether/encargo-otro", "src/otro.rs", "pub fn otro() {}\n", "Otro");
+    let second = Ask { id: "cd34".repeat(8), branch: "aether/encargo-otro".into(), commit: tip, build: false };
+    let ended = run(&cloud, &mut db, &second);
+    assert!(matches!(ended, Ended::Passed { .. }), "{ended:?}");
+}

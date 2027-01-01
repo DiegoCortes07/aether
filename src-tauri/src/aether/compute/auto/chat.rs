@@ -1048,23 +1048,26 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let id = given(&req.id);
-        if let Some(id) = id {
+        let delivery = if let Some(id) = id {
             if id.len() < 6 {
                 return Err("el id de un trabajo tiene al menos 6 caracteres; pide el estado de la nube para verlo".into());
             }
-            if let Some(d) = delivery::find_delivery(&db, &project, id)? {
-                if d.repo_root != root { return Err(MANUAL_RESULT.into()); }
-                if d.phase.is_terminal() {
-                    return Err(format!("la entrega {:.8} ya había terminado ({})", d.delivery_id, d.phase.label_es()));
-                }
-                let what = format!("la entrega {:.8} ({} -> {})", d.delivery_id, d.branches.join(", "), d.target_branch);
-                let ask = Ask(Approval::StopDelivery { project, root, id: d.delivery_id.clone(), what, target: d.target_lock() });
-                return Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()));
+            delivery::find_delivery(&db, &project, id)?
+        } else {
+            let mut open = delivery::delivery_status(&db, &project, None)?;
+            open.retain(|d| !d.phase.is_terminal() && d.repo_root == root);
+            if open.len() > 1 {
+                let choices = open.iter().map(|d| format!("{:.8} → {}", d.delivery_id, d.target_branch))
+                    .collect::<Vec<_>>().join(", ");
+                return Err(format!("Hay varias entregas abiertas: {choices}. ¿Cuál quieres detener? Indica su id."));
             }
-        } else if let Some(d) = delivery::delivery_status(&db, &project, None)?
-            .into_iter()
-            .find(|d| !d.phase.is_terminal() && d.repo_root == root)
-        {
+            open.pop()
+        };
+        if let Some(d) = delivery {
+            if d.repo_root != root { return Err(MANUAL_RESULT.into()); }
+            if d.phase.is_terminal() {
+                return Err(format!("la entrega {:.8} ya había terminado ({})", d.delivery_id, d.phase.label_es()));
+            }
             let what = format!("la entrega {:.8} ({} -> {})", d.delivery_id, d.branches.join(", "), d.target_branch);
             let ask = Ask(Approval::StopDelivery { project, root, id: d.delivery_id.clone(), what, target: d.target_lock() });
             return Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()));
@@ -1201,7 +1204,7 @@ impl Aether {
         if let (true, Some((root, project))) = (asks, &here) {
             if self.agent_repository(&root.to_string_lossy()).is_ok() {
                 for d in delivery::delivery_status(&db, project, None)? {
-                    if d.phase.is_terminal() || d.repo_root != *root { continue; }
+                    if d.phase.is_terminal() || d.repo_root != *root || delivery::store::followed(&db, &d.delivery_id) { continue; }
                     if self.cloud_resume_delivery(&d, project, root).is_ok() {
                         text.push_str(&format!("\nSigo pendiente de la entrega {:.8} y te aviso cuando termine.", d.delivery_id));
                     }
@@ -1370,8 +1373,12 @@ impl Aether {
                 let engine = line.engine.upgrade().ok_or("Aether se está cerrando")?;
                 let (checked_root, checked_project) = engine.delivery_project_of(db, repo.root.to_str())?;
                 if checked_root != repo.root || checked_project != project { return Err(FOLDER.into()); }
-                let report = delivery::resume_delivery(db, repo, &project, Some(&delivery_id), io)?;
-                Ok(finish_delivery_report(&line.engine, report))
+                // A different process may have acquired the lock since the status snapshot.
+                match delivery::resume_delivery(db, repo, &project, Some(&delivery_id), io) {
+                    Ok(report) => Ok(finish_delivery_report(&line.engine, report)),
+                    Err(why) if delivery::store::is_followed(&why) => Ok(None),
+                    Err(why) => Err(why),
+                }
             })
         })
     }
