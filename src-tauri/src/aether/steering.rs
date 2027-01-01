@@ -78,4 +78,10 @@ impl Aether {
         let said = self.typed_since()?;
         Some((questionnaire::and_said(user, &said), original.map(|original| questionnaire::and_said(original, &said))))
     }
+
+    /// `user`, the message of the turn, with what was typed since, for a prompt built after the turn read it: among the
+    /// results it is the first thing to go when they no longer fit, and an answer made from the reads alone never had it.
+    pub(super) fn asked_since<'a>(&self, user: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.typed_since() { Some(said) => questionnaire::and_said(user, &said).into(), None => user.into() }
+    }
 }

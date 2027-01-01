@@ -1116,6 +1116,52 @@ fn a_native_turn_reads_what_the_user_types_with_the_result_of_its_call_and_only_
     r.aether.native_turn(&input("mira las notas", ""), &fake).unwrap();
 }
 
+/// The interactive chat on `engine`: in its first run the user types `said` while it reads the notes, and then `ends`.
+fn typed_while_it_reads(engine: &str, envelope: &Arc<Envelope>, said: &'static str, ends: fn(usize) -> Result<NativeAnswer, AssistantError>) -> (Rig, Arc<Fake>) {
+    let mut r = rig_with(false, envelope.clone());
+    Arc::get_mut(&mut r.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    r.aether.attach();
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_claude(envelope.clone());
+    r.aether.assistant.set_openai(envelope.clone());
+    r.aether.assistant.set_engine(engine, false, 1).unwrap();
+    let (folder, chat, runs) = (r.folder(), Arc::downgrade(&r.aether), AtomicUsize::new(0));
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let run = runs.fetch_add(1, Ordering::SeqCst);
+        if run == 0 {
+            chat.upgrade().expect("the chat is open").steer(said).unwrap();
+            let (text, failed) = mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+            assert!(!failed && text.contains("FOUND_ME") && text.ends_with(&crate::aether::steering::note(said)), "{text}");
+        }
+        ends(run)
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    (r, fake)
+}
+
+/// The engine that read their words is gone: who answers from what it had read only has the message of the turn.
+#[test]
+fn an_answer_made_from_the_reads_has_what_the_user_typed_meanwhile() {
+    let envelope = Envelope::new(&[r#"{"say":"The notes say FOUND_ME."}"#]);
+    let (r, fake) = typed_while_it_reads("openai", &envelope, "en inglés, por favor", |_| Err(AssistantError::new("tool_use", "untrusted tool request")));
+    let reply = r.aether.say("¿Cómo funciona la memoria?").unwrap().reply;
+    assert!(reply.starts_with("The notes say FOUND_ME."), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
+    let prompt = &envelope.prompts()[0];
+    assert!(prompt.contains("¿Cómo funciona la memoria?\n\nen inglés, por favor"), "{prompt}");
+}
+
+/// Among the results it would be the first thing to go when they no longer fit.
+#[test]
+fn a_turn_that_goes_on_has_what_the_user_typed_meanwhile_in_their_message() {
+    let (r, fake) = typed_while_it_reads("claude", &Envelope::new(&[]), "en inglés, por favor", |run| answer(["Listo.", "Next: write the tests."][run]));
+    let reply = r.aether.say("lee las notas, y luego dime qué sigue").unwrap().reply;
+    assert!(reply.contains("Next: write the tests."), "{reply}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("lee las notas, y luego dime qué sigue\n\nen inglés, por favor"), "{prompt}");
+}
+
 #[test]
 fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_their_gates_still_decide() {
     let seen = Arc::new(Mutex::new(Vec::new()));

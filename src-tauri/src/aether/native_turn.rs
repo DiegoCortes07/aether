@@ -791,7 +791,7 @@ impl mcp_rpc::ToolHost for TurnTools {
 
 impl TurnTools {
     /// What the user typed since the last result, unless the turn is ending or has its own closed list of tools. A prompt
-    /// that goes on from here has it among the results.
+    /// that goes on from here has it among the results, and in the message (`asked_since`).
     fn typed_meanwhile(&self) -> Option<String> {
         let asked = self.asked_flag.load(Ordering::Acquire) || !self.questions.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let closing = self.progress.lock().unwrap_or_else(|e| e.into_inner()).closing.is_some();
@@ -1879,8 +1879,9 @@ impl Aether {
         let mut results = turn.results.to_vec();
         results.extend(reads);
         let (mut omitted, mut shortened) = (turn.omitted, turn.shortened);
+        let asked = self.asked_since(turn.user);
         let (prompt, _, _) = super::fit_prompt(
-            "", turn.history, turn.user, &mut results, &mut omitted, &mut shortened, true, turn.user_limit,
+            "", turn.history, &asked, &mut results, &mut omitted, &mut shortened, true, turn.user_limit,
             budget, super::ANSWER_NOW, turn.digest, turn.guests,
         );
         let answer = provider.run(&prompt, &self.stop, &limits).ok()?;
@@ -2392,12 +2393,13 @@ impl Aether {
             } else { attached };
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
+            let asked = self.asked_since(t.user);
             let mut typed = None;
             if !scoped && reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(effective_effort) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
-                    let (mut prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                    let (mut prompt, _, _) = super::fit_prompt(t.world, &projection.context, &asked, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                     let fixed = prompt.len() + system.len() + budget.reply + budget.margin + budget.catalog + t.digest.len();
                     prompt.push_str(&projection.fit_with_notice(budget.limit.saturating_sub(fixed)));
                     if !projection.turns.is_empty() {
@@ -2407,12 +2409,12 @@ impl Aether {
                 }
             }
             let (prompt, kept, prior, image_count) = typed.unwrap_or_else(|| {
-                let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                let (prompt, _, kept) = super::fit_prompt(t.world, history, &asked, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 (prompt, kept, Vec::new(), attached.len())
             });
             let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
                 let memory = chat.after_replay(history)?;
-                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), t.user, &mut results.clone(), &mut omitted,
+                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), &asked, &mut results.clone(), &mut omitted,
                     &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 let short = short.strip_prefix(super::stable_prompt_prefix())?;
                 *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
