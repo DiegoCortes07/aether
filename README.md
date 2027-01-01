@@ -59,6 +59,7 @@ Consulta [configuración y permisos iniciales](docs/aether-setup.md) y el [recor
 | Elegir motor, modelo y esfuerzo; entender uso y coste | [Motores y credenciales](docs/aether-providers.md) · [Continuidad entre motores](docs/portable-conversation.md) |
 | Volver a una conversación, citar una respuesta o probar otra dirección | [Leer el chat](docs/chat-reading.md) · [Ramas de conversación](docs/chat-branches.md) · [Memoria](docs/verifiable-memory.md) |
 | Trabajar con otros formatos | [Imágenes y visión](docs/aether-images.md) · [PDF, Word y hojas de cálculo](docs/aether-documents.md) · [Voz en Windows](docs/aether-voz.md) |
+| Dejar a varios agentes trabajando hasta que quede integrado, probado y compilado | [Encargos](docs/aether-encargos.md) |
 | Encargar una tarea, comparar dos alternativas o encadenar pasos | [Misiones y flujos](docs/aether-dispatch.md) · [Handoff](docs/aether-handoffs.md) · [Comparaciones](docs/aether-comparison.md) |
 | Revisar lo que cambió y decidir qué integrar | [Cambios](docs/aether-changes.md) · [Pruebas en vivo](docs/aether-live-test.md) · [Git y worktrees](docs/aether-worktrees.md) · [PR y CI](docs/aether-github-ci.md) |
 | Consultar fuentes externas o conectar herramientas | [Investigación web](docs/aether-web-research.md) · [Salida a internet](docs/aether-internet-access.md) · [MCP](docs/aether-mcp.md) · [Control de una ventana](docs/aether-computer-use.md) |

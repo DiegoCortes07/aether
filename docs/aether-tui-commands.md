@@ -171,7 +171,7 @@ La autorización de una operación se confirma en su tarjeta o, si es un inicio 
 
 | Comando | Uso | Efecto y límites |
 |---|---|---|
-| `/reset` | `/reset` | Empieza una conversación nueva; la anterior permanece guardada y puede reabrirse con `/resume`. [Cierra sus encargos](aether-chat-processes.md#hasta-cuándo-vale-un-encargo): lo que siga en marcha termina, sin dar el paso siguiente. |
+| `/reset` | `/reset` | Empieza una conversación nueva; la anterior permanece guardada y puede reabrirse con `/resume`. [Cierra sus peticiones](aether-chat-processes.md#hasta-cuándo-vale-una-petición): lo que siga en marcha termina, sin dar el paso siguiente. Los [encargos](aether-encargos.md) siguen. |
 | `/resume` | `/resume` o `/resume <n o id>` | Lista conversaciones guardadas o reabre una por posición o ID. |
 | `/rename` | `/rename <título>` | Cambia el título de la conversación actual. |
 | `/undo` | `/undo` | Borra de la conversación guardada tu último mensaje y la respuesta de AETHER. No revierte acciones externas que ya ocurrieron. |
@@ -200,7 +200,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/live` | `/live [open o close o note o history o show o terminal]` | Controla el panel de pruebas y su historial/notas/terminal observada. El panel no implica por sí solo autorización para iniciar una prueba; véase [pruebas en vivo](aether-live-test.md). |
 | `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas ni detiene agentes. `/open` y `/unhide` los devuelven al radar. |
 | `/voz` | `/voz [economico o avanzado o nube o off o silencio]` | Cambia el modo de voz, detiene/silencia o consulta estado según el argumento. La voz inicia con micrófono cerrado. Véase [voz](aether-voz.md). |
-| `/edits` | `/edits on` o `/edits off` | Controla las [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) (crear, editar, borrar o renombrar hasta 40 archivos por petición, que `/undo` devuelve) y los comandos locales. En el chat de terminal ya puedes pedirlos sin activar nada si no guardaste ajustes. `on` activa también el interruptor maestro; `off` no lo apaga. |
+| `/edits` | `/edits on` o `/edits off` | Controla las [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) (crear, editar, borrar o renombrar hasta 200 archivos por petición, que `/undo` devuelve) y los comandos locales. En el chat de terminal ya puedes pedirlos sin activar nada si no guardaste ajustes. `on` activa también el interruptor maestro; `off` no lo apaga. |
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
 | `/triage` | `/triage [off o auto o <motor> [modelo]]` | Configura el triaje auxiliar de seguimiento en segundo plano (solo APIs directas sin herramientas o `local`; `off` por defecto, nunca lanza agentes CLI). Véase [despacho](aether-dispatch.md#seguimiento-autónomo-en-5-niveles-conflictos-compute-y-triage). |
 | `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la apaga y detiene lo que esté en marcha. El alcance de proyecto debe ser explícito si se usa la opción. |

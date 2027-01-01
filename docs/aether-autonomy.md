@@ -44,7 +44,7 @@ Si las ediciones están desactivadas, pedir un cambio no activa permisos persist
 
 En el chat local, Aether cambia los archivos que pides sin otra confirmación. Usa `edit_file` para editar, borrar o renombrar un archivo y [`write_file`](aether-write-file.md) para crear uno, con sus carpetas.
 
-**El límite es lo que `/undo` puede devolver**: 40 archivos y 20 MiB por petición, sumando todos los proyectos que toque. No hay límite de líneas: el diff impreso puede salir cortado, el cambio nunca. Un solo `/undo` devuelve la petición entera o no toca nada; si alguien cambió uno de esos archivos después, dice cuál.
+**El límite es lo que `/undo` puede devolver**: 200 archivos y 20 MiB por petición, sumando todos los proyectos que toque. No hay límite de líneas: el diff impreso puede salir cortado, el cambio nunca. Un solo `/undo` devuelve la petición entera o no toca nada; si alguien cambió uno de esos archivos después, dice cuál.
 
 Algunos archivos piden algo más:
 
@@ -82,7 +82,7 @@ Es un aviso, no un permiso: `edit_file`, `write_file` y `run_command` vuelven a 
 
 ### Comprobar la edición
 
-Si ya se conoce la prueba, Aether puede incluirla en `edit_file` o `write_file` mediante `check`. Por ejemplo, «corrige el título y pasa la prueba» permite editar y ejecutar `node --test titulo.test.mjs` en el mismo encargo.
+Si ya se conoce la prueba, Aether puede incluirla en `edit_file` o `write_file` mediante `check`. Por ejemplo, «corrige el título y pasa la prueba» permite editar y ejecutar `node --test titulo.test.mjs` en la misma petición.
 
 Si la prueba se decide después, Aether puede usar `run_command`. Las restricciones de la carpeta y del proyecto se comprueban de nuevo.
 
@@ -96,7 +96,7 @@ Si la prueba se decide después, Aether puede usar `run_command`. Las restriccio
 
 En el chat interactivo, una comprobación de más de 20 segundos [sigue en marcha como `p1`](aether-chat-processes.md#comandos-y-comprobaciones) y el modelo vuelve solo con el resultado. Si ya hay otra, la nueva espera su turno.
 
-**Tres comprobaciones fallidas seguidas** detienen las ediciones de ese proyecto hasta que una pase: conviene usar `/undo` o encargar una misión. Una edición entre medias empieza la cuenta de nuevo. Una comprobación que llega a su límite de tiempo o que detienes no cuenta como fallida: el resultado queda «sin verificar».
+**Una comprobación que falla no detiene nada en el chat interactivo**: Aether lee el error, lo arregla y vuelve a comprobar. Desde la tercera que falla en la misma petición se le recuerda que cambie de enfoque o que se detenga y te cuente qué probó y qué necesita de ti. En el host supervisado, tres seguidas sin una edición entre medias detienen las ediciones de ese proyecto hasta que una pase. Una comprobación que llega a su límite de tiempo o que detienes no cuenta como fallida: el resultado queda «sin verificar».
 
 Para la verificación declarada por el proyecto:
 

@@ -181,4 +181,4 @@ En cada lanzamiento, resultado, pausa y cierre AETHER escribe un aviso en la con
 - No pregunta durante el encargo: si algo no se puede decidir (cuota, presupuesto, un fallo al lanzar), pausa y te lo dice.
 - No guarda el encargo fuera de la base de datos de AETHER: los encargos y su registro persisten entre reinicios (se conservan los 50 finalizados más recientes).
 
-Código: [reglas puras](../src-tauri/src/aether/workbench.rs), [coordinador](../src-tauri/src/aether/workbench/coordinator.rs), [herramientas](../src-tauri/src/aether/workbench/tools.rs), [persistencia](../src-tauri/src/persistence/workbenches.rs). Catálogo de herramientas: [aether-native-tools.md](aether-native-tools.md#encargos-mesa-de-trabajo-autónoma).
+Código: [reglas puras](../src-tauri/src/aether/workbench.rs), [coordinador](../src-tauri/src/aether/workbench/coordinator.rs), [herramientas](../src-tauri/src/aether/workbench/tools.rs), [persistencia](../src-tauri/src/persistence/workbenches.rs). Catálogo de herramientas: [aether-native-tools.md](aether-native-tools.md#mesas-de-trabajo-autónomas).

@@ -52,6 +52,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 
 ## Misiones, cambios e integración
 
+- [Encargos que llegan solos hasta el final](aether-encargos.md): varios agentes, integración, pruebas y compilación, también con la ventana cerrada.
 - [Despachar y seguir misiones](aether-dispatch.md): tareas, preguntas de seguimiento, colas, secuencias de pasos y recuperación.
 - [Cómo se recomienda un agente](aether-agent-routing-decisions.md), [perfiles de Gentle Shell](aether-gentle-shell-profiles.md) y [contenido del encargo o handoff](aether-handoffs.md).
 - [Pedir a un agente que investigue en la web](aether-agent-web-search.md) o [comparar dos misiones](aether-comparison.md).

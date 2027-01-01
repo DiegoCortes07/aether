@@ -14,15 +14,18 @@ This runs **only what is already in that checkout**. It does not bring in other 
 
 ## What remains available
 
-- Lightweight, read-only Git inspection through Aether's command tool (status, diff, log, show, branch listing, top-level/prefix lookup, and worktree listing).
-- In chat, `project_process` can [switch to an existing local branch or update the current branch](aether-chat-processes.md#cambiar-de-rama-o-traer-cambios). Request `git switch <branch>` or `git pull` and confirm each operation in writing. Both require a clean working tree and recheck the repository before starting. Pull only fast-forwards the current branch from its verified GitHub HTTPS `origin`. This does not enable arbitrary Git commands, builds or servers through `project_process`.
-- Aether's existing edit and confirmation flows.
-- [Stage or commit selected files](aether-chat-processes.md#elegir-archivos-y-crear-un-commit) through `project_process`. Use `git add` with explicit paths for new files, then `git commit` with the intended paths and message. Each action needs written confirmation; unrelated staged files stay out of the commit.
-- Delegated missions. Git-only mission instructions require committed work, the exact commit SHA, a concise summary, honest observed check results and pending checks, and prohibit agents from integrating or publishing on their own.
-- [Merge a named local branch](aether-chat-processes.md#fusionar-ramas-locales) into the clean, checked-out branch with `git merge <branch>` through the existing `project_process` confirmation. Confirm one source at a time. Aether checks both tips and probes for conflicts after approval, before merging. This does not publish or run project verification.
-- Read-only integration plans report the managed restriction even when Git finds no blockers. To merge a single local branch, ask **«Fusiona la rama feature/ui en main sin pruebas ni recompilación»**. Review both commits and confirm in writing. Aether keeps the source branch and its worktree.
+**In the interactive chat, the request you type is the confirmation**: each item below runs as one of its steps, without a card. A supervised host still asks in writing for each one.
 
-For one eligible worktree branch named in `only`, with merge strategy, explicit `verify: "none"` and no rebuild, the plan shows `manualAlternative`. Applying those arguments opens the same manual confirmation in the checked-out base. It never switches branches, publishes or cleans up. Batch, rebase, discard, verification and build requests cannot use this exception. Cloud validation, mission `/merge` and scheduled integration are unchanged.
+- Lightweight, read-only Git inspection through Aether's command tool (status, diff, log, show, branch listing, top-level/prefix lookup, and worktree listing).
+- In chat, `project_process` can [switch to an existing local branch or update the current branch](aether-chat-processes.md#cambiar-de-rama-o-traer-cambios). Request `git switch <branch>` or `git pull`. Both require a clean working tree and recheck the repository before starting. Pull only fast-forwards the current branch from its verified GitHub HTTPS `origin`. This does not enable arbitrary Git commands, builds or servers through `project_process`.
+- Aether's file edits.
+- [Orders](aether-encargos.md) (*encargos*): agents, then the join of their branches, checks and the branch you named, up to the end. Branches are joined with plain Git in a folder of the order, nothing of the project runs on this PC, and checks and builds go to the cloud. An order that asks for them here, or names no place, asks you first. A cloud failure never moves the work to this PC.
+- [Stage or commit selected files](aether-chat-processes.md#elegir-archivos-y-crear-un-commit) through `project_process`. Use `git add` with explicit paths for new files, then `git commit` with the intended paths and message. Unrelated staged files stay out of the commit.
+- Delegated missions. Git-only mission instructions require committed work, the exact commit SHA, a concise summary, honest observed check results and pending checks, and prohibit agents from integrating or publishing on their own.
+- [Merge a named local branch](aether-chat-processes.md#fusionar-ramas-locales) into the clean, checked-out branch with `git merge <branch>` through `project_process`, one source at a time. Aether checks both tips and probes for conflicts before merging. This does not publish or run project verification.
+- Read-only integration plans report the managed restriction even when Git finds no blockers. To merge a single local branch, ask **«Fusiona la rama feature/ui en main sin pruebas ni recompilación»**. Aether keeps the source branch and its worktree.
+
+For one eligible worktree branch named in `only`, with merge strategy, explicit `verify: "none"` and no rebuild, the plan shows `manualAlternative`. Applying those arguments runs that same manual merge in the checked-out base. It never switches branches, publishes or cleans up. Batch, rebase, discard, verification and build requests cannot use this exception. Cloud validation, mission `/merge` and scheduled integration are unchanged.
 
 ## Limits
 

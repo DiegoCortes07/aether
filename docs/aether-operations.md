@@ -2,7 +2,7 @@
 
 `run_operation` da a cualquier modelo una vía general de ejecución. Sirve, por ejemplo, para investigar por qué falla un comando, configurar una herramienta o comprobar una instalación sin pedir al usuario que copie instrucciones en otra terminal.
 
-**En el chat interactivo, tu pedido basta** para ejecutar los pasos de ese encargo. No hace falta responder «sí» ni escribir una frase por comando. Aether solo pregunta cuando algo [no tiene vuelta atrás](#lo-que-no-tiene-vuelta-atrás).
+**En el chat interactivo, tu pedido basta** para ejecutar todos sus pasos. No hace falta responder «sí» ni escribir una frase por comando. Aether solo pregunta cuando algo [no tiene vuelta atrás](#lo-que-no-tiene-vuelta-atrás).
 
 ## Qué pasa con cada comando
 
@@ -43,7 +43,7 @@ Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se 
 - **Archivos:** borrar una carpeta entera. No pregunta por las que se vuelven a generar: `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `coverage` y la carpeta temporal del sistema.
 - **Lo demás:** vaciar una base de datos, formatear un disco y borrar repositorios, máquinas o volúmenes de un servicio.
 
-Lo decide el texto de tu encargo, nunca lo que diga el modelo. Un «sí» por voz no vale.
+Lo decide el texto de tu petición, nunca lo que diga el modelo. Un «sí» por voz no vale.
 
 ## Lo que no se ejecuta
 
