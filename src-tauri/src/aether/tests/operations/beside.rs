@@ -157,6 +157,27 @@ fn a_question_of_the_turn_takes_the_place_of_a_card_typed_beside_it() {
     assert_eq!(*r.host.log.lock().unwrap(), ["kill gs2"]);
 }
 
+/// The stop comes while a call of the model prepares its question, when there is none to close yet.
+#[test]
+fn a_question_that_is_ready_after_the_stop_goes_with_the_turn() {
+    let close = json!({"calls": [{"tool": "stop_agent", "args": {"target": "t-gs1"}}]}).to_string();
+    let mut r = rig(&[&close], AutonomySettings { enabled: true, edits: true, ..none() });
+    let chat: Arc<Mutex<Weak<Aether>>> = Arc::default();
+    let typed = chat.clone();
+    let aether = Arc::get_mut(&mut r.aether).unwrap();
+    aether.host_access = HostAccess::Interactive;
+    aether.sink = Arc::new(move |event: &AetherEvent| {
+        if !matches!(event, AetherEvent::State { state: "actuando" }) { return; }
+        let chat = typed.lock().unwrap().upgrade();
+        if let Some(chat) = chat { assert_eq!(chat.cancel_turn(), "turn"); }
+    });
+    r.aether.bind_conversation("interactive");
+    *chat.lock().unwrap() = Arc::downgrade(&r.aether);
+    let reply = r.aether.say("cierra el agente t-gs1").unwrap().reply;
+    assert!(reply.starts_with("Me detuve."), "{reply}");
+    assert!(r.aether.question_expires().is_none(), "no card waits for a «sí» to what was stopped");
+}
+
 /// The test host, where the user types the `/stop` of another agent while `t-gs1` is closing.
 struct Closing { host: Arc<Host>, chat: Weak<Aether> }
 impl Terminals for Closing {

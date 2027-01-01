@@ -5313,6 +5313,11 @@ impl Aether {
                     },
                     ToolOutcome::Ask(question) => {
                         self.clear_offered_options();
+                        if self.stop.load(Ordering::SeqCst) {
+                            // The stop came while the call prepared it, when there was no question to close.
+                            self.drop_own_question();
+                            return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened));
+                        }
                         // The turn ends on the question. What the reply still asked for after this call, and what the
                         // turn left refused, wait behind it (`backlog.rs`) instead of being dropped.
                         if delegation_only.is_none() {

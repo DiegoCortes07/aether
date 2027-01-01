@@ -167,6 +167,28 @@ fn the_users_stop_wins_while_a_call_waits_for_its_message() {
     assert!(pending_op(&r).is_none() && cards(&r) == 0 && tool_starts(&r) == 0 && !project(&r, "uno").exists());
 }
 
+/// What the turn was going to ask once its message was whole goes with the stop. What the user typed since does not.
+#[test]
+fn a_stop_drops_the_calls_that_wait_for_their_message_and_not_the_card_typed_after_it() {
+    let mut r = rig(false);
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    r.aether.attach();
+    r.aether.assistant.set_terminals(Arc::new(super::console::OneAgent(r.folder())));
+    let chat = r.aether.clone();
+    let runner = Streaming(move |message: &MessageCalls, mcp: &mut Mcp, cancel: &AtomicBool| {
+        let close = json!({"target": "t-gs1"});
+        message.complete(2);
+        mcp.call("stop_agent", close.clone());
+        assert!(chat.question_expires().is_none(), "it waits for the other call");
+        chat.cancel_turn();
+        let typed = chat.run_beside(&Call { tool: "stop_agent".into(), args: close });
+        assert!(matches!(typed, Ok(crate::aether::direct::Direct::Asked(_))), "{typed:?}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("cierra los dos agentes juntos", ""), &runner).unwrap();
+    assert!(text.starts_with("Me detuve.") && r.aether.asks_beside(), "{text}");
+}
+
 #[test]
 fn a_message_that_goes_quiet_or_a_call_that_never_arrives_does_not_hold_the_question() {
     for ended in [false, true] {

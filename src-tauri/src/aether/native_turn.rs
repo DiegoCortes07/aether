@@ -1302,8 +1302,9 @@ impl Aether {
         // `stop_all` already dropped the question, so nothing is left to wait for.
         let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
         if asked.is_some() && stopped_by_user {
-            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does.
-            drop(self.take_pending());
+            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does. One
+            // of a command typed since then is not the turn's.
+            self.drop_own_question();
             self.close_backlog();
         }
         let asked = asked.filter(|_| !stopped_by_user);

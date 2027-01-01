@@ -2,6 +2,7 @@
 //! adapter any ability to execute a process.
 use super::*;
 use crate::aether::native_turn::NativeSession;
+use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use std::sync::atomic::AtomicUsize;
 
 struct Command {
@@ -163,24 +164,24 @@ fn interactive_native_console_skips_extra_permission_but_refuses_terminal_contro
         && !row.approved_by_user), "automatic authorization is not a user click");
 }
 
+/// A host with one agent, `t-gs1`, open in that folder.
+pub(super) struct OneAgent(pub(super) String);
+impl crate::assistant::actions::Terminals for OneAgent {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        Ok(vec![SessionInfo {
+            id: "gs1".into(), program: "claude".into(), title: "t".into(), cwd: self.0.clone(), linked_session_id: Some("radar-1".into()),
+            started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        }])
+    }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Err(TermError::not_found()) }
+    fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::io()) }
+}
+
 #[test]
 fn a_card_typed_beside_the_turn_does_not_close_the_console_of_its_engine() {
-    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
-    /// One agent, open in another folder.
-    struct OneAgent(String);
-    impl crate::assistant::actions::Terminals for OneAgent {
-        fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
-            Ok(vec![SessionInfo {
-                id: "gs1".into(), program: "claude".into(), title: "t".into(), cwd: self.0.clone(), linked_session_id: Some("radar-1".into()),
-                started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
-            }])
-        }
-        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
-        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Err(TermError::not_found()) }
-        fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
-        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
-        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::io()) }
-    }
     /// The user types `/stop t-gs1` before the engine runs a command of its own.
     struct Typed(Mutex<std::sync::Weak<Aether>>);
     impl NativeRunner for Typed {
