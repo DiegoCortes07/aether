@@ -132,7 +132,7 @@ impl Aether {
         if super::processes::is_build_command(command) {
             let order = self.request_scope.0.lock().unwrap().as_ref().and_then(|i| i.text.clone()).unwrap_or_default();
             if let Some(reason) = self.build_refusal(&order, super::operation::TOOL) {
-                return Err(reason.to_owned());
+                return Err(reason);
             }
         }
         Ok(())

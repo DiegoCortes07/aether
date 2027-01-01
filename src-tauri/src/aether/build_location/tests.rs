@@ -18,6 +18,40 @@ fn default_cloud_is_only_for_an_order_with_an_unspecified_destination() {
     }
 }
 
+/// «En la nube» says where, for an order that asked for a build and named no place.
+#[test]
+fn a_place_alone_answers_an_order_that_asked_for_a_build() {
+    use crate::aether::questionnaire::{BETWEEN, DECIDED};
+    let with = |order: &str, answer: &str| classify_request(&format!("{order}{DECIDED}- Respuesta{BETWEEN}{answer}"));
+    let order = "Integra alfa y beta en main y compila";
+    for (answer, place) in [
+        ("sí, en la nube", Destination::Cloud), ("si en la nube", Destination::Cloud), ("En la nube", Destination::Cloud), ("sí, y compila en la nube", Destination::Cloud),
+        ("mejor en mi PC", Destination::Local), ("en este pc", Destination::Local), ("sí", Destination::Ask), ("sí, en main", Destination::Ask),
+    ] {
+        assert_eq!(with(order, answer), place, "{answer}");
+    }
+    assert_eq!(with("Lanza un agente que revise el README", "sí, en la nube"), Destination::NotBuild, "nobody asked for a build");
+    // The place the order named stays until they name another.
+    assert_eq!(with("Integra alfa en main y compila en la nube", "sí, en main"), Destination::Cloud);
+    for (answer, place) in [
+        ("no, compila en mi PC", Destination::Local), ("sí, compila en la nube", Destination::Cloud), ("sin compilar", Destination::NotBuild),
+        ("mejor sin compilar", Destination::NotBuild), ("no la compiles", Destination::NotBuild), ("no hace falta compilar", Destination::NotBuild), ("sí, sin la compilación", Destination::NotBuild),
+    ] {
+        for order in ["Integra alfa en main y compila en la nube", "Integra alfa en main y compila en mi PC"] { assert_eq!(with(order, answer), place, "{order}: {answer}"); }
+    }
+    assert_eq!(with("Integra alfa en main sin compilar", "en la nube"), Destination::Ask);
+}
+
+#[test]
+fn the_quotes_around_a_branch_do_not_make_a_quotation_of_the_order() {
+    for order in ["Integra «aether/uno-a1b2c3» en main y compila en la nube", "Integra `feature/ui` y \"aether/dos-a1b2c3\" en main y compila en la nube"] {
+        assert_eq!(classify(order), Destination::Cloud, "{order}");
+    }
+    for text in ["«compila en la nube»", "Dile al agente «compila en la nube»", "¿Integra «aether/uno-a1b2c3» y compila en la nube?", "¿integra #a1b2c3 y compila en la nube?"] {
+        assert_eq!(classify(text), Destination::Ask, "{text}");
+    }
+}
+
 #[test]
 fn only_an_unquoted_unhedged_explicit_destination_selects_a_machine() {
     assert_eq!(classify("compila localmente en mi PC"), Destination::Local);

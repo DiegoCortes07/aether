@@ -768,6 +768,8 @@ preguntarte, salvo [en estos casos](#cuándo-te-pregunta-antes-de-integrar). Nun
   nombre que vale para varias ramas también se rechaza, con sus nombres completos.
 - **La respuesta avisa** de lo que hoy impediría integrar: base con cambios, verificación sin
   configurar, conflictos previstos o falta de pasos de compilación. Es un aviso, no un rechazo.
+- **Si además pides compilar en la nube**, la integración no recompila en este PC. Cuando
+  termina, el modelo sigue con la compilación en la nube.
 
 #### Cuándo da por terminado a un agente
 

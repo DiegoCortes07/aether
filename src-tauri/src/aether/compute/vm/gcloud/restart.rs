@@ -223,7 +223,7 @@ pub(in crate::aether::compute) fn execute_restart(
         remote::deadline(&db.conn, &alias.id, now, now.saturating_add(4 * 60 * 60 * 1000), needed)
             .map_err(|e| format!("la VM inició, pero el plazo útil todavía es insuficiente para «{}»: {e}", alias.id))?;
     }
-    let next = if plan.shortage.is_some() { " No se lanzó el trabajo. La propuesta de lanzamiento requiere otra confirmación." } else { "" };
+    let next = if plan.shortage.is_some() { " No se lanzó el trabajo todavía." } else { "" };
     Ok(format!("La VM {} quedó iniciada; comprobé SSH, las identidades fijadas y el autoapagado de {}.{next}", started.name, plan.accounts()))
 }
 

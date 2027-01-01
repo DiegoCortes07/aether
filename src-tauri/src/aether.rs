@@ -6245,8 +6245,16 @@ impl Aether {
                 _ => false,
             };
             if build_action {
+                if let Some(merge) = self.merges_for_the_cloud(original, call) {
+                    let merged = self.run_tool_with_origin(&merge, budget, sources, Some(original), require_start_confirmation, stamp);
+                    let done = merged.dispatch_succeeded();
+                    return match merged {
+                        ToolOutcome::Result(text) if done => ToolOutcome::Result(format!("{text}\n{}", build_location::CLOUD_AFTER)),
+                        other => other,
+                    };
+                }
                 if let Some(reason) = self.build_refusal(original, &call.tool) {
-                    return self.refuse(&call.tool, reason);
+                    return self.refuse(&call.tool, &reason);
                 }
             }
         }
