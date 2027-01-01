@@ -282,7 +282,7 @@ fn stops(text: &str) -> Vec<Stop> {
         let what_for = words[0] == "para" && words.len() > 1 && !answer.is_empty() && !has(CALLS, answer) && !(has(FINE, answer) && HOLD.contains(&&line[5..]));
         let condition = answer == "si" && !accented && !says_no_more(words);
         // A yes with a limit to what leaves this PC is no doubt.
-        let limit = but && agreed && forbids(words, PUBLISHES);
+        let limit = but && agreed && forbids(words, PUBLISHES, true);
         let orders = gives_an_order(words);
         let stop = if what_for || condition || limit { false }
             else if !said.contains(&Stop::No) { halts(words, *asks) || !*asks && !orders && ends_against(words) }
@@ -291,7 +291,7 @@ fn stops(text: &str) -> Vec<Stop> {
             else if ordered { STOPS_LATER.contains(&line.as_str()) || words.iter().any(|word| has(INTEGRATES, word)) && halts(words, false) && says_no_more(words) }
             // «… tres opciones: pagar, guardar, cancelar».
             else { !orders && (!(has(HALT, words[0]) && words[0].ends_with('r')) && alone(words) || ends_against(words)) };
-        said.push(if !stop { Stop::No } else if forbids(words, PUBLISHES) || forbids(words, STEPS) { Stop::Step } else { Stop::Work });
+        said.push(if !stop { Stop::No } else if forbids(words, PUBLISHES, agreed) || forbids(words, STEPS, agreed) { Stop::Step } else { Stop::Work });
         ordered |= !stop && orders;
         hangs |= all.iter().any(|word| matches!(*word, "if" | "unless")) || !accented && all[..all.len() - 1].contains(&"si");
         once |= all.iter().any(|word| matches!(*word, "cuando" | "hasta" | "when" | "until"));
@@ -401,13 +401,22 @@ fn mistyped(word: &str) -> bool {
         && ["cancela", "cancelalo", "cancelala", "detente", "olvidalo"].iter().any(|one| edit_distance(word, one) < 2 || letters(word) == letters(one))
 }
 
-/// «No publiques», «todavía no hagas push»: whether all it forbids is one of `steps`, by its name.
-fn forbids(words: &[&str], steps: &str) -> bool {
+/// «No publiques», «todavía no hagas push», «no hace falta que compiles»: whether all it forbids is one of `steps`, by its
+/// name. «No lo publiques» is about the work itself, unless they had just `agreed` to it.
+fn forbids(words: &[&str], steps: &str, agreed: bool) -> bool {
+    const NEEDLESS: [&[&str]; 5] = [&["hace", "falta"], &["es", "necesario"], &["es", "necesaria"], &["quiero"], &["necesito"]];
     let before = words.iter().take_while(|word| **word != "no").count();
-    !words[..before].iter().any(|word| has(HALT, word)) && match &words[before..] {
-        ["no", "hagas" | "hacer", rest @ ..] => rest.iter().any(|word| has(steps, word)),
-        ["no", step, ..] => has(steps, step),
-        _ => false,
+    let Some(rest) = words.get(before + 1..) else { return false };
+    let rest = match NEEDLESS.iter().find_map(|way| rest.strip_prefix(*way)) {
+        Some(["que", rest @ ..]) => rest,
+        Some(rest) => &rest[rest.iter().take_while(|word| has(ARTICLES, word)).count()..],
+        None => rest,
+    };
+    let rest = if agreed { &rest[pronouns(rest)..] } else { rest };
+    !words[..before].iter().any(|word| has(HALT, word)) && !rest.iter().any(|word| has(INTEGRATES, word)) && match rest {
+        ["hagas" | "hacer", rest @ ..] => rest.iter().any(|word| has(steps, word)),
+        [step, ..] => has(steps, step),
+        [] => false,
     }
 }
 
@@ -659,6 +668,7 @@ mod tests {
             "sí", "dale", "sigue", "no", "nada", "no, en develop", "integra alfa en main", "", "   ",
             // A yes with a limit to what leaves this PC.
             "sí, pero no hagas push", "si pero no hagas push", "dale, pero no publiques todavía", "ok, pero todavía no publiques", "vale, pero no subas nada", "hazlo pero no hagas push",
+            "sí, pero no hace falta que hagas push", "dale, pero no es necesario publicar", "ok, pero no quiero que subas nada",
             // How to do what the same message orders.
             "integra alfa en main, no hagas push", "integra alfa en main y no compiles", "integra alfa no hagas push", "integra alfa y beta, no integres gamma",
             "sí, integra alfa, no integres beta", "revisa el log, no toques nada", "los agentes terminaron, integra pero no hagas push",
@@ -695,7 +705,9 @@ mod tests {
             assert_eq!(answered(text), Some(Reading::No), "{text}");
         }
         for text in ["Sí", "Sí\nNo", "Adelante", ""] { assert_eq!(answered(text), Some(Reading::GoOn), "{text}"); }
-        for text in ["Alto", "Para esta tarea", "Para todos", "No compilar", "no hagas push", "En la nube", "En main\nNo", "Sí, integrar beta", "Integrar las ramas y compilar", "Todos"] {
+        for text in ["Alto", "Para esta tarea", "Para todos", "No compilar", "no hagas push", "No hace falta que compiles", "No hace falta la compilación", "En la nube", "En main\nNo", "Sí, integrar beta",
+            "Integrar las ramas y compilar", "Todos"]
+        {
             assert_eq!(answered(text), Some(Reading::Adds), "{text}");
         }
     }
@@ -772,10 +784,13 @@ mod tests {
             assert_eq!(yes_or_no(text), Some(true), "{text}");
         }
         for text in ["no", "No.", "nada", "todavía no", "mejor no", "cancela", "cancélala", "no la integres", "no lo hagas", "déjalo",
-            "ok, mejor no", "la rama alfa esta mal no la integres", "prefiero que no", "nooo"] { assert_eq!(yes_or_no(text), Some(false), "{text}"); }
+            "ok, mejor no", "la rama alfa esta mal no la integres", "prefiero que no", "nooo", "dale, pero no la integres todavía", "no hace falta que la integres", "no hace falta", "no compiles ni la integres"] {
+            assert_eq!(yes_or_no(text), Some(false), "{text}");
+        }
         for text in ["", "¿por qué?", "sí, pero en develop", "sí, en main", "intégrala en develop", "no, en develop", "sí, ¿y la otra?", "gracias", "hola", "entendido",
             "espera", "espera un momento", "crea otro agente", "cancela eso y crea otro agente", "si falla, avísame", "alfa sí, beta no",
-            "sí, pero no hagas push", "sí, no hagas push", "ok, pero no compiles", "no compiles", "detecté un error en la rama alfa"] {
+            "sí, pero no hagas push", "sí, no hagas push", "ok, pero no compiles", "no compiles", "detecté un error en la rama alfa",
+            "sí, pero no hace falta que compiles", "sí, pero no la compiles", "dale, pero no hace falta que hagas push", "sí, pero no lo publiques todavía"] {
             assert_eq!(yes_or_no(text), None, "{text}");
         }
     }
