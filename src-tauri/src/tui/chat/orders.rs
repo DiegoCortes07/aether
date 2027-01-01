@@ -280,9 +280,10 @@ pub(in crate::tui) struct List {
     /// The one the user opened: until it goes, or another one comes to need them.
     chosen: Option<String>,
     /// As the last frame was: the columns at the right of the conversation under the list of agents, which this box hangs beside,
-    /// and the rows that this box covers.
+    /// the rows that this box covers, and whether there was no room for the open one.
     taken: std::cell::Cell<u16>,
     covered: std::cell::Cell<u16>,
+    cramped: std::cell::Cell<bool>,
     /// What the thread read and nobody took yet.
     read: Arc<Mutex<Option<Vec<Item>>>>,
     /// The thread ends when this goes.
@@ -319,9 +320,10 @@ impl List {
         true
     }
 
-    /// Ctrl+T, or a press on its header. It stays as the user leaves it, also the next time they open the program.
+    /// Ctrl+T, or a press on its header. It stays as the user leaves it, also the next time they open the program. Without room
+    /// for the open one the key does nothing, like the press: they would find it changed later and not know why.
     pub(in crate::tui) fn toggle(&mut self) {
-        if self.items.is_empty() { return; }
+        if self.items.is_empty() || self.cramped.get() { return; }
         self.open = !self.open;
         let _ = settings::save_orders_open(self.open);
     }
@@ -392,11 +394,16 @@ impl List {
         (rows, shown)
     }
 
+    /// What the list of agents leaves of the conversation in `body`, and whether the open box has room there.
+    fn room(&self, body: Rect) -> (Rect, bool) {
+        let body = Rect { width: body.width.saturating_sub(self.taken.get()), ..body };
+        (body, body.width >= ROOMY.0 && body.height >= ROOMY.1)
+    }
+
     /// The box over a conversation in `body`; `None` without orders or without room for it.
     fn look(&self, body: Rect) -> Option<Look> {
         let at = self.items.iter().map(|item| item.at).max()?;
-        let body = Rect { width: body.width.saturating_sub(self.taken.get()), ..body };
-        let roomy = body.width >= ROOMY.0 && body.height >= ROOMY.1;
+        let (body, roomy) = self.room(body);
         let open = self.open && roomy;
         let (widest, share) = if open { OPEN } else { CLOSED };
         let (width, tallest) = (widest.min(part(body.width, share)), part(body.height, TALL));
@@ -425,6 +432,7 @@ impl List {
     /// The box of a frame, over the conversation in `body`, the last `taken` columns of which are under the list of agents.
     pub(super) fn place(&self, body: Rect, taken: u16) -> Option<Look> {
         self.taken.set(taken);
+        self.cramped.set(!self.room(body).1);
         let look = self.look(body);
         self.covered.set(look.as_ref().map_or(0, |look| look.frame.height));
         look

@@ -207,8 +207,9 @@
 //!    Two or three keys that come together are quick typing, not a paste.
 //!
 //! 28. The list of the orders in the chat (`chat::orders`): Ctrl+T opens and closes it from navigation and the input alike,
-//!    whatever is being written there, also with the history search or the form of rule 27 on screen. It never takes the
-//!    focus nor any other key. A modal, the secret entry, the radar filter and the chat search keep it for themselves.
+//!    whatever is being written there, also with the history search or the form of rule 27 on screen, and does nothing where
+//!    the open one has no room. It never takes the focus nor any other key. A modal, the secret entry, the radar filter and
+//!    the chat search keep it for themselves.
 //!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so

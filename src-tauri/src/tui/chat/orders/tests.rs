@@ -354,10 +354,15 @@ fn in_a_narrow_conversation_only_the_closed_one_fits_and_then_nothing() {
     ] {
         let body = body(width, height);
         assert_eq!(said(&list, body), rows, "without the arrow");
-        // It does not open, and the press still does not go through.
+        // It does not open, and the press still does not go through. The key changes nothing either: they would not see it.
         assert!(press(&mut list, body, "2 encargos") && list.open);
+        list.toggle();
+        assert!(list.open);
     }
     assert_eq!(said(&list, body(44, 10)).len(), 6, "with room again it is open, as it was");
+    list.toggle();
+    assert!(!list.open, "and the key is its own again");
+    list.toggle();
     // That it needs the user is the last thing to go.
     assert_eq!(said(&List::of(&asking()), body(34, 5)), ["⊘ Te necesita", "  3 intentos…"]);
     for (width, height) in [(33, 30), (100, 4), (0, 0)] {
