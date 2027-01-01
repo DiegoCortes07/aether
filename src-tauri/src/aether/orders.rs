@@ -1,0 +1,7 @@
+//! Orders («encargos»): work that Aether takes to its end by itself, over the agents, the branches, the checks and the cloud
+//! that the rest of it already knows how to handle. An order outlives the window that started it: the user may go on with
+//! something else, close the program or turn the PC off.
+//!
+//! `model` is what an order is made of and what the user may do with it; `says` is every text.
+mod model;
+mod says;

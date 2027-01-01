@@ -656,6 +656,7 @@ mod processes;
 mod operation;
 mod operation_host;
 mod request_policy;
+pub(crate) mod orders;
 mod promises;
 mod waits;
 mod consequences;
