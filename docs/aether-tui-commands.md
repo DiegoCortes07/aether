@@ -135,11 +135,11 @@ Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nub
 | `/tail` | `/tail <agente> [n]` | Muestra las últimas líneas; predeterminado 20, máximo 60. |
 | `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente; pide confirmación. Comprueba el agente y el texto antes de enviar. |
 | `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. |
-| `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
+| [`/new`](terminal-host.md) | `/new <programa> [carpeta] [tarea]` | Propone abrir una terminal, por ejemplo `/new codex`. Usa `@ruta` antes de la tarea para indicar la carpeta. No implica una rama aislada. |
 | `/open` | `/open <agente>` | Abre la terminal de un agente. Solo, lista también los que ocultaste (por ejemplo, con `/clear`): elegir uno lo devuelve al radar y abre su terminal. **más ocultos** lleva a los que no tienen terminal. |
-| `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |
-| `/missions` | `/missions` | Lista las misiones de esta sesión. |
-| `/diff` | `/diff <misión>` | Muestra el diff disponible para la misión. |
+| [`/mission`](aether-dispatch.md#flujo-recomendado) | `/mission <repo> <tarea>` | Propone una misión aislada en un repositorio permitido. Revisa el destino y el pie de la [pantalla de inicio](launch-picker.md) antes de aceptar. |
+| `/missions` | `/missions` | Lista misiones, envíos y verificaciones. Busca aquí el identificador de la misión. |
+| `/diff` | `/diff <misión>` | Consulta los cambios, la verificación o el historial de la misión sin integrarla. |
 | `/merge` | `/merge <misión>` | Genera una revisión independiente y pide confirmación para integrar. No hace push. |
 | `/resolve` | `/resolve <misión>` | Pide resolver conflictos en segundo plano; requiere confirmación. Resolver no equivale a integrar. |
 | `/discard` | `/discard <misión>` | Borra el worktree y la rama de una misión; acción destructiva con confirmación. Verifica la misión seleccionada. |

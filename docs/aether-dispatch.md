@@ -1,20 +1,26 @@
 # Despachar agentes y administrar misiones
 
-Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aislada en un worktree Git. En la [pantalla de inicio](launch-picker.md) eliges agente, modelo, esfuerzo y perfil, y ves la tarea, la carpeta y la rama: su **Enter** final lanza el agente, sin otra pregunta en el chat. Un agente lanzado no equivale a un resultado terminado; supervisa la sesión y examina el estado del worktree antes de integrar o descartar.
+**Para encargar un cambio en una rama aparte**, escribe en el chat una misión como esta. Sustituye `tienda` por un repositorio permitido con al menos un commit.
 
-## Enrutamiento desde el chat
+```text
+/mission tienda Documenta cómo validar un pedido. Incluye un ejemplo válido y otro inválido. No cambies el código.
+```
 
-Una petición positiva y explícita para crear, iniciar o despachar un agente o una misión se conserva aunque sea pequeña. También se despacha el desarrollo claramente extenso; preguntas, menciones, negaciones y alcance ambiguo no se convierten por sí solos en una misión. En esos casos el modelo decide según la tarea completa.
-
-Las operaciones cotidianas y la reparación de fallos siguen en el chat: para una instalación, configuración, comando general o reparación de un comando se usa la herramienta de operación con sus confirmaciones y límites vigentes, no se crea una misión solo porque algo falló. Las rutas ya dedicadas —por ejemplo Git, servidores y compilación— siguen usando sus herramientas propias; una compilación de destino no especificado no se manda silenciosamente a esta PC.
+También puedes pedirlo con tus palabras: «Lanza a Codex en tienda para documentar cómo validar un pedido». Si solo quieres [abrir una terminal](terminal-host.md), usa `/new codex`: no presupongas que trabajará en una rama aislada.
 
 ## Flujo recomendado
 
-1. Escribe la tarea con el resultado esperado, las condiciones y las restricciones importantes. Ejemplo: «Implementa exportar a CSV en el listado de informes; conserva el filtro actual, añade pruebas y no cambies la API».
-2. Revisa la tarea, la carpeta, los adjuntos y los riesgos. Elige agente, modelo y esfuerzo, o deja lo marcado. En el último paso, **M** o un clic activa o desactiva [`/swarm` en Antigravity y `/ultracode` en Claude Code](launch-picker.md#modos-de-despacho).
-3. Pulsa **Enter** en el último paso. La misión empieza en la revisión que mostró la pantalla; los cambios sin commit de tu checkout no se trasladan al worktree. **Esc** cancela sin iniciar nada.
-4. Observa la sesión y `/missions`. Tras terminar, revisa el estado, commits, cambios y criterios. El estado «terminó sin error» no prueba que cumplió la tarea.
-5. Para integrar, solicita `/merge <misión>` y revisa la confirmación de integración; para eliminar el trabajo usa `/discard <misión>` con su confirmación aparte. El lanzamiento y el merge descritos aquí no hacen push; publicar ramas es una operación distinta que requiere su propio flujo explícito.
+1. **Elige el destino.** En la [pantalla de inicio](launch-picker.md), **Este PC** es la opción inicial. Si se ofrece **Máquina virtual**, puedes [enviar la tarea a una VM preparada](compute/launch-location.md). Una misión aislada parte del commit indicado, no de los cambios sin confirmar de tu carpeta.
+2. **Elige el agente y sus opciones.** Revisa el modelo y, si corresponde, el esfuerzo o el perfil. Con **M** puedes activar [`/swarm` en Antigravity o `/ultracode` en Claude Code](launch-picker.md#modos-de-despacho). No son comandos del chat de Aether.
+3. **Lee el pie antes de pulsar Enter.** «Enter sigue» avanza a otra elección o a una tarjeta. «Enter lanza» y «Enter autoriza y lanza» pueden iniciar el trabajo sin otro «sí». Revisa la tarea, la carpeta, la rama, los adjuntos y los riesgos antes de aceptar.
+4. **Comprueba qué recibió y qué hizo.** En el radar, selecciona el agente y pulsa **h** para leer el [encargo completo](aether-handoffs.md). Para una misión local, busca su identificador en `/missions` y úsalo en `/diff <misión>`. Para un envío a una VM, consulta [`/nube` y los trabajos del proyecto](compute/ask.md#cómo-está-la-máquina).
+5. **Decide por separado si integras.** En el ejemplo, comprueba que estén los dos casos de validación y que no haya cambios de código. «Terminó sin error» no demuestra eso. Para una misión local, `/merge <misión>` pide confirmación para integrar sin publicar; `/discard <misión>` pide confirmación para **borrar la rama y su worktree**.
+
+## Enrutamiento desde el chat
+
+Aether respeta una petición explícita de lanzar un agente aunque la tarea sea pequeña. También puede proponer una misión para un desarrollo extenso. Mencionar un agente, hacer una pregunta o describir un problema no es por sí solo una orden de inicio.
+
+Una instalación, una configuración o la reparación de un comando siguen en el chat con sus propias confirmaciones. Git, los servidores y las compilaciones tienen flujos específicos. Si no indicas dónde compilar, Aether no da por hecho que deba hacerlo en este PC.
 
 ## Recomendación y selección
 
@@ -22,9 +28,9 @@ El router clasifica el texto por palabras clave (interfaz, backend, refactorizac
 
 La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER.
 
-En el chat de terminal, elegir en la pantalla de inicio es la confirmación. AETHER no convierte una recomendación en una elección silenciosa: **nada se inicia hasta tu Enter**. Si eliges escribiendo en el chat, o queda algo que la pantalla no pudo decir, aparece la tarjeta con su «sí» o su `AUTORIZO PELIGRO`; ahí, **cambiar modelo** vuelve a la pantalla. Las autorizaciones de peligro no se sustituyen por un «sí».
+Una recomendación no inicia nada. Si eliges escribiendo en el chat o la pantalla no pudo mostrar todos los avisos, [revisa la tarjeta](launch-picker.md#cuándo-sigue-preguntando-el-chat). En ella, **cambiar modelo** vuelve a la pantalla. Si pide `AUTORIZO PELIGRO`, un «sí» no lo sustituye.
 
-El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de esfuerzo puede requerir otra elección. Los catálogos y opciones de modelo dependen de la CLI/proveedor. OpenCode no tiene catálogo de AETHER: el modelo elegido debe existir en la configuración de OpenCode. Una sugerencia puede indicar alternativa porque la primera opción no está disponible; puedes revisar o rechazarla.
+En **Este PC**, el selector depende de los programas locales. En **Máquina virtual** puedes elegir un agente que no tengas instalado aquí: que aparezca en la lista no garantiza que haya una cuenta preparada en la VM. Si no hay una apta, Aether no traslada la tarea al PC. En OpenCode, el modelo elegido debe existir en la configuración de OpenCode; Aether no ofrece un catálogo propio para ese programa.
 
 ## Carpeta y aislamiento
 
@@ -33,9 +39,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 - El modo carpeta directa se aplica tanto a **carpetas sin Git** como a **repositorios Git que todavía no tienen commits** (donde no es posible crear una rama ni un worktree aislado). En ambos casos, en lugar de rechazar o provocar reintentos, AETHER advierte de la situación real y de que el agente trabajará directamente en la carpeta, permite elegir agente y modelo en la pantalla de inicio, conserva la tarea o handoff original (sin instrucciones de commit en rama) y mantiene la evaluación de riesgo y la confirmación habitual obligatoria. No crea rama/worktree ni produce un diff Git equivalente al aislamiento de una misión Git. Los repositorios Git normales con commits conservan el aislamiento en worktree (y siguen rechazando `isolation: "folder"`); los repositorios *bare* siguen rechazándose.
 - Una ruta equivocada, repositorio no permitido o recurso que cambió desde la propuesta puede ser rechazado. Vuelve a seleccionar la carpeta y revisa la tarjeta actual; no des por hecho que el intento se inició.
 
-## Seguimiento y recuperación
-
-### Formas de iniciar
+## Formas de iniciar
 
 | Entrada | Para qué sirve |
 |---|---|
@@ -46,6 +50,8 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 | `/profile [nombre]` | Lista o selecciona un perfil de Gentle Shell; afecta futuros lanzamientos. |
 
 `/mission`, `/new` y `/compare` son solicitudes de propuesta, no confirmaciones de ejecución. Argumentos malformados, carpetas no aprobadas, modelos inválidos o programas no iniciables pueden rechazar el lanzamiento; corrige el campo señalado y revisa la nueva tarjeta. Puedes mantener varias misiones, pero cada una tiene ID, base, rama, estado y confirmación propios; una misión fallida no acredita ni cancela por sí sola las demás.
+
+## Seguimiento y recuperación
 
 ### Aviso explícito de una tarea pendiente
 
