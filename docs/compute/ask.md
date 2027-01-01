@@ -1,6 +1,19 @@
 # Pedir trabajo a tu máquina desde el chat
 
-Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether elige la cuenta, averigua qué código falta allí y muestra una tarjeta. Un «sí» escrito cubre el envío, el arranque y la recogida del resultado.
+**Para saber cómo está tu VM ahora, escribe `/nube` en el chat.** Para consultar lo que ya sabe tu PC sin conectarte, usa `/equipos` sin argumentos. Ninguna de estas consultas inicia un trabajo.
+
+## Elegir cómo consultar
+
+| Si quieres… | Usa | Qué ocurre |
+|---|---|---|
+| Ver qué máquinas tienes registradas sin usar la red | [`/equipos`](equipos.md) | Lee el último estado guardado. No confirma que la VM siga encendida. |
+| Consultar el estado actual y los trabajos del proyecto | [`/nube`](#cómo-está-la-máquina) o `/nube <carpeta>` | Consulta las máquinas vinculadas y, si corresponde, Google. No pasa por el modelo del chat. |
+| Vigilar el uso mientras trabajas | [**F8**](#verlo-en-pantalla) o `/cuotas equipos` | Cambia el panel de cuotas por **EQUIPOS** y actualiza las medidas mientras está visible. Vuelve con **F8** o `/cuotas ver`. |
+| Ver qué está haciendo un agente concreto | [**n → Nube → Intro**](#entrar-en-la-terminal) desde el radar | Elige la sesión por máquina, identificador y carpeta. La CPU de una VM no indica qué tarea está haciendo cada agente. |
+
+## Pedir una tarea
+
+Con una máquina [preparada](vm-installer.md), describe el resultado que quieres. Para un envío directo desde el chat, Aether elige la cuenta, averigua qué código falta allí y muestra una tarjeta. [Revisa el destino y el commit](#antes-del-sí) antes de responder: un «sí» escrito cubre el envío, el arranque y la recogida del resultado.
 
 | Quiero… | Por ejemplo |
 |---|---|
@@ -20,11 +33,11 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Parar | «para lo de la nube» |
 | Preparar, encender, reconectar o actualizar la máquina (automático con `gcloud` o script) | «prepara la máquina de la nube» / «actualiza la VM con gcloud» |
 
-Lo hace el modelo del chat con la herramienta `cloud_machine`. `/nube [carpeta]` no pasa por el modelo.
+El modelo atiende las peticiones en lenguaje natural con la herramienta `cloud_machine`. Si prefieres elegir el agente y el modelo antes de enviarlo, consulta la [pantalla de inicio](launch-location.md).
 
 ## Cómo está la máquina
 
-`/nube` empieza por una ficha de cada máquina y sigue con sus cuentas y los trabajos del proyecto. Solo consulta: no enciende, apaga ni cambia nada.
+`/nube` muestra una ficha por máquina y, debajo, sus cuentas. No enciende ni apaga la VM. **Si solo ves las máquinas**, selecciona el proyecto o indica la ruta completa de su repositorio con `/nube <carpeta>`. Por ejemplo, una ficha puede mostrar:
 
 ```text
 Máquinas
@@ -35,6 +48,10 @@ Uso ahora: CPU 12 % · memoria 6,1 de 31,3 GB (19 %) · disco 45 de 98 GB (53 GB
 - nube-compila · compila y prueba · responde
 ```
 
+En este ejemplo, **8 vCPU** es la capacidad contratada y **12 %** es el uso medido. Las dos cuentas pertenecen a la misma VM: una admite agentes y la otra compila y prueba.
+
+Con un proyecto seleccionado, busca el identificador del encargo en **Trabajos de este proyecto** o **Entregas en la nube de este proyecto**. Cada lista incluye los intentos en curso y hasta cuatro finalizados. Si ves «no conoce este proyecto», la cuenta no tiene permiso para él; que responda no basta para enviarle trabajo.
+
 | Dato | Quién lo dice |
 |---|---|
 | Encendida, apagada o arrancando; tipo, vCPU, memoria y disco contratados; zona | Google, con `gcloud` en este PC. Solo se le pregunta si tienes una máquina registrada como `google` |
@@ -42,15 +59,15 @@ Uso ahora: CPU 12 % · memoria 6,1 de 31,3 GB (19 %) · disco 45 de 98 GB (53 GB
 
 - **Lo que nadie sabe se dice.** Si Google no contesta y la máquina tampoco, no se sabe si está encendida. Un dato que falta no se muestra como cero.
 - **Apagada o sin contacto**, se muestra el último uso medido y hace cuánto se midió. Una VM apagada no usa CPU ni memoria, pero su disco puede seguir costando.
-- **Encendida sin contestar** es distinto de apagada. Si Google le dio otra dirección, «prepara la máquina de la nube» la vuelve a vincular.
+- **Encendida sin contestar** es distinto de apagada. Si hay un encargo en curso, [consulta el mismo intento](lost-contact.md) en lugar de lanzarlo otra vez. Si Google le dio otra dirección, «prepara la máquina de la nube» permite volver a vincularla.
 - **El uso necesita el programa de la máquina actualizado.** Con uno anterior, la ficha lo avisa: pide «actualiza la VM».
 - Las otras VM de ese proyecto de Google solo se nombran. La dirección de la máquina no se muestra ni se da al modelo.
 
-`/equipos` enseña lo último que se supo, sin preguntar a nadie.
-
 ### Verlo en pantalla
 
-**F8** cambia las cuotas por tus equipos: este PC, tus máquinas vinculadas y, debajo, las otras VM de ese proyecto de Google. Otra vez **F8** devuelve las cuotas. También sirve un clic en **CUOTAS** o **EQUIPOS** (Riel y Órbita), en el título del panel (clásica), o escribir `/cuotas equipos` y `/cuotas ver`.
+**F8** alterna entre **CUOTAS** y **EQUIPOS**. Verás este PC, las máquinas vinculadas y, debajo, las otras VM de ese proyecto de Google. También puedes hacer clic en las pestañas (Riel y Órbita) o en el título del panel (vista clásica).
+
+**¿No ves el panel?** Vuelve al radar, fuera de la terminal de un agente y sin diálogos abiertos. Si estás en modo de concentración, sal con **F7**. Si la columna derecha está oculta, muéstrala con **Alt+]**. Para consultar los datos sin cambiar la distribución, escribe `/nube` en el chat.
 
 ```text
 CUOTAS  EQUIPOS               F8

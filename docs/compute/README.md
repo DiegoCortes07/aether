@@ -2,10 +2,22 @@
 
 **Estado: implementación para pilotos, sin validación externa todavía.** Preparar una propuesta no inicia el trabajo. Nada publica tu rama, crea una VM ni cambia a otro destino si falla el elegido.
 
+## Consultar una máquina sin enviar trabajo
+
+| Quiero… | Usa | ¿Hay conexión? |
+|---|---|---|
+| Ver el último estado guardado | [`/equipos`](equipos.md) sin argumentos | No. Lee el registro local. |
+| Saber si la VM está encendida y qué trabajos tiene el proyecto | [`/nube`](ask.md#cómo-está-la-máquina) | Sí. Puede consultar por SSH y, para Google, mediante `gcloud`. |
+| Ver CPU, memoria y disco junto al radar | [**F8**](ask.md#verlo-en-pantalla) o `/cuotas equipos` | Sí, mientras ves el panel. Vuelve a las cuotas con **F8** o `/cuotas ver`. |
+
+Consultar una VM no la enciende. **Sin respuesta** no significa **apagada**: revisa la hora de la última medición.
+
+## Preparar o enviar trabajo
+
 | Quiero… | Empieza por | ¿Sale algo del PC? |
 |---|---|---|
-| Compilar o usar un agente en mi máquina, hablando | [Pídelo en el chat](ask.md): «compila en la nube», «lanza a Claude en la nube para…» | Sí: los commits que muestra la tarjeta, después de tu «sí» |
-| Ver si mis equipos están encendidos, qué tienen y cuánto usan | [**F8**](ask.md#verlo-en-pantalla), en el sitio de las cuotas, o [`/nube`](ask.md#cómo-está-la-máquina) | No: solo consulta la máquina por SSH y, si es de Google, `gcloud` |
+| Compilar o usar un agente en mi máquina, hablando | [Pídelo en el chat](ask.md#pedir-una-tarea): «compila en la nube», «lanza a Claude en la nube para…» | Preparar la tarjeta consulta la máquina. Los commits se envían después de tu «sí». |
+| Elegir agente, modelo y destino en pantalla | [**Máquina virtual**](launch-location.md) en el selector de inicio | Sí, al autorizar el envío. **Enter sigue** no equivale a **Enter lanza**. Los cambios sin commit se quedan en el PC. |
 | Ver trabajos y recuperar una descarga | `/compilar` o `/compilar buscar <SHA>`, después `/compilar ver <id>` | No, hasta consultar o recoger |
 | Probar un commit en Windows y Linux | `/compilar full <SHA> en github` | No al proponer. Confirmar usa GitHub y consume cuota |
 | Preparar una VM de Google o de otro proveedor | `/equipos instalador`: [un archivo y una línea](vm-installer.md) | No al crear el archivo. Pegar la línea consulta la máquina por SSH |
@@ -13,7 +25,7 @@
 | Comparar equipos y tiempos | [`/compilar destinos`](placement.md) y [`/compilar recursos [id]`](measurements.md) | No |
 | Encargar una tarea a Codex, Claude, Antigravity o Gentle Shell | [`/llevar`](continuity.md) | `comprobar` consulta el nodo sin el resumen; `confirmar` envía el encargo a la cuenta elegida |
 | Revisar lo sucedido mientras no estaba | [`/ausencia informe`](briefing.md) y [`/ausencia avisos`](notices.md) | No; muestran lo último que conoce tu PC |
-| Un equipo no responde | [Pérdida de contacto](lost-contact.md) y `/equipos baja <alias>` | No. Declarar la pérdida no detiene el trabajo ni libera la reserva |
+| Un equipo no responde | [Recuperar el contacto](lost-contact.md) sin duplicar el trabajo | Actualizar el intento consulta la máquina. Declarar la pérdida es local y no detiene el trabajo ni libera la reserva. |
 | Revisar una VM o simular costes | [`/gasto`](spending.md) | No; no consulta al proveedor y **no apaga la VM** |
 
 Las órdenes con `/` no pasan por el modelo. Selecciona la sesión de tu proyecto. Si no hay una, indica la raíz absoluta, por ejemplo `/compilar @"C:\Proyectos\Mi aplicación" full`. En los ejemplos, sustituye los campos entre `< >`; no pegues tokens, claves privadas ni conversaciones. [Referencia de órdenes](chat.md).

@@ -108,7 +108,9 @@ Por ejemplo, «deja un agente con el menú» no dibuja ningún plan. Si añades 
 
 ## Compute: trabajo fuera del PC
 
-Para usar tu máquina, [pídelo en el chat](compute/ask.md): «compila en la nube». Estas órdenes hacen cada paso por separado y no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
+**Para consultar sin enviar trabajo:** `/equipos` lee el registro local, `/nube` consulta las VM y **F8** muestra [el uso de los equipos junto al radar](compute/ask.md#verlo-en-pantalla). Que una máquina no responda no significa que esté apagada.
+
+Para usar tu máquina, [pídelo en el chat](compute/ask.md#pedir-una-tarea): «compila en la nube». Estas órdenes hacen cada paso por separado y no pasan por el modelo. Empieza por el [manual de Compute](compute/README.md). Una propuesta no inicia el trabajo. Para confirmar, usa la línea exacta de la tarjeta después de revisar proyecto, destino y límites. **Nunca pegues claves privadas ni tokens.**
 
 | Orden | Ejemplo | Qué hace |
 |---|---|---|
@@ -213,6 +215,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 ## Sintaxis, alias y errores comunes
 
 - `/usage` es el mismo informe que `/cost`; el atajo `:` es un prefijo alternativo para entrar al modo comando, no un comando distinto.
+- Para consultar tus VM escribe **`/nube`**. Si escribes `/maquinas` o `/vms`, «¿Querías /nube?» es una sugerencia, no una consulta ejecutada.
 - `/cuotas` acepta los verbos equivalentes indicados en su fila; `/key kimi` también admite el nombre de motor `moonshot` según la ayuda del motor. Usa los valores que presenta el selector para evitar nombres no reconocidos.
 - La lista filtrada usa prefijos; una coincidencia parcial con varias opciones no ejecuta la primera por sorpresa: selecciona y confirma la fila que quieres.
 - Si recibes «Comando desconocido», revisa que la orden vaya al inicio de una línea y que escribiste el nombre completo. Para comandos de agente, incluye todos los argumentos obligatorios y un identificador de sesión o misión válido.
