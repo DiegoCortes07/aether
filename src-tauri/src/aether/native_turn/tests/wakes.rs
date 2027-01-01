@@ -160,6 +160,56 @@ fn native_operation_retries_on_its_own_turn_but_waits_for_a_new_exact_approval()
     rests(&r, "a receipt cannot be replayed");
 }
 
+/// Antigravity can end its turn with a call of its own halfway. Nobody reads that answer: the end of the command it waits
+/// for comes back by itself, and the chat is not held until then.
+#[test]
+fn a_command_whose_turn_is_over_before_its_call_answers_comes_back_by_itself() {
+    struct Leaves { folder: PathBuf, left: Arc<OnceLock<Instant>> }
+    impl NativeRunner for Leaves {
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let (mut mcp, started) = (Mcp::open(&req.mcp_config), self.folder.join("empezo.txt"));
+            let command = if cfg!(windows) { "Set-Content empezo.txt si; while (!(Test-Path ya.txt)) { Start-Sleep -Milliseconds 50 }; echo listo" }
+                else { "echo si > empezo.txt; until [ -e ya.txt ]; do sleep 0.05; done; echo listo" };
+            let call = json!({"name": "run_operation", "arguments": {"folder": self.folder, "command": command}});
+            std::thread::spawn(move || mcp.rpc("tools/call", call));
+            until("the command never started", || started.exists());
+            let _ = self.left.set(Instant::now());
+            answer("Hay doce chats guardados.")
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _: &crate::aether::native_turn::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            self.run_native(req, cancel, on_text)
+        }
+    }
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !done() { assert!(began.elapsed() < Duration::from_secs(60), "{what}"); std::thread::sleep(Duration::from_millis(20)); }
+    }
+
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    r.aether.attach();
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    r.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    let (place, left) = (crate::aether::dispatch::worktree_tests::temp_repo(), Arc::new(OnceLock::new()));
+    r.memory.aether_add_root(&place.root.to_string_lossy(), 1).unwrap();
+    r.aether.set_edits_enabled(true).unwrap();
+    r.aether.processes.wait_at_most(Duration::from_secs(60));
+    let console = r.aether.console_events();
+    let runner: Arc<dyn NativeRunner> = Arc::new(Leaves { folder: place.repo.clone(), left: left.clone() });
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+
+    r.aether.say("Ejecuta las dos consultas de diagnóstico").unwrap();
+    assert!(left.get().unwrap().elapsed() < Duration::from_secs(30), "the chat waited for a call that nobody reads");
+    assert!(r.aether.comes_back() && !r.aether.wake_due());
+    std::fs::write(place.repo.join("ya.txt"), "").unwrap();
+    until("its end was lost", || r.aether.wake_due());
+    let told = console.try_iter().filter(|event| matches!(event, ConsoleMessage::BackgroundSay(text) if text.starts_with("p1 · ") && text.contains(" · terminó bien en "))).count();
+    assert_eq!(told, 1);
+}
+
 /// `chat` whose user lets projects be created without a card. The script gets the folder they go in.
 fn autonomous(script: impl Fn(usize, &mut Mcp, &str) + Send + Sync + 'static) -> (Rig, Arc<super::ask_user::Chat>) {
     let place = Arc::new(OnceLock::<String>::new());

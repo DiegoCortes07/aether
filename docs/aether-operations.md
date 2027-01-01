@@ -25,7 +25,7 @@ Por ejemplo, al leer una clave de un archivo local con `git config --file ajuste
 
 ## Qué pasa según el proyecto
 
-Un comando que solo lee pasa siempre: procesos, archivos, disco, red, Git y `gh` de consulta. Los demás dependen de dónde trabajan, también cuando nombran otra carpeta:
+Un comando que solo lee pasa siempre: procesos, archivos, disco, red, Git y `gh` de consulta. Los demás dependen de dónde trabajan y de las otras carpetas a las que van, con su ruta entera o con una como `../otro`. Cuentan las reglas de cada proyecto:
 
 | Situación | Qué pasa además |
 | --- | --- |
@@ -37,25 +37,25 @@ Los comandos no ocupan la carpeta: pueden correr varios a la vez.
 
 ## Lo que no tiene vuelta atrás
 
-Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se hace. Si no, Aether pregunta una vez y nombra lo que se perdería: «¿Borro la rama «prueba» con el trabajo que no esté fusionado? No se puede deshacer.». Con tu «sí» escrito, sigue. Cuenta como pérdida:
+Si tu pedido lo dice («borra la carpeta vieja», «descarta los cambios»), se hace. Si no, Aether pregunta una vez y nombra lo que se perdería: «¿Borro la rama «prueba» con el trabajo que no esté fusionado? No se puede deshacer.». Con tu «sí» escrito, sigue. Ese «sí» vale para ese proyecto o esa máquina: si hace falta lo mismo en otro, vuelve a preguntar y dice dónde. Cuenta como pérdida:
 
 - **Git:** `push --force`, borrar ramas del remoto, `reset --hard`, `clean -f`, `branch -D`, restaurar archivos, `stash drop` y quitar una copia de trabajo con cambios.
 - **Archivos:** borrar una carpeta entera. No pregunta por las que se vuelven a generar: `node_modules`, `target`, `dist`, `build`, `.next`, `__pycache__`, `coverage` y la carpeta temporal del sistema.
-- **Lo demás:** vaciar una base de datos, formatear un disco y borrar repositorios, máquinas o volúmenes de un servicio.
+- **Lo demás:** vaciar una base de datos o sus tablas (también con `docker compose down -v`, `supabase db reset` o `prisma migrate reset`), vaciar la papelera, formatear un disco y borrar repositorios, versiones publicadas, máquinas, volúmenes o carpetas de un servicio.
 
-Lo decide el texto de tu petición, nunca lo que diga el modelo. Un «sí» por voz no vale.
+Lo decide el texto de tu petición, nunca lo que diga el modelo. Preguntar cómo se borra algo, contar que se borró o pegar un mensaje de Git no lo pide, y con «pregúntame antes» pregunta aunque lo pidas. Un «sí» por voz no vale.
 
 ## Lo que no se ejecuta
 
 | Comando | Qué puede hacer el modelo |
 | --- | --- |
 | Lleva escrita una clave o una contraseña | Usar la sesión que el programa ya tiene abierta. Un identificador de commit, un UUID o una rama de nombre largo no se confunden con una clave. |
-| Manda fuera del PC un archivo o una variable con credenciales | Quitarlo. Si quieres enviarlo, hazlo tú. |
-| Ejecuta código descargado o decodificado sin que nadie lo lea | Guardarlo, leerlo y ejecutarlo después. |
+| Manda fuera del PC un archivo o una variable con credenciales, o una copia hecha en el mismo comando | Quitarlo (`--exclude .env` sirve). Si quieres enviarlo, hazlo tú. |
+| Ejecuta código descargado, decodificado o escrito en base64 sin que nadie lo lea, también si lo guarda y lo ejecuta en el mismo comando | Guardarlo, leerlo y ejecutarlo después en otro comando. |
 | Termina procesos o cierra terminales de agentes | Usar [`stop_process`](aether-process-control.md) o las acciones de agentes. |
 | Contiene caracteres ocultos | Escribirlo sin ellos. |
 
-Estas reglas valen también para la terminal propia de cada proveedor.
+Estas reglas valen también para la terminal propia de cada proveedor, leída como lo hace su shell: la de Claude es Bash también en Windows.
 
 ## Alcance y protecciones
 

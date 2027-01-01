@@ -14,7 +14,7 @@ fn with(name: &str, value: serde_json::Value) -> serde_json::Value {
 fn plan(command: &str) -> Plan {
     Plan {
         folder: Some(PathBuf::from(if cfg!(windows) { r"C:\work\project" } else { "/work/project" })),
-        command: command.into(), purpose: String::new(), background: false, conversation: "local".into(),
+        command: command.into(), purpose: String::new(), background: false, conversation: "local".into(), shell: None,
     }
 }
 

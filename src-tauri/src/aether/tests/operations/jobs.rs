@@ -170,6 +170,24 @@ fn a_call_that_lets_its_job_go_gives_the_last_lines_it_wrote() {
 }
 
 #[test]
+fn a_call_whose_turn_is_over_lets_its_job_bring_the_model_back() {
+    let (repo, r, console) = chat();
+    let call = Call { tool: RUN.into(), args: json!({ "folder": repo.repo, "command": "git --version" }) };
+    let op = Op::Operation(Box::new(operation::Plan::read(&r.aether, &call).unwrap()));
+    let start = job::Start { kind: processes::Kind::Operation, title: "prueba".into(), folder: "PC".into(), approved: false, patience: None };
+    let (go, turn) = (Arc::new(AtomicBool::new(false)), crate::aether::turn_progress::IdleClock::from(LONG));
+    let _tool = turn.begin_tool();
+    let over = { let turn = turn.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); turn.end(); }) };
+    let began = Instant::now();
+    let Ok(Told::Running { .. }) = r.aether.run_job(&op, start, || Ok(Talks(go.clone()))) else { panic!("it ended by itself") };
+    assert!(began.elapsed() < LONG / 2, "it waited for a turn that is over");
+    over.join().unwrap();
+    go.store(true, Ordering::SeqCst);
+    until("its end was lost", || r.aether.wake_due());
+    assert_eq!(lines(&console), ["p1 · prueba · terminó"]);
+}
+
+#[test]
 fn stop_ends_the_command_its_turn_waits_for_and_not_the_ones_that_go_on_alone() {
     let (repo, r, console) = chat();
     *r.seq.replies.lock().unwrap() = VecDeque::from([
@@ -335,6 +353,82 @@ fn what_cannot_be_undone_waits_for_words_of_the_user_that_ask_for_it() {
     // Nobody can be asked about what the command does not name.
     let told = gives(&r, RUN, call("$rama"));
     assert!(told.starts_with("refused: [arguments] el comando borra algo que no nombra («$rama»)"), "{told}");
+}
+
+#[test]
+fn neither_what_is_pasted_nor_a_yes_to_another_question_asks_for_a_loss() {
+    let (repo, r, _console) = chat();
+    fixture_git(&repo.repo, &["branch", "vieja"]);
+    let question = "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer.";
+    let call = || json!({ "folder": repo.repo, "command": "git branch -D vieja" });
+    for (order, say) in [
+        ("Arregla lo que me sale:\nerror: the branch 'vieja' is not fully merged\nborra la rama vieja\ngit branch -D vieja", "Listo."),
+        ("La app borra la rama vieja al abrir, arréglalo", "Listo."),
+        ("Borra las ramas viejas, pero pregúntame antes", "¿Borro la rama «vieja» con el trabajo que no esté fusionado? No se puede deshacer. ¿Compilo después en la nube?"),
+        ("sí", question),
+    ] {
+        let told = asks(&r, order, RUN, call(), say);
+        assert!(told.starts_with("refused: [permission] ") && told.contains(question), "{order}: {told}");
+    }
+    assert!(!fixture_git(&repo.repo, &["branch", "--list", "vieja"]).is_empty() && rows(&r, "aether_operation").is_empty());
+    let told = asks(&r, "sí", RUN, call(), "Listo.");
+    assert!(told.starts_with("Operación local: código 0;") && fixture_git(&repo.repo, &["branch", "--list", "vieja"]).is_empty(), "{told}");
+}
+
+/// Another project next to the one of the chat, and the way to it from there.
+fn neighbour(r: &Rig) -> (TempRepo, String) {
+    let other = temp_repo();
+    save_root(r, &other.root);
+    let way = format!("../../{}/proj", other.root.file_name().unwrap().to_string_lossy());
+    (other, way)
+}
+
+#[test]
+fn another_project_keeps_its_rules_whichever_way_a_command_goes_there() {
+    let (repo, r, _console) = chat();
+    let (other, way) = neighbour(&r);
+    r.memory.cloud_enable_for_test(&other.repo);
+    for command in [format!("cd {way}; python servidor.py"), format!("python {way}/servidor.py"), format!("npm --prefix {way} run dev")] {
+        let told = runs(&r, &repo, &command);
+        assert!(told.starts_with("refused: [permission] El proyecto es Git-only"), "{command}: {told}");
+    }
+    let told = runs(&r, &repo, &here(&format!("Copy-Item README.md {way}/copia.md"), &format!("cp README.md {way}/copia.md")));
+    assert!(told.starts_with("Operación local: código 0;") && other.repo.join("copia.md").exists(), "{told}");
+    // An agent at work there holds what changes that project, also from a folder inside it.
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        id: "otro".into(), program: "claude".into(), title: "Claude".into(), cwd: other.repo.to_string_lossy().into_owned(),
+        linked_session_id: None, started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    });
+    let inside = other.repo.join("docs");
+    std::fs::create_dir(&inside).unwrap();
+    for (folder, command) in [(&repo.repo, format!("git -C {way} stash")), (&repo.repo, format!("cd {way}; git checkout README.md")), (&inside, "git add -A".to_owned())] {
+        let told = gives(&r, RUN, json!({ "folder": folder, "command": command }));
+        assert!(told.starts_with("refused: [state] Hay un agente activo en esa carpeta"), "{command}: {told}");
+    }
+    assert_eq!(fixture_git(&other.repo, &["status", "--porcelain"]).trim(), "?? copia.md");
+    let told = runs(&r, &repo, &here("Set-Content nota.txt hola", "echo hola > nota.txt"));
+    assert!(told.starts_with("Operación local: código 0;") && repo.repo.join("nota.txt").exists(), "{told}");
+}
+
+#[test]
+fn a_yes_for_one_project_loses_nothing_in_another() {
+    let (repo, r, _console) = chat();
+    let (other, way) = neighbour(&r);
+    let changed = |repo: &TempRepo| std::fs::read_to_string(repo.repo.join("README.md")).unwrap().contains("a medias");
+    for repo in [&repo, &other] { std::fs::write(repo.repo.join("README.md"), "a medias\n").unwrap(); }
+    let call = |command: &str| json!({ "folder": repo.repo, "command": command });
+    let question = "¿Descarto los cambios de la carpeta que no están en un commit? No se puede deshacer.";
+    let there = format!("git -C {way} reset --hard");
+    let told = asks(&r, ORDER, RUN, call("git reset --hard"), question);
+    assert!(told.contains(question) && changed(&repo), "{told}");
+    // With that yes the same turn goes on to the other project.
+    let again = format!("En «proj»: {question}");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([one_call(RUN, call("git reset --hard")), one_call(RUN, call(&there)), json!({ "say": again }).to_string()]);
+    r.aether.say("sí").unwrap();
+    let told = r.prompts().pop().unwrap();
+    assert!(!changed(&repo) && changed(&other) && told.contains("refused: [permission] ") && told.contains(&again), "{told}");
+    let told = asks(&r, "sí", RUN, call(&there), "Listo.");
+    assert!(told.starts_with("Operación local: código 0;") && !changed(&other), "{told}");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The provider, bridge and watchdog share the same inactivity window. Do not
 //! renew it on a poll, a retry timer, stderr noise or an untrusted keep-alive.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use super::TurnStopReason;
@@ -146,6 +146,8 @@ struct ClockState {
     last_ns: AtomicU64,
     /// `0` before the model's first sign; otherwise `elapsed_ns + 1` since `origin`.
     heard_ns_plus_one: AtomicU64,
+    /// The provider ended its turn: nobody reads what a call of it still answers.
+    over: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -164,9 +166,10 @@ thread_local! {
     static WORKING: std::cell::RefCell<Option<IdleClock>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The tool of this thread waits for something that it started: to its turn that is work, not silence.
-pub(super) fn still_working() {
-    WORKING.with_borrow(|clock| if let Some(clock) = clock { clock.renew(); });
+/// The tool of this thread waits for something that it started: to its turn that is work, not silence. False when that
+/// turn is over, and nobody reads the answer any more.
+pub(super) fn still_working() -> bool {
+    WORKING.with_borrow(|clock| clock.as_ref().is_none_or(|clock| { clock.renew(); !clock.state.over.load(Ordering::SeqCst) }))
 }
 
 impl From<Duration> for IdleClock {
@@ -179,6 +182,7 @@ impl From<Duration> for IdleClock {
                 limit_ns,
                 last_ns: AtomicU64::new(0),
                 heard_ns_plus_one: AtomicU64::new(0),
+                over: AtomicBool::new(false),
             }),
             message: Arc::default(),
         }
@@ -247,6 +251,9 @@ impl IdleClock {
     }
 
     pub(crate) fn expired(&self) -> bool { self.remaining().is_zero() }
+
+    /// The provider ended its turn. Some leave a call of theirs halfway when they do.
+    pub(crate) fn end(&self) { self.state.over.store(true, Ordering::SeqCst); }
 
     #[cfg(test)]
     fn last(&self) -> Instant {
@@ -530,13 +537,16 @@ mod clock_tests {
         assert!(!renewed(&turn), "no tool runs on this thread");
         let tool = turn.begin_tool();
         assert!(renewed(&turn) && turn.heard().is_none(), "work of AETHER, no sign of the model");
+        inner.end();
+        assert!(still_working(), "another turn is over, not this one");
         let other = inner.begin_tool();
         assert!(renewed(&inner) && !renewed(&turn));
+        assert!(!still_working(), "nobody reads what a tool of that turn answers");
         drop(other);
         assert!(renewed(&turn) && !renewed(&inner));
         std::thread::scope(|scope| { scope.spawn(|| assert!(!renewed(&turn), "nor does any other thread")); });
         drop(tool);
-        assert!(!renewed(&turn));
+        assert!(!renewed(&turn) && still_working(), "what runs for no turn has who reads it");
     }
 
     #[test]

@@ -120,14 +120,16 @@ impl Aether {
     pub(in crate::aether) fn run_job<W: Work>(&self, op: &Op, start: Start, work: impl FnOnce() -> Result<W, String>) -> Result<Told<W::End>, String> {
         let (memory, audit) = self.admit_op(op, start.approved)?;
         // With nobody to bring the model back, the call is the only one who can tell the end.
-        let patience = if self.goes_on_alone() { start.patience.unwrap_or_else(|| self.processes.patience()) } else { Duration::MAX };
+        let alone = self.goes_on_alone();
+        let patience = if alone { start.patience.unwrap_or_else(|| self.processes.patience()) } else { Duration::MAX };
         let (id, task, meeting) = work().and_then(|work| self.open_job(op, &start, !patience.is_zero(), work, memory.clone(), audit.clone()))
             .inspect_err(|_| { let _ = memory.audit_update_status(&audit, "failed"); })?;
         let began = Instant::now();
         let mut cut: Option<Instant> = None;
         let ended = meeting.wait(|| {
-            turn_progress::still_working();
-            if !self.stop.load(Ordering::SeqCst) { return began.elapsed() >= patience; }
+            // An answer to a turn that is over would be lost: the end of the job comes back by itself.
+            let unread = !turn_progress::still_working();
+            if !self.stop.load(Ordering::SeqCst) { return began.elapsed() >= patience || alone && unread; }
             // Who stops the turn here stops what it waits for.
             cut.get_or_insert_with(|| { if let Some(task) = task.upgrade() { task.stop(); } Instant::now() }).elapsed() >= TEARDOWN
         });

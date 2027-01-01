@@ -4,7 +4,7 @@
 use super::{activity::{Outcome as State, Trace}, cloud_policy, edit, protocol, questionnaire, refusal::Because, workspace::Runner, Aether, Call, ConfirmPart};
 use crate::assistant::{clean, policy, run_text};
 use crate::verify::exec::{self, Outcome, Spec};
-use line::Line;
+use line::{Line, Shell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ pub(super) const TOOL: &str = "run_operation";
 
 /// Ending a process and closing a terminal of Aether's have tools of their own. This is not a sandbox for arbitrary shell
 /// code.
-pub(super) fn terminal_control(command: &str) -> bool { Line::read(command).ends_processes() }
+pub(super) fn terminal_control(command: &str) -> bool { Line::read(command, None).ends_processes() }
 
 const MAX_COMMAND_CHARS: usize = 8_192;
 const MAX_FOLDER_CHARS: usize = 4_096;
@@ -39,6 +39,8 @@ pub(super) struct Plan {
     purpose: String,
     background: bool,
     conversation: String,
+    /// The shell of the terminal where a provider runs it, when it is one of its own and known.
+    shell: Option<Shell>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,15 +101,20 @@ impl Request {
         }
         // A written high-risk approval is never an override for these.
         if policy::poses_as_radar(&command) { return Err(Because::Safety.says("el comando lleva la marca de una sesión interna de Radar, que esconde a quien la tiene. Quítala")); }
-        let line = Line::read(&command);
-        if guard::runs_unseen_code(&line) {
-            return Err(Because::Safety.says("ejecutaría sin revisar código descargado o decodificado. Guárdalo en un archivo, léelo y después ejecútalo"));
-        }
-        if let Some(credential) = guard::credential_sent(&line) {
-            return Err(Because::Safety.says(&format!("mandaría «{}» fuera de este PC, y es una credencial. Quítala del comando; si el usuario quiere enviarla, que lo haga él", clean(&credential, 80))));
-        }
+        guarded(&Line::read(&command, None))?;
         Ok(Self { folder, command, purpose, background })
     }
+}
+
+/// What nobody may run, whoever asks.
+fn guarded(line: &Line) -> Result<(), String> {
+    if guard::runs_unseen_code(line) {
+        return Err(Because::Safety.says("ejecutaría código descargado o codificado que nadie ha leído. Escríbelo a la vista, o guárdalo en un archivo, léelo y ejecútalo después en otro comando"));
+    }
+    if let Some(credential) = guard::credential_sent(line) {
+        return Err(Because::Safety.says(&format!("mandaría «{}» fuera de este PC, y es una credencial. Quítala del comando; si el usuario quiere enviarla, que lo haga él", clean(&credential, 80))));
+    }
+    Ok(())
 }
 
 /// Bidi overrides, isolates, zero-width formatting and all controls can make an approval card lie.
@@ -124,24 +131,32 @@ fn validate_text(value: &str, max: usize, field: &str) -> Result<(), String> {
 impl Plan {
     /// The command as it was written and where, with what nobody may run already refused. Nothing says yet that it may run
     /// now: `check` does.
-    pub(super) fn read(chat: &Aether, call: &Call) -> Result<Self, String> {
+    pub(super) fn read(chat: &Aether, call: &Call) -> Result<Self, String> { Self::written_for(None, chat, call) }
+
+    fn written_for(shell: Option<Shell>, chat: &Aether, call: &Call) -> Result<Self, String> {
         if call.tool != TOOL { return Err(Because::Arguments.says("herramienta incorrecta")); }
         let direct = chat.direct_chat();
         let request = Request::parse(&call.args, direct)?;
+        if shell.is_some() { guarded(&Line::read(&request.command, shell))?; }
         let folder = if request.folder.trim().is_empty() { None } else {
             Some(checked_folder(chat, &request.folder).map_err(|why| Because::Access.says(&if direct {
                 format!("{}. Para trabajar en otra carpeta usa add_root; para algo del PC, deja «folder» fuera", why.trim_end_matches('.'))
             } else { why }))?)
         };
         let conversation = chat.conversation_key().ok_or_else(|| Because::State.says("no hay una conversación guardada para autorizar esta operación"))?;
-        Ok(Self { folder, command: request.command, purpose: request.purpose, background: request.background, conversation })
+        Ok(Self { folder, command: request.command, purpose: request.purpose, background: request.background, conversation, shell })
     }
 
-    pub(super) fn prepare(chat: &Aether, call: &Call) -> Result<Self, String> {
-        let plan = Self::read(chat, call)?;
+    pub(super) fn prepare(chat: &Aether, call: &Call) -> Result<Self, String> { Self::prepare_in("", chat, call) }
+
+    /// The same for what a provider runs in a `terminal` of its own, read the way the shell of that one does.
+    pub(super) fn prepare_in(terminal: &str, chat: &Aether, call: &Call) -> Result<Self, String> {
+        let plan = Self::written_for(Shell::of(terminal), chat, call)?;
         plan.permitted(chat)?;
         Ok(plan)
     }
+
+    fn line(&self) -> Line { Line::read(&self.command, self.shell) }
 
     /// Exact, argument-closed diagnostics: no user-defined aliases, files, hooks,
     /// command composition or data supplied by a model. An unknown command is not
@@ -203,7 +218,7 @@ impl Plan {
             && self.command.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-/=:^".contains(&b))) {
             return None;
         }
-        let (sub, args) = Line::read(&self.command).git_alone()?;
+        let (sub, args) = self.line().git_alone()?;
         super::git_tools::read_only_args(&sub, &args).ok().map(Diagnostic::Git)
     }
 
@@ -239,14 +254,14 @@ impl Plan {
         if !chat.requested_action() {
             return Err(Because::Permission.says("Nadie ha pedido esto en el chat, o lo que lo pedía ya se cerró. Cuéntale qué harías y pregúntaselo en una frase: con su «sí» se hace."));
         }
-        let line = Line::read(&self.command);
+        let line = self.line();
         if line.ends_processes() {
             return Err(Because::Safety.says("Usa stop_agent para cerrar terminales y stop_process para detener un trabajo del chat (id) o un programa del PC (pid y name)."));
         }
         if line.only_looks() { return Ok(()); }
-        // Where it works, and the projects of what else it names.
-        let reached = |changed: bool| self.folder.iter().cloned()
-            .chain(line.places(changed).into_iter().filter_map(|place| project_of(Path::new(&place)))).collect::<BTreeSet<_>>();
+        // Where it works with its project, and the projects of what else it names, also from there.
+        let reached = |changed: bool| self.folder.iter().cloned().chain(self.folder.as_deref().and_then(project_of))
+            .chain(line.places(changed, self.project()).iter().filter_map(|place| project_of(&line::plain(Path::new(place))))).collect::<BTreeSet<_>>();
         let changed = reached(true);
         if !chat.turn_edits_frozen() || !chat.edits_enabled() || !changed.iter().all(|folder| chat.project_edits_enabled(folder)) {
             return Err(Because::Permission.says(&format!("{}. Mientras, pasan los comandos que solo leen.", edit::Reason::SwitchOff.message())));
@@ -269,22 +284,23 @@ impl Plan {
 
     /// What cannot be undone runs when the user's own words asked for it, or after one yes to its question.
     fn agreed_to_lose(&self, chat: &Aether, line: &Line) -> Result<(), String> {
-        let exists = |name: &str| match &self.folder { Some(folder) => folder.join(name).exists(), None => Path::new(name).is_absolute() && Path::new(name).exists() };
-        let losses = loss::of(line, &exists);
+        let from = |path: &Path| Some(line::plain(&self.project().join(path))).filter(|path| path.is_absolute());
+        let project = |at: &Path| from(at).map(|at| project_of(&at).unwrap_or(at)).map(|at| super::workspace::real_path(&at).unwrap_or(at)).map_or_else(String::new, |at| at.to_string_lossy().into_owned());
+        let losses = loss::of(line, &|path| from(path).is_some_and(|path| path.exists()), &project);
         if losses.is_empty() { return Ok(()); }
         // What they pasted or quoted asks for nothing of this.
         let order = chat.orders.only_typed(&chat.requested_words().unwrap_or_default());
         let (own, decided) = (questionnaire::asked_for(&order), questionnaire::decided(&order));
-        let left = losses.into_iter().filter(|loss| !loss.asked(own)
+        let left = losses.into_iter().filter(|loss| !loss.asked(unpasted(own))
             && !decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))).collect::<Vec<_>>();
-        if let Some(loss) = left.iter().find(|loss| loss.hidden()) {
-            let shown = if loss.target.is_empty() { String::new() } else { format!(" («{}»)", clean(&loss.target, 80)) };
-            return Err(Because::Arguments.says(&format!("el comando borra algo que no nombra{shown}: escribe ahí su ruta, sin variables ni listas, para poder preguntárselo al usuario")));
+        if let Some(hidden) = left.iter().find_map(|loss| loss.hidden()) {
+            let shown = if hidden.is_empty() { String::new() } else { format!(" («{}»)", clean(hidden, 80)) };
+            return Err(Because::Arguments.says(&format!("el comando borra algo que no nombra{shown}: escribe ahí su nombre o su ruta, sin variables ni listas, para poder preguntárselo al usuario")));
         }
         let chat_id = chat.waits.chat_id(chat.conversation_key().as_ref());
-        let open = chat.processes.asked(|asked| asked.open(chat_id, own, left));
+        let (open, elsewhere) = chat.processes.asked(|asked| { let open = asked.open(chat_id, own, left); let elsewhere = asked.elsewhere(&open); (open, elsewhere) });
         if open.is_empty() { return Ok(()); }
-        Err(Because::Permission.says(&format!("No tiene vuelta atrás y el encargo no lo pide. Pregúntaselo al usuario con estas palabras: {} Con su «sí», repite el mismo comando.", loss::questions(&open))))
+        Err(Because::Permission.says(&format!("No tiene vuelta atrás y el encargo no lo pide. Pregúntaselo al usuario con estas palabras: {} Con su «sí», repite el mismo comando.", loss::questions(&open, elsewhere))))
     }
 
     pub(super) fn summary(&self) -> String {
@@ -377,11 +393,14 @@ impl Aether {
         let asked = since().find(|text| text.contains('?')).or_else(|| since().next()).unwrap_or_default();
         let plain = matches!(protocol::parse_answer(said), protocol::Answer::Yes);
         let decided = questionnaire::decided(request);
-        self.processes.asked(|losses| losses.answered(questionnaire::asked_for(request), |loss| loss.asked(said)
+        self.processes.asked(|losses| losses.answered(questionnaire::asked_for(request), |loss| loss.asked(unpasted(said))
             || loss.named_in(asked) && (plain || loss.agreed(said))
             || decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))));
     }
 }
+
+/// What the user says in `text`, without what they pasted with it: an error of Git names the command that loses the work.
+fn unpasted(text: &str) -> &str { super::backlog::instruction(text).unwrap_or_default() }
 
 /// The checkout that holds `place`; without one, `place` itself when it is a folder.
 fn project_of(place: &Path) -> Option<PathBuf> {

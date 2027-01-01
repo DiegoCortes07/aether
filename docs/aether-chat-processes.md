@@ -47,7 +47,7 @@ Solo hay una compilación u operación de Git de fondo por repositorio a la vez.
 
 ## Comandos y comprobaciones
 
-Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comprobar-la-edición) que termina en menos de **20 segundos** le da al modelo su resultado en el mismo turno. Si tarda más, queda en la lista como `operación` o `comprobación`, puedes seguir conversando y [el modelo vuelve solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando acaba. Nunca recibe el resultado dos veces.
+Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comprobar-la-edición) que termina en menos de **20 segundos** le da al modelo su resultado en el mismo turno. Si tarda más, queda en la lista como `operación` o `comprobación`, puedes seguir conversando y [el modelo vuelve solo](#cuando-algo-termina-el-modelo-sigue-solo) cuando acaba. Nunca recibe el resultado dos veces, ni lo pierde si su turno terminó antes que la llamada.
 
 - **Ctrl+X** mientras el modelo espera detiene el comando. Después solo corta el turno: para detenerlo, `/kill p1`.
 - **Tiempo máximo:** 30 minutos para un comando, 10 para una comprobación y lo que declare el proyecto en sus propios pasos.
