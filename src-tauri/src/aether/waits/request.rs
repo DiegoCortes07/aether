@@ -61,25 +61,49 @@ const WORK: &str = "agente agentes integracion integraciones servidor servidores
     tarea tareas trabajo trabajos push publicacion subida despliegue deploy merge fusion prueba pruebas test tests lanzamiento ejecucion comando comandos \
     encargo encargos orden ordenes job jobs vm nube maquina descarga instalacion operacion entrega";
 /// Against what goes on whatever comes after them.
-const HALT: &str = "cancela cancelar cancelalo cancelala cancelalos cancelalas cancele canceles cancelen deten detente detener detenerlo detenlo detenla detenlos \
-    detenlas detenga detengas aborta abortar abortalo abortala frena frenar frenalo frenala aguanta suspende suspendelo suspendela interrumpe interrumpelo \
-    olvida olvidar olvidalo olvidala olvidalos olvidalas olvidate olvides olvidemos paralo parala paralos paralas parale parar pararlo pararla pare pares \
-    stop cancel abort halt forget nevermind";
+const HALT: &str = "cancela cancelar cancelalo cancelala cancelalos cancelalas cancele canceles cancelen cancelas cancelamos cancelemos deten detente detener \
+    detenerlo detenerla detenerlos detenerlas detenlo detenla detenlos detenlas detenga detengas detengan detienes detenemos detengamos aborta abortar abortalo \
+    abortala abortas frena frenar frenalo frenala frenas aguanta suspende suspendelo suspendela interrumpe interrumpelo olvida olvidar olvidalo olvidala olvidalos \
+    olvidalas olvidate olvidas olvides olvidemos paralo parala paralos paralas parale parar pararlo pararla pararlos pararlas pare pares paren paras paramos paremos \
+    pausar pausalo pausala stop cancel abort halt pause forget nevermind";
+/// Of those, what nobody says of how something is: «el botón cancela» tells it, «cancélalo» orders it.
+const HALT_IT: &str = "cancelalo cancelala cancelalos cancelalas detente detenlo detenla detenlos detenlas abortalo abortala frenalo frenala paralo parala paralos \
+    paralas olvidalo olvidala olvidalos olvidalas olvidate dejalo dejala";
 /// What a «para» or an «espera» may be followed by and still mean «stop».
 const HOLD: &[&str] = &["", "ya", "ahora", "ahora mismo", "todo", "todo eso", "todo ya", "eso", "esto", "aqui", "ahi", "un momento", "un momentito",
-    "un segundo", "un rato", "un poco", "tantito", "por favor", "porfa", "bro", "por ahora", "de inmediato", "no", "now", "everything", "that", "it",
-    "a moment", "a second", "please"];
+    "un segundo", "un rato", "un poco", "tantito", "por favor", "porfa", "bro", "por ahora", "de inmediato", "inmediatamente", "enseguida", "de una vez",
+    "del todo", "por completo", "hasta aqui", "no", "now", "everything", "that", "it", "a moment", "a second", "please"];
+/// After one of these «para» may still stop: «ok para», «dale para». After another yes it says for what: «listo para la integración».
+const CALLS: &str = "si dale ok okay okey oki vale claro hola gracias venga";
 /// What the user forbids with «no …», said of the work itself.
 const ACTS: &str = "sigas continues prosigas hagas integres fusiones mergees mezcles lances compiles publiques subas pushees empujes despliegues envies mandes \
-    ejecutes corras empieces comiences inicies arranques avances procedas instales borres elimines toques programes crees quiero necesito";
+    ejecutes corras empieces comiences inicies arranques avances procedas instales borres elimines toques programes crees quiero necesito \
+    seguir continuar hacerlo hacerla integrar integrarla integrarlas integrarlo integrarlos fusionar fusionarla fusionarlas mergear mezclar";
 const ACTS_ENGLISH: &str = "do go continue proceed merge integrate build push publish launch start run deploy send";
+/// Of those, what brings a branch in, which a schedule does by itself.
+const INTEGRATES: &str = "integres fusiones mergees mezcles integrar integrarla integrarlas integrarlo integrarlos fusionar fusionarla fusionarlas mergear mezclar";
+/// The steps that take something out of this PC, which nothing that waits does by itself, and the other ones with a name.
+const PUBLISHES: &str = "publiques publicar subas subir pushees pushear empujes empujar despliegues desplegar push deploy despliegue publicacion";
+const STEPS: &str = "compiles compilar compilacion build lances lanzar ejecutes ejecutar corras correr instales instalar borres borrar elimines eliminar crees crear";
 /// After «ya no» it tells how something is: nobody asks to stop.
 const STATES: &str = "falla fallan da dan sale salen hay aparece aparecen pasa esta estan es son tiene tengo funciona carga arranca marca muestra responde se";
-/// Said after something else, only these stop it: «la rama está mal, cancélala».
+/// Unless one of these comes next: «ya no es necesario», «ya no tiene sentido», «ya no hay que hacerlo».
+const UNNEEDED: &str = "necesario necesaria necesarios necesarias sentido caso que necesidad necesita necesitan requiere ocupa quiere buena urgente importante tiempo";
+/// Said after an order, only these stop what goes on: «integra alfa, no hagas push» is how.
 const STOPS_LATER: &[&str] = &["cancela", "cancelalo", "cancelala", "cancelalos", "cancelalas", "cancela todo", "cancela eso", "cancela ya", "detente", "detente ya",
     "detenlo", "detenla", "detenlos", "detenlas", "deten todo", "deten eso", "para ya", "para todo", "para eso", "paralo", "parala", "paralos", "paralas", "olvidalo",
     "olvidala", "olvida eso", "no sigas", "no sigas con eso", "no lo hagas", "no la hagas", "ya no", "ya no lo hagas", "mejor no", "stop", "stop it", "cancel it",
     "cancel that", "cancel everything", "forget it", "never mind"];
+/// What goes with the words that stop and says nothing else (`says_no_more`).
+const AROUND: &str = "no ya mejor es hay se tiene hace hacen falta nada todavia aun hoy manana luego despues aqui ahi al yo avise diga confirme mi aviso \
+    confirmacion respuesta momento momentito segundo rato poco minuto un una rama ramas que para pausa alto espera esperate espere deja dejalo dejala dejamos \
+    dejemos basta wait leave never mind everything don't dont not now";
+/// A wish of theirs, which may bring what stops as an infinitive: «quiero parar», «prefiero que no integres».
+const WISHES: [&[&str]; 11] = [&["quiero"], &["quisiera"], &["necesito"], &["vamos", "a"], &["tenemos", "que"], &["debemos"], &["me", "gustaria"],
+    &["prefiero", "que"], &["prefiero"], &["preferiria", "que"], &["preferiria"]];
+/// What may go before a «no», a «mejor» or a «ya»: «todavía no la integres», «creo que ya no hace falta».
+const HEDGES: [&[&str]; 9] = [&["todavia"], &["aun"], &["hoy"], &["de", "momento"], &["el", "momento"], &["al", "final"], &["creo", "que"],
+    &["la", "verdad"], &["en", "realidad"]];
 /// Longer than this, a message says what it wants by itself.
 const SHORT: usize = 12;
 /// The same for one that only follows a question of AETHER's.
@@ -94,7 +118,18 @@ fn plain(text: &str) -> String {
     fold(&plain)
 }
 
-fn words(text: &str) -> Vec<&str> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).collect() }
+/// The words of `text`. «Nooo» and «paraaa» are the same ones, said louder.
+fn words(text: &str) -> Vec<&str> {
+    fn once(word: &str) -> &str {
+        let Some(last) = word.chars().last().filter(|last| "aeiou".contains(*last)) else { return word };
+        let end = word.trim_end_matches(last).len() + 1;
+        if word.len() > end + 1 || word == "noo" { &word[..end] } else { word }
+    }
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(once).collect()
+}
+
+/// How many words go before the verb they belong to: «lo», «me lo».
+fn pronouns(words: &[&str]) -> usize { words.iter().take_while(|word| has("lo la los las le les me te se nos", word)).count() }
 
 /// `words` from the first one that says something.
 fn head<'a, 'w>(words: &'a [&'w str]) -> &'a [&'w str] { &words[words.iter().take_while(|word| has(FILLERS, word)).count()..] }
@@ -121,10 +156,14 @@ impl FollowUp {
         // One message can ask for an agent's reply AND a separate timed reminder.
         for (clause, asks) in clauses(&plain) {
             let words = words(clause);
+            // «Cuando terminen integra sus ramas sin hacer push»: a limit to the step does not take it back.
+            let words = match words.iter().position(|word| has("no sin nunca don't never not without", word)) {
+                Some(at) if words[..at].iter().any(|word| has(ORDERS, word) || points_back(word)) => &words[..at],
+                Some(_) => continue,
+                None => &words[..],
+            };
             let any = |choices: &[&str]| words.iter().any(|word| choices.contains(word));
-            if words.is_empty() || any(&["no", "sin", "nunca", "don't", "never", "not", "without"]) {
-                continue;
-            }
+            if words.is_empty() { continue; }
             let line = format!(" {} ", words.join(" "));
             let says = |phrases: &[&str]| phrases.iter().any(|s| line.contains(s));
             if says(&[" mantenme al tanto ", " mantenme informado ", " mantenme al dia ", " keep me posted ", " keep me updated "]) {
@@ -155,7 +194,7 @@ impl FollowUp {
                 || ends_english && says(&[" when they ", " when both ", " when all ", " when the ", " when it ", " once ", " as soon as ", " after they ", " after it ",
                     " after the ", " after both ", " until "]);
             requested.reply |= (event && (notify || any(&["dime", "cuentame"]) || says(&[" tell me "])))
-                || hangs && (!asks || politely(head(&words)).is_some())
+                || hangs && (!asks || politely(head(words)).is_some())
                 || matches!(line.trim(), "avisame" | "notificame" | "notify me")
                 || says(&[
                     " avisame que dice ", " avisame si ",
@@ -167,74 +206,184 @@ impl FollowUp {
     }
 }
 
+/// How far a clause goes against the work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    No,
+    /// «No hagas push», «no compiles»: a step, by its name.
+    Step,
+    Work,
+}
+
 /// Whether a message may be against what goes on in its conversation: «cancela», «para», «ya no hace falta», «no sigas». Its
 /// first clause decides, or a later one that says nothing else. In doubt it is: the price is one question, and of the
 /// opposite mistake a step they had stopped. «Para» is also a preposition and «espera» may ask to wait for somebody.
-pub(super) fn against(text: &str) -> bool { stops(text).contains(&true) }
+pub(super) fn against(text: &str) -> bool { stops(text).iter().any(|stop| *stop != Stop::No) }
+
+/// The same for what they picked or wrote to answer a question: «no compiles» settles that one there, and ends nothing else.
+pub(super) fn refuses(answer: &str) -> bool { stops(answer).contains(&Stop::Work) }
 
 /// The same, when it says nothing more: no order of its own comes of it.
 pub(super) fn only_against(text: &str) -> bool {
     let said = stops(text);
-    !said.is_empty() && said.iter().all(|stop| *stop)
+    !said.is_empty() && !said.contains(&Stop::No)
 }
 
-/// Whether each clause that says something is against the work.
-fn stops(text: &str) -> Vec<bool> {
+/// How each clause that says something goes against the work.
+fn stops(text: &str) -> Vec<Stop> {
     let plain = plain(text);
-    let (mut said, mut hangs) = (Vec::new(), false);
-    for (clause, asks) in clauses(&plain) {
-        let all = words(clause);
-        let words = head(&all);
-        let words = match words { ["pero" | "y" | "but" | "and", rest @ ..] if !rest.is_empty() => head(rest), _ => words };
-        // «No, para», «sí, cancela»: the answer goes before what they say.
-        if words.iter().all(|word| matches!(*word, "no" | "mira") || has(FINE, word) || has(GO, word)) { continue; }
-        let first = said.iter().all(|stop| *stop);
-        said.push(if first { halts(words, asks) } else { !asks && !hangs && STOPS_LATER.contains(&words.join(" ").as_str()) });
-        // «Si algo falla, detente» says what to do then.
-        hangs |= words.iter().any(|word| matches!(*word, "si" | "cuando" | "hasta" | "if" | "when" | "unless" | "until"));
+    let clauses: Vec<_> = clauses(&plain).map(|(clause, asks)| (words(clause), asks)).filter(|(words, _)| !words.is_empty()).collect();
+    // Without its accent «si cancela el usuario, …» is a condition, and «si cancela» alone a yes.
+    let accented = words(&text.to_lowercase()).contains(&"sí");
+    let (mut said, mut agreed, mut ordered, mut hangs, mut once) = (Vec::new(), false, false, false, false);
+    for (all, asks) in &clauses {
+        // «No, para», «ok cancela», «sí, pero no hagas push»: the answer goes before what they say.
+        let (mut words, mut answer, mut but) = (head(all), "", false);
+        loop {
+            words = head(match words {
+                ["y" | "and", rest @ ..] if !rest.is_empty() => rest,
+                ["pero" | "but", rest @ ..] if !rest.is_empty() => { but = true; rest }
+                [one, rest @ ..] if !rest.is_empty() && (has(FINE, one) || has(GO, one) && (*one != "si" || accented || clauses.len() == 1)) => { answer = one; rest }
+                _ => break,
+            });
+        }
+        if words.iter().all(|word| matches!(*word, "no" | "mira") || has(FINE, word) || has(GO, word)) {
+            agreed |= !answer.is_empty() || words.iter().any(|word| has(FINE, word) || has(GO, word));
+            continue;
+        }
+        agreed |= !answer.is_empty();
+        let line = words.join(" ");
+        // «Listo para la integración», «hazlo para ya»: there it says for what, or for when.
+        let what_for = words[0] == "para" && words.len() > 1 && !answer.is_empty() && !has(CALLS, answer) && !(has(FINE, answer) && HOLD.contains(&&line[5..]));
+        let condition = answer == "si" && !accented && !says_no_more(words);
+        // A yes with a limit to what leaves this PC is no doubt.
+        let limit = but && agreed && forbids(words, PUBLISHES);
+        let orders = gives_an_order(words);
+        let stop = if what_for || condition || limit { false }
+            else if !said.contains(&Stop::No) { halts(words, *asks) || !*asks && !orders && ends_against(words) }
+            // «Si algo falla, detente» says what to do then. «Cuando terminen, no las integres» stops it now.
+            else if *asks || hangs || once && !words.contains(&"no") { false }
+            else if ordered { STOPS_LATER.contains(&line.as_str()) || words.iter().any(|word| has(INTEGRATES, word)) && halts(words, false) && says_no_more(words) }
+            // «… tres opciones: pagar, guardar, cancelar».
+            else { !orders && (!(has(HALT, words[0]) && words[0].ends_with('r')) && alone(words) || ends_against(words)) };
+        said.push(if !stop { Stop::No } else if forbids(words, PUBLISHES) || forbids(words, STEPS) { Stop::Step } else { Stop::Work });
+        ordered |= !stop && orders;
+        hangs |= all.iter().any(|word| matches!(*word, "if" | "unless")) || !accented && all[..all.len() - 1].contains(&"si");
+        once |= all.iter().any(|word| matches!(*word, "cuando" | "hasta" | "when" | "until"));
     }
     said
 }
 
+/// A clause that tells to do something: a «no» after it says how.
+fn gives_an_order(words: &[&str]) -> bool {
+    let Some(first) = words.first() else { return false };
+    has(ORDERS, first) || matches!(*first, "quiero" | "necesito" | "quisiera") || politely(words).is_some()
+        || (has(HOW, first) || has(ALSO, first) || matches!(*first, "para" | "de" | "primero"))
+            && words.windows(2).any(|two| has(ORDERS, two[1]) && !has(ARTICLES, two[0]))
+}
+
+/// A clause that stops and says nothing else. Next to what a message tells, «no hagas el menú tan grande» is about that; of
+/// «no integres beta», whatever it names, only the work can be meant.
+fn alone(words: &[&str]) -> bool {
+    let by_name = words.iter().position(|word| has("integres fusiones mergees mezcles lances compiles publiques pushees despliegues", word));
+    halts(words, false) && says_no_more(&words[..by_name.unwrap_or(words.len())])
+}
+
+fn says_no_more(words: &[&str]) -> bool {
+    words.iter().all(|word| [AROUND, UNNEEDED, HALT, ACTS, ACTS_ENGLISH, WORK, ARTICLES, PADDING, FILLERS].iter().any(|list| has(list, word)))
+}
+
+/// «La rama está mal no la integres», «me equivoqué cancélalo», «alfa no la integres»: who types without commas says it at the
+/// end. «El botón no cancela» and «el agente no para» tell how something is.
+fn ends_against(words: &[&str]) -> bool {
+    if words.iter().any(|word| matches!(*word, "si" | "if" | "unless")) { return false; }
+    (words.len().saturating_sub(SHORT).max(1)..words.len()).any(|at| {
+        let orders = match &words[at..] {
+            ["no", next, ..] => !has(HALT, next) && !matches!(*next, "para" | "espera" | "deja"),
+            ["mejor", "no", ..] => words[at - 1] != "lo",
+            ["ya", "no", ..] => true,
+            ["cancela" | "deten", rest @ ..] => names_work(rest),
+            [one, ..] => has(HALT_IT, one),
+            [] => false,
+        };
+        orders && alone(&words[at..])
+    })
+}
+
 fn halts(words: &[&str], asks: bool) -> bool {
-    let wish = politely(words);
-    if asks && wish.is_none() { return false; }
-    let mut words = wish.unwrap_or(words);
+    // «¿Lo puedes cancelar?», «¿me cancelas eso?».
+    let verb = &words[pronouns(words)..];
+    let wish = politely(words).or_else(|| politely(verb)).or_else(|| has("cancelas paras detienes frenas abortas olvidas", verb.first()?).then_some(verb));
+    // «¿Hay que cancelar?» only asks.
+    if asks && (wish.is_none() || matches!(words, ["hay" | "tienes" | "debes", ..])) { return false; }
+    let wants = if wish.is_none() { WISHES.iter().find_map(|way| words.strip_prefix(*way)) } else { None };
+    // Said like this it has to name the work: «vamos a parar en la versión 2», «no cancela el pedido».
+    let mut strict = wants.is_some();
+    let mut words = wish.or(wants).unwrap_or(words);
     // «Mejor para», «ya déjalo», «no no para»; «no para de fallar» tells how it goes.
     while let [first, next, ..] = words {
-        let lead = matches!(*first, "mejor" | "ya") && *next != "no"
-            || *first == "no" && (*next == "no" || matches!(*next, "mejor" | "ya" | "para" | "espera" | "deten" | "detente" | "cancela" | "cancelalo" | "deja" | "dejalo"
-                | "olvida" | "olvidalo") && words.get(2) != Some(&"de"));
-        if !lead { break; }
+        let hedge = HEDGES.iter().find_map(|way| words.strip_prefix(*way)).filter(|rest| matches!(rest, ["no" | "mejor" | "ya", ..]));
+        if let Some(rest) = hedge { words = rest; continue; }
+        let no = *first == "no" && (*next == "no" || matches!(*next, "mejor" | "ya" | "para" | "espera" | "deten" | "detente" | "cancela" | "cancelalo" | "deja" | "dejalo"
+            | "olvida" | "olvidalo") && words.get(2) != Some(&"de"));
+        if !no && (!matches!(*first, "mejor" | "ya") || *next == "no") { break; }
+        strict |= no && *next != "no";
         words = &words[1..];
     }
+    let (whom, words) = words.split_at(pronouns(words));
     let Some((first, rest)) = words.split_first() else { return false };
     let line = rest.join(" ");
     let starts = |ways: &[&str]| ways.iter().any(|way| line.starts_with(way));
+    let holds = HOLD.contains(&line.as_str());
+    // «Quiero que te detengas», «mejor lo dejamos ahí»; «la deja lenta» orders nothing.
+    if !whom.is_empty() {
+        return has(HALT, first) && (holds || names_work(rest))
+            || has("dejamos dejemos dejas dejes deje", first) && (holds || starts(&["ahi", "asi", "para ", "por hoy", "por ahora"]));
+    }
     match *first {
-        "para" | "pausa" | "alto" => HOLD.contains(&line.as_str()) || *first != "alto" && (names_work(rest) || line.starts_with("de ") && rest.get(1).is_some_and(|word| word.ends_with('r'))),
-        "espera" | "esperate" | "espere" | "wait" => HOLD.contains(&line.as_str())
+        "para" | "pausa" | "alto" => holds || *first != "alto" && wants.is_none()
+            && (names_work(rest) || line.starts_with("de ") && rest.get(1).is_some_and(|word| word.ends_with('r'))),
+        "espera" | "esperate" | "espere" | "esperar" | "esperamos" | "esperemos" | "wait" => holds
             || starts(&["a que yo ", "que yo ", "hasta que yo ", "mi ", "until i ", "for me"])
             || rest.windows(2).any(|two| two[0] == "te" && matches!(two[1], "diga" | "digo" | "avise" | "aviso" | "confirme" | "confirmo" | "de" | "escriba" | "indique")),
-        "deja" | "dejalo" | "dejala" | "dejalos" | "dejalas" | "dejar" | "dejarlo" | "dejarla" | "dejes" => HOLD.contains(&line.as_str()) || names_work(rest) && ends_there(rest)
-            || matches!(line.as_str(), "asi" | "estar" | "quieto" | "quieta") || starts(&["de ", "para ", "por ahora", "por hoy", "asi ", "eso para ", "eso por ", "eso asi", "todo asi", "todo para ", "todo como "]),
+        "deja" | "dejalo" | "dejala" | "dejalos" | "dejalas" | "dejar" | "dejarlo" | "dejarla" | "dejes" | "dejemoslo" | "dejemosla" => holds || names_work(rest) && ends_there(rest)
+            || matches!(line.as_str(), "asi" | "estar" | "quieto" | "quieta") || starts(&["de ", "para ", "por ahora", "por hoy", "asi ", "eso para ", "eso por ", "eso asi",
+                "todo asi", "todo para ", "todo como ", "lo que estas", "lo que estes", "lo que haces", "lo que estabas", "lo que ibas"])
+            // «Deja lo de la integración»; «deja lo de la cabecera como está» is about how it looks.
+            || starts(&["lo de ", "lo del "]) && rest.len() < 6 && !rest.iter().any(|word| matches!(*word, "como" | "en" | "con")),
         "leave" => matches!(line.as_str(), "it" | "that" | "it there" | "it alone" | "that alone"),
         "basta" => rest.first() != Some(&"con"),
-        "ya" => rest.first() == Some(&"no") && !rest.get(1).is_some_and(|word| has(STATES, word)),
+        "ya" => rest.first() == Some(&"no") && (!rest.get(1).is_some_and(|word| has(STATES, word)) || rest.iter().skip(2).take(3).any(|word| has(UNNEEDED, word))),
         "mejor" => rest.first() == Some(&"no"),
-        "no" => forbids(rest),
+        // «No sigas», «no lo hagas», «no hace falta», «no merge».
+        "no" => match &rest[pronouns(rest)..] {
+            ["hace" | "hacen", "falta", ..] | ["es", "necesario" | "necesaria" | "necesarios" | "necesarias", ..] | ["hacer", "nada", ..] | ["push" | "merge" | "deploy", ..] => true,
+            [word, ..] => has(ACTS, word),
+            [] => false,
+        },
         "never" => line.starts_with("mind"),
         "hold" => starts(&["on", "off"]),
-        "don't" | "dont" => rest.first().is_some_and(|word| has(ACTS_ENGLISH, word)),
-        "do" => rest.first() == Some(&"not") && rest.get(1).is_some_and(|word| has(ACTS_ENGLISH, word)),
-        word => has(HALT, word) || word.chars().count() > 6 && ["cancela", "cancelalo", "cancelala", "detente", "olvidalo"].iter().any(|one| edit_distance(word, one) < 2),
+        "don't" | "dont" => rest.first().is_none_or(|word| has(ACTS_ENGLISH, word)),
+        "do" => rest.first() == Some(&"not") && rest.get(1).is_none_or(|word| has(ACTS_ENGLISH, word)),
+        word => (has(HALT, word) || mistyped(word)) && (!strict || holds || names_work(rest)),
     }
 }
 
-/// «No sigas», «no lo hagas», «no hace falta».
-fn forbids(rest: &[&str]) -> bool {
-    let after = rest.iter().take_while(|word| matches!(**word, "lo" | "la" | "los" | "las" | "le" | "les" | "me" | "te" | "se" | "nos")).count();
-    match &rest[after..] { ["hace", "falta", ..] => true, [word, ..] => has(ACTS, word), [] => false }
+/// «Cansela», «canceal», «detnte». «Detecté un error» only tells it.
+fn mistyped(word: &str) -> bool {
+    let letters = |word: &str| { let mut all: Vec<char> = word.chars().collect(); all.sort_unstable(); all };
+    word.chars().count() > 5 && word != "detecte"
+        && ["cancela", "cancelalo", "cancelala", "detente", "olvidalo"].iter().any(|one| edit_distance(word, one) < 2 || letters(word) == letters(one))
+}
+
+/// «No publiques», «todavía no hagas push»: whether all it forbids is one of `steps`, by its name.
+fn forbids(words: &[&str], steps: &str) -> bool {
+    let before = words.iter().take_while(|word| **word != "no").count();
+    !words[..before].iter().any(|word| has(HALT, word)) && match &words[before..] {
+        ["no", "hagas" | "hacer", rest @ ..] => rest.iter().any(|word| has(steps, word)),
+        ["no", step, ..] => has(steps, step),
+        _ => false,
+    }
 }
 
 /// «… la integración», «… a los agentes»: what it stops, and not what a step is for («para el servidor usa otro puerto»).
@@ -337,7 +486,8 @@ pub(in crate::aether) fn yes_or_no(text: &str) -> Option<bool> {
     let all = words(&folded);
     let words = head(&all);
     if text.contains(['¿', '?']) || words.iter().any(|word| has(PAUSES, word)) { return None; }
-    if reading(text, true) == Reading::No || only_against(text) { return Some(false); }
+    // «No compiles» is no answer to that.
+    if reading(text, true) == Reading::No || only_against(text) && refuses(text) { return Some(false); }
     let agrees = |word: &&str| has(GO, word) || has(AGREES, word);
     (words.iter().any(agrees) && words.iter().all(|word| agrees(word) || has(FINE, word) || has(PADDING, word))).then_some(true)
 }
@@ -387,7 +537,8 @@ mod tests {
             "Dile «avísame cuando termine»", "Lanza la misión sin avisarme. No esperes su respuesta.",
             "Lanza un agente para revisar las mediciones en cinco minutos", "¿Cómo va? Dime qué dice el agente.",
             "Dispatch a worker. Don't wait for the result.", "Lanza dos agentes. No hagas nada cuando terminen.",
-            "Dile «integra cuando terminen»",
+            "Dile «integra cuando terminen»", "lanza dos agentes sin esperar a que terminen", "lanza dos agentes sin avisarme cuando terminen", "cuando terminen no integres nada",
+            "no me avises cuando terminen",
         ] {
             let follow = FollowUp::requested(request);
             assert!(!follow.timer && !follow.reply, "{request}");
@@ -407,6 +558,8 @@ mod tests {
             "cuando terminen, integra las ramas en main", "cuando acaben los dos integra y compila", "lanza dos agentes e intégralos en cuanto acaben",
             "integra alfa y beta una vez que hayan terminado", "Despacha a Codex y a Claude; al terminar compara sus ramas",
             "¿puedes integrarlas cuando terminen?", "Launch two agents and merge their work when they finish", "once both are done, build it",
+            "lanza dos agentes y cuando terminen integra sus ramas en main sin hacer push", "integra sus cambios cuando terminen sin recompilar",
+            "cuando acaben intégralas en main pero no publiques", "cuando terminen integra las ramas no hagas push", "avísame sin falta cuando acabe",
         ] {
             let follow = FollowUp::requested(request);
             assert!(follow.reply && !follow.timer, "{request}");
@@ -428,6 +581,20 @@ mod tests {
             "no, para", "no no para", "no, mejor no", "oye, cancela la integración", "bro, para eso", "ok, cancela", "sí, cancela", "por favor detente",
             "quiero que canceles la integración", "¿puedes cancelar la integración?", "puedes parar",
             "la rama está mal, cancélala", "encontré un error, detente", "cancela eso y crea otro agente", "pero no hagas push",
+            // With the answer that goes before and no comma, and the wishes.
+            "ok cancela", "ok para", "vale detente", "sí cancela", "si cancela", "listo cancela todo", "dale para", "hola cancela", "gracias, para", "perfecto para ya",
+            "quiero cancelar la integración", "quiero parar", "quiero que te detengas", "quiero que lo canceles", "necesito parar esto", "vamos a cancelarlo", "me gustaría cancelar",
+            "prefiero que no integres", "prefiero no integrar", "¿lo puedes cancelar?", "¿me lo puedes cancelar?", "¿me cancelas eso?", "¿puedes esperar un momento?",
+            "mejor lo dejamos", "mejor lo paramos", "lo dejamos ahí", "dejémoslo para mañana", "deja lo de la integración", "deja lo que estás haciendo", "para de una vez", "detengan todo",
+            "ya no es necesario", "ya no es necesaria la integración", "ya no tiene sentido", "ya no hay que hacerlo", "no es necesario", "no merge",
+            "todavía no la integres", "aun no lo integres", "de momento no integres", "al final no la integres", "creo que ya no hace falta", "creo que mejor no",
+            "nooo para", "paraaa", "cancla", "canceal", "detnte", "ok, no compiles", "sí, no hagas push", "dale, pero no la integres todavía", "sí, pero no compiles",
+            // After something that orders nothing, and without commas.
+            "la rama alfa está mal, no la integres", "encontré un problema, cancela la integración", "encontré un problema, para la integración", "esto no me gusta, espera",
+            "me di cuenta de un error. Para todo.", "ya lo hice yo, no hace falta", "ya lo hice yo, ya no es necesario", "beta tiene un bug, no integres beta", "pensándolo bien, mejor no",
+            "se cayó el servidor; no publiques la web", "lo pensé mejor y no quiero que lo hagas", "¿terminó alfa? No la integres todavía", "cuando terminen, no las integres",
+            "la rama alfa esta mal no la integres", "encontre un error cancela la integracion", "me equivoque olvidalo", "alfa no la integres", "cuando terminen no las integres",
+            "hasta que yo te diga no la integres", "la rama beta ya no hace falta", "revisa la rama alfa, no la integres todavía",
         ] {
             assert!(against(text), "{text}");
         }
@@ -440,9 +607,26 @@ mod tests {
             "integra alfa y beta; si falla algo, detente y avísame", "crea un menú: guardar, cancelar", "la compilación se detuvo", "basta con revisar el README",
             "alto contraste para la interfaz", "no para de fallar el test", "no olvides compilar", "don't forget the tests", "wait for the agents",
             "sí", "dale", "sigue", "no", "nada", "no, en develop", "integra alfa en main", "", "   ",
+            // A yes with a limit to what leaves this PC.
+            "sí, pero no hagas push", "si pero no hagas push", "dale, pero no publiques todavía", "ok, pero todavía no publiques", "vale, pero no subas nada", "hazlo pero no hagas push",
+            // How to do what the same message orders.
+            "integra alfa en main, no hagas push", "integra alfa en main y no compiles", "integra alfa no hagas push", "integra alfa y beta, no integres gamma",
+            "sí, integra alfa, no integres beta", "revisa el log, no toques nada", "los agentes terminaron, integra pero no hagas push",
+            // What somebody or something does, or is.
+            "detecté un error en la rama alfa", "el botón no cancela", "el agente no para", "no cancela el pedido", "el usuario cancela el pedido", "me cancela la compra",
+            "la deja lenta", "lo mejor no es eso", "ya no hay errores", "el log está limpio, ya no sale nada", "no compila", "no termina nunca", "no es la rama correcta",
+            "el botón falla, no hagas el menú tan grande", "la pantalla muestra tres opciones: pagar, guardar, cancelar", "todo bien, para el despliegue falta la clave",
+            "quiero una pantalla nueva. El usuario elige un producto, espera, y luego paga.",
+            // For what, for when, and on a condition.
+            "listo para la integración", "listo para integrar", "hazlo para ya", "dale para adelante", "sigue sin parar", "si para el agente, avísame", "si cancela el usuario, borra el carrito",
+            "si cancela el usuario borra el carrito", "si falla la prueba, no la integres", "si falla no la integres", "¿hay que cancelar la integración?", "¿debes parar?",
+            "quiero cancelar pedidos desde la app", "necesito un comando para detener el servidor", "vamos a parar en la versión 2", "lo dejamos en develop",
+            "deja lo de la cabecera como está", "no te detengas", "no pares hasta terminar", "no, sigue", "espera a beta", "esperamos a que terminen",
         ] {
             assert!(!against(text), "{text}");
         }
+        for text in ["Cancelar (no compilar)", "Cancelar", "No integres todavía", "cancela la integración y no compiles", "no lo publiques"] { assert!(refuses(text), "{text}"); }
+        for text in ["No compiles", "no hagas push", "todavía no publiques", "No compilar", "En la nube", "sí"] { assert!(!refuses(text), "{text}"); }
     }
 
     #[test]
@@ -507,9 +691,11 @@ mod tests {
             "intégrala igualmente", "sí, intégralas igual", "dale, intégralas ya", "perfecto, hazlo", "sí, por favor"] {
             assert_eq!(yes_or_no(text), Some(true), "{text}");
         }
-        for text in ["no", "No.", "nada", "todavía no", "mejor no", "cancela", "cancélala", "no la integres", "no lo hagas", "déjalo"] { assert_eq!(yes_or_no(text), Some(false), "{text}"); }
+        for text in ["no", "No.", "nada", "todavía no", "mejor no", "cancela", "cancélala", "no la integres", "no lo hagas", "déjalo",
+            "ok, mejor no", "la rama alfa esta mal no la integres", "prefiero que no", "nooo"] { assert_eq!(yes_or_no(text), Some(false), "{text}"); }
         for text in ["", "¿por qué?", "sí, pero en develop", "sí, en main", "intégrala en develop", "no, en develop", "sí, ¿y la otra?", "gracias", "hola", "entendido",
-            "espera", "espera un momento", "crea otro agente", "cancela eso y crea otro agente", "si falla, avísame"] {
+            "espera", "espera un momento", "crea otro agente", "cancela eso y crea otro agente", "si falla, avísame",
+            "sí, pero no hagas push", "sí, no hagas push", "ok, pero no compiles", "no compiles", "detecté un error en la rama alfa"] {
             assert_eq!(yes_or_no(text), None, "{text}");
         }
     }
