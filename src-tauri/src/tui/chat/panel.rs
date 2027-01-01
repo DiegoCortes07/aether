@@ -3480,7 +3480,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(asked) = self.question.filter(|_| self.turn.is_none()) else { return false };
         let live = self.engine.as_ref().is_some_and(|e| e.question_expires().is_some());
         let mut cleared_tasks = false;
-        let card = if live {
+        let card = if live && self.launch_selection().is_some() {
+            // What waits is the choice of a launch, which has a screen of its own: a yes to this card would launch.
+            (self.question, self.asking) = (None, false);
+            Card::Closed
+        } else if live {
             self.asking = true;
             Card::Keys
         } else if crate::collector::now_ms() > asked.expires_at {

@@ -134,6 +134,32 @@ impl Provider for Holding {
 
 fn rig_held() -> Rig { rig_of(|calls| Arc::new(Holding(calls))) }
 
+/// A model that answers once the test writes what it says.
+struct Dictated(Arc<AtomicUsize>, Arc<Mutex<Option<String>>>);
+impl Provider for Dictated {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "dictated".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, cancel: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+            if let Some(response) = self.1.lock().unwrap().take() { return Ok(ProviderReply { response, model: "dictated".into(), usage: None }); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(AssistantError::new("cancelled", "cancelado"))
+    }
+}
+
+fn until(r: &mut Rig, what: &str, done: impl Fn(&Rig) -> bool) {
+    let start = Instant::now();
+    while !done(r) {
+        r.panel.poll();
+        assert!(start.elapsed() < Duration::from_secs(5), "{what}: {:?}", r.entries());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn rig_with(provider_ready: bool) -> Rig { rig_of(move |calls| Arc::new(Counting(calls, provider_ready))) }
 
 fn rig_of(provider: impl Fn(Arc<AtomicUsize>) -> Arc<dyn Provider> + Send + Sync + 'static) -> Rig {
@@ -376,14 +402,6 @@ fn without_a_chat_or_during_a_turn_a_command_is_refused_with_a_note_and_never_se
 
 #[test]
 fn seeing_writing_to_interrupting_and_stopping_an_agent_do_not_wait_for_the_turn() {
-    fn until(r: &mut Rig, what: &str, done: impl Fn(&Rig) -> bool) {
-        let start = Instant::now();
-        while !done(r) {
-            r.panel.poll();
-            assert!(start.elapsed() < Duration::from_secs(5), "{what}: {:?}", r.entries());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
     let shown = |r: &Rig, title: &str| r.entries().iter().any(|e| matches!(e, Entry::Output { title: t, .. } if t.contains(title)));
     let mut r = rig_held();
     assert_eq!(r.panel.submit("hola"), Submit::Sent);
@@ -408,6 +426,24 @@ fn seeing_writing_to_interrupting_and_stopping_an_agent_do_not_wait_for_the_turn
     assert_eq!(r.calls(), 1, "none of it reached the model");
     r.panel.escape();
     settle(&mut r.panel);
+}
+
+#[test]
+fn the_choice_of_a_launch_closes_the_card_of_a_command_typed_beside_the_turn() {
+    use crate::tui::{chat::Card, keys::Question};
+    let answer = Arc::new(Mutex::new(None));
+    let dictated = answer.clone();
+    let mut r = rig_of(move |calls| Arc::new(Dictated(calls, dictated.clone())));
+    assert_eq!(r.panel.submit("hazlo"), Submit::Sent);
+    until(&mut r, "the turn reached the model", |r| r.calls() == 1);
+    r.panel.run_command("stop review");
+    until(&mut r, "the card", |r| r.panel.asking() && r.panel.engine.as_ref().unwrap().asks_beside());
+    let start = serde_json::json!({"tool": "start_agent", "args": {"program": "codex", "folder": r.folder(), "task": "mejora el menú"}});
+    *answer.lock().unwrap() = Some(serde_json::json!({"calls": [start]}).to_string());
+    settle(&mut r.panel);
+    assert!(r.panel.launch_selection().is_some(), "{:?}", r.entries());
+    assert_eq!((r.panel.question_keys(), r.panel.log().card(), r.panel.asking()), (Question::None, Card::Closed, false), "its «sí» would launch instead of closing");
+    assert!(r.writes().is_empty());
 }
 
 #[test]
