@@ -128,12 +128,17 @@ impl Sources {
             // Local operational memory write: not a consulted evidence source (mirrors memory_save).
             super::purpose::RECORD_TOOL => return,
             super::visible_context::TOOL => ("Estado visible de Aether", if v["state"] == "sin datos" { "sin datos frescos o vista ambigua" } else { "superficie visible actual de Aether; no autorización ni selección de objetivo" }),
+            "session_list" if v["machine"].is_string() => ("Sesiones de tu máquina", "índice de sesiones; no páginas leídas"),
             "session_list" => ("Índice de sesiones", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Cobertura de fuentes", "capacidades/cobertura; no actividad nueva consultada"),
             super::live_test_tools::STATUS_TOOL => ("Bitácora de prueba en vivo", if v["state"] == "idle" { "sin prueba registrada" } else { "bitácora de pasos y notas; no incluye pantallas ni contenido bruto" }),
             "session_read" => {
                 let source = source_label(v["foundIn"].as_str().or(v["source"].as_str()).unwrap_or("pi"));
-                let scope = if call.args.get("actorId").and_then(Value::as_str).is_some() {
+                let scope = if let Some(machine) = v["machine"].as_str() {
+                    format!("{source} · {machine}")
+                } else if call.text("sessionId").starts_with("cloud-") {
+                    "trabajo en la nube".to_owned()
+                } else if call.args.get("actorId").and_then(Value::as_str).is_some() {
                     format!("{source} · subagente")
                 } else {
                     source.to_owned()

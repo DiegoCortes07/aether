@@ -271,17 +271,22 @@ fn end_of(path: &str, parts: usize) -> String {
     names[names.len().saturating_sub(parts)..].join("/")
 }
 
-/// The program and the tag of the session a hint is of, without how it is read: «claude #a1b2c3 index» is «claude #a1b2c3».
+/// The program, the machine and the tag of the session a hint is of, without how it is read: «claude #a1b2c3 index» is
+/// «claude #a1b2c3».
 fn session(hint: &str) -> &str {
-    let (program, how) = hint.split_once(' ').unwrap_or((hint, ""));
-    match how.split(' ').next().filter(|tag| tag.starts_with('#')) {
-        Some(tag) => &hint[..program.len() + 1 + tag.len()],
-        None => program,
-    }
+    let mut parts = hint.split(' ');
+    let program = parts.next().unwrap_or_default().len();
+    &hint[..program + parts.take_while(|part| part.starts_with(['@', '#'])).map(|part| part.len() + 1).sum::<usize>()]
 }
 
 /// The name of the program a session is of; nothing when the call did not say a known one.
 fn program(session: &str) -> &str {
+    // Outside this PC, the machine says more than the program.
+    match session.split(' ').find_map(|part| part.strip_prefix('@')) {
+        Some("cloud-") => return "un trabajo en la nube",
+        Some(machine) => return machine,
+        None => {}
+    }
     match session.split(' ').next().unwrap_or_default() {
         "?" => "",
         "pi" => launch::label("gentle-shell"),

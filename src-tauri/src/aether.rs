@@ -2557,7 +2557,8 @@ fn call_hint(call: &Call) -> String {
 /// `session_read`: source, `#` and six hex of the session id's hash (the id itself is redacted by `clean`, and this tag
 /// still tells reads of one session from another), the mode (`index`, `query`, `tail`, `cursor`, `at=N`, `text`), the
 /// `kinds` names, `pageChars`, and whether `fromTs`/`toTs` are set. `session_list`: source, `skip`, `limit`, `cursor`
-/// and the filters set by name (`query`, `folder`, `sinceHoursAgo=N`), never their values. `None`: any other tool.
+/// and the filters set by name (`query`, `folder`, `sinceHoursAgo=N`), never their values. Outside this PC, `@` and the
+/// machine, or `@cloud-` for a job of Aether, go after the source, which is `?` unless it was given. `None`: any other tool.
 fn session_hint(call: &Call) -> Option<String> {
     let args = &call.args;
     let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
@@ -2565,7 +2566,12 @@ fn session_hint(call: &Call) -> Option<String> {
     let number = |key: &str| args.get(key).and_then(|v| v.as_u64());
     let name_ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let source = Aether::asked_source(call).ok().filter(|s| name_ok(s, 16)).unwrap_or("?");
-    let mut parts = vec![source.to_owned()];
+    let far = compute::auto::chat::sessions::is_far(call);
+    let mut parts = vec![if far && !text_set("source") { "?" } else { source }.to_owned()];
+    if far {
+        let machine = call.text("machine");
+        if text_set("machine") { if name_ok(&machine, 24) { parts.push(format!("@{machine}")); } } else { parts.push("@cloud-".into()); }
+    }
     match call.tool.as_str() {
         "session_read" => {
             let id = read_progress::bare_session_id(&call.text("sessionId")).trim().to_lowercase();
@@ -5745,6 +5751,15 @@ impl Aether {
         const MARK_ROOM: usize = 400;
         let wanted = call.text("sessionId");
         let hidden = call.tool == "session_read" && !wanted.is_empty() && self.hidden_session_ids().contains(wanted.rsplit(':').next().unwrap_or(&wanted));
+        if call.tool == "session_list" {
+            let mut scope = serde_json::json!({});
+            self.only_this_pc(&mut scope);
+            let Some(scope) = scope.as_object().filter(|scope| !scope.is_empty()) else { return self.session_tool_routed(call, budget) };
+            let page = self.session_tool_routed(call, budget.saturating_sub(MARK_ROOM))?;
+            let Ok(serde_json::Value::Object(mut value)) = serde_json::from_str(&page) else { return Ok(page) };
+            value.extend(scope.clone());
+            return Ok(serde_json::Value::Object(value).to_string());
+        }
         if !hidden { return self.session_tool_routed(call, budget); }
         let page = self.session_tool_routed(call, budget.saturating_sub(MARK_ROOM))?;
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&page) else { return Ok(page) };
@@ -5752,6 +5767,14 @@ impl Aether {
         object.insert("hidden".into(), serde_json::json!(true));
         object.insert("hiddenNote".into(), serde_json::json!("este agente está oculto: el usuario lo ocultó de la vista y de mis listas; lo leí porque se pidió su id exacto. Dile que está oculto; unhide_agent lo vuelve a mostrar"));
         Ok(value.to_string())
+    }
+
+    /// With machines of the person, an answer about sessions says that it is only of this PC, and how to look in them.
+    fn only_this_pc(&self, answer: &mut serde_json::Value) {
+        let machines = self.other_machines();
+        if machines.is_empty() { return; }
+        answer["scope"] = serde_json::json!("solo este PC; para otra máquina repite con machine");
+        answer["machines"] = serde_json::json!(machines);
     }
 
     /// A read that finds nothing in the store the model named tries the others: the model often guesses the
@@ -5764,6 +5787,8 @@ impl Aether {
             let bare = read_progress::bare_session_id(id).to_owned();
             call.args["sessionId"] = serde_json::json!(bare);
         }
+        // An empty one is this PC, and its stores know no machines.
+        if let Some(args) = call.args.as_object_mut() { args.remove("machine"); }
         let call = &call;
         let first = self.session_tool_in_source(call, budget);
         if call.tool != "session_read" { return first; }
@@ -6251,11 +6276,16 @@ impl Aether {
                 self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: result.is_some(), summary: "consulta del historial".into() });
                 ToolOutcome::Result(result.unwrap_or_else(|| "refused: no hay una cita disponible para esa página".into()))
             }
+            "session_list" | "session_read" if compute::auto::chat::sessions::is_far(call) => self.far_session_tool(call, budget),
             "session_list" | "session_read" | "source_coverage" => {
                 self.state("investigando");
                 let result = self.session_tool_budget(call, budget);
                 self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: result.is_ok(), summary: if result.is_ok() { "sesiones consultadas".into() } else { "consulta de sesiones fallida".into() } });
-                ToolOutcome::Result(result.unwrap_or_else(|e| if e == crate::native_transcript::NO_TIMELINE { unsupported_capability(call) } else { serde_json::json!({"error": clean(&e, 160)}).to_string() }))
+                ToolOutcome::Result(result.unwrap_or_else(|e| if e == crate::native_transcript::NO_TIMELINE { unsupported_capability(call) } else {
+                    let mut told = serde_json::json!({"error": clean(&e, 160)});
+                    if e == "session not found" { self.only_this_pc(&mut told); }
+                    told.to_string()
+                }))
             }
             chat_history::TOOL => self.chat_history(call, budget),
             purpose::TOOL => self.purpose_read(call, budget),

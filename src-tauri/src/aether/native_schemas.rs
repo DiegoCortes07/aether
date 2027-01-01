@@ -92,6 +92,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         // Sessions and evidence.
         "session_list" => ("List recorded agent sessions, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Store: pi (default, Gentle Shell), claude, codex, agy, opencode")),
+            ("machine", text("User's Google VM (name from cloud_machine status); this PC if omitted")),
             ("query", text("Words in id, label or folder (<=8)")),
             ("folder", text("Path or project name filter")),
             ("sinceHoursAgo", whole(hours_since)),
@@ -100,7 +101,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("cursor", opaque("Previous next cursor (not pi)")),
         ]),
         "session_read" => ("Read a session's index, text, file history or search.", &["sessionId"], vec![
-            ("sessionId", text("Session id from World, session_list or user")),
+            ("sessionId", text("Session id from World (cloud-… too), session_list or user")),
+            ("machine", text("VM that listed it; takes source, query and at only")),
             ("source", one_of(SOURCES, "Store; pi (Gentle Shell) by default")),
             ("actorId", text("Claude subagent id; omit for main")),
             ("view", one_of(&["index", "text"], "index: milestones; text: content (not with query)")),

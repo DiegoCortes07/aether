@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::aether) mod sessions;
 mod state;
 mod visits;
 #[cfg(test)]
@@ -702,17 +703,7 @@ impl Aether {
     /// A local hint for destination wording. It never initializes the Compute store or probes a VM; the actual
     /// project grant, capability, reachability and capacity are rechecked when a build is prepared.
     pub(in crate::aether) fn has_cloud_builder(&self) -> bool {
-        let Some(data) = self.assistant.memory().and_then(|memory| memory.live_data_dir()) else { return false };
-        let dir = data.join("compute");
-        let path = dir.join("runs.db");
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else { return false };
-        if !metadata.file_type().is_file() { return false; }
-        let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else { return false };
-        let db = Store { conn, dir, read_only: true };
-        super::has_build_builder(&db, None).unwrap_or(false)
+        self.cloud_registry().is_some_and(|db| super::has_build_builder(&db, None).unwrap_or(false))
     }
 
     /// The instructions of the tool, when the user speaks of a machine of theirs, the last answer did or a job is running.

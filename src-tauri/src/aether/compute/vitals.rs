@@ -134,6 +134,18 @@ pub(super) fn last<'a>(db: &Store, known: &'a [Machine], now: u64) -> Vec<Sheet<
     together(known).into_iter().map(|accounts| Vitals::before(db, &accounts, now).sheet(db, accounts)).collect()
 }
 
+/// Each machine by the name that the person reads, which is the one of Google when it is known, with its accounts.
+pub(super) fn named<'a>(db: &Store, known: &'a [Machine]) -> Vec<(String, Vec<&'a Machine>)> {
+    together(known).into_iter().map(|accounts| (kept(db, &accounts).rented.map_or_else(|| accounts[0].id.clone(), |vm| vm.name), accounts)).collect()
+}
+
+/// What Google says now of one machine: `Some(Ok(None))` when it does not have it. `None` if it is not of Google.
+pub(super) fn google_now(db: &Store, accounts: &[&Machine]) -> Option<Result<Option<Rented>, String>> {
+    if !in_google(accounts) { return None; }
+    let known = [Known { host: accounts[0].host.clone(), last: kept(db, accounts).rented }];
+    Some(inventory::look(gcloud::runner_for(&db.dir).as_ref(), &known).map(|mut seen| seen.linked.pop().flatten()))
+}
+
 /// The accounts of one machine are the ones that are reached at the same address.
 fn together(known: &[Machine]) -> Vec<Vec<&Machine>> {
     let mut all: Vec<Vec<&Machine>> = Vec::new();

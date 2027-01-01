@@ -12,7 +12,8 @@ pub(super) struct MissingSessions(Vec<String>);
 
 /// The id as one spelling: a store prefix (`claude:`), case and spaces do not make it another session.
 fn key(call: &Call) -> Option<String> {
-    if call.tool != "session_read" { return None; }
+    // A machine of the user is another place: what this PC does not have may be there.
+    if call.tool != "session_read" || !call.text("machine").is_empty() { return None; }
     let id = bare_session_id(&call.text("sessionId")).trim().to_lowercase();
     (!id.is_empty()).then_some(id)
 }
@@ -20,7 +21,7 @@ fn key(call: &Call) -> Option<String> {
 /// What a read of an id that no store has answers (the envelope loop and the native host say the same): it points to the
 /// session finder, not to paging the whole list. `id` is already cleaned by the caller.
 pub(super) fn not_run(id: &str) -> String {
-    format!("session_read -> not run: no store has session `{id}` (session not found earlier this turn, every store was asked). Do not ask for it again: search for it with session_list {{\"query\":\"<words from the question>\"}} (filters: query, folder, sinceHoursAgo) instead of paging the list, or answer with what you have.")
+    format!("session_read -> not run: no store has session `{id}` in this PC (session not found earlier this turn, every store was asked). Do not ask for it again: search for it with session_list {{\"query\":\"<words from the question>\"}} (filters: query, folder, sinceHoursAgo) instead of paging the list, look in a machine of the user with \"machine\", or answer with what you have.")
 }
 
 impl MissingSessions {
@@ -56,6 +57,8 @@ mod tests {
         let tail = Call { tool: "session_read".into(), args: serde_json::json!({"source": "pi", "sessionId": "live-1", "tail": true}) };
         assert!(missing.blocked(&tail).is_some());
         assert_eq!(missing.blocked(&read("live-2", "pi")), None, "another id is still read");
+        let far = Call { tool: "session_read".into(), args: serde_json::json!({"machine": "lab", "sessionId": "live-1"}) };
+        assert_eq!(missing.blocked(&far), None, "a machine of the user may have it");
     }
 
     #[test]

@@ -14,6 +14,7 @@ Con una máquina [preparada](vm-installer.md), escribe lo que quieres. Aether el
 | Ver si la VM está encendida, qué tiene y cuánto usa | **F8** ([en pantalla](#verlo-en-pantalla)), `/nube` ([qué muestra](#cómo-está-la-máquina)) o «¿está encendida mi VM?» |
 | Saber cómo va | «cómo va la nube», o `/nube` |
 | Ver lo enviado desde todos los proyectos, con sus fechas | «¿qué he mandado a la nube esta semana?» ([qué cuenta](../aether-equipo.md#todo-lo-enviado-a-la-nube)) |
+| Leer las sesiones de tus agentes en la VM | «¿qué sesiones hay en mi VM?» ([cómo funciona](../aether-equipo.md#las-sesiones-de-tus-máquinas)) |
 | Traer un resultado o saber por qué falló | «trae el resultado de la nube» |
 | Ver qué quedó en este PC sin reconectar | «¿Qué trabajos de la VM tengo en este PC?» y luego «¿Dónde están los archivos de la VM 1234abcd?» |
 | Pedir una corrección tras un fallo | «Que Codex arregle la compilación de la nube 1234abcd» |

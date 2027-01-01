@@ -111,6 +111,9 @@ fn a_call_names_what_it_acted_on_as_a_person_would() {
         ("session_read", "claude #a1b2c3 index kinds=user", " ✓ Leí una conversación de Claude Code"),
         ("session_read", "? tail", " ✓ Leí la conversación de un agente"),
         ("session_list", "pi skip=40 limit=20", " ✓ Miré las conversaciones de Gentle Shell"),
+        ("session_list", "? @aether-lab limit=20", " ✓ Miré las conversaciones de aether-lab"),
+        ("session_read", "claude @aether-lab #a1b2c3 at=61", " ✓ Leí una conversación de aether-lab"),
+        ("session_read", "? @cloud- #a1b2c3 text", " ✓ Leí una conversación de un trabajo en la nube"),
         // An id the engine masked names nothing, and a program is no place.
         ("agent_status", "[redacted]", " ✓ Revisé qué hacen tus agentes"),
         ("mission_status", "[redacted]", " ✓ Revisé tus misiones"),
