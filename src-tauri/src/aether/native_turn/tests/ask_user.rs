@@ -96,6 +96,17 @@ fn the_answers_are_a_message_of_the_users_and_the_same_session_goes_on_with_the_
 }
 
 #[test]
+fn the_answers_of_a_form_start_like_any_other_typed_message() {
+    let (r, _) = asking();
+    r.aether.say("exporta el historial").unwrap();
+    let form = r.aether.waiting_form().unwrap();
+    let _console = r.aether.console_events();
+    assert!(!r.memory.settings().enabled, "nothing saved opens it");
+    r.aether.answer_form(form.id, &[Reply::Picked(vec![1])], None, None).unwrap();
+    assert!(r.aether.turn_edits_frozen());
+}
+
+#[test]
 fn after_the_question_nothing_else_runs_and_its_calls_add_up_to_one_form() {
     let (r, _) = chat(|_, mcp| {
         mcp.call("ask_user", scope());

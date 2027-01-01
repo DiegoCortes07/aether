@@ -172,6 +172,15 @@ fn global_in(conn: &Connection) -> AutonomySettings {
         .unwrap_or_default()
 }
 
+/// What the chat goes by: the saved switches or, while none was ever saved, its first-use default. An unreadable row is
+/// a saved one.
+fn of_the_chat(conn: &Connection, global: AutonomySettings) -> AutonomySettings {
+    let missing = !global.enabled && conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM jarvis_settings WHERE key = 'autonomy')", [], |row| row.get::<_, bool>(0)
+    ).unwrap_or(false);
+    if missing { AutonomySettings { enabled: true, edits: true, ..Default::default() } } else { global }
+}
+
 impl Memory {
     pub(super) fn autonomy_cache_invalidate(&self) {
         self.autonomy_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
@@ -262,7 +271,19 @@ impl Memory {
     /// automation. Only a *missing* preference gets the first-run default.
     /// A saved "off", an unreadable row, and an unavailable DB all stay off.
     pub(crate) fn local_chat_edits(&self, folder: Option<&str>) -> bool {
-        self.autonomy_for(folder, true).edits
+        self.chat_autonomy(folder).edits
+    }
+
+    /// `effective_autonomy_for` as the local chat reads it, with its first-use default.
+    pub(crate) fn chat_autonomy(&self, folder: Option<&str>) -> AutonomySettings {
+        self.autonomy_for(folder, true)
+    }
+
+    /// The global switches the local chat starts from: what a change of one of them keeps of the others.
+    pub(crate) fn chat_settings(&self) -> AutonomySettings {
+        let Ok(conn) = self.conn.lock() else { return AutonomySettings::default() };
+        let Ok(generation) = super::db_generation(&conn) else { return AutonomySettings::default() };
+        self.global_autonomy_at(&conn, generation).map(|global| of_the_chat(&conn, global)).unwrap_or_default()
     }
 
     /// What is really allowed in `folder` (global when `None`). Fails closed: an unreadable override means all off.
@@ -274,12 +295,7 @@ impl Memory {
         let Ok(conn) = self.conn.lock() else { return AutonomySettings::default() };
         let Ok(generation) = super::db_generation(&conn) else { return AutonomySettings::default() };
         let Ok(mut global) = self.global_autonomy_at(&conn, generation) else { return AutonomySettings::default() };
-        if interactive && !global.enabled {
-            let missing = conn.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM jarvis_settings WHERE key = 'autonomy')", [], |row| row.get::<_, bool>(0)
-            ).unwrap_or(false);
-            if missing { global = AutonomySettings { enabled: true, edits: true, ..Default::default() }; }
-        }
+        if interactive { global = of_the_chat(&conn, global); }
         if !global.enabled { return AutonomySettings::default(); }
         match folder {
             None => effective_autonomy_for(global, None),

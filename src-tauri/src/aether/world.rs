@@ -85,6 +85,8 @@ pub struct WorldInput<'a> {
     pub programs: &'a [ProgramInfo],
     pub alerts: &'a [Alert],
     pub settings: AutonomySettings,
+    /// How free this chat is (`Aether::freedom_of_turn`); `None` in a supervised host, where the switches decide.
+    pub freedom: Option<&'a str>,
     pub roots: &'a [String],
     pub audit: &'a [AuditEntry],
     pub memory: &'a [ProjectMemory],
@@ -606,10 +608,10 @@ pub(crate) fn world_with_events_and_rows_tuned(
     omit_static_boilerplate: bool,
 ) -> String {
     let s = w.settings.effective();
-    let mut out = format!(
+    let mut out = if let Some(freedom) = w.freedom { format!("## What you may do alone (as the gates answer now; the user reads the same)\n{freedom}\n\n") } else { format!(
         "## What you may do alone (user switches)\nmaster {} | investigate {} | proactive {} | simple messages {} | start agents {} | stop terminals {} | create projects {}\nAnything else waits for the user's yes in the chat.\n\n",
         on(w.settings.enabled), on(s.investigate), on(s.proactive), on(s.auto_message), on(s.auto_spawn), on(s.auto_kill), on(s.auto_create),
-    );
+    ) };
     if !omit_static_boilerplate {
         out.push_str("## Working roots (you may create folders, projects and agents inside them)\n");
         if w.roots.is_empty() { out.push_str("(none)\n"); }
@@ -804,7 +806,7 @@ mod opencode_world_tests {
 
         let input = WorldInput {
             events: &events, terminals: &[], programs: &[], alerts: &[],
-            settings: AutonomySettings::default(), roots: &[], audit: &[], memory: &[], quota: "", now,
+            settings: AutonomySettings::default(), freedom: None, roots: &[], audit: &[], memory: &[], quota: "", now,
         };
         let rendered = world_text(&input);
         assert!(rendered.contains("Gentle Shell: usa la cuota de Claude Code"), "{rendered}");

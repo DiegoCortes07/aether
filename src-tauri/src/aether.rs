@@ -660,6 +660,7 @@ mod operation_host;
 mod request_policy;
 mod halt;
 mod steering;
+pub(crate) mod freedom;
 mod refusal;
 pub(crate) mod orders;
 mod promises;
@@ -3388,8 +3389,9 @@ impl Aether {
         // A requested job may need a read or another proposal after it finishes.
         // Its wake still has the unasked gate, no provider terminal and no
         // permission to repeat the original command or run a different one.
-        let interactive = !voice && paths.is_empty() && picked.is_none() && key.is_some()
-            && answers.is_none_or(|a| a.woken && a.project_followup) && self.local_chat();
+        // A line with an image and the answers of a form are typed by the user as much as any other.
+        let interactive = !voice && picked.is_none() && key.is_some()
+            && answers.is_none_or(|a| !a.woken || a.project_followup) && self.local_chat();
         let turn_edits = memory.as_ref().is_some_and(|m| if interactive {
             m.local_chat_edits(None)
         } else {
@@ -5695,7 +5697,8 @@ impl Aether {
         let quota = self.quota_text();
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
         let pulse = world::event_pulse(events, now, self.assistant.mirror_progress());
-        let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now };
+        let freedom = self.freedom_of_turn();
+        let input = world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, freedom: freedom.as_deref(), roots, audit: &audit, memory: &mem, quota: &quota, now };
         format!("{}{pulse}{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background_text(now),
             self.waits.world_text(self.conversation_key().as_ref(), now), self.integrator_world_missions(), budget,
             world::world_with_events_and_rows_tuned(&input, &waits, precomputed_rows, scope, missions, omit_static_boilerplate))

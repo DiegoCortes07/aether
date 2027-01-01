@@ -416,6 +416,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn set_memory_synthesis(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
     /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
     fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
+    /// How free the chat is right now, as its gates answer (`aether/freedom.rs`).
+    fn freedom(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
 
 impl Engine for aether::Aether {
@@ -584,6 +586,9 @@ impl Engine for aether::Aether {
     fn set_memory_synthesis(&self, on: bool) -> Result<(), String> { aether::Aether::set_memory_synthesis(self, on) }
     fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
         aether::Aether::autonomy_status_line(self, session, terminals)
+    }
+    fn freedom(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        aether::Aether::freedom(self, session, terminals)
     }
     fn conversation(&self) -> Result<Conversation, String> {
         self.current_conversation()
@@ -1780,9 +1785,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     fn autonomy_details(&self, session: Option<&str>) -> Option<String> {
-        let engine = self.engine.as_ref().filter(|engine| engine.edits_enabled())?;
+        let engine = self.engine.as_ref()?;
         let terminals = self.host.as_ref().map(assistant::HostObservation::latest_sessions).unwrap_or_default();
-        engine.autonomy_status_line(session, &terminals)
+        let edits = engine.edits_enabled().then(|| engine.autonomy_status_line(session, &terminals)).flatten();
+        let lines: Vec<String> = engine.freedom(session, &terminals).into_iter().chain(edits).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// `Pregunta pendiente: …` of `/status` and `/context`.
