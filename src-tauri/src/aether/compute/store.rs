@@ -186,6 +186,12 @@ impl Store {
             .unwrap_or_else(|_| "una hora desconocida".into())
     }
 
+    /// The same with its day.
+    pub fn day(&self, at_ms: u64) -> String {
+        self.conn.query_row("SELECT strftime('%Y-%m-%d %H:%M',?1/1000,'unixepoch','localtime')", [at_ms], |r| r.get(0))
+            .unwrap_or_else(|_| "una fecha desconocida".into())
+    }
+
     /// Whether this registry gave that ID to a project.
     pub fn knows_project(&self, id: &str) -> Result<bool, String> {
         self.conn.query_row("SELECT EXISTS(SELECT 1 FROM compute_projects WHERE project_id=?1)",

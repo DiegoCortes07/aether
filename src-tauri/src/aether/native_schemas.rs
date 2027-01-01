@@ -184,7 +184,8 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
         ]),
         "cloud_machine" => ("Run agents, builds, tests or verified deliveries on user's cloud VM.", &["action"], vec![
             ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"], "status(VMs on/off, specs, CPU/RAM/disk use, jobs)|agent|build|deliver(merge+test+build+return)|result|cancel|prepare|terminal|repair(failed build id+agent)|files|restart(VM)")),
-            ("folder", text("Absolute project path (optional for status)")),
+            ("folder", text("Absolute project path (status: omit for all projects, with dates)")),
+            ("sinceHoursAgo", whole("status: jobs and deliveries of the last N hours")),
             ("task", text("Agent brief (<=4 KB); no solution")),
             ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair; user-named agent")),
             ("level", one_of(&["release", "full", "release-windows"], "build level: release-windows|release|full")),

@@ -33,3 +33,9 @@ No se cierra, lo pida quien lo pida:
 | Procesos de otro usuario o que el sistema necesita | Windows o Linux dejarían de funcionar bien |
 
 En Windows el programa termina en el acto: lo que no hayas guardado se pierde. En Linux se le pide primero que cierre y, si en tres segundos sigue ahí, se le obliga.
+
+## Todo lo enviado a la nube
+
+`cloud_machine` con `action="status"` y sin `folder` cuenta los trabajos y las entregas de todos los proyectos, con su fecha: primero lo que está en marcha y después los ocho últimos terminados. Con `sinceHoursAgo` salen hasta 40 de ese tiempo. Con `folder`, solo los de ese proyecto.
+
+Ese registro está en este PC, así que también responde con la máquina apagada. De las carpetas que el chat no puede abrir solo se dice cuántos hay.

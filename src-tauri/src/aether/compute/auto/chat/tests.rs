@@ -15,6 +15,8 @@ use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermErr
 use serde_json::json;
 use std::{fs, sync::Mutex};
 
+mod away;
+
 /// The chat of a new Aether over the data of another one, with a simulated VM at the other end.
 fn open_aether(cloud: &Arc<Cloud>, data: &Path) -> Harness {
     let memory = Arc::new(Memory::open(&data.join("memory.db")).unwrap());

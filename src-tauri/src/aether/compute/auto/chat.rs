@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod state;
 mod visits;
 #[cfg(test)]
 mod tests;
@@ -94,6 +95,9 @@ struct Request {
     mode: Option<String>,
     #[serde(default)]
     windows: Option<bool>,
+    /// Only for the state: what happened in the last hours.
+    #[serde(default, rename = "sinceHoursAgo")]
+    since_hours: Option<u64>,
 }
 
 impl Request {
@@ -605,7 +609,7 @@ fn overview(
         let now = (io.now)();
         for d in shown_deliveries {
             if d.phase.is_terminal() {
-                lines.push(format!("- {}", d.summary));
+                lines.push(format!("- {} · {}", d.summary, db.day(d.updated_ms)));
             } else {
                 let step = followed.iter().find(|(target, _)| *target == d.target_lock())
                     .map(|(_, step)| step.as_str()).filter(|s| !s.is_empty());
@@ -628,7 +632,8 @@ fn overview(
             let progress = if r.phase != Phase::Ended && on(&r.plan.run.destination) == Some(None) {
                 format!("sin contacto · no se sabe cómo sigue · última noticia a las {}", db.clock(r.changed_ms))
             } else { state(db, r, step, (io.now)()) };
-            lines.push(format!("- {:.8} · {} · {}", r.id(), what(r), progress));
+            let ended = if r.phase == Phase::Ended { format!(" · {}", db.day(r.changed_ms)) } else { String::new() };
+            lines.push(format!("- {:.8} · {} · {}{ended}", r.id(), what(r), progress));
         }
     }
     Ok(lines.join("\n"))
@@ -763,6 +768,9 @@ impl Aether {
         if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some() || mode.is_some()) {
             return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
+        }
+        if req.action != Action::Status && req.since_hours.is_some() {
+            return self.refuse(TOOL, &crate::aether::refusal::Because::Arguments.says("sinceHoursAgo solo se usa con action=\"status\""));
         }
         // It opens at once, and nobody asked for it.
         if req.action == Action::Terminal && self.waits.unasked() { return self.refuse(TOOL, UNASKED_REFUSAL); }
@@ -1189,6 +1197,12 @@ impl Aether {
         let place = here.as_ref().map(|(root, project)| (Checkout::new(self.runner.as_ref(), root), project.as_str()));
         let asks = !self.read_only_host();
         let mut text = overview(&mut db, place.as_ref().map(|(repo, project)| (repo, *project)), &followed, asks, &io)?;
+        if here.is_none() || req.since_hours.is_some() {
+            let only = here.as_ref().map(|(_, project)| project.as_str());
+            for line in state::dated(&db, only, req.since_hours, &|root| self.compute_folder(&root.to_string_lossy()).is_ok(), &followed)? {
+                text.push_str(&format!("\n{line}"));
+            }
+        }
         if let (true, Some((root, project))) = (asks, &here) {
             if self.agent_repository(&root.to_string_lossy()).is_ok() {
                 for d in delivery::delivery_status(&db, project, None)? {
