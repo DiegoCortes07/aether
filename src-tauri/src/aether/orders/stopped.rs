@@ -85,6 +85,9 @@ fn close(text: &str) -> Close {
     Close::Unsaid
 }
 
+/// Whether it closed with the line it is asked to close with, whatever it says.
+pub fn says_it_closed(text: &str) -> bool { close(text) != Close::Unsaid }
+
 fn has(text: &str, words: &[&str]) -> bool { words.iter().any(|word| text.contains(word)) }
 
 /// What it waits for can only come from the user: a decision, or a way in.

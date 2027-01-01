@@ -122,6 +122,8 @@ const AWAY_FINISH: &str = "Antes de dar la tarea por terminada, comprueba que el
 - Deja tus cambios en esta carpeta, sin crear ramas ni hacer commits: al terminar, AETHER los recoge y los deja en una rama aparte del repositorio del usuario.\n\
 - No integres ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra explicando qué lograste, qué comprobaste y con qué resultado, y qué quedó pendiente. Si no cambiaste nada, di por qué.";
+/// Where to build, for an agent of an order.
+pub(in crate::aether) const ORDER_BUILDS: &str = "AETHER compila y prueba el conjunto cuando terminen todos los agentes: no preguntes dónde compilar ni ejecutes compilaciones o suites completas. Haz aquí solo las comprobaciones específicas de tu cambio que el proyecto permita, e informa cuáles hiciste y con qué resultado.";
 /// What goes before a handoff that was written for a mission of this PC and is now read in another machine.
 const AWAY_STORED: &str = "El handoff que sigue se escribió para una misión en el PC del usuario y ahora lo recibes en otra máquina. Estas líneas sustituyen lo que diga sobre dónde trabajas (`project`), dónde compilar (`build_location`) y cómo dejas el trabajo (`finish`). Las herramientas de AETHER que nombre no están aquí. Todo lo demás sigue igual.";
 
@@ -370,6 +372,8 @@ pub(crate) struct Handoff {
     folder_reason: Option<FolderReason>,
     /// Whether its agent works in a machine of the user, out of reach of this PC (`for_cloud`).
     away: bool,
+    /// Whether it is part of an order, which builds and checks the whole by itself after it (`within_order`).
+    in_order: bool,
     markdown: String,
     /// Byte range of AETHER's own closing words, never a match inside quoted history.
     finish: std::ops::Range<usize>,
@@ -509,6 +513,7 @@ impl Handoff {
             git_only,
             folder_reason: None,
             away: false,
+            in_order: false,
             markdown: String::new(),
             finish: 0..0,
         };
@@ -581,7 +586,7 @@ impl Handoff {
         }
         say("acceptance", acceptance);
         // The machine adds the same rule in its own words, after the handoff (`aether-node`, `BUILD_GUIDANCE`).
-        if !self.away { say("build_location", crate::aether::build_location::HANDOFF); }
+        if !self.away { say("build_location", if self.in_order { ORDER_BUILDS } else { crate::aether::build_location::HANDOFF }); }
         if let Some(notice) = self.web_notice {
             say("public_web_research", notice);
         } else if requests_public_web_research(self.request.as_deref().unwrap_or(objective), constraints) {
@@ -729,6 +734,13 @@ impl Handoff {
             self.git_only = true;
             self.render();
         }
+        self
+    }
+
+    /// The same handoff for an agent of an order: nobody is there to choose where to build, and the order does it.
+    pub(in crate::aether) fn within_order(mut self) -> Self {
+        self.in_order = true;
+        self.render();
         self
     }
 

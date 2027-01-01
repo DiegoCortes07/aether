@@ -80,11 +80,14 @@ pub(super) fn plant(runner: &dyn Runner, repo: &Path, from: Option<&str>, title:
 
 /// Makes the branch and the folder, or finds them made and ready to join something in them.
 pub(super) fn grow(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
-    let path = folder(tree);
-    if path.exists() {
-        worktree::registered(runner, &planned(repo, tree)).map_err(local)?;
-        return tidy(runner, repo, tree);
-    }
+    let made = folder(tree).exists();
+    stand(runner, repo, tree)?;
+    if made { tidy(runner, repo, tree) } else { Ok(()) }
+}
+
+/// Makes the branch and the folder, or finds them made. What is in the folder stays as it is.
+pub(super) fn stand(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
+    if folder(tree).exists() { return worktree::registered(runner, &planned(repo, tree)).map(|_| ()).map_err(local); }
     match branch_tip(runner, repo, &tree.branch).map_err(local)? {
         None => worktree::create(runner, &planned(repo, tree)).map_err(local),
         // Somebody removed the folder, and the commits are still there.
@@ -137,8 +140,11 @@ pub(super) fn head(runner: &dyn Runner, tree: &Tree) -> Result<String, Snag> {
     git(runner, &folder(tree), &["rev-parse", "--verify", "HEAD"]).map(|sha| sha.trim().to_owned()).map_err(local)
 }
 
+/// The last commit of a branch, if there is such a branch.
+pub(super) fn tip(runner: &dyn Runner, repo: &Path, branch: &str) -> Result<Option<String>, Snag> { branch_tip(runner, repo, branch).map_err(local) }
+
 pub(super) fn end_of(runner: &dyn Runner, repo: &Path, branch: &str) -> Result<String, Snag> {
-    branch_tip(runner, repo, branch).map_err(local)?.ok_or_else(|| Snag::Yours(format!("la rama «{branch}» ya no existe")))
+    tip(runner, repo, branch)?.ok_or_else(|| Snag::Yours(format!("la rama «{branch}» ya no existe")))
 }
 
 /// How many commits the agents started from that the branch does not have. `starts`: the commits they started from that

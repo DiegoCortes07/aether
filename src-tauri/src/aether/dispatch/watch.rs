@@ -60,7 +60,7 @@ impl Quiet {
 
 /// An older closed turn may be visible while the mirror is still catching up
 /// with a later prompt. A local event store has no transport to wait for.
-pub(super) fn current(progress: Option<crate::store::MirrorProgress>, now: u64) -> bool {
+pub(in crate::aether) fn current(progress: Option<crate::store::MirrorProgress>, now: u64) -> bool {
     progress.is_none_or(|p| p.live && p.behind == 0
         && p.last_ok_ms.is_some_and(|at| now.saturating_sub(at) <= crate::store::MIRROR_STALE_MS))
 }
