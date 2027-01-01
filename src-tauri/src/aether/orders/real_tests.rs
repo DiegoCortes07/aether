@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod process;
+
 /// What an agent was told, and where it is.
 struct Told { program: String, folder: PathBuf, text: String, times: usize }
 
@@ -150,35 +152,38 @@ impl Provider for Reviewer {
     }
 }
 
-struct Stage { temp: TempRepo, store: Arc<EventStore>, memory: Arc<Memory>, host: Arc<Host>, reviewer: Arc<Reviewer> }
+/// The folder goes last: what is open in it is closed first.
+struct Stage { store: Arc<EventStore>, memory: Arc<Memory>, host: Arc<Host>, reviewer: Arc<Reviewer>, temp: TempRepo }
 
 fn act(does: impl Fn(&Told) -> Does + Send + Sync + 'static) -> Act { Arc::new(does) }
 
-fn stage(does: impl Fn(&Told) -> Does + Send + Sync + 'static) -> Stage {
-    let temp = temp_repo();
-    let store = Arc::new(EventStore::new(500));
-    let memory = Arc::new(Memory::open_in_memory().unwrap());
+fn stage(does: impl Fn(&Told) -> Does + Send + Sync + 'static) -> Stage { stage_over(temp_repo(), Memory::open_in_memory().unwrap(), does) }
+
+fn stage_over(temp: TempRepo, memory: Memory, does: impl Fn(&Told) -> Does + Send + Sync + 'static) -> Stage {
+    let (store, memory) = (Arc::new(EventStore::new(500)), Arc::new(memory));
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
     memory.aether_add_root(&temp.root.to_string_lossy(), 2).unwrap();
     let sessions = temp.root.join("stores/native-claude/project");
     let host = Arc::new(Host { store: store.clone(), seats: Arc::default(), act: Mutex::new(act(does)), log: Mutex::default(), sessions, broke: Arc::default() });
-    Stage { temp, store, memory, host, reviewer: Arc::default() }
+    Stage { store, memory, host, reviewer: Arc::default(), temp }
+}
+
+/// The engine of a process that carries orders. Another one knows nothing of the first but what was saved.
+fn engine_over(store: &Arc<EventStore>, model: Arc<dyn Provider>, terminals: Arc<dyn Terminals>, memory: &Arc<Memory>, root: &Path) -> Arc<Aether> {
+    let assistant = Arc::new(Assistant::new(store.clone(), model, None, Limits::default()));
+    assistant.set_terminals(terminals);
+    let engine = Aether::with(assistant.clone(), Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_millis(1_500));
+    engine.work_apart();
+    assistant.set_memory(memory.clone());
+    *engine.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 400, max_ms: 60_000 };
+    *engine.handoff_store.lock().unwrap() = Some(HandoffStore::new(root.join("handoffs")));
+    engine.set_profile_source(Arc::new(Vec::new));
+    engine.set_transcript_roots_for_test(Some(vec![root.join("stores")]));
+    engine
 }
 
 impl Stage {
-    /// The engine of a process that carries orders. Another one knows nothing of the first but what was saved.
-    fn engine(&self) -> Arc<Aether> {
-        let assistant = Arc::new(Assistant::new(self.store.clone(), self.reviewer.clone() as Arc<dyn Provider>, None, Limits::default()));
-        assistant.set_terminals(self.host.clone());
-        let engine = Aether::with(assistant.clone(), Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_millis(1_500));
-        engine.work_apart();
-        assistant.set_memory(self.memory.clone());
-        *engine.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 400, max_ms: 60_000 };
-        *engine.handoff_store.lock().unwrap() = Some(HandoffStore::new(self.temp.root.join("handoffs")));
-        engine.set_profile_source(Arc::new(Vec::new));
-        engine.set_transcript_roots_for_test(Some(vec![self.temp.root.join("stores")]));
-        engine
-    }
+    fn engine(&self) -> Arc<Aether> { engine_over(&self.store, self.reviewer.clone(), self.host.clone(), &self.memory, &self.temp.root) }
 
     /// Carries every order until none goes on without the user, or `stay` says to leave. The waits between looks are short.
     fn carry(&self, mut stay: impl FnMut() -> bool) {

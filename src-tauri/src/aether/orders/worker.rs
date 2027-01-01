@@ -32,11 +32,11 @@ const LOCK: &str = "orders.lock";
 const NEWEST: &str = "orders.app";
 
 /// How the one that works ends, besides 0: another one already does it, or something to do came while it was leaving.
-const TAKEN: i32 = 3;
+pub(super) const TAKEN: i32 = 3;
 const AGAIN: i32 = 4;
 
 /// Without anything that goes on without the user for this long, it ends.
-const IDLE: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 /// A launch takes a moment to hold the lock: nobody launches another one meanwhile.
 const LAUNCHING: Duration = Duration::from_secs(20);
 /// Whoever looks at whether the lock is free holds it for an instant.
@@ -138,7 +138,7 @@ fn offered(root: &Path) -> Option<(PathBuf, u128)> {
 // ---- starting it again ---------------------------------------------------------------------------------------------------
 
 /// Runs `work` again each time it falls, until it ends by itself. It gives how it ended and how long it lived.
-fn keep(mut work: impl FnMut() -> (Option<i32>, Duration), wait: impl Fn(Duration)) -> i32 {
+pub(super) fn keep(mut work: impl FnMut() -> (Option<i32>, Duration), wait: impl Fn(Duration)) -> i32 {
     let mut falls = 0;
     while falls < MOST_FALLS {
         let (code, lived) = work();
@@ -159,7 +159,7 @@ fn work() -> (Option<i32>, Duration) {
 }
 
 /// A program of ours without a window. On Windows all that it starts later shares its hidden console, so nothing flashes.
-fn hidden(exe: &Path) -> Command {
+pub(super) fn hidden(exe: &Path) -> Command {
     let mut command = Command::new(exe);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
