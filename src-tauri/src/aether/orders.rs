@@ -16,6 +16,6 @@ mod words;
 #[cfg(test)]
 mod words_tests;
 
-pub(crate) use model::{Command, Order, Status, Telling};
+pub(crate) use model::{Command, Order, State, Status, Step, Telling};
 #[cfg(test)]
 pub(crate) use model::{Asks, Grant, Hire, Job, Land, Place, Reply};

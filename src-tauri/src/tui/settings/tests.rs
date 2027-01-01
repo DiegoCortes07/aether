@@ -84,6 +84,7 @@ fn without_a_data_root_nothing_is_read_and_saving_says_it_failed() {
     assert!(save_alias("a1", Some("revisor")).is_err());
     assert_eq!(saved_ornaments(["heart", "name"]), [false, false], "planet-ornaments: off");
     assert!(save_ornament("heart", true).is_err());
+    assert!(!saved_orders_open() && save_orders_open(true).is_err());
 }
 
 // planet-ornaments: `/planet` saves each ornament on its own.
@@ -104,6 +105,20 @@ fn an_ornament_is_saved_on_its_own_keeping_the_other_one_and_every_other_key() {
     save_ornament("name", true).unwrap();
     let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "planet": { "name": true } }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_list_of_orders_is_read_back_as_the_user_left_it_and_closed_until_then() {
+    let dir = scratch();
+    assert!(!saved_orders_open(), "no file yet");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme": "claro", "orders_open": "sí"}"#).unwrap();
+    assert!(!saved_orders_open(), "not a yes or no");
+    save_orders_open(true).unwrap();
+    assert_eq!((saved_orders_open(), saved_theme().as_deref()), (true, Some("claro")));
+    save_orders_open(false).unwrap();
+    assert!(!saved_orders_open());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

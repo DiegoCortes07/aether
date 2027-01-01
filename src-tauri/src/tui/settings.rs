@@ -164,6 +164,23 @@ pub(super) fn save_ornament(name: &str, on: bool) -> io::Result<()> {
     .map(drop)
 }
 
+/// The key of the list of orders of the chat (`chat::orders`), open or closed: `{"orders_open": true}`.
+const ORDERS_OPEN: &str = "orders_open";
+
+/// Whether the user left the list of orders open; closed when there is no file, no root, no such key or another value.
+pub(super) fn saved_orders_open() -> bool {
+    with_settings(|s| s.get(ORDERS_OPEN).and_then(Value::as_bool)).flatten().unwrap_or_default()
+}
+
+/// Saves whether the list of orders is `open`, keeping every other key of the file. Fails, changing nothing, when there
+/// is no data root or the file cannot be written.
+pub(super) fn save_orders_open(open: bool) -> io::Result<()> {
+    update(|settings| {
+        settings.insert(ORDERS_OPEN.to_owned(), Value::Bool(open));
+    })
+    .map(drop)
+}
+
 /// The key of the quotas taken off the board (`/cuotas`): `{"hidden_quotas": ["codex", "deepseek"]}`.
 const HIDDEN_QUOTAS: &str = "hidden_quotas";
 

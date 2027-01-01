@@ -125,6 +125,7 @@ mod brief;
 pub(super) mod code_view;
 mod speakers;
 mod merge;
+pub(super) mod orders;
 mod context_window;
 mod mission_card;
 mod process;
@@ -4026,7 +4027,10 @@ pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
 /// (what the conversation itself has to say: content below the view, or that the view is scrolled). The keys are the
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
-pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) { render_beside(frame, inner, panel, 0) }
+
+/// `render` where the list of agents will be drawn over the last `taken` columns: the list of orders hangs beside it.
+pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken: u16) {
     panel.log().last_view.set(None);
     if panel.render_integrations(frame, inner) { panel.form_unseen(); return; }
     let (inner, spectator) = panel.live_test.areas(inner);
@@ -4040,6 +4044,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     universe::paint(frame.buffer_mut(), inner);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
+    let orders = panel.orders.place(parts.body, taken);
     let mut progress = None;
     if pinned.progress.height > 0 {
         let lines = panel.progress_lines(usize::from(pinned.progress.width), usize::from(pinned.progress.height));
@@ -4307,6 +4312,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         visible.total_rows.saturating_add(visible.remaining_entries.saturating_mul(4)).saturating_sub(talk).max(1)
     };
     scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, hidden, below);
+    // Over the conversation, which was laid out without it. Its last row, which is the footer's, is never under it.
+    if let Some(orders) = orders { orders.render(frame.buffer_mut()); }
 
     if let Some(footer) = footer {
         clear(frame.buffer_mut(), footer);
