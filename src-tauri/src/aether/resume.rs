@@ -86,6 +86,25 @@ fn mode_text(mode: &str) -> String {
     format!("{said} ({mode})")
 }
 
+/// The mode a session goes on with (None: its program's own configuration) and how the card says it.
+fn permissions_of(saved: &Saved, ask_first: bool) -> Result<(Option<String>, String), String> {
+    let name = launch::label(saved.program);
+    let same = |had: &str| format!("los mismos con que corría: {}", mode_text(had));
+    Ok(match (&saved.permissions, ask_first) {
+        (Permissions::OwnConfig, true) => return Err(format!("{name} toma los permisos de su propia configuración: no puedo cambiarlos al reanudar")),
+        (Permissions::OwnConfig, false) => (None, format!("los de la configuración de {name}; la sesión no guarda otros")),
+        (Permissions::Mode(had), true) => { let mode = asking(saved.program, Some(had)); let text = if mode == *had { same(had) } else { format!("{}; antes corría {}", mode_text(&mode), mode_text(had)) }; (Some(mode), text) }
+        (Permissions::Mode(had), false) => (Some(had.clone()), same(had)),
+        // Not known: never wider than asking, whatever the user's settings say for a new session.
+        (Permissions::Unsaid(named), _) => {
+            let mode = asking(saved.program, named.as_deref());
+            let why = named.as_ref().map_or_else(|| "la sesión no dice con cuáles corría".to_owned(), |n| format!("corría con un modo que no puedo repetir («{}»)", clean(n, 40)));
+            let text = format!("{}; {why}", mode_text(&mode));
+            (Some(mode), text)
+        }
+    })
+}
+
 fn ago(ms: u64) -> String {
     match ms / 60_000 {
         0 => "hace menos de un minuto".into(),
@@ -148,28 +167,10 @@ impl Aether {
         if is_assistant_workspace(&folder) || self.assistant.internal_folder(&folder) {
             return Err("esa sesión es del propio AETHER, no de un agente tuyo".into());
         }
-        let same = |had: &str| format!("los mismos con que corría: {}", mode_text(had));
-        let (mode, permissions) = match (&saved.permissions, ask_first) {
-            (Permissions::OwnConfig, true) => return Err(format!("{name} toma los permisos de su propia configuración: no puedo cambiarlos al reanudar")),
-            (Permissions::OwnConfig, false) => (None, format!("los de la configuración de {name}; la sesión no guarda otros")),
-            (Permissions::Mode(had), true) => { let mode = asking(saved.program, Some(had)); let text = if mode == *had { same(had) } else { format!("{}; antes corría {}", mode_text(&mode), mode_text(had)) }; (Some(mode), text) }
-            (Permissions::Mode(had), false) => (Some(had.clone()), same(had)),
-            // Not known: never wider than asking, whatever the user's settings say for a new session.
-            (Permissions::Unsaid(named), _) => {
-                let mode = asking(saved.program, named.as_deref());
-                let why = named.as_ref().map_or_else(|| "la sesión no dice con cuáles corría".to_owned(), |n| format!("corría con un modo que no puedo repetir («{}»)", clean(n, 40)));
-                let text = format!("{}; {why}", mode_text(&mode));
-                (Some(mode), text)
-            }
-        };
+        let (mode, permissions) = permissions_of(&saved, ask_first)?;
         // An incompatibility is said before the confirmation card: a mode the open host would ignore is refused here,
         // never after asking the user to confirm a resume that could come back with wider permissions.
-        let check = crate::terminal::protocol::LaunchOptions { permissions: mode.clone(), shared_cargo_target: true, ..Default::default() };
-        if let Some(term) = self.assistant.terminals() {
-            if let Err(err) = term.preflight_launch(saved.program, &check) {
-                return Err(launch::resume_error(saved.program, &err));
-            }
-        }
+        self.can_go_on(saved.program, mode.as_ref())?;
         let title = saved.title.as_deref().map(|t| clean(t, 80)).filter(|t| !t.trim().is_empty());
         let tag = short(&saved.id);
         let which = title.as_ref().map_or_else(|| tag.clone(), |t| format!("«{t}» ({tag})"));
@@ -212,6 +213,35 @@ impl Aether {
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Action { token: issued.token, proposal: issued.proposal, danger, expires_at: issued.expires_at, then });
         Ok(ToolOutcome::Ask(question))
+    }
+
+    /// Whether the open host starts `program` with exactly that mode.
+    fn can_go_on(&self, program: &str, mode: Option<&String>) -> Result<(), String> {
+        let check = crate::terminal::protocol::LaunchOptions { permissions: mode.cloned(), shared_cargo_target: true, ..Default::default() };
+        self.assistant.terminals().map_or(Ok(()), |term| term.preflight_launch(program, &check).map_err(|err| launch::resume_error(program, &err)))
+    }
+
+    /// Opens again the session of an agent of AETHER whose terminal is not there any more: in the folder it was given and
+    /// with the permissions it had. Whoever asks did see that terminal close, so nothing is asked; one that is open
+    /// somewhere else is refused like any other. The new terminal.
+    pub(super) fn resume_own(&self, session: &str, folder: &str) -> Result<String, String> {
+        let saved = self.saved_session(session)?;
+        let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
+        if let Some(why) = resume_refusal(&list, &saved.id, &saved.lock) { return Err(why); }
+        let (place, _) = self.folder_of(&saved, folder)?;
+        let (own, place_in) = (norm(folder), norm(&place));
+        if place_in != own && !place_in.starts_with(&format!("{own}/")) { return Err("esa sesión terminó trabajando en otra carpeta".into()); }
+        let (permissions, _) = permissions_of(&saved, false)?;
+        self.can_go_on(saved.program, permissions.as_ref())?;
+        let title = saved.title.as_deref().map(|t| clean(t, 80)).filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("{} · {}", launch::label(saved.program), short(&saved.id)));
+        let request = ResumeRequest {
+            program: saved.program.into(), session: saved.id, folder: place, title, permissions, lock: saved.lock,
+            sentence: "reanudar la sesión de un agente de un encargo".into(),
+        };
+        let issued = self.assistant.propose_resume(&request)?;
+        let opened = self.assistant.execute_chat_request(&issued.token, &issued.proposal).map_err(|e| e.message)?;
+        opened.spawned.ok_or_else(|| "el host no devolvió la terminal nueva".to_owned())
     }
 
     /// The session `typed` names. A terminal of the host (`t-…`) stands for the session it was linked to.
