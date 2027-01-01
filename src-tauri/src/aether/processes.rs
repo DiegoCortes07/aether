@@ -23,7 +23,7 @@ mod routing;
 mod serving;
 pub(super) use launch::Plan;
 pub(super) use control::{Stop, STOP_TOOL};
-pub(super) use routing::{delegate_on_failure, direct_tool, only_for_agents, requires_agent, routine_hint, NUDGE};
+pub(super) use routing::{bare_agent_request, delegate_on_failure, direct_tool, only_for_agents, requires_agent, routine_hint, stop_mismatch, vm_stop, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 /// The last lines of a process the model reads, and the characters of each.
 const OUTPUT_LINES: usize = 40;

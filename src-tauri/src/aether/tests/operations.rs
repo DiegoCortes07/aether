@@ -292,6 +292,57 @@ fn nothing_is_typed_into_an_agent_that_shows_a_prompt_of_its_own() {
 }
 
 #[test]
+fn a_bare_first_agent_request_asks_for_the_task_without_a_provider_round_trip() {
+    let r = interactive(&[r#"{"say":"consulted the provider"}"#]);
+    let start = std::time::Instant::now();
+    let reply = r.aether.say("Créame un agente").unwrap().reply;
+    println!("missing task: {:?}", start.elapsed());
+    assert_eq!(reply, "¿Qué tarea quieres que haga el agente?");
+    assert!(r.prompts().is_empty() && r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.aether.history().last().unwrap().text, reply);
+}
+
+#[test]
+fn asking_for_the_agent_picker_reuses_the_live_choice_without_approving_or_replanning() {
+    let r = interactive(&[r#"{"say":"consulted the provider"}"#]);
+    save_root(&r, &r.folder);
+    r.aether.enable_launch_selection();
+    let launch = Call { tool: "start_agent".into(), args: serde_json::json!({
+        "program":"claude", "folder":r.folder, "task":"Revisa el menú"
+    }) };
+    let task = "Crea un agente para revisar el menú";
+    let question = {
+        let _request = r.aether.enter_request(Some(task));
+        match r.aether.dispatch_call(&launch, task, None, None, 4000, None) {
+            ToolOutcome::Ask(question) => question,
+            ToolOutcome::Result(text) => panic!("{text}"),
+        }
+    };
+    let id = r.aether.launch_selection().expect("initial picker").id;
+    let start = std::time::Instant::now();
+    let reply = r.aether.say("enviame la pestana de agente para yo eligir cual va a hacer la tarea").unwrap().reply;
+    println!("existing picker: {:?}", start.elapsed());
+    assert_eq!(reply, question);
+    assert_eq!(r.aether.launch_selection().unwrap().id, id);
+    assert!(r.prompts().is_empty() && r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.cancel_launch_selection(&id));
+}
+
+#[test]
+fn a_report_or_a_vm_stop_is_not_a_request_to_stop_a_local_terminal() {
+    let call = r#"{"calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#;
+    for request in ["mate al agente, es insufrible trabajar ahora mismo contigo.", "Ya maté al agente.",
+        "Mata al agente que estás enviando a la VM"] {
+        let r = interactive(&[call, r#"{"say":"¿A qué trabajo te refieres?"}"#]);
+        r.aether.say(request).unwrap();
+        assert!(r.aether.question_expires().is_none(), "{request}");
+        assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+        assert!(r.host.log.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn interactive_agent_stop_still_requires_a_decision_even_with_auto_kill() {
     let call = r#"{"calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#;
     let r = interactive(&[call]);
@@ -702,9 +753,12 @@ fn frozen_selection_does_not_deadlock_run_operation() {
         tool: "run_operation".into(),
         args: serde_json::json!({"folder": repo.repo, "command": "echo followup-ok", "purpose": "Comprobar"}),
     };
-    let followup_out = r.aether.dispatch_call_with_origin(
-        &read_call, "Sí, adelante", None, None, 4000, None, Some("Sí, adelante"),
-    );
+    // Calling dispatch directly skips say()'s user-request scope. Without that scope
+    // the permission check refuses the operation before reaching the selection gate.
+    let followup_out = {
+        let _request = r.aether.enter_request(Some("Sí, adelante"));
+        r.aether.dispatch_call_with_origin(&read_call, "Sí, adelante", None, None, 4000, None, Some("Sí, adelante"))
+    };
     let (followup_kind, followup_text) = match &followup_out {
         ToolOutcome::Result(text) => ("result", text.as_str()),
         ToolOutcome::Ask(text) => ("ask", text.as_str()),
@@ -722,9 +776,11 @@ fn frozen_selection_does_not_deadlock_run_operation() {
         tool: "run_operation".into(),
         args: serde_json::json!({"folder": repo.repo, "command": "echo ok > guard.txt", "purpose": "Guardar prueba"}),
     };
-    let explicit_out = r.aether.dispatch_call_with_origin(
-        &write_call, "con lo anterior, guarda ok", None, None, 4000, None, Some("con lo anterior, guarda ok"),
-    );
+    let explicit_out = {
+        let typed = "con lo anterior, guarda ok";
+        let _request = r.aether.enter_request(Some(typed));
+        r.aether.dispatch_call_with_origin(&write_call, typed, None, None, 4000, None, Some(typed))
+    };
     let (explicit_kind, explicit_text) = match &explicit_out {
         ToolOutcome::Result(text) => ("result", text.as_str()),
         ToolOutcome::Ask(text) => ("ask", text.as_str()),

@@ -1,6 +1,24 @@
 use super::{direct_tool, only_for_agents, requires_agent, routine_hint};
 
 #[test]
+fn sending_an_agent_is_not_sending_something_to_an_agent() {
+    for request in [
+        "envia un agente con la siguiente mision; arregla el chat",
+        "puedes enviar otro agente, encargado solo de probar aether, usando todos los proveedores de cli",
+        "Mándame un agente para probarlo",
+        "Send another agent to check the parser",
+    ] {
+        assert!(only_for_agents(request), "{request}");
+    }
+    for request in [
+        "envía al agente este mensaje", "manda a un agente el informe", "send an agent a message",
+        "envía esto a la nube", "no envíes otro agente", "¿Puedo enviar un agente?",
+    ] {
+        assert!(!requires_agent(request), "{request}");
+    }
+}
+
+#[test]
 fn common_operational_repairs_stay_on_the_operation_route() {
     assert_eq!(direct_tool("Instálame jq"), Some("run_operation"));
     assert_eq!(routine_hint("Corrige el fallo del comando"), Some("run_operation"));

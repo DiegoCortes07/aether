@@ -2365,6 +2365,7 @@ const PROMPT_CHARS: usize = FIRST_TASK_CHARS;
 /// agent may be. One longer than a routine task (`policy::is_task_text`) still goes, only with the user's yes.
 /// 2026-11-23: a 1,868-character research brief was refused at the old 800.
 const FIRST_TASK_CHARS: usize = crate::assistant::actions::MAX_PAYLOAD_CHARS;
+const AGENT_TASK_QUESTION: &str = "¿Qué tarea quieres que haga el agente?";
 
 /// Reserve space for the paths the terminal will receive after launch, including the generated image names.
 fn first_message_size(task: &str, images: usize) -> usize {
@@ -3854,6 +3855,9 @@ impl Aether {
         } else if answers.is_some() {
             // They answer the model, never a card.
             None
+        } else if let Some(question) = (!voice && paths.is_empty() && attached.is_empty() && total <= limit
+            && !woken && !option_reply && view.is_none()).then(|| self.repeat_picker(text)).flatten() {
+            Some(self.finish_turn(&question, save_transcript))
         } else {
             self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine, None)
                 .or_else(|| desktop.then(|| self.pilot_chat(text, voice)).flatten().map(|reply| { self.drop_backlog(); self.finish_turn(&reply, save_transcript) }))
@@ -3924,7 +3928,10 @@ impl Aether {
                         Ok(profile) => {
                             let local_base = standalone && profile.is_none() && !self.read_only_host();
                             let local = local_base && backlog::decompose_request(text).len() <= 1;
-                            if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
+                            if local && history.is_empty() && view.is_none() && session_id.is_none() && self.direct_chat()
+                                && processes::bare_agent_request(text) {
+                                self.finish_turn(AGENT_TASK_QUESTION, save_transcript)
+                            } else if let Some(reply) = local.then(|| self.agent_integration_chat(text)).flatten() {
                                 // Preserve the last projects of a multi-project report in the transcript.
                                 self.state("hablando");
                                 self.publish_turn_say(reply.clone(), true, save_transcript);
@@ -5760,6 +5767,12 @@ impl Aether {
             return self.propose_batch(call, user, profile, budget, original);
         }
         let confirmation_input = questionnaire::asked_for(original.unwrap_or(user));
+        let local_stop = matches!(call.tool.as_str(), "stop_agent" | processes::STOP_TOOL);
+        if local_stop || (call.tool == compute::auto::chat::TOOL && call.args["action"] == "cancel") {
+            if let Some(why) = processes::stop_mismatch(confirmation_input, local_stop) {
+                return self.refuse_before_dispatch(&call.tool, &refusal::Because::State.says(why));
+            }
+        }
         // Both JSON and native tool calls pass here. Do not change the explicit recovery path
         // that permits only delegation after a failed verification.
         if delegation_only.is_none() {
@@ -6878,7 +6891,7 @@ impl Aether {
         if task.is_empty() {
             self.drop_own_question();
             self.state("esperando");
-            return Err(ToolOutcome::Ask("¿Qué tarea quieres que haga el agente?".into()));
+            return Err(ToolOutcome::Ask(AGENT_TASK_QUESTION.into()));
         }
         if task.starts_with('!') { return Err(self.refuse(tool, "una tarea que empieza con ! ejecutaría un comando de shell; no se permite")); }
         let chars = task.chars().count();

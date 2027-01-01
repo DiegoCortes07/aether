@@ -842,6 +842,17 @@ impl TurnTools {
         let mut tools = Self::catalog(read_only, &self.extra_catalogs, window, desktop);
         let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
         tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
+        if let Some(focus) = self.more.focus {
+            let (first, rest): (Vec<_>, Vec<_>) = tools.into_iter().partition(|t| focus.shows(t["name"].as_str().unwrap_or_default()));
+            tools = first;
+            self.add_turned_on(&mut tools, read_only);
+            if self.more.initial().is_none() {
+                for tool in rest {
+                    if !tools.iter().any(|t| t["name"] == tool["name"]) { tools.push(tool); }
+                }
+            }
+            return tools;
+        }
         self.add_turned_on(&mut tools, read_only);
         tools
     }
@@ -2388,7 +2399,11 @@ impl Aether {
         let mut prior_committed: Vec<String> = Vec::new();
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
-        let more = Arc::new(more_tools::TurnedOn::default());
+        let focus = if !t.continuing && !t.deep && matches!(gate, backlog::OwnedToolGate::Normal)
+            && !self.read_only_host() && !self.web_tainted() && !self.asks_for_an_order() && attached.is_empty() {
+            more_tools::Focus::for_request(self, t.original.unwrap_or(t.user), catalogs.contains("\"cloud_machine\""))
+        } else { None };
+        let more = Arc::new(more_tools::TurnedOn::for_focus(focus));
         let mut stretch = 1;
         // The attempt that runs is a whole stretch, not what was left of one.
         let mut stretches = false;
@@ -2429,7 +2444,9 @@ impl Aether {
             let inspection = if self.read_only_host() { super::INSPECTION_RULES } else { "" };
             let read_only = gate.requires_read_only() || !inspection.is_empty();
             let pilot = self.pilot_tools();
-            let catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
+            let mut catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
+            let focus = more.initial().filter(|_| !read_only);
+            if let Some(focus) = focus { catalog.retain(|name| focus.shows(name)); }
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
             // For lazy-schema runners (AGY), hoist ONLY the session-stable tool prefix out of per-turn
             // `req.prompt` into `req.system` (and `extra_system_hash`) so volatile/domain-intent/extra
@@ -2467,7 +2484,8 @@ impl Aether {
             } else {
                 super::brief_note(t.user)
             };
-            let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
+            let route = focus.map_or_else(String::new, |f| format!("\n{} For other tools call more_tools with no arguments.\n", f.hint()));
+            let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}{route}", t.cut);
             let can_bind = !scoped && window.is_none() && !t.engine.is_direct_api()
                 && t.engine.images().is_empty() && !self.thread.portable.attachment() && !retried;
             let (mut binding, console_system) = if !can_bind {

@@ -442,6 +442,33 @@ impl Selection {
 impl Aether {
     pub(crate) fn enable_launch_selection(&self) { self.select_launch_model.store(true, Ordering::SeqCst); }
 
+    /// Asking for the tab again is not a choice. Keep the validated task, options,
+    /// warnings and deadline together instead of discarding them and planning twice.
+    pub(super) fn repeat_picker(&self, text: &str) -> Option<String> {
+        if text.len() > 160 || self.accepting_batch.load(Ordering::SeqCst) || self.read_only_host() { return None; }
+        let folded = investigation_intent::fold(text.trim().trim_end_matches(['.', '!'])).replace('ñ', "n");
+        let words = folded.split_whitespace().collect::<Vec<_>>();
+        let ["abre" | "muestra" | "muestrame" | "enviame" | "dame", rest @ ..] = words.as_slice() else { return None };
+        let tail = match rest {
+            ["la", "pestana", "de", "agente" | "agentes", tail @ ..]
+            | ["el", "selector", "de", "agente" | "agentes", tail @ ..] => tail,
+            _ => return None,
+        };
+        let purpose = match tail {
+            [] => true,
+            ["para", why @ ..] => {
+                let why = why.strip_prefix(&["yo"]).unwrap_or(why);
+                matches!(why, ["elegir" | "eligir" | "escoger", ..])
+                    && why.iter().skip(1).all(|w| matches!(*w, "el" | "un" | "agente" | "modelo" | "cual" | "va" | "a" | "hacer" | "la" | "tarea"))
+            }
+            _ => false,
+        };
+        if !purpose { return None; }
+        let slot = self.pending.lock().unwrap();
+        let Pending::Selection(selection) = slot.as_ref()? else { return None };
+        (selection.expires_at >= crate::collector::now_ms()).then(|| selection.asked.clone())
+    }
+
     fn saved_profile(&self, name: Option<&str>) -> Option<crate::terminal::gentle_profiles::ProfileInfo> {
         let name = crate::terminal::gentle_profiles::canonical_name(name?);
         self.profiles().into_iter().find(|p| p.name == name)

@@ -1,6 +1,51 @@
 //! `more_tools`: the groups a turn does not list, and what turning one on changes.
 use super::*;
 
+#[test]
+fn action_catalog_matches_the_requested_operation_without_narrowing_research() {
+    for (request, include, omit) in [
+        ("Ejecuta el comando git --version", "run_operation", "dispatch_mission"),
+        ("mata al agente que estas intentando enviar a la VM", "cloud_machine", "search"),
+        ("Detén al agente de la VM. Usa el registro local primero.", "cloud_machine", "stop_agent"),
+        ("Detén al agente local que revisaba la VM", "stop_agent", ""),
+        ("¿Cómo funciona el chat de Aether?", "search", ""),
+        ("Crea un agente para el parser, después sube la rama", "publish_branches", ""),
+    ] {
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            let names = mcp.names();
+            assert!(names.iter().any(|n| n == include) && !names.iter().any(|n| n == omit), "{request}: {names:?}");
+            answer("¿En qué proyecto?")
+        }));
+        let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        r.aether.say(request).unwrap();
+    }
+}
+
+#[test]
+fn action_catalog_starts_small_and_can_recover_the_other_allowed_tools() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let before = mcp.names();
+        for name in ["dispatch_mission", "recommend_agent", "start_agent", "more_tools", "ask_user"] {
+            assert!(before.iter().any(|n| n == name), "{name}: {before:?}");
+        }
+        assert!(!before.iter().any(|n| matches!(n.as_str(), "search" | "run_operation" | "git_status")));
+        let (text, failed) = mcp.call("more_tools", json!({}));
+        assert!(!failed && text.contains("read_file"), "{text}");
+        assert!(text.contains("Grupos ocultos") && text.contains("integracion"));
+        let after = mcp.names();
+        println!("launch catalog: {} tools initially, {} after expansion", before.len(), after.len());
+        assert!(after.starts_with(&before) && after.iter().any(|n| n == "read_file"));
+        assert!(!after.iter().any(|n| n == "worktrees_integrate_apply"));
+        let (reply, failed) = mcp.call("run_operation", json!({"command":"echo no"}));
+        assert!(failed && reply.contains("dispatch_mission"), "{reply}");
+        answer("¿Qué tarea quieres que haga el agente?")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say("puedes enviar otro agente, encargado solo de probar aether").unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("dispatch_mission") && !prompt.contains("files: search"), "{prompt}");
+}
+
 fn group(mcp: &mut Mcp, name: &str) -> (String, bool) { mcp.call("more_tools", json!({"group": name})) }
 
 /// The groups the schema names, in its order.

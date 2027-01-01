@@ -15,6 +15,47 @@ pub(in crate::aether) fn routine_hint(request: &str) -> Option<&'static str> {
     routine(request, Some("project_process solo para el PC o cloud_machine para la VM; pregunta primero si falta el destino"))
 }
 
+/// No prior task or target to infer. Only match the complete, unqualified request.
+pub(in crate::aether) fn bare_agent_request(request: &str) -> bool {
+    if request.len() > 80 { return false; }
+    let text = investigation_intent::fold(request.trim().trim_end_matches(['.', '!']));
+    let text = text.strip_prefix("por favor ").unwrap_or(&text);
+    matches!(text, "creame un agente" | "crea un agente" | "lanza un agente" | "inicia un agente"
+        | "create an agent" | "start an agent")
+}
+
+/// Use the target clause, not "local" in a later instruction about how to look up a job.
+pub(in crate::aether) fn vm_stop(request: &str) -> bool {
+    let target = investigation_intent::fold(request.split([',', '.', ';', '\n']).next().unwrap_or_default());
+    let mut words = target.split_whitespace();
+    matches!(words.next(), Some("mata" | "deten" | "cancela" | "para" | "cancel" | "stop" | "kill"))
+        && words.clone().any(|w| matches!(w, "agente" | "agent" | "trabajo" | "job" | "envio"))
+        && !words.any(|w| matches!(w, "local" | "pc" | "y" | "and"))
+        && crate::aether::compute::auto::guide::named(&target)
+}
+
+/// A report that the user stopped an agent is not a new order.
+/// This can only request clarification, never select a target or authorize a stop.
+pub(in crate::aether) fn stop_mismatch(request: &str, local: bool) -> Option<&'static str> {
+    let text = investigation_intent::fold(request);
+    let mut clauses = text.split([',', '.', ';', '\n']);
+    let clause = clauses.next()?;
+    let words: Vec<_> = clause.split_whitespace().collect();
+    let mut lead = words.as_slice();
+    while let ["yo" | "ya" | "i" | "already", rest @ ..] = lead { lead = rest; }
+    if matches!(lead, ["mate" | "detuve" | "cancele" | "cerre", "al" | "el" | "un", "agente", ..]
+        | ["stopped" | "killed" | "cancelled", "the" | "an", "agent", ..]) {
+        if !clauses.any(|part| matches!(part.split_whitespace().find(|w| !matches!(*w, "ahora" | "now" | "y" | "and")),
+            Some("mata" | "deten" | "cancela" | "stop" | "kill" | "cancel"))) {
+            return Some("Parece que el usuario informa que ya detuvo al agente. No detengas otro: aclara la intención si hay duda.");
+        }
+    }
+    if local && vm_stop(clause) {
+        return Some("La petición nombra una máquina virtual, no una terminal local. Comprueba el trabajo con cloud_machine (files) y usa cancel con su id solo si es inequívoco.");
+    }
+    None
+}
+
 /// A conditional agent request is not authorization to skip the check.
 pub(in crate::aether) fn delegate_on_failure(request: &str) -> bool {
     let folded = investigation_intent::fold(request);
@@ -64,6 +105,15 @@ pub(in crate::aether) fn requires_agent(request: &str) -> bool {
         };
     }
     if task.len() == words.len() && (lead.starts_with('¿') || lead.ends_with('?')) { return false; }
+    // Sending *an agent* to work, not sending a message *to* an agent.
+    // Keep the indirect object ("al agente", "a un agente") off this route.
+    match task {
+        ["envia" | "enviar" | "enviame" | "manda" | "mandar" | "mandame", "un" | "otro", "agente", rest @ ..] =>
+            return matches!(rest, [] | ["a" | "para" | "que" | "con" | "encargado" | "en", ..]),
+        ["send", "an" | "another", "agent", rest @ ..] =>
+            return matches!(rest, [] | ["to" | "for" | "with", ..]),
+        _ => {}
+    }
     let asks_for_agent = task.first().is_some_and(|word| matches!(*word,
         "crea" | "crear" | "creame" | "crees" | "inicia" | "iniciar" | "inicies" | "lanza" | "lanzar" | "lances"
         | "despacha" | "despachar" | "despaches" | "delega" | "delegar" | "delegues" | "usa" | "usar" | "uses"
