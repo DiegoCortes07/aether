@@ -5,7 +5,7 @@ use super::model::{cut, Asks, Change, Command, Land, Order, Question, Reply, Sta
 use super::words::{self, Say, Whom};
 use super::{says, trees};
 use crate::aether::investigation_intent::fold;
-use crate::aether::protocol::{parse_answer, resolve_option_choice, Answer};
+use crate::aether::protocol::{parse_answer, Answer};
 use crate::aether::read_progress::bare_session_id;
 use crate::aether::refusal::{self, Because};
 use crate::aether::{batch, processes, questionnaire, recent_turns, record_turn, Aether, AetherEvent, Call, ToolOutcome};
@@ -476,7 +476,7 @@ impl Aether {
         let which = self.orders.seen().which.clone().filter(|which| which.chat.as_deref() == chat)?;
         if !self.nothing_since(which.at, &which.text) { return None; }
         let titles: Vec<String> = which.orders.iter().map(|(_, title)| title.clone()).collect();
-        let one = resolve_option_choice(text, &titles).and_then(|at| which.orders.get(at)).map(|(id, _)| id.clone())
+        let one = words::choice(text, &titles).and_then(|at| which.orders.get(at)).map(|(id, _)| id.clone())
             .or_else(|| words::named(text, &which.orders).map(str::to_owned))?;
         self.orders.seen().which = None;
         Some((which.say, one))
@@ -709,7 +709,7 @@ fn replies(order: &Order, typed: &str, words: &str, branches: &[String]) -> Vec<
 
 /// Whether `typed` picks, of what is asked, the option that ends the whole order: an answer is never that by itself.
 fn calls_off(asked: &Question, typed: &str) -> bool {
-    resolve_option_choice(typed, &asked.options).is_some_and(|at| matches!(words::say(&asked.options[at], &[]), Some((Say::Cancel, _))))
+    words::choice(typed, &asked.options).is_some_and(|at| matches!(words::say(&asked.options[at], &[]), Some((Say::Cancel, _))))
 }
 
 /// Whether they ask for something to be left out.

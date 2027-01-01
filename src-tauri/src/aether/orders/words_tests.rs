@@ -785,3 +785,29 @@ fn two_questions_are_answered_at_once_and_nothing_else_is_an_answer() {
     assert_eq!(answers("dale una mirada al login", &[&unchecked()], &branches()), [None]);
     to(&stuck(), &["inténtalo de nuevo cuando yo te diga", "no lo intentes de nuevo", "reintenta mañana"], None);
 }
+
+#[test]
+fn an_action_the_user_keeps_is_not_delegated() {
+    for own in ["yo integro", "integro yo", "el merge lo hago yo", "yo me encargo de integrar"] {
+        allows(&format!("lanza 3 agentes y compila en la nube, {own}"), Some(3), Land::Apart, true, Some(Place::Cloud));
+        assert_eq!(changes(own, &branches()).land, Some(Land::Apart), "{own}");
+    }
+    assert_eq!(changes("yo compilo", &branches()).build, Some(false));
+    assert_eq!(changes("¿yo integro?", &branches()).land, None);
+    assert_eq!(changes("«yo integro»", &branches()).land, None);
+    assert_eq!(changes("si yo integro, ¿qué pasa?", &branches()).land, None);
+    let held = read("lanza 3 agentes, integra en main solo si yo doy el ok").unwrap();
+    assert!(held.holds.contains(&Hold::Land));
+    assert!(read("no quiero que lances tres agentes, ni que integres en main").is_none());
+}
+
+#[test]
+fn numeric_answers_must_be_plain_and_choose_an_offered_option() {
+    let (_, options) = says::which_branch(&branches());
+    let target = Question { asks: Asks::Target, text: String::new(), options, asked_ms: 1 };
+    to(&target, &["4", "la 4", "opción 4"], Some(Reply::Apart));
+    to(&target, &["0", "5", "4 o 1", "no la 1", "¿1?", "«1»", "\"1\"", "1.2", "1 si pasa"], None);
+    to(&go_ahead(), &["«sí, hazlo»", "«1»", "no la 1", "1 o 2", "1 cuando yo te diga"], None);
+    to(&go_ahead(), &["1", "opción 1"], Some(Reply::GoAhead));
+    assert_eq!(answers("1", &[&go_ahead(), &target], &branches()), [None, None]);
+}

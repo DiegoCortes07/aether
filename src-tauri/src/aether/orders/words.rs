@@ -355,6 +355,20 @@ impl<'a> Scan<'a> {
 
     fn text(&self, at: usize) -> &str { self.words.get(at).map_or("", |word| word.text.as_str()) }
 
+    /// A whole statement reserving an action for the user is not an instruction to us.
+    fn keeps(&self, kind: Kind) -> bool {
+        self.words.split_inclusive(|w| w.ends).any(|clause| {
+            if clause.iter().any(|w| !w.plain || w.asks) { return false; }
+            let text = clause.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            match kind {
+                Kind::Join => matches!(text.as_str(), "yo integro" | "integro yo" | "el merge lo hago yo"
+                    | "la integracion la hago yo" | "yo hago el merge" | "yo me encargo de integrar"),
+                Kind::Build => matches!(text.as_str(), "yo compilo" | "compilo yo" | "la compilacion la hago yo"),
+                _ => false,
+            }
+        })
+    }
+
     fn clause(&self, at: usize) -> usize { self.words[..at].iter().rposition(|word| word.ends).map_or(0, |at| at + 1) }
     fn clause_end(&self, at: usize) -> usize { self.words[at..].iter().position(|word| word.ends).map_or(self.words.len(), |i| at + i + 1) }
     fn sentence_end(&self, at: usize) -> usize { self.words[at..].iter().position(|word| word.stops).map_or(self.words.len(), |i| at + i + 1) }
@@ -1132,6 +1146,8 @@ pub fn asked(text: &str, branches: &[String]) -> Option<Asked> {
             _ => {}
         }
     }
+    apart |= said.keeps(Kind::Join);
+    no_build |= said.keeps(Kind::Build);
     // «Integra en main. Mejor no toques main».
     targets.retain(|land| !refused.contains(land));
     places.dedup();
@@ -1190,6 +1206,8 @@ pub fn changes(text: &str, branches: &[String]) -> Changes {
             _ => {}
         }
     }
+    if said.keeps(Kind::Join) { lands.push((Land::Apart, false)); }
+    if said.keeps(Kind::Build) { builds.push((false, None)); }
     // «No en main», and not said where: it asks before it goes anywhere.
     let refused: Vec<Land> = lands.iter().filter(|(land, denied)| *denied && *land != Land::Apart).map(|(land, _)| land.clone()).collect();
     lands.retain(|(land, denied)| !denied && !refused.contains(land));
@@ -1207,6 +1225,18 @@ pub fn changes(text: &str, branches: &[String]) -> Changes {
 }
 
 // ---- answers ---------------------------------------------------------------------------------------------------------
+
+/// Order menus can offer more than three options. A quotation or a question is never a choice.
+pub(super) fn choice(text: &str, options: &[String]) -> Option<usize> {
+    if text.contains(['?', '¿', '>', '"', '\'', '«', '»', '“', '”', '`', '\n']) { return None; }
+    let plain = fold(text.trim());
+    let number = plain.strip_prefix("opcion ").or_else(|| plain.strip_prefix("la ")).unwrap_or(&plain);
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        let index = number.parse::<usize>().ok()?.checked_sub(1)?;
+        return (index < options.len()).then_some(index);
+    }
+    crate::aether::protocol::resolve_option_choice(text, options)
+}
 
 /// Words that add nothing to an answer.
 const FILLER: &str = "si ok okay okey dale ya po bueno listo porfa porfavor por favor gracias bro y en a la el lo las los rama branch que sea mejor entonces compila compilalo \
@@ -1234,13 +1264,13 @@ pub fn answers(text: &str, questions: &[&Question], branches: &[String]) -> Vec<
     let scan = Scan::new(&words, branches);
     let later = |i: usize| scan.some_day(i) || (i > 0 || words[i].text != "si") && scan.opens(i).is_some_and(|from| matches!(scan.condition(from, words.len()).0, When::Mine | When::Other));
     if (0..words.len()).any(later) { return none(); }
+    if words.iter().any(|word| !word.plain) { return none(); }
     // «2», «la 2», or the option as it is written: only with one question could it be about that one.
     if let [asked] = questions {
         let same = |words: &[Word]| words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
-        let at = crate::aether::protocol::resolve_option_choice(text, &asked.options).or_else(|| asked.options.iter().position(|option| same(&read(option)) == same(&words)));
+        let at = choice(text, &asked.options).or_else(|| asked.options.iter().position(|option| same(&read(option)) == same(&words)));
         if let Some(at) = at { return vec![option(asked, at)]; }
     }
-    if words.iter().any(|word| !word.plain) { return none(); }
     let mut used = vec![false; words.len()];
     let ready = questions.iter().filter(|asked| asked.asks == Asks::GoAhead).count() == 1;
     let replies: Vec<Option<Reply>> = questions.iter().map(|asked| reply(asked, &words, branches, ready, &mut used)).collect();
