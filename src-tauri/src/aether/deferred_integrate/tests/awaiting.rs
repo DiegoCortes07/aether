@@ -74,7 +74,7 @@ impl Case {
     pub(super) fn quiet_after(&self, ms: u64) { *self.h.aether.settle.lock().unwrap() = watch::Settle { active_ms: 10, idle_ms: ms, max_ms: 60_000 }; }
 
     /// An event of the agent of `slug`, `ago` ms old.
-    fn event(&self, slug: &str, kind: Kind, ago: u64, change: impl FnOnce(&mut AgentEvent)) {
+    pub(super) fn event(&self, slug: &str, kind: Kind, ago: u64, change: impl FnOnce(&mut AgentEvent)) {
         let mut event = AgentEvent::new(Agent::Claude, format!("s-{slug}"), crate::collector::now_ms() - ago, kind);
         event.project = Some(self.tree(slug).to_string_lossy().into_owned());
         change(&mut event);

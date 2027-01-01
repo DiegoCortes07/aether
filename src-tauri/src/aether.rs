@@ -2683,7 +2683,8 @@ impl Aether {
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
         engine.recover_workbenches();
-        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that.
+        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that, or the order it was
+        // kept with.
         engine.recover_schedules();
         engine
     }
@@ -2930,7 +2931,7 @@ impl Aether {
         *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.drop_offered_options();
         drop(self.take_form());
-        self.waits.forget(self.conversation_key().as_ref());
+        self.rebind_deferred(|| self.waits.forget(self.conversation_key().as_ref()));
         self.clear_web();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -3236,7 +3237,7 @@ impl Aether {
         let working = self.turn.try_lock().is_err();
         self.stop.store(true, Ordering::SeqCst);
         // The order it was about stops with it: what that left running may still tell how it ended, and nothing more.
-        if working { self.waits.cut(self.conversation_key().as_ref()); }
+        if working { self.rebind_deferred(|| self.waits.cut(self.conversation_key().as_ref())); }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.assistant.cancel();
         // One take, one answer: what was taken is what gets rejected and what gets reported.
@@ -3549,14 +3550,22 @@ impl Aether {
             let asks = saved_options.as_ref().is_some_and(|options| !options.is_empty())
                 || history.iter().rev().find(|(role, _)| role == "aether").is_some_and(|(_, said)| waits::leaves_a_question(said));
             self.waits.asks(key.as_ref(), asks);
-            if picked.is_some() || _request.is_some() {
+            self.rebind_deferred(|| if picked.is_some() || _request.is_some() {
                 self.waits.heard(key.as_ref(), picked.is_none().then_some(request_text), choice)
             } else {
                 self.waits.overheard(key.as_ref(), Some(request_text), choice);
                 None
-            }
+            })
         };
         let _joined = joined.and_then(|order| self.join_request(order));
+        // A waiting integration may have asked them something: their typed yes or no answers it when nothing else waits for it.
+        let deferred = if woken { None } else {
+            let free = _request.is_some() && picked.is_none() && answers.is_none() && paths.is_empty() && attached.is_empty() && profile_offer.is_none()
+                && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none();
+            let since: Vec<String> = history.iter().rev().take_while(|(role, _)| role == "aether").map(|(_, said)| said)
+                .filter(|said| !said.starts_with("[Opciones ofrecidas")).take(2).cloned().collect();
+            self.answer_deferred(free.then_some(choice.unwrap_or(request_text)), &since)
+        };
         if !save_transcript { self.thread.leases.invalidate(); }
         // Saving in the local transcript does not opt into reusable prompt files.
         if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && !excluded && paths.is_empty() && !engine.is_direct_api()); }
@@ -3665,7 +3674,7 @@ impl Aether {
             // It starts the launch chosen or it is an error: it never becomes a message for the model.
             let launched = self.answer_pending(&user, text, false, save_transcript, limit, &history, session_id, &engine, picked);
             Some(launched.ok_or_else(|| AssistantError::new("stale", launch_selection::STALE))?)
-        } else if let Some(reply) = draft {
+        } else if let Some(reply) = draft.or(deferred) {
             Some(self.finish_turn(&reply, save_transcript))
         } else if let Some((message, query)) = ordered {
             Some(self.message_then_search(message, &query, limit, &history, session_id, &engine, save_transcript)?)

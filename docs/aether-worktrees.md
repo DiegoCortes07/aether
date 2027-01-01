@@ -747,7 +747,8 @@ y la CLI `integrate --apply` se conserva el flujo anterior.
 
 «Cuando terminen los dos, integra las 5 ramas y recompila Aether» es una sola llamada a
 `schedule_worktree_integration`: espera a quien siga trabajando, integra el lote y, si se
-pidió, recompila. Nunca hace push.
+pidió, recompila. Tu encargo la autoriza: cuando llega el momento integra sin volver a
+preguntarte, salvo [en estos casos](#cuándo-te-pregunta-antes-de-integrar). Nunca hace push.
 
 | Argumento | Qué indica |
 |---|---|
@@ -756,16 +757,16 @@ pidió, recompila. Nunca hace push.
 | `wait_for` | Trabajo que debe terminar antes y que no se integra. Puede ser de otro repositorio. |
 | `repo`, `base` | Solo hacen falta si no se deducen de las misiones conocidas. |
 | `strategy`, `verify`, `rebuild` | Como en `worktrees_integrate_apply`. `verify` es `full` si no se dice otra cosa. |
-| `mode` | `confirm_when_ready` (predeterminado): pregunta cuando el lote esté listo; la confirmación queda abierta hasta que respondas o la sustituyas. `preauthorized`: pregunta una vez, al programarlo, y luego integra sin volver a hacerlo. |
+| `mode` | `preauthorized` (predeterminado en el chat): integra cuando el lote esté listo. `confirm_when_ready`: te pregunta entonces, si pediste decidir al final. Un host supervisado usa `confirm_when_ready` si no se dice otra cosa y conserva su tarjeta: la muestra al integrar, o al programar con `preauthorized`. |
 
 - **Lo que se integra son ramas.** Da igual si su misión es de otra sesión de AETHER, si la
   detuviste o si no la lanzó AETHER.
 - **Sin nombres**, entran todas las ramas con worktree que tengan algo por integrar. La
-  tarjeta dice cuáles quedan fuera y por qué; las que no tienen worktree hay que nombrarlas.
+  respuesta dice cuáles quedan fuera y por qué; las que no tienen worktree hay que nombrarlas.
 - **Una rama nombrada que no puede entrar** (por ejemplo, con cambios sin commitear y sin
   agente que los termine) impide programar el lote; se dicen todos los motivos a la vez. Un
   nombre que vale para varias ramas también se rechaza, con sus nombres completos.
-- **La tarjeta avisa** de lo que hoy impediría integrar: base con cambios, verificación sin
+- **La respuesta avisa** de lo que hoy impediría integrar: base con cambios, verificación sin
   configurar, conflictos previstos o falta de pasos de compilación. Es un aviso, no un rechazo.
 
 #### Cuándo da por terminado a un agente
@@ -784,19 +785,35 @@ otra sesión de AETHER:
 - **Un agente en una terminal que no es de AETHER** cuenta igual, hasta 2 horas después de su
   última actividad.
 - **Lo que pasó antes de tu pedido no hace esperar.** Si un agente ya había cerrado su turno con
-  una pregunta o un error, la tarjeta lo dice y su rama entra como está.
+  una pregunta o un error, la respuesta lo dice y su rama entra como está.
 - **Una operación a la vez.** Si hay otra en curso en el repositorio, o una pregunta abierta en
   el chat, el lote espera su turno.
 - **Lo que ya no hace falta, queda fuera.** Una rama que entretanto se integró por otra vía, o
   que acabó sin commits, sale del lote y se dice.
 - **Cerrar AETHER no cancela la espera.** Mientras está cerrado no integra nada; al abrirlo
-  sigue donde estaba. Un lote `preauthorized` te pide entonces otro «sí»: sin él, te
-  preguntará cuando esté listo.
+  sigue donde estaba. Con el lote se guardan en este PC las palabras de tu encargo, sin las
+  claves que Aether reconoce.
 - **Con varias ventanas abiertas**, cada lote lo atiende la que lo programó. Si la cierras, lo
   recoge otra. Desde cualquiera puedes verlo y cancelarlo.
-- **`preauthorized` vuelve a preguntar** solo si, después de programarlo, un agente se cerró a
-  medio trabajo, lleva más de dos horas con una pregunta sin responder o terminó con
-  `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
+
+#### Cuándo te pregunta antes de integrar
+
+El modelo te cuenta el motivo y te hace una sola pregunta, en la conversación que tengas
+abierta: «¿La integro?». Pregunta si, después de tu encargo:
+
+- una rama cambió sin que su agente estuviera trabajando;
+- un agente se cerró a medio trabajo, lleva más de dos horas con una pregunta sin responder o
+  terminó con `RAMA LISTA PARA INTEGRAR: no`;
+- se alcanzó un tope de gasto;
+- [cerraste el encargo](aether-chat-processes.md#hasta-cuándo-vale-un-encargo), por ejemplo con
+  «ya no hace falta» o `/reset`;
+- AETHER se cerró y no había guardado ningún encargo con el lote;
+- pediste decidir al final.
+
+Un «sí» la inicia y un «no» la cancela sin tocar Git. Con cualquier otra respuesta sigue a la
+espera. Si el motivo desaparece antes (por ejemplo, subes el tope), integra sin esperar tu
+respuesta. Si te arrepientes de un «sí» antes de que empiece, escribe «mejor no»: te la volverá
+a preguntar. Si hay varias listas, pregunta por una cada vez.
 
 Si llegado el momento algo falla, hay conflictos o queda trabajo sin commitear y nadie que lo
 termine, AETHER se detiene sin tocar Git y dice el motivo. `list_scheduled_integrations` muestra las
@@ -811,7 +828,7 @@ integraciones programadas y a quién esperan; `cancel_scheduled_integration` las
 | `worktrees_integrate_apply` | Mutante (siempre con confirmación de Radar) | Ejecuta el plan aprobado en segundo plano. Si se completó y `rebuild: true`, ejecuta `build` sobre la base. No hace push ni descarta cambios sin commitear. El informe distingue ramas integradas y pendientes, y nombra las pruebas fallidas o su última salida. |
 | `integrate_agent_projects` | Mutante (una confirmación para todo el plan) | Verifica en un worktree temporal incluso con una sola rama por proyecto y fusiona en `main`, en orden y en segundo plano. |
 | `agent_integration_status` | Solo lectura | Consulta el avance o el último resultado del plan de este chat. |
-| `schedule_worktree_integration` | Mutante (con confirmación de Radar, al programar o al integrar) | Programa la [integración diferida](#integración-diferida) de un lote de ramas. |
+| `schedule_worktree_integration` | Mutante (en el chat la autoriza tu encargo; un host supervisado pide confirmación al programar o al integrar) | Programa la [integración diferida](#integración-diferida) de un lote de ramas. |
 | `list_scheduled_integrations` | Solo lectura | Lista las integraciones diferidas, su estado y a quién esperan. |
 | `cancel_scheduled_integration` | No toca Git | Cancela las que siguen en espera, por `id` o por `repo`. |
 | `resolve_worktree_conflicts` | Mutante (siempre con confirmación de Radar) | Verifica en memoria que existen conflictos reales (`git merge-tree`) entre una rama y la base; tras confirmación crea un worktree aislado (`aether/resolve-<slug>-<id>`) partiendo de la rama, deja los marcadores de conflicto solo ahí y lanza un agente aislado con handoff para resolverlos y verificar sin tocar la base ni la rama original. |

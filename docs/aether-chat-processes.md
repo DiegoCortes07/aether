@@ -62,7 +62,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 | Una tarea o mensaje **con aviso solicitado** | el agente contesta, pregunta, falla o termina; la espera de respuesta vence a los 120 minutos. |
 | Una misión **con seguimiento solicitado**, una comparación, una cadena o un encargo | termina, se detiene o necesita tu respuesta. |
 | Un trabajo en la nube | termina; si falló, con el motivo que dio la máquina. |
-| Una integración o una publicación | termina, falla o queda bloqueada. |
+| Una integración o una publicación | termina, falla o queda bloqueada. Una [integración programada](aether-worktrees.md#integración-diferida), también si necesita tu respuesta. |
 | «Avísame cuando termine #etiqueta» | el agente declara que terminó. |
 | Una espera del modelo | llegan noticias del agente o se cumple el tiempo, hasta 12 horas. |
 
@@ -73,7 +73,7 @@ Estos son los casos en que el chat puede continuar por sí solo:
 - **Cada encargo, en su turno.** Si llegan noticias de dos encargos, el modelo las atiende por separado.
 - **Lo que detienes no vuelve.** `/kill p1` o «detén p1» cierran también la espera: de un proceso queda la línea del resultado, sin turno. Lo que [dejas en marcha](#seguir-con-la-tarea-o-dejarlo-en-marcha) tampoco abre turnos.
 - **Hay un límite.** Cada encargo abre como mucho 12 turnos seguidos sin que escribas. Después solo llegan sus líneas, y el modelo continúa con tu siguiente mensaje.
-- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La tarjeta de una integración programada que ya está lista se abre donde estés; lo que sigue vuelve a la conversación que la pidió.
+- **Cada conversación tiene lo suyo.** Si estás en otra, el turno espera a que vuelvas a la que lo pidió. Después de `/compact` sigue en la conversación compactada. La pregunta de una integración programada que ya está lista se hace donde estés; lo que sigue vuelve a la conversación que la pidió.
 
 El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves reconocibles tapadas. También puede leerlas cuando preguntas «¿cómo va el servidor?», aunque lo hayas dejado en marcha. La salida de Git nunca se le envía.
 
@@ -91,7 +91,7 @@ El modelo recibe como mucho las últimas 40 líneas de la salida, con las claves
 - **Cerrar un encargo no detiene lo que ya estaba en marcha.** Cuando termina, el modelo te cuenta cómo quedó y te pregunta antes de hacer nada más. Para detenerlo, usa `/kill`.
 - **Ante la duda, se cierra.** Te cuesta una respuesta; lo contrario sería dar un paso que ya no querías.
 - **Por voz** puedes cerrar un encargo, no completarlo.
-- Aether recuerda los últimos 16 encargos de cada conversación mientras está abierto.
+- Aether recuerda los últimos 16 encargos de cada conversación mientras está abierto. Al cerrarlo solo conserva los de las integraciones programadas.
 
 ## Elegir archivos y crear un commit
 

@@ -1,6 +1,9 @@
 //! Deferred worktree integration: wait until nobody works on a concrete batch of branches, then either
 //! prepare the Radar confirmation card (`confirm_when_ready`) or launch the pre-authorized
 //! integration (`preauthorized`) only when every branch and the base are clean and conflict-free.
+//! In the interactive chat, which has no cards, the order that scheduled it is what lets it go in, for as long as that order
+//! stands. What the user should decide is asked where they are, with one plain question (`ask_deferred`), and the batch waits
+//! meanwhile.
 //! Never pushes automatically; never discards uncommitted work.
 use super::dispatch::tools::Mission;
 use super::dispatch::watch;
@@ -27,6 +30,8 @@ const MAX_KEPT: usize = 16;
 /// How an integration that is no longer kept, without this window having ended it, ends here.
 const TAKEN: &str = "otra ventana de AETHER la canceló o se hizo cargo de ella";
 const RENEWAL: &str = "La programaste en una ventana de AETHER que ya se cerró. Si dices que no, te preguntaré cuando esté lista.";
+/// How the question of a batch ends, whatever it says before (`ask_deferred`).
+const ASKS: &str = "¿La integro? Responde sí o no.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::aether) enum Mode {
@@ -104,6 +109,19 @@ impl Status {
     }
 }
 
+/// What became of the question of a batch that is due and may not go in by itself (`Aether::ask_deferred`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Asked {
+    #[default]
+    No,
+    /// They have not written since, where it was asked.
+    Open,
+    /// They wrote something else. It goes on waiting, and is not asked again in this run.
+    Left,
+    /// They said yes.
+    Yes,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(in crate::aether) struct DeferredIntegration {
@@ -130,6 +148,16 @@ pub(in crate::aether) struct DeferredIntegration {
     /// The chat that asked for it, for as long as it waits: its news are told there. None for one taken over, whose chat
     /// is not known here: they go to the open one.
     pub origin: Option<Origin>,
+    /// What the user typed for it in the interactive chat, without secrets and for as long as that order stands: it lets the
+    /// batch go in by itself, also in a later run.
+    pub order: Option<String>,
+    /// The branches of the batch that changed while nobody was seen at work on them.
+    pub moved: Vec<String>,
+    /// Whose work it waited for when it was last looked at.
+    held: Vec<String>,
+    asked: Asked,
+    /// The chat where it was asked, with the order of their yes to it.
+    asked_at: Option<Origin>,
     pub status: Status,
     pub created_ms: u64,
 }
@@ -166,6 +194,11 @@ impl DeferredIntegration {
             renew: false,
             kept: None,
             origin: None,
+            order: None,
+            moved: Vec::new(),
+            held: Vec::new(),
+            asked: Asked::No,
+            asked_at: None,
             status: Status::Waiting,
             created_ms,
         }
@@ -213,6 +246,17 @@ impl DeferredIntegration {
         format!("integrar en «{}» [{}] ({}, {verify}){rebuild}", clean(&self.base, 80), self.slugs(), strategy_token(self.strategy))
     }
 
+    /// Where it is. One that waits for an answer is ready, and is still kept.
+    fn state(&self) -> &'static str { if self.status.is_waiting() && self.asked != Asked::No { "ready" } else { self.status.token() } }
+
+    /// How its news begin in the interactive chat.
+    fn named(&self) -> String { format!("Integración diferida {}", self.id) }
+
+    /// The chat where it was asked, when another one goes on with it: how it ends is told there too.
+    fn other_chat(&self) -> Option<&Origin> {
+        self.asked_at.as_ref().filter(|at| self.origin.as_ref().is_some_and(|origin| origin.chat_id() != at.chat_id()))
+    }
+
     pub(in crate::aether) fn summary(&self) -> String {
         let slugs = self.slugs();
         let rebuild = if self.rebuild { ", rebuild" } else { "" };
@@ -230,7 +274,7 @@ impl DeferredIntegration {
             strategy_token(self.strategy),
             self.verify.token(),
             self.mode.token(),
-            self.status.token(),
+            self.state(),
         )
     }
 
@@ -285,7 +329,7 @@ impl DeferredIntegration {
             "verify": self.verify.token(),
             "rebuild": self.rebuild,
             "mode": self.mode.token(),
-            "status": self.status.token(),
+            "status": self.state(),
             "detail": self.status.detail(),
             "createdMs": self.created_ms,
             "summary": self.summary(),
@@ -453,18 +497,34 @@ impl Schedules {
         self.end(item, next)
     }
 
-    /// Notes what a look at a waiting schedule found: who it waits for and the commit each of its branches is at.
-    fn looked(&self, id: &str, waiting_on: Vec<String>, tips: &targets::Tips) {
+    /// Notes what a look at a waiting schedule found: who it waits for, with `held` naming whose work that is, and the commit
+    /// each of its branches is at. A commit of an agent it waited for is what it was waiting for; any other one is noted.
+    fn looked(&self, id: &str, waiting_on: Vec<String>, held: Vec<String>, tips: &targets::Tips) {
         let mut items = self.items.lock().unwrap();
         let Some(item) = items.iter_mut().find(|x| x.id == id && x.status.is_waiting()) else { return };
         item.waiting_on = waiting_on;
-        let mut moved = false;
+        let before = std::mem::replace(&mut item.held, held);
+        // Who works on it is kept too: their commits may come while AETHER is closed.
+        let mut changed = item.held != before;
         for expected in &mut item.missions {
             let Some(tip) = tips.get(&expected.branch).filter(|tip| expected.tip.as_ref() != Some(*tip)) else { continue };
+            let awaited = before.contains(&expected.slug) || item.held.contains(&expected.slug);
+            if expected.tip.is_some() && !awaited && !item.moved.contains(&expected.slug) { item.moved.push(expected.slug.clone()); }
             expected.tip = Some(tip.clone());
-            moved = true;
+            changed = true;
         }
-        if moved { self.keep(item); }
+        if changed { self.keep(item); }
+    }
+
+    /// Changes a waiting schedule. None when it is not there any more.
+    fn change<T>(&self, id: &str, change: impl FnOnce(&mut DeferredIntegration) -> T) -> Option<T> {
+        self.items.lock().unwrap().iter_mut().find(|x| x.id == id && x.status.is_waiting()).map(change)
+    }
+
+    /// The schedule whose question waits for an answer in `chat`.
+    fn asks_in(&self, chat: u64) -> Option<DeferredIntegration> {
+        let there = |x: &DeferredIntegration| x.asked_at.as_ref().is_some_and(|at| at.chat_id() == chat);
+        self.items.lock().unwrap().iter().find(|x| x.status.is_waiting() && x.asked == Asked::Open && there(x)).cloned()
     }
 
     /// Whether the yes of a schedule taken over is still to be asked again; from now on it is not.
@@ -961,7 +1021,9 @@ impl Aether {
     fn read_schedule(&self, call: &Call) -> Result<(DeferredIntegration, Vec<String>), String> {
         let names = targets::batch_names(call)?;
         let wait_for = targets::names(call, "wait_for")?;
-        let mode = parse_schedule_mode(call)?;
+        // What they typed in the interactive chat is the yes for it, unless they want to decide at the end.
+        let unsaid = call.args.get("mode").is_none_or(|mode| mode.is_null() || *mode == "");
+        let mode = if unsaid && self.direct_chat() { Mode::Preauthorized } else { parse_schedule_mode(call)? };
         let strategy = parse_schedule_strategy(call)?;
         let verify = parse_schedule_verify(call)?;
         let repo = parse_schedule_repo(call)?;
@@ -1017,6 +1079,7 @@ impl Aether {
         item.mode = mode;
         let holding = awaiting::holding(&item, &missions, sight.as_ref().ok_or(0));
         item.waiting_on = holding.iter().map(awaiting::Holding::label).collect();
+        item.held = holding.iter().map(awaiting::Holding::who).collect();
 
         let mut notes = Vec::new();
         if !selection.out.is_empty() {
@@ -1045,7 +1108,8 @@ impl Aether {
         if self.scheduled.waiting().iter().filter(|x| x.id != item.id).count() >= MAX_KEPT {
             return Err(format!("ya hay {MAX_KEPT} integraciones diferidas en espera; cancela alguna antes de programar otra"));
         }
-        let kept = self.scheduled.add(DeferredIntegration { origin: Some(self.origin()), ..item.clone() });
+        let order = self.requested_words().map(|words| redact(&words));
+        let kept = self.scheduled.add(DeferredIntegration { origin: Some(self.origin()), order, ..item.clone() });
         if item.waiting_on.is_empty() {
             self.spawn_scheduled_tick();
         }
@@ -1064,13 +1128,18 @@ impl Aether {
                     Ok(kept) => kept,
                     Err(why) => return self.refuse(TOOL, &why),
                 };
+                let notes = notes.iter().map(|note| format!(" {note}")).collect::<String>();
+                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&item.summary(), 160) });
+                if self.direct_chat() {
+                    let when = if item.waiting_on.is_empty() { "nadie sigue trabajando en ellas y te pregunto ya".to_owned() }
+                        else { format!("espero a [{}] y entonces te pregunto", item.waiting_on.join(", ")) };
+                    return ToolOutcome::Result(format!("{} registrada: {when} si puedo {}. No hace push.{notes}{kept}", item.named(), item.work()));
+                }
                 let awaited = if item.waiting_on.is_empty() {
                     "nadie sigue trabajando en ellas, así que ahora mismo preparo".to_owned()
                 } else {
                     format!("espero a [{}]; cuando terminen prepararé", item.waiting_on.join(", "))
                 };
-                let notes = notes.iter().map(|note| format!(" {note}")).collect::<String>();
-                self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&item.summary(), 160) });
                 ToolOutcome::Result(format!(
                     "Integración diferida {} registrada en modo confirm_when_ready: {awaited} el plan y la tarjeta de confirmación, sin tocar Git, para {}. Nunca hace push (publicar sigue siendo publish_branches aparte).{notes}{kept}",
                     item.id,
@@ -1080,7 +1149,11 @@ impl Aether {
             Mode::Preauthorized => {
                 let danger = item.danger();
                 let note = (!notes.is_empty()).then(|| notes.join("\n"));
-                self.ask_op_noted(Op::ScheduleIntegration(Box::new(item)), danger, note)
+                match (self.ask_op_noted(Op::ScheduleIntegration(Box::new(item)), danger, note.clone()), note) {
+                    // No card said it.
+                    (ToolOutcome::Result(text), Some(note)) if self.direct_chat() && !text.starts_with("refused:") => ToolOutcome::Result(format!("{text}\n{note}")),
+                    (outcome, _) => outcome,
+                }
             }
         }
     }
@@ -1160,6 +1233,7 @@ impl Aether {
             Ok(_) => return self.refuse(TOOL, &format!("no hay ninguna integración diferida en espera {which}")),
             Err(why) => return self.refuse(TOOL, &format!("no pude leer las integraciones guardadas, así que otra ventana de AETHER puede tener alguna {which}: {}. Repítelo", clean(&redact(&why), 160))),
         };
+        for item in &cancelled { self.waits.settled(&item.named()); }
 
         let ids = cancelled
             .iter()
@@ -1183,12 +1257,15 @@ impl Aether {
     /// goes there too, because its card is there.
     pub(super) fn say_deferred(&self, origin: Option<&Origin>, text: String) { self.tell_deferred(origin, text, None); }
 
-    /// `say_deferred` for an end the model goes on from in a turn of its own (`waits.rs`). Not for what the user did, nor
-    /// for what waits for their answer.
-    fn arrive_deferred(&self, origin: Option<&Origin>, text: String) { self.tell_deferred(origin, text, Some("")); }
+    /// How `item` ended, for the chat that asked for it and for the one where it was asked. With `goes_on` the model goes on
+    /// from it in a turn of its own (`waits.rs`): not from what the user did, nor from what waits for their answer.
+    fn tell_end(&self, item: &DeferredIntegration, text: String, goes_on: bool) {
+        if let Some(at) = item.other_chat() { self.say_deferred(Some(at), text.clone()); }
+        self.tell_deferred(item.origin.as_ref(), text, goes_on.then_some(""));
+    }
 
     fn tell_deferred(&self, origin: Option<&Origin>, text: String, output: Option<&str>) {
-        let origin = origin.cloned().unwrap_or_else(|| self.origin());
+        let origin = origin.cloned().unwrap_or_else(|| self.open_chat());
         let engine = self.me.get().cloned().unwrap_or_default();
         Aether::tell(&engine, Some(&self.sink), self.assistant.memory().as_deref(), &origin, text, output);
     }
@@ -1216,13 +1293,11 @@ impl Aether {
         let unseen_ms = self.scheduled.unseen_ms(sight.is_none());
 
         for mut item in waiting {
+            self.bind_deferred(&mut item);
             match decide(&item, &missions) {
                 Decision::Cancel(why) => {
-                    if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
-                        self.say_deferred(item.origin.as_ref(), format!(
-                            "Integración diferida {} cancelada: {why}. No toqué Git.",
-                            item.id
-                        ));
+                    if self.end_deferred(&item, Status::Cancelled(why.clone())) {
+                        self.tell_end(&item, format!("Integración diferida {} cancelada: {why}. No toqué Git.", item.id), false);
                     }
                 }
                 Decision::Block(why) => self.block_deferred(&item, &why),
@@ -1230,12 +1305,13 @@ impl Aether {
                     let holding = awaiting::holding(&item, &missions, sight.as_ref().ok_or(unseen_ms));
                     let tips = targets::tips(&item.repo).unwrap_or_default();
                     item.waiting_on = holding.iter().map(awaiting::Holding::label).collect();
-                    self.scheduled.looked(&item.id, item.waiting_on.clone(), &tips);
+                    self.scheduled.looked(&item.id, item.waiting_on.clone(), holding.iter().map(awaiting::Holding::who).collect(), &tips);
                     self.tell_holding(&item, &holding);
                     let Some(sight) = &sight else { continue };
                     if holding.is_empty() {
+                        item.moved = self.scheduled.change(&item.id, |x| x.moved.clone()).unwrap_or_default();
                         self.integrate_due(&item, &tips, awaiting::doubts(&item, &missions, sight));
-                    } else if item.renew {
+                    } else if item.renew && !self.direct_chat() {
                         self.renew(&item);
                     }
                 }
@@ -1244,9 +1320,122 @@ impl Aether {
     }
 
     fn block_deferred(&self, item: &DeferredIntegration, why: &str) {
-        if self.scheduled.transition(&item.id, Status::Blocked(why.to_owned())) {
-            self.arrive_deferred(item.origin.as_ref(), format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id));
+        if self.end_deferred(item, Status::Blocked(why.to_owned())) {
+            self.tell_end(item, format!("Integración diferida {} bloqueada: {why}. No toqué Git.{REVIEW}", item.id), true);
         }
+    }
+
+    /// Ends the wait of `item`, and with it a question of it that no turn has asked yet. False when it had ended before.
+    fn end_deferred(&self, item: &DeferredIntegration, next: Status) -> bool {
+        let ended = self.scheduled.transition(&item.id, next);
+        if ended && item.asked != Asked::No { self.waits.settled(&item.named()); }
+        ended
+    }
+
+    /// Keeps `item` with the order that scheduled it. One of an earlier run goes on with its words in the chat that is open;
+    /// one whose order was closed loses them, also on disk, so that no later run starts it because of them. A yes that they
+    /// took back before it was used does the same, and it is asked for again.
+    fn bind_deferred(&self, item: &mut DeferredIntegration) {
+        if !self.direct_chat() { return; }
+        let closed = |origin: &Option<Origin>| origin.as_ref().is_some_and(|origin| !self.waits.holds(origin));
+        match &item.order {
+            Some(words) if item.origin.is_none() => {
+                item.origin = Some(self.waits.adopt(self.conversation_key().as_ref(), words));
+                if std::mem::take(&mut item.renew) { item.mode = Mode::Preauthorized; }
+            }
+            order if order.is_some() && closed(&item.origin) || item.asked == Asked::Yes && closed(&item.asked_at) => item.order = None,
+            _ => return,
+        }
+        self.scheduled.change(&item.id, |x| {
+            (x.order, x.origin, x.mode, x.renew) = (item.order.clone(), item.origin.clone(), item.mode, item.renew);
+            if x.order.is_none() && x.asked == Asked::Yes { x.asked = Asked::No; }
+            item.asked = x.asked;
+            self.scheduled.keep(x);
+        });
+    }
+
+    /// Runs `change`, which may close orders of the open chat, and keeps all that waits with the ones that are left. What an
+    /// earlier run left takes its order here before.
+    pub(super) fn rebind_deferred<T>(&self, change: impl FnOnce() -> T) -> T {
+        let bind = || for mut item in self.scheduled.waiting() { self.bind_deferred(&mut item); };
+        bind();
+        let changed = change();
+        bind();
+        changed
+    }
+
+    /// Why a batch that is due does not go in by itself in the interactive chat; None when it does. The order that scheduled
+    /// it has to stand, and what the user should decide was not theirs to know when they gave it.
+    fn unsure(&self, item: &DeferredIntegration, doubts: &[String], exceeded: Option<String>) -> Option<Vec<String>> {
+        if item.asked == Asked::Yes { return None; }
+        let mut why: Vec<String> = item.moved.iter().map(|slug| format!("«{slug}» cambió sin que su agente estuviera trabajando.")).collect();
+        why.extend(doubts.iter().cloned().chain(exceeded));
+        if item.renew {
+            why.push("La programaste en una ventana de AETHER que ya se cerró.".to_owned());
+        } else if item.mode == Mode::Preauthorized && item.order.is_none() {
+            why.push("El encargo que la pedía ya se cerró.".to_owned());
+        }
+        (item.mode == Mode::ConfirmWhenReady || !why.is_empty()).then_some(why)
+    }
+
+    /// Asks where the user is, with one plain question, whether `item` may go in: the model is woken to ask it, and can only
+    /// read until they answer (`answer_deferred`). Meanwhile it goes on waiting, also on disk, and it is asked again in the
+    /// chat they go to without an answer.
+    fn ask_deferred(&self, item: &DeferredIntegration, work: &str, why: &[String]) {
+        let here = self.open_chat();
+        let order = item.origin.as_ref().filter(|origin| self.waits.holds(origin));
+        // In the chat of its order the answer is about that one.
+        let asking = order.filter(|origin| self.is_open(origin)).unwrap_or(&here).asking();
+        // The one it left in another chat is theirs to answer no more.
+        self.waits.settled(&item.named());
+        // It brings the model back by itself no more, and without an order that stands it is of the chat that reads this.
+        let origin = order.unwrap_or(&here).resting();
+        let asked = self.scheduled.change(&item.id, |x| { (x.asked, x.asked_at, x.origin) = (Asked::Open, Some(here.resting()), Some(origin)); });
+        if asked.is_none() { return; }
+        let from = if item.origin.as_ref().is_some_and(|origin| self.is_open(origin)) { String::new() }
+            else { format!(" Es de otra conversación, en el proyecto «{}».", clean(&base_name(&item.repo.to_string_lossy()), 60)) };
+        let why = why.iter().map(|why| format!(" {why}")).collect::<String>();
+        self.tell_deferred(Some(&asking), format!("{} lista para {work}.{from}{why} {ASKS}", item.named()), Some(""));
+        if item.asked == Asked::No { self.asked_elsewhere(item); }
+    }
+
+    /// A question is asked where the user is. The chat that asked for `item` keeps that it was.
+    fn asked_elsewhere(&self, item: &DeferredIntegration) {
+        if let Some(origin) = item.origin.as_ref().filter(|origin| !self.is_open(origin)) {
+            self.say_deferred(Some(origin), format!("Integración diferida {} lista: te la pregunté en la conversación que tenías abierta.", item.id));
+        }
+    }
+
+    /// The user wrote in the open chat. `said`: their message, when it may answer the question a batch left here; `last`: the
+    /// last two things AETHER said since their message before, the newest first. A bare yes lets the batch go in and a bare no
+    /// cancels it. Anything else leaves it waiting.
+    pub(super) fn answer_deferred(&self, said: Option<&str>, last: &[String]) -> Option<String> {
+        let item = self.scheduled.asks_in(self.open_chat().chat_id())?;
+        let named = item.named();
+        let asks = |line: &String| line.contains(&named) && line.contains(ASKS);
+        // The model's own words about it come behind it. Until a turn says them, what it asked last may be something else.
+        let asked = if !self.waits.queued(&named) { last.iter().any(asks) }
+            else { last.iter().find(|line| super::waits::leaves_a_question(line)).is_some_and(asks) };
+        let Some(yes) = said.filter(|_| asked).and_then(super::waits::yes_or_no) else {
+            // One that no turn has asked yet goes on being theirs to answer.
+            if !self.waits.queued(&named) { self.scheduled.change(&item.id, |x| { x.asked = Asked::Left; }); }
+            return None;
+        };
+        self.waits.settled(&named);
+        let over = || "Esa integración ya no estaba en espera. No cambié nada.".to_owned();
+        if !yes {
+            let cancelled = self.scheduled.transition(&item.id, Status::Cancelled("dijiste que no".into()));
+            return Some(if cancelled { format!("No la integro: cancelé la integración {}. Las ramas siguen como estaban.", item.id) } else { over() });
+        }
+        // It goes on with the order that scheduled it. Without that one here, this yes is an order for this alone.
+        let order = item.origin.clone().filter(|origin| self.waits.holds(origin));
+        let yes = order.clone().filter(|origin| self.is_open(origin)).unwrap_or_else(|| {
+            self.waits.adopt(self.conversation_key().as_ref(), &format!("Integra [{}] en «{}»", item.slugs(), clean(&item.base, 80)))
+        });
+        let agreed = self.scheduled.change(&item.id, |x| { (x.asked, x.asked_at, x.origin) = (Asked::Yes, Some(yes.resting()), Some(order.unwrap_or(yes))); });
+        if agreed.is_none() { return Some(over()); }
+        self.spawn_scheduled_tick();
+        Some(format!("De acuerdo: integro [{}] en «{}» y te cuento aquí cómo termina.", item.slugs(), clean(&item.base, 80)))
     }
 
     /// Whether a question waits for its answer.
@@ -1269,7 +1458,7 @@ impl Aether {
     /// Integrates a batch nobody works on any more, or asks for it when it has to be confirmed or there is something in
     /// it the user should decide (`doubts`).
     fn integrate_due(&self, item: &DeferredIntegration, tips: &targets::Tips, doubts: Vec<String>) {
-        let wait = |why: &str| self.scheduled.looked(&item.id, vec![why.to_owned()], tips);
+        let wait = |why: &str| self.scheduled.looked(&item.id, vec![why.to_owned()], Vec::new(), tips);
         if let Some(why) = crate::aether::cloud_policy::local_execution_refusal(self, &item.repo, "ejecutar una integración diferida") {
             self.block_deferred(item, &why);
             return;
@@ -1278,10 +1467,13 @@ impl Aether {
         if self.background.available(&item.repo.to_string_lossy(), crate::collector::now_ms()).is_err() {
             return wait("la operación en curso en el repositorio");
         }
-        let (left, out) = leave_out(item, tips);
+        let direct = self.direct_chat();
+        // Nothing is asked in the interactive chat that a yes could not carry out: what stops the batch is told at once.
+        let batch = DeferredIntegration { mode: if direct { Mode::Preauthorized } else { item.mode }, ..item.clone() };
+        let (left, out) = leave_out(&batch, tips);
         if left.missions.is_empty() {
             let why = format!("no queda nada por integrar: {}", out.join("; "));
-            if self.scheduled.transition(&item.id, Status::Cancelled(why.clone())) {
+            if self.end_deferred(item, Status::Cancelled(why.clone())) {
                 let rebuild = if item.rebuild { " ni recompilé" } else { "" };
                 let text = format!("Integración diferida {}: {why}. No toqué Git{rebuild}.", item.id);
                 // What went in meanwhile did with the user's yes; an agent that ended without commits is news to them.
@@ -1290,19 +1482,30 @@ impl Aether {
                     item.missions.iter().all(|m| !tips.contains_key(&m.branch)
                         || missions.iter().any(|x| x.request.id == m.mission && x.merged.is_some()))
                 };
-                if merged { self.say_deferred(item.origin.as_ref(), text); } else { self.arrive_deferred(item.origin.as_ref(), text); }
+                self.tell_end(item, text, !merged);
             }
             return;
+        }
+        // C3: a preauthorized integration is an automatic launch; with a cap reached it asks like a confirmed one.
+        let budget = self.budget_gate(&item.repo, true);
+        let unsure = if direct { self.unsure(item, &doubts, budget.exceeded.clone()) } else { None };
+        if unsure.is_some() {
+            // Asked already. It goes in by itself once what made it ask is over.
+            let here = self.open_chat().chat_id();
+            if item.asked == Asked::Left || item.asked == Asked::Open && item.asked_at.as_ref().is_some_and(|at| at.chat_id() == here) { return; }
+            if !self.nothing_asked() || self.scheduled.asks_in(here).is_some() { return wait("tu respuesta a otra pregunta"); }
         }
         let prepared = match prepare(&*self.runner, &left) {
             Ok(prepared) => prepared,
             Err(why) => return self.block_deferred(item, &why),
         };
         let out = (!out.is_empty()).then(|| format!("Fuera: {}.", out.join("; ")));
-        // C3: a preauthorized integration is an automatic launch; with a cap reached it asks like a confirmed one.
-        let budget = self.budget_gate(&item.repo, true);
+        if let Some(mut why) = unsure {
+            why.extend(out);
+            return self.ask_deferred(item, &left.work(), &why);
+        }
 
-        if item.mode == Mode::ConfirmWhenReady || budget.exceeded.is_some() || !doubts.is_empty() {
+        if !direct && (item.mode == Mode::ConfirmWhenReady || budget.exceeded.is_some() || !doubts.is_empty()) {
             let _turn = self.turn.lock().unwrap();
             // An open question is not replaced: this one waits for its answer, or for it to expire.
             if self.asking() {
@@ -1324,30 +1527,33 @@ impl Aether {
             );
             let (ToolOutcome::Ask(question) | ToolOutcome::Result(question)) = outcome;
             self.say_deferred(None, format!("Integración diferida {} lista.{conflict_note}\n{question}", item.id));
-            // It is asked where the user is. The chat that asked for it keeps that it was.
-            if let Some(origin) = item.origin.as_ref().filter(|origin| !self.is_open(origin)) {
-                self.say_deferred(Some(origin), format!("Integración diferida {} lista: te la pregunté en la conversación que tenías abierta.", item.id));
-            }
+            self.asked_elsewhere(item);
             return;
         }
 
-        // Claimed before anything runs: a cancel or «parar todo» that landed while it prepared wins, and one that lands
-        // after finds it started.
-        if !self.scheduled.transition(&item.id, Status::Started("iniciando la integración".into())) {
+        // Claimed before anything runs: a cancel, «parar todo» or words against it that landed while it prepared win, and
+        // what lands after finds it started.
+        let order = if item.asked == Asked::Yes { &item.asked_at } else { &item.origin };
+        let stands = order.as_ref().is_some_and(|order| self.waits.holds(order));
+        if direct && !stands || !self.end_deferred(item, Status::Started("iniciando la integración".into())) {
             return;
         }
         let mut ran = false;
-        let msg = Aether::acting_for(item.origin.clone(), || self.start_background(Op::IntegrateWorktrees(Box::new(prepared.op)), &mut ran));
+        // One that asked held its chat no more.
+        let engine = self.me.get().cloned().unwrap_or_default();
+        let origin = item.origin.as_ref().map(|origin| if item.asked == Asked::No { origin.clone() } else { origin.awake(&engine) });
+        // Where it was asked they read how it ended, also when another chat goes on with it (`start_background`).
+        let told = item.other_chat().cloned().or_else(|| origin.clone());
+        let op = IntegrateOp { asked_in: origin, ..prepared.op };
+        let msg = Aether::acting_for(told.clone(), || self.start_background(Op::IntegrateWorktrees(Box::new(op)), &mut ran));
         if ran {
             self.scheduled.revise(&item.id, Status::Started(msg.clone()));
             let out = out.map(|out| format!(" {out}")).unwrap_or_default();
-            self.say_deferred(item.origin.as_ref(), format!(
-                "Integración preautorizada {} iniciada. {msg}{out} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
-                item.id
-            ));
+            let push = if direct { "No hace push." } else { "No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte." };
+            self.say_deferred(told.as_ref(), format!("Integración preautorizada {} iniciada. {msg}{out} {push}", item.id));
         } else {
             self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
-            self.arrive_deferred(item.origin.as_ref(), format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id));
+            self.tell_end(item, format!("Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}", item.id), true);
         }
     }
 }
