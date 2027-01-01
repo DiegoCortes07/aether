@@ -37,7 +37,7 @@ impl Chat {
 
     fn undo(&self) -> Result<usize, String> { self.r.aether.undo_exchange_with_files().map(|undone| undone.restored_files.len()) }
 
-    fn edits_done(&self) -> usize { self.r.memory.audit_list(200).iter().filter(|e| e.action_kind == "aether_edit" && e.execution_status == "auto_ok" && !e.approved_by_user).count() }
+    fn edits_done(&self) -> usize { self.r.memory.audit_list(200).iter().filter(|e| e.action_kind == "aether_edit" && matches!(e.execution_status.as_str(), "ok" | "auto_ok") && !e.approved_by_user).count() }
 }
 
 fn call_in(repo: &TempRepo, tool: &str, mut args: Value) -> Value {

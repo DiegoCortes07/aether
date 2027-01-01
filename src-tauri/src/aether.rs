@@ -8469,7 +8469,8 @@ impl Aether {
         };
         let kind = match &change {
             EditChange::Replace(_) => edit::ProposalKind::Edit,
-            EditChange::Create(_) => edit::ProposalKind::Create,
+            // Its card shows a small new file whole, so the supervised chat treats it as any other small change.
+            EditChange::Create(_) => if direct { edit::ProposalKind::Create } else { edit::ProposalKind::Edit },
             EditChange::Delete => edit::ProposalKind::Delete,
             EditChange::Rename(_) => edit::ProposalKind::Rename,
         };
